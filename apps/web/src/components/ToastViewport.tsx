@@ -1,5 +1,6 @@
 import { AlertCircle, AlertTriangle, Check, Info, X } from "lucide-react";
 import { useCallback, useEffect, useRef } from "react";
+import { Button } from "./ui/Button";
 
 export type ToastVariant = "info" | "success" | "warning" | "error";
 
@@ -147,14 +148,14 @@ function ToastCard({
           {toast.message}
         </div>
 
-        <button
-          type="button"
+        <Button
+          size="icon-sm"
           onClick={() => onDismiss(toast.id)}
           aria-label="Dismiss notification"
-          className="p-1 rounded-lg text-zinc-500 hover:text-zinc-100 hover:bg-white/[0.07] opacity-70 group-hover:opacity-100 shrink-0 transition-all"
+          className="shrink-0 text-zinc-500 opacity-70 hover:text-zinc-100 group-hover:opacity-100"
         >
-          <X className="w-3.5 h-3.5" />
-        </button>
+          <X className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+        </Button>
       </div>
 
       {/* Auto-dismiss hairline */}
@@ -177,7 +178,8 @@ export function ToastViewport({ toasts, onDismiss }: ToastViewportProps) {
     <div
       aria-live="polite"
       aria-atomic="false"
-      className="fixed top-4 right-4 z-[70] flex flex-col gap-2.5 max-sm:left-4 max-sm:right-4 w-auto sm:w-[min(390px,calc(100vw-2rem))] pointer-events-none pt-[env(safe-area-inset-top,0px)]"
+      style={{ top: "calc(1rem + var(--app-top, 0px) + env(safe-area-inset-top, 0px))" }}
+      className="fixed right-4 z-[70] flex flex-col gap-2.5 max-sm:left-4 max-sm:right-4 w-auto sm:w-[min(390px,calc(100vw-2rem))] pointer-events-none"
     >
       {toasts.map((toast) => (
         <ToastCard key={toast.id} toast={toast} onDismiss={onDismiss} />

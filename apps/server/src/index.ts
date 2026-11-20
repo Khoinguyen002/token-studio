@@ -19,7 +19,7 @@ import {
   type AttachedContext,
 } from "@studio/protocol";
 import { Hono } from "hono";
-import { WebSocketServer } from "ws";
+import { WebSocketServer, type WebSocket } from "ws";
 import { AgentSessionManager } from "./agent/sessions.js";
 import {
   initRuntimeConfig,
@@ -1207,6 +1207,45 @@ const wss = new WebSocketServer({
   maxPayload: 2 * 1024 * 1024,
 });
 
+// ---- WebSocket keep-alive ----
+// Cloudflare (and most proxies) silently drop WebSockets after ~100s of silence,
+// which surfaced as spurious "reconnect" toasts between agent events. We send a
+// WS-level ping every 25s: browsers/fetch clients auto-reply with pong, and it is
+// a control frame so it cannot pollute the /ws/terminal or /ws/workspace payloads.
+const WS_HEARTBEAT_MS = 25_000;
+const liveSockets = new Set<WebSocket>();
+const wsAlive = new WeakMap<WebSocket, boolean>();
+
+function trackSocket(ws: WebSocket): void {
+  liveSockets.add(ws);
+  wsAlive.set(ws, true);
+  ws.on("pong", () => wsAlive.set(ws, true));
+  ws.on("close", () => liveSockets.delete(ws));
+}
+
+const wsHeartbeatInterval = setInterval(() => {
+  for (const ws of liveSockets) {
+    if (ws.readyState !== ws.OPEN) {
+      liveSockets.delete(ws);
+      continue;
+    }
+    if (wsAlive.get(ws) === false) {
+      // A full cycle passed without a pong: the socket is half-open, kill it so
+      // the client notices and reconnects instead of hanging forever.
+      ws.terminate();
+      liveSockets.delete(ws);
+      continue;
+    }
+    wsAlive.set(ws, false);
+    try {
+      ws.ping();
+    } catch {
+      // close/error handlers clean up
+    }
+  }
+}, WS_HEARTBEAT_MS);
+wsHeartbeatInterval.unref?.();
+
 server.on("upgrade", (req, socket, head) => {
   if (!isAllowedHost(req.headers.host)) {
     socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
@@ -1261,6 +1300,7 @@ server.on("upgrade", (req, socket, head) => {
   }
 
   wss.handleUpgrade(req, socket, head, (ws) => {
+    trackSocket(ws);
     if (pathname === "/ws/logs") {
       loggerBus.attachSocket(ws);
       return;
@@ -1406,6 +1446,7 @@ const shutdown = async () => {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(pruneInterval);
+  clearInterval(wsHeartbeatInterval);
   llmProxy.disposeAll();
   await sessionManager.abortAllAndShutdown(3000);
   terminalManager.killAll();

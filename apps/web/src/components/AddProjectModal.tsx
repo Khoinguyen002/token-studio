@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
+import { Button } from "./ui/Button";
 
 interface AddProjectModalProps {
   open: boolean;
@@ -73,14 +74,13 @@ export function AddProjectModal({ open, onClose, onConfirm, onToast }: AddProjec
           <FolderPlus className="w-4 h-4 text-amber-400" />
           <span>Add Project Workspace</span>
         </div>
-        <button
-          type="button"
+        <Button
+          size="icon-md"
           onClick={onClose}
           aria-label="Close add project modal"
-          className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
         >
-          <X className="w-4 h-4" />
-        </button>
+          <X className="w-5 h-5 sm:w-4 sm:h-4" />
+        </Button>
       </div>
 
       <div className="p-4 sm:p-5 space-y-3.5 overflow-y-auto flex-1">
@@ -93,7 +93,7 @@ export function AddProjectModal({ open, onClose, onConfirm, onToast }: AddProjec
               if (e.key === "Enter") void handleSubmit();
             }}
             placeholder="/Users/admin/Documents/my-project"
-            className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 transition-colors"
+            className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 transition-colors"
           />
         </div>
 
@@ -105,7 +105,7 @@ export function AddProjectModal({ open, onClose, onConfirm, onToast }: AddProjec
             value={customName}
             onChange={(e) => setCustomName(e.target.value)}
             placeholder="Mặc định lấy theo tên thư mục"
-            className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 transition-colors"
+            className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 transition-colors"
           />
         </div>
 
@@ -113,35 +113,36 @@ export function AddProjectModal({ open, onClose, onConfirm, onToast }: AddProjec
         <div className="border border-white/[0.08] rounded-xl overflow-hidden bg-agy-sidebar/70">
           <div className="px-2.5 py-2 border-b border-white/[0.06] flex items-center justify-between gap-2 bg-agy-surface/70">
             <div className="flex items-center gap-1 min-w-0">
-              <button
-                type="button"
+              <Button
+                size="icon-sm"
                 onClick={() => void loadDir()}
                 title="Home"
-                className="p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]"
+                className="shrink-0"
               >
-                <Home className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
+                <Home className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              </Button>
+              <Button
+                size="icon-sm"
                 disabled={!browse?.parentPath}
                 onClick={() => browse?.parentPath && void loadDir(browse.parentPath)}
                 title="Parent folder"
-                className="p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] disabled:opacity-30"
+                className="shrink-0"
               >
-                <ArrowUp className="w-3.5 h-3.5" />
-              </button>
+                <ArrowUp className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              </Button>
               <span className="text-[11px] font-mono text-zinc-400 truncate">
                 {browse?.currentPath ?? "..."}
               </span>
             </div>
             {browse && browse.currentPath !== browse.homePath && (
-              <button
-                type="button"
+              <Button
+                variant="bare"
+                size="sm"
                 onClick={() => setSelectedPath(browse.currentPath)}
-                className="text-[11px] px-2.5 py-0.5 rounded-md bg-amber-500/15 text-amber-200 border border-amber-400/25 hover:bg-amber-500/25 shrink-0 transition-colors"
+                className="shrink-0 border border-amber-400/25 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
               >
                 Use Current
-              </button>
+              </Button>
             )}
           </div>
 
@@ -160,7 +161,7 @@ export function AddProjectModal({ open, onClose, onConfirm, onToast }: AddProjec
                     key={entry.path}
                     onClick={() => setSelectedPath(entry.path)}
                     onDoubleClick={() => void loadDir(entry.path)}
-                    className={`px-3 py-2 flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors ${
+                    className={`min-h-11 sm:min-h-0 px-3 py-2.5 sm:py-2 flex items-center justify-between gap-2 text-xs cursor-pointer transition-colors ${
                       isSelected
                         ? "bg-amber-500/15 text-zinc-50"
                         : "text-zinc-300 hover:bg-white/[0.04]"
@@ -177,16 +178,16 @@ export function AddProjectModal({ open, onClose, onConfirm, onToast }: AddProjec
                           git
                         </span>
                       )}
-                      <button
-                        type="button"
+                      <Button
+                        size="sm"
+                        variant="subtle"
                         onClick={(e) => {
                           e.stopPropagation();
                           void loadDir(entry.path);
                         }}
-                        className="text-[10.5px] px-2 py-0.5 rounded-md bg-agy-elevated hover:bg-white/[0.12] text-zinc-300"
                       >
                         Open
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 );
@@ -201,23 +202,20 @@ export function AddProjectModal({ open, onClose, onConfirm, onToast }: AddProjec
         </div>
       </div>
 
-      <div className="px-5 py-3.5 border-t border-white/[0.06] flex items-center justify-end gap-2 shrink-0 bg-agy-sidebar/50">
-        <button
-          type="button"
-          onClick={onClose}
-          className="px-3.5 py-1.5 rounded-xl bg-agy-surface border border-white/[0.08] text-xs text-zinc-300 hover:bg-agy-elevated transition-colors"
-        >
+      <div className="px-4 sm:px-5 py-3.5 border-t border-white/[0.06] flex items-center justify-end gap-2 shrink-0 bg-agy-sidebar/50">
+        <Button variant="secondary" size="md" onClick={onClose}>
           Cancel
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button
+          variant="primary"
+          size="md"
           disabled={submitting || !selectedPath.trim()}
           onClick={() => void handleSubmit()}
-          className="px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-xs font-semibold text-zinc-950 flex items-center gap-1.5 transition-colors"
+          className="gap-1.5 font-semibold"
         >
           <FolderPlus className="w-3.5 h-3.5" />
           <span>{submitting ? "Adding..." : "Add Project"}</span>
-        </button>
+        </Button>
       </div>
     </ModalShell>
   );

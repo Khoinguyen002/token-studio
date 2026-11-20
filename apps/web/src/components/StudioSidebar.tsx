@@ -12,7 +12,6 @@ import {
   FolderPlus,
   Loader2,
   MessageSquare,
-  MoonStar,
   MoreVertical,
   PanelLeftClose,
   PanelLeftOpen,
@@ -29,6 +28,8 @@ import {
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { cn } from "../lib/cn";
+import { Button } from "./ui/Button";
 import type { UnreadStatus } from "../hooks/useStudioSessions";
 import type { HealthResponse } from "../lib/api";
 import type { NotifyFn } from "./ToastViewport";
@@ -46,6 +47,7 @@ interface StudioSidebarProps {
   concurrency: { active: number; queued: number; max: number };
   projects: ProjectRecord[];
   sessions: SessionSummary[];
+  initialLoading?: boolean;
   activeSessionId: string | null;
   runningMap: Record<string, ActiveSessionRuntimeSummary>;
   unreadMap: Record<string, UnreadStatus>;
@@ -148,6 +150,7 @@ export function StudioSidebar({
   concurrency,
   projects,
   sessions,
+  initialLoading = false,
   activeSessionId,
   runningMap,
   unreadMap,
@@ -255,13 +258,18 @@ export function StudioSidebar({
     const menuWidth = rect?.width ?? 176;
     const menuHeight = rect?.height ?? 180;
 
+    const vv = window.visualViewport;
+    const vpWidth = vv?.width ?? window.innerWidth;
+    const vpHeight = vv?.height ?? window.innerHeight;
+    const vpTop = vv?.offsetTop ?? 0;
+
     let left = openMenu.anchorRect.right + gap;
-    if (left + menuWidth > window.innerWidth - margin) {
+    if (left + menuWidth > vpWidth - margin) {
       left = Math.max(margin, openMenu.anchorRect.left - menuWidth - gap);
     }
     const top = Math.max(
-      margin,
-      Math.min(openMenu.anchorRect.top - 4, window.innerHeight - menuHeight - margin),
+      vpTop + margin,
+      Math.min(openMenu.anchorRect.top - 4, vpTop + vpHeight - menuHeight - margin),
     );
     setMenuPos({ top, left });
   }, [openMenu, menuSession?.id, Boolean(menuSession && runningMap[menuSession.id])]);
@@ -341,24 +349,26 @@ export function StudioSidebar({
               if (e.key === "Enter") void commitRename(s.id);
               if (e.key === "Escape") setEditingKey(null);
             }}
-            className="flex-1 min-w-0 bg-transparent text-xs text-zinc-100 focus:outline-none"
+            className="flex-1 min-w-0 bg-transparent text-sm md:text-xs py-1 md:py-0 text-zinc-100 focus:outline-none"
           />
-          <button
-            type="button"
+          <Button
+            variant="bare"
+            size="icon-sm"
             onClick={() => void commitRename(s.id)}
             aria-label="Save title"
-            className="p-0.5 text-emerald-400 hover:text-emerald-300"
+            className="text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/10"
           >
-            <Check className="w-3 h-3" />
-          </button>
-          <button
-            type="button"
+            <Check className="w-4 h-4 md:w-3.5 md:h-3.5" />
+          </Button>
+          <Button
+            variant="bare"
+            size="icon-sm"
             onClick={() => setEditingKey(null)}
             aria-label="Cancel rename"
-            className="p-0.5 text-zinc-500 hover:text-zinc-300"
+            className="text-zinc-500 hover:text-zinc-300"
           >
-            <X className="w-3 h-3" />
-          </button>
+            <X className="w-4 h-4 md:w-3.5 md:h-3.5" />
+          </Button>
         </div>
       );
     }
@@ -379,8 +389,8 @@ export function StudioSidebar({
             onCloseMobile?.();
           }
         }}
-        className={`group relative px-2.5 rounded-lg cursor-pointer flex items-center gap-2 transition-colors duration-150 ${
-          options.showOriginBadge ? "py-1.5 min-h-[44px] md:min-h-[46px]" : "h-8 md:h-9"
+        className={`group relative pl-2.5 pr-10 sm:pr-2.5 rounded-lg cursor-pointer flex items-center gap-2 transition-colors duration-150 ${
+          options.showOriginBadge ? "py-1.5 min-h-[42px] md:min-h-[46px]" : "min-h-9 py-1.5 md:py-0"
         } ${
           isActive
             ? "bg-white/[0.085] text-zinc-50 font-medium"
@@ -406,14 +416,14 @@ export function StudioSidebar({
         </div>
 
         <div className="flex-1 min-w-0">
-          <div className="text-[12.5px] md:text-[13.5px] truncate leading-snug">{s.title}</div>
+          <div className="text-[13px] md:text-[13.5px] truncate leading-snug">{s.title}</div>
           {options.showOriginBadge && (
-            <div className="flex items-center gap-1.5 mt-0.5 text-[10.5px] md:text-[11px] text-zinc-500">
-              <span className="truncate max-w-28">
+            <div className="flex items-center gap-1.5 mt-0.5 min-w-0 text-[10.5px] md:text-[11px] text-zinc-500 leading-tight">
+              <span className="min-w-0 truncate">
                 {s.kind === "project" ? (s.projectName ?? "Project") : "Conversation"}
               </span>
-              <span>·</span>
-              <span>{formatRelativeTime(s.lastMessageAt)}</span>
+              <span className="shrink-0">·</span>
+              <span className="shrink-0">{formatRelativeTime(s.lastMessageAt)}</span>
             </div>
           )}
         </div>
@@ -428,8 +438,8 @@ export function StudioSidebar({
           </span>
         )}
 
-        <button
-          type="button"
+        <Button
+          size="icon-sm"
           title="Actions"
           aria-label="Conversation actions"
           aria-haspopup="menu"
@@ -448,14 +458,15 @@ export function StudioSidebar({
               triggerEl,
             });
           }}
-          className={`absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 sm:p-1 rounded-md border shadow-sm transition-all duration-150 ${
+          className={cn(
+            "absolute right-1.5 top-1/2 -translate-y-1/2",
             isMenuOpen
-              ? "opacity-100 pointer-events-auto bg-agy-elevated border-white/[0.14] text-zinc-100"
-              : "opacity-80 sm:opacity-0 pointer-events-auto sm:pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto bg-agy-elevated/95 backdrop-blur-xs border-white/[0.06] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.1]"
-          }`}
+              ? "opacity-100 pointer-events-auto text-zinc-100"
+              : "opacity-90 sm:opacity-0 pointer-events-auto sm:pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto text-zinc-400 hover:text-zinc-100",
+          )}
         >
           <MoreVertical className="w-3.5 h-3.5" />
-        </button>
+        </Button>
       </div>
     );
   };
@@ -463,7 +474,7 @@ export function StudioSidebar({
   return (
     <aside
       style={{ width: isMobile ? "min(320px, 86vw)" : `${collapsed ? 54 : width}px` }}
-      className={`fixed inset-y-0 left-0 z-50 md:relative md:inset-auto md:z-auto shrink-0 h-full bg-agy-sidebar border-r border-white/[0.06] overflow-hidden select-none shadow-2xl md:shadow-none transition-transform duration-200 ease-out md:transition-[width] pt-[env(safe-area-inset-top,0px)] pb-[env(safe-area-inset-bottom,0px)] ${
+      className={`absolute inset-y-0 left-0 z-50 md:relative md:inset-auto md:z-auto shrink-0 h-full bg-agy-sidebar border-r border-white/[0.06] overflow-hidden select-none shadow-2xl md:shadow-none transition-transform duration-200 ease-out md:transition-[width] pt-[env(safe-area-inset-top,0px)] pb-[env(safe-area-inset-bottom,0px)] ${
         mobileOpen ? "translate-x-0" : "-translate-x-full md:translate-x-0"
       } ${
         isResizing
@@ -480,52 +491,51 @@ export function StudioSidebar({
             : "opacity-0 pointer-events-none"
         }`}
       >
-        <button
-          type="button"
+        <Button
+          size="icon-md"
           tabIndex={collapsed ? 0 : -1}
           onClick={onToggleCollapsed}
           title="Expand Sidebar"
           aria-label="Expand Sidebar"
-          className="p-2 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
         >
           <PanelLeftOpen className="w-4 h-4" />
-        </button>
+        </Button>
 
-        <button
-          type="button"
+        <Button
+          size="icon-md"
+          variant="secondary"
           tabIndex={collapsed ? 0 : -1}
           onClick={() => void handleCreateConversation()}
           title="New Conversation"
           aria-label="New Conversation"
-          className="p-2 rounded-lg bg-agy-surface text-zinc-200 border border-white/[0.08] hover:bg-agy-elevated transition-colors"
         >
           <SquarePen className="w-4 h-4" />
-        </button>
+        </Button>
 
-        <button
-          type="button"
+        <Button
+          size="icon-md"
           tabIndex={collapsed ? 0 : -1}
           onClick={handleOpenAddProject}
           title="Add Project"
           aria-label="Add Project"
-          className="p-2 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
         >
           <FolderPlus className="w-4 h-4" />
-        </button>
+        </Button>
 
         {runningSessions.length > 0 && (
-          <button
-            type="button"
+          <Button
+            variant="bare"
+            size="icon-md"
             tabIndex={collapsed ? 0 : -1}
             onClick={onToggleCollapsed}
             title={`${runningSessions.length} session(s) running`}
-            className="mt-1 relative p-2 rounded-lg bg-amber-500/12 text-amber-200 border border-amber-300/20"
+            className="mt-1 relative border border-amber-300/20 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20"
           >
             <Loader2 className="w-4 h-4 animate-spin" />
             <span className="absolute -top-1 -right-1 text-[9px] font-mono px-1 rounded-full bg-amber-400 text-zinc-950 font-semibold">
               {runningSessions.length}
             </span>
-          </button>
+          </Button>
         )}
 
         <div className="mt-auto flex flex-col items-center gap-2">
@@ -535,29 +545,28 @@ export function StudioSidebar({
           >
             {concurrency.active}/{concurrency.max}
           </div>
-          <button
-            type="button"
+          <Button
+            size="icon-md"
             tabIndex={collapsed ? 0 : -1}
             onClick={handleOpenLogs}
             title="Logs & LLM Wire Inspector"
             aria-label="Logs & LLM Wire Inspector"
-            className="p-2 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
           >
             <ScrollText className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
+          </Button>
+          <Button
+            size="icon-md"
             tabIndex={collapsed ? 0 : -1}
             onClick={handleOpenSettings}
             title="Settings"
             aria-label="Settings"
-            className="relative p-2 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
+            className="relative"
           >
             <Settings className="w-4 h-4" />
             {health && !health.apiKeyConfigured && (
               <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-rose-400" />
             )}
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -572,10 +581,10 @@ export function StudioSidebar({
         }`}
       >
       {/* Brand Header */}
-      <div className="h-12 px-3.5 flex items-center justify-between shrink-0">
+      <div className="h-12 px-3 md:px-3.5 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <StudioMark className="w-4.5 h-4.5 shrink-0" />
-          <span className="font-semibold text-[13.5px] md:text-[14.5px] tracking-tight text-zinc-100 truncate">
+          <span className="font-semibold text-[14px] md:text-[14.5px] tracking-tight text-zinc-100 truncate">
             Token Studio
           </span>
           {!wsConnected && (
@@ -586,39 +595,51 @@ export function StudioSidebar({
           )}
         </div>
         <div className="flex items-center gap-1">
+          <span
+            title={`Concurrency: ${concurrency.active}/${concurrency.max}${concurrency.queued ? ` (${concurrency.queued} queued)` : ""}`}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-white/[0.07] bg-agy-surface text-[10px] font-mono text-zinc-400 shrink-0"
+          >
+            <span
+              className={`w-1 h-1 rounded-full ${concurrency.active > 0 ? "bg-emerald-400" : "bg-zinc-600"}`}
+            />
+            {concurrency.active}/{concurrency.max}
+          </span>
           {onCloseMobile && (
-            <button
-              type="button"
+            <Button
+              size="icon-md"
               onClick={onCloseMobile}
               title="Close Sidebar"
               aria-label="Close Sidebar"
-              className="md:hidden p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
+              className="md:hidden"
             >
-              <X className="w-4 h-4" />
-            </button>
+              <X className="w-4.5 h-4.5" />
+            </Button>
           )}
-          <button
-            type="button"
+          <Button
+            size="icon-md"
             onClick={onToggleCollapsed}
             title="Collapse Sidebar"
             aria-label="Collapse Sidebar"
-            className="hidden md:block p-1.5 rounded-lg text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06] transition-colors"
+            className="hidden md:inline-flex text-zinc-500 hover:text-zinc-200"
           >
             <PanelLeftClose className="w-4 h-4" />
-          </button>
+          </Button>
         </div>
       </div>
 
       {/* Primary Action */}
-      <div className="px-3 pb-3 shrink-0">
-        <button
-          type="button"
+      <div className="px-2.5 md:px-3 pb-2 md:pb-3 shrink-0">
+        <Button
+          align="start"
+          variant="secondary"
+          size="lg"
+          fullWidth
           onClick={() => void handleCreateConversation()}
-          className="w-full py-2 px-3 rounded-xl bg-agy-surface hover:bg-agy-elevated border border-white/[0.08] text-[12.5px] md:text-[13.5px] font-medium text-zinc-100 flex items-center gap-2 transition-colors duration-150"
+          className="gap-2"
         >
           <SquarePen className="w-3.5 h-3.5 text-zinc-300" />
           <span>New conversation</span>
-        </button>
+        </Button>
       </div>
 
       {/* Scrollable Navigation */}
@@ -626,8 +647,24 @@ export function StudioSidebar({
         onScroll={() => {
           if (openMenu) setOpenMenu(null);
         }}
-        className="flex-1 min-h-0 overflow-y-auto px-2.5 pb-3 space-y-5"
+        className="flex-1 min-h-0 overflow-y-auto px-2 md:px-2.5 pb-2 md:pb-3 space-y-2.5 md:space-y-4"
       >
+        {initialLoading && sessions.length === 0 && projects.length === 0 ? (
+          <div className="space-y-3 pt-1 animate-pulse" aria-label="Loading sessions">
+            <div className="space-y-1.5">
+              <div className="h-3 w-16 rounded bg-white/[0.06] mx-2" />
+              <div className="h-10 rounded-lg bg-white/[0.045]" />
+              <div className="h-10 rounded-lg bg-white/[0.04]" />
+            </div>
+            <div className="space-y-1.5">
+              <div className="h-3 w-20 rounded bg-white/[0.06] mx-2" />
+              <div className="h-8 rounded-lg bg-white/[0.04]" />
+              <div className="h-8 rounded-lg bg-white/[0.035]" />
+              <div className="h-8 rounded-lg bg-white/[0.03]" />
+            </div>
+          </div>
+        ) : (
+          <>
         {/* Running Now */}
         {runningSessions.length > 0 && (
           <section className="space-y-1">
@@ -645,11 +682,14 @@ export function StudioSidebar({
 
         {/* Recent Chats (Collapsible) */}
         {recentSessions.length > 0 && (
-          <section className="space-y-1">
-            <button
-              type="button"
+          <section className="space-y-0.5">
+            <Button
+              align="between"
+              variant="ghost"
+              size="sm"
+              fullWidth
               onClick={() => setRecentOpen((v) => !v)}
-              className="w-full px-2 py-0.5 flex items-center justify-between text-[11px] font-medium text-zinc-500 hover:text-zinc-300 transition-colors"
+              className="font-medium text-zinc-500 hover:text-zinc-300"
             >
               <span className="flex items-center gap-1.5">
                 <Clock className="w-3 h-3" />
@@ -660,7 +700,7 @@ export function StudioSidebar({
               ) : (
                 <ChevronRight className="w-3 h-3" />
               )}
-            </button>
+            </Button>
             {recentOpen && (
               <div className="space-y-0.5">
                 {recentSessions.map((s) =>
@@ -672,23 +712,23 @@ export function StudioSidebar({
         )}
 
         {/* Conversations */}
-        <section className="space-y-1">
-          <div className="px-2 flex items-center justify-between">
+        <section className="space-y-0.5">
+          <div className="px-2 min-h-8 md:min-h-0 flex items-center justify-between">
             <span className="text-[11px] font-medium text-zinc-500">
               Conversations {conversationSessions.length > 0 ? `(${conversationSessions.length})` : ""}
             </span>
-            <button
-              type="button"
-              onClick={() => void onCreateConversation()}
+            <Button
+              size="icon-sm"
+              onClick={() => void handleCreateConversation()}
               title="New Conversation"
               aria-label="New Conversation"
-              className="p-0.5 rounded-md text-zinc-500 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
+              className="text-zinc-500 hover:text-zinc-100"
             >
               <Plus className="w-3.5 h-3.5" />
-            </button>
+            </Button>
           </div>
           {conversationSessions.length === 0 ? (
-            <p className="px-2 py-1 text-[11.5px] text-zinc-600">
+            <p className="px-2 py-0.5 text-[11.5px] text-zinc-600">
               Chưa có cuộc hội thoại độc lập.
             </p>
           ) : (
@@ -701,32 +741,34 @@ export function StudioSidebar({
         </section>
 
         {/* Projects */}
-        <section className="space-y-1.5">
-          <div className="px-2 flex items-center justify-between">
+        <section className="space-y-1">
+          <div className="px-2 min-h-8 md:min-h-0 flex items-center justify-between">
             <span className="text-[11px] font-medium text-zinc-500">
               Projects {projects.length > 0 ? `(${projects.length})` : ""}
             </span>
-            <button
-              type="button"
-              onClick={onOpenAddProject}
+            <Button
+              size="sm"
+              onClick={handleOpenAddProject}
               title="Add Local Project Folder"
-              className="flex items-center gap-1 text-[11px] px-1.5 py-0.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
+              className="gap-1"
             >
               <Plus className="w-3 h-3" />
               <span>Add</span>
-            </button>
+            </Button>
           </div>
 
           {projects.length === 0 ? (
-            <button
-              type="button"
-              onClick={onOpenAddProject}
-              className="w-full px-3 py-2.5 rounded-xl border border-dashed border-white/[0.1] text-xs text-zinc-500 hover:text-zinc-200 hover:border-white/[0.18] hover:bg-white/[0.02] transition-colors"
+            <Button
+              variant="secondary"
+              size="lg"
+              fullWidth
+              onClick={handleOpenAddProject}
+              className="border-dashed border-white/[0.1] text-zinc-500 hover:text-zinc-200"
             >
               + Add a project folder
-            </button>
+            </Button>
           ) : (
-            <div className="space-y-1">
+            <div className="space-y-0.5">
               {projects.map((proj) => {
                 const projSessions = sessionsByProject.get(proj.id) ?? [];
                 const isExpanded = expandedProjects[proj.id] ?? true;
@@ -738,7 +780,7 @@ export function StudioSidebar({
                       onClick={() =>
                         setExpandedProjects((prev) => ({ ...prev, [proj.id]: !isExpanded }))
                       }
-                      className="group px-2 py-1.5 rounded-lg hover:bg-white/[0.045] cursor-pointer flex items-center gap-1.5 text-[12.5px] md:text-[13.5px] text-zinc-200 transition-colors"
+                      className="group px-2 min-h-9 md:min-h-0 py-1 md:py-1.5 rounded-lg hover:bg-white/[0.045] cursor-pointer flex items-center gap-1.5 text-[13px] md:text-[13.5px] text-zinc-200 transition-colors"
                     >
                       {isExpanded ? (
                         <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
@@ -756,54 +798,56 @@ export function StudioSidebar({
                           {activeInProj}
                         </span>
                       )}
-                      <div className="flex items-center gap-0.5 opacity-80 sm:opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
-                        <button
-                          type="button"
+                      <div className="flex items-center gap-0.5 opacity-90 sm:opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                        <Button
+                          size="icon-sm"
                           title={`New chat in ${proj.name}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
                             void handleCreateProjectChat(proj.id);
                           }}
-                          className="p-1 sm:p-0.5 rounded-md hover:bg-white/[0.08] text-zinc-400 hover:text-zinc-100"
                         >
                           <Plus className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
+                        </Button>
+                        <Button
+                          size="icon-sm"
                           title={`Project settings for ${proj.name}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             handleOpenProjectSettings(proj.id);
                           }}
-                          className="p-1 sm:p-0.5 rounded-md hover:bg-white/[0.08] text-zinc-400 hover:text-zinc-100"
                         >
-                          <Settings className="w-3 h-3" />
-                        </button>
-                        <button
-                          type="button"
+                          <Settings className="w-3.5 h-3.5 md:w-3 md:h-3" />
+                        </Button>
+                        <Button
+                          variant="bare"
+                          size="icon-sm"
                           title="Remove project from list"
                           onClick={(e) => {
                             e.stopPropagation();
                             void onRemoveProject(proj.id);
                           }}
-                          className="p-1 sm:p-0.5 rounded-md hover:bg-rose-500/20 text-zinc-500 hover:text-rose-300"
+                          className="text-zinc-500 hover:text-rose-300 hover:bg-rose-500/20"
                         >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
+                          <Trash2 className="w-3.5 h-3.5 md:w-3 md:h-3" />
+                        </Button>
                       </div>
                     </div>
 
                     {isExpanded && (
-                      <div className="ml-3.5 pl-2.5 border-l border-white/[0.06] space-y-0.5">
+                      <div className="ml-3.5 pl-2 border-l border-white/[0.06] space-y-0.5">
                         {projSessions.length === 0 ? (
-                          <button
-                            type="button"
+                          <Button
+                            align="start"
+                            variant="ghost"
+                            size="sm"
+                            fullWidth
                             onClick={() => void handleCreateProjectChat(proj.id)}
-                            className="w-full text-left px-2 py-1 text-[11.5px] text-zinc-500 hover:text-zinc-200 rounded-md hover:bg-white/[0.04] transition-colors"
+                            className="text-zinc-500 hover:text-zinc-200"
                           >
                             + New chat
-                          </button>
+                          </Button>
                         ) : (
                           projSessions.map((s) =>
                             renderSessionRow(s, { sectionKey: `project:${proj.id}` }),
@@ -817,42 +861,33 @@ export function StudioSidebar({
             </div>
           )}
         </section>
+          </>
+        )}
       </div>
 
       {/* Bottom Utility Dock (AGY Studio style) */}
-      <div className="p-2.5 border-t border-white/[0.06] space-y-1 shrink-0 bg-agy-sidebar">
-        <div className="px-2 pb-1 flex items-center justify-between text-[11px] text-zinc-500">
-          <span className="font-mono">
-            Slots <strong className="text-zinc-300 font-medium">{concurrency.active}</strong>/{concurrency.max}
-            {concurrency.queued > 0 && (
-              <span className="text-amber-300"> (+{concurrency.queued}q)</span>
-            )}
-          </span>
-          {health?.nightDiscountActive && (
-            <span
-              title="Alibaba Token Plan Night Discount (21:00-07:00 VN): -50% to -60% Credits"
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/12 text-amber-300 border border-amber-400/20 text-[10px]"
-            >
-              <MoonStar className="w-2.5 h-2.5" />
-              Night
-            </span>
-          )}
-        </div>
+      <div className="px-2 py-1.5 md:p-2.5 border-t border-white/[0.06] space-y-0.5 md:space-y-1 shrink-0 bg-agy-sidebar">
 
-        <button
-          type="button"
+        <Button
+          align="start"
+          variant="ghost"
+          size="md"
+          fullWidth
           onClick={handleOpenLogs}
           title="Open System Logs & LLM Wire Request Inspector"
-          className="w-full px-2.5 py-1.5 rounded-lg hover:bg-white/[0.05] text-zinc-400 hover:text-zinc-100 text-xs flex items-center gap-2 transition-colors"
+          className="gap-2"
         >
           <ScrollText className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-          <span className="truncate">Observability & Logs</span>
-        </button>
+          <span className="min-w-0 truncate">Observability & Logs</span>
+        </Button>
 
-        <button
-          type="button"
+        <Button
+          align="between"
+          variant="ghost"
+          size="md"
+          fullWidth
           onClick={handleOpenSettings}
-          className="w-full px-2.5 py-1.5 rounded-lg hover:bg-white/[0.05] text-zinc-400 hover:text-zinc-100 text-xs flex items-center justify-between gap-2 transition-colors"
+          className="gap-2"
         >
           <span className="flex items-center gap-2 min-w-0">
             <Settings className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
@@ -864,7 +899,7 @@ export function StudioSidebar({
               className="w-1.5 h-1.5 rounded-full shrink-0 bg-rose-400 animate-pulse"
             />
           )}
-        </button>
+        </Button>
       </div>
       </div>
 
@@ -881,83 +916,99 @@ export function StudioSidebar({
               left: menuPos ? `${menuPos.left}px` : `${openMenu.anchorRect.right + 8}px`,
             }}
             onClick={(e) => e.stopPropagation()}
-            className="agy-pop-in fixed z-50 w-44 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.65)] p-1 space-y-0.5 select-none"
+            className="agy-pop-in fixed z-50 w-44 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.65)] p-1 space-y-px select-none"
           >
             {runningMap[menuSession.id] && (
-              <button
-                type="button"
+              <Button
+                align="start"
+                variant="bare"
+                size="sm"
+                fullWidth
                 role="menuitem"
                 onClick={() => {
                   setOpenMenu(null);
                   onAbortSession(menuSession.id);
                 }}
-                className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs text-rose-300 hover:bg-rose-500/15 hover:text-rose-200 flex items-center gap-2 transition-colors"
+                className="gap-2 text-rose-300 hover:bg-rose-500/15 hover:text-rose-200"
               >
-                <Square className="w-3 h-3 fill-current shrink-0" />
+                <Square className="w-3.5 h-3.5 sm:w-3 sm:h-3 fill-current shrink-0" />
                 <span>Stop</span>
-              </button>
+              </Button>
             )}
 
-            <button
-              type="button"
+            <Button
+
+              align="start"
+              size="sm"
+              fullWidth
               role="menuitem"
               onClick={() => {
                 setOpenMenu(null);
                 void onTogglePinSession(menuSession.id, !menuSession.pinned);
               }}
-              className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs text-zinc-200 hover:bg-white/[0.08] hover:text-amber-300 flex items-center gap-2 transition-colors"
+              className="gap-2 text-zinc-200 hover:text-amber-300"
             >
               {menuSession.pinned ? (
-                <PinOff className="w-3.5 h-3.5 shrink-0" />
+                <PinOff className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
               ) : (
-                <Pin className="w-3.5 h-3.5 shrink-0" />
+                <Pin className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
               )}
               <span>{menuSession.pinned ? "Unpin" : "Pin"}</span>
-            </button>
+            </Button>
 
-            <button
-              type="button"
+            <Button
+
+              align="start"
+              size="sm"
+              fullWidth
               role="menuitem"
               onClick={() => {
                 const targetRowKey = openMenu.rowKey;
                 setOpenMenu(null);
                 startRename(menuSession, targetRowKey);
               }}
-              className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs text-zinc-200 hover:bg-white/[0.08] hover:text-zinc-50 flex items-center gap-2 transition-colors"
+              className="gap-2 text-zinc-200 hover:text-zinc-50"
             >
-              <Pencil className="w-3.5 h-3.5 shrink-0" />
+              <Pencil className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
               <span>Rename</span>
-            </button>
+            </Button>
 
-            <button
-              type="button"
+            <Button
+
+              align="start"
+              size="sm"
+              fullWidth
               role="menuitem"
               onClick={() => {
                 const targetId = menuSession.id;
                 setOpenMenu(null);
                 void handleCopySessionId(targetId);
               }}
-              className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs text-zinc-200 hover:bg-white/[0.08] hover:text-zinc-50 flex items-center gap-2 transition-colors"
+              className="gap-2 text-zinc-200 hover:text-zinc-50"
             >
-              <Copy className="w-3.5 h-3.5 shrink-0" />
+              <Copy className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
               <span>Copy ID</span>
-            </button>
+            </Button>
 
             <div className="my-1 border-t border-white/[0.07]" />
 
-            <button
-              type="button"
+            <Button
+
+              align="start"
+              variant="bare"
+              size="sm"
+              fullWidth
               role="menuitem"
               onClick={() => {
                 const targetId = menuSession.id;
                 setOpenMenu(null);
                 void onDeleteSession(targetId);
               }}
-              className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs text-rose-400 hover:bg-rose-500/15 hover:text-rose-300 flex items-center gap-2 transition-colors"
+              className="gap-2 text-rose-400 hover:bg-rose-500/15 hover:text-rose-300"
             >
-              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
               <span>Delete</span>
-            </button>
+            </Button>
           </div>,
           document.body,
         )}

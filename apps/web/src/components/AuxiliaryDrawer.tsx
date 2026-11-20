@@ -17,6 +17,8 @@ import { CodeWorkspace, type OpenTab } from "./CodeWorkspace";
 import { FileExplorer } from "./FileExplorer";
 import { TerminalDrawer } from "./TerminalDrawer";
 import type { NotifyFn } from "./ToastViewport";
+import { cn } from "../lib/cn";
+import { Button } from "./ui/Button";
 
 export type DrawerTab = "editor" | "terminal" | "changes";
 
@@ -24,6 +26,7 @@ interface AuxiliaryDrawerProps {
   sessionId: string;
   workDir: string;
   width: number;
+  visible?: boolean;
   requestedFile: { path: string; nonce: number } | null;
   onAttachContext: (ctx: AttachedContext) => void;
   onClose: () => void;
@@ -39,6 +42,7 @@ export function AuxiliaryDrawer({
   sessionId,
   workDir,
   width,
+  visible = true,
   requestedFile,
   onAttachContext,
   onClose,
@@ -321,76 +325,79 @@ export function AuxiliaryDrawer({
       className="w-full shrink-0 h-full bg-agy-sidebar flex flex-col min-w-0"
     >
       {/* Auxiliary Tabs Header */}
-      <div className="h-12 px-3 border-b border-white/[0.06] flex items-center justify-between gap-2 shrink-0 select-none bg-agy-sidebar pt-[env(safe-area-inset-top,0px)]">
-        <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-black/25 border border-white/[0.05]">
-          <button
-            type="button"
-            onClick={() => setActiveTab("editor")}
-            className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 transition-colors ${
-              activeTab === "editor"
-                ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <FileCode2 className="w-3.5 h-3.5" />
-            <span>Editor</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab("terminal")}
-            className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 transition-colors ${
-              activeTab === "terminal"
-                ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <TerminalIcon className="w-3.5 h-3.5" />
-            <span>Terminal</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab("changes")}
-            className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 transition-colors ${
-              activeTab === "changes"
-                ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
-                : "text-zinc-400 hover:text-zinc-200"
-            }`}
-          >
-            <GitBranch className="w-3.5 h-3.5" />
-            <span>Changes</span>
-            {gitEntries.length > 0 && (
-              <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-amber-500/20 text-amber-300">
-                {gitEntries.length}
-              </span>
-            )}
-          </button>
-        </div>
-
-        <div className="flex items-center gap-1">
-          {activeTab === "editor" && (
+      <div className="shrink-0 border-b border-white/[0.06] select-none bg-agy-sidebar pt-[env(safe-area-inset-top,0px)]">
+        <div className="min-h-14 sm:min-h-0 sm:h-12 px-2.5 sm:px-3 py-1.5 sm:py-0 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-black/25 border border-white/[0.05] overflow-x-auto scrollbar-none min-w-0">
             <button
               type="button"
-              onClick={() => setShowTree((v) => !v)}
-              title="Toggle File Tree"
-              className={`p-1.5 rounded-lg border text-xs transition-colors ${
-                showTree
-                  ? "bg-agy-elevated border-white/[0.1] text-zinc-100"
-                  : "bg-transparent border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
+              onClick={() => setActiveTab("editor")}
+              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-md text-xs flex items-center gap-1.5 transition-colors ${
+                activeTab === "editor"
+                  ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
+                  : "text-zinc-400 hover:text-zinc-200"
               }`}
             >
-              <FolderTree className="w-3.5 h-3.5" />
+              <FileCode2 className="w-3.5 h-3.5" />
+              <span>Editor</span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={onClose}
-            title="Close Workspace Drawer"
-            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("terminal")}
+              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-md text-xs flex items-center gap-1.5 transition-colors ${
+                activeTab === "terminal"
+                  ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <TerminalIcon className="w-3.5 h-3.5" />
+              <span>Terminal</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("changes")}
+              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-md text-xs flex items-center gap-1.5 transition-colors ${
+                activeTab === "changes"
+                  ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <GitBranch className="w-3.5 h-3.5" />
+              <span>Changes</span>
+              {gitEntries.length > 0 && (
+                <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-amber-500/20 text-amber-300">
+                  {gitEntries.length}
+                </span>
+              )}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            {activeTab === "editor" && (
+              <Button
+                variant="bare"
+                size="icon-md"
+                onClick={() => setShowTree((v) => !v)}
+                title="Toggle File Tree"
+                className={cn(
+                  "border transition-colors",
+                  showTree
+                    ? "border-white/[0.1] bg-agy-elevated text-zinc-100"
+                    : "border-transparent bg-transparent text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200",
+                )}
+              >
+                <FolderTree className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
+              </Button>
+            )}
+            <Button
+              size="icon-md"
+              onClick={onClose}
+              title="Close Workspace Drawer"
+            >
+              <X className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -442,7 +449,7 @@ export function AuxiliaryDrawer({
         <TerminalDrawer
           sessionId={sessionId}
           workspaceRoot={workDir}
-          visible={activeTab === "terminal"}
+          visible={visible && activeTab === "terminal"}
         />
       </div>
 
@@ -456,13 +463,9 @@ export function AuxiliaryDrawer({
           <span className="font-mono">
             {gitBranch ? `Branch: ${gitBranch}` : "Not a git repository"}
           </span>
-          <button
-            type="button"
-            onClick={() => void refreshWorkspace()}
-            className="text-[11px] px-2.5 py-1 rounded-lg bg-agy-surface border border-white/[0.08] hover:bg-agy-elevated text-zinc-300 transition-colors"
-          >
+          <Button variant="secondary" size="sm" onClick={() => void refreshWorkspace()}>
             Refresh
-          </button>
+          </Button>
         </div>
 
         {gitEntries.length === 0 ? (
@@ -472,17 +475,20 @@ export function AuxiliaryDrawer({
         ) : (
           <div className="space-y-1">
             {gitEntries.map((entry) => (
-              <button
+              <Button
+                align="between"
                 key={`${entry.path}-${entry.status}`}
-                type="button"
+                variant="bare"
+                size="md"
+                fullWidth
                 onClick={() => void handleOpenFile(entry.path, true)}
-                className="w-full px-3 py-2 rounded-xl bg-agy-surface/80 hover:bg-agy-elevated border border-white/[0.07] flex items-center justify-between gap-2 text-xs font-mono text-left transition-colors"
+                className="gap-2 border border-white/[0.07] bg-agy-surface/80 font-mono text-left transition-colors hover:bg-agy-elevated"
               >
                 <span className="truncate text-zinc-200">{entry.path}</span>
                 <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-300 shrink-0">
                   {entry.status}
                 </span>
-              </button>
+              </Button>
             ))}
           </div>
         )}
