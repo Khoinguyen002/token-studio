@@ -149,6 +149,9 @@ export function AuxiliaryDrawer({
   const handleOpenFile = useCallback(
     async (relPath: string, withDiff = false) => {
       setActiveTab("editor");
+      if (window.innerWidth < 768) {
+        setShowTree(false);
+      }
       const existing = tabs.find((t) => t.path === relPath);
       if (existing) {
         updateWorkDirCache((c) => ({ ...c, activePath: relPath }));
@@ -315,11 +318,10 @@ export function AuxiliaryDrawer({
   return (
     <aside
       ref={containerRef}
-      style={{ width: `${width}px` }}
-      className="shrink-0 h-full bg-agy-sidebar flex flex-col min-w-0"
+      className="w-full shrink-0 h-full bg-agy-sidebar flex flex-col min-w-0"
     >
       {/* Auxiliary Tabs Header */}
-      <div className="h-12 px-3 border-b border-white/[0.06] flex items-center justify-between gap-2 shrink-0 select-none bg-agy-sidebar">
+      <div className="h-12 px-3 border-b border-white/[0.06] flex items-center justify-between gap-2 shrink-0 select-none bg-agy-sidebar pt-[env(safe-area-inset-top,0px)]">
         <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-black/25 border border-white/[0.05]">
           <button
             type="button"
@@ -395,7 +397,7 @@ export function AuxiliaryDrawer({
       {/* Body: Editor */}
       <div className={`flex-1 min-h-0 flex ${activeTab === "editor" ? "" : "hidden"}`}>
         {showTree && (
-          <div className="w-48 shrink-0 min-h-0">
+          <div className="w-full md:w-48 shrink-0 min-h-0 border-r border-white/[0.06]">
             <FileExplorer
               tree={tree}
               activePath={activePath}
@@ -406,7 +408,7 @@ export function AuxiliaryDrawer({
             />
           </div>
         )}
-        <div className="flex-1 min-w-0 min-h-0">
+        <div className={`flex-1 min-w-0 min-h-0 ${showTree ? "hidden md:block" : "block"}`}>
           <CodeWorkspace
             workDir={workDir}
             renderSideBySide={drawerWidth >= 720 && !showTree}

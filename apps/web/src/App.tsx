@@ -48,6 +48,10 @@ export function App() {
   const [rightWidth, setRightWidth] = useState(() =>
     readStoredWidth("token_studio_right_width", DEFAULT_RIGHT_WIDTH, MIN_RIGHT_WIDTH, 960),
   );
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth < 768 : false,
+  );
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [showDrawer, setShowDrawer] = useState(false);
   const [drawerMounted, setDrawerMounted] = useState(false);
   const [drawerOpenVisual, setDrawerOpenVisual] = useState(false);
@@ -135,6 +139,16 @@ export function App() {
       setNightDiscountActive(isNightDiscountActive());
     }, 60_000);
     return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    const onResize = () => {
+      const mobile = window.innerWidth < 768;
+      setIsMobile(mobile);
+      if (!mobile) setMobileSidebarOpen(false);
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
   }, []);
 
   useEffect(() => {
@@ -266,11 +280,21 @@ export function App() {
   }, [canShowDrawer]);
 
   return (
-    <div className="h-screen w-screen flex bg-agy-canvas text-zinc-100 overflow-hidden">
+    <div className="h-screen h-[100dvh] w-screen flex bg-agy-canvas text-zinc-100 overflow-hidden relative">
+      {mobileSidebarOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs md:hidden"
+          onClick={() => setMobileSidebarOpen(false)}
+        />
+      )}
+
       <StudioSidebar
         collapsed={sidebarCollapsed}
         width={leftWidth}
         isResizing={isResizingLeft}
+        isMobile={isMobile}
+        mobileOpen={mobileSidebarOpen}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
         onToggleCollapsed={() => setSidebarCollapsed((v) => !v)}
         health={health}
         wsConnected={studio.wsConnected}
@@ -356,7 +380,7 @@ export function App() {
         onToast={showToast}
       />
 
-      {!sidebarCollapsed && (
+      {!sidebarCollapsed && !isMobile && (
         <ResizeHandle
           ariaLabel="Resize left sidebar"
           onResize={handleResizeLeft}
@@ -446,6 +470,7 @@ export function App() {
           setLogsTarget({ tab: "trace", turnId });
           setLogsOpen(true);
         }}
+        onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
         onNotify={showToast}
       />
 
@@ -454,7 +479,7 @@ export function App() {
         activeSession.id !== DRAFT_SESSION_ID &&
         activeSession.workDirExists && (
         <>
-          {drawerOpenVisual && (
+          {drawerOpenVisual && !isMobile && (
             <ResizeHandle
               ariaLabel="Resize workspace drawer"
               onResize={handleResizeRight}
@@ -470,11 +495,17 @@ export function App() {
             />
           )}
           <div
-            style={{ width: drawerOpenVisual ? `${rightWidth}px` : "0px" }}
-            className={`shrink-0 h-full overflow-hidden border-l border-white/[0.06] ${
+            style={{
+              width: isMobile
+                ? (drawerOpenVisual ? "100%" : "0px")
+                : (drawerOpenVisual ? `${rightWidth}px` : "0px"),
+            }}
+            className={`fixed inset-0 z-40 md:relative md:inset-auto md:z-auto shrink-0 h-full overflow-hidden border-l border-white/[0.06] bg-agy-sidebar ${
               isResizingRight
                 ? "transition-none"
-                : "transition-[width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
+                : "transition-[width,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
+            } ${
+              isMobile && !drawerOpenVisual ? "pointer-events-none translate-x-full" : "translate-x-0"
             }`}
           >
             <div

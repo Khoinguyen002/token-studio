@@ -37,6 +37,9 @@ interface StudioSidebarProps {
   collapsed: boolean;
   width: number;
   isResizing?: boolean;
+  isMobile?: boolean;
+  mobileOpen?: boolean;
+  onCloseMobile?: () => void;
   onToggleCollapsed: () => void;
   health: HealthResponse | null;
   wsConnected: boolean;
@@ -136,6 +139,9 @@ export function StudioSidebar({
   collapsed,
   width,
   isResizing = false,
+  isMobile = false,
+  mobileOpen = false,
+  onCloseMobile,
   onToggleCollapsed,
   health,
   wsConnected,
@@ -166,6 +172,36 @@ export function StudioSidebar({
   const [openMenu, setOpenMenu] = useState<SessionMenuState | null>(null);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+
+  const handleCreateConversation = async () => {
+    onCloseMobile?.();
+    await onCreateConversation();
+  };
+
+  const handleCreateProjectChat = async (projectId: string) => {
+    onCloseMobile?.();
+    await onCreateProjectChat(projectId);
+  };
+
+  const handleOpenAddProject = () => {
+    onCloseMobile?.();
+    onOpenAddProject();
+  };
+
+  const handleOpenSettings = () => {
+    onCloseMobile?.();
+    onOpenSettings();
+  };
+
+  const handleOpenProjectSettings = (projectId: string) => {
+    onCloseMobile?.();
+    onOpenProjectSettings(projectId);
+  };
+
+  const handleOpenLogs = () => {
+    onCloseMobile?.();
+    onOpenLogs();
+  };
 
   const menuSession = useMemo(
     () => (openMenu ? (sessions.find((s) => s.id === openMenu.sessionId) ?? null) : null),
@@ -332,11 +368,15 @@ export function StudioSidebar({
         key={rowKey}
         role="button"
         tabIndex={0}
-        onClick={() => onSelectSession(s.id)}
+        onClick={() => {
+          onSelectSession(s.id);
+          onCloseMobile?.();
+        }}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             onSelectSession(s.id);
+            onCloseMobile?.();
           }
         }}
         className={`group relative px-2.5 rounded-lg cursor-pointer flex items-center gap-2 transition-colors duration-150 ${
@@ -408,10 +448,10 @@ export function StudioSidebar({
               triggerEl,
             });
           }}
-          className={`absolute right-1.5 top-1/2 -translate-y-1/2 p-1 rounded-md border shadow-sm transition-all duration-150 ${
+          className={`absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 sm:p-1 rounded-md border shadow-sm transition-all duration-150 ${
             isMenuOpen
               ? "opacity-100 pointer-events-auto bg-agy-elevated border-white/[0.14] text-zinc-100"
-              : "opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto bg-agy-elevated/95 backdrop-blur-xs border-white/[0.06] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.1]"
+              : "opacity-80 sm:opacity-0 pointer-events-auto sm:pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto bg-agy-elevated/95 backdrop-blur-xs border-white/[0.06] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.1]"
           }`}
         >
           <MoreVertical className="w-3.5 h-3.5" />
@@ -422,17 +462,19 @@ export function StudioSidebar({
 
   return (
     <aside
-      style={{ width: `${collapsed ? 54 : width}px` }}
-      className={`relative shrink-0 h-full bg-agy-sidebar border-r border-white/[0.06] overflow-hidden select-none ${
+      style={{ width: isMobile ? "min(320px, 86vw)" : `${collapsed ? 54 : width}px` }}
+      className={`fixed inset-y-0 left-0 z-50 md:relative md:inset-auto md:z-auto shrink-0 h-full bg-agy-sidebar border-r border-white/[0.06] overflow-hidden select-none shadow-2xl md:shadow-none transition-transform duration-200 ease-out md:transition-[width] pt-[env(safe-area-inset-top,0px)] pb-[env(safe-area-inset-bottom,0px)] ${
+        mobileOpen ? "translate-x-0" : "-translate-x-full md:translate-x-0"
+      } ${
         isResizing
-          ? "transition-none"
-          : "transition-[width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
+          ? "md:transition-none"
+          : "md:transition-[width] md:duration-200 md:ease-[cubic-bezier(0.22,1,0.36,1)]"
       }`}
     >
       {/* Collapsed Icon Rail */}
       <div
-        aria-hidden={!collapsed}
-        className={`absolute inset-y-0 left-0 w-[54px] flex flex-col items-center py-3 gap-2 transition-opacity duration-150 ${
+        aria-hidden={!collapsed || isMobile}
+        className={`hidden md:flex absolute inset-y-0 left-0 w-[54px] flex-col items-center py-3 gap-2 transition-opacity duration-150 ${
           collapsed
             ? "opacity-100 pointer-events-auto delay-75"
             : "opacity-0 pointer-events-none"
@@ -452,7 +494,7 @@ export function StudioSidebar({
         <button
           type="button"
           tabIndex={collapsed ? 0 : -1}
-          onClick={() => void onCreateConversation()}
+          onClick={() => void handleCreateConversation()}
           title="New Conversation"
           aria-label="New Conversation"
           className="p-2 rounded-lg bg-agy-surface text-zinc-200 border border-white/[0.08] hover:bg-agy-elevated transition-colors"
@@ -463,7 +505,7 @@ export function StudioSidebar({
         <button
           type="button"
           tabIndex={collapsed ? 0 : -1}
-          onClick={onOpenAddProject}
+          onClick={handleOpenAddProject}
           title="Add Project"
           aria-label="Add Project"
           className="p-2 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
@@ -496,7 +538,7 @@ export function StudioSidebar({
           <button
             type="button"
             tabIndex={collapsed ? 0 : -1}
-            onClick={onOpenLogs}
+            onClick={handleOpenLogs}
             title="Logs & LLM Wire Inspector"
             aria-label="Logs & LLM Wire Inspector"
             className="p-2 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
@@ -506,7 +548,7 @@ export function StudioSidebar({
           <button
             type="button"
             tabIndex={collapsed ? 0 : -1}
-            onClick={onOpenSettings}
+            onClick={handleOpenSettings}
             title="Settings"
             aria-label="Settings"
             className="relative p-2 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
@@ -521,10 +563,10 @@ export function StudioSidebar({
 
       {/* Expanded Sidebar Content */}
       <div
-        aria-hidden={collapsed}
-        style={{ width: `${width}px` }}
+        aria-hidden={collapsed && !isMobile}
+        style={{ width: isMobile ? "100%" : `${width}px` }}
         className={`h-full flex flex-col transition-opacity duration-150 ${
-          collapsed
+          collapsed && !isMobile
             ? "opacity-0 pointer-events-none"
             : "opacity-100 pointer-events-auto delay-75"
         }`}
@@ -543,22 +585,35 @@ export function StudioSidebar({
             />
           )}
         </div>
-        <button
-          type="button"
-          onClick={onToggleCollapsed}
-          title="Collapse Sidebar"
-          aria-label="Collapse Sidebar"
-          className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06] transition-colors"
-        >
-          <PanelLeftClose className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          {onCloseMobile && (
+            <button
+              type="button"
+              onClick={onCloseMobile}
+              title="Close Sidebar"
+              aria-label="Close Sidebar"
+              className="md:hidden p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onToggleCollapsed}
+            title="Collapse Sidebar"
+            aria-label="Collapse Sidebar"
+            className="hidden md:block p-1.5 rounded-lg text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06] transition-colors"
+          >
+            <PanelLeftClose className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* Primary Action */}
       <div className="px-3 pb-3 shrink-0">
         <button
           type="button"
-          onClick={() => void onCreateConversation()}
+          onClick={() => void handleCreateConversation()}
           className="w-full py-2 px-3 rounded-xl bg-agy-surface hover:bg-agy-elevated border border-white/[0.08] text-[12.5px] md:text-[13.5px] font-medium text-zinc-100 flex items-center gap-2 transition-colors duration-150"
         >
           <SquarePen className="w-3.5 h-3.5 text-zinc-300" />
@@ -701,16 +756,16 @@ export function StudioSidebar({
                           {activeInProj}
                         </span>
                       )}
-                      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                      <div className="flex items-center gap-0.5 opacity-80 sm:opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
                         <button
                           type="button"
                           title={`New chat in ${proj.name}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
-                            void onCreateProjectChat(proj.id);
+                            void handleCreateProjectChat(proj.id);
                           }}
-                          className="p-0.5 rounded-md hover:bg-white/[0.08] text-zinc-400 hover:text-zinc-100"
+                          className="p-1 sm:p-0.5 rounded-md hover:bg-white/[0.08] text-zinc-400 hover:text-zinc-100"
                         >
                           <Plus className="w-3.5 h-3.5" />
                         </button>
@@ -719,9 +774,9 @@ export function StudioSidebar({
                           title={`Project settings for ${proj.name}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            onOpenProjectSettings(proj.id);
+                            handleOpenProjectSettings(proj.id);
                           }}
-                          className="p-0.5 rounded-md hover:bg-white/[0.08] text-zinc-400 hover:text-zinc-100"
+                          className="p-1 sm:p-0.5 rounded-md hover:bg-white/[0.08] text-zinc-400 hover:text-zinc-100"
                         >
                           <Settings className="w-3 h-3" />
                         </button>
@@ -732,7 +787,7 @@ export function StudioSidebar({
                             e.stopPropagation();
                             void onRemoveProject(proj.id);
                           }}
-                          className="p-0.5 rounded-md hover:bg-rose-500/20 text-zinc-500 hover:text-rose-300"
+                          className="p-1 sm:p-0.5 rounded-md hover:bg-rose-500/20 text-zinc-500 hover:text-rose-300"
                         >
                           <Trash2 className="w-3 h-3" />
                         </button>
@@ -744,7 +799,7 @@ export function StudioSidebar({
                         {projSessions.length === 0 ? (
                           <button
                             type="button"
-                            onClick={() => void onCreateProjectChat(proj.id)}
+                            onClick={() => void handleCreateProjectChat(proj.id)}
                             className="w-full text-left px-2 py-1 text-[11.5px] text-zinc-500 hover:text-zinc-200 rounded-md hover:bg-white/[0.04] transition-colors"
                           >
                             + New chat
@@ -786,7 +841,7 @@ export function StudioSidebar({
 
         <button
           type="button"
-          onClick={onOpenLogs}
+          onClick={handleOpenLogs}
           title="Open System Logs & LLM Wire Request Inspector"
           className="w-full px-2.5 py-1.5 rounded-lg hover:bg-white/[0.05] text-zinc-400 hover:text-zinc-100 text-xs flex items-center gap-2 transition-colors"
         >
@@ -796,7 +851,7 @@ export function StudioSidebar({
 
         <button
           type="button"
-          onClick={onOpenSettings}
+          onClick={handleOpenSettings}
           className="w-full px-2.5 py-1.5 rounded-lg hover:bg-white/[0.05] text-zinc-400 hover:text-zinc-100 text-xs flex items-center justify-between gap-2 transition-colors"
         >
           <span className="flex items-center gap-2 min-w-0">

@@ -177,7 +177,7 @@ export function ToastViewport({ toasts, onDismiss }: ToastViewportProps) {
     <div
       aria-live="polite"
       aria-atomic="false"
-      className="fixed top-4 right-4 z-[70] flex flex-col gap-2.5 w-[min(390px,calc(100vw-2rem))] pointer-events-none"
+      className="fixed top-4 right-4 z-[70] flex flex-col gap-2.5 max-sm:left-4 max-sm:right-4 w-auto sm:w-[min(390px,calc(100vw-2rem))] pointer-events-none pt-[env(safe-area-inset-top,0px)]"
     >
       {toasts.map((toast) => (
         <ToastCard key={toast.id} toast={toast} onDismiss={onDismiss} />

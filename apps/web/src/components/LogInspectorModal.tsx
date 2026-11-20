@@ -578,17 +578,17 @@ export function LogInspectorModal({
       open={open}
       onClose={onClose}
       ariaLabel="Observability & LLM Wire Inspector"
-      panelClassName="w-full max-w-6xl h-[86vh] bg-agy-canvas border border-white/[0.09] rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+      panelClassName="w-full max-w-6xl h-[94dvh] sm:h-[86vh] bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
     >
         {/* Header */}
-        <div className="h-12 px-4 border-b border-white/[0.08] flex items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-              <ScrollText className="w-4 h-4 text-amber-400" />
-              <span>Observability & LLM Wire Inspector</span>
+        <div className="h-12 px-3 sm:px-4 border-b border-white/[0.08] flex items-center justify-between gap-2 sm:gap-3 shrink-0 overflow-x-auto scrollbar-none">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100 shrink-0">
+              <ScrollText className="w-4 h-4 text-amber-400 shrink-0" />
+              <span className="truncate max-w-[130px] xs:max-w-[200px] sm:max-w-none">Observability & LLM Wire Inspector</span>
             </div>
 
-            <div className="flex items-center gap-1 bg-agy-surface p-0.5 rounded-lg border border-white/[0.08]">
+            <div className="flex items-center gap-1 bg-agy-surface p-0.5 rounded-lg border border-white/[0.08] shrink-0">
               <button
                 type="button"
                 onClick={() => setTab("llm")}
@@ -704,7 +704,7 @@ export function LogInspectorModal({
         {tab === "llm" && (
           <div className="flex-1 min-h-0 flex overflow-hidden">
             {/* Left list */}
-            <div className="w-80 shrink-0 border-r border-white/[0.08] overflow-y-auto divide-y divide-white/[0.06]">
+            <div className={`w-full md:w-80 shrink-0 border-r border-white/[0.08] overflow-y-auto divide-y divide-white/[0.06] ${selectedLlmId ? "hidden md:block" : "block"}`}>
               {llmList.length === 0 ? (
                 <div className="p-6 text-center text-xs text-zinc-500 space-y-2.5">
                   <div>
@@ -760,7 +760,7 @@ export function LogInspectorModal({
             </div>
 
             {/* Right detail */}
-            <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+            <div className={`flex-1 min-w-0 flex flex-col overflow-hidden ${selectedLlmId ? "flex" : "hidden md:flex"}`}>
               {!selectedLlmId ? (
                 <div className="flex-1 flex items-center justify-center text-xs text-zinc-500">
                   Chọn một LLM request bên trái để xem chi tiết.
@@ -776,8 +776,15 @@ export function LogInspectorModal({
                 </div>
               ) : (
                 <>
-                  <div className="px-4 py-2 border-b border-white/[0.08] flex items-center justify-between gap-2 bg-agy-sidebar/70 shrink-0">
-                    <div className="flex items-center gap-1">
+                  <div className="px-3 sm:px-4 py-2 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 bg-agy-sidebar/70 shrink-0">
+                    <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedLlmId(null)}
+                        className="md:hidden px-2 py-1 rounded bg-white/[0.07] text-zinc-300 hover:text-white text-xs flex items-center gap-1 shrink-0"
+                      >
+                        ← Back
+                      </button>
                       {(["summary", "input", "output", "raw"] as DetailSubTab[]).map((st) => {
                         const toolsN = selectedDetail.tools?.length ?? 0;
                         const msgsN = selectedDetail.messages?.length ?? 0;

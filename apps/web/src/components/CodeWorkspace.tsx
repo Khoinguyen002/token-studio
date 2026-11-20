@@ -140,7 +140,7 @@ export function CodeWorkspace({
     <div className="h-full flex flex-col bg-agy-canvas min-w-0">
       {/* Tabs + Actions */}
       <div className="h-9 border-b border-white/[0.06] flex items-center justify-between bg-agy-sidebar shrink-0">
-        <div className="flex items-center overflow-x-auto min-w-0">
+        <div className="flex items-center overflow-x-auto min-w-0 scrollbar-none">
           {tabs.map((tab) => {
             const tabDirty = tab.content !== tab.savedContent;
             const active = tab.path === activePath;
@@ -155,7 +155,7 @@ export function CodeWorkspace({
                     : "bg-agy-sidebar text-zinc-400 hover:bg-white/[0.03] hover:text-zinc-200"
                 }`}
               >
-                <span className="truncate max-w-44" title={tab.path}>
+                <span className="truncate max-w-28 xs:max-w-36 sm:max-w-44" title={tab.path}>
                   {name}
                 </span>
                 {tabDirty && <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />}
@@ -165,7 +165,7 @@ export function CodeWorkspace({
                     e.stopPropagation();
                     onCloseTab(tab.path);
                   }}
-                  className="opacity-60 group-hover:opacity-100 hover:text-zinc-100"
+                  className="opacity-60 group-hover:opacity-100 hover:text-zinc-100 p-0.5"
                 >
                   <X className="w-3 h-3" />
                 </button>
@@ -183,7 +183,7 @@ export function CodeWorkspace({
               className="flex items-center gap-1 text-[11px] px-2 py-1 rounded-md bg-amber-500/12 text-amber-300 border border-amber-400/25 hover:bg-amber-500/20 transition-colors"
             >
               <Paperclip className="w-3 h-3" />
-              <span>Attach</span>
+              <span className="hidden sm:inline">Attach</span>
             </button>
             <button
               type="button"
@@ -196,7 +196,7 @@ export function CodeWorkspace({
               }`}
             >
               <Columns2 className="w-3 h-3" />
-              <span>Diff</span>
+              <span className="hidden sm:inline">Diff</span>
             </button>
             <button
               type="button"
@@ -210,7 +210,7 @@ export function CodeWorkspace({
               }`}
             >
               <Save className="w-3 h-3" />
-              <span>Save</span>
+              <span className="hidden sm:inline">Save</span>
             </button>
           </div>
         )}

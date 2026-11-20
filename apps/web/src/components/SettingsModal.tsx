@@ -311,10 +311,10 @@ export function SettingsModal({
       open={open}
       onClose={onClose}
       ariaLabel="Token Studio Settings"
-      panelClassName="w-full max-w-3xl h-[min(660px,86vh)] bg-agy-canvas border border-white/[0.09] rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+      panelClassName="w-full max-w-3xl h-[min(660px,94dvh)] sm:h-[min(660px,86vh)] bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
     >
       {/* Header + Tabs */}
-      <div className="px-5 pt-3.5 pb-3 border-b border-white/[0.06] space-y-3 shrink-0">
+      <div className="px-4 sm:px-5 pt-3.5 pb-3 border-b border-white/[0.06] space-y-3 shrink-0">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
             <SlidersHorizontal className="w-4 h-4 text-amber-400" />
@@ -333,7 +333,7 @@ export function SettingsModal({
         <div
           role="tablist"
           aria-label="Settings sections"
-          className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-agy-sidebar border border-white/[0.06]"
+          className="flex items-center gap-1 p-1 rounded-xl bg-agy-sidebar border border-white/[0.06] overflow-x-auto scrollbar-none shrink-0"
         >
           {tabs.map((t) => {
             const Icon = t.icon;
@@ -365,7 +365,7 @@ export function SettingsModal({
       </div>
 
       {/* Tab Body */}
-      <div className="flex-1 min-h-0 overflow-y-auto p-5">
+      <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5">
         {/* TAB 1: GLOBAL */}
         {activeTab === "global" && (
           <div className="space-y-5">

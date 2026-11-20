@@ -29,6 +29,7 @@ import {
   Loader2,
   Lock,
   MessageSquare,
+  PanelLeft,
   PanelRight,
   Paperclip,
   Plus,
@@ -90,6 +91,7 @@ interface ChatCanvasProps {
   onOpenSettings: () => void;
   turnLlmCounts: Record<string, number>;
   onInspectTurn: (turnId: string) => void;
+  onOpenMobileSidebar?: () => void;
   onNotify: NotifyFn;
 }
 
@@ -367,7 +369,7 @@ const TurnItem = memo(function TurnItem({
     <div className="space-y-3">
       {/* User Prompt — AGY Studio quiet elevated neutral bubble */}
       <div className="flex justify-end">
-        <div className="max-w-[82%] rounded-[18px] rounded-br-md bg-agy-surface border border-white/[0.075] px-3.5 py-2 text-[13.5px] md:text-[14px] text-zinc-100 space-y-2 shadow-[0_2px_12px_rgba(0,0,0,0.18)]">
+        <div className="max-w-[92%] sm:max-w-[82%] rounded-[18px] rounded-br-md bg-agy-surface border border-white/[0.075] px-3.5 py-2 text-[13.5px] md:text-[14px] text-zinc-100 space-y-2 shadow-[0_2px_12px_rgba(0,0,0,0.18)]">
           {uploadedImages.length > 0 && (
             <div className="flex flex-wrap gap-2">
               {uploadedImages.map((img, idx) => {
@@ -536,14 +538,14 @@ const TurnItem = memo(function TurnItem({
                                   onOpenFile(relFile);
                                 }}
                                 title="Open file in Workspace Drawer"
-                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white/[0.05] hover:bg-amber-500/15 font-mono text-[11px] text-zinc-300 hover:text-amber-200 truncate max-w-xs transition-colors"
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white/[0.05] hover:bg-amber-500/15 font-mono text-[11px] text-zinc-300 hover:text-amber-200 truncate max-w-[120px] xs:max-w-[180px] sm:max-w-xs transition-colors"
                               >
                                 <FileCode2 className="w-3 h-3 shrink-0" />
                                 <span className="truncate">{relFile}</span>
                               </button>
                             )}
                             {hint && (
-                              <span className="font-mono text-[11.5px] text-zinc-500 truncate max-w-lg">
+                              <span className="font-mono text-[11.5px] text-zinc-500 truncate max-w-[100px] xs:max-w-[160px] sm:max-w-xs md:max-w-lg">
                                 {hint}
                               </span>
                             )}
@@ -914,7 +916,7 @@ const ChatComposer = memo(function ChatComposer({
   const canSwitchProject = session.turnCount === 0 && !isRunning;
 
   return (
-    <div className="px-4 pb-4 pt-2 shrink-0 bg-gradient-to-t from-agy-canvas via-agy-canvas/95 to-transparent">
+    <div className="px-2 sm:px-4 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-4 pt-2 shrink-0 bg-gradient-to-t from-agy-canvas via-agy-canvas/95 to-transparent">
       <div className="max-w-3xl mx-auto">
         {/* AGY Studio Floating Composer — outer shell with project picker + inner composer card */}
         <div
@@ -941,7 +943,7 @@ const ChatComposer = memo(function ChatComposer({
                   ) : (
                     <MessageSquare className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                   )}
-                  <span className="truncate max-w-52 font-medium">
+                  <span className="truncate max-w-40 xs:max-w-52 font-medium">
                     {session.kind === "project" ? (session.projectName ?? "Project") : "Conversation"}
                   </span>
                   <ChevronDown
@@ -952,7 +954,7 @@ const ChatComposer = memo(function ChatComposer({
                 </button>
 
                 {openMenu === "project" && (
-                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-60 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.6)] p-1 z-40">
+                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-[calc(100vw-32px)] sm:w-60 max-w-sm rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.6)] p-1 z-40">
                     <div className="max-h-60 overflow-y-auto space-y-0.5">
                       <button
                         type="button"
@@ -1141,7 +1143,7 @@ const ChatComposer = memo(function ChatComposer({
                   ? `Ask anything in ${session.projectName ?? "project"}... (Cmd+V dán ảnh/file)`
                   : "Ask anything... (Cmd+V dán ảnh/file)"
             }
-            className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14px] md:text-[15px] text-zinc-100 placeholder:text-zinc-500 outline-none focus:outline-none leading-relaxed max-h-[200px] overflow-y-auto"
+            className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-base md:text-[15px] text-zinc-100 placeholder:text-zinc-500 outline-none focus:outline-none leading-relaxed min-h-[44px] max-h-[200px] overflow-y-auto"
           />
 
           <div className="px-2.5 pb-2.5 pt-1 flex items-center justify-between gap-2">
@@ -1168,7 +1170,7 @@ const ChatComposer = memo(function ChatComposer({
                       : "text-zinc-300 hover:text-zinc-100 hover:bg-white/[0.06]"
                   }`}
                 >
-                  <span className="truncate max-w-44">{activeModelLabel}</span>
+                  <span className="truncate max-w-28 xs:max-w-36 sm:max-w-44">{activeModelLabel}</span>
                   {nightDiscountActive && activeModelMeta?.nightDiscountPercent && (
                     <span className="text-[10px] font-mono text-amber-300/90">
                       -{activeModelMeta.nightDiscountPercent}%
@@ -1182,7 +1184,7 @@ const ChatComposer = memo(function ChatComposer({
                 </button>
 
                 {openMenu === "model" && (
-                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-64 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40">
+                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-[calc(100vw-32px)] sm:w-64 max-w-sm rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40">
                     <div className="max-h-64 overflow-y-auto space-y-0.5">
                       {!models.some((m) => m.id === model) && model && (
                         <button
@@ -1253,7 +1255,7 @@ const ChatComposer = memo(function ChatComposer({
                   }`}
                 >
                   <ActiveModeIcon className={`w-3.5 h-3.5 ${activeModeMeta.tone}`} />
-                  <span>{activeModeMeta.label}</span>
+                  <span className="hidden xs:inline">{activeModeMeta.label}</span>
                   <ChevronDown
                     className={`w-3.5 h-3.5 text-zinc-500 transition-transform duration-150 ${
                       openMenu === "mode" ? "rotate-180 text-zinc-300" : ""
@@ -1262,7 +1264,7 @@ const ChatComposer = memo(function ChatComposer({
                 </button>
 
                 {openMenu === "mode" && (
-                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-64 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-0.5">
+                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-[calc(100vw-32px)] sm:w-64 max-w-sm rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-0.5">
                     {SANDBOX_MODES.map((item) => {
                       const Icon = item.icon;
                       const selected = item.id === normalizedMode;
@@ -1363,6 +1365,7 @@ export function ChatCanvas({
   onOpenSettings,
   turnLlmCounts,
   onInspectTurn,
+  onOpenMobileSidebar,
   onNotify,
 }: ChatCanvasProps) {
   const [editingTitle, setEditingTitle] = useState(false);
@@ -1404,6 +1407,18 @@ export function ChatCanvas({
   if (!session) {
     return (
       <main className="flex-1 min-w-0 h-full flex flex-col items-center justify-center bg-agy-canvas p-6 text-center relative overflow-hidden">
+        {onOpenMobileSidebar && (
+          <div className="absolute top-3 left-3 md:hidden z-20">
+            <button
+              type="button"
+              onClick={onOpenMobileSidebar}
+              className="p-2 rounded-xl bg-agy-surface border border-white/[0.08] text-zinc-300 hover:text-white flex items-center gap-1.5 text-xs shadow-sm"
+            >
+              <PanelLeft className="w-4 h-4" />
+              <span>Menu</span>
+            </button>
+          </div>
+        )}
         <div
           aria-hidden="true"
           className="pointer-events-none absolute w-[520px] h-[520px] rounded-full bg-amber-500/[0.05] blur-3xl"
@@ -1481,13 +1496,28 @@ export function ChatCanvas({
   return (
     <main className="flex-1 min-w-0 h-full flex flex-col bg-agy-canvas">
       {/* Minimal Frosted Header */}
-      <header className="h-12 px-4 border-b border-white/[0.06] flex items-center justify-between gap-3 shrink-0 bg-agy-canvas/90 backdrop-blur-md">
-        <div className="flex items-center gap-2 min-w-0">
+      <header className="h-12 px-3 sm:px-4 border-b border-white/[0.06] flex items-center justify-between gap-2 sm:gap-3 shrink-0 bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+          {onOpenMobileSidebar && (
+            <button
+              type="button"
+              onClick={onOpenMobileSidebar}
+              title="Open sidebar"
+              aria-label="Open sidebar"
+              className="md:hidden p-1.5 -ml-1 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors relative shrink-0"
+            >
+              <PanelLeft className="w-4 h-4" />
+              {Object.keys(runningMap).length > 0 && (
+                <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+              )}
+            </button>
+          )}
+
           {session.kind === "project" && (
             <>
               <span
                 title={session.workDir}
-                className="text-[13px] md:text-[14px] text-zinc-400 shrink-0 truncate max-w-44"
+                className="text-[13px] md:text-[14px] text-zinc-400 shrink-0 truncate max-w-24 xs:max-w-36 sm:max-w-44"
               >
                 {session.projectName ?? "Project"}
               </span>
@@ -1505,7 +1535,7 @@ export function ChatCanvas({
                 if (e.key === "Enter") void commitTitle();
                 if (e.key === "Escape") setEditingTitle(false);
               }}
-              className="bg-agy-surface border border-amber-200/40 rounded-lg px-2.5 py-0.5 text-[13.5px] md:text-[15px] font-medium text-zinc-100 focus:outline-none w-64"
+              className="bg-agy-surface border border-amber-200/40 rounded-lg px-2.5 py-0.5 text-[13.5px] md:text-[15px] font-medium text-zinc-100 focus:outline-none w-36 xs:w-48 sm:w-64"
             />
           ) : (
             <button
@@ -1515,7 +1545,7 @@ export function ChatCanvas({
                 setEditingTitle(true);
               }}
               title="Click to rename session"
-              className="text-[13.5px] md:text-[15px] font-semibold text-zinc-100 hover:text-white truncate max-w-xs text-left transition-colors"
+              className="text-[13.5px] md:text-[15px] font-semibold text-zinc-100 hover:text-white truncate max-w-[110px] xs:max-w-[160px] sm:max-w-xs text-left transition-colors"
             >
               {session.title}
             </button>
