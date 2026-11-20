@@ -125,6 +125,9 @@ function ensureCodexHomeConfig(activeModel?: string): string {
     `[agents]`,
     `max_threads = 2`,
     ``,
+    `[sandbox_workspace_write]`,
+    `network_access = true`,
+    ``,
   ].join("\n");
 
   fs.writeFileSync(configPath, configToml, { encoding: "utf8", mode: 0o600 });
@@ -210,6 +213,9 @@ export class CodexAdapter implements AgentEngine {
     args.push("--json", "--skip-git-repo-check", "-m", input.model);
     args.push("-c", `model_providers.Token_Plan.base_url="${escapedBaseUrl}"`);
     args.push("-c", `sandbox_mode="${sandbox}"`);
+    if (sandbox === "workspace-write") {
+      args.push("-c", `sandbox_workspace_write.network_access=true`);
+    }
     args.push("-c", `approval_policy="never"`);
     if (input.systemPrompt && input.systemPrompt.trim().length > 0) {
       args.push("-c", `developer_instructions=${JSON.stringify(input.systemPrompt.trim())}`);

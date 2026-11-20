@@ -63,7 +63,7 @@ export function ModalShell({
           onClose();
         }
       }}
-      className={`fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/60 backdrop-blur-sm transition-opacity duration-200 ease-out ${
+      className={`app-viewport-fixed z-50 flex items-center justify-center p-2 pt-[max(0.5rem,env(safe-area-inset-top,0px))] pb-[max(0.5rem,env(safe-area-inset-bottom,0px))] sm:p-4 bg-black/60 backdrop-blur-sm transition-opacity duration-200 ease-out ${
         visible ? "opacity-100" : "opacity-0 pointer-events-none"
       }`}
     >
