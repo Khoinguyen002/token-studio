@@ -1,0 +1,1221 @@
+import {
+  appendTurnBlockDelta,
+  appendTurnToolBlock,
+  type ActiveSessionRuntimeSummary,
+  type AdapterId,
+  type AttachedContext,
+  type PermissionMode,
+  type ProjectRecord,
+  type SessionDetail,
+  type SessionSummary,
+  type StoredTurn,
+  type StudioEvent,
+} from "@studio/protocol";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { NotifyFn } from "../components/ToastViewport";
+import { api, buildWsUrl } from "../lib/api";
+import { reportClientLog, setClientTelemetryContext } from "../lib/telemetry";
+
+export type UnreadStatus = "completed" | "error";
+
+export const DRAFT_SESSION_ID = "__draft__";
+
+export interface PendingUploadFile {
+  id: string;
+  file: File;
+  name: string;
+  mimeType: string;
+  size: number;
+  previewUrl?: string;
+}
+
+const MAX_UPLOAD_FILES = 8;
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+
+interface PendingDeltaChunk {
+  kind: "thinking" | "text";
+  delta: string;
+  blockId?: string;
+}
+
+interface PendingDeltaBatch {
+  sessionId: string;
+  turnId: string;
+  chunks: PendingDeltaChunk[];
+  maxSeq: number;
+}
+
+const ACTIVE_SESSION_STORAGE_KEY = "token_studio_active_session_id";
+
+function applyDeltaChunkToTurn(turn: StoredTurn, chunk: PendingDeltaChunk): StoredTurn {
+  const existingBlocks = turn.blocks ?? [];
+  const res = appendTurnBlockDelta(existingBlocks, chunk.kind, chunk.delta, chunk.blockId);
+  if (chunk.kind === "thinking") {
+    const sep =
+      res.startedNewBlock &&
+      turn.thinking.length > 0 &&
+      !turn.thinking.endsWith("\n") &&
+      !chunk.delta.startsWith("\n")
+        ? "\n\n"
+        : "";
+    return { ...turn, thinking: turn.thinking + sep + chunk.delta, blocks: res.blocks };
+  }
+  const sep =
+    res.startedNewBlock &&
+    turn.text.length > 0 &&
+    !turn.text.endsWith("\n") &&
+    !chunk.delta.startsWith("\n")
+      ? "\n\n"
+      : "";
+  return { ...turn, text: turn.text + sep + chunk.delta, blocks: res.blocks };
+}
+
+function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTurn {
+  if ("eventSeq" in event && event.eventSeq && turn.liveEventSeq && event.eventSeq <= turn.liveEventSeq) {
+    return turn;
+  }
+  const nextSeq =
+    "eventSeq" in event && event.eventSeq
+      ? Math.max(turn.liveEventSeq ?? 0, event.eventSeq)
+      : turn.liveEventSeq;
+
+  switch (event.type) {
+    case "turn_status":
+      return {
+        ...turn,
+        status: event.status,
+        statusNote: event.status === "running" ? undefined : turn.statusNote,
+        liveEventSeq: nextSeq,
+      };
+    case "status":
+      return { ...turn, statusNote: event.message, liveEventSeq: nextSeq };
+    case "thinking_delta":
+      return {
+        ...applyDeltaChunkToTurn(turn, {
+          kind: "thinking",
+          delta: event.delta,
+          blockId: event.blockId,
+        }),
+        liveEventSeq: nextSeq,
+      };
+    case "text_delta":
+      return {
+        ...applyDeltaChunkToTurn(turn, {
+          kind: "text",
+          delta: event.delta,
+          blockId: event.blockId,
+        }),
+        liveEventSeq: nextSeq,
+      };
+    case "tool_call":
+      if (turn.tools.some((t) => t.id === event.toolCallId)) {
+        return {
+          ...turn,
+          tools: turn.tools.map((t) =>
+            t.id === event.toolCallId ? { ...t, input: event.input } : t,
+          ),
+          liveEventSeq: nextSeq,
+        };
+      }
+      return {
+        ...turn,
+        tools: [
+          ...turn.tools,
+          { id: event.toolCallId, name: event.toolName, input: event.input },
+        ],
+        blocks: appendTurnToolBlock(turn.blocks ?? [], event.toolCallId),
+        liveEventSeq: nextSeq,
+      };
+    case "tool_result":
+      return {
+        ...turn,
+        tools: turn.tools.map((t) =>
+          t.id === event.toolCallId
+            ? { ...t, output: event.output, isError: event.isError }
+            : t,
+        ),
+        liveEventSeq: nextSeq,
+      };
+    case "permission_request":
+      if (turn.permissions.some((p) => p.requestId === event.requestId)) {
+        return { ...turn, liveEventSeq: nextSeq };
+      }
+      return {
+        ...turn,
+        permissions: [
+          ...turn.permissions,
+          {
+            requestId: event.requestId,
+            toolName: event.toolName,
+            summary: event.summary,
+            decision: event.decision,
+          },
+        ],
+        liveEventSeq: nextSeq,
+      };
+    case "usage":
+      return { ...turn, usage: event.usage, liveEventSeq: nextSeq };
+    case "error":
+      return { ...turn, error: event.message, liveEventSeq: nextSeq };
+    case "turn_done":
+      return {
+        ...turn,
+        status:
+          event.status ??
+          (event.aborted ? "aborted" : turn.error ? "error" : "completed"),
+        durationMs: event.durationMs,
+        statusNote: undefined,
+        finishedAt: Date.now(),
+        liveEventSeq: nextSeq,
+      };
+    default:
+      return turn;
+  }
+}
+
+export function useStudioSessions(onToast: NotifyFn) {
+  const [projects, setProjects] = useState<ProjectRecord[]>([]);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(() =>
+    sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY),
+  );
+  const [activeSession, setActiveSession] = useState<SessionDetail | null>(null);
+  const [loadingSession, setLoadingSession] = useState(false);
+
+  const [runningMap, setRunningMap] = useState<Record<string, ActiveSessionRuntimeSummary>>({});
+  const [unreadMap, setUnreadMap] = useState<Record<string, UnreadStatus>>({});
+  const [concurrency, setConcurrency] = useState({ active: 0, queued: 0, max: 2 });
+  const [wsConnected, setWsConnected] = useState(false);
+
+  // Per-session prompt drafts, attached editor context, and pending file uploads
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [attachedBySession, setAttachedBySession] = useState<Record<string, AttachedContext[]>>({});
+  const [pendingFilesBySession, setPendingFilesBySession] = useState<
+    Record<string, PendingUploadFile[]>
+  >({});
+  const [submittingSessionId, setSubmittingSessionId] = useState<string | null>(null);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  const activeSessionRef = useRef<SessionDetail | null>(activeSession);
+  const projectsRef = useRef<ProjectRecord[]>(projects);
+  const pendingFilesRef = useRef<Record<string, PendingUploadFile[]>>(pendingFilesBySession);
+  const creatingDraftRef = useRef(false);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const hydratingSessionIdRef = useRef<string | null>(null);
+  const hydrationBufferRef = useRef<StudioEvent[]>([]);
+  const pendingDeltaRef = useRef<PendingDeltaBatch | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  activeSessionIdRef.current = activeSessionId;
+  activeSessionRef.current = activeSession;
+  projectsRef.current = projects;
+  pendingFilesRef.current = pendingFilesBySession;
+
+  // Revoke any remaining blob preview URLs on unmount
+  useEffect(() => {
+    return () => {
+      for (const list of Object.values(pendingFilesRef.current)) {
+        for (const item of list) {
+          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+    };
+  }, []);
+
+  const flushPendingDeltas = useCallback(() => {
+    rafRef.current = null;
+    const batch = pendingDeltaRef.current;
+    if (!batch) return;
+    pendingDeltaRef.current = null;
+
+    setActiveSession((prev) => {
+      if (!prev || prev.id !== batch.sessionId) return prev;
+      return {
+        ...prev,
+        turns: prev.turns.map((t) => {
+          if (t.id !== batch.turnId) return t;
+          if (t.liveEventSeq && batch.maxSeq <= t.liveEventSeq) {
+            if (batch.chunks.length > 0) {
+              reportClientLog({
+                level: "warn",
+                event: "ui.delta.seq_skip",
+                summary: `Skipped ${batch.chunks.length} buffered delta(s) (maxSeq=${batch.maxSeq} <= liveEventSeq=${t.liveEventSeq})`,
+                sessionId: batch.sessionId,
+                turnId: batch.turnId,
+                data: { maxSeq: batch.maxSeq, liveEventSeq: t.liveEventSeq, chunkCount: batch.chunks.length },
+              });
+            }
+            return t;
+          }
+          let updated = t;
+          for (const chunk of batch.chunks) {
+            updated = applyDeltaChunkToTurn(updated, chunk);
+          }
+          return {
+            ...updated,
+            liveEventSeq: Math.max(updated.liveEventSeq ?? 0, batch.maxSeq),
+          };
+        }),
+      };
+    });
+  }, []);
+
+  const scheduleDeltaFlush = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = window.requestAnimationFrame(flushPendingDeltas);
+  }, [flushPendingDeltas]);
+
+  const refreshLists = useCallback(async () => {
+    const [projRes, sessRes, healthRes] = await Promise.all([
+      api.listProjects(),
+      api.listSessions({ view: "all", limit: 300 }),
+      api.health(),
+    ]);
+    setProjects(projRes.projects);
+    setSessions(sessRes.sessions);
+    setConcurrency(healthRes.concurrency);
+    const nextRunning: Record<string, ActiveSessionRuntimeSummary> = {};
+    for (const active of healthRes.activeSessions) {
+      nextRunning[active.sessionId] = active;
+    }
+    setRunningMap(nextRunning);
+    return { projects: projRes.projects, sessions: sessRes.sessions };
+  }, []);
+
+  const loadSessionDetail = useCallback(
+    async (sessionId: string) => {
+      fetchAbortRef.current?.abort();
+      const ac = new AbortController();
+      fetchAbortRef.current = ac;
+
+      hydratingSessionIdRef.current = sessionId;
+      hydrationBufferRef.current = [];
+      setLoadingSession(true);
+
+      try {
+        const res = await api.getSession(sessionId, ac.signal);
+        if (ac.signal.aborted || activeSessionIdRef.current !== sessionId) return;
+
+        // Replay any buffered WS events with eventSeq strictly > liveEventSeq
+        let hydrated = res.session;
+        const buffered = hydrationBufferRef.current;
+        hydrationBufferRef.current = [];
+        hydratingSessionIdRef.current = null;
+
+        for (const ev of buffered) {
+          if ("sessionId" in ev && ev.sessionId !== hydrated.id) continue;
+          if (ev.type === "turn_start") {
+            if (!hydrated.turns.some((t) => t.id === ev.turnId)) {
+              hydrated = {
+                ...hydrated,
+                activeStatus: ev.status ?? "running",
+                activeTurnId: ev.turnId,
+                turns: [
+                  ...hydrated.turns,
+                  {
+                    id: ev.turnId,
+                    sessionId: hydrated.id,
+                    seq: ev.seq ?? hydrated.turns.length + 1,
+                    prompt: ev.prompt ?? "",
+                    adapterId: ev.adapterId,
+                    model: ev.model,
+                    permissionMode: ev.permissionMode ?? hydrated.permissionMode,
+                    thinking: "",
+                    text: "",
+                    tools: [],
+                    permissions: [],
+                    status: ev.status ?? "running",
+                    startedAt: ev.timestamp,
+                    liveEventSeq: ev.eventSeq,
+                  },
+                ],
+              };
+            }
+          } else if ("turnId" in ev) {
+            hydrated = {
+              ...hydrated,
+              turns: hydrated.turns.map((t) =>
+                t.id === ev.turnId ? applyEventToTurn(t, ev) : t,
+              ),
+            };
+          }
+        }
+
+        setActiveSession(hydrated);
+      } catch (err) {
+        if ((err as Error).name === "AbortError") return;
+        hydratingSessionIdRef.current = null;
+        hydrationBufferRef.current = [];
+        onToast(err instanceof Error ? err.message : "Failed to load session", "error");
+      } finally {
+        if (!ac.signal.aborted) {
+          setLoadingSession(false);
+        }
+      }
+    },
+    [onToast],
+  );
+
+  const selectSession = useCallback(
+    (sessionId: string | null) => {
+      setActiveSessionId(sessionId);
+      if (sessionId) {
+        sessionStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, sessionId);
+        setUnreadMap((prev) => {
+          if (!prev[sessionId]) return prev;
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        });
+        void loadSessionDetail(sessionId);
+      } else {
+        sessionStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+        setActiveSession(null);
+      }
+    },
+    [loadSessionDetail],
+  );
+
+  useEffect(() => {
+    setClientTelemetryContext({
+      sessionId: activeSessionId ?? undefined,
+      turnId: activeSession?.activeTurnId ?? activeSession?.turns[activeSession.turns.length - 1]?.id,
+    });
+  }, [activeSessionId, activeSession?.activeTurnId, activeSession?.turns.length]);
+
+  // Initial load
+  useEffect(() => {
+    void refreshLists()
+      .then(({ sessions: loaded }) => {
+        const stored = sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+        const target =
+          (stored && loaded.some((s) => s.id === stored) ? stored : loaded[0]?.id) ?? null;
+        if (target) {
+          setActiveSessionId(target);
+          void loadSessionDetail(target);
+        }
+      })
+      .catch((err) => {
+        onToast(err instanceof Error ? err.message : "Failed to load sessions", "error");
+      });
+  }, [refreshLists, loadSessionDetail, onToast]);
+
+  // Multiplexed Agent WebSocket with auto-reconnect + zero-loss hydration
+  useEffect(() => {
+    let closed = false;
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
+    let hadConnected = false;
+
+    const connect = () => {
+      if (closed) return;
+      const ws = new WebSocket(buildWsUrl("/ws/agent"));
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        const wasReconnect = hadConnected;
+        hadConnected = true;
+        attempt = 0;
+        setWsConnected(true);
+        setClientTelemetryContext({ wsConnected: true });
+        if (wasReconnect) {
+          onToast("Đã kết nối lại với Token Studio server.", "success");
+          void refreshLists();
+          if (activeSessionIdRef.current && activeSessionIdRef.current !== DRAFT_SESSION_ID) {
+            void loadSessionDetail(activeSessionIdRef.current);
+          }
+        }
+      };
+
+      ws.onclose = (ev) => {
+        setWsConnected(false);
+        setClientTelemetryContext({ wsConnected: false });
+        if (closed) return;
+        if (hadConnected && attempt === 0) {
+          onToast("Mất kết nối WebSocket, đang tự động kết nối lại...", "warning");
+          reportClientLog({
+            level: "warn",
+            event: "ui.ws.close",
+            summary: `Agent WS disconnected (code=${ev.code}, clean=${ev.wasClean}${ev.reason ? `, ${ev.reason}` : ""})`,
+            data: { code: ev.code, reason: ev.reason || undefined, wasClean: ev.wasClean, attempt },
+          });
+        }
+        const delay = Math.min(8000, 600 * Math.pow(1.6, attempt));
+        attempt += 1;
+        reconnectTimer = window.setTimeout(connect, delay);
+      };
+
+      ws.onmessage = (raw) => {
+        let event: StudioEvent;
+        try {
+          event = JSON.parse(String(raw.data)) as StudioEvent;
+        } catch (err) {
+          reportClientLog({
+            level: "warn",
+            event: "ui.ws.parse_error",
+            summary: `Failed to parse /ws/agent frame: ${err instanceof Error ? err.message : String(err)}`,
+            data: { preview: String(raw.data ?? "").slice(0, 200) },
+          });
+          return;
+        }
+
+        if (event.type === "concurrency_updated") {
+          setConcurrency({
+            active: event.active,
+            queued: event.queued,
+            max: event.max,
+          });
+          return;
+        }
+
+        if (event.type === "session_updated") {
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === event.sessionId
+                ? {
+                    ...s,
+                    title: event.title ?? s.title,
+                    updatedAt: event.updatedAt,
+                    lastMessageAt: event.lastMessageAt,
+                  }
+                : s,
+            ),
+          );
+          setActiveSession((prev) =>
+            prev && prev.id === event.sessionId
+              ? {
+                  ...prev,
+                  title: event.title ?? prev.title,
+                  updatedAt: event.updatedAt,
+                  lastMessageAt: event.lastMessageAt,
+                }
+              : prev,
+          );
+          return;
+        }
+
+        const sid = event.sessionId;
+
+        // Route live errors & status advisories directly to Toast notifications
+        if (event.type === "error" && event.message) {
+          onToast(event.message, "error");
+        } else if (event.type === "status" && event.message) {
+          onToast(event.message, "warning");
+        }
+
+        // Buffer events while hydrating this session
+        if (hydratingSessionIdRef.current === sid) {
+          hydrationBufferRef.current.push(event);
+        }
+
+        // Update global runningMap & sidebar summary for ALL sessions (including background)
+        if (event.type === "turn_start") {
+          setSessions((prev) => {
+            const match = prev.find((s) => s.id === sid);
+            if (match) {
+              setRunningMap((rm) => ({
+                ...rm,
+                [sid]: {
+                  sessionId: sid,
+                  turnId: event.turnId,
+                  workDir: match.workDir,
+                  permissionMode: event.permissionMode ?? match.permissionMode,
+                  status: event.status ?? "running",
+                },
+              }));
+            }
+            return prev.map((s) =>
+              s.id === sid
+                ? {
+                    ...s,
+                    activeStatus: event.status ?? "running",
+                    activeTurnId: event.turnId,
+                    adapterId: event.adapterId,
+                    model: event.model,
+                    permissionMode: event.permissionMode ?? s.permissionMode,
+                    turnCount: Math.max(s.turnCount, event.seq ?? s.turnCount + 1),
+                    lastMessageAt: event.timestamp,
+                  }
+                : s,
+            );
+          });
+        } else if (event.type === "turn_status") {
+          setRunningMap((rm) =>
+            rm[sid] ? { ...rm, [sid]: { ...rm[sid], status: event.status } } : rm,
+          );
+          setSessions((prev) =>
+            prev.map((s) => (s.id === sid ? { ...s, activeStatus: event.status } : s)),
+          );
+        } else if (event.type === "turn_done") {
+          setRunningMap((rm) => {
+            if (!rm[sid]) return rm;
+            const next = { ...rm };
+            delete next[sid];
+            return next;
+          });
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === sid
+                ? {
+                    ...s,
+                    activeStatus: undefined,
+                    activeTurnId: undefined,
+                    externalSessionId: event.externalSessionId ?? s.externalSessionId,
+                  }
+                : s,
+            ),
+          );
+          // Mark unread badge if a background session completed or errored
+          if (activeSessionIdRef.current !== sid) {
+            const badge: UnreadStatus = event.status === "error" ? "error" : "completed";
+            setUnreadMap((prev) => ({ ...prev, [sid]: badge }));
+          }
+        }
+
+        // Performance: ignore high-frequency deltas for background sessions (will hydrate from server on click)
+        if (activeSessionIdRef.current !== sid) {
+          return;
+        }
+
+        // Batch high-frequency text/thinking deltas via requestAnimationFrame while preserving block order
+        if (event.type === "text_delta" || event.type === "thinking_delta") {
+          const seq = event.eventSeq ?? 0;
+          const kind = event.type === "text_delta" ? "text" : "thinking";
+          const existing = pendingDeltaRef.current;
+          if (existing && existing.sessionId === sid && existing.turnId === event.turnId) {
+            const lastChunk = existing.chunks[existing.chunks.length - 1];
+            if (
+              lastChunk &&
+              lastChunk.kind === kind &&
+              lastChunk.blockId === event.blockId
+            ) {
+              lastChunk.delta += event.delta;
+            } else {
+              existing.chunks.push({ kind, delta: event.delta, blockId: event.blockId });
+            }
+            existing.maxSeq = Math.max(existing.maxSeq, seq);
+          } else {
+            if (existing) flushPendingDeltas();
+            pendingDeltaRef.current = {
+              sessionId: sid,
+              turnId: event.turnId,
+              chunks: [{ kind, delta: event.delta, blockId: event.blockId }],
+              maxSeq: seq,
+            };
+          }
+          scheduleDeltaFlush();
+          return;
+        }
+
+        // Flush any buffered deltas before applying structural turn events
+        if (pendingDeltaRef.current) {
+          flushPendingDeltas();
+        }
+
+        setActiveSession((prev) => {
+          if (!prev || prev.id !== sid) return prev;
+
+          if (event.type === "turn_start") {
+            const existsById = prev.turns.some((t) => t.id === event.turnId);
+            if (existsById) {
+              return {
+                ...prev,
+                activeStatus: event.status ?? "running",
+                activeTurnId: event.turnId,
+              };
+            }
+            // Reconcile optimistic turn 1-1 via clientTurnId
+            if (event.clientTurnId) {
+              const optIdx = prev.turns.findIndex((t) => t.id === event.clientTurnId);
+              if (optIdx !== -1) {
+                const updatedTurns = [...prev.turns];
+                const existing = updatedTurns[optIdx]!;
+                updatedTurns[optIdx] = {
+                  ...existing,
+                  id: event.turnId,
+                  seq: event.seq ?? existing.seq,
+                  status: event.status ?? "running",
+                  liveEventSeq: event.eventSeq,
+                };
+                return {
+                  ...prev,
+                  activeStatus: event.status ?? "running",
+                  activeTurnId: event.turnId,
+                  turns: updatedTurns,
+                };
+              }
+            }
+            const appended: StoredTurn = {
+              id: event.turnId,
+              sessionId: sid,
+              seq: event.seq ?? prev.turns.length + 1,
+              prompt: event.prompt ?? "",
+              adapterId: event.adapterId,
+              model: event.model,
+              permissionMode: event.permissionMode ?? prev.permissionMode,
+              thinking: "",
+              text: "",
+              tools: [],
+              permissions: [],
+              status: event.status ?? "running",
+              startedAt: event.timestamp,
+              liveEventSeq: event.eventSeq,
+            };
+            return {
+              ...prev,
+              activeStatus: event.status ?? "running",
+              activeTurnId: event.turnId,
+              turnCount: Math.max(prev.turnCount, appended.seq),
+              turns: [...prev.turns, appended],
+            };
+          }
+
+          if (event.type === "turn_done") {
+            return {
+              ...prev,
+              activeStatus: undefined,
+              activeTurnId: undefined,
+              externalSessionId: event.externalSessionId ?? prev.externalSessionId,
+              turns: prev.turns.map((t) =>
+                t.id === event.turnId ? applyEventToTurn(t, event) : t,
+              ),
+            };
+          }
+
+          if ("turnId" in event) {
+            return {
+              ...prev,
+              activeStatus:
+                event.type === "turn_status" ? event.status : prev.activeStatus,
+              turns: prev.turns.map((t) =>
+                t.id === event.turnId ? applyEventToTurn(t, event) : t,
+              ),
+            };
+          }
+
+          return prev;
+        });
+      };
+    };
+
+    connect();
+
+    return () => {
+      closed = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
+      wsRef.current?.close();
+      wsRef.current = null;
+    };
+  }, [flushPendingDeltas, scheduleDeltaFlush, refreshLists, loadSessionDetail]);
+
+  // ---- Actions ----
+
+  const createDraftSession = useCallback(
+    (opts: {
+      kind: "conversation" | "project";
+      projectId?: string | null;
+      title?: string;
+      adapterId?: AdapterId;
+      model?: string;
+      permissionMode?: PermissionMode;
+    }): SessionDetail => {
+      const currentActive = activeSessionRef.current;
+      const project = opts.projectId
+        ? projectsRef.current.find((p) => p.id === opts.projectId)
+        : undefined;
+      const now = Date.now();
+      return {
+        id: DRAFT_SESSION_ID,
+        kind: project ? "project" : "conversation",
+        projectId: project ? project.id : null,
+        projectName: project?.name,
+        workDir: project ? project.path : "",
+        workDirExists: project ? project.exists : true,
+        isScratch: !project,
+        title: opts.title ?? (project ? "New Project Chat" : "New Conversation"),
+        adapterId: opts.adapterId ?? currentActive?.adapterId ?? "codex",
+        model: opts.model ?? currentActive?.model ?? "glm-5.3",
+        permissionMode: opts.permissionMode ?? currentActive?.permissionMode ?? "acceptEdits",
+        pinned: false,
+        archived: false,
+        createdAt: now,
+        updatedAt: now,
+        lastMessageAt: now,
+        turnCount: 0,
+        turns: [],
+      };
+    },
+    [],
+  );
+
+  const createConversation = useCallback(
+    async (opts?: {
+      workDir?: string;
+      title?: string;
+      adapterId?: AdapterId;
+      model?: string;
+      permissionMode?: PermissionMode;
+    }) => {
+      fetchAbortRef.current?.abort();
+      const draftSession = createDraftSession({
+        kind: "conversation",
+        projectId: null,
+        ...opts,
+      });
+      setActiveSessionId(DRAFT_SESSION_ID);
+      setActiveSession(draftSession);
+      return draftSession;
+    },
+    [createDraftSession],
+  );
+
+  const createProjectChat = useCallback(
+    async (
+      projectId: string,
+      opts?: {
+        title?: string;
+        adapterId?: AdapterId;
+        model?: string;
+        permissionMode?: PermissionMode;
+      },
+    ) => {
+      fetchAbortRef.current?.abort();
+      const draftSession = createDraftSession({
+        kind: "project",
+        projectId,
+        ...opts,
+      });
+      setActiveSessionId(DRAFT_SESSION_ID);
+      setActiveSession(draftSession);
+      return draftSession;
+    },
+    [createDraftSession],
+  );
+
+  const addProject = useCallback(
+    async (targetPath: string, name?: string) => {
+      const { project } = await api.createProject({ path: targetPath, name });
+      await refreshLists();
+      return project;
+    },
+    [refreshLists],
+  );
+
+  const removeProject = useCallback(
+    async (projectId: string, deleteSessions = false) => {
+      await api.deleteProject(projectId, deleteSessions);
+      const { sessions: nextSessions } = await refreshLists();
+      if (activeSessionIdRef.current === DRAFT_SESSION_ID) {
+        setActiveSession((prev) =>
+          prev && prev.projectId === projectId
+            ? {
+                ...prev,
+                kind: "conversation",
+                projectId: null,
+                projectName: undefined,
+                workDir: "",
+                workDirExists: true,
+                isScratch: true,
+                title: "New Conversation",
+              }
+            : prev,
+        );
+      } else if (
+        activeSessionIdRef.current &&
+        !nextSessions.some((s) => s.id === activeSessionIdRef.current)
+      ) {
+        selectSession(nextSessions[0]?.id ?? null);
+      } else if (activeSessionIdRef.current) {
+        void loadSessionDetail(activeSessionIdRef.current);
+      }
+    },
+    [refreshLists, selectSession, loadSessionDetail],
+  );
+
+  const updateSession = useCallback(
+    async (
+      sessionId: string,
+      patch: {
+        title?: string;
+        pinned?: boolean;
+        archived?: boolean;
+        adapterId?: AdapterId;
+        model?: string;
+        permissionMode?: PermissionMode;
+        workDir?: string;
+        projectId?: string | null;
+      },
+    ) => {
+      if (sessionId === DRAFT_SESSION_ID) {
+        let updatedDraft: SessionDetail | null = null;
+        setActiveSession((prev) => {
+          if (!prev || prev.id !== DRAFT_SESSION_ID) return prev;
+          let next: SessionDetail = {
+            ...prev,
+            title: patch.title ?? prev.title,
+            adapterId: patch.adapterId ?? prev.adapterId,
+            model: patch.model ?? prev.model,
+            permissionMode: patch.permissionMode ?? prev.permissionMode,
+          };
+          if (patch.projectId !== undefined) {
+            if (patch.projectId === null) {
+              next = {
+                ...next,
+                kind: "conversation",
+                projectId: null,
+                projectName: undefined,
+                workDir: "",
+                workDirExists: true,
+                isScratch: true,
+              };
+            } else {
+              const proj = projectsRef.current.find((p) => p.id === patch.projectId);
+              if (proj) {
+                next = {
+                  ...next,
+                  kind: "project",
+                  projectId: proj.id,
+                  projectName: proj.name,
+                  workDir: proj.path,
+                  workDirExists: proj.exists,
+                  isScratch: false,
+                };
+              }
+            }
+          }
+          updatedDraft = next;
+          return next;
+        });
+        return updatedDraft ?? activeSessionRef.current!;
+      }
+
+      const { session } = await api.updateSession(sessionId, patch);
+      setSessions((prev) => prev.map((s) => (s.id === sessionId ? session : s)));
+      setActiveSession((prev) =>
+        prev && prev.id === sessionId ? { ...prev, ...session } : prev,
+      );
+      if (patch.projectId !== undefined || patch.workDir !== undefined) {
+        void refreshLists();
+      }
+      return session;
+    },
+    [refreshLists],
+  );
+
+  const clearPendingFilesFor = useCallback((sessionId: string) => {
+    setPendingFilesBySession((prev) => {
+      const existing = prev[sessionId];
+      if (!existing || existing.length === 0) return prev;
+      for (const item of existing) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      }
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+  }, []);
+
+  const addPendingFiles = useCallback(
+    (sessionId: string, incoming: File[]) => {
+      if (incoming.length === 0) return;
+      const current = pendingFilesRef.current[sessionId] ?? [];
+      const accepted: PendingUploadFile[] = [];
+
+      for (const file of incoming) {
+        if (current.length + accepted.length >= MAX_UPLOAD_FILES) {
+          onToast(`Tối đa ${MAX_UPLOAD_FILES} tệp đính kèm cho mỗi tin nhắn.`, "warning");
+          break;
+        }
+        if (file.size > MAX_UPLOAD_BYTES) {
+          onToast(`Tệp "${file.name}" vượt quá giới hạn 10 MB.`, "warning");
+          continue;
+        }
+        const mimeType = file.type || "application/octet-stream";
+        const previewUrl = mimeType.startsWith("image/") ? URL.createObjectURL(file) : undefined;
+        accepted.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          file,
+          name: file.name || `pasted-${Date.now()}.png`,
+          mimeType,
+          size: file.size,
+          previewUrl,
+        });
+      }
+
+      if (accepted.length === 0) return;
+      setPendingFilesBySession((prev) => ({
+        ...prev,
+        [sessionId]: [...(prev[sessionId] ?? []), ...accepted],
+      }));
+    },
+    [onToast],
+  );
+
+  const removePendingFile = useCallback((sessionId: string, fileId: string) => {
+    setPendingFilesBySession((prev) => {
+      const list = prev[sessionId];
+      if (!list) return prev;
+      const target = list.find((f) => f.id === fileId);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return {
+        ...prev,
+        [sessionId]: list.filter((f) => f.id !== fileId),
+      };
+    });
+  }, []);
+
+  const deleteSession = useCallback(
+    async (sessionId: string) => {
+      await api.deleteSession(sessionId);
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      setRunningMap((prev) => {
+        if (!prev[sessionId]) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+      setDrafts((prev) => {
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+      setAttachedBySession((prev) => {
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+      clearPendingFilesFor(sessionId);
+      if (activeSessionIdRef.current === sessionId) {
+        const remaining = sessions.filter((s) => s.id !== sessionId);
+        selectSession(remaining[0]?.id ?? null);
+      }
+      void refreshLists();
+    },
+    [sessions, selectSession, refreshLists, clearPendingFilesFor],
+  );
+
+  const sendPrompt = useCallback(
+    async (
+      sessionId: string,
+      promptText: string,
+      opts: {
+        adapterId: AdapterId;
+        model: string;
+        permissionMode: PermissionMode;
+        attachedContext?: AttachedContext[];
+      },
+    ): Promise<boolean> => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        onToast("WebSocket đang mất kết nối — đang tự động kết nối lại...", "warning");
+        return false;
+      }
+      if (creatingDraftRef.current || submittingSessionId === sessionId) {
+        return false;
+      }
+      if (runningMap[sessionId]) {
+        onToast("Phiên này đang chạy một lượt khác. Hãy chờ xong hoặc bấm Stop.", "warning");
+        return false;
+      }
+
+      const pendingFiles = pendingFilesRef.current[sessionId] ?? [];
+      const effectivePrompt =
+        promptText.trim() ||
+        (pendingFiles.length > 0 ? "Phân tích các tệp đính kèm giúp mình." : "");
+      if (!effectivePrompt) return false;
+
+      let targetSessionId = sessionId;
+      let createdSession: SessionSummary | null = null;
+      const isDraft = sessionId === DRAFT_SESSION_ID;
+
+      setSubmittingSessionId(sessionId);
+      if (isDraft) creatingDraftRef.current = true;
+
+      try {
+        if (isDraft) {
+          const draftMeta = activeSessionRef.current;
+          const cleaned = effectivePrompt.replace(/\s+/g, " ").trim();
+          const initialTitle =
+            draftMeta?.title &&
+            draftMeta.title !== "New Conversation" &&
+            draftMeta.title !== "New Project Chat"
+              ? draftMeta.title
+              : cleaned.length > 60
+                ? `${cleaned.slice(0, 60)}…`
+                : cleaned || pendingFiles[0]?.name || "New Conversation";
+
+          const { session } = await api.createSession({
+            kind: draftMeta?.kind ?? "conversation",
+            projectId: draftMeta?.projectId ?? undefined,
+            title: initialTitle,
+            adapterId: opts.adapterId,
+            model: opts.model,
+            permissionMode: opts.permissionMode,
+          });
+          createdSession = session;
+          targetSessionId = session.id;
+
+          setSessions((prev) => [session, ...prev]);
+          if (session.projectId) {
+            setProjects((prev) =>
+              prev.map((p) =>
+                p.id === session.projectId ? { ...p, sessionCount: p.sessionCount + 1 } : p,
+              ),
+            );
+          }
+          sessionStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, session.id);
+          activeSessionIdRef.current = session.id;
+          setActiveSessionId(session.id);
+        }
+
+        let uploadedAttachments: AttachedContext[] = [];
+        if (pendingFiles.length > 0) {
+          const uploadRes = await api.uploadAttachments(
+            targetSessionId,
+            pendingFiles.map((f) => f.file),
+          );
+          uploadedAttachments = uploadRes.attachments;
+        }
+
+        const mergedContext: AttachedContext[] = [
+          ...(opts.attachedContext ?? []),
+          ...uploadedAttachments,
+        ];
+
+        const clientTurnId = `opt-${crypto.randomUUID()}`;
+        const now = Date.now();
+
+        const optimistic: StoredTurn = {
+          id: clientTurnId,
+          sessionId: targetSessionId,
+          seq: isDraft ? 1 : (activeSessionRef.current?.turns.length ?? 0) + 1,
+          prompt: effectivePrompt,
+          attachedContext: mergedContext.length > 0 ? mergedContext : undefined,
+          adapterId: opts.adapterId,
+          model: opts.model,
+          permissionMode: opts.permissionMode,
+          thinking: "",
+          text: "",
+          tools: [],
+          permissions: [],
+          status: "running",
+          startedAt: now,
+        };
+
+        if (createdSession) {
+          const freshDetail: SessionDetail = {
+            ...createdSession,
+            activeStatus: "running",
+            activeTurnId: clientTurnId,
+            turnCount: 1,
+            turns: [optimistic],
+          };
+          setActiveSession(freshDetail);
+        } else {
+          setActiveSession((prev) => {
+            if (!prev || prev.id !== targetSessionId) return prev;
+            return {
+              ...prev,
+              activeStatus: "running",
+              activeTurnId: clientTurnId,
+              turns: [...prev.turns, optimistic],
+            };
+          });
+        }
+
+        setDrafts((prev) => {
+          const next = { ...prev, [targetSessionId]: "" };
+          if (isDraft) delete next[DRAFT_SESSION_ID];
+          return next;
+        });
+        setAttachedBySession((prev) => {
+          const next = { ...prev, [targetSessionId]: [] };
+          if (isDraft) delete next[DRAFT_SESSION_ID];
+          return next;
+        });
+        clearPendingFilesFor(sessionId);
+
+        ws.send(
+          JSON.stringify({
+            type: "run_turn",
+            sessionId: targetSessionId,
+            clientTurnId,
+            prompt: effectivePrompt,
+            adapterId: opts.adapterId,
+            model: opts.model,
+            permissionMode: opts.permissionMode,
+            attachedContext: mergedContext.length > 0 ? mergedContext : undefined,
+          }),
+        );
+        return true;
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Không thể gửi tin nhắn / tải tệp lên.", "error");
+        return false;
+      } finally {
+        if (isDraft) creatingDraftRef.current = false;
+        setSubmittingSessionId(null);
+      }
+    },
+    [runningMap, submittingSessionId, onToast, clearPendingFilesFor],
+  );
+
+  const abortSession = useCallback((sessionId: string) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "abort_turn", sessionId }));
+    } else {
+      void api.abortSession(sessionId);
+    }
+  }, []);
+
+  const setDraft = useCallback((sessionId: string, value: string) => {
+    setDrafts((prev) => ({ ...prev, [sessionId]: value }));
+  }, []);
+
+  const addAttachedContext = useCallback((sessionId: string, ctx: AttachedContext) => {
+    setAttachedBySession((prev) => ({
+      ...prev,
+      [sessionId]: [...(prev[sessionId] ?? []), ctx],
+    }));
+  }, []);
+
+  const removeAttachedContext = useCallback((sessionId: string, idx: number) => {
+    setAttachedBySession((prev) => ({
+      ...prev,
+      [sessionId]: (prev[sessionId] ?? []).filter((_, i) => i !== idx),
+    }));
+  }, []);
+
+  return {
+    projects,
+    sessions,
+    activeSessionId,
+    activeSession,
+    loadingSession,
+    runningMap,
+    unreadMap,
+    concurrency,
+    wsConnected,
+    drafts,
+    attachedBySession,
+    pendingFilesBySession,
+    submittingSessionId,
+    refreshLists,
+    selectSession,
+    createConversation,
+    createProjectChat,
+    addProject,
+    removeProject,
+    updateSession,
+    deleteSession,
+    sendPrompt,
+    abortSession,
+    setDraft,
+    addAttachedContext,
+    removeAttachedContext,
+    addPendingFiles,
+    removePendingFile,
+  };
+}

@@ -1,0 +1,105 @@
+import { z } from "zod";
+import { AdapterIdSchema, PermissionModeSchema } from "./events.js";
+
+export interface FileNode {
+  name: string;
+  path: string;
+  type: "file" | "directory";
+  size?: number;
+  children?: FileNode[];
+}
+
+export interface FileReadResult {
+  path: string;
+  content: string;
+  hash: string;
+  size: number;
+  mtimeMs: number;
+  language: string;
+}
+
+export interface GitStatusEntry {
+  path: string;
+  status: string;
+  staged: boolean;
+}
+
+export interface FsChangedMessage {
+  type: "fs_changed";
+  events: Array<{
+    kind: "add" | "change" | "unlink" | "addDir" | "unlinkDir";
+    path: string;
+    hash?: string;
+  }>;
+}
+
+export const SaveFileBodySchema = z.object({
+  path: z.string().min(1),
+  content: z.string(),
+  expectedHash: z.string().optional(),
+  force: z.boolean().optional(),
+});
+
+export const CreatePathBodySchema = z.object({
+  path: z.string().min(1),
+  type: z.enum(["file", "directory"]),
+  content: z.string().optional(),
+});
+
+export const AgentPromptRequestSchema = z.object({
+  type: z.literal("run_turn"),
+  sessionId: z.string().min(1),
+  clientTurnId: z.string().min(1).optional(),
+  prompt: z.string().min(1),
+  adapterId: AdapterIdSchema,
+  model: z.string().min(1),
+  permissionMode: PermissionModeSchema.default("acceptEdits"),
+  attachedContext: z
+    .array(
+      z.object({
+        path: z.string(),
+        name: z.string().optional(),
+        mimeType: z.string().optional(),
+        size: z.number().int().nonnegative().optional(),
+        kind: z.enum(["workspace", "upload"]).optional(),
+        previewUrl: z.string().optional(),
+        selection: z.string().optional(),
+        startLine: z.number().int().positive().optional(),
+        endLine: z.number().int().positive().optional(),
+      }),
+    )
+    .optional(),
+});
+
+export const AgentAbortRequestSchema = z.object({
+  type: z.literal("abort_turn"),
+  sessionId: z.string().min(1),
+});
+
+export const AgentClientMessageSchema = z.discriminatedUnion("type", [
+  AgentPromptRequestSchema,
+  AgentAbortRequestSchema,
+]);
+
+export const TerminalClientMessageSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("input"), data: z.string() }),
+  z.object({
+    type: z.literal("resize"),
+    cols: z.number().int().min(10).max(500),
+    rows: z.number().int().min(4).max(200),
+  }),
+]);
+
+export const UpdateSettingsSchema = z.object({
+  defaultModel: z.string().trim().min(1).max(120).optional(),
+  systemPrompt: z.string().max(32_000).optional(),
+  maxConcurrentAgents: z.number().int().min(1).max(16).optional(),
+  openCodeServerUrl: z.string().url().optional(),
+  acpCommand: z.string().min(1).optional(),
+  acpArgs: z.string().optional(),
+  enabledModels: z.array(z.string().min(1)).nullable().optional(),
+});
+
+export const ChangeWorkspaceSchema = z.object({
+  path: z.string().min(1),
+});

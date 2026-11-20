@@ -1,0 +1,490 @@
+import type {
+  AttachedContext,
+  FileNode,
+  FsChangedMessage,
+  GitStatusEntry,
+} from "@studio/protocol";
+import {
+  FileCode2,
+  FolderTree,
+  GitBranch,
+  Terminal as TerminalIcon,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, buildWsUrl } from "../lib/api";
+import { CodeWorkspace, type OpenTab } from "./CodeWorkspace";
+import { FileExplorer } from "./FileExplorer";
+import { TerminalDrawer } from "./TerminalDrawer";
+import type { NotifyFn } from "./ToastViewport";
+
+export type DrawerTab = "editor" | "terminal" | "changes";
+
+interface AuxiliaryDrawerProps {
+  sessionId: string;
+  workDir: string;
+  width: number;
+  requestedFile: { path: string; nonce: number } | null;
+  onAttachContext: (ctx: AttachedContext) => void;
+  onClose: () => void;
+  onToast: NotifyFn;
+}
+
+interface WorkDirTabCache {
+  tabs: OpenTab[];
+  activePath: string | null;
+}
+
+export function AuxiliaryDrawer({
+  sessionId,
+  workDir,
+  width,
+  requestedFile,
+  onAttachContext,
+  onClose,
+  onToast,
+}: AuxiliaryDrawerProps) {
+  const [activeTab, setActiveTab] = useState<DrawerTab>("editor");
+  const [showTree, setShowTree] = useState(true);
+  const [tree, setTree] = useState<FileNode[]>([]);
+  const [gitBranch, setGitBranch] = useState<string | undefined>(undefined);
+  const [gitEntries, setGitEntries] = useState<GitStatusEntry[]>([]);
+  const [tabsByWorkDir, setTabsByWorkDir] = useState<Record<string, WorkDirTabCache>>({});
+  const [drawerWidth, setDrawerWidth] = useState(540);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+
+  const currentCache = tabsByWorkDir[workDir] ?? { tabs: [], activePath: null };
+  const tabs = currentCache.tabs;
+  const activePath = currentCache.activePath;
+
+  const updateWorkDirCache = useCallback(
+    (updater: (prev: WorkDirTabCache) => WorkDirTabCache) => {
+      setTabsByWorkDir((prev) => {
+        const curr = prev[workDir] ?? { tabs: [], activePath: null };
+        return { ...prev, [workDir]: updater(curr) };
+      });
+    },
+    [workDir],
+  );
+
+  // Measure drawer width for responsive DiffEditor inline vs side-by-side
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width;
+      if (w) setDrawerWidth(w);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const refreshWorkspace = useCallback(async () => {
+    try {
+      const [treeRes, gitRes] = await Promise.all([
+        api.tree(sessionIdRef.current),
+        api.gitStatus(sessionIdRef.current),
+      ]);
+      setTree(treeRes.tree);
+      setGitBranch(gitRes.branch);
+      setGitEntries(gitRes.entries);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to load workspace files", "error");
+    }
+  }, [onToast]);
+
+  // Refresh tree/git & attach file watcher keyed by workDir
+  useEffect(() => {
+    void refreshWorkspace();
+
+    const ws = new WebSocket(buildWsUrl("/ws/workspace", { sessionId: sessionIdRef.current }));
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data)) as FsChangedMessage;
+        if (msg.type !== "fs_changed") return;
+        void refreshWorkspace();
+
+        for (const change of msg.events) {
+          if (change.kind !== "change" && change.kind !== "add") continue;
+          updateWorkDirCache((cache) => ({
+            ...cache,
+            tabs: cache.tabs.map((tab) => {
+              if (tab.path !== change.path) return tab;
+              if (change.hash && change.hash === tab.hash) return tab;
+              const isDirty = tab.content !== tab.savedContent;
+              if (isDirty) {
+                return { ...tab, externalChanged: true };
+              }
+              void api.readFile(sessionIdRef.current, tab.path).then((fresh) => {
+                updateWorkDirCache((latest) => ({
+                  ...latest,
+                  tabs: latest.tabs.map((t) =>
+                    t.path === fresh.path && t.content === t.savedContent
+                      ? {
+                          ...t,
+                          content: fresh.content,
+                          savedContent: fresh.content,
+                          hash: fresh.hash,
+                          externalChanged: false,
+                        }
+                      : t,
+                  ),
+                }));
+              });
+              return tab;
+            }),
+          }));
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    return () => ws.close();
+  }, [workDir, refreshWorkspace, updateWorkDirCache]);
+
+  const handleOpenFile = useCallback(
+    async (relPath: string, withDiff = false) => {
+      setActiveTab("editor");
+      const existing = tabs.find((t) => t.path === relPath);
+      if (existing) {
+        updateWorkDirCache((c) => ({ ...c, activePath: relPath }));
+        if (withDiff && !existing.showDiff) {
+          try {
+            const diffRes = await api.gitDiff(sessionIdRef.current, relPath);
+            updateWorkDirCache((c) => ({
+              ...c,
+              tabs: c.tabs.map((t) =>
+                t.path === relPath
+                  ? { ...t, showDiff: true, diffOriginal: diffRes.original }
+                  : t,
+              ),
+            }));
+          } catch {
+            // ignore diff load error
+          }
+        }
+        return;
+      }
+
+      try {
+        const file = await api.readFile(sessionIdRef.current, relPath);
+        let diffOriginal: string | undefined;
+        if (withDiff) {
+          try {
+            const diffRes = await api.gitDiff(sessionIdRef.current, relPath);
+            diffOriginal = diffRes.original;
+          } catch {
+            // ignore
+          }
+        }
+        updateWorkDirCache((c) => ({
+          tabs: [
+            ...c.tabs,
+            {
+              path: file.path,
+              language: file.language,
+              content: file.content,
+              savedContent: file.content,
+              hash: file.hash,
+              showDiff: withDiff,
+              diffOriginal,
+            },
+          ],
+          activePath: file.path,
+        }));
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Failed to open file", "error");
+      }
+    },
+    [tabs, updateWorkDirCache, onToast],
+  );
+
+  // Open file requested by clicking a tool call in ChatCanvas
+  useEffect(() => {
+    if (!requestedFile) return;
+    void handleOpenFile(requestedFile.path);
+  }, [requestedFile, handleOpenFile]);
+
+  const handleSaveTab = useCallback(
+    async (relPath: string, force = false) => {
+      const tab = tabs.find((t) => t.path === relPath);
+      if (!tab) return;
+      try {
+        const res = await api.saveFile(sessionIdRef.current, {
+          path: tab.path,
+          content: tab.content,
+          expectedHash: tab.hash,
+          force,
+        });
+        updateWorkDirCache((c) => ({
+          ...c,
+          tabs: c.tabs.map((t) =>
+            t.path === relPath
+              ? { ...t, savedContent: t.content, hash: res.hash, externalChanged: false }
+              : t,
+          ),
+        }));
+        void refreshWorkspace();
+        onToast(`Đã lưu ${relPath}`, "success");
+      } catch (err) {
+        const typed = err as Error & { status?: number };
+        if (typed.status === 409) {
+          updateWorkDirCache((c) => ({
+            ...c,
+            tabs: c.tabs.map((t) => (t.path === relPath ? { ...t, externalChanged: true } : t)),
+          }));
+          onToast("Conflict: file changed on disk. Choose Reload Disk or Overwrite.", "warning");
+        } else {
+          onToast(typed.message, "error");
+        }
+      }
+    },
+    [tabs, updateWorkDirCache, refreshWorkspace, onToast],
+  );
+
+  const handleReloadTab = useCallback(
+    async (relPath: string) => {
+      try {
+        const fresh = await api.readFile(sessionIdRef.current, relPath);
+        updateWorkDirCache((c) => ({
+          ...c,
+          tabs: c.tabs.map((t) =>
+            t.path === relPath
+              ? {
+                  ...t,
+                  content: fresh.content,
+                  savedContent: fresh.content,
+                  hash: fresh.hash,
+                  externalChanged: false,
+                }
+              : t,
+          ),
+        }));
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Failed to reload file");
+      }
+    },
+    [updateWorkDirCache, onToast],
+  );
+
+  const handleToggleDiff = useCallback(
+    async (relPath: string) => {
+      const target = tabs.find((t) => t.path === relPath);
+      if (!target) return;
+      if (target.showDiff) {
+        updateWorkDirCache((c) => ({
+          ...c,
+          tabs: c.tabs.map((t) => (t.path === relPath ? { ...t, showDiff: false } : t)),
+        }));
+        return;
+      }
+      try {
+        const diffRes = await api.gitDiff(sessionIdRef.current, relPath);
+        updateWorkDirCache((c) => ({
+          ...c,
+          tabs: c.tabs.map((t) =>
+            t.path === relPath
+              ? { ...t, showDiff: true, diffOriginal: diffRes.original }
+              : t,
+          ),
+        }));
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Failed to load git diff");
+      }
+    },
+    [tabs, updateWorkDirCache, onToast],
+  );
+
+  const handleCreateFile = useCallback(
+    async (relPath: string) => {
+      try {
+        await api.createPath(sessionIdRef.current, { path: relPath, type: "file", content: "" });
+        await refreshWorkspace();
+        await handleOpenFile(relPath);
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Failed to create file");
+      }
+    },
+    [refreshWorkspace, handleOpenFile, onToast],
+  );
+
+  return (
+    <aside
+      ref={containerRef}
+      style={{ width: `${width}px` }}
+      className="shrink-0 h-full bg-agy-sidebar flex flex-col min-w-0"
+    >
+      {/* Auxiliary Tabs Header */}
+      <div className="h-12 px-3 border-b border-white/[0.06] flex items-center justify-between gap-2 shrink-0 select-none bg-agy-sidebar">
+        <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-black/25 border border-white/[0.05]">
+          <button
+            type="button"
+            onClick={() => setActiveTab("editor")}
+            className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 transition-colors ${
+              activeTab === "editor"
+                ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <FileCode2 className="w-3.5 h-3.5" />
+            <span>Editor</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("terminal")}
+            className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 transition-colors ${
+              activeTab === "terminal"
+                ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <TerminalIcon className="w-3.5 h-3.5" />
+            <span>Terminal</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("changes")}
+            className={`px-2.5 py-1 rounded-md text-xs flex items-center gap-1.5 transition-colors ${
+              activeTab === "changes"
+                ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <GitBranch className="w-3.5 h-3.5" />
+            <span>Changes</span>
+            {gitEntries.length > 0 && (
+              <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-amber-500/20 text-amber-300">
+                {gitEntries.length}
+              </span>
+            )}
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1">
+          {activeTab === "editor" && (
+            <button
+              type="button"
+              onClick={() => setShowTree((v) => !v)}
+              title="Toggle File Tree"
+              className={`p-1.5 rounded-lg border text-xs transition-colors ${
+                showTree
+                  ? "bg-agy-elevated border-white/[0.1] text-zinc-100"
+                  : "bg-transparent border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
+              }`}
+            >
+              <FolderTree className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            title="Close Workspace Drawer"
+            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Body: Editor */}
+      <div className={`flex-1 min-h-0 flex ${activeTab === "editor" ? "" : "hidden"}`}>
+        {showTree && (
+          <div className="w-48 shrink-0 min-h-0">
+            <FileExplorer
+              tree={tree}
+              activePath={activePath}
+              gitEntries={gitEntries}
+              onOpenFile={(p) => void handleOpenFile(p)}
+              onRefresh={() => void refreshWorkspace()}
+              onCreateFile={handleCreateFile}
+            />
+          </div>
+        )}
+        <div className="flex-1 min-w-0 min-h-0">
+          <CodeWorkspace
+            workDir={workDir}
+            renderSideBySide={drawerWidth >= 720 && !showTree}
+            tabs={tabs}
+            activePath={activePath}
+            onSelectTab={(p) => updateWorkDirCache((c) => ({ ...c, activePath: p }))}
+            onCloseTab={(p) =>
+              updateWorkDirCache((c) => {
+                const next = c.tabs.filter((t) => t.path !== p);
+                const nextActive =
+                  c.activePath === p ? (next[next.length - 1]?.path ?? null) : c.activePath;
+                return { tabs: next, activePath: nextActive };
+              })
+            }
+            onChangeContent={(p, content) =>
+              updateWorkDirCache((c) => ({
+                ...c,
+                tabs: c.tabs.map((t) => (t.path === p ? { ...t, content } : t)),
+              }))
+            }
+            onSaveTab={handleSaveTab}
+            onReloadTab={handleReloadTab}
+            onToggleDiff={handleToggleDiff}
+            onAttachContext={onAttachContext}
+          />
+        </div>
+      </div>
+
+      {/* Body: Terminal (stays mounted with hidden so PTY survives tab switching) */}
+      <div className={`flex-1 min-h-0 ${activeTab === "terminal" ? "" : "hidden"}`}>
+        <TerminalDrawer
+          sessionId={sessionId}
+          workspaceRoot={workDir}
+          visible={activeTab === "terminal"}
+        />
+      </div>
+
+      {/* Body: Git Changes */}
+      <div
+        className={`flex-1 min-h-0 overflow-y-auto p-3 space-y-2 ${
+          activeTab === "changes" ? "" : "hidden"
+        }`}
+      >
+        <div className="flex items-center justify-between text-xs text-zinc-400">
+          <span className="font-mono">
+            {gitBranch ? `Branch: ${gitBranch}` : "Not a git repository"}
+          </span>
+          <button
+            type="button"
+            onClick={() => void refreshWorkspace()}
+            className="text-[11px] px-2.5 py-1 rounded-lg bg-agy-surface border border-white/[0.08] hover:bg-agy-elevated text-zinc-300 transition-colors"
+          >
+            Refresh
+          </button>
+        </div>
+
+        {gitEntries.length === 0 ? (
+          <div className="py-12 text-center text-xs text-zinc-500">
+            Working tree clean (no modified files).
+          </div>
+        ) : (
+          <div className="space-y-1">
+            {gitEntries.map((entry) => (
+              <button
+                key={`${entry.path}-${entry.status}`}
+                type="button"
+                onClick={() => void handleOpenFile(entry.path, true)}
+                className="w-full px-3 py-2 rounded-xl bg-agy-surface/80 hover:bg-agy-elevated border border-white/[0.07] flex items-center justify-between gap-2 text-xs font-mono text-left transition-colors"
+              >
+                <span className="truncate text-zinc-200">{entry.path}</span>
+                <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-300 shrink-0">
+                  {entry.status}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

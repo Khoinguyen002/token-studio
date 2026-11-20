@@ -1,0 +1,20 @@
+{
+  "name": "token-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.6.3",
+  "scripts": {
+    "build:libs": "tsc -b packages/protocol packages/adapters apps/server",
+    "build": "pnpm run build:libs && pnpm --filter @studio/web build",
+    "typecheck": "tsc -b --noEmit packages/protocol packages/adapters apps/server && pnpm --filter @studio/web typecheck",
+    "dev": "pnpm run build:libs && node scripts/dev.mjs",
+    "dev:server": "pnpm --filter @studio/server dev",
+    "dev:web": "pnpm --filter @studio/web dev",
+    "trace": "node scripts/trace.mjs",
+    "clean": "rm -rf packages/*/dist apps/*/dist packages/*/*.tsbuildinfo apps/*/*.tsbuildinfo"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
+  }
+}

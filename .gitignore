@@ -1,0 +1,63 @@
+# ---------- dependencies ----------
+node_modules/
+.pnpm-store/
+.pnp.*
+.yarn/*
+
+# ---------- build output ----------
+dist/
+build/
+out/
+*.tsbuildinfo
+apps/web/dist/
+packages/*/dist/
+
+# ---------- env & secrets ----------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+.secrets/
+
+# ---------- local runtime data ----------
+data/
+.studio/
+.cache/
+tmp/
+temp/
+logs/
+*.log
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*-wal
+*-shm
+
+# ---------- python ----------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# ---------- test / coverage ----------
+coverage/
+.nyc_output/
+*.lcov
+
+# ---------- editor & OS ----------
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ---------- misc ----------
+*.local

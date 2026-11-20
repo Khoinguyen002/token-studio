@@ -1,0 +1,150 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export interface StoredConfig {
+  tokenPlanApiKey?: string;
+  defaultModel?: string;
+  systemPrompt?: string;
+  maxConcurrentAgents?: number;
+  openCodeServerUrl?: string;
+  acpCommand?: string;
+  acpArgs?: string;
+  enabledModels?: string[] | null;
+}
+
+export type StudioAuthMode = "token" | "cf-access";
+export type ApiKeySource = "env" | "config" | "none";
+
+export interface StudioRuntimeConfig {
+  port: number;
+  authToken: string;
+  authMode: StudioAuthMode;
+  allowedHosts: string[];
+  workspaceRoot: string;
+  tokenPlanApiKey: string;
+  apiKeySource: ApiKeySource;
+  defaultModel: string;
+  systemPrompt: string;
+  maxConcurrentAgents: number;
+  openCodeServerUrl: string;
+  acpCommand: string;
+  acpArgs: string;
+  enabledModels: string[] | null;
+}
+
+export const STUDIO_CONFIG_DIR =
+  process.env.STUDIO_CONFIG_DIR?.trim() || path.join(os.homedir(), ".config", "token-studio");
+const CONFIG_FILE = path.join(STUDIO_CONFIG_DIR, "config.json");
+const RUNTIME_TOKEN_FILE = path.join(STUDIO_CONFIG_DIR, "runtime.token");
+export const CONVERSATIONS_ROOT = path.join(STUDIO_CONFIG_DIR, "conversations");
+export const ATTACHMENTS_ROOT = path.join(STUDIO_CONFIG_DIR, "attachments");
+export const STUDIO_DB_PATH =
+  process.env.STUDIO_DB_PATH?.trim() || path.join(STUDIO_CONFIG_DIR, "studio.db");
+export const STUDIO_LOGS_DIR =
+  process.env.STUDIO_LOGS_DIR?.trim() || path.join(STUDIO_CONFIG_DIR, "logs");
+export const STUDIO_LOGS_DB_PATH = path.join(STUDIO_LOGS_DIR, "logs.db");
+
+function ensureConfigDir(): void {
+  fs.mkdirSync(STUDIO_CONFIG_DIR, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(CONVERSATIONS_ROOT, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(ATTACHMENTS_ROOT, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(STUDIO_LOGS_DIR, { recursive: true, mode: 0o700 });
+}
+
+export function loadStoredConfig(): StoredConfig {
+  try {
+    if (!fs.existsSync(CONFIG_FILE)) return {};
+    const raw = fs.readFileSync(CONFIG_FILE, "utf8");
+    return JSON.parse(raw) as StoredConfig;
+  } catch {
+    return {};
+  }
+}
+
+export function saveStoredConfig(update: StoredConfig): StoredConfig {
+  ensureConfigDir();
+  const current = loadStoredConfig();
+  const merged: StoredConfig = { ...current, ...update };
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(merged, null, 2), {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  try {
+    fs.chmodSync(CONFIG_FILE, 0o600);
+  } catch {
+    // ignore on platforms without POSIX chmod
+  }
+  return merged;
+}
+
+export function redactApiKey(key: string): string | null {
+  const trimmed = key.trim();
+  if (!trimmed) return null;
+  if (trimmed.length <= 10) return "***";
+  return `${trimmed.slice(0, 8)}…${trimmed.slice(-4)}`;
+}
+
+export function initRuntimeConfig(): StudioRuntimeConfig {
+  ensureConfigDir();
+  const stored = loadStoredConfig();
+
+  const port = Number(process.env.STUDIO_PORT ?? 4310);
+  const authToken =
+    process.env.STUDIO_AUTH_TOKEN?.trim() || crypto.randomBytes(24).toString("hex");
+
+  fs.writeFileSync(RUNTIME_TOKEN_FILE, authToken, { encoding: "utf8", mode: 0o600 });
+  try {
+    fs.chmodSync(RUNTIME_TOKEN_FILE, 0o600);
+  } catch {
+    // ignore
+  }
+
+  const initialWorkspace = process.env.STUDIO_WORKSPACE_ROOT
+    ? path.resolve(process.env.STUDIO_WORKSPACE_ROOT)
+    : process.cwd();
+
+  const envApiKey =
+    process.env.TOKEN_PLAN_API_KEY?.trim() ||
+    process.env.ALIBABA_TOKEN_PLAN_API_KEY?.trim() ||
+    "";
+  const storedApiKey = stored.tokenPlanApiKey?.trim() || "";
+  const tokenPlanApiKey = envApiKey || storedApiKey;
+  const apiKeySource: ApiKeySource = envApiKey
+    ? "env"
+    : storedApiKey
+      ? "config"
+      : "none";
+
+  const authMode: StudioAuthMode =
+    process.env.STUDIO_AUTH_MODE?.trim().toLowerCase() === "cf-access"
+      ? "cf-access"
+      : "token";
+
+  const extraHosts = (process.env.STUDIO_ALLOWED_HOSTS ?? "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase().replace(/^https?:\/\//, "").split(":")[0] ?? "")
+    .filter(Boolean);
+  const allowedHosts = [...new Set(["127.0.0.1", "localhost", ...extraHosts])];
+
+  return {
+    port,
+    authToken,
+    authMode,
+    allowedHosts,
+    workspaceRoot: fs.realpathSync(initialWorkspace),
+    tokenPlanApiKey,
+    apiKeySource,
+    defaultModel:
+      stored.defaultModel?.trim() || process.env.STUDIO_DEFAULT_MODEL?.trim() || "glm-5.3",
+    systemPrompt: stored.systemPrompt ?? process.env.STUDIO_SYSTEM_PROMPT ?? "",
+    maxConcurrentAgents:
+      stored.maxConcurrentAgents ?? Number(process.env.MAX_CONCURRENT_AGENTS ?? 2),
+    openCodeServerUrl:
+      stored.openCodeServerUrl ?? process.env.OPENCODE_SERVER_URL ?? "http://127.0.0.1:4096",
+    acpCommand: stored.acpCommand ?? process.env.ACP_COMMAND ?? "qwen",
+    acpArgs: stored.acpArgs ?? process.env.ACP_ARGS ?? "--acp",
+    enabledModels: Array.isArray(stored.enabledModels) ? stored.enabledModels : null,
+  };
+}

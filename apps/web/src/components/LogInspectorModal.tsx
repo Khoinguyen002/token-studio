@@ -1,0 +1,1318 @@
+import type {
+  LlmRequestDetail,
+  LlmRequestSummary,
+  LogsStatsResponse,
+  LogLevel,
+  LogSubsystem,
+  SystemLogEntry,
+  TurnTraceResponse,
+} from "@studio/protocol";
+import {
+  Activity,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
+  Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  ScrollText,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { api, buildWsUrl } from "../lib/api";
+import { ModalShell } from "./ModalShell";
+import type { NotifyFn } from "./ToastViewport";
+
+export interface LogInspectorTarget {
+  tab?: "llm" | "events" | "trace";
+  turnId?: string;
+}
+
+interface LogInspectorModalProps {
+  open: boolean;
+  activeSessionId: string | null;
+  target: LogInspectorTarget | null;
+  onClose: () => void;
+  onToast: NotifyFn;
+}
+
+type DetailSubTab = "summary" | "input" | "output" | "raw";
+type CorrelationFilter = {
+  kind: "trace" | "turn" | "llm" | "tool" | "session";
+  value: string;
+};
+
+const CORRELATION_PALETTE = [
+  "bg-blue-500/15 text-blue-300 border-blue-400/30",
+  "bg-emerald-500/15 text-emerald-300 border-emerald-400/30",
+  "bg-amber-500/15 text-amber-300 border-amber-400/30",
+  "bg-cyan-500/15 text-cyan-300 border-cyan-400/30",
+  "bg-pink-500/15 text-pink-300 border-pink-400/30",
+  "bg-indigo-500/15 text-indigo-300 border-indigo-400/30",
+];
+
+function correlationColor(key: string): string {
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  return CORRELATION_PALETTE[hash % CORRELATION_PALETTE.length]!;
+}
+
+function shortCorrelationId(raw: string): string {
+  const cleaned = raw.replace(/^trace-/, "");
+  return cleaned.length > 10 ? cleaned.slice(0, 8) : cleaned;
+}
+
+const SUBSYSTEMS: LogSubsystem[] = [
+  "llm",
+  "agent",
+  "tool",
+  "adapter",
+  "ui",
+  "ws",
+  "http",
+  "fs",
+  "terminal",
+  "system",
+];
+
+const LEVELS: LogLevel[] = ["debug", "info", "warn", "error"];
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function buildRedactedCurl(req: LlmRequestDetail): string {
+  const baseUrl =
+    req.provider === "anthropic"
+      ? "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic"
+      : "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1";
+  const url = `${baseUrl}/${req.endpoint.replace(/^\/+/, "")}`;
+  const body: Record<string, unknown> = {
+    model: req.requestedModel ?? req.actualModel ?? "auto",
+    ...(req.params ?? {}),
+  };
+  if (req.systemPrompt !== undefined) body.system = req.systemPrompt;
+  if (req.tools !== undefined) body.tools = req.tools;
+  if (req.messages !== undefined) body.messages = req.messages;
+
+  return [
+    `curl -X POST "${url}" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -H "Authorization: Bearer $TOKEN_PLAN_API_KEY" \\`,
+    `  -d '${JSON.stringify(body, null, 2).replace(/'/g, "'\\''")}'`,
+  ].join("\n");
+}
+
+function extractReadableContent(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    const parts = value.map((item) => {
+      if (typeof item === "string") return item;
+      if (item && typeof item === "object") {
+        const obj = item as Record<string, unknown>;
+        if (typeof obj.text === "string") return obj.text;
+        if (typeof obj.thinking === "string") return `[thinking]\n${obj.thinking}`;
+        if (obj.type === "tool_use") {
+          return `[tool_use: ${String(obj.name ?? "tool")}]\n${JSON.stringify(obj.input ?? {}, null, 2)}`;
+        }
+        if (obj.type === "tool_result") {
+          return `[tool_result: ${String(obj.tool_use_id ?? "")}]\n${extractReadableContent(obj.content)}`;
+        }
+      }
+      return JSON.stringify(item, null, 2);
+    });
+    return parts.filter(Boolean).join("\n\n");
+  }
+  if (value && typeof value === "object") {
+    return JSON.stringify(value, null, 2);
+  }
+  return value == null ? "" : String(value);
+}
+
+function describeMessageItem(raw: unknown): {
+  badge: string;
+  badgeCls: string;
+  isSystemLike: boolean;
+  readable: string;
+} {
+  if (!raw || typeof raw !== "object") {
+    return {
+      badge: "item",
+      badgeCls: "bg-agy-elevated text-zinc-300",
+      isSystemLike: false,
+      readable: String(raw ?? ""),
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const role = typeof obj.role === "string" ? obj.role : undefined;
+  const type = typeof obj.type === "string" ? obj.type : undefined;
+
+  if (type === "function_call" || type === "custom_tool_call") {
+    return {
+      badge: `call: ${String(obj.name ?? "tool")}`,
+      badgeCls: "bg-sky-500/15 text-sky-300 border border-sky-500/30",
+      isSystemLike: false,
+      readable:
+        typeof obj.arguments === "string"
+          ? obj.arguments
+          : typeof obj.input === "string"
+            ? obj.input
+            : JSON.stringify(obj.arguments ?? obj.input ?? {}, null, 2),
+    };
+  }
+  if (type === "function_call_output" || type === "custom_tool_call_output") {
+    return {
+      badge: `tool_output (${String(obj.call_id ?? "").slice(0, 12)})`,
+      badgeCls: "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30",
+      isSystemLike: false,
+      readable: extractReadableContent(obj.output),
+    };
+  }
+  if (role === "developer" || role === "system") {
+    return {
+      badge: role,
+      badgeCls: "bg-amber-500/15 text-amber-300 border border-amber-500/30",
+      isSystemLike: true,
+      readable: extractReadableContent(obj.content),
+    };
+  }
+  if (role === "user") {
+    return {
+      badge: "user",
+      badgeCls: "bg-amber-500/15 text-amber-300 border border-amber-400/30",
+      isSystemLike: false,
+      readable: extractReadableContent(obj.content),
+    };
+  }
+  if (role === "assistant") {
+    return {
+      badge: "assistant",
+      badgeCls: "bg-sky-500/15 text-sky-200 border border-sky-500/30",
+      isSystemLike: false,
+      readable: extractReadableContent(obj.content),
+    };
+  }
+  if (role === "tool") {
+    return {
+      badge: `tool (${String(obj.tool_call_id ?? "").slice(0, 12)})`,
+      badgeCls: "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30",
+      isSystemLike: false,
+      readable: extractReadableContent(obj.content),
+    };
+  }
+  return {
+    badge: type ?? role ?? "item",
+    badgeCls: "bg-agy-elevated text-zinc-300",
+    isSystemLike: false,
+    readable: JSON.stringify(obj, null, 2),
+  };
+}
+
+function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
+  const [rawMode, setRawMode] = useState(false);
+  const [expandedTools, setExpandedTools] = useState<Record<number, boolean>>({});
+  const [toolsListOpen, setToolsListOpen] = useState(true);
+
+  const allMessages = detail.messages ?? [];
+  const described = allMessages.map((m) => ({ raw: m, ...describeMessageItem(m) }));
+  const systemMessages = described.filter((m) => m.isSystemLike);
+  const chatMessages = described.filter((m) => !m.isSystemLike);
+
+  const topSystemText =
+    detail.systemPrompt !== undefined && detail.systemPrompt !== null
+      ? extractReadableContent(detail.systemPrompt)
+      : "";
+
+  const tools = detail.tools ?? [];
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between">
+        <div className="text-[11px] text-zinc-400">
+          System/Developer ({(topSystemText ? 1 : 0) + systemMessages.length}) • Tools ({tools.length}) • Chat History ({chatMessages.length})
+        </div>
+        <button
+          type="button"
+          onClick={() => setRawMode((v) => !v)}
+          className="px-2 py-0.5 rounded bg-agy-surface border border-white/[0.08] text-[11px] text-zinc-300 hover:bg-agy-elevated"
+        >
+          {rawMode ? "Switch to Readable View" : "Switch to Raw JSON"}
+        </button>
+      </div>
+
+      {/* 1. System & Developer Prompts */}
+      <div className="space-y-1.5">
+        <div className="text-[11px] font-semibold text-amber-300">
+          System / Developer Prompt
+        </div>
+        {!topSystemText && systemMessages.length === 0 ? (
+          <div className="p-2.5 rounded-lg bg-agy-surface/65 border border-white/[0.08] text-[11px] text-zinc-500">
+            Không có trường `system` / `instructions` hay message `developer` trong request này.
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {topSystemText && (
+              <div className="rounded-lg bg-agy-surface border border-amber-500/25 overflow-hidden">
+                <div className="px-3 py-1 bg-amber-500/10 border-b border-amber-500/20 text-[10px] font-mono text-amber-300">
+                  system / instructions ({topSystemText.length.toLocaleString()} chars)
+                </div>
+                <pre className="p-3 font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-words max-h-72 overflow-y-auto">
+                  {rawMode ? JSON.stringify(detail.systemPrompt, null, 2) : topSystemText}
+                </pre>
+              </div>
+            )}
+            {systemMessages.map((m, idx) => (
+              <div key={idx} className="rounded-lg bg-agy-surface border border-amber-500/25 overflow-hidden">
+                <div className="px-3 py-1 bg-amber-500/10 border-b border-amber-500/20 text-[10px] font-mono text-amber-300">
+                  {m.badge} ({m.readable.length.toLocaleString()} chars)
+                </div>
+                <pre className="p-3 font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-words max-h-72 overflow-y-auto">
+                  {rawMode ? JSON.stringify(m.raw, null, 2) : m.readable}
+                </pre>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* 2. Tools Loaded */}
+      <div className="space-y-1.5">
+        <button
+          type="button"
+          onClick={() => setToolsListOpen((v) => !v)}
+          className="flex items-center gap-1.5 text-[11px] font-semibold text-sky-300 hover:text-sky-200"
+        >
+          {toolsListOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+          <span>Tools Loaded ({tools.length})</span>
+        </button>
+
+        {toolsListOpen &&
+          (tools.length === 0 ? (
+            <div className="p-2.5 rounded-lg bg-agy-surface/65 border border-white/[0.08] text-[11px] text-zinc-500">
+              Không có tool schema nào được gửi lên model.
+            </div>
+          ) : rawMode ? (
+            <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-400 whitespace-pre-wrap break-words max-h-72 overflow-y-auto">
+              {JSON.stringify(tools, null, 2)}
+            </pre>
+          ) : (
+            <div className="space-y-1">
+              {tools.map((rawTool, idx) => {
+                const t = (rawTool && typeof rawTool === "object" ? rawTool : {}) as Record<string, unknown>;
+                const fn = (t.function && typeof t.function === "object" ? t.function : null) as Record<string, unknown> | null;
+                const name = String(t.name ?? fn?.name ?? t.type ?? `tool_${idx}`);
+                const typeLabel = String(t.type ?? "function");
+                const desc = String(t.description ?? fn?.description ?? "");
+                const open = Boolean(expandedTools[idx]);
+
+                return (
+                  <div key={idx} className="rounded-lg border border-white/[0.08] bg-agy-surface/75 overflow-hidden">
+                    <div
+                      onClick={() => setExpandedTools((p) => ({ ...p, [idx]: !open }))}
+                      className="px-2.5 py-1.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.05]"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0 font-mono text-[11px]">
+                        {open ? (
+                          <ChevronDown className="w-3 h-3 text-zinc-500 shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-3 h-3 text-zinc-500 shrink-0" />
+                        )}
+                        <span className="text-sky-300 font-medium">{name}</span>
+                        <span className="text-[10px] px-1 py-px rounded bg-agy-elevated text-zinc-400">
+                          {typeLabel}
+                        </span>
+                        {desc && (
+                          <span className="text-zinc-500 truncate font-sans text-[11px]">
+                            — {desc.split("\n")[0]}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {open && (
+                      <pre className="px-3 py-2 border-t border-white/[0.06] bg-agy-code font-mono text-[11px] text-zinc-300 whitespace-pre-wrap break-words max-h-60 overflow-y-auto">
+                        {JSON.stringify(rawTool, null, 2)}
+                      </pre>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+      </div>
+
+      {/* 3. Chat History / Messages */}
+      <div className="space-y-1.5">
+        <div className="text-[11px] font-semibold text-zinc-200">
+          Chat History & Tool Turns ({chatMessages.length})
+        </div>
+        {chatMessages.length === 0 ? (
+          <div className="p-2.5 rounded-lg bg-agy-surface/65 border border-white/[0.08] text-[11px] text-zinc-500">
+            No user/assistant messages.
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {chatMessages.map((m, idx) => (
+              <div key={idx} className="rounded-lg border border-white/[0.08] bg-agy-surface/80 overflow-hidden">
+                <div className="px-3 py-1 border-b border-white/[0.06] flex items-center justify-between bg-agy-surface">
+                  <span className={`text-[10px] font-mono px-1.5 py-px rounded ${m.badgeCls}`}>
+                    #{idx + 1} {m.badge}
+                  </span>
+                  <span className="text-[10px] font-mono text-zinc-500">
+                    {m.readable.length.toLocaleString()} chars
+                  </span>
+                </div>
+                <pre className="p-3 font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-words max-h-80 overflow-y-auto">
+                  {rawMode ? JSON.stringify(m.raw, null, 2) : m.readable}
+                </pre>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function StatusBadge({ status, httpStatus }: { status: string; httpStatus?: number }) {
+  const cls =
+    status === "completed"
+      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+      : status === "error"
+        ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
+        : status === "aborted"
+          ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+          : "bg-amber-500/15 text-amber-300 border-amber-400/30";
+  return (
+    <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${cls}`}>
+      {httpStatus ? `${httpStatus} ` : ""}
+      {status}
+    </span>
+  );
+}
+
+export function LogInspectorModal({
+  open,
+  activeSessionId,
+  target,
+  onClose,
+  onToast,
+}: LogInspectorModalProps) {
+  const [tab, setTab] = useState<"llm" | "events" | "trace">("llm");
+  const [scopeCurrentSession, setScopeCurrentSession] = useState(false);
+  const [stats, setStats] = useState<LogsStatsResponse | null>(null);
+
+  // LLM tab state
+  const [llmList, setLlmList] = useState<LlmRequestSummary[]>([]);
+  const [selectedLlmId, setSelectedLlmId] = useState<string | null>(null);
+  const [selectedDetail, setSelectedDetail] = useState<LlmRequestDetail | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailSubTab, setDetailSubTab] = useState<DetailSubTab>("summary");
+  const [copiedCurl, setCopiedCurl] = useState(false);
+
+  // Events tab state
+  const [events, setEvents] = useState<SystemLogEntry[]>([]);
+  const [filterSub, setFilterSub] = useState("");
+  const [filterLvl, setFilterLvl] = useState("");
+  const [searchQ, setSearchQ] = useState("");
+  const [corrFilter, setCorrFilter] = useState<CorrelationFilter | null>(null);
+  const [liveTail, setLiveTail] = useState(true);
+  const [droppedCount, setDroppedCount] = useState(0);
+
+  // Trace tab state
+  const [traceTurnId, setTraceTurnId] = useState<string | null>(null);
+  const [traceData, setTraceData] = useState<TurnTraceResponse | null>(null);
+  const [loadingTrace, setLoadingTrace] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    if (target?.turnId) {
+      setTraceTurnId(target.turnId);
+      setTab(target.tab ?? "trace");
+    } else if (target?.tab) {
+      setTab(target.tab);
+    }
+  }, [open, target]);
+
+  const loadStatsAndLists = useCallback(async () => {
+    const sid =
+      corrFilter?.kind === "session"
+        ? corrFilter.value
+        : scopeCurrentSession && activeSessionId
+          ? activeSessionId
+          : undefined;
+    const [statsRes, llmRes, evRes] = await Promise.all([
+      api.logsStats(),
+      api.listLlmRequests({ sessionId: scopeCurrentSession && activeSessionId ? activeSessionId : undefined, limit: 150 }),
+      api.listLogEvents({
+        sessionId: sid,
+        traceId: corrFilter?.kind === "trace" ? corrFilter.value : undefined,
+        turnId: corrFilter?.kind === "turn" ? corrFilter.value : undefined,
+        llmRequestId: corrFilter?.kind === "llm" ? corrFilter.value : undefined,
+        toolCallId: corrFilter?.kind === "tool" ? corrFilter.value : undefined,
+        subsystem: filterSub || undefined,
+        level: filterLvl || undefined,
+        q: searchQ.trim() || undefined,
+        limit: 150,
+      }),
+    ]);
+    setStats(statsRes.stats);
+    setLlmList(llmRes.requests);
+    setEvents(evRes.entries);
+    setSelectedLlmId((prev) => {
+      if (prev && llmRes.requests.some((r) => r.id === prev)) return prev;
+      return llmRes.requests[0]?.id ?? null;
+    });
+  }, [scopeCurrentSession, activeSessionId, filterSub, filterLvl, searchQ, corrFilter]);
+
+  useEffect(() => {
+    if (!open) return;
+    void loadStatsAndLists().catch((err) => {
+      onToast(err instanceof Error ? err.message : "Failed to load logs");
+    });
+  }, [open, loadStatsAndLists, onToast]);
+
+  // Lazy-load full LLM request detail from compressed blobs
+  useEffect(() => {
+    if (!open || !selectedLlmId) {
+      setSelectedDetail(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingDetail(true);
+    void api
+      .getLlmRequestDetail(selectedLlmId)
+      .then((res) => {
+        if (!cancelled) setSelectedDetail(res.request);
+      })
+      .catch(() => {
+        if (!cancelled) setSelectedDetail(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDetail(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, selectedLlmId]);
+
+  // Load turn trace when traceTurnId changes
+  useEffect(() => {
+    if (!open || !traceTurnId) return;
+    let cancelled = false;
+    setLoadingTrace(true);
+    void api
+      .getTurnTrace(traceTurnId)
+      .then((res) => {
+        if (!cancelled) setTraceData(res.trace);
+      })
+      .catch((err) => {
+        if (!cancelled) onToast(err instanceof Error ? err.message : "Failed to load turn trace");
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingTrace(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, traceTurnId, onToast]);
+
+  // Live tail over /ws/logs
+  useEffect(() => {
+    if (!open || !liveTail) return;
+    const ws = new WebSocket(buildWsUrl("/ws/logs"));
+    ws.onmessage = (raw) => {
+      try {
+        const msg = JSON.parse(String(raw.data)) as
+          | { type: "log_entry"; entry: SystemLogEntry }
+          | { type: "logs_dropped"; count: number };
+        if (msg.type === "logs_dropped") {
+          setDroppedCount((c) => c + msg.count);
+          return;
+        }
+        if (msg.type === "log_entry") {
+          const e = msg.entry;
+          if (scopeCurrentSession && activeSessionId && e.sessionId && e.sessionId !== activeSessionId) {
+            return;
+          }
+          if (corrFilter) {
+            if (corrFilter.kind === "trace" && e.traceId !== corrFilter.value) return;
+            if (corrFilter.kind === "turn" && e.turnId !== corrFilter.value) return;
+            if (corrFilter.kind === "llm" && e.llmRequestId !== corrFilter.value) return;
+            if (corrFilter.kind === "tool" && e.toolCallId !== corrFilter.value) return;
+            if (corrFilter.kind === "session" && e.sessionId !== corrFilter.value) return;
+          }
+          if (filterSub && e.subsystem !== filterSub) return;
+          if (filterLvl && e.level !== filterLvl) return;
+          setEvents((prev) => [e, ...prev].slice(0, 300));
+          if (e.subsystem === "llm" && (e.event === "llm.request.done" || e.event === "llm.request.error")) {
+            void loadStatsAndLists();
+          }
+        }
+      } catch {
+        // ignore
+      }
+    };
+    return () => ws.close();
+  }, [open, liveTail, scopeCurrentSession, activeSessionId, filterSub, filterLvl, corrFilter, loadStatsAndLists]);
+
+  const handleCopyCurl = () => {
+    if (!selectedDetail) return;
+    void navigator.clipboard.writeText(buildRedactedCurl(selectedDetail)).then(() => {
+      setCopiedCurl(true);
+      onToast("Đã copy redacted cURL.", "success");
+      setTimeout(() => setCopiedCurl(false), 1500);
+    });
+  };
+
+  return (
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      ariaLabel="Observability & LLM Wire Inspector"
+      panelClassName="w-full max-w-6xl h-[86vh] bg-agy-canvas border border-white/[0.09] rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+    >
+        {/* Header */}
+        <div className="h-12 px-4 border-b border-white/[0.08] flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+              <ScrollText className="w-4 h-4 text-amber-400" />
+              <span>Observability & LLM Wire Inspector</span>
+            </div>
+
+            <div className="flex items-center gap-1 bg-agy-surface p-0.5 rounded-lg border border-white/[0.08]">
+              <button
+                type="button"
+                onClick={() => setTab("llm")}
+                className={`px-2.5 py-1 rounded-md text-xs transition-colors ${
+                  tab === "llm" ? "bg-agy-elevated text-zinc-100 font-medium" : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                LLM Requests ({llmList.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab("events")}
+                className={`px-2.5 py-1 rounded-md text-xs transition-colors ${
+                  tab === "events" ? "bg-agy-elevated text-zinc-100 font-medium" : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                System Events
+              </button>
+              {traceTurnId && (
+                <button
+                  type="button"
+                  onClick={() => setTab("trace")}
+                  className={`px-2.5 py-1 rounded-md text-xs transition-colors ${
+                    tab === "trace" ? "bg-amber-500/20 text-amber-200 font-medium" : "text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  Turn Trace
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {stats && (
+              <span className="hidden lg:inline text-[11px] font-mono text-zinc-500">
+                {stats.llmRequestsCount} reqs • {stats.blobsCount} blobs ({formatBytes(stats.totalBlobBytes)})
+              </span>
+            )}
+
+            {activeSessionId && (
+              <label className="flex items-center gap-1.5 text-xs text-zinc-400 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={scopeCurrentSession}
+                  onChange={(e) => setScopeCurrentSession(e.target.checked)}
+                  className="accent-amber-400"
+                />
+                <span>Current session</span>
+              </label>
+            )}
+
+            {activeSessionId && (
+              <button
+                type="button"
+                onClick={() => {
+                  void api
+                    .exportSessionJsonl(activeSessionId)
+                    .then(() => onToast("Đã xuất file JSONL.", "success"))
+                    .catch((err) =>
+                      onToast(err instanceof Error ? err.message : "Export failed", "error"),
+                    );
+                }}
+                title="Export active session as AGY-style JSONL"
+                className="px-2 py-1 rounded-md bg-agy-surface border border-white/[0.08] hover:bg-agy-elevated text-xs text-zinc-300 flex items-center gap-1"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">JSONL</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void loadStatsAndLists()}
+              title="Refresh logs"
+              className="p-1.5 rounded-md bg-agy-surface border border-white/[0.08] hover:bg-agy-elevated text-zinc-400 hover:text-zinc-100"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                void api
+                  .clearLogs()
+                  .then(() => {
+                    setSelectedLlmId(null);
+                    setSelectedDetail(null);
+                    setTraceData(null);
+                    void loadStatsAndLists();
+                    onToast("Đã xóa toàn bộ logs.", "success");
+                  })
+                  .catch((err) => {
+                    onToast(err instanceof Error ? err.message : "Failed to clear logs", "error");
+                  });
+              }}
+              title="Clear all logs"
+              className="p-1.5 rounded-md bg-agy-surface border border-white/[0.08] hover:bg-rose-500/20 text-zinc-400 hover:text-rose-300"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-agy-elevated"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* TAB 1: LLM Requests Inspector */}
+        {tab === "llm" && (
+          <div className="flex-1 min-h-0 flex overflow-hidden">
+            {/* Left list */}
+            <div className="w-80 shrink-0 border-r border-white/[0.08] overflow-y-auto divide-y divide-white/[0.06]">
+              {llmList.length === 0 ? (
+                <div className="p-6 text-center text-xs text-zinc-500 space-y-2.5">
+                  <div>
+                    {scopeCurrentSession && stats && stats.llmRequestsCount > 0
+                      ? `Phiên hiện tại chưa có request nào (có ${stats.llmRequestsCount} request ở các phiên khác).`
+                      : "Chưa có LLM wire request nào. Gửi 1 prompt để bắt toàn bộ HTTP request/response tới Alibaba Token Plan."}
+                  </div>
+                  {scopeCurrentSession && stats && stats.llmRequestsCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setScopeCurrentSession(false)}
+                      className="px-3 py-1 rounded-lg bg-amber-500/15 border border-amber-400/30 text-amber-200 hover:bg-amber-500/25 transition-colors"
+                    >
+                      Hiện tất cả phiên ({stats.llmRequestsCount})
+                    </button>
+                  )}
+                </div>
+              ) : (
+                llmList.map((r) => {
+                  const selected = r.id === selectedLlmId;
+                  return (
+                    <div
+                      key={r.id}
+                      onClick={() => setSelectedLlmId(r.id)}
+                      className={`p-3 cursor-pointer space-y-1 transition-colors ${
+                        selected ? "bg-amber-500/15" : "hover:bg-agy-surface/80"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-mono font-medium text-zinc-100 truncate">
+                          #{r.stepIndex} {r.actualModel ?? r.requestedModel ?? r.endpoint}
+                        </span>
+                        <StatusBadge status={r.status} httpStatus={r.httpStatus} />
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500">
+                        <span className="truncate">
+                          {r.provider} • {r.endpoint}
+                        </span>
+                        <span>{r.durationMs != null ? `${(r.durationMs / 1000).toFixed(2)}s` : "..."}</span>
+                      </div>
+                      <div className="flex items-center gap-2 text-[10px] font-mono text-zinc-400">
+                        <span>in:{r.usage.inputTokens ?? 0}</span>
+                        {r.usage.cachedTokens ? (
+                          <span className="text-emerald-400/90">cache:{r.usage.cachedTokens}</span>
+                        ) : null}
+                        <span>out:{r.usage.outputTokens ?? 0}</span>
+                        {r.ttftMs != null && <span>ttft:{r.ttftMs}ms</span>}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Right detail */}
+            <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+              {!selectedLlmId ? (
+                <div className="flex-1 flex items-center justify-center text-xs text-zinc-500">
+                  Chọn một LLM request bên trái để xem chi tiết.
+                </div>
+              ) : loadingDetail ? (
+                <div className="flex-1 flex items-center justify-center gap-2 text-xs text-zinc-400">
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                  <span>Loading compressed blobs...</span>
+                </div>
+              ) : !selectedDetail ? (
+                <div className="flex-1 flex items-center justify-center text-xs text-zinc-500">
+                  Không tải được chi tiết request.
+                </div>
+              ) : (
+                <>
+                  <div className="px-4 py-2 border-b border-white/[0.08] flex items-center justify-between gap-2 bg-agy-sidebar/70 shrink-0">
+                    <div className="flex items-center gap-1">
+                      {(["summary", "input", "output", "raw"] as DetailSubTab[]).map((st) => {
+                        const toolsN = selectedDetail.tools?.length ?? 0;
+                        const msgsN = selectedDetail.messages?.length ?? 0;
+                        const outCallsN = selectedDetail.response?.toolCalls?.length ?? 0;
+                        const label =
+                          st === "input"
+                            ? `Input (${toolsN} tools · ${msgsN} msgs)`
+                            : st === "output"
+                              ? `Output${outCallsN > 0 ? ` (${outCallsN} calls)` : ""}`
+                              : st === "raw"
+                                ? "Raw JSON"
+                                : "Summary";
+                        return (
+                          <button
+                            key={st}
+                            type="button"
+                            onClick={() => setDetailSubTab(st)}
+                            className={`px-2.5 py-1 rounded text-xs ${
+                              detailSubTab === st
+                                ? "bg-agy-elevated text-zinc-100 font-medium"
+                                : "text-zinc-400 hover:text-zinc-200"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCopyCurl}
+                      className="px-2 py-1 rounded bg-agy-surface border border-white/[0.08] hover:bg-agy-elevated text-[11px] text-zinc-300 flex items-center gap-1"
+                    >
+                      {copiedCurl ? (
+                        <>
+                          <Check className="w-3 h-3 text-emerald-400" />
+                          <span className="text-emerald-400">Copied cURL</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>Copy redacted cURL</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4 text-xs">
+                    {detailSubTab === "summary" && (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                          <div className="p-2.5 rounded-lg bg-agy-surface/80 border border-white/[0.08] min-w-0">
+                            <div className="text-[10px] text-zinc-500">Model (Requested → Actual)</div>
+                            <div
+                              className="font-mono text-zinc-100 mt-0.5 truncate"
+                              title={`${selectedDetail.requestedModel ?? "—"} → ${selectedDetail.actualModel ?? "—"}`}
+                            >
+                              {selectedDetail.requestedModel &&
+                              selectedDetail.actualModel &&
+                              selectedDetail.requestedModel === selectedDetail.actualModel
+                                ? selectedDetail.actualModel
+                                : `${selectedDetail.requestedModel ?? "—"} → ${selectedDetail.actualModel ?? "—"}`}
+                            </div>
+                          </div>
+                          <div className="p-2.5 rounded-lg bg-agy-surface/80 border border-white/[0.08]">
+                            <div className="text-[10px] text-zinc-500">TTFT / Duration</div>
+                            <div className="font-mono text-zinc-100 mt-0.5">
+                              {selectedDetail.ttftMs != null ? `${selectedDetail.ttftMs}ms` : "—"} /{" "}
+                              {selectedDetail.durationMs != null ? `${selectedDetail.durationMs}ms` : "—"}
+                            </div>
+                          </div>
+                          <div className="p-2.5 rounded-lg bg-agy-surface/80 border border-white/[0.08]">
+                            <div className="text-[10px] text-zinc-500">Tokens (in / cache / out)</div>
+                            <div className="font-mono text-zinc-100 mt-0.5">
+                              {selectedDetail.usage.inputTokens ?? 0} /{" "}
+                              <span className="text-emerald-400">{selectedDetail.usage.cachedTokens ?? 0}</span> /{" "}
+                              {selectedDetail.usage.outputTokens ?? 0}
+                            </div>
+                          </div>
+                          <div className="p-2.5 rounded-lg bg-agy-surface/80 border border-white/[0.08]">
+                            <div className="text-[10px] text-zinc-500">Stop Reason / Source</div>
+                            <div className="font-mono text-zinc-100 mt-0.5">
+                              {selectedDetail.stopReason ?? "—"} ({selectedDetail.source})
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="p-3 rounded-lg bg-agy-surface/65 border border-white/[0.08] font-mono text-[11px] space-y-1 text-zinc-300">
+                          <div>Request ID: {selectedDetail.id}</div>
+                          <div>Upstream Request ID: {selectedDetail.upstreamRequestId ?? "—"}</div>
+                          <div>Turn ID: {selectedDetail.turnId ?? "—"}</div>
+                          <div>Endpoint: {selectedDetail.provider} {selectedDetail.endpoint}</div>
+                          {selectedDetail.error && (
+                            <div className="text-rose-300 pt-1">Error: {selectedDetail.error}</div>
+                          )}
+                        </div>
+
+                        {/* Quick jump strip to System Prompt, Tools & Chat History */}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setDetailSubTab("input")}
+                            className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/30 text-amber-200 hover:bg-amber-500/25 text-xs font-medium"
+                          >
+                            Xem System Prompt, {selectedDetail.tools?.length ?? 0} Tools & {selectedDetail.messages?.length ?? 0} Messages →
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDetailSubTab("output")}
+                            className="px-2.5 py-1.5 rounded-lg bg-agy-surface border border-white/[0.08] text-zinc-200 hover:bg-agy-elevated text-xs"
+                          >
+                            Xem Output ({selectedDetail.response?.toolCalls?.length ?? 0} tool calls) →
+                          </button>
+                        </div>
+
+                        {selectedDetail.params && Object.keys(selectedDetail.params).length > 0 && (
+                          <div>
+                            <div className="text-[11px] font-semibold text-zinc-400 mb-1">
+                              All Request Parameters
+                            </div>
+                            <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-300 overflow-x-auto">
+                              {JSON.stringify(selectedDetail.params, null, 2)}
+                            </pre>
+                          </div>
+                        )}
+
+                        {selectedDetail.requestHeaders &&
+                          Object.keys(selectedDetail.requestHeaders).length > 0 && (
+                            <div>
+                              <div className="text-[11px] font-semibold text-zinc-400 mb-1">
+                                Request Headers (Redacted)
+                              </div>
+                              <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-400 overflow-x-auto">
+                                {JSON.stringify(selectedDetail.requestHeaders, null, 2)}
+                              </pre>
+                            </div>
+                          )}
+                      </div>
+                    )}
+
+                    {detailSubTab === "input" && (
+                      <InputInspectorSection detail={selectedDetail} />
+                    )}
+
+                    {detailSubTab === "output" && (
+                      <div className="space-y-4">
+                        {selectedDetail.response?.thinking && (
+                          <div>
+                            <div className="text-[11px] font-semibold text-amber-300 mb-1">Thinking</div>
+                            <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-300 whitespace-pre-wrap break-words max-h-72 overflow-y-auto">
+                              {selectedDetail.response.thinking}
+                            </pre>
+                          </div>
+                        )}
+
+                        {selectedDetail.response?.text && (
+                          <div>
+                            <div className="text-[11px] font-semibold text-zinc-200 mb-1">Text Output</div>
+                            <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-200 whitespace-pre-wrap break-words max-h-96 overflow-y-auto">
+                              {selectedDetail.response.text}
+                            </pre>
+                          </div>
+                        )}
+
+                        {selectedDetail.response?.toolCalls && selectedDetail.response.toolCalls.length > 0 && (
+                          <div>
+                            <div className="text-[11px] font-semibold text-sky-300 mb-1">
+                              Tool Calls ({selectedDetail.response.toolCalls.length})
+                            </div>
+                            <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-300 whitespace-pre-wrap break-words">
+                              {JSON.stringify(selectedDetail.response.toolCalls, null, 2)}
+                            </pre>
+                          </div>
+                        )}
+
+                        {selectedDetail.response?.rawErrorBody && (
+                          <div>
+                            <div className="text-[11px] font-semibold text-rose-300 mb-1">Raw Error Body</div>
+                            <pre className="p-3 rounded-lg bg-rose-950/30 border border-rose-500/30 font-mono text-[11px] text-rose-200 whitespace-pre-wrap break-words">
+                              {selectedDetail.response.rawErrorBody}
+                            </pre>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {detailSubTab === "raw" && (
+                      <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-300 whitespace-pre-wrap break-words">
+                        {JSON.stringify(selectedDetail, null, 2)}
+                      </pre>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: System Events Stream */}
+        {tab === "events" && (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <div className="px-4 py-2 border-b border-white/[0.08] flex flex-wrap items-center gap-2 bg-agy-sidebar/70 shrink-0">
+              <select
+                value={filterSub}
+                onChange={(e) => setFilterSub(e.target.value)}
+                className="bg-agy-code border border-white/[0.08] rounded px-2 py-1 text-xs text-zinc-300"
+              >
+                <option value="">All subsystems</option>
+                {SUBSYSTEMS.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={filterLvl}
+                onChange={(e) => setFilterLvl(e.target.value)}
+                className="bg-agy-code border border-white/[0.08] rounded px-2 py-1 text-xs text-zinc-300"
+              >
+                <option value="">All levels</option>
+                {LEVELS.map((l) => (
+                  <option key={l} value={l}>
+                    {l}
+                  </option>
+                ))}
+              </select>
+
+              <input
+                value={searchQ}
+                onChange={(e) => setSearchQ(e.target.value)}
+                placeholder="Filter event, summary, or trace/turn/llm/session ID..."
+                className="flex-1 min-w-48 bg-agy-code border border-white/[0.08] rounded px-2.5 py-1 text-xs text-zinc-200 focus:outline-none focus:border-amber-400/50"
+              />
+
+              {corrFilter && (
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-mono ${correlationColor(corrFilter.value)}`}
+                >
+                  <span>
+                    {corrFilter.kind}:{shortCorrelationId(corrFilter.value)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCorrFilter(null)}
+                    title="Clear correlation filter"
+                    aria-label="Clear correlation filter"
+                    className="hover:text-white"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setLiveTail((v) => !v)}
+                className={`px-2.5 py-1 rounded border text-xs flex items-center gap-1 ${
+                  liveTail
+                    ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+                    : "bg-agy-surface border-white/[0.08] text-zinc-400"
+                }`}
+              >
+                {liveTail ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                <span>{liveTail ? "Live" : "Paused"}</span>
+              </button>
+
+              {droppedCount > 0 && (
+                <span className="text-[11px] font-mono text-amber-300">
+                  dropped: {droppedCount}
+                </span>
+              )}
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-white/[0.05] font-mono text-xs">
+              {events.length === 0 ? (
+                <div className="p-8 text-center text-zinc-500">No log events match current filters.</div>
+              ) : (
+                events.map((ev) => {
+                  const lvlCls =
+                    ev.level === "error"
+                      ? "text-rose-400"
+                      : ev.level === "warn"
+                        ? "text-amber-300"
+                        : ev.level === "debug"
+                          ? "text-zinc-500"
+                          : "text-sky-300";
+                  const primaryGroupId = ev.traceId ?? ev.turnId;
+                  const primaryGroupKind: "trace" | "turn" = ev.traceId ? "trace" : "turn";
+                  const isHighlighted =
+                    corrFilter !== null &&
+                    ((corrFilter.kind === "trace" && ev.traceId === corrFilter.value) ||
+                      (corrFilter.kind === "turn" && ev.turnId === corrFilter.value) ||
+                      (corrFilter.kind === "llm" && ev.llmRequestId === corrFilter.value) ||
+                      (corrFilter.kind === "tool" && ev.toolCallId === corrFilter.value) ||
+                      (corrFilter.kind === "session" && ev.sessionId === corrFilter.value));
+
+                  return (
+                    <div
+                      key={ev.id}
+                      className={`px-4 py-2 hover:bg-agy-surface/65 flex flex-col gap-1 transition-colors ${
+                        isHighlighted ? "bg-amber-500/[0.07]" : ""
+                      }`}
+                    >
+                      <div className="flex items-start gap-2">
+                        <span className="text-[10.5px] text-zinc-600 shrink-0 w-16 tabular-nums">
+                          {new Date(ev.ts).toLocaleTimeString()}
+                        </span>
+                        <span className={`text-[10px] uppercase w-11 shrink-0 ${lvlCls}`}>
+                          {ev.level}
+                        </span>
+                        <span className="text-[10px] px-1.5 py-px rounded bg-agy-surface border border-white/[0.08] text-zinc-400 shrink-0">
+                          {ev.subsystem}
+                        </span>
+                        <span className="text-[11px] text-amber-300/90 shrink-0">{ev.event}</span>
+                        <span className="text-[11.5px] text-zinc-200 flex-1 min-w-0 break-words">
+                          {ev.summary}
+                        </span>
+                        {ev.durationMs != null && (
+                          <span className="text-[10px] text-zinc-500 shrink-0 tabular-nums">
+                            {ev.durationMs}ms
+                          </span>
+                        )}
+                      </div>
+
+                      {(primaryGroupId || ev.llmRequestId || ev.toolCallId || ev.sessionId) && (
+                        <div className="pl-[124px] flex flex-wrap items-center gap-1.5">
+                          {primaryGroupId && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCorrFilter((curr) =>
+                                  curr?.kind === primaryGroupKind && curr.value === primaryGroupId
+                                    ? null
+                                    : { kind: primaryGroupKind, value: primaryGroupId },
+                                )
+                              }
+                              title={`Filter all events with ${primaryGroupKind} ID: ${primaryGroupId}`}
+                              className={`text-[10px] px-1.5 py-px rounded border transition-opacity hover:opacity-90 ${correlationColor(primaryGroupId)}`}
+                            >
+                              {primaryGroupKind}:{shortCorrelationId(primaryGroupId)}
+                            </button>
+                          )}
+
+                          {ev.llmRequestId && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCorrFilter((curr) =>
+                                  curr?.kind === "llm" && curr.value === ev.llmRequestId
+                                    ? null
+                                    : { kind: "llm", value: ev.llmRequestId! },
+                                )
+                              }
+                              title={`Filter events for LLM Request: ${ev.llmRequestId}`}
+                              className="text-[10px] px-1.5 py-px rounded border bg-agy-surface border-white/[0.1] text-zinc-300 hover:text-white hover:border-amber-400/40"
+                            >
+                              llm:{shortCorrelationId(ev.llmRequestId)}
+                            </button>
+                          )}
+
+                          {ev.toolCallId && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCorrFilter((curr) =>
+                                  curr?.kind === "tool" && curr.value === ev.toolCallId
+                                    ? null
+                                    : { kind: "tool", value: ev.toolCallId! },
+                                )
+                              }
+                              title={`Filter events for Tool Call: ${ev.toolCallId}`}
+                              className="text-[10px] px-1.5 py-px rounded border bg-agy-surface border-white/[0.1] text-amber-300/90 hover:border-amber-400/40"
+                            >
+                              tool:{shortCorrelationId(ev.toolCallId)}
+                            </button>
+                          )}
+
+                          {ev.sessionId && !scopeCurrentSession && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCorrFilter((curr) =>
+                                  curr?.kind === "session" && curr.value === ev.sessionId
+                                    ? null
+                                    : { kind: "session", value: ev.sessionId! },
+                                )
+                              }
+                              title={`Filter events for Session: ${ev.sessionId}`}
+                              className="text-[10px] px-1.5 py-px rounded border bg-agy-code border-white/[0.07] text-zinc-400 hover:text-zinc-200 hover:border-white/[0.18]"
+                            >
+                              sess:{shortCorrelationId(ev.sessionId)}
+                            </button>
+                          )}
+
+                          {ev.llmRequestId && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedLlmId(ev.llmRequestId!);
+                                setTab("llm");
+                              }}
+                              className="text-[10px] text-amber-400 hover:underline ml-1"
+                            >
+                              inspect LLM →
+                            </button>
+                          )}
+
+                          {ev.turnId && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTraceTurnId(ev.turnId!);
+                                setTab("trace");
+                              }}
+                              className="text-[10px] text-zinc-400 hover:text-amber-300 hover:underline ml-1"
+                            >
+                              turn trace →
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: Turn Trace */}
+        {tab === "trace" && (
+          <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-5">
+            {loadingTrace ? (
+              <div className="py-12 flex items-center justify-center gap-2 text-xs text-zinc-400">
+                <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                <span>Loading unified turn trace...</span>
+              </div>
+            ) : !traceData ? (
+              <div className="py-12 text-center text-xs text-zinc-500">No trace data found.</div>
+            ) : (
+              <>
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
+                    <Activity className="w-4 h-4 text-amber-400" />
+                    <span>LLM Wire Requests ({traceData.llmRequests.length})</span>
+                  </div>
+                  {traceData.llmRequests.length === 0 ? (
+                    <p className="text-xs text-zinc-500">No LLM requests recorded for this turn.</p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {traceData.llmRequests.map((r) => (
+                        <div
+                          key={r.id}
+                          onClick={() => {
+                            setSelectedLlmId(r.id);
+                            setTab("llm");
+                          }}
+                          className="p-2.5 rounded-lg bg-agy-surface/80 hover:bg-white/[0.05] border border-white/[0.08] cursor-pointer flex items-center justify-between gap-3 text-xs font-mono"
+                        >
+                          <div className="min-w-0">
+                            <span className="text-amber-300">Step #{r.stepIndex}</span>{" "}
+                            <span className="text-zinc-100">{r.actualModel ?? r.requestedModel ?? r.endpoint}</span>{" "}
+                            <span className="text-zinc-500">({r.provider} {r.endpoint})</span>
+                          </div>
+                          <div className="flex items-center gap-3 shrink-0 text-[11px] text-zinc-400">
+                            <span>
+                              in:{r.usage.inputTokens ?? 0} / cache:{r.usage.cachedTokens ?? 0} / out:{r.usage.outputTokens ?? 0}
+                            </span>
+                            {r.ttftMs != null && <span>ttft:{r.ttftMs}ms</span>}
+                            {r.durationMs != null && <span>{(r.durationMs / 1000).toFixed(2)}s</span>}
+                            <StatusBadge status={r.status} httpStatus={r.httpStatus} />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
+                    <Wrench className="w-4 h-4 text-sky-400" />
+                    <span>Tool Executions ({traceData.toolExecutions.length})</span>
+                  </div>
+                  {traceData.toolExecutions.length === 0 ? (
+                    <p className="text-xs text-zinc-500">No tool executions in this turn.</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {traceData.toolExecutions.map((t) => (
+                        <div
+                          key={t.id}
+                          className="p-3 rounded-lg bg-agy-surface/75 border border-white/[0.08] space-y-1.5 text-xs font-mono"
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="text-sky-300 font-medium">{t.toolName}</span>
+                            <span className="text-[11px] text-zinc-500">
+                              {t.durationMs != null ? `${t.durationMs}ms` : ""} {t.isError ? "• ERROR" : ""}
+                            </span>
+                          </div>
+                          <pre className="p-2 rounded bg-agy-code text-[11px] text-zinc-400 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
+                            {JSON.stringify(t.fullInput ?? t.inputPreview ?? {}, null, 2)}
+                          </pre>
+                          {(t.fullOutput !== undefined || t.outputPreview) && (
+                            <pre className="p-2 rounded bg-agy-code text-[11px] text-zinc-300 whitespace-pre-wrap break-words max-h-56 overflow-y-auto">
+                              {typeof (t.fullOutput ?? t.outputPreview) === "string"
+                                ? String(t.fullOutput ?? t.outputPreview)
+                                : JSON.stringify(t.fullOutput ?? t.outputPreview, null, 2)}
+                            </pre>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold text-zinc-200">
+                    Turn Events ({traceData.systemLogs.length})
+                  </div>
+                  <div className="rounded-lg border border-white/[0.08] divide-y divide-white/[0.06] font-mono text-[11px]">
+                    {traceData.systemLogs.map((ev) => (
+                      <div key={ev.id} className="px-3 py-1.5 flex items-center gap-2">
+                        <span className="text-zinc-600 shrink-0">
+                          {new Date(ev.ts).toLocaleTimeString()}
+                        </span>
+                        <span className="text-amber-300 shrink-0">{ev.event}</span>
+                        <span className="text-zinc-300 truncate">{ev.summary}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+    </ModalShell>
+  );
+}

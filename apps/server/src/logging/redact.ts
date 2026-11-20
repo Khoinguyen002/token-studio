@@ -1,0 +1,131 @@
+const SENSITIVE_KEYS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "x-api-key",
+  "x-studio-token",
+  "cookie",
+  "set-cookie",
+  "tokenplanapikey",
+  "apikey",
+  "api_key",
+  "anthropic_auth_token",
+  "anthropic_api_key",
+  "openai_api_key",
+  "dashscope_api_key",
+  "access_token",
+  "refresh_token",
+  "private_key",
+]);
+
+const SECRET_PATTERNS: Array<{ regex: RegExp; replace: (m: string) => string }> = [
+  {
+    regex: /(?<![A-Za-z0-9_-])(sk-studio-proxy-[A-Za-z0-9_-]{8,})/g,
+    replace: (m) => `sk-studio-proxy-…${m.slice(-4)}`,
+  },
+  {
+    regex: /(?<![A-Za-z0-9_-])(sk-sp-[A-Za-z0-9_-]{8,})/g,
+    replace: (m) => `sk-sp-…${m.slice(-4)}`,
+  },
+  {
+    regex: /(?<![A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{16,})/g,
+    replace: (m) => `sk-…${m.slice(-4)}`,
+  },
+  {
+    regex: /(?<![A-Za-z0-9_-])(LTAI[A-Za-z0-9]{12,})/g,
+    replace: (m) => `LTAI…${m.slice(-4)}`,
+  },
+  {
+    regex: /(?<![A-Za-z0-9_-])(AKIA[0-9A-Z]{16})/g,
+    replace: (m) => `AKIA…${m.slice(-4)}`,
+  },
+  {
+    regex: /(?<![A-Za-z0-9_-])(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g,
+    replace: (m) => `${m.slice(0, 4)}…${m.slice(-4)}`,
+  },
+  {
+    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    replace: () => "[REDACTED_PRIVATE_KEY]",
+  },
+  {
+    regex: /(https?:\/\/[^/\s:@]+):([^/\s@]+)@/g,
+    replace: (m) => {
+      const idx = m.indexOf("://");
+      const colonIdx = m.indexOf(":", idx + 3);
+      return `${m.slice(0, colonIdx)}:[REDACTED]@`;
+    },
+  },
+];
+
+export interface RedactContext {
+  getExactSecrets: () => Array<{ value: string; mask: string }>;
+}
+
+export function maskSecretValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("Bearer ")) {
+    const token = trimmed.slice(7).trim();
+    return `Bearer ${maskSecretValue(token)}`;
+  }
+  if (trimmed.startsWith("sk-studio-proxy-") && trimmed.length > 20) {
+    return `sk-studio-proxy-…${trimmed.slice(-4)}`;
+  }
+  if (trimmed.startsWith("sk-sp-") && trimmed.length > 10) {
+    return `sk-sp-…${trimmed.slice(-4)}`;
+  }
+  if (trimmed.length <= 8) return "***";
+  return `${trimmed.slice(0, 4)}…${trimmed.slice(-4)}`;
+}
+
+export function redactString(input: string, ctx?: RedactContext): string {
+  let out = input;
+
+  if (ctx) {
+    for (const item of ctx.getExactSecrets()) {
+      if (item.value && item.value.length >= 6 && out.includes(item.value)) {
+        out = out.split(item.value).join(item.mask);
+      }
+    }
+  }
+
+  for (const { regex, replace } of SECRET_PATTERNS) {
+    out = out.replace(regex, replace);
+  }
+  return out;
+}
+
+/**
+ * Recursive object-aware redactor.
+ * Always clones and redacts structured JS values BEFORE JSON.stringify so escaping never breaks.
+ */
+export function redactValue<T>(value: T, ctx?: RedactContext, seen = new WeakSet<object>()): T {
+  if (value === null || value === undefined) return value;
+
+  if (typeof value === "string") {
+    return redactString(value, ctx) as T;
+  }
+
+  if (typeof value !== "object") {
+    return value;
+  }
+
+  if (seen.has(value as object)) {
+    return "[Circular]" as T;
+  }
+  seen.add(value as object);
+
+  if (Array.isArray(value)) {
+    return value.map((item) => redactValue(item, ctx, seen)) as T;
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const lowerKey = k.toLowerCase();
+    if (SENSITIVE_KEYS.has(lowerKey)) {
+      out[k] = typeof v === "string" ? maskSecretValue(v) : "[REDACTED]";
+    } else {
+      out[k] = redactValue(v, ctx, seen);
+    }
+  }
+  return out as T;
+}

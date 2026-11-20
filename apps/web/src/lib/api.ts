@@ -1,0 +1,406 @@
+import type {
+  ActiveSessionRuntimeSummary,
+  AdapterId,
+  AdapterStatus,
+  AttachedContext,
+  BrowseDirResponse,
+  FileNode,
+  FileReadResult,
+  GitStatusEntry,
+  LlmRequestDetail,
+  LlmRequestSummary,
+  LogsStatsResponse,
+  PermissionMode,
+  ProjectRecord,
+  SessionDetail,
+  SessionKind,
+  SessionSummary,
+  SystemLogEntry,
+  TokenPlanModel,
+  TurnTraceResponse,
+} from "@studio/protocol";
+
+import { reportClientLog } from "./telemetry";
+
+const TOKEN_STORAGE_KEY = "token_studio_auth_token";
+
+export function initClientToken(): string | null {
+  const params = new URLSearchParams(window.location.search);
+  const fromQuery = params.get("token");
+  if (fromQuery) {
+    sessionStorage.setItem(TOKEN_STORAGE_KEY, fromQuery);
+    params.delete("token");
+    const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ""}${window.location.hash}`;
+    window.history.replaceState({}, "", nextUrl);
+    return fromQuery;
+  }
+  return sessionStorage.getItem(TOKEN_STORAGE_KEY);
+}
+
+function getHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...extra };
+  const token = sessionStorage.getItem(TOKEN_STORAGE_KEY);
+  if (token) {
+    headers["x-studio-token"] = token;
+  }
+  return headers;
+}
+
+export function buildWsUrl(pathname: string, params?: Record<string, string>): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const url = new URL(`${proto}//${window.location.host}${pathname}`);
+  const token = sessionStorage.getItem(TOKEN_STORAGE_KEY);
+  if (token) {
+    url.searchParams.set("token", token);
+  }
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      url.searchParams.set(k, v);
+    }
+  }
+  return url.toString();
+}
+
+export function buildApiAssetUrl(pathname: string): string {
+  const token = sessionStorage.getItem(TOKEN_STORAGE_KEY);
+  if (!token) return pathname;
+  const sep = pathname.includes("?") ? "&" : "?";
+  return `${pathname}${sep}token=${encodeURIComponent(token)}`;
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const method = init?.method ?? "GET";
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      headers: getHeaders(
+        init?.body
+          ? { "Content-Type": "application/json", ...(init.headers as Record<string, string>) }
+          : (init?.headers as Record<string, string>),
+      ),
+    });
+  } catch (err) {
+    if ((err as Error)?.name !== "AbortError" && !url.startsWith("/api/logs/client")) {
+      reportClientLog({
+        level: "error",
+        event: "ui.api.network_error",
+        summary: `${method} ${url} failed: ${err instanceof Error ? err.message : String(err)}`,
+        data: { method, url },
+      });
+    }
+    throw err;
+  }
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string; code?: string };
+  if (!res.ok) {
+    const err = new Error(
+      typeof data.error === "string" ? data.error : `HTTP ${res.status}`,
+    ) as Error & { status?: number; code?: string };
+    err.status = res.status;
+    err.code = data.code;
+    if (res.status >= 500 && !url.startsWith("/api/logs/client")) {
+      reportClientLog({
+        level: "error",
+        event: "ui.api.http_error",
+        summary: `${method} ${url} -> HTTP ${res.status}: ${err.message}`,
+        data: { method, url, status: res.status, code: data.code },
+      });
+    }
+    throw err;
+  }
+  return data;
+}
+
+export interface HealthResponse {
+  ok: boolean;
+  apiKeyConfigured: boolean;
+  apiKeySource: "env" | "config" | "none";
+  authMode: "token" | "cf-access";
+  defaultModel?: string;
+  region: string;
+  nightDiscountActive: boolean;
+  concurrency: { active: number; queued: number; max: number };
+  activeSessions: ActiveSessionRuntimeSummary[];
+}
+
+export interface SettingsResponse {
+  apiKeyConfigured: boolean;
+  apiKeySource: "env" | "config" | "none";
+  authMode: "token" | "cf-access";
+  defaultModel: string;
+  systemPrompt: string;
+  maxConcurrentAgents: number;
+  openCodeServerUrl: string;
+  acpCommand: string;
+  acpArgs: string;
+  enabledModels: string[] | null;
+}
+
+export const api = {
+  // Meta & Settings
+  health: () => requestJson<HealthResponse>("/api/health"),
+  adapters: () => requestJson<{ adapters: AdapterStatus[] }>("/api/adapters"),
+  models: (refresh = false) =>
+    requestJson<{
+      region: string;
+      nightDiscountActive: boolean;
+      source: "live" | "fallback";
+      fetchedAt: number | null;
+      totalLiveCount: number;
+      enabledModels: string[] | null;
+      models: TokenPlanModel[];
+      multimodalModels?: TokenPlanModel[];
+      error?: string;
+    }>(refresh ? "/api/models?refresh=1" : "/api/models"),
+  settings: () => requestJson<SettingsResponse>("/api/settings"),
+  updateSettings: (payload: {
+    defaultModel?: string;
+    systemPrompt?: string;
+    maxConcurrentAgents?: number;
+    openCodeServerUrl?: string;
+    acpCommand?: string;
+    acpArgs?: string;
+    enabledModels?: string[] | null;
+  }) =>
+    requestJson<{ ok: boolean }>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  // Directory browser
+  browseDir: (targetPath?: string) =>
+    requestJson<BrowseDirResponse>(
+      targetPath
+        ? `/api/fs/browse?path=${encodeURIComponent(targetPath)}`
+        : "/api/fs/browse",
+    ),
+
+  // Projects
+  listProjects: () => requestJson<{ projects: ProjectRecord[] }>("/api/projects"),
+  createProject: (payload: { path: string; name?: string }) =>
+    requestJson<{ project: ProjectRecord }>("/api/projects", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateProject: (
+    id: string,
+    payload: {
+      name?: string;
+      pinned?: boolean;
+      defaultModel?: string | null;
+      systemPrompt?: string | null;
+    },
+  ) =>
+    requestJson<{ project: ProjectRecord }>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteProject: (id: string, deleteSessions = false) =>
+    requestJson<{ ok: boolean }>(
+      `/api/projects/${encodeURIComponent(id)}${deleteSessions ? "?deleteSessions=true" : ""}`,
+      { method: "DELETE" },
+    ),
+
+  // Sessions
+  listSessions: (params?: {
+    view?: "recent" | "conversations" | "project" | "all";
+    projectId?: string;
+    q?: string;
+    limit?: number;
+    includeArchived?: boolean;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.view) qs.set("view", params.view);
+    if (params?.projectId) qs.set("projectId", params.projectId);
+    if (params?.q) qs.set("q", params.q);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.includeArchived) qs.set("includeArchived", "true");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ sessions: SessionSummary[] }>(`/api/sessions${suffix}`);
+  },
+  createSession: (payload: {
+    kind: SessionKind;
+    projectId?: string;
+    workDir?: string;
+    title?: string;
+    adapterId?: AdapterId;
+    model?: string;
+    permissionMode?: PermissionMode;
+  }) =>
+    requestJson<{ session: SessionSummary }>("/api/sessions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getSession: (id: string, signal?: AbortSignal) =>
+    requestJson<{ session: SessionDetail }>(`/api/sessions/${encodeURIComponent(id)}`, {
+      signal,
+    }),
+  updateSession: (
+    id: string,
+    payload: {
+      title?: string;
+      pinned?: boolean;
+      archived?: boolean;
+      adapterId?: AdapterId;
+      model?: string;
+      permissionMode?: PermissionMode;
+      workDir?: string;
+      projectId?: string | null;
+    },
+  ) =>
+    requestJson<{ session: SessionSummary }>(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteSession: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  abortSession: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/abort`, {
+      method: "POST",
+    }),
+  uploadAttachments: async (
+    sessionId: string,
+    files: File[],
+  ): Promise<{ attachments: AttachedContext[] }> => {
+    const form = new FormData();
+    for (const file of files) {
+      form.append("files", file, file.name);
+    }
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/attachments`, {
+      method: "POST",
+      headers: getHeaders(),
+      body: form,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      attachments?: AttachedContext[];
+      error?: string;
+    };
+    if (!res.ok) {
+      throw new Error(typeof data.error === "string" ? data.error : `HTTP ${res.status}`);
+    }
+    return { attachments: data.attachments ?? [] };
+  },
+
+  // Session-scoped Workspace APIs (for Auxiliary Drawer)
+  tree: (sessionId: string) =>
+    requestJson<{ workspaceRoot: string; tree: FileNode[] }>(
+      `/api/workspace/tree?sessionId=${encodeURIComponent(sessionId)}`,
+    ),
+  readFile: (sessionId: string, relPath: string) =>
+    requestJson<FileReadResult>(
+      `/api/workspace/file?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(relPath)}`,
+    ),
+  saveFile: (
+    sessionId: string,
+    payload: {
+      path: string;
+      content: string;
+      expectedHash?: string;
+      force?: boolean;
+    },
+  ) =>
+    requestJson<{ ok: boolean; path: string; hash: string; mtimeMs: number }>(
+      `/api/workspace/file?sessionId=${encodeURIComponent(sessionId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      },
+    ),
+  createPath: (
+    sessionId: string,
+    payload: { path: string; type: "file" | "directory"; content?: string },
+  ) =>
+    requestJson<{ ok: boolean; path: string }>(
+      `/api/workspace/path?sessionId=${encodeURIComponent(sessionId)}`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  gitStatus: (sessionId: string) =>
+    requestJson<{ isGitRepo: boolean; branch?: string; entries: GitStatusEntry[] }>(
+      `/api/workspace/git-status?sessionId=${encodeURIComponent(sessionId)}`,
+    ),
+  gitDiff: (sessionId: string, relPath: string) =>
+    requestJson<{ original: string; diff: string }>(
+      `/api/workspace/git-diff?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(relPath)}`,
+    ),
+
+  // Observability: Logs & LLM Request Inspector
+  logsStats: () => requestJson<{ stats: LogsStatsResponse }>("/api/logs/stats"),
+  listLogEvents: (params?: {
+    subsystem?: string;
+    level?: string;
+    traceId?: string;
+    sessionId?: string;
+    turnId?: string;
+    llmRequestId?: string;
+    toolCallId?: string;
+    q?: string;
+    beforeId?: number;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.subsystem) qs.set("subsystem", params.subsystem);
+    if (params?.level) qs.set("level", params.level);
+    if (params?.traceId) qs.set("traceId", params.traceId);
+    if (params?.sessionId) qs.set("sessionId", params.sessionId);
+    if (params?.turnId) qs.set("turnId", params.turnId);
+    if (params?.llmRequestId) qs.set("llmRequestId", params.llmRequestId);
+    if (params?.toolCallId) qs.set("toolCallId", params.toolCallId);
+    if (params?.q) qs.set("q", params.q);
+    if (params?.beforeId) qs.set("beforeId", String(params.beforeId));
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ entries: SystemLogEntry[] }>(`/api/logs/events${suffix}`);
+  },
+  listLlmRequests: (params?: {
+    sessionId?: string;
+    turnId?: string;
+    status?: string;
+    model?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.sessionId) qs.set("sessionId", params.sessionId);
+    if (params?.turnId) qs.set("turnId", params.turnId);
+    if (params?.status) qs.set("status", params.status);
+    if (params?.model) qs.set("model", params.model);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ requests: LlmRequestSummary[] }>(`/api/logs/llm${suffix}`);
+  },
+  getLlmRequestDetail: (id: string) =>
+    requestJson<{ request: LlmRequestDetail }>(`/api/logs/llm/${encodeURIComponent(id)}`),
+  getTurnTrace: (turnId: string) =>
+    requestJson<{ trace: TurnTraceResponse }>(`/api/logs/trace/${encodeURIComponent(turnId)}`),
+  getTurnLlmCounts: (sessionId: string) =>
+    requestJson<{ counts: Record<string, number> }>(
+      `/api/logs/turn-counts?sessionId=${encodeURIComponent(sessionId)}`,
+    ),
+  pruneLogs: () =>
+    requestJson<{ ok: boolean; deletedLogs: number; deletedLlm: number; deletedBlobs: number }>(
+      "/api/logs/prune",
+      { method: "POST" },
+    ),
+  clearLogs: () => requestJson<{ ok: boolean }>("/api/logs", { method: "DELETE" }),
+  exportSessionJsonl: async (sessionId: string): Promise<void> => {
+    const res = await fetch(`/api/logs/export/${encodeURIComponent(sessionId)}?format=jsonl`, {
+      headers: getHeaders(),
+    });
+    if (!res.ok) {
+      throw new Error(`Export failed: HTTP ${res.status}`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `token-studio-${sessionId}.jsonl`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+};

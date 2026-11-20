@@ -1,0 +1,620 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  TOKEN_PLAN_ENDPOINTS,
+  TOKEN_PLAN_MODELS,
+  type AdapterStatus,
+  type AgentEngine,
+  type PermissionMode,
+  type RunTurnInput,
+  type RunTurnResult,
+  type StudioEvent,
+} from "@studio/protocol";
+import {
+  findBinary,
+  formatPromptWithContext,
+  getBinaryVersion,
+  killProcessTree,
+  LineBuffer,
+  RingBuffer,
+} from "./process-utils.js";
+
+interface CodexEventPayload {
+  type?: string;
+  thread_id?: string;
+  message?: string;
+  error?: { message?: string };
+  usage?: {
+    input_tokens?: number;
+    cached_input_tokens?: number;
+    cache_write_input_tokens?: number;
+    output_tokens?: number;
+    reasoning_output_tokens?: number;
+  };
+  item?: {
+    id?: string;
+    type?: string;
+    text?: string;
+    message?: string;
+    command?: string;
+    aggregated_output?: string;
+    exit_code?: number | null;
+    status?: string;
+    query?: string;
+    action?: unknown;
+    tool?: string;
+    prompt?: string | null;
+    receiver_thread_ids?: string[];
+    agents_states?: Record<string, { status?: string; message?: string }>;
+    changes?: unknown;
+    server?: string;
+    arguments?: unknown;
+    result?: unknown;
+    error?: unknown;
+  };
+}
+
+function getIsolatedCodexHome(): string {
+  const cfgBase =
+    process.env.STUDIO_CONFIG_DIR?.trim() || path.join(os.homedir(), ".config", "token-studio");
+  return path.join(cfgBase, "codex-home");
+}
+
+function ensureCodexHomeConfig(activeModel?: string): string {
+  const codexHome = getIsolatedCodexHome();
+  fs.mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+
+  const catalogModels = [...TOKEN_PLAN_MODELS];
+  if (activeModel && !catalogModels.some((m) => m.id === activeModel)) {
+    catalogModels.push({
+      id: activeModel,
+      label: activeModel,
+      vendor: "Other",
+      tier: "flagship",
+      capabilities: ["text", "reasoning", "vision"],
+    });
+  }
+
+  const catalogPath = path.join(codexHome, "model-catalog.local.json");
+  const catalog = {
+    models: catalogModels.map((m, idx) => ({
+      slug: m.id,
+      display_name: m.id,
+      description: `Alibaba Token Plan model: ${m.label}`,
+      default_reasoning_level: "medium",
+      supported_reasoning_levels: [
+        { effort: "low", description: "Fast responses with lighter reasoning" },
+        { effort: "medium", description: "Balances speed and reasoning depth" },
+        { effort: "high", description: "Greater reasoning depth for complex problems" },
+      ],
+      context_window: 1_000_000,
+      effective_context_window_percent: 95,
+      supports_parallel_tool_calls: true,
+      supports_image_detail_original: false,
+      input_modalities: m.capabilities.includes("vision") ? ["text", "image"] : ["text"],
+      shell_type: "default",
+      visibility: "list",
+      supported_in_api: true,
+      priority: idx + 1,
+      base_instructions: "",
+      support_verbosity: false,
+      supports_reasoning_summaries: true,
+      experimental_supported_tools: [],
+      truncation_policy: { mode: "bytes", limit: 10000 },
+    })),
+  };
+
+  fs.writeFileSync(catalogPath, JSON.stringify(catalog, null, 2), { encoding: "utf8", mode: 0o600 });
+
+  const configPath = path.join(codexHome, "config.toml");
+  const escapedCatalog = catalogPath.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const configToml = [
+    `model_provider = "Token_Plan"`,
+    `model = "qwen3.8-flash"`,
+    `web_search = "live"`,
+    `model_catalog_json = "${escapedCatalog}"`,
+    ``,
+    `[model_providers.Token_Plan]`,
+    `name = "Token_Plan"`,
+    `base_url = "${TOKEN_PLAN_ENDPOINTS.openaiBaseUrl}"`,
+    `env_key = "TOKEN_STUDIO_CODEX_KEY"`,
+    `wire_api = "responses"`,
+    ``,
+    `[agents]`,
+    `max_threads = 2`,
+    ``,
+  ].join("\n");
+
+  fs.writeFileSync(configPath, configToml, { encoding: "utf8", mode: 0o600 });
+  return codexHome;
+}
+
+function mapSandboxMode(permissionMode: PermissionMode): {
+  sandbox: "read-only" | "workspace-write" | "danger-full-access";
+  bypass: boolean;
+} {
+  switch (permissionMode) {
+    case "plan":
+      return { sandbox: "read-only", bypass: false };
+    case "acceptEdits":
+    case "dontAsk":
+      return { sandbox: "workspace-write", bypass: false };
+    case "bypassPermissions":
+      return { sandbox: "danger-full-access", bypass: true };
+  }
+}
+
+export class CodexAdapter implements AgentEngine {
+  readonly id = "codex" as const;
+  readonly label = "Codex CLI (Alibaba Responses API + OS Sandbox)";
+  readonly description =
+    "OpenAI Codex CLI routed to Alibaba Token Plan Responses API with built-in Web Search, Code Interpreter, Subagents, and macOS Seatbelt sandbox.";
+  readonly protocol = "codex exec --json (NDJSON stdio)";
+  readonly supportsResume = true;
+
+  async checkAvailability(): Promise<AdapterStatus> {
+    const binaryPath = findBinary("codex");
+    if (!binaryPath) {
+      return {
+        id: this.id,
+        label: this.label,
+        description: this.description,
+        protocol: this.protocol,
+        supportsResume: this.supportsResume,
+        available: false,
+        reason: "Binary `codex` not found in PATH",
+        installHint: "npm install -g @openai/codex",
+      };
+    }
+
+    const version = await getBinaryVersion(binaryPath);
+    return {
+      id: this.id,
+      label: this.label,
+      description: this.description,
+      protocol: this.protocol,
+      supportsResume: this.supportsResume,
+      available: true,
+      binaryPath,
+      version,
+    };
+  }
+
+  async runTurn(
+    input: RunTurnInput,
+    emit: (event: StudioEvent) => void,
+    signal: AbortSignal,
+  ): Promise<RunTurnResult> {
+    const binaryPath = findBinary("codex");
+    if (!binaryPath) {
+      throw new Error("Codex CLI (`codex`) is not installed.");
+    }
+    if (!input.apiKey) {
+      throw new Error(
+        "Missing Alibaba Token Plan API Key (sk-sp-...). Configure it in Settings or TOKEN_PLAN_API_KEY.",
+      );
+    }
+
+    const codexHome = ensureCodexHomeConfig(input.model);
+    const promptText = formatPromptWithContext(input.prompt, input.attachedContext);
+    const { sandbox, bypass } = mapSandboxMode(input.permissionMode);
+
+    const baseUrl = input.proxyConfig
+      ? input.proxyConfig.openaiBaseUrl
+      : TOKEN_PLAN_ENDPOINTS.openaiBaseUrl;
+    const escapedBaseUrl = baseUrl.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+
+    const args: string[] = input.externalSessionId ? ["exec", "resume"] : ["exec"];
+    args.push("--json", "--skip-git-repo-check", "-m", input.model);
+    args.push("-c", `model_providers.Token_Plan.base_url="${escapedBaseUrl}"`);
+    args.push("-c", `sandbox_mode="${sandbox}"`);
+    args.push("-c", `approval_policy="never"`);
+    if (input.systemPrompt && input.systemPrompt.trim().length > 0) {
+      args.push("-c", `developer_instructions=${JSON.stringify(input.systemPrompt.trim())}`);
+    }
+
+    if (!input.externalSessionId) {
+      args.push("-C", input.workspaceRoot, "-s", sandbox);
+    }
+    if (bypass) {
+      args.push("--dangerously-bypass-approvals-and-sandbox");
+    }
+
+    if (input.externalSessionId) {
+      args.push(input.externalSessionId, promptText);
+    } else {
+      args.push(promptText);
+    }
+
+    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+    // Strictly isolate Codex to Token Studio's Alibaba config; never leak personal OpenAI keys
+    delete childEnv.OPENAI_API_KEY;
+    delete childEnv.OPENAI_BASE_URL;
+    delete childEnv.ANTHROPIC_API_KEY;
+    delete childEnv.ANTHROPIC_AUTH_TOKEN;
+
+    childEnv.CODEX_HOME = codexHome;
+    childEnv.TOKEN_STUDIO_CODEX_KEY = input.proxyConfig
+      ? input.proxyConfig.ephemeralToken
+      : input.apiKey;
+
+    const child = spawn(binaryPath, args, {
+      cwd: input.workspaceRoot,
+      env: childEnv,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const stderrRing = new RingBuffer();
+    const lineBuffer = new LineBuffer();
+    let externalSessionId = input.externalSessionId;
+    const emittedToolCalls = new Set<string>();
+    const emittedItemTextLen = new Map<string, number>();
+    let anonymousItemCounter = 0;
+    let aborted = false;
+
+    const eventCounts: Record<string, number> = {};
+    const unknownEvents = new Set<string>();
+    let nonJsonLineCount = 0;
+    const nonJsonSamples: string[] = [];
+    const bumpEventCount = (key: string) => {
+      eventCounts[key] = (eventCounts[key] ?? 0) + 1;
+    };
+    const recordUnknown = (key: string) => {
+      if (unknownEvents.size < 15) unknownEvents.add(key);
+    };
+
+    const emitItemTextDelta = (
+      kind: "thinking_delta" | "text_delta",
+      itemId: string | undefined,
+      fullText: string,
+    ) => {
+      if (!fullText) return;
+      const key = itemId || `codex-${kind}-${++anonymousItemCounter}`;
+      const prevLen = emittedItemTextLen.get(key) ?? 0;
+      if (fullText.length <= prevLen) return;
+      const delta = fullText.slice(prevLen);
+      emittedItemTextLen.set(key, fullText.length);
+      emit({
+        type: kind,
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        delta,
+        blockId: key,
+      });
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      killProcessTree(child);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    const handleLine = (line: string) => {
+      let data: CodexEventPayload;
+      try {
+        data = JSON.parse(line) as CodexEventPayload;
+      } catch {
+        const trimmed = line.trim();
+        if (trimmed) {
+          nonJsonLineCount += 1;
+          if (nonJsonSamples.length < 3) {
+            nonJsonSamples.push(trimmed.slice(0, 200));
+          }
+        }
+        return;
+      }
+
+      const eventKey = data.item?.type
+        ? `${data.type ?? "unknown"}:${data.item.type}`
+        : String(data.type ?? "unknown");
+      bumpEventCount(eventKey);
+
+      if (data.type === "thread.started" && data.thread_id) {
+        externalSessionId = data.thread_id;
+        return;
+      }
+
+      if (data.type === "turn.started") {
+        return;
+      }
+
+      if (data.type === "item.started" && data.item) {
+        const item = data.item;
+        const callId = item.id ?? `codex-${emittedToolCalls.size + 1}`;
+        if (item.type === "command_execution" && !emittedToolCalls.has(callId)) {
+          emittedToolCalls.add(callId);
+          emit({
+            type: "tool_call",
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            toolCallId: callId,
+            toolName: "Bash",
+            input: { command: item.command ?? "" },
+          });
+        } else if (item.type === "web_search" && !emittedToolCalls.has(callId)) {
+          emittedToolCalls.add(callId);
+          emit({
+            type: "tool_call",
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            toolCallId: callId,
+            toolName: "WebSearch",
+            input: { query: item.query ?? "", action: item.action },
+          });
+        } else if (item.type === "collab_tool_call" && !emittedToolCalls.has(callId)) {
+          emittedToolCalls.add(callId);
+          emit({
+            type: "tool_call",
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            toolCallId: callId,
+            toolName: `Subagent:${item.tool ?? "agent"}`,
+            input: {
+              prompt: item.prompt ?? undefined,
+              receiver_thread_ids: item.receiver_thread_ids ?? [],
+            },
+          });
+        } else if (item.type === "mcp_tool_call" && !emittedToolCalls.has(callId)) {
+          emittedToolCalls.add(callId);
+          emit({
+            type: "tool_call",
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            toolCallId: callId,
+            toolName: item.server ? `${item.server}:${item.tool ?? "tool"}` : (item.tool ?? "mcp"),
+            input: item.arguments ?? {},
+          });
+        } else if (item.type === "file_change" && !emittedToolCalls.has(callId)) {
+          emittedToolCalls.add(callId);
+          emit({
+            type: "tool_call",
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            toolCallId: callId,
+            toolName: "FileChange",
+            input: item.changes ?? {},
+          });
+        } else if (
+          item.type !== "command_execution" &&
+          item.type !== "web_search" &&
+          item.type !== "collab_tool_call" &&
+          item.type !== "mcp_tool_call" &&
+          item.type !== "file_change" &&
+          item.type !== "reasoning" &&
+          item.type !== "agent_message" &&
+          item.type !== "error"
+        ) {
+          recordUnknown(eventKey);
+        }
+        return;
+      }
+
+      if (data.type === "item.updated" && data.item) {
+        const item = data.item;
+        if (item.type === "reasoning" && item.text) {
+          emitItemTextDelta("thinking_delta", item.id, item.text);
+        } else if (item.type === "agent_message" && item.text) {
+          emitItemTextDelta("text_delta", item.id, item.text);
+        } else if (
+          item.type !== "reasoning" &&
+          item.type !== "agent_message" &&
+          item.type !== "command_execution" &&
+          item.type !== "web_search" &&
+          item.type !== "collab_tool_call" &&
+          item.type !== "mcp_tool_call" &&
+          item.type !== "file_change"
+        ) {
+          recordUnknown(eventKey);
+        }
+        return;
+      }
+
+      if (data.type === "item.completed" && data.item) {
+        const item = data.item;
+        const callId = item.id ?? "codex-tool";
+
+        if (item.type === "reasoning" && item.text) {
+          emitItemTextDelta("thinking_delta", item.id, item.text);
+          return;
+        }
+
+        if (item.type === "agent_message" && item.text) {
+          emitItemTextDelta("text_delta", item.id, item.text);
+          return;
+        }
+
+        if (item.type === "command_execution") {
+          if (!emittedToolCalls.has(callId)) {
+            emittedToolCalls.add(callId);
+            emit({
+              type: "tool_call",
+              sessionId: input.sessionId,
+              turnId: input.turnId,
+              toolCallId: callId,
+              toolName: "Bash",
+              input: { command: item.command ?? "" },
+            });
+          }
+          emit({
+            type: "tool_result",
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            toolCallId: callId,
+            toolName: "Bash",
+            output: String(item.aggregated_output ?? "").slice(0, 12000),
+            isError: item.exit_code != null && item.exit_code !== 0,
+          });
+          return;
+        }
+
+        if (item.type === "web_search") {
+          if (!emittedToolCalls.has(callId)) {
+            emittedToolCalls.add(callId);
+            emit({
+              type: "tool_call",
+              sessionId: input.sessionId,
+              turnId: input.turnId,
+              toolCallId: callId,
+              toolName: "WebSearch",
+              input: { query: item.query ?? "" },
+            });
+          }
+          emit({
+            type: "tool_result",
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            toolCallId: callId,
+            toolName: "WebSearch",
+            output: JSON.stringify(item.action ?? { query: item.query }, null, 2).slice(0, 12000),
+            isError: false,
+          });
+          return;
+        }
+
+        if (item.type === "collab_tool_call") {
+          const statesText = item.agents_states
+            ? Object.entries(item.agents_states)
+                .map(([tid, st]) => `[${tid.slice(0, 8)}] (${st.status ?? "done"}): ${st.message ?? ""}`)
+                .join("\n\n")
+            : JSON.stringify({ receiver_thread_ids: item.receiver_thread_ids ?? [] });
+          emit({
+            type: "tool_result",
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            toolCallId: callId,
+            toolName: `Subagent:${item.tool ?? "agent"}`,
+            output: statesText.slice(0, 12000),
+            isError: item.status === "failed",
+          });
+          return;
+        }
+
+        if (item.type === "mcp_tool_call") {
+          emit({
+            type: "tool_result",
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            toolCallId: callId,
+            toolName: item.server ? `${item.server}:${item.tool ?? "tool"}` : (item.tool ?? "mcp"),
+            output: JSON.stringify(item.result ?? item.error ?? "", null, 2).slice(0, 12000),
+            isError: Boolean(item.error) || item.status === "failed",
+          });
+          return;
+        }
+
+        if (item.type === "file_change") {
+          emit({
+            type: "tool_result",
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            toolCallId: callId,
+            toolName: "FileChange",
+            output: JSON.stringify(item.changes ?? {}, null, 2).slice(0, 12000),
+            isError: item.status === "failed",
+          });
+          return;
+        }
+
+        if (item.type === "error" && item.message) {
+          // Ignore non-fatal model metadata warnings
+          if (item.message.includes("Model metadata for")) return;
+          // Non-fatal resume model mismatch notice -> emit as status/warning, not hard error
+          if (item.message.includes("This session was recorded with model")) {
+            emit({
+              type: "status",
+              sessionId: input.sessionId,
+              turnId: input.turnId,
+              message: item.message,
+            });
+            return;
+          }
+          emit({
+            type: "error",
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            code: "CODEX_ITEM_ERROR",
+            message: item.message,
+          });
+          return;
+        }
+        if (item.type !== "reasoning" && item.type !== "agent_message" && item.type !== "error") {
+          recordUnknown(eventKey);
+        }
+        return;
+      }
+
+      if (data.type === "turn.completed" && data.usage) {
+        emit({
+          type: "usage",
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          usage: {
+            inputTokens: data.usage.input_tokens,
+            outputTokens: data.usage.output_tokens,
+            cachedTokens: data.usage.cached_input_tokens,
+            totalCostNote: "Billed in Alibaba Token Plan Credits (Responses API)",
+          },
+        });
+        return;
+      }
+
+      if ((data.type === "turn.failed" || data.type === "error") && (data.error?.message || data.message)) {
+        emit({
+          type: "error",
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          code: "CODEX_TURN_ERROR",
+          message: data.error?.message ?? data.message ?? "Codex turn failed",
+        });
+        return;
+      }
+
+      if (data.type !== "turn.completed") {
+        recordUnknown(eventKey);
+      }
+    };
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => lineBuffer.push(chunk, handleLine));
+
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => stderrRing.push(chunk));
+
+    return await new Promise<RunTurnResult>((resolve, reject) => {
+      child.on("error", (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      });
+
+      child.on("close", (code) => {
+        signal.removeEventListener("abort", onAbort);
+        lineBuffer.flush(handleLine);
+        const stderrText = stderrRing.toString().trim();
+        const diagnostics = {
+          exitCode: code,
+          eventCounts,
+          unknownEvents: unknownEvents.size > 0 ? Array.from(unknownEvents) : undefined,
+          nonJsonLineCount: nonJsonLineCount > 0 ? nonJsonLineCount : undefined,
+          nonJsonSamples: nonJsonSamples.length > 0 ? nonJsonSamples : undefined,
+          stderrPreview: stderrText ? stderrText.slice(0, 1500) : undefined,
+        };
+        if (aborted) {
+          resolve({ externalSessionId, aborted: true, diagnostics });
+          return;
+        }
+        if (code !== 0) {
+          reject(
+            new Error(
+              stderrText || `Codex exited with code ${String(code)}. Check API key & region.`,
+            ),
+          );
+          return;
+        }
+        resolve({ externalSessionId, aborted: false, diagnostics });
+      });
+    });
+  }
+}

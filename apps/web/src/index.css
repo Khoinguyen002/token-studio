@@ -1,0 +1,216 @@
+@import "tailwindcss";
+@import "@xterm/xterm/css/xterm.css";
+
+@theme {
+  /* High-contrast AGY Studio dark surfaces + warm gold accent */
+  --color-agy-canvas: #09090b;
+  --color-agy-sidebar: #131316;
+  --color-agy-surface: #16161b;
+  --color-agy-elevated: #202128;
+  --color-agy-code: #0d0d10;
+  --color-agy-accent: #e6c072;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  font-size: 14.5px;
+}
+
+@media (min-width: 768px) {
+  html {
+    font-size: 16px;
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background: #09090b;
+  color: #f4f4f6;
+  font-family: var(--font-sans);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button,
+select,
+[role="button"] {
+  cursor: pointer;
+}
+
+button:disabled,
+select:disabled {
+  cursor: not-allowed;
+}
+
+/* Keyboard focus ring on controls, never double-outlining borderless embedded inputs */
+button:focus-visible,
+a:focus-visible,
+[role="button"]:focus-visible {
+  outline: 1.5px solid rgba(230, 192, 114, 0.45);
+  outline-offset: 1px;
+}
+
+/* Subtle AGY-style scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+@keyframes agy-toast-in {
+  from {
+    opacity: 0;
+    transform: translate3d(16px, -4px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes agy-toast-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(14px, 0, 0) scale(0.97);
+  }
+}
+
+@keyframes agy-toast-progress {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes agy-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.agy-toast-in {
+  animation: agy-toast-in 240ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.agy-toast-progress {
+  transform-origin: left center;
+  animation: agy-toast-progress linear forwards;
+}
+
+@keyframes agy-ink-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.agy-ink-in {
+  animation: agy-ink-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes agy-caret-blink {
+  0%, 100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.12;
+  }
+}
+
+.agy-stream-caret {
+  display: inline-block;
+  width: 5px;
+  height: 13px;
+  border-radius: 2px;
+  background: rgba(230, 192, 114, 0.72);
+  vertical-align: -2px;
+  margin-left: 3px;
+  animation: agy-caret-blink 1400ms ease-in-out infinite;
+}
+
+.agy-toast-out {
+  animation: agy-toast-out 170ms ease-in forwards;
+}
+
+.agy-pop-in {
+  animation: agy-pop-in 140ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes agy-shimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: 0% 0;
+  }
+}
+
+.agy-shimmer-text {
+  display: inline-block;
+  color: transparent;
+  background-image: linear-gradient(
+    105deg,
+    rgba(161, 161, 170, 0.45) 38%,
+    rgba(244, 244, 245, 0.96) 50%,
+    rgba(161, 161, 170, 0.45) 62%
+  );
+  background-size: 300% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: agy-shimmer 1.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .agy-shimmer-text {
+    background: none;
+    color: #a1a1aa;
+    -webkit-text-fill-color: #a1a1aa;
+  }
+}

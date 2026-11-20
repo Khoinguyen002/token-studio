@@ -1,0 +1,288 @@
+export const TOKEN_PLAN_ENDPOINTS = {
+  region: "ap-southeast-1",
+  openaiBaseUrl: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+  anthropicBaseUrl: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic",
+  multimodalImageUrl:
+    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+  multimodalVideoUrl:
+    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis",
+  realtimeVoiceWsUrl:
+    "wss://token-plan.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen-audio-3.0-realtime-plus",
+} as const;
+
+export type TokenPlanVendor =
+  | "Alibaba"
+  | "Qwen"
+  | "DeepSeek"
+  | "Zhipu"
+  | "Moonshot"
+  | "MiniMax"
+  | "Other";
+
+export type TokenPlanModality = "chat" | "image" | "video" | "audio";
+
+export interface TokenPlanModel {
+  id: string;
+  label: string;
+  vendor: TokenPlanVendor;
+  tier: "auto" | "flagship" | "fast";
+  capabilities: ("text" | "reasoning" | "vision")[];
+  modality?: TokenPlanModality;
+  nightDiscountPercent?: number;
+  notes?: string;
+  source?: "live" | "fallback";
+  created?: number;
+}
+
+export const TOKEN_PLAN_MODELS: readonly TokenPlanModel[] = [
+  {
+    id: "auto",
+    label: "Auto (Platform Router)",
+    vendor: "Alibaba",
+    tier: "auto",
+    capabilities: ["text", "reasoning"],
+    modality: "chat",
+    notes: "Tự động chọn model cân bằng chất lượng & Credits",
+  },
+  {
+    id: "qwen4-max-preview",
+    label: "Qwen4 Max Preview",
+    vendor: "Qwen",
+    tier: "flagship",
+    capabilities: ["text", "reasoning", "vision"],
+    modality: "chat",
+    nightDiscountPercent: 60,
+    notes: "Flagship reasoning & coding mạnh nhất trong gói Token Plan",
+  },
+  {
+    id: "qwen4-max",
+    label: "Qwen4 Max",
+    vendor: "Qwen",
+    tier: "flagship",
+    capabilities: ["text", "reasoning", "vision"],
+    modality: "chat",
+  },
+  {
+    id: "qwen3.8-max",
+    label: "Qwen3.8 Max",
+    vendor: "Qwen",
+    tier: "flagship",
+    capabilities: ["text", "reasoning", "vision"],
+    modality: "chat",
+    nightDiscountPercent: 60,
+  },
+  {
+    id: "qwen3.7-max",
+    label: "Qwen3.7 Max",
+    vendor: "Qwen",
+    tier: "flagship",
+    capabilities: ["text", "reasoning", "vision"],
+    modality: "chat",
+  },
+  {
+    id: "glm-5.3",
+    label: "GLM 5.3",
+    vendor: "Zhipu",
+    tier: "flagship",
+    capabilities: ["text", "reasoning"],
+    modality: "chat",
+  },
+  {
+    id: "glm-5.2",
+    label: "GLM 5.2",
+    vendor: "Zhipu",
+    tier: "flagship",
+    capabilities: ["text", "reasoning"],
+    modality: "chat",
+  },
+  {
+    id: "deepseek-v4-pro",
+    label: "DeepSeek V4 Pro",
+    vendor: "DeepSeek",
+    tier: "flagship",
+    capabilities: ["text", "reasoning"],
+    modality: "chat",
+    nightDiscountPercent: 50,
+  },
+  {
+    id: "qwen3.8-flash",
+    label: "Qwen3.8 Flash",
+    vendor: "Qwen",
+    tier: "fast",
+    capabilities: ["text", "reasoning", "vision"],
+    modality: "chat",
+    nightDiscountPercent: 60,
+    notes: "Nhanh, tiết kiệm Credits cho tác vụ nhẹ",
+  },
+  {
+    id: "qwen3.7-plus",
+    label: "Qwen3.7 Plus",
+    vendor: "Qwen",
+    tier: "fast",
+    capabilities: ["text", "reasoning", "vision"],
+    modality: "chat",
+  },
+  {
+    id: "qwen3.6-flash",
+    label: "Qwen3.6 Flash",
+    vendor: "Qwen",
+    tier: "fast",
+    capabilities: ["text", "reasoning", "vision"],
+    modality: "chat",
+  },
+  {
+    id: "deepseek-v4.1-flash",
+    label: "DeepSeek V4.1 Flash",
+    vendor: "DeepSeek",
+    tier: "fast",
+    capabilities: ["text", "reasoning", "vision"],
+    modality: "chat",
+    nightDiscountPercent: 50,
+  },
+];
+
+const KNOWN_MODEL_MAP = new Map<string, TokenPlanModel>(
+  TOKEN_PLAN_MODELS.map((m) => [m.id, m]),
+);
+const KNOWN_MODEL_ORDER = new Map<string, number>(
+  TOKEN_PLAN_MODELS.map((m, idx) => [m.id, idx]),
+);
+
+export function classifyModelModality(modelId: string): TokenPlanModality {
+  const lower = modelId.toLowerCase();
+  if (/(-image|image-)/.test(lower)) return "image";
+  if (/(-video|video-|-t2v|-i2v|-r2v)/.test(lower)) return "video";
+  if (/(-audio|-tts|-asr|-realtime)/.test(lower)) return "audio";
+  return "chat";
+}
+
+function inferVendor(modelId: string): TokenPlanVendor {
+  const lower = modelId.toLowerCase();
+  if (lower === "auto") return "Alibaba";
+  if (lower.startsWith("qwen") || lower.startsWith("wan") || lower.startsWith("happyhorse")) {
+    return "Qwen";
+  }
+  if (lower.startsWith("deepseek")) return "DeepSeek";
+  if (lower.startsWith("glm")) return "Zhipu";
+  if (lower.startsWith("kimi")) return "Moonshot";
+  if (lower.startsWith("minimax")) return "MiniMax";
+  return "Other";
+}
+
+function formatModelLabel(modelId: string): string {
+  if (modelId === "auto") return "Auto (Platform Router)";
+  const parts = modelId.split("-");
+  return parts
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (lower === "glm") return "GLM";
+      if (lower === "deepseek") return "DeepSeek";
+      if (lower === "tts") return "TTS";
+      if (lower === "asr") return "ASR";
+      if (lower.startsWith("qwen")) return `Qwen${part.slice(4)}`;
+      if (lower.startsWith("wan")) return `Wan${part.slice(3)}`;
+      if (/^v\d/.test(lower) || /^k\d/.test(lower) || /^m\d/.test(lower)) {
+        return part.toUpperCase();
+      }
+      if (/^\d+(\.\d+)?$/.test(part)) return part;
+      return part.charAt(0).toUpperCase() + part.slice(1);
+    })
+    .join(" ");
+}
+
+export function inferTokenPlanModelMeta(
+  id: string,
+  created?: number,
+  source: "live" | "fallback" = "live",
+): TokenPlanModel {
+  const known = KNOWN_MODEL_MAP.get(id);
+  if (known) {
+    return {
+      ...known,
+      modality: known.modality ?? "chat",
+      source,
+      created,
+    };
+  }
+
+  const modality = classifyModelModality(id);
+  const vendor = inferVendor(id);
+  const lower = id.toLowerCase();
+  const tier: TokenPlanModel["tier"] =
+    lower === "auto"
+      ? "auto"
+      : /(flash|mini|lite|haiku|plus|turbo|asr|tts)/.test(lower)
+        ? "fast"
+        : "flagship";
+
+  const capabilities: TokenPlanModel["capabilities"] =
+    modality === "chat"
+      ? vendor === "Qwen"
+        ? ["text", "reasoning", "vision"]
+        : ["text", "reasoning"]
+      : ["text"];
+
+  return {
+    id,
+    label: formatModelLabel(id),
+    vendor,
+    tier,
+    capabilities,
+    modality,
+    source,
+    created,
+  };
+}
+
+export function mergeLiveTokenPlanModels(
+  liveItems: ReadonlyArray<{ id: string; created?: number }>,
+): { chatModels: TokenPlanModel[]; multimodalModels: TokenPlanModel[] } {
+  const seen = new Set<string>();
+  const chatModels: TokenPlanModel[] = [];
+  const multimodalModels: TokenPlanModel[] = [];
+
+  for (const item of liveItems) {
+    const id = item.id.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+
+    const meta = inferTokenPlanModelMeta(id, item.created, "live");
+    if (meta.modality === "chat") {
+      chatModels.push(meta);
+    } else {
+      multimodalModels.push(meta);
+    }
+  }
+
+  const tierRank = { auto: 0, flagship: 1, fast: 2 } as const;
+  chatModels.sort((a, b) => {
+    const tierDiff = tierRank[a.tier] - tierRank[b.tier];
+    if (tierDiff !== 0) return tierDiff;
+    const aKnown = KNOWN_MODEL_ORDER.get(a.id);
+    const bKnown = KNOWN_MODEL_ORDER.get(b.id);
+    if (aKnown !== undefined && bKnown !== undefined) return aKnown - bKnown;
+    if (aKnown !== undefined) return -1;
+    if (bKnown !== undefined) return 1;
+
+    const createdDiff = (b.created ?? 0) - (a.created ?? 0);
+    if (createdDiff !== 0) return createdDiff;
+    return a.id.localeCompare(b.id);
+  });
+
+  if (chatModels.length === 0) {
+    return {
+      chatModels: TOKEN_PLAN_MODELS.map((m) => ({ ...m, source: "fallback" as const })),
+      multimodalModels,
+    };
+  }
+
+  return { chatModels, multimodalModels };
+}
+
+/**
+ * Alibaba Token Plan Night Discount runs 22:00 - 08:00 UTC+8 (21:00 - 07:00 GMT+7).
+ */
+export function isNightDiscountActive(now: Date = new Date()): boolean {
+  const utc8Hour = (now.getUTCHours() + 8) % 24;
+  return utc8Hour >= 22 || utc8Hour < 8;
+}

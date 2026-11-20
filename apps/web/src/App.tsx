@@ -1,0 +1,541 @@
+import { isNightDiscountActive, type AdapterStatus, type TokenPlanModel } from "@studio/protocol";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AddProjectModal } from "./components/AddProjectModal";
+import { AuxiliaryDrawer } from "./components/AuxiliaryDrawer";
+import { ChatCanvas } from "./components/ChatCanvas";
+import { LogInspectorModal, type LogInspectorTarget } from "./components/LogInspectorModal";
+import { ResizeHandle } from "./components/ResizeHandle";
+import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
+import { StudioSidebar } from "./components/StudioSidebar";
+import {
+  ToastViewport,
+  type NotifyFn,
+  type ToastItem,
+  type ToastVariant,
+} from "./components/ToastViewport";
+import { DRAFT_SESSION_ID, useStudioSessions } from "./hooks/useStudioSessions";
+import { api, initClientToken, type HealthResponse } from "./lib/api";
+
+const DEFAULT_LEFT_WIDTH = 264;
+const MIN_LEFT_WIDTH = 200;
+const MAX_LEFT_WIDTH = 440;
+const DEFAULT_RIGHT_WIDTH = 540;
+const MIN_RIGHT_WIDTH = 340;
+const MIN_CHAT_WIDTH = 360;
+
+function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const raw = Number(localStorage.getItem(key));
+    if (Number.isFinite(raw) && raw >= min && raw <= max) return raw;
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
+export function App() {
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [adapters, setAdapters] = useState<AdapterStatus[]>([]);
+  const [models, setModels] = useState<TokenPlanModel[]>([]);
+  const [enabledModels, setEnabledModels] = useState<string[] | null>(null);
+  const [nightDiscountActive, setNightDiscountActive] = useState(() => isNightDiscountActive());
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [isResizingLeft, setIsResizingLeft] = useState(false);
+  const [isResizingRight, setIsResizingRight] = useState(false);
+  const [leftWidth, setLeftWidth] = useState(() =>
+    readStoredWidth("token_studio_left_width", DEFAULT_LEFT_WIDTH, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH),
+  );
+  const [rightWidth, setRightWidth] = useState(() =>
+    readStoredWidth("token_studio_right_width", DEFAULT_RIGHT_WIDTH, MIN_RIGHT_WIDTH, 960),
+  );
+  const [showDrawer, setShowDrawer] = useState(false);
+  const [drawerMounted, setDrawerMounted] = useState(false);
+  const [drawerOpenVisual, setDrawerOpenVisual] = useState(false);
+  const [requestedFile, setRequestedFile] = useState<{ path: string; nonce: number } | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("global");
+  const [settingsInitialProjectId, setSettingsInitialProjectId] = useState<string | null>(null);
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const [logsOpen, setLogsOpen] = useState(false);
+  const [logsTarget, setLogsTarget] = useState<LogInspectorTarget | null>(null);
+  const [turnLlmCounts, setTurnLlmCounts] = useState<Record<string, number>>({});
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const dismissTimersRef = useRef<Map<string, number>>(new Map());
+  const warnedMissingKeyRef = useRef(false);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => {
+      const target = prev.find((t) => t.id === id);
+      if (!target || target.closing) return prev;
+      return prev.map((t) => (t.id === id ? { ...t, closing: true } : t));
+    });
+    if (dismissTimersRef.current.has(id)) return;
+    const timer = window.setTimeout(() => {
+      dismissTimersRef.current.delete(id);
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 180);
+    dismissTimersRef.current.set(id, timer);
+  }, []);
+
+  const showToast: NotifyFn = useCallback((message: string, variant: ToastVariant = "info") => {
+    const trimmed = message.trim();
+    if (!trimmed) return;
+
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const ttl = variant === "error" ? 6500 : variant === "warning" ? 5200 : 3800;
+    setToasts((prev) => {
+      if (prev.some((t) => !t.closing && t.message === trimmed && t.variant === variant)) {
+        return prev;
+      }
+      const next = [...prev, { id, message: trimmed, variant, durationMs: ttl }];
+      return next.length > 5 ? next.slice(next.length - 5) : next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const timers = dismissTimersRef.current;
+    return () => {
+      for (const t of timers.values()) window.clearTimeout(t);
+      timers.clear();
+    };
+  }, []);
+
+  const refreshMeta = useCallback(async (refreshModels = false) => {
+    const [h, a, m] = await Promise.all([
+      api.health(),
+      api.adapters(),
+      api.models(refreshModels),
+    ]);
+    setHealth(h);
+    setAdapters(a.adapters);
+    setModels(m.models);
+    setEnabledModels(m.enabledModels ?? null);
+    setNightDiscountActive(Boolean(m.nightDiscountActive ?? h.nightDiscountActive));
+    if (!h.apiKeyConfigured && !warnedMissingKeyRef.current) {
+      warnedMissingKeyRef.current = true;
+      showToast(
+        "Chưa cấu hình TOKEN_PLAN_API_KEY trên server (env hoặc ~/.config/token-studio/config.json).",
+        "warning",
+      );
+    }
+  }, [showToast]);
+
+  const visibleModels = useMemo(() => {
+    if (!enabledModels || enabledModels.length === 0) return models;
+    const byId = new Map(models.map((m) => [m.id, m]));
+    const ordered = enabledModels
+      .map((id) => byId.get(id))
+      .filter((m): m is TokenPlanModel => Boolean(m));
+    return ordered.length > 0 ? ordered : models;
+  }, [models, enabledModels]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNightDiscountActive(isNightDiscountActive());
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    initClientToken();
+    void refreshMeta().catch((err) => {
+      showToast(
+        err instanceof Error ? err.message : "Failed to initialize Token Studio",
+        "error",
+      );
+    });
+  }, [refreshMeta, showToast]);
+
+  const studio = useStudioSessions(showToast);
+
+  const toggleDrawer = useCallback(() => {
+    setShowDrawer((prev) => {
+      const next = !prev;
+      if (next && window.innerWidth < 1360) {
+        setSidebarCollapsed(true);
+      }
+      return next;
+    });
+  }, []);
+
+  const openFileInDrawer = useCallback((relPath: string) => {
+    setShowDrawer(true);
+    if (window.innerWidth < 1360) {
+      setSidebarCollapsed(true);
+    }
+    setRequestedFile({ path: relPath, nonce: Date.now() });
+  }, []);
+
+  const handleResizeLeft = useCallback(
+    (deltaX: number) => {
+      setLeftWidth((prev) => {
+        const rightUsed = showDrawer ? rightWidth : 0;
+        const maxAllowed = Math.min(
+          MAX_LEFT_WIDTH,
+          Math.max(MIN_LEFT_WIDTH, window.innerWidth - rightUsed - MIN_CHAT_WIDTH),
+        );
+        const next = Math.round(Math.min(maxAllowed, Math.max(MIN_LEFT_WIDTH, prev + deltaX)));
+        try {
+          localStorage.setItem("token_studio_left_width", String(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    },
+    [showDrawer, rightWidth],
+  );
+
+  const handleResizeRight = useCallback(
+    (deltaX: number) => {
+      setRightWidth((prev) => {
+        const leftUsed = sidebarCollapsed ? 54 : leftWidth;
+        const maxAllowed = Math.max(
+          MIN_RIGHT_WIDTH,
+          Math.min(Math.round(window.innerWidth * 0.72), window.innerWidth - leftUsed - MIN_CHAT_WIDTH),
+        );
+        const next = Math.round(Math.min(maxAllowed, Math.max(MIN_RIGHT_WIDTH, prev - deltaX)));
+        try {
+          localStorage.setItem("token_studio_right_width", String(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    },
+    [sidebarCollapsed, leftWidth],
+  );
+
+  const activeSession = studio.activeSession;
+  const activeDraft = activeSession ? (studio.drafts[activeSession.id] ?? "") : "";
+  const activeAttached = activeSession ? (studio.attachedBySession[activeSession.id] ?? []) : [];
+  const activePendingFiles = activeSession
+    ? (studio.pendingFilesBySession[activeSession.id] ?? [])
+    : [];
+  const isSubmittingActive = Boolean(
+    activeSession && studio.submittingSessionId === activeSession.id,
+  );
+  const defaultNewModel = health?.defaultModel || visibleModels[0]?.id;
+
+  const completedTurnKey = activeSession
+    ? `${activeSession.id}:${activeSession.turns.map((t) => `${t.id}:${t.status}`).join(",")}`
+    : "";
+
+  useEffect(() => {
+    if (!activeSession || activeSession.id === DRAFT_SESSION_ID) {
+      setTurnLlmCounts({});
+      return;
+    }
+    let cancelled = false;
+    void api
+      .getTurnLlmCounts(activeSession.id)
+      .then((res) => {
+        if (!cancelled) setTurnLlmCounts(res.counts);
+      })
+      .catch(() => {
+        // ignore transient count errors
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSession?.id, completedTurnKey]);
+
+  const canShowDrawer = Boolean(
+    showDrawer &&
+      activeSession &&
+      activeSession.id !== DRAFT_SESSION_ID &&
+      activeSession.workDirExists,
+  );
+
+  useEffect(() => {
+    if (canShowDrawer) {
+      setDrawerMounted(true);
+      let raf2 = 0;
+      const raf1 = window.requestAnimationFrame(() => {
+        raf2 = window.requestAnimationFrame(() => setDrawerOpenVisual(true));
+      });
+      return () => {
+        window.cancelAnimationFrame(raf1);
+        if (raf2) window.cancelAnimationFrame(raf2);
+      };
+    }
+    setDrawerOpenVisual(false);
+    const timer = window.setTimeout(() => setDrawerMounted(false), 230);
+    return () => window.clearTimeout(timer);
+  }, [canShowDrawer]);
+
+  return (
+    <div className="h-screen w-screen flex bg-agy-canvas text-zinc-100 overflow-hidden">
+      <StudioSidebar
+        collapsed={sidebarCollapsed}
+        width={leftWidth}
+        isResizing={isResizingLeft}
+        onToggleCollapsed={() => setSidebarCollapsed((v) => !v)}
+        health={health}
+        wsConnected={studio.wsConnected}
+        concurrency={studio.concurrency}
+        projects={studio.projects}
+        sessions={studio.sessions}
+        activeSessionId={studio.activeSessionId}
+        runningMap={studio.runningMap}
+        unreadMap={studio.unreadMap}
+        onSelectSession={(id) => studio.selectSession(id)}
+        onCreateConversation={async () => {
+          try {
+            await studio.createConversation({ model: defaultNewModel });
+          } catch (err) {
+            showToast(
+              err instanceof Error ? err.message : "Failed to create conversation",
+              "error",
+            );
+          }
+        }}
+        onCreateProjectChat={async (projectId) => {
+          try {
+            const proj = studio.projects.find((p) => p.id === projectId);
+            await studio.createProjectChat(projectId, {
+              model: proj?.defaultModel || defaultNewModel,
+            });
+          } catch (err) {
+            showToast(
+              err instanceof Error ? err.message : "Failed to create project chat",
+              "error",
+            );
+          }
+        }}
+        onOpenAddProject={() => setAddProjectOpen(true)}
+        onRemoveProject={async (projectId) => {
+          try {
+            await studio.removeProject(projectId, false);
+            showToast(
+              "Đã gỡ Project khỏi danh sách (các phiên cũ được giữ lại ở Conversations).",
+              "info",
+            );
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : "Failed to remove project", "error");
+          }
+        }}
+        onRenameSession={async (id, title) => {
+          try {
+            await studio.updateSession(id, { title });
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : "Failed to rename session", "error");
+          }
+        }}
+        onTogglePinSession={async (id, pinned) => {
+          try {
+            await studio.updateSession(id, { pinned });
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : "Failed to pin session", "error");
+          }
+        }}
+        onDeleteSession={async (id) => {
+          try {
+            await studio.deleteSession(id);
+            showToast("Đã xóa phiên chat.", "info");
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : "Failed to delete session", "error");
+          }
+        }}
+        onAbortSession={(id) => studio.abortSession(id)}
+        onOpenProjectSettings={(projectId) => {
+          setSettingsInitialTab("projects");
+          setSettingsInitialProjectId(projectId);
+          setSettingsOpen(true);
+        }}
+        onOpenSettings={() => {
+          setSettingsInitialTab("global");
+          setSettingsInitialProjectId(null);
+          setSettingsOpen(true);
+        }}
+        onOpenLogs={() => {
+          setLogsTarget({ tab: "llm" });
+          setLogsOpen(true);
+        }}
+        onToast={showToast}
+      />
+
+      {!sidebarCollapsed && (
+        <ResizeHandle
+          ariaLabel="Resize left sidebar"
+          onResize={handleResizeLeft}
+          onDraggingChange={setIsResizingLeft}
+          onReset={() => {
+            setLeftWidth(DEFAULT_LEFT_WIDTH);
+            try {
+              localStorage.setItem("token_studio_left_width", String(DEFAULT_LEFT_WIDTH));
+            } catch {
+              // ignore
+            }
+          }}
+        />
+      )}
+
+      <ChatCanvas
+        session={activeSession}
+        loading={studio.loadingSession}
+        projects={studio.projects}
+        adapters={adapters}
+        models={visibleModels}
+        nightDiscountActive={nightDiscountActive}
+        runningMap={studio.runningMap}
+        draft={activeDraft}
+        attachedContext={activeAttached}
+        pendingFiles={activePendingFiles}
+        isSubmitting={isSubmittingActive}
+        showDrawer={showDrawer}
+        onToggleDrawer={toggleDrawer}
+        onOpenFileInDrawer={openFileInDrawer}
+        onDraftChange={(val) => {
+          if (activeSession) studio.setDraft(activeSession.id, val);
+        }}
+        onRemoveContext={(idx) => {
+          if (activeSession) studio.removeAttachedContext(activeSession.id, idx);
+        }}
+        onAddFiles={(files) => {
+          if (activeSession) studio.addPendingFiles(activeSession.id, files);
+        }}
+        onRemovePendingFile={(fileId) => {
+          if (activeSession) studio.removePendingFile(activeSession.id, fileId);
+        }}
+        onRenameSession={async (title) => {
+          if (!activeSession) return;
+          try {
+            await studio.updateSession(activeSession.id, { title });
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : "Failed to rename session", "error");
+          }
+        }}
+        onUpdateSessionPrefs={async (patch) => {
+          if (!activeSession) return;
+          try {
+            await studio.updateSession(activeSession.id, patch);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : "Failed to update session", "error");
+          }
+        }}
+        onSendPrompt={(prompt, opts) => {
+          if (!activeSession) return;
+          void studio.sendPrompt(activeSession.id, prompt, {
+            ...opts,
+            attachedContext: activeAttached,
+          });
+        }}
+        onAbort={() => {
+          if (activeSession) studio.abortSession(activeSession.id);
+        }}
+        onCreateConversation={async () => {
+          try {
+            await studio.createConversation({ model: defaultNewModel });
+          } catch (err) {
+            showToast(
+              err instanceof Error ? err.message : "Failed to create conversation",
+              "error",
+            );
+          }
+        }}
+        onOpenAddProject={() => setAddProjectOpen(true)}
+        onOpenSettings={() => {
+          setSettingsInitialTab("models");
+          setSettingsInitialProjectId(null);
+          setSettingsOpen(true);
+        }}
+        turnLlmCounts={turnLlmCounts}
+        onInspectTurn={(turnId) => {
+          setLogsTarget({ tab: "trace", turnId });
+          setLogsOpen(true);
+        }}
+        onNotify={showToast}
+      />
+
+      {drawerMounted &&
+        activeSession &&
+        activeSession.id !== DRAFT_SESSION_ID &&
+        activeSession.workDirExists && (
+        <>
+          {drawerOpenVisual && (
+            <ResizeHandle
+              ariaLabel="Resize workspace drawer"
+              onResize={handleResizeRight}
+              onDraggingChange={setIsResizingRight}
+              onReset={() => {
+                setRightWidth(DEFAULT_RIGHT_WIDTH);
+                try {
+                  localStorage.setItem("token_studio_right_width", String(DEFAULT_RIGHT_WIDTH));
+                } catch {
+                  // ignore
+                }
+              }}
+            />
+          )}
+          <div
+            style={{ width: drawerOpenVisual ? `${rightWidth}px` : "0px" }}
+            className={`shrink-0 h-full overflow-hidden border-l border-white/[0.06] ${
+              isResizingRight
+                ? "transition-none"
+                : "transition-[width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
+            }`}
+          >
+            <div
+              className={`h-full transition-opacity duration-150 ${
+                drawerOpenVisual
+                  ? "opacity-100 pointer-events-auto delay-75"
+                  : "opacity-0 pointer-events-none"
+              }`}
+            >
+              <AuxiliaryDrawer
+                sessionId={activeSession.id}
+                workDir={activeSession.workDir}
+                width={rightWidth}
+                requestedFile={requestedFile}
+                onAttachContext={(ctx) => studio.addAttachedContext(activeSession.id, ctx)}
+                onClose={() => setShowDrawer(false)}
+                onToast={showToast}
+              />
+            </div>
+          </div>
+        </>
+      )}
+
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+
+      <AddProjectModal
+        open={addProjectOpen}
+        onClose={() => setAddProjectOpen(false)}
+        onToast={showToast}
+        onConfirm={async (targetPath, name) => {
+          const project = await studio.addProject(targetPath, name);
+          await studio.createProjectChat(project.id, { model: defaultNewModel });
+          showToast(`Đã thêm project "${project.name}".`, "success");
+        }}
+      />
+
+      <SettingsModal
+        open={settingsOpen}
+        initialTab={settingsInitialTab}
+        initialProjectId={settingsInitialProjectId}
+        projects={studio.projects}
+        activeProjectId={activeSession?.projectId ?? null}
+        adapters={adapters}
+        models={models}
+        nightDiscountActive={nightDiscountActive}
+        onRefreshModels={() => refreshMeta(true)}
+        onClose={() => setSettingsOpen(false)}
+        onToast={showToast}
+        onSaved={async () => {
+          await refreshMeta();
+          await studio.refreshLists();
+        }}
+      />
+
+      <LogInspectorModal
+        open={logsOpen}
+        activeSessionId={studio.activeSessionId}
+        target={logsTarget}
+        onClose={() => setLogsOpen(false)}
+        onToast={showToast}
+      />
+    </div>
+  );
+}

@@ -1,0 +1,1140 @@
+import crypto from "node:crypto";
+import http from "node:http";
+import https from "node:https";
+import type { Readable } from "node:stream";
+import zlib from "node:zlib";
+import {
+  isNightDiscountActive,
+  TOKEN_PLAN_ENDPOINTS,
+  type AdapterId,
+  type LlmCapturedToolCall,
+  type LlmProvider,
+  type LlmRequestStatus,
+  type LlmRequestUsage,
+  type LlmStreamMetrics,
+  type ProxyConfig,
+} from "@studio/protocol";
+import type { Context } from "hono";
+import type { LoggerBus } from "./bus.js";
+import { maskSecretValue, redactValue, type RedactContext } from "./redact.js";
+import type { LogStore } from "./store.js";
+
+const UPSTREAM_TIMEOUT_MS = 650_000; // > 600s Claude CLI API_TIMEOUT_MS
+const TOKEN_GRACE_MS = 5_000;
+
+const STRIP_REQUEST_HEADERS = new Set([
+  "host",
+  "connection",
+  "keep-alive",
+  "transfer-encoding",
+  "content-length",
+  "content-encoding",
+  "accept-encoding",
+  "te",
+  "trailer",
+  "upgrade",
+  "x-api-key",
+  "authorization",
+]);
+
+const STRIP_RESPONSE_HEADERS = new Set([
+  "content-encoding",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+]);
+
+export type LlmProxyLiveEvent =
+  | { type: "thinking_delta"; itemId: string; delta: string }
+  | { type: "text_delta"; itemId: string; delta: string }
+  | { type: "web_search_start"; itemId: string; query?: string; action?: unknown }
+  | { type: "web_search_done"; itemId: string; query?: string; action?: unknown };
+
+interface EphemeralTokenEntry {
+  token: string;
+  sessionId: string;
+  turnId: string;
+  traceId: string;
+  adapterId: AdapterId;
+  realApiKey: string;
+  turnAbortSignal: AbortSignal;
+  onLiveEvent?: (event: LlmProxyLiveEvent) => void;
+  graceTimer?: NodeJS.Timeout;
+}
+
+interface SseAccumulator {
+  actualModel?: string;
+  stopReason?: string;
+  receivedTerminalEvent: boolean;
+  usage: LlmRequestUsage;
+  thinking: string;
+  text: string;
+  toolCalls: Map<number | string, { id?: string; name: string; rawArgs: string; objArgs?: unknown }>;
+  startedWebSearchIds: Set<string>;
+  currentBlockIndex: number;
+  sseEventCount: number;
+  thinkingChunkCount: number;
+  textChunkCount: number;
+  firstThinkingAt?: number;
+  firstTextAt?: number;
+  lastEventAt?: number;
+  maxChunkGapMs: number;
+}
+
+function createAccumulator(): SseAccumulator {
+  return {
+    receivedTerminalEvent: false,
+    usage: {},
+    thinking: "",
+    text: "",
+    toolCalls: new Map(),
+    startedWebSearchIds: new Set(),
+    currentBlockIndex: -1,
+    sseEventCount: 0,
+    thinkingChunkCount: 0,
+    textChunkCount: 0,
+    maxChunkGapMs: 0,
+  };
+}
+
+function extractWebSearchHint(action: unknown): string | undefined {
+  if (!action || typeof action !== "object") return undefined;
+  const obj = action as Record<string, unknown>;
+  if (typeof obj.query === "string" && obj.query.trim()) return obj.query.trim();
+  if (typeof obj.url === "string" && obj.url.trim()) return obj.url.trim();
+  if (typeof obj.pattern === "string" && obj.pattern.trim()) return obj.pattern.trim();
+  return undefined;
+}
+
+function finalizeToolCalls(acc: SseAccumulator): LlmCapturedToolCall[] {
+  const out: LlmCapturedToolCall[] = [];
+  for (const tc of acc.toolCalls.values()) {
+    let args: unknown = tc.objArgs;
+    if (args === undefined) {
+      if (tc.rawArgs.trim()) {
+        try {
+          args = JSON.parse(tc.rawArgs);
+        } catch {
+          args = tc.rawArgs;
+        }
+      } else {
+        args = {};
+      }
+    }
+    out.push({ id: tc.id, name: tc.name, arguments: args });
+  }
+  return out;
+}
+
+function parseSseDataEvent(
+  provider: LlmProvider,
+  payload: Record<string, unknown>,
+  acc: SseAccumulator,
+  onLiveEvent?: (event: LlmProxyLiveEvent) => void,
+  reqPrefix = "llm",
+): void {
+  // ---- Anthropic /v1/messages SSE ----
+  if (provider === "anthropic") {
+    const type = payload.type;
+    if (type === "message_start" && payload.message && typeof payload.message === "object") {
+      const msg = payload.message as Record<string, unknown>;
+      if (typeof msg.model === "string") acc.actualModel = msg.model;
+      const u = msg.usage as Record<string, unknown> | undefined;
+      if (u) {
+        if (typeof u.input_tokens === "number") acc.usage.inputTokens = u.input_tokens;
+        if (typeof u.output_tokens === "number") acc.usage.outputTokens = u.output_tokens;
+        if (typeof u.cache_read_input_tokens === "number") {
+          acc.usage.cachedTokens = u.cache_read_input_tokens;
+        }
+        if (typeof u.cache_creation_input_tokens === "number") {
+          acc.usage.cacheWriteTokens = u.cache_creation_input_tokens;
+        }
+      }
+      return;
+    }
+
+    if (type === "content_block_start" && payload.content_block && typeof payload.content_block === "object") {
+      const idx = typeof payload.index === "number" ? payload.index : acc.toolCalls.size;
+      acc.currentBlockIndex = idx;
+      const block = payload.content_block as Record<string, unknown>;
+      if (block.type === "tool_use") {
+        acc.toolCalls.set(idx, {
+          id: typeof block.id === "string" ? block.id : undefined,
+          name: String(block.name ?? "tool"),
+          rawArgs: "",
+        });
+      }
+      return;
+    }
+
+    if (type === "content_block_delta" && payload.delta && typeof payload.delta === "object") {
+      const delta = payload.delta as Record<string, unknown>;
+      const idx = typeof payload.index === "number" ? payload.index : acc.currentBlockIndex;
+      if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+        acc.thinking += delta.thinking;
+      } else if (delta.type === "text_delta" && typeof delta.text === "string") {
+        acc.text += delta.text;
+      } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+        const existing = acc.toolCalls.get(idx);
+        if (existing) existing.rawArgs += delta.partial_json;
+      }
+      return;
+    }
+
+    if (type === "message_delta") {
+      const delta = payload.delta as Record<string, unknown> | undefined;
+      if (typeof delta?.stop_reason === "string") {
+        acc.stopReason = delta.stop_reason;
+        acc.receivedTerminalEvent = true;
+      }
+      const u = payload.usage as Record<string, unknown> | undefined;
+      if (u && typeof u.output_tokens === "number") {
+        acc.usage.outputTokens = u.output_tokens;
+      }
+      return;
+    }
+
+    if (type === "message_stop") {
+      acc.receivedTerminalEvent = true;
+      return;
+    }
+    return;
+  }
+
+  // ---- OpenAI /chat/completions & /responses SSE ----
+  if (typeof payload.model === "string") {
+    acc.actualModel = payload.model;
+  }
+
+  // OpenAI Responses API events
+  const evType = typeof payload.type === "string" ? payload.type : undefined;
+  if (evType?.startsWith("response.")) {
+    if (evType === "response.created" && payload.response && typeof payload.response === "object") {
+      const resp = payload.response as Record<string, unknown>;
+      if (typeof resp.model === "string") acc.actualModel = resp.model;
+    } else if (
+      evType === "response.output_item.added" &&
+      payload.item &&
+      typeof payload.item === "object"
+    ) {
+      const item = payload.item as Record<string, unknown>;
+      if (item.type === "web_search_call") {
+        const wsId = `${reqPrefix}:ws:${String(item.id ?? payload.output_index ?? acc.toolCalls.size)}`;
+        if (!acc.startedWebSearchIds.has(wsId)) {
+          acc.startedWebSearchIds.add(wsId);
+          onLiveEvent?.({
+            type: "web_search_start",
+            itemId: wsId,
+            query: extractWebSearchHint(item.action),
+            action: item.action,
+          });
+        }
+      }
+    } else if (
+      evType === "response.web_search_call.in_progress" ||
+      evType === "response.web_search_call.searching"
+    ) {
+      const wsId = `${reqPrefix}:ws:${String(payload.item_id ?? payload.output_index ?? 0)}`;
+      if (!acc.startedWebSearchIds.has(wsId)) {
+        acc.startedWebSearchIds.add(wsId);
+        onLiveEvent?.({
+          type: "web_search_start",
+          itemId: wsId,
+        });
+      }
+    } else if (
+      (evType === "response.reasoning_summary_text.delta" || evType === "response.reasoning_text.delta") &&
+      typeof payload.delta === "string"
+    ) {
+      acc.thinking += payload.delta;
+      if (payload.delta.length > 0 && onLiveEvent) {
+        const itemId = `${reqPrefix}:think:${String(payload.item_id ?? payload.output_index ?? 0)}`;
+        onLiveEvent({ type: "thinking_delta", itemId, delta: payload.delta });
+      }
+    } else if (evType === "response.output_text.delta" && typeof payload.delta === "string") {
+      acc.text += payload.delta;
+      if (payload.delta.length > 0 && onLiveEvent) {
+        const itemId = `${reqPrefix}:text:${String(payload.item_id ?? payload.output_index ?? 0)}`;
+        onLiveEvent({ type: "text_delta", itemId, delta: payload.delta });
+      }
+    } else if (evType === "response.function_call_arguments.delta" && typeof payload.delta === "string") {
+      const itemId = String(payload.item_id ?? "fn-0");
+      const tc = acc.toolCalls.get(itemId) ?? { id: itemId, name: "function", rawArgs: "" };
+      tc.rawArgs += payload.delta;
+      acc.toolCalls.set(itemId, tc);
+    } else if (evType === "response.output_item.done" && payload.item && typeof payload.item === "object") {
+      const item = payload.item as Record<string, unknown>;
+      if (item.type === "function_call" || item.type === "custom_tool_call") {
+        const itemId = String(item.call_id ?? item.id ?? acc.toolCalls.size);
+        acc.toolCalls.set(itemId, {
+          id: typeof item.call_id === "string" ? item.call_id : itemId,
+          name: String(item.name ?? "function"),
+          rawArgs: typeof item.arguments === "string" ? item.arguments : typeof item.input === "string" ? item.input : "",
+        });
+      } else if (item.type === "web_search_call") {
+        const itemId = String(item.id ?? `ws-${acc.toolCalls.size}`);
+        acc.toolCalls.set(itemId, {
+          id: itemId,
+          name: "web_search",
+          rawArgs: "",
+          objArgs: item.action ?? {},
+        });
+        const wsId = `${reqPrefix}:ws:${String(item.id ?? payload.output_index ?? acc.toolCalls.size)}`;
+        acc.startedWebSearchIds.add(wsId);
+        onLiveEvent?.({
+          type: "web_search_done",
+          itemId: wsId,
+          query: extractWebSearchHint(item.action),
+          action: item.action,
+        });
+      } else if (item.type === "reasoning" && !acc.thinking) {
+        const parts = Array.isArray(item.summary)
+          ? item.summary
+          : Array.isArray(item.content)
+            ? item.content
+            : [];
+        const extracted = parts
+          .map((p) => (p && typeof p === "object" && typeof (p as Record<string, unknown>).text === "string" ? String((p as Record<string, unknown>).text) : ""))
+          .filter(Boolean)
+          .join("\n");
+        if (extracted) acc.thinking = extracted;
+      } else if (item.type === "message" && !acc.text && Array.isArray(item.content)) {
+        const extracted = item.content
+          .map((p) => (p && typeof p === "object" && typeof (p as Record<string, unknown>).text === "string" ? String((p as Record<string, unknown>).text) : ""))
+          .filter(Boolean)
+          .join("");
+        if (extracted) acc.text = extracted;
+      }
+    } else if (evType === "response.completed" && payload.response && typeof payload.response === "object") {
+      const resp = payload.response as Record<string, unknown>;
+      if (typeof resp.status === "string") acc.stopReason = resp.status;
+      acc.receivedTerminalEvent = true;
+      const u = resp.usage as Record<string, unknown> | undefined;
+      if (u) {
+        if (typeof u.input_tokens === "number") acc.usage.inputTokens = u.input_tokens;
+        if (typeof u.output_tokens === "number") acc.usage.outputTokens = u.output_tokens;
+        const details = u.input_tokens_details as Record<string, unknown> | undefined;
+        if (typeof details?.cached_tokens === "number") acc.usage.cachedTokens = details.cached_tokens;
+      }
+    }
+    return;
+  }
+
+  // OpenAI Chat Completions chunks
+  const choices = Array.isArray(payload.choices)
+    ? (payload.choices as Array<Record<string, unknown>>)
+    : [];
+  const first = choices[0];
+  if (first) {
+    if (typeof first.finish_reason === "string") {
+      acc.stopReason = first.finish_reason;
+      acc.receivedTerminalEvent = true;
+    }
+    const delta = first.delta as Record<string, unknown> | undefined;
+    if (delta) {
+      if (typeof delta.reasoning_content === "string") acc.thinking += delta.reasoning_content;
+      if (typeof delta.content === "string") acc.text += delta.content;
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tcRaw of delta.tool_calls as Array<Record<string, unknown>>) {
+          const idx = typeof tcRaw.index === "number" ? tcRaw.index : 0;
+          const existing = acc.toolCalls.get(idx) ?? { name: "", rawArgs: "" };
+          if (typeof tcRaw.id === "string") existing.id = tcRaw.id;
+          const fn = tcRaw.function as Record<string, unknown> | undefined;
+          if (typeof fn?.name === "string") existing.name = fn.name;
+          if (typeof fn?.arguments === "string") existing.rawArgs += fn.arguments;
+          acc.toolCalls.set(idx, existing);
+        }
+      }
+    }
+  }
+
+  const u = payload.usage as Record<string, unknown> | undefined;
+  if (u) {
+    if (typeof u.prompt_tokens === "number") acc.usage.inputTokens = u.prompt_tokens;
+    if (typeof u.completion_tokens === "number") acc.usage.outputTokens = u.completion_tokens;
+    const details = u.prompt_tokens_details as Record<string, unknown> | undefined;
+    if (typeof details?.cached_tokens === "number") acc.usage.cachedTokens = details.cached_tokens;
+  }
+}
+
+function parseNonStreamingJsonResponse(
+  provider: LlmProvider,
+  body: Record<string, unknown>,
+  acc: SseAccumulator,
+): void {
+  if (typeof body.model === "string") acc.actualModel = body.model;
+  if (provider === "anthropic") {
+    if (typeof body.stop_reason === "string") acc.stopReason = body.stop_reason;
+    const u = body.usage as Record<string, unknown> | undefined;
+    if (u) {
+      if (typeof u.input_tokens === "number") acc.usage.inputTokens = u.input_tokens;
+      if (typeof u.output_tokens === "number") acc.usage.outputTokens = u.output_tokens;
+      if (typeof u.cache_read_input_tokens === "number") {
+        acc.usage.cachedTokens = u.cache_read_input_tokens;
+      }
+      if (typeof u.cache_creation_input_tokens === "number") {
+        acc.usage.cacheWriteTokens = u.cache_creation_input_tokens;
+      }
+    }
+    if (Array.isArray(body.content)) {
+      let idx = 0;
+      for (const b of body.content as Array<Record<string, unknown>>) {
+        if (b.type === "thinking" && typeof b.thinking === "string") acc.thinking += b.thinking;
+        else if (b.type === "text" && typeof b.text === "string") acc.text += b.text;
+        else if (b.type === "tool_use") {
+          acc.toolCalls.set(idx++, {
+            id: typeof b.id === "string" ? b.id : undefined,
+            name: String(b.name ?? "tool"),
+            rawArgs: "",
+            objArgs: b.input ?? {},
+          });
+        }
+      }
+    }
+    return;
+  }
+
+  // OpenAI non-streaming
+  const u = body.usage as Record<string, unknown> | undefined;
+  if (u) {
+    if (typeof u.prompt_tokens === "number") acc.usage.inputTokens = u.prompt_tokens;
+    if (typeof u.completion_tokens === "number") acc.usage.outputTokens = u.completion_tokens;
+    if (typeof u.input_tokens === "number") acc.usage.inputTokens = u.input_tokens;
+    if (typeof u.output_tokens === "number") acc.usage.outputTokens = u.output_tokens;
+  }
+  const choices = Array.isArray(body.choices)
+    ? (body.choices as Array<Record<string, unknown>>)
+    : [];
+  const first = choices[0];
+  if (first) {
+    if (typeof first.finish_reason === "string") acc.stopReason = first.finish_reason;
+    const msg = first.message as Record<string, unknown> | undefined;
+    if (typeof msg?.reasoning_content === "string") acc.thinking += msg.reasoning_content;
+    if (typeof msg?.content === "string") acc.text += msg.content;
+    if (Array.isArray(msg?.tool_calls)) {
+      let idx = 0;
+      for (const tc of msg.tool_calls as Array<Record<string, unknown>>) {
+        const fn = tc.function as Record<string, unknown> | undefined;
+        acc.toolCalls.set(idx++, {
+          id: typeof tc.id === "string" ? tc.id : undefined,
+          name: String(fn?.name ?? "tool"),
+          rawArgs: typeof fn?.arguments === "string" ? fn.arguments : "",
+        });
+      }
+    }
+  }
+}
+
+function isInferenceEndpoint(method: string, provider: LlmProvider, subpath: string): boolean {
+  if (method.toUpperCase() !== "POST") return false;
+  const clean = `/${subpath.replace(/^\/+/, "").replace(/\/+$/, "")}`;
+  if (provider === "anthropic") {
+    return clean === "/v1/messages" || clean === "/messages";
+  }
+  if (provider === "openai") {
+    return clean === "/chat/completions" || clean === "/responses" || clean === "/v1/chat/completions" || clean === "/v1/responses";
+  }
+  return false;
+}
+
+function joinUpstreamUrl(base: string, subpath: string, search: string): string {
+  const cleanBase = base.replace(/\/+$/, "");
+  const cleanSub = subpath.replace(/^\/+/, "");
+  return `${cleanBase}/${cleanSub}${search}`;
+}
+
+/**
+ * Extracts untruncated tool_result payloads from incoming messages[] (step 2+)
+ * and updates tool_executions in LogStore (overcoming adapters' 12KB StudioEvent truncation).
+ */
+function captureFullToolResultsFromMessages(store: LogStore, messages: unknown[] | undefined): void {
+  if (!Array.isArray(messages)) return;
+  for (const rawMsg of messages) {
+    if (!rawMsg || typeof rawMsg !== "object") continue;
+    const msg = rawMsg as Record<string, unknown>;
+    // Anthropic format: role=user, content=[{ type: "tool_result", tool_use_id, content }]
+    if (Array.isArray(msg.content)) {
+      for (const block of msg.content as Array<Record<string, unknown>>) {
+        if (block?.type === "tool_result" && typeof block.tool_use_id === "string") {
+          store.recordToolResult({
+            toolCallId: block.tool_use_id,
+            output: block.content,
+            isError: Boolean(block.is_error),
+            preferFullOverride: true,
+          });
+        }
+      }
+    }
+    // OpenAI Chat format: role=tool, tool_call_id, content
+    if (msg.role === "tool" && typeof msg.tool_call_id === "string") {
+      store.recordToolResult({
+        toolCallId: msg.tool_call_id,
+        output: msg.content,
+        preferFullOverride: true,
+      });
+    }
+    // OpenAI Responses API format: type=function_call_output / custom_tool_call_output
+    if (
+      (msg.type === "function_call_output" || msg.type === "custom_tool_call_output") &&
+      typeof msg.call_id === "string"
+    ) {
+      store.recordToolResult({
+        toolCallId: msg.call_id,
+        output: msg.output,
+        preferFullOverride: true,
+      });
+    }
+  }
+}
+
+export interface LlmProxyManagerOptions {
+  port: number;
+  store: LogStore;
+  bus: LoggerBus;
+  redactContext: RedactContext;
+  anthropicUpstreamBase?: string;
+  openaiUpstreamBase?: string;
+}
+
+export class LlmProxyManager {
+  private readonly port: number;
+  private readonly store: LogStore;
+  private readonly bus: LoggerBus;
+  private readonly redactContext: RedactContext;
+  private readonly anthropicUpstreamBase: string;
+  private readonly openaiUpstreamBase: string;
+  private readonly tokens = new Map<string, EphemeralTokenEntry>();
+  private readonly inFlightRequests = new Set<http.ClientRequest>();
+  private readonly shutdownController = new AbortController();
+
+  constructor(options: LlmProxyManagerOptions) {
+    this.port = options.port;
+    this.store = options.store;
+    this.bus = options.bus;
+    this.redactContext = options.redactContext;
+    this.anthropicUpstreamBase =
+      options.anthropicUpstreamBase ||
+      process.env.STUDIO_ANTHROPIC_UPSTREAM_URL?.trim() ||
+      TOKEN_PLAN_ENDPOINTS.anthropicBaseUrl;
+    this.openaiUpstreamBase =
+      options.openaiUpstreamBase ||
+      process.env.STUDIO_OPENAI_UPSTREAM_URL?.trim() ||
+      TOKEN_PLAN_ENDPOINTS.openaiBaseUrl;
+  }
+
+  getActiveEphemeralSecrets(): Array<{ value: string; mask: string }> {
+    const out: Array<{ value: string; mask: string }> = [];
+    for (const token of this.tokens.keys()) {
+      out.push({ value: token, mask: maskSecretValue(token) });
+    }
+    return out;
+  }
+
+  issueTurnProxyConfig(params: {
+    sessionId: string;
+    turnId: string;
+    traceId: string;
+    adapterId: AdapterId;
+    realApiKey: string;
+    turnAbortSignal: AbortSignal;
+    onLiveEvent?: (event: LlmProxyLiveEvent) => void;
+  }): ProxyConfig {
+    const token = `sk-studio-proxy-${crypto.randomUUID()}`;
+    this.tokens.set(token, {
+      token,
+      sessionId: params.sessionId,
+      turnId: params.turnId,
+      traceId: params.traceId,
+      adapterId: params.adapterId,
+      realApiKey: params.realApiKey,
+      turnAbortSignal: params.turnAbortSignal,
+      onLiveEvent: params.onLiveEvent,
+    });
+    return {
+      anthropicBaseUrl: `http://127.0.0.1:${this.port}/llm-proxy/anthropic`,
+      openaiBaseUrl: `http://127.0.0.1:${this.port}/llm-proxy/openai/v1`,
+      ephemeralToken: token,
+    };
+  }
+
+  releaseTurnProxyConfig(token: string): void {
+    const entry = this.tokens.get(token);
+    if (!entry) return;
+    if (entry.graceTimer) clearTimeout(entry.graceTimer);
+    entry.graceTimer = setTimeout(() => {
+      this.tokens.delete(token);
+    }, TOKEN_GRACE_MS);
+    entry.graceTimer.unref?.();
+  }
+
+  disposeAll(): void {
+    this.shutdownController.abort();
+    for (const entry of this.tokens.values()) {
+      if (entry.graceTimer) clearTimeout(entry.graceTimer);
+    }
+    this.tokens.clear();
+    for (const req of this.inFlightRequests) {
+      try {
+        req.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    this.inFlightRequests.clear();
+  }
+
+  private resolveEphemeralEntry(c: Context): EphemeralTokenEntry | null {
+    const authHdr = c.req.header("authorization") ?? "";
+    const bearer = authHdr.startsWith("Bearer ") ? authHdr.slice(7).trim() : "";
+    const apiKeyHdr = (c.req.header("x-api-key") ?? "").trim();
+
+    if (bearer && this.tokens.has(bearer)) {
+      return this.tokens.get(bearer)!;
+    }
+    if (apiKeyHdr && this.tokens.has(apiKeyHdr)) {
+      return this.tokens.get(apiKeyHdr)!;
+    }
+    return null;
+  }
+
+  async handleProxyRequest(c: Context): Promise<Response> {
+    const host = (c.req.header("host") ?? "").split(":")[0]?.toLowerCase();
+    if (host !== "127.0.0.1" && host !== "localhost") {
+      this.bus.warn("llm", "proxy.forbidden_host", `Blocked proxy request from host ${host || "unknown"}`);
+      return c.json({ error: "Forbidden host" }, 403);
+    }
+
+    const entry = this.resolveEphemeralEntry(c);
+    if (!entry) {
+      this.bus.warn("llm", "proxy.unauthorized", `Rejected proxy request with missing/expired ephemeral token on ${c.req.path}`);
+      return c.json({ error: "Unauthorized: invalid or expired Studio proxy token" }, 401);
+    }
+
+    const reqUrl = new URL(c.req.url);
+    const pathname = reqUrl.pathname;
+    let provider: LlmProvider = "unknown";
+    let upstreamBase = "";
+    let subpath = "";
+
+    if (pathname.startsWith("/llm-proxy/anthropic/")) {
+      provider = "anthropic";
+      upstreamBase = this.anthropicUpstreamBase;
+      subpath = pathname.slice("/llm-proxy/anthropic/".length);
+    } else if (pathname.startsWith("/llm-proxy/openai/v1/")) {
+      provider = "openai";
+      upstreamBase = this.openaiUpstreamBase;
+      subpath = pathname.slice("/llm-proxy/openai/v1/".length);
+    } else {
+      return c.json({ error: "Unsupported proxy provider prefix" }, 404);
+    }
+
+    const upstreamUrlStr = joinUpstreamUrl(upstreamBase, subpath, reqUrl.search);
+    const upstreamUrl = new URL(upstreamUrlStr);
+    const method = c.req.method.toUpperCase();
+    const endpoint = `/${subpath.replace(/^\/+/, "")}`;
+
+    // Read & optionally gunzip incoming request body
+    let rawBody = Buffer.alloc(0);
+    if (method !== "GET" && method !== "HEAD") {
+      const ab = await c.req.arrayBuffer();
+      rawBody = Buffer.from(ab);
+      const reqEncoding = (c.req.header("content-encoding") ?? "").toLowerCase();
+      if (rawBody.length > 0 && reqEncoding.includes("gzip")) {
+        try {
+          rawBody = zlib.gunzipSync(rawBody);
+        } catch {
+          // keep original if not valid gzip
+        }
+      }
+    }
+
+    // Build sanitized upstream headers (strip both X-Api-Key & Authorization, inject real sk-sp-...)
+    const outgoingHeaders: Record<string, string> = {};
+    const redactedCapturedHeaders: Record<string, string> = {};
+    c.req.raw.headers.forEach((value, key) => {
+      const lower = key.toLowerCase();
+      redactedCapturedHeaders[lower] = value;
+      if (STRIP_REQUEST_HEADERS.has(lower)) return;
+      outgoingHeaders[lower] = value;
+    });
+    outgoingHeaders["accept-encoding"] = "identity";
+    outgoingHeaders["authorization"] = `Bearer ${entry.realApiKey}`;
+    if (rawBody.length > 0) {
+      outgoingHeaders["content-length"] = String(rawBody.length);
+    }
+
+    const inference = isInferenceEndpoint(method, provider, subpath);
+    const startedAt = Date.now();
+    const llmRequestId = inference ? crypto.randomUUID() : undefined;
+
+    // Parse inference JSON payload for structured logging + O(N) blob dedup
+    let parsedReqJson: Record<string, unknown> | null = null;
+    if (inference && rawBody.length > 0) {
+      try {
+        parsedReqJson = JSON.parse(rawBody.toString("utf8")) as Record<string, unknown>;
+      } catch {
+        parsedReqJson = null;
+      }
+    }
+
+    if (inference && llmRequestId) {
+      const stepIndex = this.store.nextStepIndex(entry.turnId);
+      const requestedModel =
+        typeof parsedReqJson?.model === "string" ? parsedReqJson.model : undefined;
+      const streaming = Boolean(parsedReqJson?.stream);
+      const messages = Array.isArray(parsedReqJson?.messages)
+        ? parsedReqJson.messages
+        : Array.isArray(parsedReqJson?.input)
+          ? parsedReqJson.input
+          : undefined;
+      const tools = Array.isArray(parsedReqJson?.tools) ? parsedReqJson.tools : undefined;
+      const rawSystem = parsedReqJson?.system ?? parsedReqJson?.instructions;
+      const systemPrompt =
+        typeof rawSystem === "string"
+          ? rawSystem.trim().length > 0
+            ? rawSystem
+            : undefined
+          : rawSystem;
+
+      // Capture ALL real top-level request parameters (excluding large fields stored in dedicated blobs)
+      const EXCLUDED_PARAM_KEYS = new Set(["system", "instructions", "tools", "messages", "input"]);
+      const params: Record<string, unknown> = {};
+      if (parsedReqJson) {
+        for (const [k, v] of Object.entries(parsedReqJson)) {
+          if (EXCLUDED_PARAM_KEYS.has(k) || v === undefined) continue;
+          params[k] = v;
+        }
+      }
+
+      // Update tool_executions with untruncated tool_result content from next step's messages[]
+      captureFullToolResultsFromMessages(this.store, messages);
+
+      this.store.createLlmRequest({
+        id: llmRequestId,
+        traceId: entry.traceId,
+        sessionId: entry.sessionId,
+        turnId: entry.turnId,
+        stepIndex,
+        adapterId: entry.adapterId,
+        source: "wire_proxy",
+        provider,
+        endpoint,
+        requestedModel,
+        streaming,
+        startedAt,
+        nightDiscountActive: isNightDiscountActive(),
+        requestHeaders: redactValue(redactedCapturedHeaders, this.redactContext),
+        params,
+        systemPrompt,
+        tools,
+        messages,
+      });
+
+      this.bus.info(
+        "llm",
+        "llm.request.start",
+        `${provider} ${endpoint} (${requestedModel ?? "default"}) step #${stepIndex}`,
+        {
+          traceId: entry.traceId,
+          sessionId: entry.sessionId,
+          turnId: entry.turnId,
+          llmRequestId,
+          adapterId: entry.adapterId,
+        },
+      );
+    } else {
+      this.bus.debug("llm", "llm.utility_passthrough", `${method} ${provider} ${endpoint}`, {
+        traceId: entry.traceId,
+        sessionId: entry.sessionId,
+        turnId: entry.turnId,
+        adapterId: entry.adapterId,
+      });
+    }
+
+    const combinedSignal = AbortSignal.any([
+      c.req.raw.signal,
+      entry.turnAbortSignal,
+      this.shutdownController.signal,
+    ]);
+
+    const requester = upstreamUrl.protocol === "https:" ? https.request : http.request;
+
+    let upstreamRes: http.IncomingMessage;
+    let upstreamReq: http.ClientRequest;
+
+    try {
+      const opened = await new Promise<{
+        req: http.ClientRequest;
+        res: http.IncomingMessage;
+      }>((resolve, reject) => {
+        if (combinedSignal.aborted) {
+          reject(new Error("Request aborted before upstream connect"));
+          return;
+        }
+
+        const req = requester(
+          upstreamUrl,
+          {
+            method,
+            headers: outgoingHeaders,
+            timeout: UPSTREAM_TIMEOUT_MS,
+          },
+          (res) => {
+            resolve({ req, res });
+          },
+        );
+        this.inFlightRequests.add(req);
+
+        const onAbort = () => {
+          req.destroy(new Error("Aborted"));
+        };
+        combinedSignal.addEventListener("abort", onAbort, { once: true });
+
+        req.on("timeout", () => {
+          req.destroy(new Error(`Upstream LLM request timed out after ${UPSTREAM_TIMEOUT_MS}ms`));
+        });
+
+        req.on("error", (err) => {
+          combinedSignal.removeEventListener("abort", onAbort);
+          this.inFlightRequests.delete(req);
+          reject(err);
+        });
+
+        req.on("close", () => {
+          combinedSignal.removeEventListener("abort", onAbort);
+          this.inFlightRequests.delete(req);
+        });
+
+        if (rawBody.length > 0) {
+          req.write(rawBody);
+        }
+        req.end();
+      });
+
+      upstreamReq = opened.req;
+      upstreamRes = opened.res;
+    } catch (err) {
+      const finishedAt = Date.now();
+      const durationMs = Math.max(0, finishedAt - startedAt);
+      const aborted = combinedSignal.aborted;
+      const msg = err instanceof Error ? err.message : String(err);
+
+      if (inference && llmRequestId) {
+        this.store.finishLlmRequest(llmRequestId, {
+          status: aborted ? "aborted" : "error",
+          finishedAt,
+          durationMs,
+          error: aborted ? "Aborted" : msg,
+        });
+        this.bus.log({
+          level: aborted ? "warn" : "error",
+          subsystem: "llm",
+          event: aborted ? "llm.request.aborted" : "llm.request.error",
+          traceId: entry.traceId,
+          sessionId: entry.sessionId,
+          turnId: entry.turnId,
+          llmRequestId,
+          adapterId: entry.adapterId,
+          durationMs,
+          summary: aborted ? `LLM request aborted (${durationMs}ms)` : `LLM upstream error: ${msg}`,
+        });
+      }
+
+      return new Response(JSON.stringify({ error: msg }), {
+        status: aborted ? 499 : 502,
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+      });
+    }
+
+    const httpStatus = upstreamRes.statusCode ?? 502;
+    const upstreamRequestId =
+      (typeof upstreamRes.headers["x-request-id"] === "string"
+        ? upstreamRes.headers["x-request-id"]
+        : undefined) ??
+      (typeof upstreamRes.headers["request-id"] === "string"
+        ? upstreamRes.headers["request-id"]
+        : undefined);
+    const contentType = String(upstreamRes.headers["content-type"] ?? "");
+    const contentEncoding = String(upstreamRes.headers["content-encoding"] ?? "").toLowerCase();
+
+    // Transparently decompress upstream if server ignored Accept-Encoding: identity
+    let decodedStream: Readable = upstreamRes;
+    if (contentEncoding.includes("gzip")) {
+      decodedStream = upstreamRes.pipe(zlib.createGunzip());
+    } else if (contentEncoding.includes("deflate")) {
+      decodedStream = upstreamRes.pipe(zlib.createInflate());
+    } else if (contentEncoding.includes("br")) {
+      decodedStream = upstreamRes.pipe(zlib.createBrotliDecompress());
+    }
+
+    // Build clean downstream response headers (NEVER leak stale content-encoding / content-length)
+    const responseHeaders = new Headers();
+    for (const [key, val] of Object.entries(upstreamRes.headers)) {
+      if (val === undefined) continue;
+      const lower = key.toLowerCase();
+      if (STRIP_RESPONSE_HEADERS.has(lower)) continue;
+      if (Array.isArray(val)) {
+        for (const item of val) responseHeaders.append(key, item);
+      } else {
+        responseHeaders.set(key, val);
+      }
+    }
+
+    const acc = createAccumulator();
+    const isSse = contentType.toLowerCase().includes("text/event-stream");
+    let firstByteAt: number | undefined;
+    let sseBuf = "";
+    const nonStreamChunks: Buffer[] = [];
+    let nonStreamBytes = 0;
+    const MAX_NON_STREAM_CAPTURE = 2 * 1024 * 1024;
+    let finalized = false;
+
+    const finalize = (forcedStatus?: LlmRequestStatus, forcedError?: string) => {
+      if (finalized) return;
+      finalized = true;
+
+      if (!inference || !llmRequestId) return;
+
+      const finishedAt = Date.now();
+      const durationMs = Math.max(0, finishedAt - startedAt);
+      const ttftMs = firstByteAt ? Math.max(0, firstByteAt - startedAt) : undefined;
+
+      let rawErrorBody: string | undefined;
+      if (!isSse && nonStreamChunks.length > 0) {
+        const textBody = Buffer.concat(nonStreamChunks).toString("utf8");
+        if (httpStatus >= 400) {
+          rawErrorBody = textBody.slice(0, 8000);
+        } else {
+          try {
+            const parsed = JSON.parse(textBody) as Record<string, unknown>;
+            parseNonStreamingJsonResponse(provider, parsed, acc);
+          } catch {
+            // non-JSON response
+          }
+        }
+      }
+
+      const status: LlmRequestStatus =
+        forcedStatus ??
+        (combinedSignal.aborted
+          ? "aborted"
+          : httpStatus >= 400
+            ? "error"
+            : "completed");
+
+      const toolCalls = finalizeToolCalls(acc);
+      const streamMetrics: LlmStreamMetrics = {
+        firstThinkingMs:
+          acc.firstThinkingAt !== undefined ? Math.max(0, acc.firstThinkingAt - startedAt) : undefined,
+        firstTextMs:
+          acc.firstTextAt !== undefined ? Math.max(0, acc.firstTextAt - startedAt) : undefined,
+        sseEventCount: acc.sseEventCount,
+        thinkingChunkCount: acc.thinkingChunkCount,
+        textChunkCount: acc.textChunkCount,
+        maxChunkGapMs: acc.maxChunkGapMs > 0 ? acc.maxChunkGapMs : undefined,
+        thinkingChars: acc.thinking.length,
+        textChars: acc.text.length,
+      };
+      const errorMsg =
+        forcedError ??
+        (status === "error" && httpStatus >= 400
+          ? `HTTP ${httpStatus}${rawErrorBody ? `: ${rawErrorBody.slice(0, 300)}` : ""}`
+          : undefined);
+
+      this.store.finishLlmRequest(llmRequestId, {
+        actualModel: acc.actualModel,
+        upstreamRequestId,
+        httpStatus,
+        status,
+        firstByteAt,
+        finishedAt,
+        ttftMs,
+        durationMs,
+        usage: acc.usage,
+        streamMetrics,
+        toolCallCount: toolCalls.length,
+        stopReason: acc.stopReason,
+        error: errorMsg,
+        responsePayload: {
+          thinking: acc.thinking || undefined,
+          text: acc.text || undefined,
+          toolCalls,
+          rawErrorBody,
+        },
+      });
+
+      const stallNote =
+        streamMetrics.maxChunkGapMs && streamMetrics.maxChunkGapMs >= 8000
+          ? `, maxGap ${(streamMetrics.maxChunkGapMs / 1000).toFixed(1)}s`
+          : "";
+      this.bus.log({
+        level: status === "error" ? "error" : status === "aborted" ? "warn" : "info",
+        subsystem: "llm",
+        event:
+          status === "error"
+            ? "llm.request.error"
+            : status === "aborted"
+              ? "llm.request.aborted"
+              : "llm.request.done",
+        traceId: entry.traceId,
+        sessionId: entry.sessionId,
+        turnId: entry.turnId,
+        llmRequestId,
+        adapterId: entry.adapterId,
+        durationMs,
+        summary: `${provider} ${endpoint} -> HTTP ${httpStatus} (${acc.actualModel ?? "model"}, ${durationMs}ms${ttftMs ? `, TTFT ${ttftMs}ms` : ""}${stallNote})`,
+        data: {
+          httpStatus,
+          actualModel: acc.actualModel,
+          ttftMs,
+          usage: acc.usage,
+          streamMetrics,
+          stopReason: acc.stopReason,
+          upstreamRequestId,
+        },
+      });
+    };
+
+    const decoder = new TextDecoder();
+    const reqPrefix = llmRequestId ? `proxy-${llmRequestId.slice(0, 8)}` : "proxy";
+    const consumeSseChunk = (buf: Buffer) => {
+      sseBuf += decoder.decode(buf, { stream: true }).replace(/\r\n/g, "\n");
+      let boundary = sseBuf.indexOf("\n\n");
+      while (boundary !== -1) {
+        const frame = sseBuf.slice(0, boundary);
+        sseBuf = sseBuf.slice(boundary + 2);
+        boundary = sseBuf.indexOf("\n\n");
+
+        const dataLines = frame
+          .split(/\r?\n/)
+          .filter((l) => l.startsWith("data:"))
+          .map((l) => l.slice(5).trim());
+        if (dataLines.length === 0) continue;
+        const joined = dataLines.join("\n");
+        if (joined === "[DONE]") {
+          acc.receivedTerminalEvent = true;
+          continue;
+        }
+        try {
+          const parsed = JSON.parse(joined) as Record<string, unknown>;
+          const now = Date.now();
+          if (acc.lastEventAt !== undefined) {
+            const gap = now - acc.lastEventAt;
+            if (gap > acc.maxChunkGapMs) acc.maxChunkGapMs = gap;
+          }
+          acc.lastEventAt = now;
+          acc.sseEventCount += 1;
+
+          const prevThinkingLen = acc.thinking.length;
+          const prevTextLen = acc.text.length;
+          parseSseDataEvent(provider, parsed, acc, entry.onLiveEvent, reqPrefix);
+          if (acc.thinking.length > prevThinkingLen) {
+            acc.thinkingChunkCount += 1;
+            if (acc.firstThinkingAt === undefined) acc.firstThinkingAt = now;
+          }
+          if (acc.text.length > prevTextLen) {
+            acc.textChunkCount += 1;
+            if (acc.firstTextAt === undefined) acc.firstTextAt = now;
+          }
+        } catch {
+          // ignore non-JSON SSE keepalive/comment
+        }
+      }
+    };
+
+    const onAbortDuringStream = () => {
+      const abortErr = new Error("Aborted");
+      upstreamReq.destroy(abortErr);
+      decodedStream.destroy(abortErr);
+    };
+    combinedSignal.addEventListener("abort", onAbortDuringStream, { once: true });
+
+    // Single-pass ReadableStream: forward every byte immediately while parsing in-place
+    const responseStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let streamClosed = false;
+        const closeOnce = () => {
+          if (streamClosed) return;
+          streamClosed = true;
+          try {
+            controller.close();
+          } catch {
+            // already closed
+          }
+        };
+        const errorOnce = (err: Error) => {
+          if (streamClosed) return;
+          streamClosed = true;
+          try {
+            controller.error(err);
+          } catch {
+            // ignore
+          }
+        };
+
+        decodedStream.on("data", (chunk: Buffer) => {
+          if (!firstByteAt) firstByteAt = Date.now();
+          try {
+            controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          } catch {
+            // downstream consumer closed
+            upstreamReq.destroy();
+            decodedStream.destroy();
+            return;
+          }
+          if (inference) {
+            if (isSse) {
+              consumeSseChunk(chunk);
+            } else if (nonStreamBytes < MAX_NON_STREAM_CAPTURE) {
+              nonStreamChunks.push(chunk);
+              nonStreamBytes += chunk.length;
+            }
+          }
+        });
+
+        decodedStream.on("end", () => {
+          combinedSignal.removeEventListener("abort", onAbortDuringStream);
+          finalize();
+          closeOnce();
+        });
+
+        decodedStream.on("error", (err) => {
+          combinedSignal.removeEventListener("abort", onAbortDuringStream);
+          const aborted = combinedSignal.aborted;
+          finalize(aborted ? "aborted" : "error", aborted ? "Aborted" : err.message);
+          errorOnce(err);
+        });
+
+        decodedStream.on("close", () => {
+          combinedSignal.removeEventListener("abort", onAbortDuringStream);
+          if (!finalized) {
+            if (acc.receivedTerminalEvent && httpStatus < 400) {
+              finalize("completed");
+            } else {
+              const aborted = combinedSignal.aborted;
+              finalize(aborted ? "aborted" : "error", aborted ? "Aborted" : "Upstream stream closed prematurely");
+            }
+          }
+          closeOnce();
+        });
+      },
+      cancel() {
+        combinedSignal.removeEventListener("abort", onAbortDuringStream);
+        upstreamReq.destroy();
+        decodedStream.destroy();
+        // Codex CLI closes the SSE stream right after receiving `response.completed` — treat as completed, not aborted!
+        if (acc.receivedTerminalEvent && httpStatus < 400) {
+          finalize("completed");
+        } else {
+          finalize("aborted", "Client cancelled stream");
+        }
+      },
+    });
+
+    return new Response(responseStream, {
+      status: httpStatus,
+      headers: responseHeaders,
+    });
+  }
+}

@@ -1,0 +1,1430 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { getRequestListener } from "@hono/node-server";
+import { AdapterRegistry } from "@studio/adapters";
+import {
+  AgentClientMessageSchema,
+  CreatePathBodySchema,
+  CreateProjectSchema,
+  CreateSessionSchema,
+  isNightDiscountActive,
+  SaveFileBodySchema,
+  TOKEN_PLAN_ENDPOINTS,
+  UpdateProjectSchema,
+  UpdateSessionSchema,
+  UpdateSettingsSchema,
+  type AttachedContext,
+} from "@studio/protocol";
+import { Hono } from "hono";
+import { WebSocketServer } from "ws";
+import { AgentSessionManager } from "./agent/sessions.js";
+import {
+  initRuntimeConfig,
+  saveStoredConfig,
+  STUDIO_DB_PATH,
+  STUDIO_LOGS_DIR,
+} from "./config.js";
+import {
+  closeStudioDatabase,
+  openStudioDatabase,
+  recoverInterruptedTurns,
+} from "./db/database.js";
+import { StudioRepository } from "./db/repository.js";
+import { LoggerBus } from "./logging/bus.js";
+import { LlmProxyManager } from "./logging/llm-proxy.js";
+import { maskSecretValue, type RedactContext } from "./logging/redact.js";
+import { LogStore } from "./logging/store.js";
+import { ModelCatalogService } from "./models/catalog.js";
+import { ConflictError, PathSecurityError, WorkspaceFsService } from "./workspace/fs.js";
+import { getGitFileOriginal, getGitStatus } from "./workspace/git.js";
+import {
+  assertSafeProjectPath,
+  browseDirectoriesInHome,
+  ensureAttachmentsDir,
+  ensureScratchDir,
+  resolveAttachmentPath,
+  safeRemoveScratchDir,
+} from "./workspace/security.js";
+import { TerminalManager } from "./workspace/terminal.js";
+import { WorkspaceWatcherManager } from "./workspace/watcher.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const config = initRuntimeConfig();
+
+// Open SQLite database & recover any turns interrupted by a previous server crash/restart
+const db = openStudioDatabase(STUDIO_DB_PATH);
+const recoveredCount = recoverInterruptedTurns(db);
+if (recoveredCount > 0) {
+  console.log(`[token-studio] Recovered ${recoveredCount} interrupted turn(s) on boot.`);
+}
+const repo = new StudioRepository(db);
+
+// Seed default project on first boot if database has no projects yet
+if (repo.listProjects().length === 0) {
+  try {
+    const safeInitial = assertSafeProjectPath(config.workspaceRoot);
+    repo.createProject({ path: safeInitial });
+  } catch {
+    // Ignore if initial cwd is $HOME or a restricted directory
+  }
+}
+
+const fsService = new WorkspaceFsService();
+const terminalManager = new TerminalManager();
+const watcherManager = new WorkspaceWatcherManager(fsService);
+
+const registry = new AdapterRegistry({
+  maxConcurrentAgents: config.maxConcurrentAgents,
+  opencode: { getServerUrl: () => config.openCodeServerUrl },
+  acp: {
+    getCommand: () => ({
+      command: config.acpCommand,
+      args: config.acpArgs.split(/\s+/).filter(Boolean),
+    }),
+  },
+});
+
+// Observability core: Redactor + SQLite LogStore (logs.db + async .json.gz blobs) + LoggerBus + LLM Wire Proxy
+let llmProxyRef: LlmProxyManager | null = null;
+const redactContext: RedactContext = {
+  getExactSecrets: () => {
+    const out: Array<{ value: string; mask: string }> = [];
+    if (config.tokenPlanApiKey) {
+      out.push({
+        value: config.tokenPlanApiKey,
+        mask: maskSecretValue(config.tokenPlanApiKey),
+      });
+    }
+    if (config.authToken) {
+      out.push({ value: config.authToken, mask: "[REDACTED_STUDIO_TOKEN]" });
+    }
+    if (llmProxyRef) {
+      out.push(...llmProxyRef.getActiveEphemeralSecrets());
+    }
+    return out;
+  },
+};
+
+const logStore = new LogStore({ logsDir: STUDIO_LOGS_DIR, redactContext });
+const recoveredLlm = logStore.recoverInterruptedLogs();
+if (recoveredLlm > 0) {
+  console.log(`[token-studio] Recovered ${recoveredLlm} interrupted LLM request(s) on boot.`);
+}
+const loggerBus = new LoggerBus(logStore);
+const modelCatalog = new ModelCatalogService(loggerBus);
+const llmProxy = new LlmProxyManager({
+  port: config.port,
+  store: logStore,
+  bus: loggerBus,
+  redactContext,
+});
+llmProxyRef = llmProxy;
+
+// Prune expired & over-budget logs on boot & every 1h (unref so it never keeps process alive)
+void logStore.prune();
+const pruneInterval = setInterval(() => {
+  void logStore.prune();
+}, 60 * 60 * 1000);
+pruneInterval.unref?.();
+
+const sessionManager = new AgentSessionManager(registry, repo, {
+  store: logStore,
+  bus: loggerBus,
+  proxy: llmProxy,
+});
+
+const ALLOWED_HOST_SET = new Set(config.allowedHosts);
+
+function isAllowedHost(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return false;
+  const host = hostHeader.split(":")[0]?.toLowerCase() ?? "";
+  return ALLOWED_HOST_SET.has(host);
+}
+
+function isAllowedOrigin(originHeader: string | undefined): boolean {
+  if (!originHeader) return false;
+  try {
+    const u = new URL(originHeader);
+    return (
+      (u.protocol === "http:" || u.protocol === "https:") &&
+      ALLOWED_HOST_SET.has(u.hostname.toLowerCase())
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasCloudflareAccessIdentity(headers: {
+  get?: (name: string) => string | undefined;
+  raw?: http.IncomingHttpHeaders;
+}): boolean {
+  if (config.authMode !== "cf-access") return false;
+  if (headers.get) {
+    const jwt = headers.get("cf-access-jwt-assertion")?.trim();
+    const email = headers.get("cf-access-authenticated-user-email")?.trim();
+    return Boolean(jwt || email);
+  }
+  const raw = headers.raw ?? {};
+  const jwt = typeof raw["cf-access-jwt-assertion"] === "string" ? raw["cf-access-jwt-assertion"].trim() : "";
+  const email =
+    typeof raw["cf-access-authenticated-user-email"] === "string"
+      ? raw["cf-access-authenticated-user-email"].trim()
+      : "";
+  return Boolean(jwt || email);
+}
+
+function extractToken(req: http.IncomingMessage): string | null {
+  const hdr = req.headers["x-studio-token"];
+  if (typeof hdr === "string" && hdr.length > 0) return hdr;
+  const auth = req.headers.authorization;
+  if (typeof auth === "string" && auth.startsWith("Bearer ")) {
+    return auth.slice(7).trim();
+  }
+  if (req.url) {
+    try {
+      const u = new URL(req.url, "http://127.0.0.1");
+      const q = u.searchParams.get("token");
+      if (q) return q;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+class AuthorizedWorkDirError extends Error {
+  readonly status: 400 | 404;
+  constructor(status: 400 | 404, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function resolveAuthorizedWorkDir(params: {
+  sessionId?: string | null;
+  projectId?: string | null;
+}): string {
+  const sessionId = params.sessionId?.trim();
+  const projectId = params.projectId?.trim();
+
+  if (sessionId) {
+    const session = repo.getSession(sessionId);
+    if (!session) {
+      throw new AuthorizedWorkDirError(404, `Session not found: ${sessionId}`);
+    }
+    if (session.isScratch && !fs.existsSync(session.workDir)) {
+      return ensureScratchDir(session.id);
+    }
+    if (!fs.existsSync(session.workDir) || !fs.statSync(session.workDir).isDirectory()) {
+      throw new AuthorizedWorkDirError(
+        400,
+        `Session working directory does not exist on disk: ${session.workDir}`,
+      );
+    }
+    return fs.realpathSync(session.workDir);
+  }
+
+  if (projectId) {
+    const project = repo.getProject(projectId);
+    if (!project) {
+      throw new AuthorizedWorkDirError(404, `Project not found: ${projectId}`);
+    }
+    if (!fs.existsSync(project.path) || !fs.statSync(project.path).isDirectory()) {
+      throw new AuthorizedWorkDirError(
+        400,
+        `Project directory does not exist on disk: ${project.path}`,
+      );
+    }
+    return fs.realpathSync(project.path);
+  }
+
+  throw new AuthorizedWorkDirError(400, "Missing required ?sessionId= or ?projectId= parameter.");
+}
+
+const app = new Hono();
+
+// Strict Host + Auth/Origin security + HTTP Audit Logging middleware for all /api/* routes
+app.use("/api/*", async (c, next) => {
+  const startedAt = Date.now();
+  const reqPath = c.req.path;
+  const method = c.req.method;
+  const host = c.req.header("host");
+  if (!isAllowedHost(host)) {
+    loggerBus.warn("http", "http.forbidden_host", `Blocked ${method} ${reqPath} from host ${host || "unknown"}`);
+    return c.json({ error: "Forbidden host" }, 403);
+  }
+
+  const isAttachmentRead =
+    method === "GET" && /^\/api\/sessions\/[^/]+\/attachments\/[^/]+$/.test(reqPath);
+  const token =
+    c.req.header("x-studio-token") ??
+    (c.req.header("authorization")?.startsWith("Bearer ")
+      ? c.req.header("authorization")?.slice(7).trim()
+      : undefined) ??
+    (isAttachmentRead ? c.req.query("token") : undefined);
+
+  const origin = c.req.header("origin");
+  const isMutating = !["GET", "HEAD", "OPTIONS"].includes(method);
+
+  const cfAuthorized = hasCloudflareAccessIdentity({
+    get: (name) => c.req.header(name),
+  });
+
+  if (token !== config.authToken && !cfAuthorized) {
+    loggerBus.warn("http", "http.unauthorized", `Unauthorized ${method} ${reqPath}`);
+    return c.json({ error: "Unauthorized: invalid or missing Studio token" }, 401);
+  }
+
+  if (isMutating && origin && !isAllowedOrigin(origin)) {
+    loggerBus.warn("http", "http.forbidden_origin", `Forbidden origin ${origin} on ${method} ${reqPath}`);
+    return c.json({ error: "Forbidden origin" }, 403);
+  }
+
+  await next();
+
+  // Exclude high-frequency polling/log-viewing endpoints to avoid noise & circular logging
+  const skipAudit =
+    (method === "GET" && reqPath === "/api/health") ||
+    (method === "GET" && reqPath.startsWith("/api/logs/")) ||
+    (method === "POST" && reqPath === "/api/logs/client");
+  if (!skipAudit) {
+    const status = c.res.status;
+    const durationMs = Date.now() - startedAt;
+    if (status >= 400 || isMutating) {
+      const sessionMatch = /^\/api\/sessions\/([^/]+)/.exec(reqPath);
+      const inferredSessionId =
+        c.req.query("sessionId") ||
+        (sessionMatch ? decodeURIComponent(sessionMatch[1]!) : undefined);
+      const reqTraceId = `req-${crypto.randomUUID().slice(0, 8)}`;
+      loggerBus.log({
+        level: status >= 500 ? "error" : status >= 400 ? "warn" : "debug",
+        subsystem: reqPath.startsWith("/api/workspace/") ? "fs" : "http",
+        event: status === 409 ? "fs.conflict" : status === 403 ? "security.blocked" : "http.request",
+        traceId: reqTraceId,
+        sessionId: inferredSessionId,
+        durationMs,
+        summary: `${method} ${reqPath} -> ${status} (${durationMs}ms)`,
+        data: { method, path: reqPath, status },
+      });
+    }
+  }
+});
+
+// ---- Meta & Settings ----
+
+app.get("/api/health", (c) => {
+  return c.json({
+    ok: true,
+    apiKeyConfigured: Boolean(config.tokenPlanApiKey),
+    apiKeySource: config.apiKeySource,
+    authMode: config.authMode,
+    defaultModel: config.defaultModel,
+    region: TOKEN_PLAN_ENDPOINTS.region,
+    nightDiscountActive: isNightDiscountActive(),
+    concurrency: registry.semaphore.stats(),
+    activeSessions: sessionManager.listActiveSummaries(),
+  });
+});
+
+app.get("/api/adapters", async (c) => {
+  const adapters = await registry.listStatus();
+  return c.json({ adapters });
+});
+
+app.get("/api/models", async (c) => {
+  const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+  const catalog = await modelCatalog.getModels(config.tokenPlanApiKey, { force });
+  return c.json({
+    region: TOKEN_PLAN_ENDPOINTS.region,
+    endpoints: TOKEN_PLAN_ENDPOINTS,
+    nightDiscountActive: isNightDiscountActive(),
+    source: catalog.source,
+    fetchedAt: catalog.fetchedAt,
+    totalLiveCount: catalog.totalLiveCount,
+    enabledModels: config.enabledModels,
+    models: catalog.models,
+    multimodalModels: catalog.multimodalModels,
+    error: catalog.error,
+  });
+});
+
+app.get("/api/settings", (c) => {
+  return c.json({
+    apiKeyConfigured: Boolean(config.tokenPlanApiKey),
+    apiKeySource: config.apiKeySource,
+    authMode: config.authMode,
+    defaultModel: config.defaultModel,
+    systemPrompt: config.systemPrompt,
+    maxConcurrentAgents: config.maxConcurrentAgents,
+    openCodeServerUrl: config.openCodeServerUrl,
+    acpCommand: config.acpCommand,
+    acpArgs: config.acpArgs,
+    enabledModels: config.enabledModels,
+  });
+});
+
+app.put("/api/settings", async (c) => {
+  const body = UpdateSettingsSchema.safeParse(await c.req.json());
+  if (!body.success) {
+    return c.json({ error: body.error.flatten() }, 400);
+  }
+
+  const d = body.data;
+  const toSave: Record<string, unknown> = {};
+  if (d.defaultModel !== undefined) {
+    config.defaultModel = d.defaultModel;
+    toSave.defaultModel = d.defaultModel;
+  }
+  if (d.systemPrompt !== undefined) {
+    config.systemPrompt = d.systemPrompt;
+    toSave.systemPrompt = d.systemPrompt;
+  }
+  if (d.maxConcurrentAgents !== undefined) {
+    config.maxConcurrentAgents = d.maxConcurrentAgents;
+    registry.semaphore.setMax(d.maxConcurrentAgents);
+    toSave.maxConcurrentAgents = d.maxConcurrentAgents;
+  }
+  if (d.openCodeServerUrl !== undefined) {
+    config.openCodeServerUrl = d.openCodeServerUrl;
+    toSave.openCodeServerUrl = d.openCodeServerUrl;
+  }
+  if (d.acpCommand !== undefined) {
+    config.acpCommand = d.acpCommand;
+    toSave.acpCommand = d.acpCommand;
+  }
+  if (d.acpArgs !== undefined) {
+    config.acpArgs = d.acpArgs;
+    toSave.acpArgs = d.acpArgs;
+  }
+  if (d.enabledModels !== undefined) {
+    const normalized =
+      d.enabledModels === null
+        ? null
+        : [...new Set(d.enabledModels.map((m) => m.trim()).filter(Boolean))];
+    if (normalized !== null && normalized.length === 0) {
+      return c.json({ error: "Select at least one model or pass null to show all." }, 400);
+    }
+    config.enabledModels = normalized;
+    toSave.enabledModels = normalized;
+  }
+
+  saveStoredConfig(toSave);
+  return c.json({
+    ok: true,
+    apiKeyConfigured: Boolean(config.tokenPlanApiKey),
+    apiKeySource: config.apiKeySource,
+    authMode: config.authMode,
+    defaultModel: config.defaultModel,
+    systemPrompt: config.systemPrompt,
+    maxConcurrentAgents: config.maxConcurrentAgents,
+    openCodeServerUrl: config.openCodeServerUrl,
+    acpCommand: config.acpCommand,
+    acpArgs: config.acpArgs,
+    enabledModels: config.enabledModels,
+  });
+});
+
+// ---- Safe Local Directory Browser (for Add Project / Bind Folder) ----
+
+app.get("/api/fs/browse", async (c) => {
+  try {
+    const res = await browseDirectoriesInHome(c.req.query("path"));
+    return c.json(res);
+  } catch (err) {
+    if (err instanceof PathSecurityError) {
+      return c.json({ error: err.message }, 403);
+    }
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+// ---- Projects CRUD ----
+
+app.get("/api/projects", (c) => {
+  const activeCounts = sessionManager.getActiveCountsByProjectId();
+  const projects = repo.listProjects(activeCounts);
+  return c.json({ projects });
+});
+
+app.post("/api/projects", async (c) => {
+  const parsed = CreateProjectSchema.safeParse(await c.req.json());
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+  try {
+    const canonicalPath = assertSafeProjectPath(parsed.data.path);
+    const project = repo.createProject({
+      path: canonicalPath,
+      name: parsed.data.name,
+    });
+    return c.json({ project }, 201);
+  } catch (err) {
+    if (err instanceof PathSecurityError) {
+      return c.json({ error: err.message }, 403);
+    }
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.patch("/api/projects/:id", async (c) => {
+  const parsed = UpdateProjectSchema.safeParse(await c.req.json());
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+  const project = repo.updateProject(c.req.param("id"), parsed.data);
+  if (!project) {
+    return c.json({ error: "Project not found" }, 404);
+  }
+  return c.json({ project });
+});
+
+app.delete("/api/projects/:id", async (c) => {
+  const projectId = c.req.param("id");
+  const deleteSessions = c.req.query("deleteSessions") === "true";
+
+  const deletedSessionIds = deleteSessions ? repo.listProjectSessionIds(projectId) : [];
+  if (deleteSessions && deletedSessionIds.length > 0) {
+    await Promise.all(deletedSessionIds.map((sid) => sessionManager.abortAndWait(sid, 3000)));
+  }
+
+  const deleted = repo.deleteProject(projectId, { deleteSessions });
+  if (!deleted) {
+    return c.json({ error: "Project not found" }, 404);
+  }
+  for (const sid of deletedSessionIds) {
+    logStore.deleteSessionLogs(sid);
+  }
+  return c.json({ ok: true });
+});
+
+// ---- Sessions CRUD ----
+
+app.get("/api/sessions", (c) => {
+  const viewParam = c.req.query("view");
+  const view =
+    viewParam === "recent" || viewParam === "conversations" || viewParam === "project"
+      ? viewParam
+      : "all";
+  const projectId = c.req.query("projectId") || undefined;
+  const search = c.req.query("q") || undefined;
+  const includeArchived = c.req.query("includeArchived") === "true";
+  const limitRaw = Number(c.req.query("limit") ?? 200);
+  const limit = Number.isFinite(limitRaw) ? limitRaw : 200;
+
+  const sessions = repo
+    .listSessions({ view, projectId, search, includeArchived, limit })
+    .map((s) => sessionManager.enrichSessionSummary(s));
+
+  return c.json({ sessions });
+});
+
+app.post("/api/sessions", async (c) => {
+  const parsed = CreateSessionSchema.safeParse(await c.req.json());
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+  const d = parsed.data;
+  const id = crypto.randomUUID();
+
+  try {
+    if (d.kind === "project") {
+      if (!d.projectId) {
+        return c.json({ error: "projectId is required when kind is 'project'." }, 400);
+      }
+      const project = repo.getProject(d.projectId);
+      if (!project) {
+        return c.json({ error: `Project not found: ${d.projectId}` }, 404);
+      }
+      if (!fs.existsSync(project.path) || !fs.statSync(project.path).isDirectory()) {
+        return c.json({ error: `Project directory does not exist: ${project.path}` }, 400);
+      }
+
+      const session = repo.createSession({
+        id,
+        kind: "project",
+        projectId: project.id,
+        workDir: project.path,
+        isScratch: false,
+        title: d.title ?? "New Project Chat",
+        adapterId: d.adapterId,
+        model: d.model ?? project.defaultModel ?? config.defaultModel,
+        permissionMode: d.permissionMode,
+      });
+      return c.json({ session }, 201);
+    }
+
+    // Conversation (chat outside project)
+    let workDir: string;
+    let isScratch = false;
+    if (d.workDir) {
+      workDir = assertSafeProjectPath(d.workDir);
+    } else {
+      // Create scratch directory eagerly so Auxiliary Drawer / Terminal works immediately
+      workDir = ensureScratchDir(id);
+      isScratch = true;
+    }
+
+    const session = repo.createSession({
+      id,
+      kind: "conversation",
+      projectId: null,
+      workDir,
+      isScratch,
+      title: d.title ?? "New Conversation",
+      adapterId: d.adapterId,
+      model: d.model ?? config.defaultModel,
+      permissionMode: d.permissionMode,
+    });
+    return c.json({ session }, 201);
+  } catch (err) {
+    if (err instanceof PathSecurityError) {
+      return c.json({ error: err.message }, 403);
+    }
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get("/api/sessions/:id", (c) => {
+  const detail = sessionManager.getSessionWithLiveState(c.req.param("id"));
+  if (!detail) {
+    return c.json({ error: "Session not found" }, 404);
+  }
+  return c.json({ session: detail });
+});
+
+app.patch("/api/sessions/:id", async (c) => {
+  const sessionId = c.req.param("id");
+  const parsed = UpdateSessionSchema.safeParse(await c.req.json());
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+
+  const current = repo.getSession(sessionId);
+  if (!current) {
+    return c.json({ error: "Session not found" }, 404);
+  }
+
+  const d = parsed.data;
+  const changingWorkScope = d.workDir !== undefined || d.projectId !== undefined;
+
+  if (changingWorkScope) {
+    if (sessionManager.isSessionActive(sessionId)) {
+      return c.json(
+        { error: "Cannot change session folder or project while a turn is running." },
+        409,
+      );
+    }
+    if (current.turnCount > 0) {
+      return c.json(
+        {
+          error:
+            "Working directory is locked after the first message to keep conversation history consistent. Start a new chat for a different folder.",
+        },
+        409,
+      );
+    }
+  }
+
+  try {
+    let nextKind = current.kind;
+    let nextProjectId = current.projectId;
+    let nextWorkDir = current.workDir;
+    let nextIsScratch = current.isScratch;
+    const oldScratchDir = current.isScratch ? current.workDir : null;
+
+    if (d.projectId !== undefined) {
+      if (d.projectId === null) {
+        nextKind = "conversation";
+        nextProjectId = null;
+        if (d.workDir) {
+          nextWorkDir = assertSafeProjectPath(d.workDir);
+          nextIsScratch = false;
+        } else if (!current.isScratch) {
+          nextWorkDir = ensureScratchDir(current.id);
+          nextIsScratch = true;
+        }
+      } else {
+        const project = repo.getProject(d.projectId);
+        if (!project) {
+          return c.json({ error: `Project not found: ${d.projectId}` }, 404);
+        }
+        nextKind = "project";
+        nextProjectId = project.id;
+        nextWorkDir = project.path;
+        nextIsScratch = false;
+      }
+    } else if (d.workDir !== undefined) {
+      nextWorkDir = assertSafeProjectPath(d.workDir);
+      nextKind = "conversation";
+      nextProjectId = null;
+      nextIsScratch = false;
+    }
+
+    const updated = repo.updateSession(sessionId, {
+      title: d.title,
+      pinned: d.pinned,
+      archived: d.archived,
+      adapterId: d.adapterId,
+      model: d.model,
+      permissionMode: d.permissionMode,
+      kind: nextKind,
+      projectId: nextProjectId,
+      workDir: nextWorkDir,
+      isScratch: nextIsScratch,
+    });
+
+    if (oldScratchDir && !nextIsScratch) {
+      safeRemoveScratchDir(oldScratchDir, current.id, true);
+    }
+
+    return c.json({
+      session: updated ? sessionManager.enrichSessionSummary(updated) : null,
+    });
+  } catch (err) {
+    if (err instanceof PathSecurityError) {
+      return c.json({ error: err.message }, 403);
+    }
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.delete("/api/sessions/:id", async (c) => {
+  const deleted = await sessionManager.deleteSessionSafe(c.req.param("id"));
+  if (!deleted) {
+    return c.json({ error: "Session not found" }, 404);
+  }
+  return c.json({ ok: true });
+});
+
+app.post("/api/sessions/:id/abort", (c) => {
+  const ok = sessionManager.abortTurn(c.req.param("id"));
+  return c.json({ ok });
+});
+
+const MAX_UPLOAD_FILES = 8;
+const MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024; // 10 MB per file
+const MAX_INLINE_TEXT_BYTES = 128 * 1024; // inline UTF-8 text up to 128 KB
+const MAX_INLINE_TEXT_CHARS = 60_000;
+
+const TEXT_ATTACHMENT_EXTS = new Set([
+  ".txt",
+  ".md",
+  ".markdown",
+  ".json",
+  ".jsonl",
+  ".csv",
+  ".tsv",
+  ".log",
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".py",
+  ".go",
+  ".rs",
+  ".java",
+  ".kt",
+  ".swift",
+  ".c",
+  ".cpp",
+  ".h",
+  ".hpp",
+  ".cs",
+  ".rb",
+  ".php",
+  ".sh",
+  ".zsh",
+  ".bash",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".ini",
+  ".xml",
+  ".html",
+  ".htm",
+  ".css",
+  ".scss",
+  ".sql",
+  ".graphql",
+  ".env",
+]);
+
+function inferAttachmentMime(fileName: string, fallback?: string): string {
+  const ext = path.extname(fileName).toLowerCase();
+  const byExt: Record<string, string> = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".pdf": "application/pdf",
+    ".json": "application/json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+  };
+  return byExt[ext] ?? (fallback || "application/octet-stream");
+}
+
+function isLikelyTextAttachment(fileName: string, mimeType: string, buf: Buffer): boolean {
+  if (buf.byteLength > MAX_INLINE_TEXT_BYTES) return false;
+  const ext = path.extname(fileName).toLowerCase();
+  const mimeLower = mimeType.toLowerCase();
+  const hint =
+    mimeLower.startsWith("text/") ||
+    mimeLower === "application/json" ||
+    mimeLower === "application/xml" ||
+    mimeLower === "application/javascript" ||
+    TEXT_ATTACHMENT_EXTS.has(ext);
+  if (!hint) return false;
+  const sampleLen = Math.min(buf.byteLength, 8192);
+  for (let i = 0; i < sampleLen; i++) {
+    if (buf[i] === 0) return false;
+  }
+  return true;
+}
+
+app.post("/api/sessions/:id/attachments", async (c) => {
+  const sessionId = c.req.param("id");
+  const session = repo.getSession(sessionId);
+  if (!session) {
+    return c.json({ error: "Session not found" }, 404);
+  }
+
+  try {
+    const form = await c.req.formData();
+    const rawEntries = form.getAll("files");
+    const files: File[] = [];
+    for (const entry of rawEntries) {
+      if (entry instanceof File) {
+        files.push(entry);
+      }
+    }
+    if (files.length === 0) {
+      return c.json({ error: "No files provided in multipart field 'files'." }, 400);
+    }
+    if (files.length > MAX_UPLOAD_FILES) {
+      return c.json({ error: `Maximum ${MAX_UPLOAD_FILES} files per message.` }, 400);
+    }
+
+    const dir = ensureAttachmentsDir(sessionId);
+    const attachments: AttachedContext[] = [];
+
+    for (const file of files) {
+      if (file.size > MAX_UPLOAD_FILE_BYTES) {
+        return c.json(
+          { error: `File "${file.name}" exceeds 10 MB limit.` },
+          400,
+        );
+      }
+
+      const originalName = (file.name || "attachment").trim() || "attachment";
+      const safeBase = originalName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80) || "file";
+      const storedName = `${crypto.randomBytes(4).toString("hex")}-${safeBase}`;
+      const diskPath = path.join(dir, storedName);
+
+      const arrayBuf = await file.arrayBuffer();
+      const buf = Buffer.from(arrayBuf);
+      fs.writeFileSync(diskPath, buf, { mode: 0o600 });
+
+      const mimeType = inferAttachmentMime(originalName, file.type);
+      const selection = isLikelyTextAttachment(originalName, mimeType, buf)
+        ? buf.toString("utf8").slice(0, MAX_INLINE_TEXT_CHARS)
+        : undefined;
+
+      attachments.push({
+        path: diskPath,
+        name: originalName,
+        mimeType,
+        size: buf.byteLength,
+        kind: "upload",
+        previewUrl: `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(storedName)}`,
+        selection,
+      });
+    }
+
+    return c.json({ attachments }, 201);
+  } catch (err) {
+    if (err instanceof PathSecurityError) {
+      return c.json({ error: err.message }, 403);
+    }
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get("/api/sessions/:id/attachments/:file", (c) => {
+  const sessionId = c.req.param("id");
+  const fileName = c.req.param("file");
+  try {
+    const filePath = resolveAttachmentPath(sessionId, fileName);
+    const buf = fs.readFileSync(filePath);
+    const mime = inferAttachmentMime(fileName);
+    return new Response(buf, {
+      headers: {
+        "Content-Type": mime,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=3600",
+      },
+    });
+  } catch (err) {
+    if (err instanceof PathSecurityError) {
+      return c.json({ error: err.message }, 404);
+    }
+    return c.json({ error: "Failed to read attachment" }, 400);
+  }
+});
+
+// ---- Session / Project Scoped Workspace APIs (Secondary Editor Drawer) ----
+
+function getWorkDirFromContext(c: { req: { query: (k: string) => string | undefined } }): string {
+  return resolveAuthorizedWorkDir({
+    sessionId: c.req.query("sessionId"),
+    projectId: c.req.query("projectId"),
+  });
+}
+
+app.get("/api/workspace/tree", (c) => {
+  try {
+    const workDir = getWorkDirFromContext(c);
+    const tree = fsService.listTree(workDir);
+    return c.json({ workspaceRoot: workDir, tree });
+  } catch (err) {
+    if (err instanceof AuthorizedWorkDirError) {
+      return c.json({ error: err.message }, err.status);
+    }
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get("/api/workspace/file", (c) => {
+  const relPath = c.req.query("path");
+  if (!relPath) return c.json({ error: "Missing ?path=" }, 400);
+  try {
+    const workDir = getWorkDirFromContext(c);
+    const file = fsService.readFile(workDir, relPath);
+    return c.json(file);
+  } catch (err) {
+    if (err instanceof AuthorizedWorkDirError) {
+      return c.json({ error: err.message }, err.status);
+    }
+    if (err instanceof PathSecurityError) {
+      return c.json({ error: err.message }, 403);
+    }
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.put("/api/workspace/file", async (c) => {
+  const body = SaveFileBodySchema.safeParse(await c.req.json());
+  if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+
+  try {
+    const workDir = getWorkDirFromContext(c);
+    const result = fsService.writeFile(
+      workDir,
+      body.data.path,
+      body.data.content,
+      body.data.expectedHash,
+      body.data.force,
+    );
+    return c.json({ ok: true, ...result });
+  } catch (err) {
+    if (err instanceof AuthorizedWorkDirError) {
+      return c.json({ error: err.message }, err.status);
+    }
+    if (err instanceof PathSecurityError) {
+      return c.json({ error: err.message }, 403);
+    }
+    if (err instanceof ConflictError) {
+      return c.json(
+        { error: err.message, code: "CONFLICT", currentHash: err.currentHash },
+        409,
+      );
+    }
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.post("/api/workspace/path", async (c) => {
+  const body = CreatePathBodySchema.safeParse(await c.req.json());
+  if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+
+  try {
+    const workDir = getWorkDirFromContext(c);
+    const res = fsService.createPath(
+      workDir,
+      body.data.path,
+      body.data.type,
+      body.data.content,
+    );
+    return c.json({ ok: true, ...res });
+  } catch (err) {
+    if (err instanceof AuthorizedWorkDirError) {
+      return c.json({ error: err.message }, err.status);
+    }
+    if (err instanceof PathSecurityError) return c.json({ error: err.message }, 403);
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.delete("/api/workspace/path", (c) => {
+  const relPath = c.req.query("path");
+  if (!relPath) return c.json({ error: "Missing ?path=" }, 400);
+  try {
+    const workDir = getWorkDirFromContext(c);
+    fsService.deletePath(workDir, relPath);
+    return c.json({ ok: true });
+  } catch (err) {
+    if (err instanceof AuthorizedWorkDirError) {
+      return c.json({ error: err.message }, err.status);
+    }
+    if (err instanceof PathSecurityError) return c.json({ error: err.message }, 403);
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get("/api/workspace/git-status", async (c) => {
+  try {
+    const workDir = getWorkDirFromContext(c);
+    const status = await getGitStatus(workDir);
+    return c.json(status);
+  } catch (err) {
+    if (err instanceof AuthorizedWorkDirError) {
+      return c.json({ error: err.message }, err.status);
+    }
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get("/api/workspace/git-diff", async (c) => {
+  const relPath = c.req.query("path");
+  if (!relPath) return c.json({ error: "Missing ?path=" }, 400);
+  try {
+    const workDir = getWorkDirFromContext(c);
+    const result = await getGitFileOriginal(workDir, relPath);
+    return c.json(result);
+  } catch (err) {
+    if (err instanceof AuthorizedWorkDirError) {
+      return c.json({ error: err.message }, err.status);
+    }
+    if (err instanceof PathSecurityError) return c.json({ error: err.message }, 403);
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+// ---- Observability: Logs, LLM Request Inspector & AGY JSONL Export ----
+
+app.get("/api/logs/stats", (c) => {
+  return c.json({ stats: logStore.getStats() });
+});
+
+app.get("/api/logs/events", (c) => {
+  const limitRaw = Number(c.req.query("limit") ?? 100);
+  const beforeRaw = c.req.query("beforeId") ? Number(c.req.query("beforeId")) : undefined;
+  const entries = logStore.listSystemLogs({
+    subsystem: c.req.query("subsystem") || undefined,
+    level: c.req.query("level") || undefined,
+    traceId: c.req.query("traceId") || undefined,
+    sessionId: c.req.query("sessionId") || undefined,
+    turnId: c.req.query("turnId") || undefined,
+    llmRequestId: c.req.query("llmRequestId") || undefined,
+    toolCallId: c.req.query("toolCallId") || undefined,
+    q: c.req.query("q") || undefined,
+    beforeId: beforeRaw && Number.isFinite(beforeRaw) ? beforeRaw : undefined,
+    limit: Number.isFinite(limitRaw) ? limitRaw : 100,
+  });
+  return c.json({ entries });
+});
+
+app.get("/api/logs/llm", (c) => {
+  const limitRaw = Number(c.req.query("limit") ?? 100);
+  const requests = logStore.listLlmRequests({
+    sessionId: c.req.query("sessionId") || undefined,
+    turnId: c.req.query("turnId") || undefined,
+    status: c.req.query("status") || undefined,
+    model: c.req.query("model") || undefined,
+    limit: Number.isFinite(limitRaw) ? limitRaw : 100,
+  });
+  return c.json({ requests });
+});
+
+app.get("/api/logs/llm/:id", async (c) => {
+  const detail = await logStore.getLlmRequestDetail(c.req.param("id"));
+  if (!detail) {
+    return c.json({ error: "LLM request log not found" }, 404);
+  }
+  return c.json({ request: detail });
+});
+
+app.get("/api/logs/trace/:turnId", async (c) => {
+  const trace = await logStore.getTurnTrace(c.req.param("turnId"));
+  return c.json({ trace });
+});
+
+app.get("/api/logs/turn-counts", (c) => {
+  const sessionId = c.req.query("sessionId");
+  if (!sessionId) return c.json({ counts: {} });
+  const detail = repo.getSessionWithTurns(sessionId);
+  if (!detail) return c.json({ counts: {} });
+  const counts = logStore.getLlmCountsByTurnIds(detail.turns.map((t) => t.id));
+  return c.json({ counts });
+});
+
+app.get("/api/logs/export/:sessionId", async (c) => {
+  const sessionId = c.req.param("sessionId");
+  const detail = sessionManager.getSessionWithLiveState(sessionId);
+  if (!detail) {
+    return c.json({ error: "Session not found" }, 404);
+  }
+  const jsonl = await logStore.exportSessionJsonl(detail);
+  const safeName = sessionId.replace(/[^a-zA-Z0-9_-]/g, "");
+  return new Response(jsonl, {
+    headers: {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Content-Disposition": `attachment; filename="token-studio-${safeName}.jsonl"`,
+    },
+  });
+});
+
+const CLIENT_LOG_WINDOW_MS = 60_000;
+const CLIENT_LOG_MAX_PER_WINDOW = 60;
+const clientLogTimestamps: number[] = [];
+
+app.post("/api/logs/client", async (c) => {
+  const now = Date.now();
+  while (clientLogTimestamps.length > 0 && now - clientLogTimestamps[0]! > CLIENT_LOG_WINDOW_MS) {
+    clientLogTimestamps.shift();
+  }
+  if (clientLogTimestamps.length >= CLIENT_LOG_MAX_PER_WINDOW) {
+    return c.json({ ok: false, dropped: "rate_limited" }, 429);
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = (await c.req.json()) as Record<string, unknown>;
+  } catch {
+    return c.json({ error: "Invalid JSON body" }, 400);
+  }
+
+  const rawLevel = typeof body.level === "string" ? body.level : "error";
+  const level =
+    rawLevel === "debug" || rawLevel === "info" || rawLevel === "warn" || rawLevel === "error"
+      ? rawLevel
+      : "error";
+  const event =
+    typeof body.event === "string" && body.event.trim()
+      ? body.event.trim().slice(0, 80)
+      : "ui.error";
+  const summary =
+    typeof body.summary === "string" && body.summary.trim()
+      ? body.summary.trim().slice(0, 400)
+      : "Client UI error";
+  const sessionId =
+    typeof body.sessionId === "string" && body.sessionId.trim()
+      ? body.sessionId.trim().slice(0, 128)
+      : undefined;
+  const turnId =
+    typeof body.turnId === "string" && body.turnId.trim()
+      ? body.turnId.trim().slice(0, 128)
+      : undefined;
+  const data =
+    body.data && typeof body.data === "object" && !Array.isArray(body.data)
+      ? (body.data as Record<string, unknown>)
+      : undefined;
+
+  clientLogTimestamps.push(now);
+  loggerBus.log({
+    level,
+    subsystem: "ui",
+    event,
+    traceId: turnId ? `trace-${turnId}` : undefined,
+    sessionId,
+    turnId,
+    summary,
+    data,
+  });
+  return c.json({ ok: true });
+});
+
+app.post("/api/logs/prune", async (c) => {
+  const result = await logStore.prune();
+  return c.json({ ok: true, ...result });
+});
+
+app.delete("/api/logs", (c) => {
+  logStore.clearAllLogs();
+  return c.json({ ok: true });
+});
+
+// ---- Local Transparent LLM Wire Proxy (MUST be registered BEFORE static fallback `*`) ----
+app.all("/llm-proxy/*", (c) => llmProxy.handleProxyRequest(c));
+
+// Static fallback for production build (apps/web/dist)
+const webDistDir = path.resolve(__dirname, "../../web/dist");
+app.get("*", (c) => {
+  if (!fs.existsSync(webDistDir)) {
+    return c.text(
+      "Token Studio Server running. Start the Vite dev UI with `pnpm dev` or build `apps/web`.",
+      200,
+    );
+  }
+  const reqPath = c.req.path === "/" ? "/index.html" : c.req.path;
+  const candidate = path.resolve(webDistDir, `.${reqPath}`);
+  const safeTarget =
+    candidate.startsWith(webDistDir) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
+      ? candidate
+      : path.join(webDistDir, "index.html");
+  const ext = path.extname(safeTarget);
+  const mime: Record<string, string> = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".json": "application/json",
+  };
+  return new Response(fs.readFileSync(safeTarget), {
+    headers: { "Content-Type": mime[ext] ?? "application/octet-stream" },
+  });
+});
+
+const requestListener = getRequestListener(app.fetch);
+const server = http.createServer(requestListener);
+
+const wss = new WebSocketServer({
+  noServer: true,
+  maxPayload: 2 * 1024 * 1024,
+});
+
+server.on("upgrade", (req, socket, head) => {
+  if (!isAllowedHost(req.headers.host)) {
+    socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+
+  const origin = req.headers.origin;
+  if (origin && !isAllowedOrigin(origin)) {
+    socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+
+  const token = extractToken(req);
+  const cfAuthorized = hasCloudflareAccessIdentity({ raw: req.headers });
+  if (token !== config.authToken && !cfAuthorized) {
+    socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+
+  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  const pathname = url.pathname;
+
+  if (
+    pathname !== "/ws/workspace" &&
+    pathname !== "/ws/terminal" &&
+    pathname !== "/ws/agent" &&
+    pathname !== "/ws/logs"
+  ) {
+    socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+
+  // Validate scoped workDir BEFORE upgrading workspace or terminal WebSockets
+  let scopedWorkDir: string | null = null;
+  if (pathname === "/ws/workspace" || pathname === "/ws/terminal") {
+    try {
+      scopedWorkDir = resolveAuthorizedWorkDir({
+        sessionId: url.searchParams.get("sessionId"),
+        projectId: url.searchParams.get("projectId"),
+      });
+    } catch (err) {
+      const code = err instanceof AuthorizedWorkDirError ? err.status : 400;
+      const reason = code === 404 ? "Not Found" : "Bad Request";
+      socket.write(`HTTP/1.1 ${code} ${reason}\r\n\r\n`);
+      socket.destroy();
+      return;
+    }
+  }
+
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    if (pathname === "/ws/logs") {
+      loggerBus.attachSocket(ws);
+      return;
+    }
+
+    if (pathname === "/ws/workspace" && scopedWorkDir) {
+      watcherManager.attach(scopedWorkDir, ws);
+      return;
+    }
+
+    if (pathname === "/ws/terminal" && scopedWorkDir) {
+      const cols = Number(url.searchParams.get("cols") ?? 100);
+      const rows = Number(url.searchParams.get("rows") ?? 28);
+      const termSessionId = url.searchParams.get("sessionId") || undefined;
+      loggerBus.info(
+        "terminal",
+        "terminal.spawn",
+        `PTY attached (${cols}x${rows}) at ${scopedWorkDir}`,
+        {
+          traceId: `term-${crypto.randomUUID().slice(0, 8)}`,
+          sessionId: termSessionId,
+        },
+      );
+      terminalManager.attach(ws, scopedWorkDir, cols, rows);
+      return;
+    }
+
+    if (pathname === "/ws/agent") {
+      const clientId = `ws-${crypto.randomUUID().slice(0, 8)}`;
+      let closed = false;
+      loggerBus.debug("ws", "ws.agent.connect", `Agent WS connected (${clientId})`, {
+        traceId: clientId,
+      });
+
+      const unsubscribe = sessionManager.subscribe((event) => {
+        if (ws.readyState !== ws.OPEN) return;
+        try {
+          ws.send(JSON.stringify(event));
+        } catch (err) {
+          loggerBus.warn(
+            "ws",
+            "ws.agent.send_error",
+            `Agent WS send failed (${clientId}): ${err instanceof Error ? err.message : String(err)}`,
+            {
+              traceId: clientId,
+              sessionId: "sessionId" in event ? event.sessionId : undefined,
+              turnId: "turnId" in event ? event.turnId : undefined,
+              data: { eventType: event.type },
+            },
+          );
+        }
+      });
+
+      const cleanup = (kind: "close" | "error", detail?: { code?: number; reason?: string; error?: string }) => {
+        if (closed) return;
+        closed = true;
+        unsubscribe();
+        const abnormal =
+          kind === "error" ||
+          (detail?.code !== undefined && detail.code !== 1000 && detail.code !== 1001 && detail.code !== 1005);
+        loggerBus.log({
+          level: abnormal ? "warn" : "debug",
+          subsystem: "ws",
+          event: kind === "error" ? "ws.agent.error" : "ws.agent.close",
+          traceId: clientId,
+          summary:
+            kind === "error"
+              ? `Agent WS error (${clientId}): ${detail?.error ?? "unknown"}`
+              : `Agent WS closed (${clientId}, code=${detail?.code ?? "unknown"}${detail?.reason ? `, ${detail.reason}` : ""})`,
+          data: detail,
+        });
+      };
+
+      ws.on("close", (code, reasonBuf) => {
+        const reason = reasonBuf?.toString("utf8").slice(0, 120) || undefined;
+        cleanup("close", { code, reason });
+      });
+      ws.on("error", (err) => {
+        cleanup("error", { error: err instanceof Error ? err.message : String(err) });
+      });
+
+      ws.on("message", (raw) => {
+        try {
+          const parsed = AgentClientMessageSchema.safeParse(JSON.parse(String(raw)));
+          if (!parsed.success) {
+            loggerBus.warn("ws", "ws.agent.invalid_payload", `Invalid agent WS payload (${clientId})`, {
+              traceId: clientId,
+              data: { issues: parsed.error.issues.slice(0, 5) },
+            });
+            ws.send(
+              JSON.stringify({
+                type: "error",
+                sessionId: "unknown",
+                turnId: "invalid",
+                code: "INVALID_PAYLOAD",
+                message: "Invalid agent message payload",
+              }),
+            );
+            return;
+          }
+
+          if (parsed.data.type === "abort_turn") {
+            sessionManager.abortTurn(parsed.data.sessionId);
+            return;
+          }
+
+          void sessionManager.runTurn({
+            sessionId: parsed.data.sessionId,
+            clientTurnId: parsed.data.clientTurnId,
+            prompt: parsed.data.prompt,
+            adapterId: parsed.data.adapterId,
+            model: parsed.data.model,
+            permissionMode: parsed.data.permissionMode,
+            apiKey: config.tokenPlanApiKey,
+            globalSystemPrompt: config.systemPrompt,
+            attachedContext: parsed.data.attachedContext,
+          });
+        } catch {
+          // ignore malformed JSON
+        }
+      });
+    }
+  });
+});
+
+server.listen(config.port, "127.0.0.1", () => {
+  console.log(`[token-studio] Server listening on http://127.0.0.1:${config.port}`);
+  console.log(`[token-studio] SQLite DB: ${STUDIO_DB_PATH}`);
+  console.log(`[token-studio] Logs DB: ${logStore.dbPath}`);
+  console.log(
+    `[token-studio] Alibaba Token Plan key: ${config.tokenPlanApiKey ? `configured (${config.apiKeySource})` : "not configured yet"}`,
+  );
+  console.log(
+    `[token-studio] Auth mode: ${config.authMode} (allowed hosts: ${config.allowedHosts.join(", ")})`,
+  );
+  loggerBus.info("system", "server.boot", `Token Studio Server listening on 127.0.0.1:${config.port}`, {
+    data: { port: config.port, apiKeyConfigured: Boolean(config.tokenPlanApiKey) },
+  });
+});
+
+let shuttingDown = false;
+const shutdown = async () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  clearInterval(pruneInterval);
+  llmProxy.disposeAll();
+  await sessionManager.abortAllAndShutdown(3000);
+  terminalManager.killAll();
+  await watcherManager.stopAll();
+  for (const client of wss.clients) {
+    try {
+      client.close();
+    } catch {
+      // ignore
+    }
+  }
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    setTimeout(resolve, 1000);
+  });
+  await logStore.close();
+  closeStudioDatabase(db);
+  process.exit(0);
+};
+
+process.on("SIGINT", () => void shutdown());
+process.on("SIGTERM", () => void shutdown());

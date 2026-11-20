@@ -1,0 +1,1651 @@
+import type {
+  ActiveSessionRuntimeSummary,
+  AdapterId,
+  AdapterStatus,
+  AttachedContext,
+  PermissionMode,
+  ProjectRecord,
+  SessionDetail,
+  StoredToolTrace,
+  StoredTurn,
+  TokenPlanModel,
+} from "@studio/protocol";
+import {
+  Activity,
+  AlertCircle,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  FileCode2,
+  FilePenLine,
+  FilePlus2,
+  FileText,
+  Folder,
+  FolderGit2,
+  GitBranch,
+  Globe,
+  Loader2,
+  Lock,
+  MessageSquare,
+  PanelRight,
+  Paperclip,
+  Plus,
+  Search,
+  Shield,
+  ShieldAlert,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  SquarePen,
+  Terminal,
+  Wrench,
+  X,
+} from "lucide-react";
+import { memo, useEffect, useRef, useState } from "react";
+import { useSmoothStream } from "../hooks/useSmoothStream";
+import { DRAFT_SESSION_ID, type PendingUploadFile } from "../hooks/useStudioSessions";
+import { buildApiAssetUrl } from "../lib/api";
+import { MarkdownView } from "./MarkdownView";
+import type { NotifyFn } from "./ToastViewport";
+
+interface ChatCanvasProps {
+  session: SessionDetail | null;
+  loading: boolean;
+  projects: ProjectRecord[];
+  adapters: AdapterStatus[];
+  models: TokenPlanModel[];
+  nightDiscountActive: boolean;
+  runningMap: Record<string, ActiveSessionRuntimeSummary>;
+  draft: string;
+  attachedContext: AttachedContext[];
+  pendingFiles: PendingUploadFile[];
+  isSubmitting: boolean;
+  showDrawer: boolean;
+  onToggleDrawer: () => void;
+  onOpenFileInDrawer: (relPath: string) => void;
+  onDraftChange: (val: string) => void;
+  onRemoveContext: (idx: number) => void;
+  onAddFiles: (files: File[]) => void;
+  onRemovePendingFile: (fileId: string) => void;
+  onRenameSession: (title: string) => Promise<void>;
+  onUpdateSessionPrefs: (patch: {
+    adapterId?: AdapterId;
+    model?: string;
+    permissionMode?: PermissionMode;
+    projectId?: string | null;
+  }) => Promise<void>;
+  onSendPrompt: (
+    prompt: string,
+    opts: {
+      adapterId: AdapterId;
+      model: string;
+      permissionMode: PermissionMode;
+    },
+  ) => void;
+  onAbort: () => void;
+  onCreateConversation: () => Promise<void>;
+  onOpenAddProject: () => void;
+  onOpenSettings: () => void;
+  turnLlmCounts: Record<string, number>;
+  onInspectTurn: (turnId: string) => void;
+  onNotify: NotifyFn;
+}
+
+const WRITE_MODES = new Set<PermissionMode>(["acceptEdits", "dontAsk", "bypassPermissions"]);
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function cleanShellCommand(raw: string): string {
+  const trimmed = raw.trim();
+  const shellWrap = /^(?:\/bin\/(?:zsh|bash|sh)|zsh|bash|sh)\s+-[a-z]*c\s+(['"])([\s\S]*)\1$/.exec(
+    trimmed,
+  );
+  if (shellWrap && shellWrap[2]) {
+    return shellWrap[2].trim();
+  }
+  return trimmed;
+}
+
+function extractRelativeToolFile(input: unknown, workDir: string): string | null {
+  if (!input || typeof input !== "object") return null;
+  const obj = input as Record<string, unknown>;
+  const raw =
+    (typeof obj.file_path === "string" && obj.file_path) ||
+    (typeof obj.path === "string" && obj.path) ||
+    (typeof obj.target_file === "string" && obj.target_file) ||
+    null;
+  if (!raw) return null;
+  if (workDir) {
+    const normalizedRoot = workDir.endsWith("/") ? workDir : `${workDir}/`;
+    if (raw.startsWith(normalizedRoot)) {
+      return raw.slice(normalizedRoot.length);
+    }
+  }
+  if (!raw.startsWith("/") && !raw.includes("..")) {
+    return raw;
+  }
+  return null;
+}
+
+function summarizeToolHint(toolName: string, input: unknown): string | null {
+  if (!input || typeof input !== "object") return null;
+  const obj = input as Record<string, unknown>;
+  if (typeof obj.cmd === "string") return cleanShellCommand(obj.cmd);
+  if (typeof obj.command === "string") return cleanShellCommand(obj.command);
+  if (typeof obj.query === "string") return obj.query;
+  if (typeof obj.url === "string") return obj.url;
+  if (typeof obj.pattern === "string") return obj.pattern;
+  if (toolName === "Agent" && typeof obj.description === "string") return obj.description;
+  return null;
+}
+
+function getToolPresentation(
+  toolName: string,
+  finished: boolean,
+): { label: string; Icon: typeof Wrench; accent: string } {
+  const lower = toolName.toLowerCase();
+  if (lower === "bash" || lower === "exec_command" || lower === "shell") {
+    return {
+      label: finished ? "Ran command" : "Running command",
+      Icon: Terminal,
+      accent: "text-zinc-400",
+    };
+  }
+  if (lower === "read" || lower === "read_file") {
+    return { label: finished ? "Read" : "Reading", Icon: FileText, accent: "text-zinc-400" };
+  }
+  if (lower === "edit" || lower === "multiedit" || lower === "edit_file") {
+    return { label: finished ? "Edited" : "Editing", Icon: FilePenLine, accent: "text-amber-400/90" };
+  }
+  if (lower === "write" || lower === "write_file") {
+    return { label: finished ? "Created" : "Creating", Icon: FilePlus2, accent: "text-amber-400/90" };
+  }
+  if (lower === "grep" || lower === "glob" || lower === "search") {
+    return { label: finished ? "Searched" : "Searching", Icon: Search, accent: "text-zinc-400" };
+  }
+  if (lower === "websearch" || lower === "webfetch") {
+    return {
+      label: lower === "websearch" ? (finished ? "Searched web" : "Searching web") : finished ? "Fetched" : "Fetching",
+      Icon: Globe,
+      accent: "text-sky-400/90",
+    };
+  }
+  if (lower === "agent") {
+    return { label: finished ? "Subagent" : "Running subagent", Icon: Sparkles, accent: "text-violet-400/90" };
+  }
+  return { label: toolName, Icon: Wrench, accent: "text-zinc-400" };
+}
+
+type TurnTimelineSegment =
+  | { kind: "thinking"; id: string; text: string }
+  | { kind: "text"; id: string; text: string }
+  | { kind: "tools"; id: string; tools: StoredToolTrace[] };
+
+function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment[] {
+  const blocks = turn.blocks;
+  if (!blocks || blocks.length === 0) {
+    const legacy: TurnTimelineSegment[] = [];
+    if (turn.thinking) {
+      legacy.push({ kind: "thinking", id: `${turn.id}:legacy-think`, text: turn.thinking });
+    }
+    if (turn.tools.length > 0) {
+      legacy.push({ kind: "tools", id: `${turn.id}:legacy-tools`, tools: turn.tools });
+    }
+    if (turn.text) {
+      legacy.push({ kind: "text", id: `${turn.id}:legacy-text`, text: turn.text });
+    }
+    return legacy;
+  }
+
+  const toolMap = new Map(turn.tools.map((t) => [t.id, t]));
+  const seenToolIds = new Set<string>();
+  const segments: TurnTimelineSegment[] = [];
+
+  for (const block of blocks) {
+    if (block.type === "thinking") {
+      if (block.text) {
+        segments.push({ kind: "thinking", id: block.id, text: block.text });
+      }
+      continue;
+    }
+    if (block.type === "text") {
+      if (block.text) {
+        segments.push({ kind: "text", id: block.id, text: block.text });
+      }
+      continue;
+    }
+    if (block.type === "tool") {
+      const trace = toolMap.get(block.toolCallId);
+      if (!trace || seenToolIds.has(trace.id)) continue;
+      seenToolIds.add(trace.id);
+      const last = segments[segments.length - 1];
+      if (last && last.kind === "tools") {
+        last.tools.push(trace);
+      } else {
+        segments.push({ kind: "tools", id: `tools:${trace.id}`, tools: [trace] });
+      }
+    }
+  }
+
+  // Append any tool traces missing from blocks (defensive)
+  for (const trace of turn.tools) {
+    if (seenToolIds.has(trace.id)) continue;
+    const last = segments[segments.length - 1];
+    if (last && last.kind === "tools") {
+      last.tools.push(trace);
+    } else {
+      segments.push({ kind: "tools", id: `tools:${trace.id}`, tools: [trace] });
+    }
+  }
+
+  return segments;
+}
+
+const SmoothTextBlock = memo(function SmoothTextBlock({
+  blockKey,
+  text,
+  active,
+  onStreamProgress,
+}: {
+  blockKey: string;
+  text: string;
+  active: boolean;
+  onStreamProgress?: () => void;
+}) {
+  const { text: smoothText, isStreamingVisual } = useSmoothStream(text, active, blockKey);
+
+  useEffect(() => {
+    if (isStreamingVisual && onStreamProgress) {
+      onStreamProgress();
+    }
+  }, [smoothText.length, isStreamingVisual, onStreamProgress]);
+
+  if (!smoothText) return null;
+  return <MarkdownView content={smoothText} streaming={isStreamingVisual} />;
+});
+
+const ThinkingBlockView = memo(function ThinkingBlockView({
+  blockKey,
+  text,
+  isActiveThinking,
+  onStreamProgress,
+}: {
+  blockKey: string;
+  text: string;
+  isActiveThinking: boolean;
+  onStreamProgress?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const { text: smoothThinking, isStreamingVisual } = useSmoothStream(
+    text,
+    isActiveThinking && open,
+    blockKey,
+  );
+
+  useEffect(() => {
+    if (open && isStreamingVisual && onStreamProgress) {
+      onStreamProgress();
+    }
+  }, [open, smoothThinking.length, isStreamingVisual, onStreamProgress]);
+
+  return (
+    <div className="space-y-1.5">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex items-center gap-1.5 text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors py-0.5"
+      >
+        {open ? (
+          <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+        )}
+        <span
+          className={`font-medium ${isActiveThinking ? "agy-shimmer-text" : ""}`}
+        >
+          {isActiveThinking ? "Thinking" : "Thought"}
+        </span>
+      </button>
+      {open && (
+        <div className="ml-1.5 pl-3.5 border-l border-white/[0.09]">
+          <pre className="text-[12px] font-mono text-zinc-400/90 whitespace-pre-wrap break-words max-h-72 overflow-y-auto leading-relaxed">
+            {smoothThinking}
+          </pre>
+        </div>
+      )}
+    </div>
+  );
+});
+
+const TurnItem = memo(function TurnItem({
+  turn,
+  workDir,
+  llmCount,
+  onOpenFile,
+  onInspectTurn,
+  onStreamProgress,
+  onNotify,
+}: {
+  turn: StoredTurn;
+  workDir: string;
+  llmCount?: number;
+  onOpenFile: (relPath: string) => void;
+  onInspectTurn: (turnId: string) => void;
+  onStreamProgress?: () => void;
+  onNotify: NotifyFn;
+}) {
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+  const [copiedAnswer, setCopiedAnswer] = useState(false);
+
+  const isLive = turn.status === "running" || turn.status === "queued";
+  const segments = buildTurnTimelineSegments(turn);
+
+  const handleCopyAnswer = () => {
+    if (!turn.text) return;
+    void navigator.clipboard.writeText(turn.text).then(() => {
+      setCopiedAnswer(true);
+      setTimeout(() => setCopiedAnswer(false), 1500);
+    });
+  };
+
+  const uploadedImages = (turn.attachedContext ?? []).filter(
+    (c) => c.kind === "upload" && c.mimeType?.startsWith("image/") && c.previewUrl,
+  );
+  const fileChips = (turn.attachedContext ?? []).filter(
+    (c) => !(c.kind === "upload" && c.mimeType?.startsWith("image/") && c.previewUrl),
+  );
+
+  return (
+    <div className="space-y-3">
+      {/* User Prompt — AGY Studio quiet elevated neutral bubble */}
+      <div className="flex justify-end">
+        <div className="max-w-[82%] rounded-[18px] rounded-br-md bg-agy-surface border border-white/[0.075] px-3.5 py-2 text-[13.5px] md:text-[14px] text-zinc-100 space-y-2 shadow-[0_2px_12px_rgba(0,0,0,0.18)]">
+          {uploadedImages.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {uploadedImages.map((img, idx) => {
+                const src = buildApiAssetUrl(img.previewUrl!);
+                return (
+                  <a
+                    key={`${img.path}-${idx}`}
+                    href={src}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={img.name ?? "Uploaded image"}
+                    className="block rounded-xl overflow-hidden border border-white/[0.1] hover:border-amber-400/50 transition-colors bg-agy-code"
+                  >
+                    <img
+                      src={src}
+                      alt={img.name ?? "attachment"}
+                      className="w-24 h-24 object-cover"
+                    />
+                  </a>
+                );
+              })}
+            </div>
+          )}
+
+          {fileChips.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {fileChips.map((c, idx) =>
+                c.kind === "upload" ? (
+                  <span
+                    key={`${c.path}-${idx}`}
+                    title={c.path}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-lg bg-white/[0.06] border border-white/[0.08] text-zinc-200"
+                  >
+                    <FileText className="w-3 h-3 text-amber-300 shrink-0" />
+                    <span className="truncate max-w-44">{c.name ?? c.path}</span>
+                    {c.size ? (
+                      <span className="text-[10px] text-zinc-500">{formatBytes(c.size)}</span>
+                    ) : null}
+                  </span>
+                ) : (
+                  <button
+                    key={`${c.path}-${idx}`}
+                    type="button"
+                    onClick={() => onOpenFile(c.path)}
+                    className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-lg bg-white/[0.06] border border-white/[0.08] text-amber-300 hover:bg-white/[0.1] transition-colors"
+                  >
+                    <Paperclip className="w-2.5 h-2.5" />
+                    {c.path}
+                    {c.startLine ? `:${c.startLine}-${c.endLine}` : ""}
+                  </button>
+                ),
+              )}
+            </div>
+          )}
+
+          <div className="whitespace-pre-wrap break-words leading-[1.54] tracking-[-0.006em]">{turn.prompt}</div>
+        </div>
+      </div>
+
+      {/* Assistant Turn — Interleaved AGY Studio Timeline (Thought -> Commentary -> Tools -> Final Answer) */}
+      <div className="group/turn space-y-2">
+        {segments.map((seg, segIdx) => {
+          const isLastSegment = segIdx === segments.length - 1;
+
+          if (seg.kind === "thinking") {
+            return (
+              <ThinkingBlockView
+                key={`${turn.id}:t:${seg.id}`}
+                blockKey={`${turn.id}:t:${seg.id}`}
+                text={seg.text}
+                isActiveThinking={isLive && isLastSegment}
+                onStreamProgress={onStreamProgress}
+              />
+            );
+          }
+
+          if (seg.kind === "text") {
+            return (
+              <SmoothTextBlock
+                key={`${turn.id}:m:${seg.id}`}
+                blockKey={`${turn.id}:m:${seg.id}`}
+                text={seg.text}
+                active={isLive && isLastSegment}
+                onStreamProgress={onStreamProgress}
+              />
+            );
+          }
+
+          // Consecutive Tool Group Segment
+          const hasMultiple = seg.tools.length >= 2;
+          const isGroupCollapsed = collapsedGroups[seg.id] ?? false;
+          const completedInGroup = seg.tools.filter((t) => t.output !== undefined).length;
+
+          return (
+            <div key={`${turn.id}:g:${seg.id}`} className="space-y-1">
+              {hasMultiple && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setCollapsedGroups((prev) => ({ ...prev, [seg.id]: !isGroupCollapsed }))
+                  }
+                  className="inline-flex items-center gap-1.5 text-[12px] text-zinc-400 hover:text-zinc-200 transition-colors py-0.5"
+                >
+                  {isGroupCollapsed ? (
+                    <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
+                  )}
+                  <span
+                    className={`font-medium ${
+                      isLive && completedInGroup < seg.tools.length ? "agy-shimmer-text" : ""
+                    }`}
+                  >
+                    {isLive && completedInGroup < seg.tools.length
+                      ? `Working · ${completedInGroup}/${seg.tools.length} steps`
+                      : `${seg.tools.length} steps`}
+                  </span>
+                </button>
+              )}
+
+              {!isGroupCollapsed && (
+                <div
+                  className={
+                    hasMultiple
+                      ? "ml-1.5 pl-3 border-l border-white/[0.075] space-y-0.5"
+                      : "space-y-0.5"
+                  }
+                >
+                  {seg.tools.map((tool) => {
+                    const relFile = extractRelativeToolFile(tool.input, workDir);
+                    const hint = !relFile ? summarizeToolHint(tool.name, tool.input) : null;
+                    const isExpanded = expandedTools[tool.id] ?? false;
+                    const finished = tool.output !== undefined;
+                    const { label, Icon, accent } = getToolPresentation(tool.name, finished);
+
+                    return (
+                      <div key={tool.id} className="text-xs">
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={() =>
+                            setExpandedTools((prev) => ({ ...prev, [tool.id]: !isExpanded }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setExpandedTools((prev) => ({ ...prev, [tool.id]: !isExpanded }));
+                            }
+                          }}
+                          className="group/step -mx-2 px-2 py-1 rounded-lg flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Icon className={`w-3.5 h-3.5 shrink-0 ${accent}`} />
+                            <span
+                              className={`text-[12.5px] font-medium shrink-0 ${
+                                !finished ? "agy-shimmer-text" : "text-zinc-300"
+                              }`}
+                            >
+                              {label}
+                            </span>
+                            {relFile && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenFile(relFile);
+                                }}
+                                title="Open file in Workspace Drawer"
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white/[0.05] hover:bg-amber-500/15 font-mono text-[11px] text-zinc-300 hover:text-amber-200 truncate max-w-xs transition-colors"
+                              >
+                                <FileCode2 className="w-3 h-3 shrink-0" />
+                                <span className="truncate">{relFile}</span>
+                              </button>
+                            )}
+                            {hint && (
+                              <span className="font-mono text-[11.5px] text-zinc-500 truncate max-w-lg">
+                                {hint}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {isExpanded ? (
+                              <ChevronDown className="w-3 h-3 text-zinc-500" />
+                            ) : (
+                              <ChevronRight className="w-3 h-3 text-zinc-600 opacity-0 group-hover/step:opacity-100 transition-opacity" />
+                            )}
+                            {finished &&
+                              (tool.isError ? (
+                                <AlertCircle className="w-3.5 h-3.5 text-rose-400" />
+                              ) : (
+                                <Check className="w-3.5 h-3.5 text-emerald-400/80" />
+                              ))}
+                          </div>
+                        </div>
+
+                        {isExpanded && (
+                          <div className="mt-1 mb-2 rounded-xl border border-white/[0.07] bg-agy-code/80 p-3 space-y-2">
+                            <pre className="text-[11px] font-mono text-zinc-400 whitespace-pre-wrap break-all max-h-40 overflow-y-auto leading-relaxed">
+                              {typeof tool.input === "string"
+                                ? tool.input
+                                : JSON.stringify(tool.input, null, 2)}
+                            </pre>
+                            {tool.output !== undefined && (
+                              <pre
+                                className={`p-2.5 rounded-lg text-[11px] font-mono whitespace-pre-wrap break-words max-h-56 overflow-y-auto leading-relaxed ${
+                                  tool.isError
+                                    ? "bg-rose-950/35 text-rose-300 border border-rose-500/20"
+                                    : "bg-agy-sidebar/90 text-zinc-300 border border-white/[0.06]"
+                                }`}
+                              >
+                                {tool.output}
+                              </pre>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {/* Permission badges */}
+        {turn.permissions.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {turn.permissions.map((p) => (
+              <span
+                key={p.requestId}
+                className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-400/25 text-amber-300"
+              >
+                <ShieldAlert className="w-3 h-3" />
+                {p.toolName}: {p.decision}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {/* Initial Working indicator before first segment arrives */}
+        {isLive && segments.length === 0 && (
+          <div className="py-1">
+            <span className="agy-shimmer-text text-[13.5px] font-medium tracking-[-0.01em]">
+              {turn.status === "queued"
+                ? "Waiting for available slot"
+                : "Working"}
+            </span>
+          </div>
+        )}
+
+        {/* Understated AGY-style Turn Action & Metadata Bar */}
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-zinc-500 pt-0.5">
+          {!isLive && turn.text && (
+            <button
+              type="button"
+              onClick={handleCopyAnswer}
+              title="Copy response"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 -ml-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06] transition-colors"
+            >
+              {copiedAnswer ? (
+                <>
+                  <Check className="w-3 h-3 text-emerald-400" />
+                  <span className="text-emerald-400">Copied</span>
+                </>
+              ) : (
+                <Copy className="w-3 h-3" />
+              )}
+            </button>
+          )}
+
+          <span className="font-mono text-zinc-500">{turn.model}</span>
+          {segments.length > 0 && turn.status === "queued" && (
+            <span className="agy-shimmer-text font-medium">Queued</span>
+          )}
+          {segments.length > 0 && turn.status === "running" && (
+            <span className="agy-shimmer-text font-medium">Working</span>
+          )}
+          {turn.durationMs !== undefined && !isLive && (
+            <>
+              <span className="text-zinc-700">·</span>
+              <span className="font-mono tabular-nums">{(turn.durationMs / 1000).toFixed(1)}s</span>
+            </>
+          )}
+          {!isLive && turn.usage && (
+            <>
+              <span className="text-zinc-700">·</span>
+              <span className="font-mono tabular-nums">
+                {turn.usage.inputTokens ?? 0} in / {turn.usage.outputTokens ?? 0} out
+              </span>
+              {turn.usage.cachedTokens ? (
+                <span className="font-mono tabular-nums text-emerald-400/75">
+                  ({turn.usage.cachedTokens.toLocaleString()} cached)
+                </span>
+              ) : null}
+            </>
+          )}
+          {turn.status === "aborted" && (
+            <span className="text-amber-400 font-medium">Stopped</span>
+          )}
+          {turn.error && (
+            <button
+              type="button"
+              onClick={() => onNotify(turn.error!, "error")}
+              title={turn.error}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-rose-500/12 border border-rose-400/25 text-rose-300 hover:bg-rose-500/20 transition-colors"
+            >
+              <AlertCircle className="w-3 h-3" />
+              <span>Error</span>
+            </button>
+          )}
+
+          {!turn.id.startsWith("opt-") && (
+            <button
+              type="button"
+              onClick={() => onInspectTurn(turn.id)}
+              title="Inspect LLM wire requests, prompts, tools, and logs"
+              className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06] transition-colors font-mono"
+            >
+              <Activity className="w-3 h-3 text-amber-400/80" />
+              <span>
+                {llmCount && llmCount > 0
+                  ? `${llmCount} req${llmCount > 1 ? "s" : ""}`
+                  : "Trace"}
+              </span>
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+interface ChatComposerProps {
+  session: SessionDetail;
+  projects: ProjectRecord[];
+  adapters: AdapterStatus[];
+  models: TokenPlanModel[];
+  nightDiscountActive: boolean;
+  isRunning: boolean;
+  isSubmitting: boolean;
+  sameWorkDirWriteConflict: boolean;
+  draft: string;
+  attachedContext: AttachedContext[];
+  pendingFiles: PendingUploadFile[];
+  onDraftChange: (v: string) => void;
+  onRemoveContext: (idx: number) => void;
+  onAddFiles: (files: File[]) => void;
+  onRemovePendingFile: (fileId: string) => void;
+  onUpdatePrefs: (patch: {
+    adapterId?: AdapterId;
+    model?: string;
+    permissionMode?: PermissionMode;
+    projectId?: string | null;
+  }) => void;
+  onSend: (
+    prompt: string,
+    opts: { adapterId: AdapterId; model: string; permissionMode: PermissionMode },
+  ) => void;
+  onAbort: () => void;
+  onOpenAddProject: () => void;
+  onOpenSettings: () => void;
+  onNotify: NotifyFn;
+}
+
+const SANDBOX_MODES: Array<{
+  id: PermissionMode;
+  label: string;
+  desc: string;
+  icon: typeof Shield;
+  tone: string;
+}> = [
+  {
+    id: "plan",
+    label: "Read-only",
+    desc: "Chỉ đọc file & tìm kiếm, không sửa code",
+    icon: Lock,
+    tone: "text-zinc-300",
+  },
+  {
+    id: "acceptEdits",
+    label: "Workspace",
+    desc: "Sửa file & chạy lệnh trong sandbox dự án",
+    icon: Shield,
+    tone: "text-amber-200/80",
+  },
+  {
+    id: "bypassPermissions",
+    label: "Full access",
+    desc: "Tắt sandbox, toàn quyền máy & mạng shell",
+    icon: ShieldAlert,
+    tone: "text-amber-300/90",
+  },
+];
+
+const ChatComposer = memo(function ChatComposer({
+  session,
+  projects,
+  adapters,
+  models,
+  nightDiscountActive,
+  isRunning,
+  isSubmitting,
+  sameWorkDirWriteConflict,
+  draft,
+  attachedContext = [],
+  pendingFiles = [],
+  onDraftChange,
+  onRemoveContext,
+  onAddFiles,
+  onRemovePendingFile,
+  onUpdatePrefs,
+  onSend,
+  onAbort,
+  onOpenAddProject,
+  onOpenSettings,
+  onNotify,
+}: ChatComposerProps) {
+  const [adapterId, setAdapterId] = useState<AdapterId>(session.adapterId);
+  const [model, setModel] = useState<string>(session.model);
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
+  const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const projectMenuRef = useRef<HTMLDivElement | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
+  const modeMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setAdapterId(session.adapterId);
+    setModel(session.model);
+    setPermissionMode(session.permissionMode);
+  }, [session.id, session.adapterId, session.model, session.permissionMode]);
+
+  // Auto-resize textarea smoothly (1 line up to 200px)
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(200, Math.max(40, el.scrollHeight))}px`;
+  }, [draft, session.id]);
+
+  // Close custom popovers on outside click (including elsewhere inside composer) or Escape
+  useEffect(() => {
+    if (!openMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      const activeContainer =
+        openMenu === "project"
+          ? projectMenuRef.current
+          : openMenu === "model"
+            ? modelMenuRef.current
+            : modeMenuRef.current;
+      if (target && (!activeContainer || !activeContainer.contains(target))) {
+        setOpenMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenMenu(null);
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openMenu]);
+
+  const selectedAdapter = adapters.find((a) => a.id === adapterId);
+  const normalizedMode: PermissionMode =
+    permissionMode === "dontAsk" ? "acceptEdits" : permissionMode;
+  const activeModeMeta =
+    SANDBOX_MODES.find((m) => m.id === normalizedMode) ?? SANDBOX_MODES[1]!;
+  const ActiveModeIcon = activeModeMeta.icon;
+  const activeModelMeta = models.find((m) => m.id === model);
+  const activeModelLabel = activeModelMeta?.label ?? model;
+
+  useEffect(() => {
+    if (sameWorkDirWriteConflict && WRITE_MODES.has(permissionMode)) {
+      onNotify(
+        `Một phiên khác đang chạy ghi trên ${session.workDir}. Cân nhắc chọn Read-only để tránh xung đột.`,
+        "warning",
+      );
+    }
+  }, [sameWorkDirWriteConflict, permissionMode, session.workDir, onNotify]);
+
+  useEffect(() => {
+    if (selectedAdapter && !selectedAdapter.available && selectedAdapter.reason) {
+      onNotify(`${selectedAdapter.label}: ${selectedAdapter.reason}`, "warning");
+    }
+  }, [selectedAdapter?.id, selectedAdapter?.available, selectedAdapter?.reason, selectedAdapter?.label, onNotify]);
+
+  const handleSubmit = () => {
+    const trimmed = draft.trim();
+    if ((!trimmed && pendingFiles.length === 0) || isRunning || isSubmitting) return;
+    if (!session.workDirExists) {
+      onNotify(`Thư mục làm việc không còn tồn tại trên đĩa: ${session.workDir}`, "error");
+      return;
+    }
+    if (selectedAdapter && !selectedAdapter.available) {
+      onNotify(selectedAdapter.reason ?? `Adapter ${selectedAdapter.id} chưa sẵn sàng.`, "error");
+      return;
+    }
+    setOpenMenu(null);
+    onSend(trimmed, { adapterId, model, permissionMode });
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const pastedFiles: File[] = [];
+    if (dt.files && dt.files.length > 0) {
+      for (const f of Array.from(dt.files)) {
+        pastedFiles.push(f);
+      }
+    } else if (dt.items) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind === "file") {
+          const f = item.getAsFile();
+          if (f) pastedFiles.push(f);
+        }
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
+      const normalized = pastedFiles.map((f, idx) => {
+        if (f.name && f.name !== "image.png") return f;
+        const ext = f.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+        return new File([f], `pasted-${stamp}${idx > 0 ? `-${idx + 1}` : ""}.${ext}`, {
+          type: f.type || "image/png",
+        });
+      });
+      onAddFiles(normalized);
+    }
+  };
+
+  const canSend =
+    (draft.trim().length > 0 || pendingFiles.length > 0) &&
+    session.workDirExists &&
+    !isSubmitting;
+
+  const canSwitchProject = session.turnCount === 0 && !isRunning;
+
+  return (
+    <div className="px-4 pb-4 pt-2 shrink-0 bg-gradient-to-t from-agy-canvas via-agy-canvas/95 to-transparent">
+      <div className="max-w-3xl mx-auto">
+        {/* AGY Studio Floating Composer — outer shell with project picker + inner composer card */}
+        <div
+          className={`p-1 rounded-[24px] border transition-all ${
+            dragActive
+              ? "border-amber-300/60 bg-amber-300/[0.05] ring-2 ring-amber-300/15"
+              : "border-white/[0.11] bg-white/[0.025] focus-within:border-amber-200/35 focus-within:bg-amber-200/[0.015]"
+          }`}
+        >
+          {canSwitchProject && (
+            <div className="relative px-2 pt-0.5 pb-1.5 flex items-center justify-between">
+              <div ref={projectMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setOpenMenu((m) => (m === "project" ? null : "project"))}
+                  className={`inline-flex items-center gap-2 px-2 py-1 rounded-lg text-[13px] transition-colors ${
+                    openMenu === "project"
+                      ? "bg-white/[0.07] text-zinc-100"
+                      : "text-zinc-300 hover:text-zinc-100 hover:bg-white/[0.05]"
+                  }`}
+                >
+                  {session.kind === "project" ? (
+                    <Folder className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                  ) : (
+                    <MessageSquare className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                  )}
+                  <span className="truncate max-w-52 font-medium">
+                    {session.kind === "project" ? (session.projectName ?? "Project") : "Conversation"}
+                  </span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-zinc-500 transition-transform duration-150 ${
+                      openMenu === "project" ? "rotate-180 text-zinc-300" : ""
+                    }`}
+                  />
+                </button>
+
+                {openMenu === "project" && (
+                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-60 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.6)] p-1 z-40">
+                    <div className="max-h-60 overflow-y-auto space-y-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onUpdatePrefs({ projectId: null });
+                          setOpenMenu(null);
+                        }}
+                        className={`w-full px-2.5 py-1.5 rounded-lg text-left text-xs flex items-center justify-between gap-2 transition-colors ${
+                          !session.projectId
+                            ? "bg-white/[0.08] text-zinc-50 font-medium"
+                            : "text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-2 min-w-0">
+                          <MessageSquare className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                          <span className="truncate">Conversation</span>
+                        </span>
+                        {!session.projectId && (
+                          <Check className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                        )}
+                      </button>
+
+                      {projects.map((p) => {
+                        const selected = session.projectId === p.id;
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => {
+                              onUpdatePrefs({ projectId: p.id });
+                              setOpenMenu(null);
+                            }}
+                            className={`w-full px-2.5 py-1.5 rounded-lg text-left text-xs flex items-center justify-between gap-2 transition-colors ${
+                              selected
+                                ? "bg-white/[0.08] text-zinc-50 font-medium"
+                                : "text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                            }`}
+                          >
+                            <span className="inline-flex items-center gap-2 min-w-0">
+                              <Folder className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                              <span className="truncate">{p.name}</span>
+                            </span>
+                            {selected && (
+                              <Check className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="mt-1 pt-1 border-t border-white/[0.07]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenAddProject();
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11.5px] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05] flex items-center gap-2 transition-colors"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Add project...</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+        <div
+          onDragOver={(e) => {
+            if (e.dataTransfer.types.includes("Files")) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "copy";
+              setDragActive(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDragActive(false);
+            }
+          }}
+          onDrop={(e) => {
+            if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+              e.preventDefault();
+              setDragActive(false);
+              onAddFiles(Array.from(e.dataTransfer.files));
+            }
+          }}
+          className="rounded-[20px] border border-white/[0.09] bg-agy-surface shadow-[0_8px_32px_rgba(0,0,0,0.45)] transition-colors"
+        >
+          {(attachedContext.length > 0 || pendingFiles.length > 0) && (
+            <div className="px-3.5 pt-3 pb-2.5 border-b border-white/[0.09] bg-white/[0.02] rounded-t-[19px] flex flex-wrap items-center gap-2.5">
+              {pendingFiles.map((item) =>
+                item.previewUrl ? (
+                  <div
+                    key={item.id}
+                    title={`${item.name} (${formatBytes(item.size)})`}
+                    className="relative group w-14 h-14 rounded-lg overflow-hidden border border-white/[0.18] ring-1 ring-black/40 bg-agy-code shadow-sm shrink-0"
+                  >
+                    <img
+                      src={item.previewUrl}
+                      alt={item.name}
+                      className="w-full h-full object-cover"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => onRemovePendingFile(item.id)}
+                      aria-label={`Remove ${item.name}`}
+                      className="absolute top-1 right-1 w-4 h-4 rounded-full bg-black/80 text-zinc-200 hover:text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <span
+                    key={item.id}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.11] text-zinc-200"
+                  >
+                    <FileText className="w-3 h-3 text-amber-200/90 shrink-0" />
+                    <span className="truncate max-w-44">{item.name}</span>
+                    <span className="text-[10px] text-zinc-500">{formatBytes(item.size)}</span>
+                    <button
+                      type="button"
+                      onClick={() => onRemovePendingFile(item.id)}
+                      aria-label={`Remove ${item.name}`}
+                      className="text-zinc-400 hover:text-white"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ),
+              )}
+
+              {attachedContext.map((ctx, idx) => (
+                <span
+                  key={`${ctx.path}-${idx}`}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.11] text-amber-200/90"
+                >
+                  <Paperclip className="w-3 h-3 text-zinc-400" />
+                  <span>
+                    {ctx.path}
+                    {ctx.startLine ? `:${ctx.startLine}-${ctx.endLine}` : ""}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveContext(idx)}
+                    aria-label={`Remove ${ctx.path}`}
+                    className="text-zinc-400 hover:text-white"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const files = e.target.files ? Array.from(e.target.files) : [];
+              if (files.length > 0) onAddFiles(files);
+              e.target.value = "";
+            }}
+          />
+
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={draft}
+            onChange={(e) => onDraftChange(e.target.value)}
+            onPaste={handlePaste}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                handleSubmit();
+              }
+            }}
+            placeholder={
+              dragActive
+                ? "Thả tệp hoặc ảnh vào đây để đính kèm..."
+                : session.kind === "project"
+                  ? `Ask anything in ${session.projectName ?? "project"}... (Cmd+V dán ảnh/file)`
+                  : "Ask anything... (Cmd+V dán ảnh/file)"
+            }
+            className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-[14px] md:text-[15px] text-zinc-100 placeholder:text-zinc-500 outline-none focus:outline-none leading-relaxed max-h-[200px] overflow-y-auto"
+          />
+
+          <div className="px-2.5 pb-2.5 pt-1 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1 min-w-0">
+              {/* Upload File Button */}
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                title="Upload files or images (or paste with Cmd+V)"
+                aria-label="Upload files"
+                className="w-7 h-7 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] flex items-center justify-center transition-colors shrink-0"
+              >
+                <Paperclip className="w-3.5 h-3.5" />
+              </button>
+
+              {/* Custom Model Selector Popover */}
+              <div ref={modelMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setOpenMenu((m) => (m === "model" ? null : "model"))}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[12px] font-medium transition-colors ${
+                    openMenu === "model"
+                      ? "bg-white/[0.09] text-zinc-100"
+                      : "text-zinc-300 hover:text-zinc-100 hover:bg-white/[0.06]"
+                  }`}
+                >
+                  <span className="truncate max-w-44">{activeModelLabel}</span>
+                  {nightDiscountActive && activeModelMeta?.nightDiscountPercent && (
+                    <span className="text-[10px] font-mono text-amber-300/90">
+                      -{activeModelMeta.nightDiscountPercent}%
+                    </span>
+                  )}
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-zinc-500 transition-transform duration-150 ${
+                      openMenu === "model" ? "rotate-180 text-zinc-300" : ""
+                    }`}
+                  />
+                </button>
+
+                {openMenu === "model" && (
+                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-64 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40">
+                    <div className="max-h-64 overflow-y-auto space-y-0.5">
+                      {!models.some((m) => m.id === model) && model && (
+                        <button
+                          type="button"
+                          onClick={() => setOpenMenu(null)}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.07] text-left text-xs text-zinc-200 flex items-center justify-between gap-2"
+                        >
+                          <span className="truncate">{model} (hidden)</span>
+                          <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        </button>
+                      )}
+                      {models.map((m) => {
+                        const selected = m.id === model;
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => {
+                              setModel(m.id);
+                              onUpdatePrefs({ model: m.id });
+                              setOpenMenu(null);
+                            }}
+                            className={`w-full px-2.5 py-1.5 rounded-lg text-left text-xs flex items-center justify-between gap-2 transition-colors ${
+                              selected
+                                ? "bg-white/[0.08] text-zinc-50 font-medium"
+                                : "text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                            }`}
+                          >
+                            <span className="truncate">{m.label}</span>
+                            <span className="flex items-center gap-1.5 shrink-0">
+                              {nightDiscountActive && m.nightDiscountPercent && (
+                                <span className="text-[10px] font-mono px-1.5 py-px rounded bg-amber-500/15 text-amber-300">
+                                  -{m.nightDiscountPercent}%
+                                </span>
+                              )}
+                              {selected && <Check className="w-3.5 h-3.5 text-amber-400" />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="mt-1 pt-1 border-t border-white/[0.07]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenSettings();
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11.5px] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05] flex items-center gap-2 transition-colors"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                        <span>Manage visible models...</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Custom Sandbox / Permission Mode Popover */}
+              <div ref={modeMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setOpenMenu((m) => (m === "mode" ? null : "mode"))}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[12px] transition-colors ${
+                    openMenu === "mode"
+                      ? "bg-white/[0.09] text-zinc-100"
+                      : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.06]"
+                  }`}
+                >
+                  <ActiveModeIcon className={`w-3.5 h-3.5 ${activeModeMeta.tone}`} />
+                  <span>{activeModeMeta.label}</span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-zinc-500 transition-transform duration-150 ${
+                      openMenu === "mode" ? "rotate-180 text-zinc-300" : ""
+                    }`}
+                  />
+                </button>
+
+                {openMenu === "mode" && (
+                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-64 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-0.5">
+                    {SANDBOX_MODES.map((item) => {
+                      const Icon = item.icon;
+                      const selected = item.id === normalizedMode;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            setPermissionMode(item.id);
+                            onUpdatePrefs({ permissionMode: item.id });
+                            setOpenMenu(null);
+                          }}
+                          className={`w-full px-2.5 py-2 rounded-lg text-left flex items-start gap-2.5 transition-colors ${
+                            selected
+                              ? "bg-white/[0.08] text-zinc-100"
+                              : "text-zinc-300 hover:bg-white/[0.05]"
+                          }`}
+                        >
+                          <Icon className={`w-3.5 h-3.5 mt-0.5 shrink-0 ${item.tone}`} />
+                          <div className="flex-1 min-w-0">
+                            <div className="text-xs font-medium leading-tight">{item.label}</div>
+                            <div className="text-[10.5px] text-zinc-500 mt-0.5 leading-snug">
+                              {item.desc}
+                            </div>
+                          </div>
+                          {selected && (
+                            <Check className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {isRunning ? (
+                <button
+                  type="button"
+                  onClick={onAbort}
+                  title="Stop generation"
+                  aria-label="Stop generation"
+                  className="w-8 h-8 rounded-full bg-rose-500 hover:bg-rose-400 text-white flex items-center justify-center transition-colors shadow-sm"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!canSend}
+                  onClick={handleSubmit}
+                  title="Send (Enter)"
+                  aria-label="Send message"
+                  className="w-8 h-8 rounded-full bg-amber-400 hover:bg-amber-300 disabled:bg-white/[0.08] disabled:text-zinc-500 text-zinc-950 flex items-center justify-center transition-all shadow-sm"
+                >
+                  {isSubmitting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <ArrowUp className="w-4 h-4 stroke-[2.25]" />
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+export function ChatCanvas({
+  session,
+  loading,
+  projects,
+  adapters,
+  models,
+  nightDiscountActive,
+  runningMap,
+  draft,
+  attachedContext = [],
+  pendingFiles = [],
+  isSubmitting,
+  showDrawer,
+  onToggleDrawer,
+  onOpenFileInDrawer,
+  onDraftChange,
+  onRemoveContext,
+  onAddFiles,
+  onRemovePendingFile,
+  onRenameSession,
+  onUpdateSessionPrefs,
+  onSendPrompt,
+  onAbort,
+  onCreateConversation,
+  onOpenAddProject,
+  onOpenSettings,
+  turnLlmCounts,
+  onInspectTurn,
+  onNotify,
+}: ChatCanvasProps) {
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isNearBottomRef.current = distanceFromBottom < 96;
+  };
+
+  const scrollToBottomIfNear = useRef(() => {
+    const el = scrollRef.current;
+    if (!el || !isNearBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }).current;
+
+  const lastTurn = session?.turns[session.turns.length - 1];
+  const scrollSignal = `${session?.id ?? ""}:${session?.turns.length ?? 0}:${lastTurn?.blocks?.length ?? 0}:${lastTurn?.thinking.length ?? 0}:${lastTurn?.text.length ?? 0}:${lastTurn?.tools.length ?? 0}`;
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !isNearBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [scrollSignal]);
+
+  useEffect(() => {
+    isNearBottomRef.current = true;
+    setEditingTitle(false);
+    if (session && !session.workDirExists) {
+      onNotify(`Thư mục làm việc không còn tồn tại trên đĩa: ${session.workDir}`, "error");
+    }
+  }, [session?.id, session?.workDirExists, session?.workDir, onNotify]);
+
+  if (!session) {
+    return (
+      <main className="flex-1 min-w-0 h-full flex flex-col items-center justify-center bg-agy-canvas p-6 text-center relative overflow-hidden">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute w-[520px] h-[520px] rounded-full bg-amber-500/[0.05] blur-3xl"
+        />
+        <div className="max-w-md space-y-5 relative z-10">
+          <div className="w-12 h-12 rounded-2xl bg-agy-surface border border-white/[0.09] flex items-center justify-center mx-auto shadow-[0_8px_24px_rgba(0,0,0,0.3)]">
+            <svg viewBox="0 0 24 24" fill="none" className="w-6 h-6" aria-hidden="true">
+              <defs>
+                <linearGradient id="agy-hero-grad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#fde68a" />
+                  <stop offset="50%" stopColor="#f59e0b" />
+                  <stop offset="100%" stopColor="#d97706" />
+                </linearGradient>
+              </defs>
+              <path
+                d="M12 3.2L19.6 18.8C19.9 19.4 19.3 20 18.7 19.7L13.2 16.9C12.4 16.5 11.6 16.5 10.8 16.9L5.3 19.7C4.7 20 4.1 19.4 4.4 18.8L12 3.2Z"
+                stroke="url(#agy-hero-grad)"
+                strokeWidth="1.75"
+                strokeLinejoin="round"
+                fill="url(#agy-hero-grad)"
+                fillOpacity="0.16"
+              />
+            </svg>
+          </div>
+          <div className="space-y-2">
+            <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Token Studio</h1>
+            <p className="text-[13px] text-zinc-400 leading-relaxed">
+              Không gian làm việc đa phiên song song cho Alibaba Cloud Token Plan — lịch sử bền vững trong SQLite, tách biệt workspace theo từng project.
+            </p>
+          </div>
+          <div className="flex items-center justify-center gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={() => void onCreateConversation()}
+              className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-xs font-semibold text-zinc-950 flex items-center gap-2 transition-colors shadow-sm"
+            >
+              <SquarePen className="w-3.5 h-3.5" />
+              <span>New conversation</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenAddProject}
+              className="px-4 py-2 rounded-xl bg-agy-surface border border-white/[0.09] hover:bg-agy-elevated text-xs font-medium text-zinc-200 flex items-center gap-2 transition-colors"
+            >
+              <FolderGit2 className="w-3.5 h-3.5 text-amber-400" />
+              <span>Add project</span>
+            </button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
+  const isDraftSession = session.id === DRAFT_SESSION_ID;
+  const isRunning = Boolean(runningMap[session.id]);
+  const projectRecord = session.projectId
+    ? projects.find((p) => p.id === session.projectId)
+    : undefined;
+
+  const sameWorkDirWriteConflict = Object.values(runningMap).some(
+    (rt) =>
+      rt.sessionId !== session.id &&
+      rt.workDir === session.workDir &&
+      WRITE_MODES.has(rt.permissionMode),
+  );
+
+  const commitTitle = async () => {
+    const trimmed = titleDraft.trim();
+    setEditingTitle(false);
+    if (trimmed && trimmed !== session.title) {
+      await onRenameSession(trimmed);
+    }
+  };
+
+  return (
+    <main className="flex-1 min-w-0 h-full flex flex-col bg-agy-canvas">
+      {/* Minimal Frosted Header */}
+      <header className="h-12 px-4 border-b border-white/[0.06] flex items-center justify-between gap-3 shrink-0 bg-agy-canvas/90 backdrop-blur-md">
+        <div className="flex items-center gap-2 min-w-0">
+          {session.kind === "project" && (
+            <>
+              <span
+                title={session.workDir}
+                className="text-[13px] md:text-[14px] text-zinc-400 shrink-0 truncate max-w-44"
+              >
+                {session.projectName ?? "Project"}
+              </span>
+              <span className="text-zinc-600 select-none shrink-0">/</span>
+            </>
+          )}
+
+          {editingTitle ? (
+            <input
+              autoFocus
+              value={titleDraft}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onBlur={() => void commitTitle()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void commitTitle();
+                if (e.key === "Escape") setEditingTitle(false);
+              }}
+              className="bg-agy-surface border border-amber-200/40 rounded-lg px-2.5 py-0.5 text-[13.5px] md:text-[15px] font-medium text-zinc-100 focus:outline-none w-64"
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setTitleDraft(session.title);
+                setEditingTitle(true);
+              }}
+              title="Click to rename session"
+              className="text-[13.5px] md:text-[15px] font-semibold text-zinc-100 hover:text-white truncate max-w-xs text-left transition-colors"
+            >
+              {session.title}
+            </button>
+          )}
+
+          {projectRecord?.gitBranch && (
+            <span className="hidden xl:inline-flex items-center gap-1 text-[11.5px] font-mono text-zinc-500 shrink-0 ml-1">
+              <GitBranch className="w-3 h-3 text-zinc-500" />
+              {projectRecord.gitBranch}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={isDraftSession}
+            onClick={onToggleDrawer}
+            title={
+              isDraftSession
+                ? "Gửi tin nhắn đầu tiên để tạo phiên và mở Workspace"
+                : "Toggle Workspace Drawer (Files, Editor, Terminal, Changes)"
+            }
+            className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border transition-colors disabled:opacity-40 ${
+              showDrawer && !isDraftSession
+                ? "bg-amber-500/15 border-amber-400/35 text-amber-200"
+                : "bg-transparent border-white/[0.08] text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+            }`}
+          >
+            <PanelRight className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Workspace</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Turns Stream */}
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="flex-1 min-h-0 overflow-y-auto px-4 py-4"
+      >
+        <div
+          className={`max-w-3xl mx-auto ${
+            !loading && session.turns.length === 0
+              ? "min-h-full flex flex-col items-center justify-center"
+              : "space-y-5"
+          }`}
+        >
+          {loading && session.turns.length === 0 ? (
+            <div className="py-16 text-center flex items-center justify-center">
+              <span className="agy-shimmer-text text-[13.5px] font-medium tracking-[-0.01em]">
+                Loading conversation
+              </span>
+            </div>
+          ) : session.turns.length === 0 ? (
+            <div className="flex flex-col items-center justify-center text-center select-none pb-8">
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                aria-hidden="true"
+                className="w-12 h-12 mb-5 opacity-90"
+              >
+                <defs>
+                  <linearGradient
+                    id="agy-empty-mark"
+                    x1="3"
+                    y1="3"
+                    x2="21"
+                    y2="21"
+                    gradientUnits="userSpaceOnUse"
+                  >
+                    <stop offset="0%" stopColor="#fde68a" />
+                    <stop offset="50%" stopColor="#f59e0b" />
+                    <stop offset="100%" stopColor="#d97706" />
+                  </linearGradient>
+                </defs>
+                <path
+                  d="M12 3.2L19.6 18.8C19.9 19.4 19.3 20 18.7 19.7L13.2 16.9C12.4 16.5 11.6 16.5 10.8 16.9L5.3 19.7C4.7 20 4.1 19.4 4.4 18.8L12 3.2Z"
+                  stroke="url(#agy-empty-mark)"
+                  strokeWidth="1.6"
+                  strokeLinejoin="round"
+                  fill="url(#agy-empty-mark)"
+                  fillOpacity="0.14"
+                />
+              </svg>
+              <h2 className="text-[22px] md:text-[26px] font-normal tracking-tight text-zinc-200/90">
+                Good to see you. What&apos;s next?
+              </h2>
+            </div>
+          ) : (
+            session.turns.map((turn) => (
+              <TurnItem
+                key={turn.id}
+                turn={turn}
+                workDir={session.workDir}
+                llmCount={turnLlmCounts[turn.id]}
+                onOpenFile={onOpenFileInDrawer}
+                onInspectTurn={onInspectTurn}
+                onStreamProgress={scrollToBottomIfNear}
+                onNotify={onNotify}
+              />
+            ))
+          )}
+        </div>
+      </div>
+
+      {/* Floating Composer */}
+      <ChatComposer
+        session={session}
+        projects={projects}
+        adapters={adapters}
+        models={models}
+        nightDiscountActive={nightDiscountActive}
+        isRunning={isRunning}
+        isSubmitting={isSubmitting}
+        sameWorkDirWriteConflict={sameWorkDirWriteConflict}
+        draft={draft}
+        attachedContext={attachedContext}
+        pendingFiles={pendingFiles}
+        onDraftChange={onDraftChange}
+        onRemoveContext={onRemoveContext}
+        onAddFiles={onAddFiles}
+        onRemovePendingFile={onRemovePendingFile}
+        onUpdatePrefs={(p) => void onUpdateSessionPrefs(p)}
+        onSend={onSendPrompt}
+        onAbort={onAbort}
+        onOpenAddProject={onOpenAddProject}
+        onOpenSettings={onOpenSettings}
+        onNotify={onNotify}
+      />
+    </main>
+  );
+}

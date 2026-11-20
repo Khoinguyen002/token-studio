@@ -1,0 +1,687 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import type {
+  AdapterId,
+  AttachedContext,
+  PermissionMode,
+  ProjectRecord,
+  SessionDetail,
+  SessionKind,
+  SessionSummary,
+  StoredPermissionEvent,
+  StoredToolTrace,
+  StoredTurn,
+  StoredTurnBlock,
+  TurnStatus,
+  UsageMetrics,
+} from "@studio/protocol";
+import { withTransaction } from "./database.js";
+import { getFastGitBranch } from "../workspace/security.js";
+
+interface RawProjectRow {
+  id: string;
+  name: string;
+  path: string;
+  pinned: number;
+  default_model?: string | null;
+  system_prompt?: string | null;
+  created_at: number;
+  updated_at: number;
+  session_count?: number;
+}
+
+interface RawSessionRow {
+  id: string;
+  kind: SessionKind;
+  project_id: string | null;
+  project_name?: string | null;
+  work_dir: string;
+  is_scratch: number;
+  title: string;
+  adapter_id: AdapterId;
+  model: string;
+  permission_mode: PermissionMode;
+  external_session_id: string | null;
+  pinned: number;
+  archived: number;
+  created_at: number;
+  updated_at: number;
+  last_message_at: number;
+  turn_count?: number;
+}
+
+interface RawTurnRow {
+  id: string;
+  session_id: string;
+  seq: number;
+  prompt: string;
+  attached_context_json: string | null;
+  adapter_id: AdapterId;
+  model: string;
+  permission_mode: PermissionMode;
+  thinking: string;
+  text: string;
+  tools_json: string;
+  blocks_json?: string | null;
+  permissions_json: string;
+  usage_json: string | null;
+  error: string | null;
+  status: TurnStatus;
+  started_at: number;
+  finished_at: number | null;
+  duration_ms: number | null;
+}
+
+function escapeLike(input: string): string {
+  return input.replace(/[\\%_]/g, (m) => `\\${m}`);
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function mapProjectRow(row: RawProjectRow, activeCounts?: Map<string, number>): ProjectRecord {
+  const exists = fs.existsSync(row.path);
+  const git = exists ? getFastGitBranch(row.path) : { isGitRepo: false };
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    path: String(row.path),
+    exists,
+    pinned: Boolean(row.pinned),
+    defaultModel: row.default_model ? String(row.default_model) : null,
+    systemPrompt: row.system_prompt != null ? String(row.system_prompt) : null,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+    sessionCount: Number(row.session_count ?? 0),
+    activeCount: activeCounts?.get(String(row.id)) ?? 0,
+    isGitRepo: git.isGitRepo,
+    gitBranch: git.gitBranch,
+  };
+}
+
+function mapSessionRow(row: RawSessionRow): SessionSummary {
+  const workDir = String(row.work_dir);
+  return {
+    id: String(row.id),
+    kind: row.kind as SessionKind,
+    projectId: row.project_id ? String(row.project_id) : null,
+    projectName: row.project_name ? String(row.project_name) : undefined,
+    workDir,
+    workDirExists: fs.existsSync(workDir),
+    isScratch: Boolean(row.is_scratch),
+    title: String(row.title),
+    adapterId: row.adapter_id as AdapterId,
+    model: String(row.model),
+    permissionMode: row.permission_mode as PermissionMode,
+    externalSessionId: row.external_session_id ? String(row.external_session_id) : undefined,
+    pinned: Boolean(row.pinned),
+    archived: Boolean(row.archived),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+    lastMessageAt: Number(row.last_message_at),
+    turnCount: Number(row.turn_count ?? 0),
+  };
+}
+
+function mapTurnRow(row: RawTurnRow): StoredTurn {
+  return {
+    id: String(row.id),
+    sessionId: String(row.session_id),
+    seq: Number(row.seq),
+    prompt: String(row.prompt),
+    attachedContext: safeJsonParse<AttachedContext[] | undefined>(
+      row.attached_context_json,
+      undefined,
+    ),
+    adapterId: row.adapter_id as AdapterId,
+    model: String(row.model),
+    permissionMode: row.permission_mode as PermissionMode,
+    thinking: String(row.thinking ?? ""),
+    text: String(row.text ?? ""),
+    tools: safeJsonParse<StoredToolTrace[]>(row.tools_json, []),
+    blocks: safeJsonParse<StoredTurnBlock[]>(row.blocks_json, []),
+    permissions: safeJsonParse<StoredPermissionEvent[]>(row.permissions_json, []),
+    usage: safeJsonParse<UsageMetrics | undefined>(row.usage_json, undefined),
+    error: row.error ? String(row.error) : undefined,
+    status: row.status as TurnStatus,
+    startedAt: Number(row.started_at),
+    finishedAt: row.finished_at != null ? Number(row.finished_at) : undefined,
+    durationMs: row.duration_ms != null ? Number(row.duration_ms) : undefined,
+  };
+}
+
+export class StudioRepository {
+  private readonly db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  // ---- Projects ----
+
+  listProjects(activeCountsByProjectId?: Map<string, number>): ProjectRecord[] {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT p.*,
+          (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS session_count
+        FROM projects p
+        ORDER BY p.pinned DESC, p.updated_at DESC, p.name ASC
+      `,
+      )
+      .all() as unknown as RawProjectRow[];
+    return rows.map((r) => mapProjectRow(r, activeCountsByProjectId));
+  }
+
+  getProject(id: string): ProjectRecord | null {
+    const row = this.db
+      .prepare(
+        `
+        SELECT p.*,
+          (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS session_count
+        FROM projects p
+        WHERE p.id = ?
+      `,
+      )
+      .get(id) as unknown as RawProjectRow | undefined;
+    return row ? mapProjectRow(row) : null;
+  }
+
+  getProjectByPath(canonicalPath: string): ProjectRecord | null {
+    const row = this.db
+      .prepare(
+        `
+        SELECT p.*,
+          (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS session_count
+        FROM projects p
+        WHERE p.path = ?
+      `,
+      )
+      .get(canonicalPath) as unknown as RawProjectRow | undefined;
+    return row ? mapProjectRow(row) : null;
+  }
+
+  createProject(input: { path: string; name?: string }): ProjectRecord {
+    const existing = this.getProjectByPath(input.path);
+    if (existing) {
+      return existing;
+    }
+    const id = crypto.randomUUID();
+    const now = Date.now();
+    const name = input.name?.trim() || path.basename(input.path) || input.path;
+
+    this.db
+      .prepare(
+        `INSERT INTO projects (id, name, path, pinned, created_at, updated_at)
+         VALUES (?, ?, ?, 0, ?, ?)`,
+      )
+      .run(id, name, input.path, now, now);
+
+    return this.getProject(id)!;
+  }
+
+  updateProject(
+    id: string,
+    patch: {
+      name?: string;
+      pinned?: boolean;
+      defaultModel?: string | null;
+      systemPrompt?: string | null;
+    },
+  ): ProjectRecord | null {
+    const current = this.getProject(id);
+    if (!current) return null;
+    const now = Date.now();
+    const nextDefaultModel =
+      patch.defaultModel !== undefined
+        ? patch.defaultModel?.trim() || null
+        : current.defaultModel;
+    const nextSystemPrompt =
+      patch.systemPrompt !== undefined ? patch.systemPrompt : current.systemPrompt;
+    this.db
+      .prepare(
+        `UPDATE projects
+         SET name = ?, pinned = ?, default_model = ?, system_prompt = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.name !== undefined ? patch.name.trim() : current.name,
+        patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : current.pinned ? 1 : 0,
+        nextDefaultModel,
+        nextSystemPrompt,
+        now,
+        id,
+      );
+    return this.getProject(id);
+  }
+
+  listProjectSessionIds(projectId: string): string[] {
+    const rows = this.db
+      .prepare(`SELECT id FROM sessions WHERE project_id = ?`)
+      .all(projectId) as unknown as Array<{ id: string }>;
+    return rows.map((r) => String(r.id));
+  }
+
+  deleteProject(id: string, options: { deleteSessions?: boolean } = {}): boolean {
+    return withTransaction(this.db, () => {
+      const existing = this.db
+        .prepare(`SELECT id FROM projects WHERE id = ?`)
+        .get(id) as unknown as { id: string } | undefined;
+      if (!existing) return false;
+
+      if (options.deleteSessions) {
+        this.db.prepare(`DELETE FROM sessions WHERE project_id = ?`).run(id);
+      } else {
+        // Preserve session history cleanly by converting project sessions to standalone conversations
+        const now = Date.now();
+        this.db
+          .prepare(
+            `UPDATE sessions
+             SET kind = 'conversation', project_id = NULL, updated_at = ?
+             WHERE project_id = ?`,
+          )
+          .run(now, id);
+      }
+
+      const info = this.db.prepare(`DELETE FROM projects WHERE id = ?`).run(id);
+      return Number(info.changes ?? 0) > 0;
+    });
+  }
+
+  // ---- Sessions ----
+
+  listSessions(filters: {
+    view?: "recent" | "conversations" | "project" | "all";
+    projectId?: string;
+    search?: string;
+    includeArchived?: boolean;
+    limit?: number;
+    offset?: number;
+  } = {}): SessionSummary[] {
+    const where: string[] = [];
+    const params: Array<string | number | null> = [];
+
+    if (!filters.includeArchived) {
+      where.push("s.archived = 0");
+    }
+
+    if (filters.view === "conversations") {
+      where.push("s.kind = 'conversation'");
+    } else if (filters.view === "project") {
+      where.push("s.kind = 'project'");
+    }
+
+    if (filters.projectId) {
+      where.push("s.project_id = ?");
+      params.push(filters.projectId);
+    }
+
+    if (filters.search?.trim()) {
+      const pattern = `%${escapeLike(filters.search.trim())}%`;
+      where.push(
+        `(
+          s.title LIKE ? ESCAPE '\\'
+          OR s.work_dir LIKE ? ESCAPE '\\'
+          OR EXISTS (
+            SELECT 1 FROM turns t
+            WHERE t.session_id = s.id AND t.prompt LIKE ? ESCAPE '\\'
+          )
+        )`,
+      );
+      params.push(pattern, pattern, pattern);
+    }
+
+    const whereClause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const orderBy =
+      filters.view === "recent"
+        ? "ORDER BY s.last_message_at DESC"
+        : "ORDER BY s.pinned DESC, s.last_message_at DESC";
+    const limit = Math.min(Math.max(filters.limit ?? 200, 1), 500);
+    const offset = Math.max(filters.offset ?? 0, 0);
+
+    const rows = this.db
+      .prepare(
+        `
+        SELECT s.*,
+          p.name AS project_name,
+          (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count
+        FROM sessions s
+        LEFT JOIN projects p ON p.id = s.project_id
+        ${whereClause}
+        ${orderBy}
+        LIMIT ? OFFSET ?
+      `,
+      )
+      .all(...params, limit, offset) as unknown as RawSessionRow[];
+
+    return rows.map(mapSessionRow);
+  }
+
+  getSession(id: string): SessionSummary | null {
+    const row = this.db
+      .prepare(
+        `
+        SELECT s.*,
+          p.name AS project_name,
+          (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count
+        FROM sessions s
+        LEFT JOIN projects p ON p.id = s.project_id
+        WHERE s.id = ?
+      `,
+      )
+      .get(id) as unknown as RawSessionRow | undefined;
+    return row ? mapSessionRow(row) : null;
+  }
+
+  getSessionWithTurns(id: string): SessionDetail | null {
+    const session = this.getSession(id);
+    if (!session) return null;
+    const turnRows = this.db
+      .prepare(`SELECT * FROM turns WHERE session_id = ? ORDER BY seq ASC`)
+      .all(id) as unknown as RawTurnRow[];
+    return {
+      ...session,
+      turns: turnRows.map(mapTurnRow),
+    };
+  }
+
+  createSession(input: {
+    id?: string;
+    kind: SessionKind;
+    projectId: string | null;
+    workDir: string;
+    isScratch: boolean;
+    title: string;
+    adapterId: AdapterId;
+    model: string;
+    permissionMode: PermissionMode;
+  }): SessionSummary {
+    const id = input.id ?? crypto.randomUUID();
+    const now = Date.now();
+
+    withTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `INSERT INTO sessions (
+             id, kind, project_id, work_dir, is_scratch, title,
+             adapter_id, model, permission_mode, external_session_id,
+             pinned, archived, created_at, updated_at, last_message_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.kind,
+          input.projectId ?? null,
+          input.workDir,
+          input.isScratch ? 1 : 0,
+          input.title,
+          input.adapterId,
+          input.model,
+          input.permissionMode,
+          now,
+          now,
+          now,
+        );
+
+      if (input.projectId) {
+        this.db
+          .prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`)
+          .run(now, input.projectId);
+      }
+    });
+
+    return this.getSession(id)!;
+  }
+
+  updateSession(
+    id: string,
+    patch: {
+      title?: string;
+      pinned?: boolean;
+      archived?: boolean;
+      adapterId?: AdapterId;
+      model?: string;
+      permissionMode?: PermissionMode;
+      externalSessionId?: string | null;
+      kind?: SessionKind;
+      projectId?: string | null;
+      workDir?: string;
+      isScratch?: boolean;
+      lastMessageAt?: number;
+    },
+  ): SessionSummary | null {
+    const current = this.getSession(id);
+    if (!current) return null;
+
+    const now = Date.now();
+    const nextKind = patch.kind ?? current.kind;
+    const nextProjectId =
+      patch.projectId !== undefined ? patch.projectId : current.projectId;
+    const nextWorkDir = patch.workDir ?? current.workDir;
+    const nextAdapterId = patch.adapterId ?? current.adapterId;
+
+    // Reset externalSessionId whenever adapterId or workDir changes
+    const resetResume =
+      nextAdapterId !== current.adapterId || nextWorkDir !== current.workDir;
+    const nextExternalSessionId =
+      patch.externalSessionId !== undefined
+        ? patch.externalSessionId
+        : resetResume
+          ? null
+          : (current.externalSessionId ?? null);
+
+    this.db
+      .prepare(
+        `UPDATE sessions
+         SET kind = ?,
+             project_id = ?,
+             work_dir = ?,
+             is_scratch = ?,
+             title = ?,
+             adapter_id = ?,
+             model = ?,
+             permission_mode = ?,
+             external_session_id = ?,
+             pinned = ?,
+             archived = ?,
+             updated_at = ?,
+             last_message_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextKind,
+        nextProjectId ?? null,
+        nextWorkDir,
+        patch.isScratch !== undefined ? (patch.isScratch ? 1 : 0) : current.isScratch ? 1 : 0,
+        patch.title !== undefined ? patch.title : current.title,
+        nextAdapterId,
+        patch.model ?? current.model,
+        patch.permissionMode ?? current.permissionMode,
+        nextExternalSessionId ?? null,
+        patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : current.pinned ? 1 : 0,
+        patch.archived !== undefined ? (patch.archived ? 1 : 0) : current.archived ? 1 : 0,
+        now,
+        patch.lastMessageAt ?? current.lastMessageAt,
+        id,
+      );
+
+    return this.getSession(id);
+  }
+
+  deleteSession(id: string): boolean {
+    const info = this.db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  // ---- Turns ----
+
+  createTurn(input: {
+    id: string;
+    sessionId: string;
+    prompt: string;
+    attachedContext?: AttachedContext[];
+    adapterId: AdapterId;
+    model: string;
+    permissionMode: PermissionMode;
+    status: TurnStatus;
+    startedAt: number;
+  }): StoredTurn {
+    return withTransaction(this.db, () => {
+      const seqRow = this.db
+        .prepare(`SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM turns WHERE session_id = ?`)
+        .get(input.sessionId) as unknown as { next_seq: number };
+      const seq = Number(seqRow?.next_seq ?? 1);
+
+      this.db
+        .prepare(
+          `INSERT INTO turns (
+             id, session_id, seq, prompt, attached_context_json,
+             adapter_id, model, permission_mode,
+             thinking, text, tools_json, blocks_json, permissions_json,
+             usage_json, error, status, started_at, finished_at, duration_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', '[]', '[]', '[]', NULL, NULL, ?, ?, NULL, NULL)`,
+        )
+        .run(
+          input.id,
+          input.sessionId,
+          seq,
+          input.prompt,
+          input.attachedContext && input.attachedContext.length > 0
+            ? JSON.stringify(input.attachedContext)
+            : null,
+          input.adapterId,
+          input.model,
+          input.permissionMode,
+          input.status,
+          input.startedAt,
+        );
+
+      this.db
+        .prepare(
+          `UPDATE sessions
+           SET adapter_id = ?, model = ?, permission_mode = ?, updated_at = ?, last_message_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.adapterId,
+          input.model,
+          input.permissionMode,
+          input.startedAt,
+          input.startedAt,
+          input.sessionId,
+        );
+
+      const row = this.db
+        .prepare(`SELECT * FROM turns WHERE id = ?`)
+        .get(input.id) as unknown as RawTurnRow;
+      return mapTurnRow(row);
+    });
+  }
+
+  updateTurnLive(
+    turnId: string,
+    patch: {
+      status?: TurnStatus;
+      thinking?: string;
+      text?: string;
+      tools?: StoredToolTrace[];
+      blocks?: StoredTurnBlock[];
+      permissions?: StoredPermissionEvent[];
+      usage?: UsageMetrics | null;
+      error?: string | null;
+    },
+  ): void {
+    const sets: string[] = [];
+    const params: Array<string | number | null> = [];
+
+    if (patch.status !== undefined) {
+      sets.push("status = ?");
+      params.push(patch.status);
+    }
+    if (patch.thinking !== undefined) {
+      sets.push("thinking = ?");
+      params.push(patch.thinking);
+    }
+    if (patch.text !== undefined) {
+      sets.push("text = ?");
+      params.push(patch.text);
+    }
+    if (patch.tools !== undefined) {
+      sets.push("tools_json = ?");
+      params.push(JSON.stringify(patch.tools));
+    }
+    if (patch.blocks !== undefined) {
+      sets.push("blocks_json = ?");
+      params.push(JSON.stringify(patch.blocks));
+    }
+    if (patch.permissions !== undefined) {
+      sets.push("permissions_json = ?");
+      params.push(JSON.stringify(patch.permissions));
+    }
+    if (patch.usage !== undefined) {
+      sets.push("usage_json = ?");
+      params.push(patch.usage ? JSON.stringify(patch.usage) : null);
+    }
+    if (patch.error !== undefined) {
+      sets.push("error = ?");
+      params.push(patch.error ?? null);
+    }
+
+    if (sets.length === 0) return;
+    params.push(turnId);
+    this.db.prepare(`UPDATE turns SET ${sets.join(", ")} WHERE id = ?`).run(...params);
+  }
+
+  finishTurn(
+    turnId: string,
+    patch: {
+      thinking: string;
+      text: string;
+      tools: StoredToolTrace[];
+      blocks: StoredTurnBlock[];
+      permissions: StoredPermissionEvent[];
+      usage?: UsageMetrics;
+      error?: string;
+      status: TurnStatus;
+      finishedAt: number;
+      durationMs: number;
+    },
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE turns
+         SET thinking = ?,
+             text = ?,
+             tools_json = ?,
+             blocks_json = ?,
+             permissions_json = ?,
+             usage_json = ?,
+             error = ?,
+             status = ?,
+             finished_at = ?,
+             duration_ms = ?
+         WHERE id = ?`,
+      )
+      .run(
+        patch.thinking,
+        patch.text,
+        JSON.stringify(patch.tools),
+        JSON.stringify(patch.blocks),
+        JSON.stringify(patch.permissions),
+        patch.usage ? JSON.stringify(patch.usage) : null,
+        patch.error ?? null,
+        patch.status,
+        patch.finishedAt,
+        patch.durationMs,
+        turnId,
+      );
+  }
+}

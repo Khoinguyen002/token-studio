@@ -1,0 +1,1078 @@
+import type { AdapterStatus, ProjectRecord, TokenPlanModel } from "@studio/protocol";
+import {
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  CheckCircle2,
+  Copy,
+  Cpu,
+  FolderGit2,
+  Globe,
+  GripVertical,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Server,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  X,
+  XCircle,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api, type SettingsResponse } from "../lib/api";
+import { ModalShell } from "./ModalShell";
+import type { NotifyFn } from "./ToastViewport";
+
+export type SettingsTab = "global" | "projects" | "models" | "runtime";
+
+interface SettingsModalProps {
+  open: boolean;
+  initialTab?: SettingsTab;
+  initialProjectId?: string | null;
+  projects: ProjectRecord[];
+  activeProjectId?: string | null;
+  adapters: AdapterStatus[];
+  models: TokenPlanModel[];
+  nightDiscountActive: boolean;
+  onRefreshModels?: () => Promise<void>;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+  onToast: NotifyFn;
+}
+
+interface DragPayload {
+  id: string;
+  from: "left" | "right";
+}
+
+interface DropIndicator {
+  targetId: string;
+  position: "before" | "after";
+}
+
+export function SettingsModal({
+  open,
+  initialTab = "global",
+  initialProjectId = null,
+  projects,
+  activeProjectId = null,
+  adapters,
+  models,
+  nightDiscountActive,
+  onRefreshModels,
+  onClose,
+  onSaved,
+  onToast,
+}: SettingsModalProps) {
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [settings, setSettings] = useState<SettingsResponse | null>(null);
+
+  // Global draft state
+  const [defaultModel, setDefaultModel] = useState("glm-5.3");
+  const [systemPrompt, setSystemPrompt] = useState("");
+  const [maxConcurrent, setMaxConcurrent] = useState(2);
+  const [openCodeUrl, setOpenCodeUrl] = useState("http://127.0.0.1:4096");
+  const [acpCommand, setAcpCommand] = useState("qwen");
+  const [acpArgs, setAcpArgs] = useState("--acp");
+
+  // Transfer table state for Visible Models (ordered)
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [leftSearch, setLeftSearch] = useState("");
+  const dragRef = useRef<DragPayload | null>(null);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [dropIndicator, setDropIndicator] = useState<DropIndicator | null>(null);
+  const [overZone, setOverZone] = useState<"left" | "right" | null>(null);
+
+  // Project-level override draft state
+  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+  const [projInheritModel, setProjInheritModel] = useState(true);
+  const [projModelOverride, setProjModelOverride] = useState("glm-5.3");
+  const [projInheritPrompt, setProjInheritPrompt] = useState(true);
+  const [projPromptOverride, setProjPromptOverride] = useState("");
+
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const modelById = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
+
+  // Load global settings & initialize active tab/project on open
+  useEffect(() => {
+    if (!open) return;
+    setActiveTab(initialTab);
+    setLeftSearch("");
+    const preferredProjId =
+      initialProjectId ?? activeProjectId ?? projects[0]?.id ?? "";
+    setSelectedProjectId((prev) => {
+      if (initialProjectId) return initialProjectId;
+      if (preferredProjId && projects.some((p) => p.id === preferredProjId)) {
+        return preferredProjId;
+      }
+      return prev && projects.some((p) => p.id === prev) ? prev : (projects[0]?.id ?? "");
+    });
+
+    void api
+      .settings()
+      .then((s) => {
+        setSettings(s);
+        setDefaultModel(s.defaultModel || "glm-5.3");
+        setSystemPrompt(s.systemPrompt ?? "");
+        setMaxConcurrent(s.maxConcurrentAgents);
+        setOpenCodeUrl(s.openCodeServerUrl);
+        setAcpCommand(s.acpCommand);
+        setAcpArgs(s.acpArgs);
+        if (s.enabledModels && s.enabledModels.length > 0) {
+          const knownIds = new Set(models.map((m) => m.id));
+          const valid = s.enabledModels.filter((id) => knownIds.has(id));
+          setSelectedIds(valid.length > 0 ? valid : models.map((m) => m.id));
+        } else {
+          setSelectedIds(models.map((m) => m.id));
+        }
+      })
+      .catch((err) => {
+        onToast(err instanceof Error ? err.message : "Failed to load settings", "error");
+      });
+  }, [open, initialTab, initialProjectId, activeProjectId, projects, models, onToast]);
+
+  const selectedProject = useMemo(
+    () => projects.find((p) => p.id === selectedProjectId) ?? null,
+    [projects, selectedProjectId],
+  );
+
+  // Hydrate project override fields whenever the selected project changes
+  useEffect(() => {
+    if (!selectedProject) return;
+    const hasModelOverride = Boolean(selectedProject.defaultModel);
+    setProjInheritModel(!hasModelOverride);
+    setProjModelOverride(selectedProject.defaultModel ?? defaultModel);
+
+    const hasPromptOverride = selectedProject.systemPrompt !== null;
+    setProjInheritPrompt(!hasPromptOverride);
+    setProjPromptOverride(selectedProject.systemPrompt ?? systemPrompt);
+  }, [selectedProject?.id, selectedProject?.defaultModel, selectedProject?.systemPrompt]);
+
+  // Transfer table derived lists
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const selectedModels = useMemo(
+    () =>
+      selectedIds
+        .map((id) => modelById.get(id))
+        .filter((m): m is TokenPlanModel => Boolean(m)),
+    [selectedIds, modelById],
+  );
+
+  const availableModels = useMemo(() => {
+    const q = leftSearch.trim().toLowerCase();
+    return models.filter((m) => {
+      if (selectedSet.has(m.id)) return false;
+      if (!q) return true;
+      return (
+        m.label.toLowerCase().includes(q) ||
+        m.id.toLowerCase().includes(q) ||
+        m.vendor.toLowerCase().includes(q)
+      );
+    });
+  }, [models, selectedSet, leftSearch]);
+
+  const emptySelection = selectedModels.length === 0;
+  const isDefaultAllOrder =
+    selectedModels.length === models.length &&
+    models.every((m, idx) => selectedModels[idx]?.id === m.id);
+
+  const addModelAt = (id: string, targetId?: string, position: "before" | "after" = "after") => {
+    setSelectedIds((prev) => {
+      const next = prev.filter((item) => item !== id);
+      if (!targetId) {
+        next.push(id);
+        return next;
+      }
+      const targetIdx = next.indexOf(targetId);
+      if (targetIdx === -1) {
+        next.push(id);
+        return next;
+      }
+      const insertIdx = position === "before" ? targetIdx : targetIdx + 1;
+      next.splice(insertIdx, 0, id);
+      return next;
+    });
+  };
+
+  const removeModel = (id: string) => {
+    setSelectedIds((prev) => prev.filter((item) => item !== id));
+  };
+
+  const nudgeModel = (id: string, delta: -1 | 1) => {
+    setSelectedIds((prev) => {
+      const idx = prev.indexOf(id);
+      if (idx === -1) return prev;
+      const nextIdx = idx + delta;
+      if (nextIdx < 0 || nextIdx >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(idx, 1);
+      copy.splice(nextIdx, 0, moved!);
+      return copy;
+    });
+  };
+
+  const clearDragState = () => {
+    dragRef.current = null;
+    setDraggingId(null);
+    setDropIndicator(null);
+    setOverZone(null);
+  };
+
+  const handleRefreshModels = async () => {
+    if (!onRefreshModels || refreshingModels) return;
+    setRefreshingModels(true);
+    try {
+      await onRefreshModels();
+      onToast("Đã đồng bộ danh sách model mới nhất từ Alibaba Token Plan.", "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to refresh models", "error");
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
+
+  const handleSaveGlobal = async () => {
+    if (emptySelection) {
+      onToast("Chọn ít nhất 1 model sang cột Selected hoặc bấm All trước khi lưu.", "warning");
+      return;
+    }
+    setSaving(true);
+    try {
+      await api.updateSettings({
+        defaultModel,
+        systemPrompt,
+        maxConcurrentAgents: maxConcurrent,
+        openCodeServerUrl: openCodeUrl.trim(),
+        acpCommand: acpCommand.trim(),
+        acpArgs: acpArgs.trim(),
+        enabledModels: isDefaultAllOrder ? null : selectedModels.map((m) => m.id),
+      });
+      await onSaved();
+      onToast("Đã lưu cài đặt Global.", "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to save global settings", "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveProject = async () => {
+    if (!selectedProject) return;
+    setSaving(true);
+    try {
+      await api.updateProject(selectedProject.id, {
+        defaultModel: projInheritModel ? null : projModelOverride,
+        systemPrompt: projInheritPrompt ? null : projPromptOverride,
+      });
+      await onSaved();
+      onToast(`Đã lưu cấu hình cho project "${selectedProject.name}".`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to save project settings", "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const keySourceLabel =
+    settings?.apiKeySource === "env"
+      ? "Configured via server env"
+      : settings?.apiKeySource === "config"
+        ? "Configured via server config.json"
+        : "Not configured on server";
+
+  const globalModelLabel =
+    models.find((m) => m.id === defaultModel)?.label ?? defaultModel;
+
+  const tabs: Array<{ id: SettingsTab; label: string; icon: typeof Globe; badge?: string }> = [
+    { id: "global", label: "Global", icon: Globe },
+    {
+      id: "projects",
+      label: "Projects",
+      icon: FolderGit2,
+      badge: projects.length > 0 ? String(projects.length) : undefined,
+    },
+    {
+      id: "models",
+      label: "Models",
+      icon: Sparkles,
+      badge: `${selectedModels.length}/${models.length}`,
+    },
+    { id: "runtime", label: "Runtime", icon: Cpu },
+  ];
+
+  return (
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      ariaLabel="Token Studio Settings"
+      panelClassName="w-full max-w-3xl h-[min(660px,86vh)] bg-agy-canvas border border-white/[0.09] rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+    >
+      {/* Header + Tabs */}
+      <div className="px-5 pt-3.5 pb-3 border-b border-white/[0.06] space-y-3 shrink-0">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+            <SlidersHorizontal className="w-4 h-4 text-amber-400" />
+            <span>Settings</span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close settings"
+            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Settings sections"
+          className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-agy-sidebar border border-white/[0.06]"
+        >
+          {tabs.map((t) => {
+            const Icon = t.icon;
+            const active = activeTab === t.id;
+            return (
+              <button
+                key={t.id}
+                role="tab"
+                type="button"
+                aria-selected={active}
+                onClick={() => setActiveTab(t.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                  active
+                    ? "bg-agy-elevated text-zinc-100 shadow-xs"
+                    : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.03]"
+                }`}
+              >
+                <Icon className={`w-3.5 h-3.5 ${active ? "text-amber-400" : "text-zinc-500"}`} />
+                <span>{t.label}</span>
+                {t.badge && (
+                  <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
+                    {t.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Tab Body */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-5">
+        {/* TAB 1: GLOBAL */}
+        {activeTab === "global" && (
+          <div className="space-y-5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-200">
+                  Global Default Model
+                </label>
+                <select
+                  value={defaultModel}
+                  onChange={(e) => setDefaultModel(e.target.value)}
+                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                >
+                  {!models.some((m) => m.id === defaultModel) && defaultModel && (
+                    <option value={defaultModel} className="bg-agy-surface">
+                      {defaultModel}
+                    </option>
+                  )}
+                  {models.map((m) => (
+                    <option key={m.id} value={m.id} className="bg-agy-surface">
+                      {m.label} ({m.tier})
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-zinc-500">
+                  Dùng mặc định cho mọi Conversation mới và mọi Project đang kế thừa Global.
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-200">
+                  Max Concurrent Agents
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={maxConcurrent}
+                  onChange={(e) => setMaxConcurrent(Number(e.target.value))}
+                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                />
+                <p className="text-[11px] text-zinc-500">
+                  Lite: 1-2 · Essential: 2-3 · Standard: 3-4 · Pro: 6-8
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-medium text-zinc-200">
+                  Global System Prompt
+                </label>
+                <span className="text-[11px] font-mono text-zinc-500">
+                  {systemPrompt.length.toLocaleString()} chars
+                </span>
+              </div>
+              <textarea
+                rows={9}
+                value={systemPrompt}
+                onChange={(e) => setSystemPrompt(e.target.value)}
+                placeholder="Ví dụ: Luôn trả lời ngắn gọn bằng tiếng Việt, ưu tiên kiểm chứng bằng test trước khi báo xong..."
+                className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-xl px-3.5 py-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
+              />
+              <p className="text-[11px] text-zinc-500 leading-relaxed">
+                Tự động nạp vào <code className="font-mono text-zinc-300">developer_instructions</code> (Codex) hoặc <code className="font-mono text-zinc-300">--append-system-prompt</code> (Claude Code) cho tất cả cuộc hội thoại và các Project chưa ghi đè riêng.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: PROJECTS (INHERIT GLOBAL OR OVERRIDE) */}
+        {activeTab === "projects" && (
+          <div className="space-y-5">
+            {projects.length === 0 ? (
+              <div className="py-12 text-center text-xs text-zinc-500">
+                Chưa có project nào. Hãy thêm project ở sidebar để cấu hình riêng theo từng project.
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-agy-surface/70 border border-white/[0.07]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <FolderGit2 className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span className="text-xs font-medium text-zinc-300 shrink-0">Project:</span>
+                    <select
+                      value={selectedProjectId}
+                      onChange={(e) => setSelectedProjectId(e.target.value)}
+                      className="bg-agy-canvas border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-100 focus:outline-none focus:border-amber-400/50 max-w-64"
+                    >
+                      {projects.map((p) => {
+                        const hasOverride = Boolean(p.defaultModel) || p.systemPrompt !== null;
+                        return (
+                          <option key={p.id} value={p.id} className="bg-agy-surface">
+                            {p.name} {hasOverride ? "• Custom" : "• Inherit Global"}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+
+                  {selectedProject && (
+                    <span className="text-[11px] font-mono text-zinc-500 truncate max-w-xs" title={selectedProject.path}>
+                      {selectedProject.path}
+                    </span>
+                  )}
+                </div>
+
+                {selectedProject && (
+                  <div className="space-y-5">
+                    {/* Project Default Model */}
+                    <div className="p-4 rounded-xl bg-agy-surface/60 border border-white/[0.07] space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-semibold text-zinc-200">
+                            Default Model
+                          </span>
+                          <span
+                            className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+                              projInheritModel
+                                ? "bg-white/[0.04] border-white/[0.08] text-zinc-400"
+                                : "bg-amber-500/15 border-amber-400/35 text-amber-300"
+                            }`}
+                          >
+                            {projInheritModel ? "Inheriting Global" : "Project Override"}
+                          </span>
+                        </div>
+
+                        <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.06] text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setProjInheritModel(true)}
+                            className={`px-2.5 py-1 rounded-md transition-colors ${
+                              projInheritModel
+                                ? "bg-agy-elevated text-zinc-100 font-medium"
+                                : "text-zinc-400 hover:text-zinc-200"
+                            }`}
+                          >
+                            Inherit Global
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setProjInheritModel(false)}
+                            className={`px-2.5 py-1 rounded-md transition-colors ${
+                              !projInheritModel
+                                ? "bg-agy-elevated text-zinc-100 font-medium"
+                                : "text-zinc-400 hover:text-zinc-200"
+                            }`}
+                          >
+                            Custom
+                          </button>
+                        </div>
+                      </div>
+
+                      {projInheritModel ? (
+                        <div className="px-3 py-2 rounded-lg bg-agy-code/70 border border-white/[0.06] text-xs text-zinc-400 flex items-center justify-between">
+                          <span>Đang kế thừa Global Default Model:</span>
+                          <span className="font-mono text-zinc-200">{globalModelLabel}</span>
+                        </div>
+                      ) : (
+                        <select
+                          value={projModelOverride}
+                          onChange={(e) => setProjModelOverride(e.target.value)}
+                          className="w-full bg-agy-canvas border border-white/[0.09] rounded-xl px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                        >
+                          {!models.some((m) => m.id === projModelOverride) && projModelOverride && (
+                            <option value={projModelOverride} className="bg-agy-surface">
+                              {projModelOverride}
+                            </option>
+                          )}
+                          {models.map((m) => (
+                            <option key={m.id} value={m.id} className="bg-agy-surface">
+                              {m.label} ({m.tier})
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+
+                    {/* Project System Prompt */}
+                    <div className="p-4 rounded-xl bg-agy-surface/60 border border-white/[0.07] space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-semibold text-zinc-200">
+                            System Prompt
+                          </span>
+                          <span
+                            className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+                              projInheritPrompt
+                                ? "bg-white/[0.04] border-white/[0.08] text-zinc-400"
+                                : "bg-amber-500/15 border-amber-400/35 text-amber-300"
+                            }`}
+                          >
+                            {projInheritPrompt ? "Inheriting Global" : "Project Override"}
+                          </span>
+                        </div>
+
+                        <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.06] text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setProjInheritPrompt(true)}
+                            className={`px-2.5 py-1 rounded-md transition-colors ${
+                              projInheritPrompt
+                                ? "bg-agy-elevated text-zinc-100 font-medium"
+                                : "text-zinc-400 hover:text-zinc-200"
+                            }`}
+                          >
+                            Inherit Global
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProjInheritPrompt(false);
+                              if (!projPromptOverride && systemPrompt) {
+                                setProjPromptOverride(systemPrompt);
+                              }
+                            }}
+                            className={`px-2.5 py-1 rounded-md transition-colors ${
+                              !projInheritPrompt
+                                ? "bg-agy-elevated text-zinc-100 font-medium"
+                                : "text-zinc-400 hover:text-zinc-200"
+                            }`}
+                          >
+                            Custom
+                          </button>
+                        </div>
+                      </div>
+
+                      {projInheritPrompt ? (
+                        <div className="p-3 rounded-xl bg-agy-code/70 border border-white/[0.06] text-xs font-mono text-zinc-400 whitespace-pre-wrap max-h-40 overflow-y-auto leading-relaxed">
+                          {systemPrompt.trim()
+                            ? systemPrompt
+                            : "(Global System Prompt đang trống — bấm Custom để đặt prompt riêng cho project này.)"}
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="text-zinc-500">
+                              Ghi đè hoàn toàn Global System Prompt cho các phiên thuộc project này.
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {systemPrompt.trim() && (
+                                <button
+                                  type="button"
+                                  onClick={() => setProjPromptOverride(systemPrompt)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-agy-elevated hover:bg-white/[0.12] text-zinc-300"
+                                >
+                                  <Copy className="w-3 h-3" />
+                                  <span>Copy Global</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setProjInheritPrompt(true)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-agy-sidebar border border-white/[0.08] text-zinc-400 hover:text-zinc-200"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>Reset</span>
+                              </button>
+                            </div>
+                          </div>
+                          <textarea
+                            rows={7}
+                            value={projPromptOverride}
+                            onChange={(e) => setProjPromptOverride(e.target.value)}
+                            placeholder={`Hướng dẫn riêng cho project ${selectedProject.name}...`}
+                            className="w-full resize-y bg-agy-canvas border border-white/[0.09] rounded-xl px-3.5 py-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* TAB 3: MODELS — DRAG & DROP TRANSFER TABLE */}
+        {activeTab === "models" && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <div className="text-xs font-semibold text-zinc-200 flex flex-wrap items-center gap-2">
+                  <span>
+                    Visible Models in Chat ({selectedModels.length}/{models.length})
+                  </span>
+                  <span
+                    className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+                      nightDiscountActive
+                        ? "bg-amber-500/15 border-amber-400/30 text-amber-300"
+                        : "bg-white/[0.04] border-white/[0.08] text-zinc-400"
+                    }`}
+                  >
+                    {nightDiscountActive
+                      ? "Night Discount Active (21:00–07:00 VN)"
+                      : "Night Discount: 21:00–07:00 VN"}
+                  </span>
+                </div>
+                <p className="text-[11px] text-zinc-500">
+                  Kéo từ cột All sang Selected để hiển thị trong chat; kéo hoặc dùng mũi tên ở cột Selected để đổi thứ tự.
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(models.map((m) => m.id))}
+                  className="px-2.5 py-1 rounded-lg bg-agy-surface border border-white/[0.08] text-[11px] text-zinc-300 hover:bg-agy-elevated transition-colors inline-flex items-center gap-1"
+                >
+                  <ArrowRight className="w-3 h-3" />
+                  <span>All</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds([])}
+                  className="px-2.5 py-1 rounded-lg bg-agy-surface border border-white/[0.08] text-[11px] text-zinc-300 hover:bg-agy-elevated transition-colors inline-flex items-center gap-1"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Clear</span>
+                </button>
+                {onRefreshModels && (
+                  <button
+                    type="button"
+                    disabled={refreshingModels}
+                    onClick={() => void handleRefreshModels()}
+                    title="Sync latest models from Alibaba Token Plan"
+                    className="p-1.5 rounded-lg bg-agy-surface border border-white/[0.08] text-zinc-300 hover:bg-agy-elevated disabled:opacity-50 transition-colors"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${refreshingModels ? "animate-spin" : ""}`} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {/* Left Column: All / Available Models */}
+              <div
+                onDragOver={(e) => {
+                  if (dragRef.current?.from === "right") {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                    setOverZone("left");
+                    setDropIndicator(null);
+                  }
+                }}
+                onDragLeave={() => {
+                  setOverZone((curr) => (curr === "left" ? null : curr));
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const payload = dragRef.current;
+                  if (payload?.from === "right") {
+                    removeModel(payload.id);
+                  }
+                  clearDragState();
+                }}
+                className={`rounded-xl border flex flex-col bg-agy-sidebar/70 transition-colors ${
+                  overZone === "left"
+                    ? "border-rose-400/50 bg-rose-950/10"
+                    : "border-white/[0.07]"
+                }`}
+              >
+                <div className="px-2.5 py-2 border-b border-white/[0.06] flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-zinc-300">
+                    All ({availableModels.length})
+                  </span>
+                  <div className="relative flex-1 max-w-44">
+                    <Search className="w-3 h-3 text-zinc-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      value={leftSearch}
+                      onChange={(e) => setLeftSearch(e.target.value)}
+                      placeholder="Filter..."
+                      className="w-full bg-agy-surface border border-white/[0.08] rounded-lg pl-6 pr-2 py-0.5 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-amber-400/50"
+                    />
+                  </div>
+                </div>
+
+                <div className="p-1.5 space-y-1 h-80 overflow-y-auto">
+                  {availableModels.length === 0 ? (
+                    <div className="h-full flex items-center justify-center text-[11px] text-zinc-500 px-3 text-center">
+                      {leftSearch.trim()
+                        ? "Không khớp model nào"
+                        : "Tất cả model đã nằm bên Selected (kéo về đây để ẩn)"}
+                    </div>
+                  ) : (
+                    availableModels.map((m) => (
+                      <div
+                        key={m.id}
+                        draggable
+                        onDragStart={(e) => {
+                          dragRef.current = { id: m.id, from: "left" };
+                          setDraggingId(m.id);
+                          e.dataTransfer.effectAllowed = "move";
+                          e.dataTransfer.setData("text/plain", m.id);
+                        }}
+                        onDragEnd={clearDragState}
+                        onDoubleClick={() => addModelAt(m.id)}
+                        className={`group flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-white/[0.06] bg-agy-surface/75 hover:bg-agy-elevated hover:border-white/[0.12] text-xs cursor-grab active:cursor-grabbing select-none ${
+                          draggingId === m.id ? "opacity-45" : ""
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <GripVertical className="w-3.5 h-3.5 text-zinc-600 group-hover:text-zinc-400 shrink-0" />
+                          <span className="truncate text-zinc-200 font-medium">{m.label}</span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-white/[0.06] text-zinc-400">
+                            {m.tier}
+                          </span>
+                          {nightDiscountActive && m.nightDiscountPercent && (
+                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-300">
+                              -{m.nightDiscountPercent}%
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => addModelAt(m.id)}
+                            title="Add to Selected"
+                            className="p-0.5 rounded text-zinc-400 hover:text-amber-300 hover:bg-amber-500/20"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              {/* Right Column: Selected Models (Ordered) */}
+              <div
+                onDragOver={(e) => {
+                  if (dragRef.current) {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = "move";
+                    setOverZone("right");
+                  }
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setOverZone((curr) => (curr === "right" ? null : curr));
+                    setDropIndicator(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const payload = dragRef.current;
+                  if (payload) {
+                    addModelAt(
+                      payload.id,
+                      dropIndicator?.targetId,
+                      dropIndicator?.position ?? "after",
+                    );
+                  }
+                  clearDragState();
+                }}
+                className={`rounded-xl border flex flex-col bg-agy-sidebar/70 transition-colors ${
+                  overZone === "right"
+                    ? "border-amber-400/50 bg-amber-950/20"
+                    : "border-white/[0.07]"
+                }`}
+              >
+                <div className="px-2.5 py-2 border-b border-white/[0.06] flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-amber-300">
+                    Selected ({selectedModels.length})
+                  </span>
+                  <span className="text-[10px] text-zinc-500">Thứ tự dropdown chat</span>
+                </div>
+
+                <div className="p-1.5 space-y-1 h-80 overflow-y-auto">
+                  {selectedModels.length === 0 ? (
+                    <div className="h-full flex items-center justify-center text-[11px] text-zinc-500 px-3 text-center border border-dashed border-white/[0.08] rounded-lg">
+                      Kéo model từ cột All bên trái thả vào đây
+                    </div>
+                  ) : (
+                    selectedModels.map((m, idx) => {
+                      const showBefore =
+                        dropIndicator?.targetId === m.id && dropIndicator.position === "before";
+                      const showAfter =
+                        dropIndicator?.targetId === m.id && dropIndicator.position === "after";
+                      return (
+                        <div
+                          key={m.id}
+                          draggable
+                          onDragStart={(e) => {
+                            dragRef.current = { id: m.id, from: "right" };
+                            setDraggingId(m.id);
+                            e.dataTransfer.effectAllowed = "move";
+                            e.dataTransfer.setData("text/plain", m.id);
+                          }}
+                          onDragOver={(e) => {
+                            if (!dragRef.current || dragRef.current.id === m.id) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const position =
+                              e.clientY - rect.top < rect.height / 2 ? "before" : "after";
+                            setOverZone("right");
+                            setDropIndicator({ targetId: m.id, position });
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const payload = dragRef.current;
+                            if (payload && payload.id !== m.id) {
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const position =
+                                e.clientY - rect.top < rect.height / 2 ? "before" : "after";
+                              addModelAt(payload.id, m.id, position);
+                            }
+                            clearDragState();
+                          }}
+                          onDragEnd={clearDragState}
+                          className={`group flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-amber-400/25 bg-agy-surface hover:border-amber-400/45 text-xs cursor-grab active:cursor-grabbing select-none ${
+                            draggingId === m.id ? "opacity-45" : ""
+                          } ${showBefore ? "border-t-2 border-t-amber-400" : ""} ${
+                            showAfter ? "border-b-2 border-b-amber-400" : ""
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <GripVertical className="w-3.5 h-3.5 text-zinc-500 group-hover:text-amber-300 shrink-0" />
+                            <span className="text-[10px] font-mono text-zinc-500 w-4 text-right shrink-0">
+                              {idx + 1}.
+                            </span>
+                            <span className="truncate text-zinc-100 font-medium">{m.label}</span>
+                          </div>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            {nightDiscountActive && m.nightDiscountPercent && (
+                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-300 mr-0.5">
+                                -{m.nightDiscountPercent}%
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => nudgeModel(m.id, -1)}
+                              title="Move up"
+                              className="p-0.5 rounded text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] disabled:opacity-25"
+                            >
+                              <ArrowUp className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === selectedModels.length - 1}
+                              onClick={() => nudgeModel(m.id, 1)}
+                              title="Move down"
+                              className="p-0.5 rounded text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] disabled:opacity-25"
+                            >
+                              <ArrowDown className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => removeModel(m.id)}
+                              title="Remove from Selected"
+                              className="p-0.5 rounded text-zinc-400 hover:text-rose-300 hover:bg-rose-500/15"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 4: RUNTIME & ADAPTERS */}
+        {activeTab === "runtime" && (
+          <div className="space-y-5">
+            <div className="p-3.5 rounded-xl bg-agy-surface/75 border border-white/[0.07] space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="flex items-center gap-2 text-zinc-300 font-medium">
+                  <Server className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Backend API Key (Server-managed)</span>
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full border ${
+                    settings?.apiKeyConfigured
+                      ? "bg-emerald-500/12 border-emerald-400/25 text-emerald-300"
+                      : "bg-rose-500/12 border-rose-400/25 text-rose-300"
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      settings?.apiKeyConfigured ? "bg-emerald-400" : "bg-rose-400"
+                    }`}
+                  />
+                  {keySourceLabel}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+                <span className="flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-zinc-400" />
+                  <span>
+                    Auth:{" "}
+                    <strong className="text-zinc-300 font-medium">
+                      {settings?.authMode === "cf-access"
+                        ? "Cloudflare Access"
+                        : "Local Studio Token"}
+                    </strong>
+                  </span>
+                </span>
+                <span className="font-mono text-[10.5px]">env: TOKEN_PLAN_API_KEY</span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-zinc-300">OpenCode Daemon URL</label>
+                <input
+                  value={openCodeUrl}
+                  onChange={(e) => setOpenCodeUrl(e.target.value)}
+                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-zinc-300">ACP Binary Command</label>
+                <input
+                  value={acpCommand}
+                  onChange={(e) => setAcpCommand(e.target.value)}
+                  placeholder="qwen / opencode / agy"
+                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-zinc-300">ACP Args</label>
+                <input
+                  value={acpArgs}
+                  onChange={(e) => setAcpArgs(e.target.value)}
+                  placeholder="--acp / acp"
+                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-zinc-200">Adapter Diagnostics</div>
+              <div className="space-y-1.5">
+                {adapters.map((a) => (
+                  <div
+                    key={a.id}
+                    className="p-3 rounded-xl bg-agy-surface/70 border border-white/[0.07] flex items-start justify-between gap-2 text-xs"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-1.5 font-medium text-zinc-200">
+                        {a.available ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                        ) : (
+                          <XCircle className="w-3.5 h-3.5 text-zinc-500" />
+                        )}
+                        <span>{a.label}</span>
+                      </div>
+                      <p className="text-[11px] text-zinc-400">
+                        Protocol: <span className="font-mono">{a.protocol}</span>
+                        {a.version ? ` · ${a.version}` : ""}
+                      </p>
+                      {!a.available && a.installHint && (
+                        <p className="text-[10.5px] font-mono text-amber-300/90">{a.installHint}</p>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Footer */}
+      <div className="px-5 py-3.5 border-t border-white/[0.06] flex items-center justify-between gap-2 bg-agy-sidebar/50 shrink-0">
+        <span className="text-[11px] text-zinc-500 truncate">
+          {activeTab === "projects" && selectedProject
+            ? `Đang chỉnh sửa cấp Project: ${selectedProject.name}`
+            : "Đang chỉnh sửa cấp Global"}
+        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3.5 py-1.5 rounded-xl bg-agy-surface border border-white/[0.08] text-xs text-zinc-300 hover:bg-agy-elevated transition-colors"
+          >
+            Close
+          </button>
+          {activeTab === "projects" ? (
+            <button
+              type="button"
+              disabled={saving || !selectedProject}
+              onClick={() => void handleSaveProject()}
+              className="px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-xs font-semibold text-zinc-950 flex items-center gap-1.5 transition-colors"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{saving ? "Saving..." : "Save Project Settings"}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={saving || emptySelection}
+              onClick={() => void handleSaveGlobal()}
+              className="px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-xs font-semibold text-zinc-950 flex items-center gap-1.5 transition-colors"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{saving ? "Saving..." : "Save Global Settings"}</span>
+            </button>
+          )}
+        </div>
+      </div>
+    </ModalShell>
+  );
+}

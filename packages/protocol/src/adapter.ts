@@ -1,0 +1,75 @@
+import type { AdapterId, PermissionMode, StudioEvent } from "./events.js";
+
+export interface AdapterStatus {
+  id: AdapterId;
+  label: string;
+  description: string;
+  protocol: string;
+  supportsResume?: boolean;
+  available: boolean;
+  binaryPath?: string;
+  version?: string;
+  reason?: string;
+  installHint?: string;
+}
+
+export interface AttachedContext {
+  path: string;
+  name?: string;
+  mimeType?: string;
+  size?: number;
+  kind?: "workspace" | "upload";
+  previewUrl?: string;
+  selection?: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+export interface ProxyConfig {
+  anthropicBaseUrl: string;
+  openaiBaseUrl: string;
+  ephemeralToken: string;
+}
+
+export interface RunTurnInput {
+  sessionId: string;
+  turnId: string;
+  prompt: string;
+  workspaceRoot: string;
+  model: string;
+  apiKey: string;
+  permissionMode: PermissionMode;
+  systemPrompt?: string;
+  externalSessionId?: string;
+  attachedContext?: AttachedContext[];
+  proxyConfig?: ProxyConfig;
+}
+
+export interface AdapterTurnDiagnostics {
+  exitCode?: number | null;
+  eventCounts?: Record<string, number>;
+  unknownEvents?: string[];
+  nonJsonLineCount?: number;
+  nonJsonSamples?: string[];
+  stderrPreview?: string;
+}
+
+export interface RunTurnResult {
+  externalSessionId?: string;
+  aborted?: boolean;
+  diagnostics?: AdapterTurnDiagnostics;
+}
+
+export interface AgentEngine {
+  readonly id: AdapterId;
+  readonly label: string;
+  readonly description: string;
+  readonly protocol: string;
+  readonly supportsResume: boolean;
+  checkAvailability(): Promise<AdapterStatus>;
+  runTurn(
+    input: RunTurnInput,
+    emit: (event: StudioEvent) => void,
+    signal: AbortSignal,
+  ): Promise<RunTurnResult>;
+}

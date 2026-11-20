@@ -1,0 +1,187 @@
+import { z } from "zod";
+import { AdapterIdSchema, PermissionModeSchema, type UsageMetrics } from "./events.js";
+import type { AttachedContext } from "./adapter.js";
+
+export const SessionKindSchema = z.enum(["project", "conversation"]);
+export type SessionKind = z.infer<typeof SessionKindSchema>;
+
+export const TurnStatusSchema = z.enum([
+  "queued",
+  "running",
+  "completed",
+  "aborted",
+  "error",
+]);
+export type TurnStatus = z.infer<typeof TurnStatusSchema>;
+
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  path: string;
+  exists: boolean;
+  pinned: boolean;
+  defaultModel: string | null;
+  systemPrompt: string | null;
+  createdAt: number;
+  updatedAt: number;
+  sessionCount: number;
+  activeCount: number;
+  isGitRepo: boolean;
+  gitBranch?: string;
+}
+
+export interface StoredToolTrace {
+  id: string;
+  name: string;
+  input: unknown;
+  output?: string;
+  isError?: boolean;
+}
+
+export interface StoredPermissionEvent {
+  requestId: string;
+  toolName: string;
+  summary: string;
+  decision: "pending" | "auto_allowed" | "auto_denied";
+}
+
+export type StoredTurnBlock =
+  | { id: string; type: "thinking"; text: string }
+  | { id: string; type: "text"; text: string }
+  | { id: string; type: "tool"; toolCallId: string };
+
+export function appendTurnBlockDelta(
+  blocks: StoredTurnBlock[],
+  kind: "thinking" | "text",
+  delta: string,
+  blockId?: string,
+): { blocks: StoredTurnBlock[]; startedNewBlock: boolean } {
+  if (!delta) return { blocks, startedNewBlock: false };
+  const last = blocks[blocks.length - 1];
+  if (last && last.type === kind && (!blockId || last.id === blockId)) {
+    const next = blocks.slice(0, -1);
+    next.push({ ...last, text: last.text + delta });
+    return { blocks: next, startedNewBlock: false };
+  }
+  const id = blockId ?? `${kind}-${blocks.length + 1}`;
+  return {
+    blocks: [...blocks, { id, type: kind, text: delta }],
+    startedNewBlock: true,
+  };
+}
+
+export function appendTurnToolBlock(
+  blocks: StoredTurnBlock[],
+  toolCallId: string,
+): StoredTurnBlock[] {
+  if (blocks.some((b) => b.type === "tool" && b.toolCallId === toolCallId)) {
+    return blocks;
+  }
+  return [...blocks, { id: `tool:${toolCallId}`, type: "tool", toolCallId }];
+}
+
+export interface StoredTurn {
+  id: string;
+  sessionId: string;
+  seq: number;
+  prompt: string;
+  attachedContext?: AttachedContext[];
+  adapterId: z.infer<typeof AdapterIdSchema>;
+  model: string;
+  permissionMode: z.infer<typeof PermissionModeSchema>;
+  thinking: string;
+  text: string;
+  tools: StoredToolTrace[];
+  blocks?: StoredTurnBlock[];
+  permissions: StoredPermissionEvent[];
+  statusNote?: string;
+  usage?: UsageMetrics;
+  error?: string;
+  status: TurnStatus;
+  startedAt: number;
+  finishedAt?: number;
+  durationMs?: number;
+  liveEventSeq?: number;
+}
+
+export interface SessionSummary {
+  id: string;
+  kind: SessionKind;
+  projectId: string | null;
+  projectName?: string;
+  workDir: string;
+  workDirExists: boolean;
+  isScratch: boolean;
+  title: string;
+  adapterId: z.infer<typeof AdapterIdSchema>;
+  model: string;
+  permissionMode: z.infer<typeof PermissionModeSchema>;
+  externalSessionId?: string;
+  pinned: boolean;
+  archived: boolean;
+  createdAt: number;
+  updatedAt: number;
+  lastMessageAt: number;
+  turnCount: number;
+  activeStatus?: "queued" | "running";
+  activeTurnId?: string;
+}
+
+export interface SessionDetail extends SessionSummary {
+  turns: StoredTurn[];
+}
+
+export interface ActiveSessionRuntimeSummary {
+  sessionId: string;
+  turnId: string;
+  workDir: string;
+  permissionMode: z.infer<typeof PermissionModeSchema>;
+  status: "queued" | "running";
+}
+
+export interface BrowseDirEntry {
+  name: string;
+  path: string;
+  isGitRepo: boolean;
+}
+
+export interface BrowseDirResponse {
+  currentPath: string;
+  parentPath: string | null;
+  homePath: string;
+  entries: BrowseDirEntry[];
+  truncated: boolean;
+}
+
+export const CreateProjectSchema = z.object({
+  path: z.string().min(1),
+  name: z.string().trim().min(1).max(120).optional(),
+});
+
+export const UpdateProjectSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  pinned: z.boolean().optional(),
+  defaultModel: z.string().trim().min(1).max(120).nullable().optional(),
+  systemPrompt: z.string().max(32_000).nullable().optional(),
+});
+
+export const CreateSessionSchema = z.object({
+  kind: SessionKindSchema.default("conversation"),
+  projectId: z.string().min(1).optional(),
+  workDir: z.string().min(1).optional(),
+  title: z.string().trim().min(1).max(160).optional(),
+  adapterId: AdapterIdSchema.default("codex"),
+  model: z.string().min(1).optional(),
+  permissionMode: PermissionModeSchema.default("acceptEdits"),
+});
+
+export const UpdateSessionSchema = z.object({
+  title: z.string().trim().min(1).max(160).optional(),
+  pinned: z.boolean().optional(),
+  archived: z.boolean().optional(),
+  adapterId: AdapterIdSchema.optional(),
+  model: z.string().min(1).optional(),
+  permissionMode: PermissionModeSchema.optional(),
+  workDir: z.string().min(1).optional(),
+  projectId: z.string().min(1).nullable().optional(),
+});
