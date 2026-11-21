@@ -83,7 +83,10 @@ function ensureCodexHomeConfig(activeModel?: string): string {
   const catalog = {
     models: catalogModels.map((m, idx) => {
       const contextWindow = m.contextWindow ?? getModelContextWindow(m.id);
-      const effectivePercent = contextWindow >= 500_000 ? 25 : 80;
+      // 90% usable for every model: keep 10% headroom for output + overhead.
+      // (Was 25% for >=500k windows, which nerfed 1M models to 250k and
+      // triggered auto-compaction far below their real context window.)
+      const effectivePercent = 90;
       return {
         slug: m.id,
         display_name: m.id,
