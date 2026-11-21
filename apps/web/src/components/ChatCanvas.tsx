@@ -5,6 +5,7 @@ import {
   type AdapterStatus,
   type AttachedContext,
   type PermissionMode,
+  type FileNode,
   type ProjectRecord,
   type QueuedMessage,
   type SessionContextStats,
@@ -59,7 +60,7 @@ import {
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useSmoothStream } from "../hooks/useSmoothStream";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../hooks/useStudioSessions";
-import { buildApiAssetUrl } from "../lib/api";
+import { api, buildApiAssetUrl } from "../lib/api";
 import { MarkdownView } from "./MarkdownView";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
@@ -301,11 +302,13 @@ const SmoothTextBlock = memo(function SmoothTextBlock({
   text,
   active,
   onStreamProgress,
+  onOpenFileRef,
 }: {
   blockKey: string;
   text: string;
   active: boolean;
   onStreamProgress?: () => void;
+  onOpenFileRef?: (ref: string) => void;
 }) {
   const { text: smoothText, isStreamingVisual } = useSmoothStream(text, active, blockKey);
 
@@ -316,7 +319,7 @@ const SmoothTextBlock = memo(function SmoothTextBlock({
   }, [smoothText.length, isStreamingVisual, onStreamProgress]);
 
   if (!smoothText) return null;
-  return <MarkdownView content={smoothText} streaming={isStreamingVisual} />;
+  return <MarkdownView content={smoothText} streaming={isStreamingVisual} onOpenFile={onOpenFileRef} />;
 });
 
 const ThinkingBlockView = memo(function ThinkingBlockView({
@@ -380,6 +383,7 @@ const TurnItem = memo(function TurnItem({
   workDir,
   llmCount,
   onOpenFile,
+  onOpenFileRef,
   onInspectTurn,
   onStreamProgress,
   onNotify,
@@ -390,6 +394,7 @@ const TurnItem = memo(function TurnItem({
   workDir: string;
   llmCount?: number;
   onOpenFile: (relPath: string) => void;
+  onOpenFileRef?: (ref: string) => void;
   onInspectTurn: (turnId: string) => void;
   onStreamProgress?: () => void;
   onNotify: NotifyFn;
@@ -521,6 +526,7 @@ const TurnItem = memo(function TurnItem({
                 text={seg.text}
                 active={isLive && isLastSegment}
                 onStreamProgress={onStreamProgress}
+                onOpenFileRef={onOpenFileRef}
               />
             );
           }
@@ -1700,6 +1706,54 @@ export function ChatCanvas({
     setRevertTarget(turn);
   }, []);
 
+  // Clickable file badges in markdown: paths open directly, bare names resolve via workspace tree
+  const handleOpenFileRef = useCallback(
+    async (ref: string) => {
+      const sessionId = session?.id;
+      const workDir = session?.workDir;
+      if (!sessionId || !workDir) return;
+      let rel = ref.replace(/^\.\//, "");
+      const root = workDir.endsWith("/") ? workDir : `${workDir}/`;
+      if (rel.startsWith(root)) rel = rel.slice(root.length);
+      if (rel.includes("/")) {
+        if (rel.startsWith("/")) {
+          onNotify(`File nằm ngoài workspace: ${ref}`, "info");
+          return;
+        }
+        onOpenFileInDrawer(rel);
+        return;
+      }
+      try {
+        const res = await api.tree(sessionId);
+        const files: string[] = [];
+        const walk = (nodes: FileNode[]) => {
+          for (const n of nodes) {
+            if (n.type === "file") files.push(n.path);
+            if (n.children) walk(n.children);
+          }
+        };
+        walk(res.tree);
+        const lower = rel.toLowerCase();
+        const stem = lower.replace(/\.[^.]+$/, "");
+        const baseOf = (p: string) => (p.split("/").pop() ?? "").toLowerCase();
+        const exact = files.filter((p) => baseOf(p) === lower);
+        const byStem = files.filter((p) => baseOf(p).replace(/\.[^.]+$/, "") === stem);
+        const candidates = (exact.length > 0 ? exact : byStem).sort(
+          (a, b) => a.length - b.length || a.localeCompare(b),
+        );
+        const pick = candidates[0];
+        if (pick) {
+          onOpenFileInDrawer(pick);
+        } else {
+          onNotify(`Không tìm thấy file khớp "${ref}" trong workspace`, "info");
+        }
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "Failed to resolve file", "error");
+      }
+    },
+    [session?.id, session?.workDir, onOpenFileInDrawer, onNotify],
+  );
+
   useEffect(() => {
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
@@ -2271,6 +2325,7 @@ export function ChatCanvas({
                 workDir={session.workDir}
                 llmCount={turnLlmCounts[turn.id]}
                 onOpenFile={onOpenFileInDrawer}
+                onOpenFileRef={session ? handleOpenFileRef : undefined}
                 onInspectTurn={onInspectTurn}
                 onStreamProgress={scrollToBottomIfNear}
                 onNotify={onNotify}

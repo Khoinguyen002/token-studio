@@ -5,6 +5,7 @@ import { Button } from "./ui/Button";
 interface MarkdownViewProps {
   content: string;
   streaming?: boolean;
+  onOpenFile?: (ref: string) => void;
 }
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
@@ -57,7 +58,34 @@ function renderPlainSegment(text: string, fadeKeyPrefix?: string): ReactNode {
   ));
 }
 
-function renderInline(text: string, fadeKeyPrefix?: string): ReactNode[] {
+const FILE_EXT_RE =
+  /\.(tsx?|jsx?|mjs|cjs|css|scss|less|json|jsonc|md|markdown|mdx|html?|sql|sh|bash|zsh|py|rb|rs|go|java|kt|swift|c|h|cpp|hpp|cs|php|yml|yaml|toml|ini|cfg|conf|env|txt|xml|svg|png|jpe?g|gif|webp|ico|db|sqlite3?|lock|log|csv|tsv|proto|graphql|vue|svelte|astro)$/i;
+const SPECIAL_FILE_RE = /^(Dockerfile|Makefile|LICENSE)$/;
+const DOTFILE_RE = /^\.[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const PASCAL_RE = /^[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*$/;
+
+/** Detect inline code that looks like a workspace file reference (path, filename, component name). */
+function fileRefFromCode(raw: string): string | null {
+  const t = raw.trim();
+  if (!t || t.length > 200 || /\s/.test(t)) return null;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t)) return null; // URLs are not files
+  if (t.includes("..")) return null;
+  const ref = t.replace(/^\.\//, "");
+  const base = ref.split("/").pop() ?? "";
+  const looksLikeFile =
+    FILE_EXT_RE.test(base) || SPECIAL_FILE_RE.test(base) || DOTFILE_RE.test(base);
+  if (ref.includes("/")) return looksLikeFile ? ref : null;
+  if (looksLikeFile) return ref;
+  // Bare PascalCase identifier (component/class name): resolved against the tree on click
+  if (PASCAL_RE.test(ref) && ref.length >= 4) return ref;
+  return null;
+}
+
+function renderInline(
+  text: string,
+  fadeKeyPrefix?: string,
+  onOpenFile?: (ref: string) => void,
+): ReactNode[] {
   const tokens: ReactNode[] = [];
   const regex = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
   let lastIndex = 0;
@@ -82,13 +110,25 @@ function renderInline(text: string, fadeKeyPrefix?: string): ReactNode[] {
     const tokenIdx = key++;
     const fadeCls = fadeKeyPrefix ? " agy-ink-in" : "";
     if (raw.startsWith("`")) {
+      const inner = raw.slice(1, -1);
+      const fileRef = onOpenFile ? fileRefFromCode(inner) : null;
+      const chipCls = `px-1.5 py-[0.5px] rounded-md bg-white/[0.045] border border-amber-200/[0.12] text-amber-100/85 font-mono text-[12px] md:text-[12.5px] [overflow-wrap:anywhere]${fadeCls}`;
       tokens.push(
-        <code
-          key={`c-${tokenIdx}`}
-          className={`px-1.5 py-[0.5px] rounded-md bg-white/[0.045] border border-amber-200/[0.12] text-amber-100/85 font-mono text-[12px] md:text-[12.5px] [overflow-wrap:anywhere]${fadeCls}`}
-        >
-          {raw.slice(1, -1)}
-        </code>,
+        fileRef && onOpenFile ? (
+          <button
+            type="button"
+            key={`c-${tokenIdx}`}
+            onClick={() => onOpenFile(fileRef)}
+            title={`Mở ${fileRef} trong Workspace Editor`}
+            className={`${chipCls} inline text-left align-baseline cursor-pointer underline decoration-dotted decoration-amber-200/30 underline-offset-2 transition-colors hover:bg-amber-200/[0.10] hover:border-amber-200/35 hover:text-amber-50`}
+          >
+            {inner}
+          </button>
+        ) : (
+          <code key={`c-${tokenIdx}`} className={chipCls}>
+            {inner}
+          </code>
+        ),
       );
     } else if (raw.startsWith("**")) {
       tokens.push(
@@ -96,6 +136,7 @@ function renderInline(text: string, fadeKeyPrefix?: string): ReactNode[] {
           {renderInline(
             raw.slice(2, -2),
             fadeKeyPrefix ? `${fadeKeyPrefix}-b${tokenIdx}` : undefined,
+            onOpenFile,
           )}
         </strong>,
       );
@@ -105,6 +146,7 @@ function renderInline(text: string, fadeKeyPrefix?: string): ReactNode[] {
           {renderInline(
             raw.slice(1, -1),
             fadeKeyPrefix ? `${fadeKeyPrefix}-e${tokenIdx}` : undefined,
+            onOpenFile,
           )}
         </em>,
       );
@@ -255,6 +297,7 @@ function renderTextBlocks(
   text: string,
   blockKeyPrefix: string,
   fadeTail: boolean,
+  onOpenFile?: (ref: string) => void,
 ): ReactNode[] {
   const blocks = parseTextBlocks(text);
   const fadeStartIdx = fadeTail ? Math.max(0, blocks.length - 2) : blocks.length;
@@ -278,7 +321,7 @@ function renderTextBlocks(
               <tr className="border-b border-white/[0.08] bg-white/[0.03]">
                 {block.headers.map((h, idx) => (
                   <th key={idx} className="px-2.5 py-1.5 font-semibold text-zinc-200 whitespace-nowrap">
-                    {renderInline(h)}
+                    {renderInline(h, undefined, onOpenFile)}
                   </th>
                 ))}
               </tr>
@@ -293,6 +336,7 @@ function renderTextBlocks(
                         fadePrefix && rIdx === block.rows.length - 1
                           ? `${fadePrefix}-r${rIdx}c${cIdx}`
                           : undefined,
+                        onOpenFile,
                       )}
                     </td>
                   ))}
@@ -313,7 +357,7 @@ function renderTextBlocks(
             : "text-[13.5px] md:text-[14px] font-semibold text-zinc-200 mt-2 mb-1";
       return (
         <div key={key} className={cls}>
-          {renderInline(block.text, fadePrefix)}
+          {renderInline(block.text, fadePrefix, onOpenFile)}
         </div>
       );
     }
@@ -331,6 +375,7 @@ function renderTextBlocks(
               {renderInline(
                 item,
                 fadePrefix && idx >= lastItemIdx - 1 ? `${fadePrefix}-li${idx}` : undefined,
+                onOpenFile,
               )}
             </li>
           ))}
@@ -344,14 +389,14 @@ function renderTextBlocks(
           key={key}
           className="my-1.5 pl-3 py-0.5 border-l-2 border-amber-200/35 text-zinc-200/95 bg-amber-200/[0.025] rounded-r-lg leading-[1.55]"
         >
-          {renderInline(block.text, fadePrefix)}
+          {renderInline(block.text, fadePrefix, onOpenFile)}
         </blockquote>
       );
     }
 
     return (
       <p key={key} className="my-1.5 whitespace-pre-wrap leading-[1.56]">
-        {renderInline(block.text, fadePrefix)}
+        {renderInline(block.text, fadePrefix, onOpenFile)}
       </p>
     );
   });
@@ -360,6 +405,7 @@ function renderTextBlocks(
 export const MarkdownView = memo(function MarkdownView({
   content,
   streaming = false,
+  onOpenFile,
 }: MarkdownViewProps) {
   if (!content) return null;
 
@@ -372,7 +418,7 @@ export const MarkdownView = memo(function MarkdownView({
   while ((match = fenceRegex.exec(content)) !== null) {
     if (match.index > lastIndex) {
       segments.push(
-        ...renderTextBlocks(content.slice(lastIndex, match.index), `seg-${segIdx++}`, false),
+        ...renderTextBlocks(content.slice(lastIndex, match.index), `seg-${segIdx++}`, false, onOpenFile),
       );
     }
     segments.push(
@@ -387,7 +433,7 @@ export const MarkdownView = memo(function MarkdownView({
     const unclosedFence = /^([\s\S]*?)```([a-zA-Z0-9_-]*)\n([\s\S]*)$/.exec(tail);
     if (unclosedFence) {
       if (unclosedFence[1]) {
-        segments.push(...renderTextBlocks(unclosedFence[1], `seg-${segIdx++}`, false));
+        segments.push(...renderTextBlocks(unclosedFence[1], `seg-${segIdx++}`, false, onOpenFile));
       }
       segments.push(
         <CodeBlock
@@ -397,7 +443,7 @@ export const MarkdownView = memo(function MarkdownView({
         />,
       );
     } else {
-      segments.push(...renderTextBlocks(tail, `seg-${segIdx++}`, streaming));
+      segments.push(...renderTextBlocks(tail, `seg-${segIdx++}`, streaming, onOpenFile));
     }
   }
 
