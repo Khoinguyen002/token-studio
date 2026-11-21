@@ -28,12 +28,14 @@ import {
   FileText,
   Folder,
   FolderGit2,
+  Gauge,
   GitBranch,
   Globe,
   Loader2,
   Lock,
   MessageSquare,
   Minimize2,
+  MoreVertical,
   PanelLeft,
   PanelRight,
   Paperclip,
@@ -1580,6 +1582,8 @@ export function ChatCanvas({
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  const headerMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -1587,6 +1591,29 @@ export function ChatCanvas({
     }, 60_000);
     return () => window.clearInterval(timer);
   }, []);
+
+  // Close header kebab on outside click / Escape / session switch
+  useEffect(() => {
+    if (!headerMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (headerMenuRef.current && !headerMenuRef.current.contains(e.target as Node)) {
+        setHeaderMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setHeaderMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [headerMenuOpen]);
+
+  useEffect(() => {
+    setHeaderMenuOpen(false);
+  }, [session?.id]);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
@@ -1896,47 +1923,75 @@ export function ChatCanvas({
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {!isDraftSession && session.turns.length > 0 && (
-              <>
-                <button
-                  type="button"
-                  onClick={onOpenSessionLogs}
-                  title={`Context hiện tại ~${currentContextTokens.toLocaleString()} / ${modelContextWindow.toLocaleString()} tokens${hitRate !== null ? ` • Cache hit ${hitRate}%` : ""}`}
+              <div ref={headerMenuRef} className="relative">
+                <Button
+                  variant="bare"
+                  size="md"
+                  onClick={() => setHeaderMenuOpen((v) => !v)}
+                  title="Context & Compact"
+                  aria-label="Context and compact menu"
+                  aria-expanded={headerMenuOpen}
                   className={cn(
-                    "inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-1 rounded-lg border transition-colors hover:bg-white/[0.05]",
-                    contextToneCls,
+                    "border border-white/[0.08] bg-transparent text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 sm:px-2.5",
+                    headerMenuOpen && "bg-white/[0.09] text-zinc-100",
                   )}
                 >
-                  <span>
-                    {formatCompactTokens(currentContextTokens)} / {formatCompactTokens(modelContextWindow)}
-                  </span>
-                  {hitRate !== null && (
-                    <>
-                      <span className="hidden xs:inline text-zinc-600">•</span>
-                      <span className={cn("hidden xs:inline", hitToneCls)}>
-                        Cache {Math.round(hitRate)}%
-                      </span>
-                    </>
-                  )}
-                </button>
+                  <MoreVertical className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                </Button>
 
-                {onCompactSession && (
-                  <Button
-                    variant="bare"
-                    size="md"
-                    disabled={isRunning || isSubmitting || isCompacting}
-                    onClick={() => void onCompactSession()}
-                    title="Nén lịch sử phiên này bằng model Flash (vẫn lưu bản gốc vào archive)"
-                    className="gap-1.5 border border-white/[0.08] bg-transparent text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 sm:px-2.5"
-                  >
-                    {isCompacting ? (
-                      <Loader2 className="w-4 h-4 sm:w-3.5 sm:h-3.5 animate-spin text-amber-300" />
-                    ) : (
-                      <Minimize2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                {headerMenuOpen && (
+                  <div className="agy-pop-in absolute right-0 top-full mt-1.5 w-64 max-w-[calc(100vw-1.5rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        onOpenSessionLogs?.();
+                      }}
+                      className="w-full px-2.5 py-2 rounded-lg text-left flex items-start gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
+                    >
+                      <Gauge className="w-3.5 h-3.5 mt-0.5 shrink-0 text-zinc-400" />
+                      <div className="flex-1 min-w-0">
+                        <div className="text-xs font-medium leading-tight">Context</div>
+                        <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+                          <span className={cn("text-[10px] font-mono px-1.5 py-px rounded border", contextToneCls)}>
+                            {formatCompactTokens(currentContextTokens)} / {formatCompactTokens(modelContextWindow)}
+                          </span>
+                          {hitRate !== null && (
+                            <span className={cn("text-[10px] font-mono", hitToneCls)}>
+                              Cache {Math.round(hitRate)}%
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">Mở Log Inspector xem chi tiết</div>
+                      </div>
+                    </button>
+
+                    {onCompactSession && (
+                      <button
+                        type="button"
+                        disabled={isRunning || isSubmitting || isCompacting}
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          void onCompactSession();
+                        }}
+                        className="w-full px-2.5 py-2 rounded-lg text-left flex items-start gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors disabled:opacity-45 disabled:pointer-events-none"
+                      >
+                        {isCompacting ? (
+                          <Loader2 className="w-3.5 h-3.5 mt-0.5 shrink-0 animate-spin text-amber-300" />
+                        ) : (
+                          <Minimize2 className="w-3.5 h-3.5 mt-0.5 shrink-0 text-zinc-400" />
+                        )}
+                        <div className="flex-1 min-w-0">
+                          <div className="text-xs font-medium leading-tight">Compact</div>
+                          <div className="text-[10px] text-zinc-500 mt-0.5 leading-snug">
+                            Nén lịch sử phiên bằng model Flash (bản gốc lưu vào archive)
+                          </div>
+                        </div>
+                      </button>
                     )}
-                    <span className="hidden md:inline">Compact</span>
-                  </Button>
+                  </div>
                 )}
-              </>
+              </div>
             )}
 
             <Button

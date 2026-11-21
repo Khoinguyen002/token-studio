@@ -604,23 +604,12 @@ export function StudioSidebar({
             />
             {concurrency.active}/{concurrency.max}
           </span>
-          {onCloseMobile && (
-            <Button
-              size="icon-md"
-              onClick={onCloseMobile}
-              title="Close Sidebar"
-              aria-label="Close Sidebar"
-              className="md:hidden"
-            >
-              <X className="w-4.5 h-4.5" />
-            </Button>
-          )}
           <Button
             size="icon-md"
-            onClick={onToggleCollapsed}
-            title="Collapse Sidebar"
-            aria-label="Collapse Sidebar"
-            className="hidden md:inline-flex text-zinc-500 hover:text-zinc-200"
+            onClick={() => (isMobile && onCloseMobile ? onCloseMobile() : onToggleCollapsed())}
+            title={isMobile ? "Close Sidebar" : "Collapse Sidebar"}
+            aria-label={isMobile ? "Close Sidebar" : "Collapse Sidebar"}
+            className="text-zinc-500 hover:text-zinc-200"
           >
             <PanelLeftClose className="w-4 h-4" />
           </Button>
