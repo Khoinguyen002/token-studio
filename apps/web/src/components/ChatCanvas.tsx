@@ -31,6 +31,8 @@ import {
   Gauge,
   GitBranch,
   Globe,
+  Hash,
+  Image as ImageIcon,
   ListPlus,
   Loader2,
   Lock,
@@ -419,7 +421,20 @@ const TurnItem = memo(function TurnItem({
   return (
     <div className="space-y-3">
       {/* User Prompt — AGY Studio quiet elevated neutral bubble */}
-      <div className="flex justify-end">
+      <div className="group/prompt flex justify-end items-center gap-1.5">
+        {!isLive && onRevertTurn && !turn.id.startsWith("opt-") && (
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            disabled={revertDisabled}
+            onClick={() => onRevertTurn(turn)}
+            title="Revert to here — xoá tin này và các turn sau, đưa prompt + file đính kèm về ô nhập"
+            aria-label="Revert to here"
+            className="shrink-0 text-zinc-600 hover:text-amber-300 transition-opacity opacity-100 sm:opacity-0 sm:group-hover/prompt:opacity-100 disabled:opacity-30"
+          >
+            <Undo2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+          </Button>
+        )}
         <div className="max-w-[92%] sm:max-w-[82%] rounded-[18px] rounded-br-md bg-agy-surface border border-white/[0.075] px-3.5 py-2 text-[13.5px] md:text-[14px] text-zinc-100 space-y-2 shadow-[0_2px_12px_rgba(0,0,0,0.18)]">
           {uploadedImages.length > 0 && (
             <div className="flex flex-wrap gap-2">
@@ -697,20 +712,6 @@ const TurnItem = memo(function TurnItem({
             </Button>
           )}
 
-          {!isLive && onRevertTurn && !turn.id.startsWith("opt-") && (
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={revertDisabled}
-              onClick={() => onRevertTurn(turn)}
-              title="Revert to here — xoá turn này và các turn sau, đưa prompt + file đính kèm về ô nhập"
-              aria-label="Revert to here"
-              className="-ml-1 gap-1 text-zinc-500 hover:text-amber-300 disabled:opacity-40"
-            >
-              <Undo2 className="w-4 h-4 sm:w-3 sm:h-3" />
-            </Button>
-          )}
-
           <span className="font-mono text-zinc-500">{turn.model}</span>
           {segments.length > 0 && turn.status === "queued" && (
             <span className="agy-shimmer-text font-medium">Queued</span>
@@ -875,11 +876,13 @@ const ChatComposer = memo(function ChatComposer({
   const [adapterId, setAdapterId] = useState<AdapterId>(session.adapterId);
   const [model, setModel] = useState<string>(session.model);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
-  const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const attachMenuRef = useRef<HTMLDivElement | null>(null);
   const projectMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
@@ -911,7 +914,9 @@ const ChatComposer = memo(function ChatComposer({
           ? projectMenuRef.current
           : openMenu === "model"
             ? modelMenuRef.current
-            : modeMenuRef.current;
+            : openMenu === "attach"
+              ? attachMenuRef.current
+              : modeMenuRef.current;
       if (target && (!activeContainer || !activeContainer.contains(target))) {
         setOpenMenu(null);
       }
@@ -1293,6 +1298,18 @@ const ChatComposer = memo(function ChatComposer({
               e.target.value = "";
             }}
           />
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const files = e.target.files ? Array.from(e.target.files) : [];
+              if (files.length > 0) onAddFiles(files);
+              e.target.value = "";
+            }}
+          />
 
           <textarea
             ref={textareaRef}
@@ -1324,16 +1341,62 @@ const ChatComposer = memo(function ChatComposer({
 
           <div className="relative px-1.5 sm:px-2.5 pb-1.5 sm:pb-2.5 pt-1.5 sm:pt-1 flex items-center justify-between gap-1.5 sm:gap-2">
             <div className="flex-1 min-w-0 flex items-center gap-1">
-              {/* Upload File Button */}
-              <Button
-                size="icon-md"
-                onClick={() => fileInputRef.current?.click()}
-                title="Upload files or images (or paste with Cmd+V)"
-                aria-label="Upload files"
-                className="shrink-0"
-              >
-                <Paperclip className="w-4 h-4" />
-              </Button>
+              {/* Attach menu: + opens separate image / file pickers */}
+              <div ref={attachMenuRef} className="relative shrink-0">
+                <Button
+                  size="icon-md"
+                  onClick={() => setOpenMenu((m) => (m === "attach" ? null : "attach"))}
+                  title="Đính kèm ảnh hoặc file (hoặc dán bằng Cmd+V)"
+                  aria-label="Attach image or file"
+                  aria-expanded={openMenu === "attach"}
+                  className={cn("shrink-0", openMenu === "attach" && "bg-white/[0.09] text-zinc-100")}
+                >
+                  <Plus
+                    className={cn(
+                      "w-4 h-4 transition-transform duration-150",
+                      openMenu === "attach" && "rotate-45",
+                    )}
+                  />
+                </Button>
+                {openMenu === "attach" && (
+                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-52 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
+                    <Button
+                      variant="bare"
+                      size="auto"
+                      fullWidth
+                      align="start"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        imageInputRef.current?.click();
+                      }}
+                      className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                    >
+                      <ImageIcon className="w-4 h-4 shrink-0 text-emerald-300" />
+                      <div className="flex-1 min-w-0 whitespace-normal">
+                        <div className="text-xs font-medium leading-tight">Upload ảnh</div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">Bộ chọn chỉ hiện ảnh</div>
+                      </div>
+                    </Button>
+                    <Button
+                      variant="bare"
+                      size="auto"
+                      fullWidth
+                      align="start"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        fileInputRef.current?.click();
+                      }}
+                      className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                    >
+                      <FileText className="w-4 h-4 shrink-0 text-amber-200/90" />
+                      <div className="flex-1 min-w-0 whitespace-normal">
+                        <div className="text-xs font-medium leading-tight">Upload file</div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">Mọi loại tệp (kể cả ảnh)</div>
+                      </div>
+                    </Button>
+                  </div>
+                )}
+              </div>
 
               {/* Custom Model Selector Popover */}
               <div ref={modelMenuRef} className="min-w-0 flex sm:relative">
@@ -2059,6 +2122,29 @@ export function ChatCanvas({
                               ? `Phiên đã nghỉ ${formatIdleDuration(idleMinutes)} — cache hết hạn, nên nén trước khi gửi tiếp (~${formatCompactTokens(currentContextTokens)} tokens)`
                               : "Nén lịch sử phiên bằng model Flash (bản gốc lưu vào archive)"}
                           </div>
+                        </div>
+                      </Button>
+                    )}
+
+                    {!isDraftSession && (
+                      <Button
+                        variant="bare"
+                        size="auto"
+                        fullWidth
+                        align="start"
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          void navigator.clipboard.writeText(session.id).then(
+                            () => onNotify(`Đã copy ID phiên: ${session.id}`, "success"),
+                            () => onNotify("Không copy được — trình duyệt chặn clipboard.", "error"),
+                          );
+                        }}
+                        className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                      >
+                        <Hash className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-zinc-400" />
+                        <div className="flex-1 min-w-0 whitespace-normal">
+                          <div className="text-xs font-medium leading-tight">Copy ID phiên</div>
+                          <div className="text-[10px] text-zinc-500 mt-0.5 font-mono truncate">{session.id}</div>
                         </div>
                       </Button>
                     )}
