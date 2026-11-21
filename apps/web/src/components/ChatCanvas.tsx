@@ -1342,7 +1342,7 @@ const ChatComposer = memo(function ChatComposer({
                 </Button>
 
                 {openMenu === "model" && (
-                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-60 max-w-[calc(100%-1rem)] sm:left-0 sm:w-60 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40">
+                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-72 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40">
                     <div className="max-h-64 overflow-y-auto space-y-px">
                       {!models.some((m) => m.id === model) && model && (
                         <Button
@@ -1434,7 +1434,7 @@ const ChatComposer = memo(function ChatComposer({
                 </Button>
 
                 {openMenu === "mode" && (
-                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-64 max-w-[calc(100%-1rem)] sm:left-0 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
+                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-80 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
                     {SANDBOX_MODES.map((item) => {
                       const Icon = item.icon;
                       const selected = item.id === normalizedMode;
