@@ -329,14 +329,14 @@ export function AuxiliaryDrawer({
       {/* Auxiliary Tabs Header */}
       <div className="shrink-0 border-b border-white/[0.06] select-none bg-agy-sidebar pt-[env(safe-area-inset-top,0px)]">
         <div className="min-h-14 sm:min-h-0 sm:h-12 px-2.5 sm:px-3 py-1.5 sm:py-0 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-black/25 border border-white/[0.05] overflow-x-auto scrollbar-none min-w-0">
+          <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-black/25 border border-white/[0.05] overflow-x-auto scrollbar-none min-w-0">
             <button
               type="button"
               onClick={() => setActiveTab("editor")}
-              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-md text-xs flex items-center gap-1.5 transition-colors ${
+              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-full text-xs flex items-center gap-1.5 transition-colors ${
                 activeTab === "editor"
                   ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
-                  : "text-zinc-400 hover:text-zinc-200"
+                  : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
               <FileCode2 className="w-3.5 h-3.5" />
@@ -346,10 +346,10 @@ export function AuxiliaryDrawer({
             <button
               type="button"
               onClick={() => setActiveTab("terminal")}
-              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-md text-xs flex items-center gap-1.5 transition-colors ${
+              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-full text-xs flex items-center gap-1.5 transition-colors ${
                 activeTab === "terminal"
                   ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
-                  : "text-zinc-400 hover:text-zinc-200"
+                  : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
               <TerminalIcon className="w-3.5 h-3.5" />
@@ -359,10 +359,10 @@ export function AuxiliaryDrawer({
             <button
               type="button"
               onClick={() => setActiveTab("changes")}
-              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-md text-xs flex items-center gap-1.5 transition-colors ${
+              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-full text-xs flex items-center gap-1.5 transition-colors ${
                 activeTab === "changes"
                   ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
-                  : "text-zinc-400 hover:text-zinc-200"
+                  : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
               <GitBranch className="w-3.5 h-3.5" />
@@ -377,10 +377,10 @@ export function AuxiliaryDrawer({
             <button
               type="button"
               onClick={() => setActiveTab("history")}
-              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-md text-xs flex items-center gap-1.5 transition-colors ${
+              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-full text-xs flex items-center gap-1.5 transition-colors ${
                 activeTab === "history"
                   ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
-                  : "text-zinc-400 hover:text-zinc-200"
+                  : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
               <GitGraph className="w-3.5 h-3.5" />
