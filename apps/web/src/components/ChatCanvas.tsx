@@ -16,7 +16,6 @@ import {
 import {
   Activity,
   AlertCircle,
-  AlertTriangle,
   ArrowUp,
   Check,
   ChevronDown,
@@ -758,9 +757,6 @@ interface ChatComposerProps {
   isRunning: boolean;
   isSubmitting: boolean;
   isCompacting: boolean;
-  isColdResumeRisk: boolean;
-  idleMinutes: number;
-  currentContextTokens: number;
   sameWorkDirWriteConflict: boolean;
   draft: string;
   attachedContext: AttachedContext[];
@@ -779,7 +775,6 @@ interface ChatComposerProps {
     prompt: string,
     opts: { adapterId: AdapterId; model: string; permissionMode: PermissionMode },
   ) => void;
-  onCompactSession?: () => Promise<boolean>;
   onAbort: () => void;
   onOpenAddProject: () => void;
   onOpenSettings: () => void;
@@ -826,9 +821,6 @@ const ChatComposer = memo(function ChatComposer({
   isRunning,
   isSubmitting,
   isCompacting,
-  isColdResumeRisk,
-  idleMinutes,
-  currentContextTokens,
   sameWorkDirWriteConflict,
   draft,
   attachedContext = [],
@@ -839,7 +831,6 @@ const ChatComposer = memo(function ChatComposer({
   onRemovePendingFile,
   onUpdatePrefs,
   onSend,
-  onCompactSession,
   onAbort,
   onOpenAddProject,
   onOpenSettings,
@@ -850,8 +841,6 @@ const ChatComposer = memo(function ChatComposer({
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
   const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | null>(null);
   const [dragActive, setDragActive] = useState(false);
-  const [dismissedColdKey, setDismissedColdKey] = useState<string | null>(null);
-  const [showSummaryPreview, setShowSummaryPreview] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -978,99 +967,10 @@ const ChatComposer = memo(function ChatComposer({
     !isCompacting;
 
   const canSwitchProject = session.turnCount === 0 && !isRunning;
-  const coldKey = `${session.id}:${session.lastMessageAt}`;
-  const showColdBanner = isColdResumeRisk && dismissedColdKey !== coldKey;
-  const hasDraftToSend = draft.trim().length > 0 || pendingFiles.length > 0;
-
-  useEffect(() => {
-    setShowSummaryPreview(false);
-  }, [session.id, session.compactedAt]);
-
-  const handleCompactClick = async () => {
-    if (!onCompactSession || isRunning || isSubmitting || isCompacting) return;
-    const promptToSend = draft.trim();
-    const hadPending = pendingFiles.length > 0;
-    const ok = await onCompactSession();
-    if (ok && (promptToSend || hadPending)) {
-      onSend(promptToSend, { adapterId, model, permissionMode });
-    }
-  };
 
   return (
     <div className="px-2 sm:px-4 pb-[max(0.375rem,env(safe-area-inset-bottom,0px))] sm:pb-4 pt-1 sm:pt-2 shrink-0 bg-gradient-to-t from-agy-canvas via-agy-canvas/95 to-transparent">
       <div className="max-w-3xl mx-auto">
-        {showColdBanner && (
-          <div className="mb-2 px-3 py-2 rounded-xl border border-amber-400/30 bg-amber-500/[0.08] flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 text-amber-200/95 min-w-0">
-              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="leading-snug">
-                Phiên đã nghỉ <span className="font-semibold">{formatIdleDuration(idleMinutes)}</span> — prompt cache (~60 phút) đã hết hạn. Gửi tiếp sẽ tính full giá ~
-                <span className="font-mono font-semibold">{formatCompactTokens(currentContextTokens)}</span> input tokens.
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0 ml-auto">
-              {onCompactSession && (
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={isCompacting || isRunning || isSubmitting}
-                  onClick={() => void handleCompactClick()}
-                >
-                  {isCompacting ? (
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                  ) : (
-                    <Minimize2 className="w-3 h-3" />
-                  )}
-                  <span>{hasDraftToSend ? "Nén & Gửi" : "Nén gọn (Flash)"}</span>
-                </Button>
-              )}
-              <Button
-                variant="bare"
-                size="icon-sm"
-                onClick={() => setDismissedColdKey(coldKey)}
-                title="Đóng cảnh báo"
-                aria-label="Đóng cảnh báo cold resume"
-                className="text-amber-300/70 hover:text-amber-100 hover:bg-amber-500/15"
-              >
-                <X className="w-3.5 h-3.5" />
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {session.hasCompactedSummary && (
-          <div className="mb-2 px-3 py-2 rounded-xl border border-emerald-400/25 bg-emerald-500/[0.07] text-xs space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-emerald-200/95 min-w-0">
-                <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                <span className="leading-snug">
-                  Context đã được nén
-                  {session.compactedAt
-                    ? ` (lúc ${new Date(session.compactedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`
-                    : ""}
-                  {" "}— tin nhắn tiếp theo sẽ bắt đầu thread mới gọn nhẹ (bản gốc vẫn giữ ở trên &amp; trong archive).
-                </span>
-              </div>
-              {session.compactedSummary && (
-                <Button
-                  variant="bare"
-                  size="sm"
-                  aria-expanded={showSummaryPreview}
-                  onClick={() => setShowSummaryPreview((v) => !v)}
-                  className="border border-emerald-400/25 text-emerald-200 hover:bg-emerald-500/15 shrink-0"
-                >
-                  {showSummaryPreview ? "Ẩn tóm tắt" : "Xem tóm tắt"}
-                </Button>
-              )}
-            </div>
-            {showSummaryPreview && session.compactedSummary && (
-              <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap text-[11px] font-mono text-zinc-300 bg-black/30 border border-white/[0.06] rounded-lg p-2.5 leading-relaxed">
-                {session.compactedSummary}
-              </pre>
-            )}
-          </div>
-        )}
-
         {/* AGY Studio Floating Composer — outer shell with project picker + inner composer card */}
         <div
           className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border transition-all ${
@@ -1598,6 +1498,11 @@ export function ChatCanvas({
   const [titleDraft, setTitleDraft] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  const [showSummaryPreview, setShowSummaryPreview] = useState(false);
+
+  useEffect(() => {
+    setShowSummaryPreview(false);
+  }, [session?.id, session?.compactedAt]);
   const headerMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -1949,11 +1854,15 @@ export function ChatCanvas({
                   aria-label="Context and compact menu"
                   aria-expanded={headerMenuOpen}
                   className={cn(
-                    "border border-white/[0.08] bg-transparent text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 sm:px-2.5",
+                    "relative border border-white/[0.08] bg-transparent text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 sm:px-2.5",
                     headerMenuOpen && "bg-white/[0.09] text-zinc-100",
+                    isColdResumeRisk && "border-amber-400/35 text-amber-200",
                   )}
                 >
                   <MoreVertical className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                  {isColdResumeRisk && (
+                    <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+                  )}
                 </Button>
 
                 {headerMenuOpen && (
@@ -2002,15 +1911,54 @@ export function ChatCanvas({
                         {isCompacting ? (
                           <Loader2 className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 animate-spin text-amber-300" />
                         ) : (
-                          <Minimize2 className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-zinc-400" />
+                          <Minimize2
+                            className={cn(
+                              "w-3.5 h-3.5 mt-0.5 self-start shrink-0",
+                              isColdResumeRisk ? "text-amber-300" : "text-zinc-400",
+                            )}
+                          />
                         )}
                         <div className="flex-1 min-w-0 whitespace-normal">
-                          <div className="text-xs font-medium leading-tight">Compact</div>
+                          <div className={cn("text-xs font-medium leading-tight", isColdResumeRisk && "text-amber-200")}>
+                            Compact
+                          </div>
                           <div className="text-[10px] text-zinc-500 mt-0.5 leading-snug">
-                            Nén lịch sử phiên bằng model Flash (bản gốc lưu vào archive)
+                            {isColdResumeRisk
+                              ? `Phiên đã nghỉ ${formatIdleDuration(idleMinutes)} — cache hết hạn, nên nén trước khi gửi tiếp (~${formatCompactTokens(currentContextTokens)} tokens)`
+                              : "Nén lịch sử phiên bằng model Flash (bản gốc lưu vào archive)"}
                           </div>
                         </div>
                       </Button>
+                    )}
+
+                    {session.hasCompactedSummary && session.compactedSummary && (
+                      <Button
+                        variant="bare"
+                        size="auto"
+                        fullWidth
+                        align="start"
+                        aria-expanded={showSummaryPreview}
+                        onClick={() => setShowSummaryPreview((v) => !v)}
+                        className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                      >
+                        <FileText className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-emerald-300" />
+                        <div className="flex-1 min-w-0 whitespace-normal">
+                          <div className="text-xs font-medium leading-tight">
+                            {showSummaryPreview ? "Ẩn tóm tắt đã nén" : "Xem tóm tắt đã nén"}
+                          </div>
+                          <div className="text-[10px] text-zinc-500 mt-0.5 leading-snug">
+                            Bản nén lúc{" "}
+                            {session.compactedAt
+                              ? new Date(session.compactedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                              : "—"}
+                          </div>
+                        </div>
+                      </Button>
+                    )}
+                    {showSummaryPreview && session.compactedSummary && (
+                      <pre className="mx-1 mb-1 max-h-48 overflow-y-auto whitespace-pre-wrap text-[10px] font-mono text-zinc-300 bg-black/30 border border-white/[0.06] rounded-lg p-2 leading-relaxed">
+                        {session.compactedSummary}
+                      </pre>
                     )}
                   </div>
                 )}
@@ -2119,9 +2067,6 @@ export function ChatCanvas({
         isRunning={isRunning}
         isSubmitting={isSubmitting}
         isCompacting={isCompacting}
-        isColdResumeRisk={isColdResumeRisk}
-        idleMinutes={idleMinutes}
-        currentContextTokens={currentContextTokens}
         sameWorkDirWriteConflict={sameWorkDirWriteConflict}
         draft={draft}
         attachedContext={attachedContext}
@@ -2132,7 +2077,6 @@ export function ChatCanvas({
         onRemovePendingFile={onRemovePendingFile}
         onUpdatePrefs={(p) => void onUpdateSessionPrefs(p)}
         onSend={onSendPrompt}
-        onCompactSession={onCompactSession}
         onAbort={onAbort}
         onOpenAddProject={onOpenAddProject}
         onOpenSettings={onOpenSettings}
