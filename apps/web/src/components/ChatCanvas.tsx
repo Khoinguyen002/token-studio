@@ -1302,10 +1302,10 @@ const ChatComposer = memo(function ChatComposer({
                     ? "Ask anything..."
                     : "Ask anything... (Cmd+V dán ảnh/file)"
             }
-            className="block w-full resize-none bg-transparent px-3 pt-2.5 pb-1 sm:px-4 sm:pt-3.5 sm:pb-1.5 text-[14px] md:text-[15px] text-zinc-100 placeholder:text-zinc-500 outline-none focus:outline-none leading-snug sm:leading-relaxed min-h-[34px] sm:min-h-[44px] max-h-[120px] md:max-h-[200px] overflow-y-auto"
+            className="block w-full resize-none bg-transparent px-3 pt-3.5 pb-3 sm:px-4 sm:pt-3.5 sm:pb-1.5 text-[14px] md:text-[15px] text-zinc-100 placeholder:text-zinc-500 outline-none focus:outline-none leading-snug sm:leading-relaxed min-h-[34px] sm:min-h-[44px] max-h-[120px] md:max-h-[200px] overflow-y-auto"
           />
 
-          <div className="relative px-1.5 sm:px-2.5 pb-1.5 sm:pb-2.5 pt-0.5 sm:pt-1 flex items-center justify-between gap-1.5 sm:gap-2">
+          <div className="relative px-1.5 sm:px-2.5 pb-1.5 sm:pb-2.5 pt-1.5 sm:pt-1 flex items-center justify-between gap-1.5 sm:gap-2">
             <div className="flex-1 min-w-0 flex items-center gap-1">
               {/* Upload File Button */}
               <Button
