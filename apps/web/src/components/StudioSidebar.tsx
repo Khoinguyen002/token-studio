@@ -10,7 +10,6 @@ import {
   Copy,
   FolderPlus,
   Loader2,
-  MessageSquare,
   MoreVertical,
   PanelLeftClose,
   PanelLeftOpen,
@@ -492,21 +491,17 @@ export function StudioSidebar({
               : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.045]"
         }`}
       >
-        <div className="shrink-0 flex items-center justify-center w-3.5 h-3.5">
-          {rt ? (
-            <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin" />
-          ) : unread === "error" ? (
-            <span className="w-2 h-2 rounded-full bg-rose-400" title="Finished with error" />
-          ) : unread === "completed" ? (
-            <span className="w-2 h-2 rounded-full bg-amber-400" title="Completed" />
-          ) : s.pinned ? (
-            <Pin className="w-3 h-3 text-amber-400/90" />
-          ) : (
-            <MessageSquare
-              className={`w-3.5 h-3.5 ${isActive ? "text-zinc-300" : "text-zinc-500"}`}
-            />
-          )}
-        </div>
+        {(rt || unread) && (
+          <div className="shrink-0 flex items-center justify-center w-3.5 h-3.5">
+            {rt ? (
+              <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin" />
+            ) : unread === "error" ? (
+              <span className="w-2 h-2 rounded-full bg-rose-400" title="Finished with error" />
+            ) : (
+              <span className="w-2 h-2 rounded-full bg-amber-400" title="Completed" />
+            )}
+          </div>
+        )}
 
         <div className="flex-1 min-w-0">
           <div className="text-[13px] md:text-[13.5px] truncate leading-snug">{s.title}</div>
