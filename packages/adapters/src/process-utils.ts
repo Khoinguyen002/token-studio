@@ -71,6 +71,7 @@ export function killProcessTree(child: ChildProcess, graceMs = 1500): void {
 export function formatPromptWithContext(
   prompt: string,
   attachedContext?: AttachedContext[],
+  options?: { nativeImages?: boolean },
 ): string {
   if (!attachedContext || attachedContext.length === 0) return prompt;
 
@@ -81,6 +82,9 @@ export function formatPromptWithContext(
         return `[Uploaded file: ${displayName} (saved at ${ctx.path})]\n\`\`\`\n${ctx.selection}\n\`\`\``;
       }
       const isImage = ctx.mimeType?.startsWith("image/");
+      if (isImage && options?.nativeImages) {
+        return `[Uploaded image: ${displayName} (${ctx.mimeType}) — attached natively to this message; it is already visible to you.]`;
+      }
       return `[Uploaded ${isImage ? "image" : "file"}: ${displayName} (${ctx.mimeType ?? "application/octet-stream"}) — absolute path on disk: ${ctx.path}. Inspect this file directly using your Read/file tool.]`;
     }
 

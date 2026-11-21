@@ -207,7 +207,23 @@ export class CodexAdapter implements AgentEngine {
     }
 
     const codexHome = ensureCodexHomeConfig(input.model);
-    const promptText = formatPromptWithContext(input.prompt, input.attachedContext);
+    // Attach image uploads natively via `codex exec -i <path>` so the model
+    // actually sees the pixels instead of a text path placeholder it cannot
+    // open (codex exec has no Read/file tool). Only for vision-capable models;
+    // unknown models are assumed vision-capable, matching the catalog override
+    // in ensureCodexHomeConfig.
+    const catalogModel = TOKEN_PLAN_MODELS.find((m) => m.id === input.model);
+    const modelSupportsVision = catalogModel
+      ? catalogModel.capabilities.includes("vision")
+      : true;
+    const imageAttachments = modelSupportsVision
+      ? (input.attachedContext ?? []).filter(
+          (ctx) => ctx.kind === "upload" && ctx.mimeType?.startsWith("image/"),
+        )
+      : [];
+    const promptText = formatPromptWithContext(input.prompt, input.attachedContext, {
+      nativeImages: imageAttachments.length > 0,
+    });
     const { sandbox, bypass } = mapSandboxMode(input.permissionMode);
 
     const baseUrl = input.proxyConfig
@@ -229,6 +245,9 @@ export class CodexAdapter implements AgentEngine {
     }
     if (bypass) {
       args.push("--dangerously-bypass-approvals-and-sandbox");
+    }
+    for (const img of imageAttachments) {
+      args.push("-i", img.path);
     }
 
     if (input.externalSessionId) {
