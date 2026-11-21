@@ -2197,7 +2197,7 @@ export function ChatCanvas({
               title={
                 isDraftSession
                   ? "Gửi tin nhắn đầu tiên để tạo phiên và mở Workspace"
-                  : "Toggle Workspace Drawer (Files, Editor, Terminal, Changes)"
+                  : "Toggle Workspace Drawer (Files, Editor, Terminal, Git)"
               }
               className={cn(
                 "gap-1.5 border transition-colors sm:px-2.5",

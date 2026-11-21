@@ -8,7 +8,6 @@ import {
   FileCode2,
   FolderTree,
   GitBranch,
-  GitGraph,
   Terminal as TerminalIcon,
   X,
 } from "lucide-react";
@@ -22,7 +21,7 @@ import type { NotifyFn } from "./ToastViewport";
 import { cn } from "../lib/cn";
 import { Button } from "./ui/Button";
 
-export type DrawerTab = "editor" | "terminal" | "changes" | "history";
+export type DrawerTab = "editor" | "terminal" | "git";
 
 interface AuxiliaryDrawerProps {
   sessionId: string;
@@ -366,37 +365,21 @@ export function AuxiliaryDrawer({
               variant="bare"
               size="auto"
               role="tab"
-              aria-selected={activeTab === "changes"}
-              onClick={() => setActiveTab("changes")}
+              aria-selected={activeTab === "git"}
+              onClick={() => setActiveTab("git")}
               className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
-                activeTab === "changes"
+                activeTab === "git"
                   ? "bg-agy-elevated text-zinc-100 shadow-xs"
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
               <GitBranch className="w-3.5 h-3.5" />
-              <span>Changes</span>
+              <span>Git</span>
               {gitEntries.length > 0 && (
                 <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-amber-500/20 text-amber-300">
                   {gitEntries.length}
                 </span>
               )}
-            </Button>
-
-            <Button
-              variant="bare"
-              size="auto"
-              role="tab"
-              aria-selected={activeTab === "history"}
-              onClick={() => setActiveTab("history")}
-              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
-                activeTab === "history"
-                  ? "bg-agy-elevated text-zinc-100 shadow-xs"
-                  : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
-              }`}
-            >
-              <GitGraph className="w-3.5 h-3.5" />
-              <span>History</span>
             </Button>
           </div>
 
@@ -480,53 +463,52 @@ export function AuxiliaryDrawer({
         />
       </div>
 
-      {/* Body: Git Changes */}
+      {/* Body: Git (working-tree changes + commit history merged) */}
       <div
-        className={`flex-1 min-h-0 overflow-y-auto p-3 space-y-2 ${
-          activeTab === "changes" ? "" : "hidden"
-        }`}
+        className={`flex-1 min-h-0 flex flex-col ${activeTab === "git" ? "" : "hidden"}`}
       >
-        <div className="flex items-center justify-between text-xs text-zinc-400">
-          <span className="font-mono">
-            {gitBranch ? `Branch: ${gitBranch}` : "Not a git repository"}
-          </span>
-          <Button variant="secondary" size="sm" onClick={() => void refreshWorkspace()}>
-            Refresh
-          </Button>
+        {/* Working tree changes */}
+        <div className="shrink-0 max-h-[45%] overflow-y-auto p-3 space-y-2 border-b border-white/[0.06]">
+          <div className="flex items-center justify-between text-xs text-zinc-400">
+            <span className="font-mono">
+              {gitBranch ? `Branch: ${gitBranch}` : "Not a git repository"}
+            </span>
+            <Button variant="secondary" size="sm" onClick={() => void refreshWorkspace()}>
+              Refresh
+            </Button>
+          </div>
+
+          {gitEntries.length === 0 ? (
+            <div className="py-2 text-center text-xs text-zinc-500">
+              Working tree clean (no modified files).
+            </div>
+          ) : (
+            <div className="space-y-1">
+              {gitEntries.map((entry) => (
+                <Button
+                  align="between"
+                  key={`${entry.path}-${entry.status}`}
+                  variant="bare"
+                  size="md"
+                  fullWidth
+                  onClick={() => void handleOpenFile(entry.path, true)}
+                  className="gap-2 border border-white/[0.07] bg-agy-surface/80 font-mono text-left transition-colors hover:bg-agy-elevated"
+                >
+                  <span className="truncate text-zinc-200">{entry.path}</span>
+                  <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-300 shrink-0">
+                    {entry.status}
+                  </span>
+                </Button>
+              ))}
+            </div>
+          )}
         </div>
 
-        {gitEntries.length === 0 ? (
-          <div className="py-12 text-center text-xs text-zinc-500">
-            Working tree clean (no modified files).
-          </div>
-        ) : (
-          <div className="space-y-1">
-            {gitEntries.map((entry) => (
-              <Button
-                align="between"
-                key={`${entry.path}-${entry.status}`}
-                variant="bare"
-                size="md"
-                fullWidth
-                onClick={() => void handleOpenFile(entry.path, true)}
-                className="gap-2 border border-white/[0.07] bg-agy-surface/80 font-mono text-left transition-colors hover:bg-agy-elevated"
-              >
-                <span className="truncate text-zinc-200">{entry.path}</span>
-                <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-300 shrink-0">
-                  {entry.status}
-                </span>
-              </Button>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Body: Git History (commit graph) */}
-      {activeTab === "history" && (
+        {/* Commit history (graph) */}
         <div className="flex-1 min-h-0">
           <GitGraphView sessionId={sessionId} workDir={workDir} />
         </div>
-      )}
+      </div>
     </aside>
   );
 }
