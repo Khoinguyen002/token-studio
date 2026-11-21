@@ -8,6 +8,7 @@ import {
   FileCode2,
   FolderTree,
   GitBranch,
+  GitGraph,
   Terminal as TerminalIcon,
   X,
 } from "lucide-react";
@@ -15,12 +16,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, buildWsUrl } from "../lib/api";
 import { CodeWorkspace, type OpenTab } from "./CodeWorkspace";
 import { FileExplorer } from "./FileExplorer";
+import { GitGraph as GitGraphView } from "./GitGraph";
 import { TerminalDrawer } from "./TerminalDrawer";
 import type { NotifyFn } from "./ToastViewport";
 import { cn } from "../lib/cn";
 import { Button } from "./ui/Button";
 
-export type DrawerTab = "editor" | "terminal" | "changes";
+export type DrawerTab = "editor" | "terminal" | "changes" | "history";
 
 interface AuxiliaryDrawerProps {
   sessionId: string;
@@ -371,6 +373,19 @@ export function AuxiliaryDrawer({
                 </span>
               )}
             </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("history")}
+              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-md text-xs flex items-center gap-1.5 transition-colors ${
+                activeTab === "history"
+                  ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <GitGraph className="w-3.5 h-3.5" />
+              <span>History</span>
+            </button>
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
@@ -493,6 +508,13 @@ export function AuxiliaryDrawer({
           </div>
         )}
       </div>
+
+      {/* Body: Git History (commit graph) */}
+      {activeTab === "history" && (
+        <div className="flex-1 min-h-0">
+          <GitGraphView sessionId={sessionId} workDir={workDir} />
+        </div>
+      )}
     </aside>
   );
 }

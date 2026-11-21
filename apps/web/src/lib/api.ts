@@ -7,6 +7,7 @@ import type {
   CompactSessionResult,
   FileNode,
   FileReadResult,
+  GitLogEntry,
   GitStatusEntry,
   LlmRequestDetail,
   LlmRequestSummary,
@@ -334,6 +335,10 @@ export const api = {
   gitStatus: (sessionId: string) =>
     requestJson<{ isGitRepo: boolean; branch?: string; entries: GitStatusEntry[] }>(
       `/api/workspace/git-status?sessionId=${encodeURIComponent(sessionId)}`,
+    ),
+  gitLog: (sessionId: string, limit = 60) =>
+    requestJson<{ isGitRepo: boolean; commits: GitLogEntry[] }>(
+      `/api/workspace/git-log?sessionId=${encodeURIComponent(sessionId)}&limit=${limit}`,
     ),
   gitDiff: (sessionId: string, relPath: string) =>
     requestJson<{ original: string; diff: string }>(

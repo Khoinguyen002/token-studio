@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import type { GitStatusEntry } from "@studio/protocol";
+import type { GitLogEntry, GitStatusEntry } from "@studio/protocol";
 import { resolveSafePath } from "./fs.js";
 
 const execFileAsync = promisify(execFile);
@@ -51,6 +51,43 @@ export async function getGitStatus(workspaceRoot: string): Promise<{
     branch: branchOut.trim(),
     entries,
   };
+}
+
+export async function getGitLog(
+  workspaceRoot: string,
+  limit = 60,
+): Promise<{ isGitRepo: boolean; commits: GitLogEntry[] }> {
+  const probe = await runGit(workspaceRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (probe === null) return { isGitRepo: false, commits: [] };
+
+  // --topo-order guarantees parents appear after children (lane layout relies on it).
+  // \x1f (unit separator) between fields so subjects with spaces/commas parse safely.
+  const out = await runGit(workspaceRoot, [
+    "log",
+    "--topo-order",
+    "-n",
+    String(limit),
+    "--pretty=format:%H%x1f%P%x1f%h%x1f%an%x1f%at%x1f%s%x1f%D",
+  ]);
+
+  const commits: GitLogEntry[] = [];
+  if (out) {
+    for (const line of out.split("\n")) {
+      if (!line.trim()) continue;
+      const [sha, parents, shortSha, authorName, at, subject, refs] = line.split("\x1f");
+      if (!sha) continue;
+      commits.push({
+        sha,
+        shortSha: shortSha || sha.slice(0, 7),
+        parents: parents ? parents.split(" ").filter(Boolean) : [],
+        subject: subject ?? "",
+        authorName: authorName ?? "",
+        authoredAt: Number(at) || 0,
+        refs: refs ? refs.split(",").map((r) => r.trim()).filter(Boolean) : [],
+      });
+    }
+  }
+  return { isGitRepo: true, commits };
 }
 
 export async function getGitFileOriginal(

@@ -24,6 +24,18 @@ export interface GitStatusEntry {
   staged: boolean;
 }
 
+export interface GitLogEntry {
+  sha: string;
+  shortSha: string;
+  parents: string[];
+  subject: string;
+  authorName: string;
+  /** Unix seconds */
+  authoredAt: number;
+  /** Ref decorations, e.g. "HEAD -> main", "origin/main", "tag: v1.0" */
+  refs: string[];
+}
+
 export interface FsChangedMessage {
   type: "fs_changed";
   events: Array<{

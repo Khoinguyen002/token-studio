@@ -39,7 +39,7 @@ import { maskSecretValue, type RedactContext } from "./logging/redact.js";
 import { LogStore } from "./logging/store.js";
 import { ModelCatalogService } from "./models/catalog.js";
 import { ConflictError, PathSecurityError, WorkspaceFsService } from "./workspace/fs.js";
-import { getGitFileOriginal, getGitStatus } from "./workspace/git.js";
+import { getGitFileOriginal, getGitLog, getGitStatus } from "./workspace/git.js";
 import {
   assertSafeProjectPath,
   browseDirectoriesInHome,
@@ -1049,6 +1049,23 @@ app.get("/api/workspace/git-status", async (c) => {
     const workDir = getWorkDirFromContext(c);
     const status = await getGitStatus(workDir);
     return c.json(status);
+  } catch (err) {
+    if (err instanceof AuthorizedWorkDirError) {
+      return c.json({ error: err.message }, err.status);
+    }
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+app.get("/api/workspace/git-log", async (c) => {
+  const limitRaw = Number(c.req.query("limit") ?? 60);
+  const limit = Number.isFinite(limitRaw)
+    ? Math.min(200, Math.max(1, Math.floor(limitRaw)))
+    : 60;
+  try {
+    const workDir = getWorkDirFromContext(c);
+    const result = await getGitLog(workDir, limit);
+    return c.json(result);
   } catch (err) {
     if (err instanceof AuthorizedWorkDirError) {
       return c.json({ error: err.message }, err.status);
