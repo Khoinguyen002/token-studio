@@ -1,0 +1,169 @@
+# AGENTS.md — Token Studio
+
+Contract của repo. Codex đọc file này native (project scope). Áp dụng cho **mọi** agent và người.
+Đọc hết mục 1 trước khi sửa bất cứ dòng nào.
+
+---
+
+## 0. Sự thật cốt lõi
+
+- Prod chạy tại `/home/admin/token-studio`, service `token-studio` (systemd), `127.0.0.1:4310`, phía trước là nginx + Cloudflare Access (`agent.dounus.id.vn`).
+- Node `24.20.0`, pnpm `10.6.3` (pin trong `packageManager`).
+- **Prod phải luôn chạy đúng một commit đã push trên `main`.** Không có ngoại lệ.
+- Không đưa code lên prod bằng rsync / scp / copy tay. Không dùng `deploy/push-to-vps.sh`.
+- "Xong" = typecheck pass + build pass + verify sau restart + báo cáo sha/file/dirty.
+
+---
+
+## 1. Trước khi sửa (bắt buộc)
+
+```bash
+git status --porcelain
+git diff --stat
+git log --oneline -3
+git rev-parse HEAD origin/main
+```
+
+Xử lý theo tình huống:
+
+| Tình huống | Phải làm |
+|---|---|
+| Có file dirty **không phải của m** | Báo danh sách file + tóm tắt hunk, **chờ quyết định**. Không tự commit, revert, gộp, hay format lại file đó |
+| `HEAD` ≠ `origin/main` | Báo ngay. Không tự push, không tự merge, không `reset --hard` |
+| Disk khác commit (file đã từng commit mà mất, nội dung lùi về bản cũ) | **Dừng**. Báo kèm bằng chứng: đường dẫn, `git log --oneline -- <path>`, sha |
+| Có `??` untracked lạ | Nêu tên. Không tự `git add` |
+
+Lý do: repo này từng bị 2 phiên agent ghi đè chéo lên cùng working tree, và từng deploy code chưa commit → mất code.
+
+---
+
+## 2. Trường hợp A — m đang đứng trên VPS (agent chạy trực tiếp)
+
+Dấu hiệu: `/home/admin/token-studio/.git` tồn tại, `systemctl is-active token-studio` = `active`.
+
+**Thứ tự bắt buộc:**
+
+1. **Sửa code** trong scope được giao.
+2. **Typecheck** (per-package — `pnpm typecheck` ở root có lỗi TS6310 pre-existing, đừng dùng):
+   ```bash
+   pnpm --filter @studio/web typecheck
+   pnpm --filter @studio/server typecheck
+   pnpm --filter @studio/protocol typecheck
+   ```
+3. **Commit + push** — chỉ stage file thuộc scope:
+   ```bash
+   git add <path> [<path> ...] && git commit -m "..." && git push origin main
+   ```
+4. **Build**:
+   ```bash
+   pnpm build
+   ```
+   = `tsc -b packages/protocol packages/adapters apps/server` + `vite build` (web).
+   Build fail → **dừng tại đây**. Không restart. Prod vẫn đang chạy bản cũ, đó là trạng thái an toàn.
+5. **Restart** (bắt buộc khi chạm server/packages/env/unit):
+   ```bash
+   sudo systemctl restart token-studio
+   ```
+   Vì sao phải restart: node giữ module cũ trong RAM, `apps/server/dist` mới chỉ có trên đĩa; migration DB + `recoverInterruptedTurns()` chỉ chạy lúc boot.
+   Downtime ~15–16s; turn đang chạy bị đánh `status='error'`.
+6. **Verify** — 3 lệnh này, dán output vào báo cáo:
+   ```bash
+   systemctl is-active token-studio
+   curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:4310/     # phải là 200
+   journalctl -u token-studio -n 15 --no-pager | tail -5               # phải thấy "Server listening"
+   ```
+7. **Báo cáo**: commit sha, file đã sửa, kết quả verify, phần còn dirty ngoài scope.
+
+### Sửa ở đâu thì cần gì
+
+| Thay đổi | Build | Restart |
+|---|---|---|
+| `apps/web/**` (UI thuần) | `pnpm --filter @studio/web build` | ❌ — node serve `apps/web/dist` read-from-disk mỗi request, chỉ cần user reload browser. **Nhưng FE mới live ngay trên prod** |
+| `apps/server/**`, `packages/**` | `pnpm build` | ✅ |
+| `apps/server/src/db/database.ts` (migration) | `pnpm build` | ✅ — migration chạy lúc boot |
+| `.env` / unit file / nginx | — | ✅ — và phải nêu rõ đây là cấu hình prod |
+
+Nếu chỉ đổi web: bỏ bước 5, nhưng vẫn phải verify (`curl` 200 + xác nhận `index.html` trỏ tới bundle mới).
+
+---
+
+## 3. Trường hợp B — m ở máy khác (laptop/Mac), deploy lên VPS
+
+1. Clone & cài:
+   ```bash
+   git clone https://github.com/Khoinguyen002/token-studio.git && cd token-studio
+   pnpm install --frozen-lockfile
+   ```
+2. Dev local: `pnpm dev` (build libs + server + vite).
+3. Deploy: **push trước, rồi để VPS pull**. Một lệnh:
+   ```bash
+   ssh vps 'cd /home/admin/token-studio \
+     && git fetch -q origin \
+     && git merge --ff-only origin/main \
+     && pnpm install --frozen-lockfile \
+     && pnpm build \
+     && sudo systemctl restart token-studio \
+     && systemctl is-active token-studio'
+   ```
+   `--ff-only` chặn trường hợp VPS có commit lạ mà m không biết. Fail → **dừng, báo**, không `reset --hard`.
+   `--frozen-lockfile` chặn lockfile drift giữa máy m và VPS.
+
+**Cấm tuyệt đối:** `rsync`/`scp` mã nguồn lên prod. File không thuộc commit sẽ bị mất ở lần pull/build kế tiếp — đây chính là sự cố đã xảy ra.
+
+---
+
+## 4. Cấm (đỏ)
+
+- Chạy `deploy/push-to-vps.sh`: rsync **working tree**, `--exclude .git`, `--delete` → prod chạy code không thuộc commit nào, không rollback được, xoá file ở máy nguồn là xoá luôn trên prod. Chỉ `deploy/setup-vps.sh` được dùng, và chỉ khi bootstrap máy mới.
+- `git add -A`, `git commit -a`, `git push --force`, `git reset --hard`, `git clean -fd` khi chưa được yêu cầu rõ ràng.
+- Stage/commit hunk của người khác.
+- Tự build/restart/deploy/commit/push khi chưa được yêu cầu.
+- Đọc/in `config.json`, `runtime.token`, `.env`, `/proc/*/environ`.
+
+---
+
+## 5. Đường dẫn vận hành
+
+| Thứ | Đường dẫn |
+|---|---|
+| DB | `/var/lib/token-studio/studio.db` (sqlite, version ở `PRAGMA user_version`) |
+| Logs DB | `/var/lib/token-studio/logs/logs.db` |
+| Config | `/var/lib/token-studio/config.json` ← chứa API key, **không đọc/in** |
+| Codex home | `/var/lib/token-studio/codex-home` |
+| Web build | `apps/web/dist` (node serve trực tiếp, không cần root riêng trong nginx) |
+| Service | `token-studio` — kiểm bằng `systemctl cat token-studio` |
+
+Migration DB tự chạy lúc boot (`openDb`), idempotent, tăng `user_version`. Không chạy migration tay.
+
+---
+
+## 6. Bẫy đã từng xảy ra — đừng lặp lại
+
+1. Deploy code chưa commit → lần sau pull/reset là mất.
+2. Hai agent cùng sửa một working tree → file bị ghi đè chéo, commit của nhau bị revert âm thầm.
+3. `rm .env.example` rồi commit → mất template env.
+4. Tưởng build web phải restart server. Không cần, nhưng nhớ FE mới **live ngay**.
+5. `pnpm typecheck` ở root báo TS6310 (pre-existing) — dùng typecheck per-package.
+6. `packages/protocol` sửa type mà quên build → `apps/server/dist` vẫn dùng **d.ts + zod cũ** trong `packages/protocol/dist`; zod sẽ strip field mới và lỗi xảy ra **âm thầm** (API trả 200 nhưng field không lưu).
+
+---
+
+## 7. Sudo / quyền
+
+Hiện tại `admin` chỉ được NOPASSWD đúng 2 lệnh:
+
+```
+(root) NOPASSWD: /usr/bin/systemctl restart token-studio
+(root) NOPASSWD: /usr/bin/systemctl status token-studio --no-pager -l
+```
+
+- Agent **không tự sửa sudoers**, không xin quyền khác. Cần quyền mới → báo user grant.
+- `admin` vẫn có `(ALL:ALL) ALL` nhưng **có password** → script chạy non-interactive chỉ dùng được đúng 2 lệnh NOPASSWD ở trên.
+- Nếu sau này gom deploy thành 1 script và muốn chạy `sudo` không nhập password:
+  - Script **phải** nằm ở thư mục root-owned, vd `/usr/local/sbin/release-token-studio` (root:root, 0755).
+  - **Không bao giờ** grant NOPASSWD cho file nằm trong thư mục mà user khác hoặc service ghi được (repo, home, `/tmp`) — đó là privesc thẳng lên root.
+  - Dòng sudoers tương ứng:
+    ```
+    admin ALL=(root) NOPASSWD: /usr/local/sbin/release-token-studio
+    ```
+  - Đổi path/tên script → phải grant lại, nếu không `sudo -n` sẽ fail và deploy dừng giữa đường.

@@ -1,0 +1,9 @@
+# AGENTS.md được auto-load vào context của mọi agent (Codex, Claude, ...) nên
+# nội dung file này = instruction có hiệu lực. Mọi thay đổi phải qua review.
+#
+# CODEOWNERS chỉ có hiệu lực khi bật branch protection cho `main` với
+# "Require review from Code Owners". Không bật thì file này chỉ là tài liệu.
+
+/AGENTS.md            @Khoinguyen002
+/.github/CODEOWNERS   @Khoinguyen002
+/deploy/              @Khoinguyen002
