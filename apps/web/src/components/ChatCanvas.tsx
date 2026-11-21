@@ -334,10 +334,13 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
 
   return (
     <div className="space-y-1.5">
-      <button
-        type="button"
+      <Button
+        variant="ghost"
+        size="auto"
+        align="start"
+        aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex items-center gap-1.5 min-h-10 sm:min-h-0 py-2 sm:py-0.5 px-2 -ml-2 sm:px-1 sm:-ml-1 rounded-lg text-[13px] sm:text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors"
+        className="gap-1.5 min-h-10 sm:min-h-0 py-2 sm:py-0.5 px-2 -ml-2 sm:px-1 sm:-ml-1 text-[13px] sm:text-[12.5px]"
       >
         {open ? (
           <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
@@ -349,7 +352,7 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
         >
           {isActiveThinking ? "Thinking" : "Thought"}
         </span>
-      </button>
+      </Button>
       {open && (
         <div className="ml-1.5 pl-3.5 border-l border-white/[0.09]">
           <pre className="text-[12px] font-mono text-zinc-400/90 whitespace-pre-wrap break-words max-h-72 overflow-y-auto leading-relaxed">
@@ -445,16 +448,17 @@ const TurnItem = memo(function TurnItem({
                     ) : null}
                   </span>
                 ) : (
-                  <button
+                  <Button
                     key={`${c.path}-${idx}`}
-                    type="button"
+                    variant="bare"
+                    size="auto"
                     onClick={() => onOpenFile(c.path)}
-                    className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-lg bg-white/[0.06] border border-white/[0.08] text-amber-300 hover:bg-white/[0.1] transition-colors"
+                    className="gap-1 text-[11px] font-mono px-2 py-0.5 bg-white/[0.06] border border-white/[0.08] text-amber-300 hover:bg-white/[0.1]"
                   >
                     <Paperclip className="w-2.5 h-2.5" />
                     {c.path}
                     {c.startLine ? `:${c.startLine}-${c.endLine}` : ""}
-                  </button>
+                  </Button>
                 ),
               )}
             </div>
@@ -501,12 +505,15 @@ const TurnItem = memo(function TurnItem({
           return (
             <div key={`${turn.id}:g:${seg.id}`} className="space-y-1">
               {hasMultiple && (
-                <button
-                  type="button"
+                <Button
+                  variant="ghost"
+                  size="auto"
+                  align="start"
+                  aria-expanded={!isGroupCollapsed}
                   onClick={() =>
                     setCollapsedGroups((prev) => ({ ...prev, [seg.id]: !isGroupCollapsed }))
                   }
-                  className="inline-flex items-center gap-1.5 min-h-10 sm:min-h-0 py-2 sm:py-0.5 px-2 -ml-2 sm:px-1 sm:-ml-1 rounded-lg text-[13px] sm:text-[12px] text-zinc-400 hover:text-zinc-200 transition-colors"
+                  className="gap-1.5 min-h-10 sm:min-h-0 py-2 sm:py-0.5 px-2 -ml-2 sm:px-1 sm:-ml-1 text-[13px] sm:text-[12px]"
                 >
                   {isGroupCollapsed ? (
                     <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
@@ -522,7 +529,7 @@ const TurnItem = memo(function TurnItem({
                       ? `Working · ${completedInGroup}/${seg.tools.length} steps`
                       : `${seg.tools.length} steps`}
                   </span>
-                </button>
+                </Button>
               )}
 
               {!isGroupCollapsed && (
@@ -566,18 +573,19 @@ const TurnItem = memo(function TurnItem({
                               {label}
                             </span>
                             {relFile && (
-                              <button
-                                type="button"
+                              <Button
+                                variant="bare"
+                                size="auto"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   onOpenFile(relFile);
                                 }}
                                 title="Open file in Workspace Drawer"
-                                className="inline-flex items-center gap-1 min-w-0 max-w-full px-2 py-1 sm:px-1.5 sm:py-0.5 rounded-md bg-white/[0.05] hover:bg-amber-500/15 font-mono text-[11px] text-zinc-300 hover:text-amber-200 truncate transition-colors"
+                                className="gap-1 min-w-0 max-w-full px-2 py-1 sm:px-1.5 sm:py-0.5 bg-white/[0.05] hover:bg-amber-500/15 font-mono text-[11px] text-zinc-300 hover:text-amber-200 truncate"
                               >
                                 <FileCode2 className="w-3 h-3 shrink-0" />
                                 <span className="truncate">{relFile}</span>
-                              </button>
+                              </Button>
                             )}
                             {hint && (
                               <span className="font-mono text-[11.5px] text-zinc-500 min-w-0 flex-1 truncate">
@@ -1002,11 +1010,11 @@ const ChatComposer = memo(function ChatComposer({
             </div>
             <div className="flex items-center gap-1.5 shrink-0 ml-auto">
               {onCompactSession && (
-                <button
-                  type="button"
+                <Button
+                  variant="primary"
+                  size="sm"
                   disabled={isCompacting || isRunning || isSubmitting}
                   onClick={() => void handleCompactClick()}
-                  className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-zinc-950 font-semibold text-[11.5px] inline-flex items-center gap-1.5 transition-colors"
                 >
                   {isCompacting ? (
                     <Loader2 className="w-3 h-3 animate-spin" />
@@ -1014,17 +1022,18 @@ const ChatComposer = memo(function ChatComposer({
                     <Minimize2 className="w-3 h-3" />
                   )}
                   <span>{hasDraftToSend ? "Nén & Gửi" : "Nén gọn (Flash)"}</span>
-                </button>
+                </Button>
               )}
-              <button
-                type="button"
+              <Button
+                variant="bare"
+                size="icon-sm"
                 onClick={() => setDismissedColdKey(coldKey)}
                 title="Đóng cảnh báo"
                 aria-label="Đóng cảnh báo cold resume"
-                className="p-1 rounded-lg text-amber-300/70 hover:text-amber-100 hover:bg-amber-500/15 transition-colors"
+                className="text-amber-300/70 hover:text-amber-100 hover:bg-amber-500/15"
               >
                 <X className="w-3.5 h-3.5" />
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -1043,13 +1052,15 @@ const ChatComposer = memo(function ChatComposer({
                 </span>
               </div>
               {session.compactedSummary && (
-                <button
-                  type="button"
+                <Button
+                  variant="bare"
+                  size="sm"
+                  aria-expanded={showSummaryPreview}
                   onClick={() => setShowSummaryPreview((v) => !v)}
-                  className="px-2 py-0.5 rounded-md border border-emerald-400/25 text-emerald-200 hover:bg-emerald-500/15 text-[11px] shrink-0 transition-colors"
+                  className="border border-emerald-400/25 text-emerald-200 hover:bg-emerald-500/15 shrink-0"
                 >
                   {showSummaryPreview ? "Ẩn tóm tắt" : "Xem tóm tắt"}
-                </button>
+                </Button>
               )}
             </div>
             {showSummaryPreview && session.compactedSummary && (
@@ -1213,14 +1224,15 @@ const ChatComposer = memo(function ChatComposer({
                         className="w-full h-full object-cover"
                       />
                     </div>
-                    <button
-                      type="button"
+                    <Button
+                      variant="bare"
+                      size="icon-xs"
                       onClick={() => onRemovePendingFile(item.id)}
                       aria-label={`Remove ${item.name}`}
-                      className="absolute -top-1.5 -right-1.5 w-[18px] h-[18px] rounded-full bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black flex items-center justify-center shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                      className="absolute -top-1.5 -right-1.5 bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
                     >
                       <X className="w-2.5 h-2.5" strokeWidth={2.5} />
-                    </button>
+                    </Button>
                   </div>
                 ) : (
                   <span
@@ -1441,31 +1453,34 @@ const ChatComposer = memo(function ChatComposer({
                       const Icon = item.icon;
                       const selected = item.id === normalizedMode;
                       return (
-                        <button
+                        <Button
                           key={item.id}
-                          type="button"
+                          variant="bare"
+                          size="auto"
+                          fullWidth
+                          align="start"
                           onClick={() => {
                             setPermissionMode(item.id);
                             onUpdatePrefs({ permissionMode: item.id });
                             setOpenMenu(null);
                           }}
-                          className={`w-full px-3 py-2.5 sm:px-2.5 sm:py-2 rounded-lg text-left flex items-start gap-2.5 transition-colors ${
+                          className={`px-3 py-2.5 sm:px-2.5 sm:py-2 text-left gap-2.5 ${
                             selected
                               ? "bg-white/[0.08] text-zinc-100"
                               : "text-zinc-300 hover:bg-white/[0.05]"
                           }`}
                         >
-                          <Icon className={`w-4 h-4 sm:w-3.5 sm:h-3.5 mt-0.5 shrink-0 ${item.tone}`} />
-                          <div className="flex-1 min-w-0">
+                          <Icon className={`w-4 h-4 sm:w-3.5 sm:h-3.5 mt-0.5 self-start shrink-0 ${item.tone}`} />
+                          <div className="flex-1 min-w-0 whitespace-normal">
                             <div className="text-sm sm:text-xs font-medium leading-tight">{item.label}</div>
                             <div className="text-[11.5px] sm:text-[10.5px] text-zinc-500 mt-0.5 leading-snug">
                               {item.desc}
                             </div>
                           </div>
                           {selected && (
-                            <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                            <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-400 shrink-0 mt-0.5 self-start" />
                           )}
-                        </button>
+                        </Button>
                       );
                     })}
                   </div>
@@ -1900,17 +1915,19 @@ export function ChatCanvas({
                 className="flex-1 min-w-0 max-w-md bg-agy-surface border border-amber-200/40 rounded-lg px-2.5 py-1.5 sm:py-0.5 text-base sm:text-[14px] md:text-[15px] font-medium text-zinc-100 focus:outline-none"
               />
             ) : (
-              <button
-                type="button"
+              <Button
+                variant="bare"
+                size="auto"
+                align="start"
                 onClick={() => {
                   setTitleDraft(headerTitle);
                   setEditingTitle(true);
                 }}
                 title="Click to rename session"
-                className="min-w-0 truncate min-h-10 sm:min-h-0 py-1.5 sm:py-0.5 text-[14px] md:text-[15px] font-semibold text-zinc-100 hover:text-white text-left transition-colors"
+                className="min-w-0 truncate min-h-10 sm:min-h-0 py-1.5 sm:py-0.5 text-[14px] md:text-[15px] font-semibold text-zinc-100 hover:text-white"
               >
                 {headerTitle}
-              </button>
+              </Button>
             )}
 
             {projectRecord?.gitBranch && (
@@ -1941,16 +1958,19 @@ export function ChatCanvas({
 
                 {headerMenuOpen && (
                   <div className="agy-pop-in absolute right-0 top-full mt-1.5 w-64 max-w-[calc(100vw-1.5rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
-                    <button
-                      type="button"
+                    <Button
+                      variant="bare"
+                      size="auto"
+                      fullWidth
+                      align="start"
                       onClick={() => {
                         setHeaderMenuOpen(false);
                         onOpenSessionLogs?.();
                       }}
-                      className="w-full px-2.5 py-2 rounded-lg text-left flex items-start gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
+                      className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
                     >
-                      <Gauge className="w-3.5 h-3.5 mt-0.5 shrink-0 text-zinc-400" />
-                      <div className="flex-1 min-w-0">
+                      <Gauge className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-zinc-400" />
+                      <div className="flex-1 min-w-0 whitespace-normal">
                         <div className="text-xs font-medium leading-tight">Context</div>
                         <div className="mt-1 flex items-center gap-1.5 flex-wrap">
                           <span className={cn("text-[10px] font-mono px-1.5 py-px rounded border", contextToneCls)}>
@@ -1964,30 +1984,33 @@ export function ChatCanvas({
                         </div>
                         <div className="text-[10px] text-zinc-500 mt-0.5">Mở Log Inspector xem chi tiết</div>
                       </div>
-                    </button>
+                    </Button>
 
                     {onCompactSession && (
-                      <button
-                        type="button"
+                      <Button
+                        variant="bare"
+                        size="auto"
+                        fullWidth
+                        align="start"
                         disabled={isRunning || isSubmitting || isCompacting}
                         onClick={() => {
                           setHeaderMenuOpen(false);
                           void onCompactSession();
                         }}
-                        className="w-full px-2.5 py-2 rounded-lg text-left flex items-start gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors disabled:opacity-45 disabled:pointer-events-none"
+                        className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
                       >
                         {isCompacting ? (
-                          <Loader2 className="w-3.5 h-3.5 mt-0.5 shrink-0 animate-spin text-amber-300" />
+                          <Loader2 className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 animate-spin text-amber-300" />
                         ) : (
-                          <Minimize2 className="w-3.5 h-3.5 mt-0.5 shrink-0 text-zinc-400" />
+                          <Minimize2 className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-zinc-400" />
                         )}
-                        <div className="flex-1 min-w-0">
+                        <div className="flex-1 min-w-0 whitespace-normal">
                           <div className="text-xs font-medium leading-tight">Compact</div>
                           <div className="text-[10px] text-zinc-500 mt-0.5 leading-snug">
                             Nén lịch sử phiên bằng model Flash (bản gốc lưu vào archive)
                           </div>
                         </div>
-                      </button>
+                      </Button>
                     )}
                   </div>
                 )}

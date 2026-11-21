@@ -329,39 +329,48 @@ export function AuxiliaryDrawer({
       {/* Auxiliary Tabs Header */}
       <div className="shrink-0 border-b border-white/[0.06] select-none bg-agy-sidebar pt-[env(safe-area-inset-top,0px)]">
         <div className="min-h-14 sm:min-h-0 sm:h-12 px-2.5 sm:px-3 py-1.5 sm:py-0 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-black/25 border border-white/[0.05] overflow-x-auto scrollbar-none min-w-0">
-            <button
-              type="button"
+          <div role="tablist" aria-label="Workspace panels" className="flex items-center gap-0.5 p-0.5 rounded-full bg-black/25 border border-white/[0.05] overflow-x-auto scrollbar-none min-w-0">
+            <Button
+              variant="bare"
+              size="auto"
+              role="tab"
+              aria-selected={activeTab === "editor"}
               onClick={() => setActiveTab("editor")}
-              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-full text-xs flex items-center gap-1.5 transition-colors ${
+              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
                 activeTab === "editor"
-                  ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
+                  ? "bg-agy-elevated text-zinc-100 shadow-xs"
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
               <FileCode2 className="w-3.5 h-3.5" />
               <span>Editor</span>
-            </button>
+            </Button>
 
-            <button
-              type="button"
+            <Button
+              variant="bare"
+              size="auto"
+              role="tab"
+              aria-selected={activeTab === "terminal"}
               onClick={() => setActiveTab("terminal")}
-              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-full text-xs flex items-center gap-1.5 transition-colors ${
+              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
                 activeTab === "terminal"
-                  ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
+                  ? "bg-agy-elevated text-zinc-100 shadow-xs"
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
               <TerminalIcon className="w-3.5 h-3.5" />
               <span>Terminal</span>
-            </button>
+            </Button>
 
-            <button
-              type="button"
+            <Button
+              variant="bare"
+              size="auto"
+              role="tab"
+              aria-selected={activeTab === "changes"}
               onClick={() => setActiveTab("changes")}
-              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-full text-xs flex items-center gap-1.5 transition-colors ${
+              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
                 activeTab === "changes"
-                  ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
+                  ? "bg-agy-elevated text-zinc-100 shadow-xs"
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
@@ -372,20 +381,23 @@ export function AuxiliaryDrawer({
                   {gitEntries.length}
                 </span>
               )}
-            </button>
+            </Button>
 
-            <button
-              type="button"
+            <Button
+              variant="bare"
+              size="auto"
+              role="tab"
+              aria-selected={activeTab === "history"}
               onClick={() => setActiveTab("history")}
-              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 rounded-full text-xs flex items-center gap-1.5 transition-colors ${
+              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
                 activeTab === "history"
-                  ? "bg-agy-elevated text-zinc-100 font-medium shadow-xs"
+                  ? "bg-agy-elevated text-zinc-100 shadow-xs"
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
               <GitGraph className="w-3.5 h-3.5" />
               <span>History</span>
-            </button>
+            </Button>
           </div>
 
           <div className="flex items-center gap-1 shrink-0">

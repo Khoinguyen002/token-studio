@@ -16,7 +16,8 @@ export type ButtonSize =
   | "icon-2xs"
   | "icon-xs"
   | "icon-sm"
-  | "icon-md";
+  | "icon-md"
+  | "auto";
 
 /**
  * Core button. One pill radius + one size scale for the whole app:
@@ -58,6 +59,13 @@ const SIZES: Record<ButtonSize, string> = {
   "icon-xs": "h-[20px] w-[20px]",
   "icon-sm": "h-[28px] w-[28px] md:h-[32px] md:w-[32px]",
   "icon-md": "h-[32px] w-[32px] md:h-[36px] md:w-[36px]",
+  /**
+   * No size classes — caller supplies height/padding/text size.
+   * For composite rows (rich menu items, tree rows, micro chips, tabs with
+   * custom touch targets) that cannot fit the fixed scale above.
+   * Everything else from BASE (pill radius, focus ring, disabled) still applies.
+   */
+  auto: "",
 };
 
 const ALIGN = {

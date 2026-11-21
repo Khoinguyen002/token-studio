@@ -342,19 +342,20 @@ export function SettingsModal({
         <div
           role="tablist"
           aria-label="Settings sections"
-          className="flex items-center gap-1 p-1 rounded-xl bg-agy-sidebar border border-white/[0.06] overflow-x-auto scrollbar-none shrink-0"
+          className="flex items-center gap-1 p-1 rounded-full bg-agy-sidebar border border-white/[0.06] overflow-x-auto scrollbar-none shrink-0"
         >
           {tabs.map((t) => {
             const Icon = t.icon;
             const active = activeTab === t.id;
             return (
-              <button
+              <Button
                 key={t.id}
                 role="tab"
-                type="button"
+                variant="bare"
+                size="auto"
                 aria-selected={active}
                 onClick={() => setActiveTab(t.id)}
-                className={`min-h-10 sm:min-h-0 px-3 py-2 sm:py-1.5 shrink-0 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                className={`min-h-10 sm:min-h-0 px-3 py-2 sm:py-1.5 shrink-0 text-xs gap-1.5 ${
                   active
                     ? "bg-agy-elevated text-zinc-100 shadow-xs"
                     : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.03]"
@@ -367,7 +368,7 @@ export function SettingsModal({
                     {t.badge}
                   </span>
                 )}
-              </button>
+              </Button>
             );
           })}
         </div>
@@ -511,29 +512,33 @@ export function SettingsModal({
                           </span>
                         </div>
 
-                        <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.06] text-[11px]">
-                          <button
-                            type="button"
+                        <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full bg-agy-sidebar border border-white/[0.06] text-[11px]">
+                          <Button
+                            variant="bare"
+                            size="auto"
+                            aria-pressed={projInheritModel}
                             onClick={() => setProjInheritModel(true)}
-                            className={`min-h-9 sm:min-h-0 px-3 py-1.5 sm:px-2.5 sm:py-1 rounded-md transition-colors ${
+                            className={`min-h-9 sm:min-h-0 px-3 py-1.5 sm:px-2.5 sm:py-1 ${
                               projInheritModel
-                                ? "bg-agy-elevated text-zinc-100 font-medium"
+                                ? "bg-agy-elevated text-zinc-100"
                                 : "text-zinc-400 hover:text-zinc-200"
                             }`}
                           >
                             Inherit Global
-                          </button>
-                          <button
-                            type="button"
+                          </Button>
+                          <Button
+                            variant="bare"
+                            size="auto"
+                            aria-pressed={!projInheritModel}
                             onClick={() => setProjInheritModel(false)}
-                            className={`min-h-9 sm:min-h-0 px-3 py-1.5 sm:px-2.5 sm:py-1 rounded-md transition-colors ${
+                            className={`min-h-9 sm:min-h-0 px-3 py-1.5 sm:px-2.5 sm:py-1 ${
                               !projInheritModel
-                                ? "bg-agy-elevated text-zinc-100 font-medium"
+                                ? "bg-agy-elevated text-zinc-100"
                                 : "text-zinc-400 hover:text-zinc-200"
                             }`}
                           >
                             Custom
-                          </button>
+                          </Button>
                         </div>
                       </div>
 

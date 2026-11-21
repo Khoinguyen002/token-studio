@@ -596,35 +596,44 @@ export function LogInspectorModal({
           </div>
 
           <div className="flex items-center justify-between gap-2 sm:gap-3 flex-1 min-w-0 overflow-x-auto scrollbar-none">
-            <div className="flex items-center gap-1 bg-agy-surface p-0.5 rounded-lg border border-white/[0.08] shrink-0">
-              <button
-                type="button"
+            <div role="tablist" aria-label="Log inspector views" className="flex items-center gap-1 bg-agy-surface p-0.5 rounded-full border border-white/[0.08] shrink-0">
+              <Button
+                variant="bare"
+                size="auto"
+                role="tab"
+                aria-selected={tab === "llm"}
                 onClick={() => setTab("llm")}
-                className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 rounded-md text-xs transition-colors ${
-                  tab === "llm" ? "bg-agy-elevated text-zinc-100 font-medium" : "text-zinc-400 hover:text-zinc-200"
+                className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs ${
+                  tab === "llm" ? "bg-agy-elevated text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
                 }`}
               >
                 LLM Requests ({llmList.length})
-              </button>
-              <button
-                type="button"
+              </Button>
+              <Button
+                variant="bare"
+                size="auto"
+                role="tab"
+                aria-selected={tab === "events"}
                 onClick={() => setTab("events")}
-                className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 rounded-md text-xs transition-colors ${
-                  tab === "events" ? "bg-agy-elevated text-zinc-100 font-medium" : "text-zinc-400 hover:text-zinc-200"
+                className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs ${
+                  tab === "events" ? "bg-agy-elevated text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
                 }`}
               >
                 System Events
-              </button>
+              </Button>
               {traceTurnId && (
-                <button
-                  type="button"
+                <Button
+                  variant="bare"
+                  size="auto"
+                  role="tab"
+                  aria-selected={tab === "trace"}
                   onClick={() => setTab("trace")}
-                  className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 rounded-md text-xs transition-colors ${
-                    tab === "trace" ? "bg-amber-500/20 text-amber-200 font-medium" : "text-zinc-400 hover:text-zinc-200"
+                  className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs ${
+                    tab === "trace" ? "bg-amber-500/20 text-amber-200" : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
                   Turn Trace
-                </button>
+                </Button>
               )}
             </div>
 
@@ -673,8 +682,9 @@ export function LogInspectorModal({
               )}
 
               {activeSessionId && (
-                <button
-                  type="button"
+                <Button
+                  variant="secondary"
+                  size="sm"
                   onClick={() => {
                     void api
                       .exportSessionJsonl(activeSessionId)
@@ -684,11 +694,10 @@ export function LogInspectorModal({
                       );
                   }}
                   title="Export active session as AGY-style JSONL"
-                  className="min-h-9 min-w-9 sm:min-h-0 sm:min-w-0 px-2.5 sm:px-2 py-1.5 sm:py-1 rounded-md bg-agy-surface border border-white/[0.08] hover:bg-agy-elevated text-xs text-zinc-300 flex items-center justify-center gap-1"
                 >
                   <Download className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                   <span className="hidden sm:inline">JSONL</span>
-                </button>
+                </Button>
               )}
 
               <Button
@@ -701,8 +710,9 @@ export function LogInspectorModal({
                 <RefreshCw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               </Button>
 
-              <button
-                type="button"
+              <Button
+                variant="bare"
+                size="icon-sm"
                 onClick={() => {
                   void api
                     .clearLogs()
@@ -719,10 +729,10 @@ export function LogInspectorModal({
                 }}
                 title="Clear all logs"
                 aria-label="Clear all logs"
-                className="min-h-9 min-w-9 sm:min-h-0 sm:min-w-0 p-2 sm:p-1.5 rounded-md bg-agy-surface border border-white/[0.08] hover:bg-rose-500/20 text-zinc-400 hover:text-rose-300"
+                className="bg-agy-surface border border-white/[0.08] text-zinc-400 hover:bg-rose-500/20 hover:text-rose-300"
               >
                 <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-              </button>
+              </Button>
 
               <Button
                 size="icon-sm"
@@ -749,13 +759,14 @@ export function LogInspectorModal({
                       : "Chưa có LLM wire request nào. Gửi 1 prompt để bắt toàn bộ HTTP request/response tới Alibaba Token Plan."}
                   </div>
                   {scopeCurrentSession && stats && stats.llmRequestsCount > 0 && (
-                    <button
-                      type="button"
+                    <Button
+                      variant="bare"
+                      size="sm"
                       onClick={() => setScopeCurrentSession(false)}
-                      className="px-3 py-1 rounded-lg bg-amber-500/15 border border-amber-400/30 text-amber-200 hover:bg-amber-500/25 transition-colors"
+                      className="bg-amber-500/15 border border-amber-400/30 text-amber-200 hover:bg-amber-500/25"
                     >
                       Hiện tất cả phiên ({stats.llmRequestsCount})
-                    </button>
+                    </Button>
                   )}
                 </div>
               ) : (
@@ -836,13 +847,14 @@ export function LogInspectorModal({
                 <>
                   <div className="px-3 sm:px-4 py-2 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 bg-agy-sidebar/70 shrink-0">
                     <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none">
-                      <button
-                        type="button"
+                      <Button
+                        variant="bare"
+                        size="sm"
                         onClick={() => setSelectedLlmId(null)}
-                        className="md:hidden min-h-9 px-2.5 py-1.5 rounded bg-white/[0.07] text-zinc-300 hover:text-white text-xs flex items-center gap-1 shrink-0"
+                        className="md:hidden bg-white/[0.07] text-zinc-300 hover:text-white shrink-0"
                       >
                         ← Back
-                      </button>
+                      </Button>
                       {(["summary", "input", "output", "raw"] as DetailSubTab[]).map((st) => {
                         const toolsN = selectedDetail.tools?.length ?? 0;
                         const msgsN = selectedDetail.messages?.length ?? 0;
@@ -856,18 +868,21 @@ export function LogInspectorModal({
                                 ? "Raw JSON"
                                 : "Summary";
                         return (
-                          <button
+                          <Button
                             key={st}
-                            type="button"
+                            variant="bare"
+                            size="auto"
+                            role="tab"
+                            aria-selected={detailSubTab === st}
                             onClick={() => setDetailSubTab(st)}
-                            className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 rounded text-xs shrink-0 ${
+                            className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs shrink-0 ${
                               detailSubTab === st
-                                ? "bg-agy-elevated text-zinc-100 font-medium"
+                                ? "bg-agy-elevated text-zinc-100"
                                 : "text-zinc-400 hover:text-zinc-200"
                             }`}
                           >
                             {label}
-                          </button>
+                          </Button>
                         );
                       })}
                     </div>
@@ -938,20 +953,28 @@ export function LogInspectorModal({
 
                         {/* Quick jump strip to System Prompt, Tools & Chat History */}
                         <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
+                          <Button
+                            variant="bare"
+                            size="auto"
+                            align="start"
                             onClick={() => setDetailSubTab("input")}
-                            className="min-h-9 sm:min-h-0 px-3 py-2 sm:px-2.5 sm:py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/30 text-amber-200 hover:bg-amber-500/25 text-xs font-medium"
+                            className="min-h-9 sm:min-h-0 px-3 py-2 sm:px-2.5 sm:py-1.5 bg-amber-500/15 border border-amber-400/30 text-amber-200 hover:bg-amber-500/25 text-xs"
                           >
-                            Xem System Prompt, {selectedDetail.tools?.length ?? 0} Tools & {selectedDetail.messages?.length ?? 0} Messages →
-                          </button>
-                          <button
-                            type="button"
+                            <span className="whitespace-normal text-left">
+                              Xem System Prompt, {selectedDetail.tools?.length ?? 0} Tools & {selectedDetail.messages?.length ?? 0} Messages →
+                            </span>
+                          </Button>
+                          <Button
+                            variant="bare"
+                            size="auto"
+                            align="start"
                             onClick={() => setDetailSubTab("output")}
-                            className="min-h-9 sm:min-h-0 px-3 py-2 sm:px-2.5 sm:py-1.5 rounded-lg bg-agy-surface border border-white/[0.08] text-zinc-200 hover:bg-agy-elevated text-xs"
+                            className="min-h-9 sm:min-h-0 px-3 py-2 sm:px-2.5 sm:py-1.5 bg-agy-surface border border-white/[0.08] text-zinc-200 hover:bg-agy-elevated text-xs"
                           >
-                            Xem Output ({selectedDetail.response?.toolCalls?.length ?? 0} tool calls) →
-                          </button>
+                            <span className="whitespace-normal text-left">
+                              Xem Output ({selectedDetail.response?.toolCalls?.length ?? 0} tool calls) →
+                            </span>
+                          </Button>
                         </div>
 
                         {selectedDetail.params && Object.keys(selectedDetail.params).length > 0 && (
@@ -1169,8 +1192,9 @@ export function LogInspectorModal({
                       {(primaryGroupId || ev.llmRequestId || ev.toolCallId || ev.sessionId) && (
                         <div className="pl-0 sm:pl-[124px] flex flex-wrap items-center gap-1.5">
                           {primaryGroupId && (
-                            <button
-                              type="button"
+                            <Button
+                              variant="bare"
+                              size="auto"
                               onClick={() =>
                                 setCorrFilter((curr) =>
                                   curr?.kind === primaryGroupKind && curr.value === primaryGroupId
@@ -1179,15 +1203,16 @@ export function LogInspectorModal({
                                 )
                               }
                               title={`Filter all events with ${primaryGroupKind} ID: ${primaryGroupId}`}
-                              className={`min-h-8 sm:min-h-0 px-2 py-1 sm:px-1.5 sm:py-px text-[10px] rounded border transition-opacity hover:opacity-90 ${correlationColor(primaryGroupId)}`}
+                              className={`min-h-8 sm:min-h-0 px-2 py-1 sm:px-1.5 sm:py-px text-[10px] border hover:opacity-90 ${correlationColor(primaryGroupId)}`}
                             >
                               {primaryGroupKind}:{shortCorrelationId(primaryGroupId)}
-                            </button>
+                            </Button>
                           )}
 
                           {ev.llmRequestId && (
-                            <button
-                              type="button"
+                            <Button
+                              variant="bare"
+                              size="auto"
                               onClick={() =>
                                 setCorrFilter((curr) =>
                                   curr?.kind === "llm" && curr.value === ev.llmRequestId
@@ -1196,15 +1221,16 @@ export function LogInspectorModal({
                                 )
                               }
                               title={`Filter events for LLM Request: ${ev.llmRequestId}`}
-                              className="min-h-8 sm:min-h-0 px-2 py-1 sm:px-1.5 sm:py-px text-[10px] rounded border bg-agy-surface border-white/[0.1] text-zinc-300 hover:text-white hover:border-amber-400/40"
+                              className="min-h-8 sm:min-h-0 px-2 py-1 sm:px-1.5 sm:py-px text-[10px] border bg-agy-surface border-white/[0.1] text-zinc-300 hover:text-white hover:border-amber-400/40"
                             >
                               llm:{shortCorrelationId(ev.llmRequestId)}
-                            </button>
+                            </Button>
                           )}
 
                           {ev.toolCallId && (
-                            <button
-                              type="button"
+                            <Button
+                              variant="bare"
+                              size="auto"
                               onClick={() =>
                                 setCorrFilter((curr) =>
                                   curr?.kind === "tool" && curr.value === ev.toolCallId
@@ -1213,15 +1239,16 @@ export function LogInspectorModal({
                                 )
                               }
                               title={`Filter events for Tool Call: ${ev.toolCallId}`}
-                              className="min-h-8 sm:min-h-0 px-2 py-1 sm:px-1.5 sm:py-px text-[10px] rounded border bg-agy-surface border-white/[0.1] text-amber-300/90 hover:border-amber-400/40"
+                              className="min-h-8 sm:min-h-0 px-2 py-1 sm:px-1.5 sm:py-px text-[10px] border bg-agy-surface border-white/[0.1] text-amber-300/90 hover:border-amber-400/40"
                             >
                               tool:{shortCorrelationId(ev.toolCallId)}
-                            </button>
+                            </Button>
                           )}
 
                           {ev.sessionId && !scopeCurrentSession && (
-                            <button
-                              type="button"
+                            <Button
+                              variant="bare"
+                              size="auto"
                               onClick={() =>
                                 setCorrFilter((curr) =>
                                   curr?.kind === "session" && curr.value === ev.sessionId
@@ -1230,15 +1257,16 @@ export function LogInspectorModal({
                                 )
                               }
                               title={`Filter events for Session: ${ev.sessionId}`}
-                              className="min-h-8 sm:min-h-0 px-2 py-1 sm:px-1.5 sm:py-px text-[10px] rounded border bg-agy-code border-white/[0.07] text-zinc-400 hover:text-zinc-200 hover:border-white/[0.18]"
+                              className="min-h-8 sm:min-h-0 px-2 py-1 sm:px-1.5 sm:py-px text-[10px] border bg-agy-code border-white/[0.07] text-zinc-400 hover:text-zinc-200 hover:border-white/[0.18]"
                             >
                               sess:{shortCorrelationId(ev.sessionId)}
-                            </button>
+                            </Button>
                           )}
 
                           {ev.llmRequestId && (
-                            <button
-                              type="button"
+                            <Button
+                              variant="bare"
+                              size="auto"
                               onClick={() => {
                                 setSelectedLlmId(ev.llmRequestId!);
                                 setTab("llm");
@@ -1246,12 +1274,13 @@ export function LogInspectorModal({
                               className="min-h-8 sm:min-h-0 px-1.5 py-1 sm:p-0 text-[10px] text-amber-400 hover:underline ml-1"
                             >
                               inspect LLM →
-                            </button>
+                            </Button>
                           )}
 
                           {ev.turnId && (
-                            <button
-                              type="button"
+                            <Button
+                              variant="bare"
+                              size="auto"
                               onClick={() => {
                                 setTraceTurnId(ev.turnId!);
                                 setTab("trace");
@@ -1259,7 +1288,7 @@ export function LogInspectorModal({
                               className="min-h-8 sm:min-h-0 px-1.5 py-1 sm:p-0 text-[10px] text-zinc-400 hover:text-amber-300 hover:underline ml-1"
                             >
                               turn trace →
-                            </button>
+                            </Button>
                           )}
                         </div>
                       )}

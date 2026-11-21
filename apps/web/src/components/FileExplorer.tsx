@@ -74,13 +74,17 @@ export function FileExplorer({
 
       return (
         <div key={node.path}>
-          <button
-            type="button"
+          <Button
+            variant="bare"
+            size="auto"
+            fullWidth
+            align="between"
+            aria-expanded={isDir ? isOpen : undefined}
             onClick={() => (isDir ? toggleDir(node.path) : onOpenFile(node.path))}
             style={{ paddingLeft: `${depth * 12 + 8}px` }}
-            className={`w-full flex items-center justify-between pr-2 min-h-10 sm:min-h-0 py-2 sm:py-1 text-left text-xs rounded-md transition-colors ${
+            className={`pr-2 min-h-10 sm:min-h-0 py-2 sm:py-1 text-left text-xs ${
               isActive
-                ? "bg-white/[0.085] text-zinc-50 font-medium"
+                ? "bg-white/[0.085] text-zinc-50"
                 : "text-zinc-400 hover:bg-white/[0.045] hover:text-zinc-100"
             }`}
           >
@@ -112,7 +116,7 @@ export function FileExplorer({
                 {gitStatus}
               </span>
             )}
-          </button>
+          </Button>
 
           {isDir && isOpen && node.children && node.children.length > 0 && (
             <div>{renderNodes(node.children, depth + 1)}</div>
