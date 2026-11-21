@@ -5,7 +5,7 @@
 ssh vps 'git clone https://github.com/Khoinguyen002/token-studio.git /home/admin/token-studio'
 ```
 
-> Legacy `deploy/push-to-vps.sh` (`rsync`) is intentionally disabled — see `AGENTS.md` §3/§4. Prod must always run a pushed commit on `main`.
+> Prod must always run a pushed commit on `main` — never `rsync`/`scp` a local working tree (see [AGENTS.md](../AGENTS.md) §3/§4).
 
 ## 2. First-time setup on VPS (interactive)
 ```bash
@@ -29,19 +29,7 @@ The script will prompt for:
 4. **Hardening (recommended)**: Restrict inbound port `443` on VPS firewall to Cloudflare IPv4/IPv6 ranges (or enable Cloudflare Authenticated Origin Pulls) so direct IP traffic cannot reach nginx.
 
 ## 4. Subsequent updates
-Push from local first, then fast-forward and build on VPS (`AGENTS.md` §3):
-```bash
-git push origin main
-ssh vps 'cd /home/admin/token-studio \
-  && git fetch -q origin \
-  && git merge --ff-only origin/main \
-  && pnpm install --frozen-lockfile \
-  && pnpm build \
-  && curl -fsS http://127.0.0.1:4310/api/health \
-  && sudo systemctl restart token-studio \
-  && systemctl is-active token-studio'
-```
-*(If only `apps/web/**` changed, run `pnpm --filter @studio/web build` without restarting `token-studio`.)*
+Follow the git-based deploy workflow in [AGENTS.md](../AGENTS.md) §3 (push from local → fast-forward & build on VPS).
 
 ## 5. How Backend Cloudflare Access Verification Works
 When `STUDIO_AUTH_MODE=cf-access` is active:

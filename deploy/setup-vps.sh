@@ -178,7 +178,7 @@ ok "Wrote hardened env file at ${ENV_FILE} (mode 600)."
 
 # ---------- 5. Install dependencies & build monorepo ----------
 if [[ ! -f "${APP_DIR}/package.json" ]]; then
-  fail "package.json not found in ${APP_DIR}. Sync code first with deploy/push-to-vps.sh!"
+  fail "package.json not found in ${APP_DIR}. Clone the git repository first (see deploy/README.md)!"
 fi
 
 chown -R "${APP_USER}:${APP_USER}" "$APP_DIR"

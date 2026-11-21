@@ -6,6 +6,7 @@
   "packageManager": "pnpm@10.6.3",
   "scripts": {
     "build:libs": "tsc -b packages/protocol packages/adapters apps/server",
+    "prebuild": "node scripts/guard-prod-build.mjs",
     "build": "pnpm run build:libs && pnpm --filter @studio/web build",
     "typecheck": "tsc -b --noEmit packages/protocol packages/adapters apps/server && pnpm --filter @studio/web typecheck",
     "dev": "pnpm run build:libs && node scripts/dev.mjs",

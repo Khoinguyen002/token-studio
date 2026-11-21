@@ -10,7 +10,7 @@ Contract của repo. Codex đọc file này native (project scope). Áp dụng c
 - Prod chạy tại `/home/admin/token-studio`, service `token-studio` (systemd), `127.0.0.1:4310`, phía trước là nginx + Cloudflare Access (`agent.dounus.id.vn`).
 - Node `24.20.0`, pnpm `10.6.3` (pin trong `packageManager`).
 - **Prod phải luôn chạy đúng một commit đã push trên `main`.** Không có ngoại lệ.
-- Không đưa code lên prod bằng rsync / scp / copy tay. Không dùng `deploy/push-to-vps.sh`.
+- Không đưa code lên prod bằng rsync / scp / copy tay.
 - "Xong" = typecheck pass + build pass + verify sau restart + báo cáo sha/file/dirty.
 
 ---
@@ -62,6 +62,7 @@ Dấu hiệu: `/home/admin/token-studio/.git` tồn tại, `systemctl is-active 
    pnpm build
    ```
    = `tsc -b packages/protocol packages/adapters apps/server` + `vite build` (web).
+   Cả `pnpm build` và `pnpm --filter @studio/web build` đều chạy `prebuild` (`scripts/guard-prod-build.mjs`): trên VPS sẽ tự **chặn build (`exit 1`)** nếu working tree còn dirty hoặc `HEAD != origin/main` (chỉ vượt qua bằng `ALLOW_DIRTY_BUILD=1` khi khẩn cấp).
    Build fail → **dừng tại đây**. Không restart. Prod vẫn đang chạy bản cũ, đó là trạng thái an toàn.
 5. **Restart** (bắt buộc khi chạm server/packages/env/unit):
    - Kiểm trước `activeSessions` để không giết turn đang chạy dở (kể cả project khác):
@@ -132,7 +133,7 @@ Nếu chỉ đổi web: bỏ bước 5, nhưng vẫn phải verify (`curl` 200 +
 
 ## 4. Cấm (đỏ)
 
-- Chạy `deploy/push-to-vps.sh`: rsync **working tree**, `--exclude .git`, `--delete` → prod chạy code không thuộc commit nào, không rollback được, xoá file ở máy nguồn là xoá luôn trên prod. Chỉ `deploy/setup-vps.sh` được dùng, và chỉ khi bootstrap máy mới.
+- Sync working tree bằng `rsync`/`scp` (script cũ đã bị xoá) → prod chạy code không thuộc commit nào, không rollback được, xoá file ở máy nguồn là xoá luôn trên prod. Chỉ `deploy/setup-vps.sh` được dùng, và chỉ khi bootstrap máy mới.
 - `git add -A`, `git commit -a`, `git push --force`, `git reset --hard`, `git clean -fd` khi chưa được yêu cầu rõ ràng.
 - Stage/commit hunk của người khác.
 - Tự build/restart/deploy/commit/push khi chưa được yêu cầu.
