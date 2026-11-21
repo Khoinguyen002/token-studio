@@ -69,10 +69,15 @@ Dấu hiệu: `/home/admin/token-studio/.git` tồn tại, `systemctl is-active 
      ```bash
      curl -fsS http://127.0.0.1:4310/api/health
      ```
+     **Lưu ý auth:** `/api/health` đi qua middleware auth của `/api/*` (cần `x-studio-token` hoặc Cloudflare Access). Khi prod đã cấu hình `authToken`, curl trần từ shell trả **401**. Agent không được đọc token/config → dùng fallback **read-only DB** (status turn được flush ngay mỗi `turn_status`, phản ánh live state):
+     ```bash
+     node -e 'const{DatabaseSync}=require("node:sqlite");const db=new DatabaseSync("/var/lib/token-studio/studio.db",{readOnly:true});console.log(db.prepare("SELECT t.id,t.session_id,t.seq,t.status,s.title FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.status IN (?,?)").all("queued","running"));db.close();'
+     ```
    - Khi `activeSessions` rỗng (hoặc được user xác nhận):
      ```bash
      sudo systemctl restart token-studio
      ```
+     Deploy từ trong app: turn duy nhất đang chạy thường là **turn của chính agent deploy** — restart sẽ giết nó (`status='error'`). Phải nêu rõ và chờ user xác nhận. Muốn verify vẫn chạy sau khi agent chết: detached script (`sleep N → restart → sleep 18 → ghi output verify + PRAGMA user_version vào .deploy-verify.log trong repo, untracked, không commit`); user reload browser, agent turn mới đọc log báo cáo.
    Vì sao phải restart: node giữ module cũ trong RAM, `apps/server/dist` mới chỉ có trên đĩa; migration DB + `recoverInterruptedTurns()` chỉ chạy lúc boot.
    Downtime ~15–16s; turn đang chạy bị đánh `status='error'`.
 6. **Verify** — 3 lệnh này, dán output vào báo cáo:
@@ -113,14 +118,13 @@ Nếu chỉ đổi web: bỏ bước 5, nhưng vẫn phải verify (`curl` 200 +
        && pnpm install --frozen-lockfile \
        && pnpm --filter @studio/web build'
      ```
-   - Nếu sửa `apps/server/**` hoặc `packages/**` (kiểm `activeSessions` rỗng qua `/api/health` trước khi restart):
+   - Nếu sửa `apps/server/**` hoặc `packages/**` (kiểm active turns trước khi restart — `/api/health` cần auth nên dùng fallback DB read-only ở bước 5 mục 2; còn turn đang chạy thì **dừng, hỏi user**):
      ```bash
      ssh vps 'cd /home/admin/token-studio \
        && git fetch -q origin \
        && git merge --ff-only origin/main \
        && pnpm install --frozen-lockfile \
        && pnpm build \
-       && curl -fsS http://127.0.0.1:4310/api/health \
        && sudo systemctl restart token-studio \
        && systemctl is-active token-studio'
      ```
