@@ -18,6 +18,7 @@ Contract của repo. Codex đọc file này native (project scope). Áp dụng c
 ## 1. Trước khi sửa (bắt buộc)
 
 ```bash
+git fetch -q origin
 git status --porcelain
 git diff --stat
 git log --oneline -3
@@ -44,11 +45,13 @@ Dấu hiệu: `/home/admin/token-studio/.git` tồn tại, `systemctl is-active 
 **Thứ tự bắt buộc:**
 
 1. **Sửa code** trong scope được giao.
-2. **Typecheck** (per-package — `pnpm typecheck` ở root có lỗi TS6310 pre-existing, đừng dùng):
+2. **Build libs + Typecheck** (chạy trước khi commit/push; `pnpm typecheck` ở root có lỗi TS6310 pre-existing, dùng per-package):
    ```bash
-   pnpm --filter @studio/web typecheck
-   pnpm --filter @studio/server typecheck
+   pnpm run build:libs
    pnpm --filter @studio/protocol typecheck
+   pnpm --filter @studio/adapters typecheck
+   pnpm --filter @studio/server typecheck
+   pnpm --filter @studio/web typecheck
    ```
 3. **Commit + push** — chỉ stage file thuộc scope:
    ```bash
@@ -61,9 +64,14 @@ Dấu hiệu: `/home/admin/token-studio/.git` tồn tại, `systemctl is-active 
    = `tsc -b packages/protocol packages/adapters apps/server` + `vite build` (web).
    Build fail → **dừng tại đây**. Không restart. Prod vẫn đang chạy bản cũ, đó là trạng thái an toàn.
 5. **Restart** (bắt buộc khi chạm server/packages/env/unit):
-   ```bash
-   sudo systemctl restart token-studio
-   ```
+   - Kiểm trước `activeSessions` để không giết turn đang chạy dở (kể cả project khác):
+     ```bash
+     curl -fsS http://127.0.0.1:4310/api/health
+     ```
+   - Khi `activeSessions` rỗng (hoặc được user xác nhận):
+     ```bash
+     sudo systemctl restart token-studio
+     ```
    Vì sao phải restart: node giữ module cũ trong RAM, `apps/server/dist` mới chỉ có trên đĩa; migration DB + `recoverInterruptedTurns()` chỉ chạy lúc boot.
    Downtime ~15–16s; turn đang chạy bị đánh `status='error'`.
 6. **Verify** — 3 lệnh này, dán output vào báo cáo:
@@ -95,16 +103,26 @@ Nếu chỉ đổi web: bỏ bước 5, nhưng vẫn phải verify (`curl` 200 +
    pnpm install --frozen-lockfile
    ```
 2. Dev local: `pnpm dev` (build libs + server + vite).
-3. Deploy: **push trước, rồi để VPS pull**. Một lệnh:
-   ```bash
-   ssh vps 'cd /home/admin/token-studio \
-     && git fetch -q origin \
-     && git merge --ff-only origin/main \
-     && pnpm install --frozen-lockfile \
-     && pnpm build \
-     && sudo systemctl restart token-studio \
-     && systemctl is-active token-studio'
-   ```
+3. Deploy: **push trước, rồi để VPS pull**.
+   - Nếu chỉ sửa `apps/web/**` (UI thuần):
+     ```bash
+     ssh vps 'cd /home/admin/token-studio \
+       && git fetch -q origin \
+       && git merge --ff-only origin/main \
+       && pnpm install --frozen-lockfile \
+       && pnpm --filter @studio/web build'
+     ```
+   - Nếu sửa `apps/server/**` hoặc `packages/**` (kiểm `activeSessions` rỗng qua `/api/health` trước khi restart):
+     ```bash
+     ssh vps 'cd /home/admin/token-studio \
+       && git fetch -q origin \
+       && git merge --ff-only origin/main \
+       && pnpm install --frozen-lockfile \
+       && pnpm build \
+       && curl -fsS http://127.0.0.1:4310/api/health \
+       && sudo systemctl restart token-studio \
+       && systemctl is-active token-studio'
+     ```
    `--ff-only` chặn trường hợp VPS có commit lạ mà m không biết. Fail → **dừng, báo**, không `reset --hard`.
    `--frozen-lockfile` chặn lockfile drift giữa máy m và VPS.
 
