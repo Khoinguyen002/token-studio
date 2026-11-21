@@ -130,11 +130,19 @@ const pruneInterval = setInterval(() => {
 }, 60 * 60 * 1000);
 pruneInterval.unref?.();
 
-const sessionManager = new AgentSessionManager(registry, repo, {
-  store: logStore,
-  bus: loggerBus,
-  proxy: llmProxy,
-});
+const sessionManager = new AgentSessionManager(
+  registry,
+  repo,
+  {
+    store: logStore,
+    bus: loggerBus,
+    proxy: llmProxy,
+  },
+  async (apiKey) => {
+    const catalog = await modelCatalog.getModels(apiKey);
+    return catalog.models.map((m) => m.id);
+  },
+);
 
 const ALLOWED_HOST_SET = new Set(config.allowedHosts);
 

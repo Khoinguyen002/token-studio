@@ -23,6 +23,7 @@ import {
   type TurnStatus,
   type UsageMetrics,
 } from "@studio/protocol";
+import { requestSessionTitle } from "./title.js";
 import type { StudioRepository } from "../db/repository.js";
 import type { LoggerBus } from "../logging/bus.js";
 import type { LlmProxyLiveEvent, LlmProxyManager } from "../logging/llm-proxy.js";
@@ -210,21 +211,25 @@ interface ActiveTurnRuntime {
 export class AgentSessionManager {
   private readonly activeTurns = new Map<string, ActiveTurnRuntime>();
   private readonly compactingSessions = new Set<string>();
+  private readonly titlingSessions = new Set<string>();
   private readonly deletingSessions = new Set<string>();
   private readonly subscribers = new Set<(event: StudioEvent) => void>();
   private readonly registry: AdapterRegistry;
   private readonly repo: StudioRepository;
   private readonly obs?: SessionObservability;
+  private readonly getAvailableModels?: (apiKey: string) => Promise<string[] | undefined>;
   private shuttingDown = false;
 
   constructor(
     registry: AdapterRegistry,
     repo: StudioRepository,
     obs?: SessionObservability,
+    getAvailableModels?: (apiKey: string) => Promise<string[] | undefined>,
   ) {
     this.registry = registry;
     this.repo = repo;
     this.obs = obs;
+    this.getAvailableModels = getAvailableModels;
 
     this.registry.semaphore.setOnChange((stats) => {
       this.broadcast({
@@ -525,6 +530,15 @@ export class AgentSessionManager {
           title: autoTitle,
           updatedAt: startedAt,
           lastMessageAt: startedAt,
+        });
+        // Async LLM label replaces the placeholder when ready; never blocks the turn.
+        this.maybeGenerateTitle({
+          sessionId: session.id,
+          placeholderTitle: autoTitle,
+          prompt: params.prompt,
+          attachedContext: params.attachedContext,
+          apiKey: params.apiKey,
+          sessionModel: session.model,
         });
       }
     } else {
@@ -1218,6 +1232,64 @@ export class AgentSessionManager {
 
       resolveDone();
     }
+  }
+
+  // Fire-and-forget LLM title generation for fresh sessions. The truncated-prompt
+  // placeholder stays on any failure; a manual rename/delete/archive wins the race.
+  private maybeGenerateTitle(params: {
+    sessionId: string;
+    placeholderTitle: string;
+    prompt: string;
+    attachedContext?: AttachedContext[];
+    apiKey: string;
+    sessionModel: string;
+  }): void {
+    const { sessionId, placeholderTitle, prompt, attachedContext, apiKey, sessionModel } = params;
+    if (!apiKey.trim() || this.titlingSessions.has(sessionId)) return;
+    if (!prompt.trim() && !(attachedContext && attachedContext.length > 0)) return;
+
+    this.titlingSessions.add(sessionId);
+    const startedAt = Date.now();
+    void (async () => {
+      try {
+        let availableModels: string[] | undefined;
+        try {
+          availableModels = await this.getAvailableModels?.(apiKey);
+        } catch {
+          // catalog unavailable — fall back to default flash preference
+        }
+        const model = pickCompactModel(undefined, availableModels, sessionModel);
+        const title = await requestSessionTitle({ apiKey, model, prompt, attachedContext });
+        if (this.shuttingDown) return;
+        const current = this.repo.getSession(sessionId);
+        // Only replace our own placeholder: user may have renamed/deleted/archived meanwhile.
+        if (!current || current.archived || current.title !== placeholderTitle) return;
+        const now = Date.now();
+        this.repo.updateSession(sessionId, { title });
+        this.broadcast({
+          type: "session_updated",
+          sessionId,
+          title,
+          updatedAt: now,
+          lastMessageAt: current.lastMessageAt,
+        });
+        this.obs?.bus.info(
+          "agent",
+          "session.title_generated",
+          `Auto-title via ${model} (${now - startedAt}ms): ${title}`,
+          { sessionId, durationMs: now - startedAt, data: { model, titleChars: title.length } },
+        );
+      } catch (err) {
+        this.obs?.bus.warn(
+          "agent",
+          "session.title_gen_failed",
+          `Auto-title failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300),
+          { sessionId },
+        );
+      } finally {
+        this.titlingSessions.delete(sessionId);
+      }
+    })();
   }
 
   async compactSession(params: {
