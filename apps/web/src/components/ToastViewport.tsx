@@ -54,8 +54,10 @@ const VARIANT_STYLES: Record<
   },
 };
 
-/** Horizontal drag distance (px) that commits a swipe-dismiss. */
+/** Drag distance (px, any direction) that commits a swipe-dismiss. */
 const SWIPE_THRESHOLD = 72;
+/** How far the exit animation continues along the swipe direction. */
+const EXIT_DISTANCE = 90;
 /** Collapsed stack: vertical peek offset + scale step per card behind the front. */
 const STACK_OFFSET = 10;
 const STACK_SCALE_STEP = 0.05;
@@ -79,12 +81,14 @@ function ToastCard({
   const onDismissRef = useRef(onDismiss);
   onDismissRef.current = onDismiss;
 
-  const [dragX, setDragX] = useState(0);
-  const dragRef = useRef<{ startX: number; pointerId: number; active: boolean }>({
-    startX: 0,
-    pointerId: -1,
-    active: false,
-  });
+  const [drag, setDrag] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [exitVec, setExitVec] = useState<{ x: number; y: number } | null>(null);
+  const dragRef = useRef<{
+    startX: number;
+    startY: number;
+    pointerId: number;
+    active: boolean;
+  }>({ startX: 0, startY: 0, pointerId: -1, active: false });
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -104,7 +108,7 @@ function ToastCard({
 
   const scheduleTimer = useCallback(() => {
     clearTimer();
-    if (toast.closing || hoveredRef.current) return;
+    if (toast.closing || hoveredRef.current || dragRef.current.active) return;
     const wait = Math.max(0, remainingRef.current);
     startedAtRef.current = Date.now();
     timerRef.current = window.setTimeout(() => {
@@ -131,16 +135,24 @@ function ToastCard({
   };
 
   const handleMouseLeave = () => {
+    if (dragRef.current.active) return; // captured drag keeps the timer paused
     hoveredRef.current = false;
     scheduleTimer();
   };
 
-  // Swipe horizontally to dismiss (touch or mouse drag). Vertical scroll stays native.
+  // Swipe in ANY direction (left/right/up/down) to dismiss; the card sticks 1:1
+  // to the cursor/touch while dragging. touch-action:none keeps vertical drags
+  // from being stolen by page scroll.
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (toast.closing) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     if ((e.target as HTMLElement).closest("button")) return;
-    dragRef.current = { startX: e.clientX, pointerId: e.pointerId, active: true };
+    dragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      pointerId: e.pointerId,
+      active: true,
+    };
     e.currentTarget.setPointerCapture(e.pointerId);
     hoveredRef.current = true;
     pauseTimer();
@@ -148,17 +160,25 @@ function ToastCard({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragRef.current.active || e.pointerId !== dragRef.current.pointerId) return;
-    setDragX(e.clientX - dragRef.current.startX);
+    setDrag({
+      x: e.clientX - dragRef.current.startX,
+      y: e.clientY - dragRef.current.startY,
+    });
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragRef.current.active || e.pointerId !== dragRef.current.pointerId) return;
     const dx = e.clientX - dragRef.current.startX;
+    const dy = e.clientY - dragRef.current.startY;
     dragRef.current.active = false;
-    if (Math.abs(dx) > SWIPE_THRESHOLD) {
+    const dist = Math.hypot(dx, dy);
+    if (dist > SWIPE_THRESHOLD) {
+      // Continue the exit animation along the swipe direction.
+      const k = EXIT_DISTANCE / dist;
+      setExitVec({ x: dx * k, y: dy * k });
       onDismissRef.current(toast.id);
     } else {
-      setDragX(0);
+      setDrag({ x: 0, y: 0 });
       hoveredRef.current = false;
       scheduleTimer();
     }
@@ -167,12 +187,13 @@ function ToastCard({
   const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragRef.current.active || e.pointerId !== dragRef.current.pointerId) return;
     dragRef.current.active = false;
-    setDragX(0);
+    setDrag({ x: 0, y: 0 });
     hoveredRef.current = false;
     scheduleTimer();
   };
 
-  const dragging = dragX !== 0;
+  const dragging = drag.x !== 0 || drag.y !== 0;
+  const dragDist = Math.hypot(drag.x, drag.y);
 
   return (
     <div
@@ -183,12 +204,17 @@ function ToastCard({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
-      style={{
-        touchAction: "pan-y",
-        transform: dragging ? `translateX(${dragX}px)` : undefined,
-        opacity: dragging ? Math.max(0.25, 1 - Math.abs(dragX) / 240) : undefined,
-        transition: dragging ? "none" : "transform 200ms ease-out, opacity 200ms ease-out",
-      }}
+      style={
+        {
+          touchAction: "none",
+          transform: dragging ? `translate(${drag.x}px, ${drag.y}px)` : undefined,
+          opacity: dragging ? Math.max(0.25, 1 - dragDist / 240) : undefined,
+          transition: dragging ? "none" : "transform 200ms ease-out, opacity 200ms ease-out",
+          ...(exitVec
+            ? { "--toast-exit-x": `${exitVec.x}px`, "--toast-exit-y": `${exitVec.y}px` }
+            : null),
+        } as React.CSSProperties
+      }
       className={`group relative overflow-hidden pointer-events-auto rounded-2xl bg-[#16161c]/95 backdrop-blur-xl border border-white/[0.095] ring-1 ring-inset ring-white/[0.04] shadow-[0_20px_50px_-12px_rgba(0,0,0,0.82),0_4px_16px_rgba(0,0,0,0.45)] ${
         dragging ? "select-none cursor-grabbing" : "cursor-grab"
       } ${toast.closing ? "agy-toast-out" : "agy-toast-in"}`}

@@ -141,7 +141,7 @@ a:focus-visible,
   }
   to {
     opacity: 0;
-    transform: translate3d(14px, 0, 0) scale(0.97);
+    transform: translate3d(var(--toast-exit-x, 14px), var(--toast-exit-y, 0px), 0) scale(0.97);
   }
 }
 
