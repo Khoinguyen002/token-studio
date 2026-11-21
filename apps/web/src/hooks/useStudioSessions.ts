@@ -1070,20 +1070,21 @@ export function useStudioSessions(onToast: NotifyFn) {
       try {
         if (isDraft) {
           const draftMeta = activeSessionRef.current;
-          const cleaned = effectivePrompt.replace(/\s+/g, " ").trim();
-          const initialTitle =
+          // Only pass a genuinely custom draft name. Otherwise let the server own
+          // naming: it sets the truncated-prompt placeholder, then async-generates
+          // an LLM label (agent/title.ts). Deriving the title here would make the
+          // server's auto-title trigger skip the session entirely.
+          const customTitle =
             draftMeta?.title &&
             draftMeta.title !== "New Conversation" &&
             draftMeta.title !== "New Project Chat"
               ? draftMeta.title
-              : cleaned.length > 60
-                ? `${cleaned.slice(0, 60)}…`
-                : cleaned || pendingFiles[0]?.name || "New Conversation";
+              : undefined;
 
           const { session } = await api.createSession({
             kind: draftMeta?.kind ?? "conversation",
             projectId: draftMeta?.projectId ?? undefined,
-            title: initialTitle,
+            title: customTitle,
             adapterId: opts.adapterId,
             model: opts.model,
             permissionMode: opts.permissionMode,

@@ -518,29 +518,37 @@ export class AgentSessionManager {
       startedAt,
     });
 
-    // Auto-title session on first turn if still using default title
-    if (storedTurn.seq === 1 && (DEFAULT_UNTITLED.has(session.title) || session.title.startsWith("Session "))) {
-      const cleaned = params.prompt.replace(/\s+/g, " ").trim();
-      const autoTitle = cleaned.length > 60 ? `${cleaned.slice(0, 60)}…` : cleaned;
-      if (autoTitle) {
-        this.repo.updateSession(session.id, { title: autoTitle, lastMessageAt: startedAt });
-        this.broadcast({
-          type: "session_updated",
-          sessionId: session.id,
-          title: autoTitle,
-          updatedAt: startedAt,
-          lastMessageAt: startedAt,
-        });
-        // Async LLM label replaces the placeholder when ready; never blocks the turn.
-        this.maybeGenerateTitle({
-          sessionId: session.id,
-          placeholderTitle: autoTitle,
-          prompt: params.prompt,
-          attachedContext: params.attachedContext,
-          apiKey: params.apiKey,
-          sessionModel: session.model,
-        });
-      }
+    // Auto-title on first turn when the title is still a default OR was derived
+    // from the prompt itself (older FE bundles / API clients send the truncated
+    // prompt as the title at creation). A genuinely custom name is left alone.
+    const cleanedPrompt = params.prompt.replace(/\s+/g, " ").trim();
+    const truncatedPrompt =
+      cleanedPrompt.length > 60 ? `${cleanedPrompt.slice(0, 60)}…` : cleanedPrompt;
+    const titleIsAuto =
+      DEFAULT_UNTITLED.has(session.title) ||
+      session.title.startsWith("Session ") ||
+      (truncatedPrompt.length > 0 && session.title === truncatedPrompt);
+    if (storedTurn.seq === 1 && titleIsAuto) {
+      // Empty prompt + attachments only: keep current title as placeholder; the
+      // LLM label can still be generated from the attachments.
+      const autoTitle = truncatedPrompt || session.title;
+      this.repo.updateSession(session.id, { title: autoTitle, lastMessageAt: startedAt });
+      this.broadcast({
+        type: "session_updated",
+        sessionId: session.id,
+        title: autoTitle,
+        updatedAt: startedAt,
+        lastMessageAt: startedAt,
+      });
+      // Async LLM label replaces the placeholder when ready; never blocks the turn.
+      this.maybeGenerateTitle({
+        sessionId: session.id,
+        placeholderTitle: autoTitle,
+        prompt: params.prompt,
+        attachedContext: params.attachedContext,
+        apiKey: params.apiKey,
+        sessionModel: session.model,
+      });
     } else {
       this.broadcast({
         type: "session_updated",
