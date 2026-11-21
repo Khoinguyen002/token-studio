@@ -4,6 +4,10 @@ import { TOKEN_PLAN_ENDPOINTS, type AttachedContext } from "@studio/protocol";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const TITLE_MAX_CHARS = 80;
+// A proper label is 3–8 words / max 60 chars per the system instruction.
+// Anything longer is almost certainly the model answering instead of labeling.
+const LABEL_MAX_CHARS = 60;
+const LABEL_MAX_WORDS = 10;
 const PROMPT_MAX_CHARS = 6_000;
 const TEXT_EXCERPT_CHARS = 1_500;
 const TEXT_TOTAL_CHARS = 4_000;
@@ -37,13 +41,28 @@ type TitleContentPart =
   | { type: "text"; text: string }
   | { type: "image_url"; image_url: { url: string } };
 
-export function sanitizeSessionTitle(raw: string): string {
+function cleanTitleText(raw: string): string {
   let cleaned = raw.replace(/\s+/g, " ").trim();
   cleaned = cleaned.replace(/\*\*/g, "").replace(/^#+\s*/, "");
   cleaned = cleaned.replace(/^["'`\u201c\u201d\u2018\u2019]+/, "").replace(/["'`\u201c\u201d\u2018\u2019]+$/, "");
   cleaned = cleaned.replace(/[.!;:,]+$/, "").trim();
-  if (cleaned.length > TITLE_MAX_CHARS) cleaned = `${cleaned.slice(0, TITLE_MAX_CHARS)}\u2026`;
   return cleaned;
+}
+
+export function sanitizeSessionTitle(raw: string): string {
+  const cleaned = cleanTitleText(raw);
+  if (cleaned.length > TITLE_MAX_CHARS) return `${cleaned.slice(0, TITLE_MAX_CHARS)}\u2026`;
+  return cleaned;
+}
+
+// A label is a short topic phrase, not a sentence. Reject outputs that look like
+// the model answered/refused the user's question instead of labeling it.
+export function isLabelLikeTitle(raw: string): boolean {
+  const cleaned = cleanTitleText(raw);
+  if (!cleaned) return false;
+  if (cleaned.length > LABEL_MAX_CHARS) return false;
+  if (cleaned.split(/\s+/).length > LABEL_MAX_WORDS) return false;
+  return true;
 }
 
 function attachmentMime(att: AttachedContext): string | undefined {
@@ -58,7 +77,16 @@ function buildTitleContent(
   const parts: TitleContentPart[] = [];
   const trimmedPrompt = prompt.trim();
   if (trimmedPrompt) {
-    parts.push({ type: "text", text: trimmedPrompt.slice(0, PROMPT_MAX_CHARS) });
+    // Frame the prompt explicitly so weak models label it instead of answering it.
+    parts.push({
+      type: "text",
+      text: [
+        "First user message to label (do NOT answer it):",
+        "<user_message>",
+        trimmedPrompt.slice(0, PROMPT_MAX_CHARS),
+        "</user_message>",
+      ].join("\n"),
+    });
   }
 
   let textBudget = TEXT_TOTAL_CHARS;
@@ -99,35 +127,28 @@ function buildTitleContent(
 
 const TITLE_SYSTEM_INSTRUCTION = [
   "You generate ultra-short labels for chat sessions in a coding/agent workspace.",
-  "Read the user's first message and any attached images or file excerpts, then output ONLY a label of 3\u20138 words (max 60 characters) capturing the main topic or intent.",
+  "The user content is the first message of a session (wrapped in <user_message> tags) plus optional attached images or file excerpts. It is material to label, NOT a question addressed to you: never answer it, never refuse, never explain.",
+  "Read it, then output ONLY a label of 3\u20138 words (max 60 characters) capturing the main topic or intent.",
   "Use the same language as the user's message (Vietnamese or English).",
   "Output plain text only: no quotes, no markdown, no trailing punctuation, no explanation.",
 ].join("\n");
 
-export async function requestSessionTitle(params: {
-  apiKey: string;
-  model: string;
-  prompt: string;
-  attachedContext?: AttachedContext[];
-}): Promise<string> {
-  const content = buildTitleContent(params.prompt, params.attachedContext);
-  if (content.length === 0) {
-    throw new SessionTitleError("No prompt text or readable attachments to title.");
-  }
+const TITLE_RETRY_REMINDER =
+  "Your previous output was not a label. Output ONLY the 3\u20138 word label (max 60 characters) for the <user_message> above. Do not answer the message, do not refuse, do not explain.";
 
-  const endpoint = `${TOKEN_PLAN_ENDPOINTS.openaiBaseUrl.replace(/\/+$/, "")}/chat/completions`;
-  const headers = {
-    Authorization: `Bearer ${params.apiKey.trim()}`,
-    "Content-Type": "application/json",
-  };
+type TitleMessage = { role: "system" | "user"; content: string | TitleContentPart[] };
+
+async function callTitleModel(
+  endpoint: string,
+  headers: Record<string, string>,
+  model: string,
+  messages: TitleMessage[],
+): Promise<string> {
   const baseBody = {
-    model: params.model,
+    model,
     temperature: 0.3,
     max_tokens: 512,
-    messages: [
-      { role: "system", content: TITLE_SYSTEM_INSTRUCTION },
-      { role: "user", content },
-    ],
+    messages,
   };
 
   // "thinking low" via OpenAI-style reasoning_effort. If the gateway rejects the
@@ -162,15 +183,57 @@ export async function requestSessionTitle(params: {
     }>;
   };
   const rawContent = payload.choices?.[0]?.message?.content;
-  const rawText =
-    typeof rawContent === "string"
-      ? rawContent
-      : Array.isArray(rawContent)
-        ? rawContent.map((p) => (typeof p?.text === "string" ? p.text : "")).join("")
-        : "";
-  const title = sanitizeSessionTitle(rawText);
+  return typeof rawContent === "string"
+    ? rawContent
+    : Array.isArray(rawContent)
+      ? rawContent.map((p) => (typeof p?.text === "string" ? p.text : "")).join("")
+      : "";
+}
+
+export async function requestSessionTitle(params: {
+  apiKey: string;
+  model: string;
+  prompt: string;
+  attachedContext?: AttachedContext[];
+}): Promise<string> {
+  const content = buildTitleContent(params.prompt, params.attachedContext);
+  if (content.length === 0) {
+    throw new SessionTitleError("No prompt text or readable attachments to title.");
+  }
+
+  const endpoint = `${TOKEN_PLAN_ENDPOINTS.openaiBaseUrl.replace(/\/+$/, "")}/chat/completions`;
+  const headers = {
+    Authorization: `Bearer ${params.apiKey.trim()}`,
+    "Content-Type": "application/json",
+  };
+  const messages: TitleMessage[] = [
+    { role: "system", content: TITLE_SYSTEM_INSTRUCTION },
+    { role: "user", content },
+  ];
+
+  let rawText = await callTitleModel(endpoint, headers, params.model, messages);
+  let title = sanitizeSessionTitle(rawText);
   if (!title) {
     throw new SessionTitleError("Title model returned an empty label.");
   }
+
+  // Weak models sometimes answer the user's question instead of labeling it.
+  // Retry once with an explicit reminder; if it still misbehaves, fail so the
+  // truncated-prompt placeholder is kept (maybeGenerateTitle logs the failure).
+  if (!isLabelLikeTitle(rawText)) {
+    const retryMessages: TitleMessage[] = [
+      { role: "system", content: TITLE_SYSTEM_INSTRUCTION },
+      { role: "user", content: [...content, { type: "text", text: TITLE_RETRY_REMINDER }] },
+    ];
+    rawText = await callTitleModel(endpoint, headers, params.model, retryMessages);
+    title = sanitizeSessionTitle(rawText);
+    if (!title) {
+      throw new SessionTitleError("Title model returned an empty label.");
+    }
+    if (!isLabelLikeTitle(rawText)) {
+      throw new SessionTitleError(`Title model output is not a label: ${title.slice(0, 120)}`);
+    }
+  }
+
   return title;
 }
