@@ -77,7 +77,7 @@ Dấu hiệu: `/home/admin/token-studio/.git` tồn tại, `systemctl is-active 
      ```bash
      sudo systemctl restart token-studio
      ```
-     Deploy từ trong app: turn duy nhất đang chạy thường là **turn của chính agent deploy** — restart sẽ giết nó (`status='error'`). Phải nêu rõ và chờ user xác nhận. Muốn verify vẫn chạy sau khi agent chết: detached script (`sleep N → restart → sleep 18 → ghi output verify + PRAGMA user_version vào .deploy-verify.log trong repo, untracked, không commit`); user reload browser, agent turn mới đọc log báo cáo.
+     Deploy từ trong app: turn duy nhất đang chạy thường là **turn của chính agent deploy** — restart sẽ giết nó (`status='error'`). Phải nêu rõ và chờ user xác nhận. Quy trình: restart là **hành động cuối** của turn (agent chết ngay sau đó); user reload browser; **turn mới** chạy verify 3 lệnh ở bước 6 + `PRAGMA user_version` rồi báo cáo. Không dùng script detached.
    Vì sao phải restart: node giữ module cũ trong RAM, `apps/server/dist` mới chỉ có trên đĩa; migration DB + `recoverInterruptedTurns()` chỉ chạy lúc boot.
    Downtime ~15–16s; turn đang chạy bị đánh `status='error'`.
 6. **Verify** — 3 lệnh này, dán output vào báo cáo:

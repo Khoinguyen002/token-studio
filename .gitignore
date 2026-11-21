@@ -61,7 +61,3 @@ Thumbs.db
 
 # ---------- misc ----------
 *.local
-
-# ---------- deploy helpers (transient, not product code) ----------
-.deploy-verify.sh
-.deploy-verify.log
