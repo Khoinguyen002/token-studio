@@ -14,6 +14,8 @@ import type {
   LogsStatsResponse,
   PermissionMode,
   ProjectRecord,
+  QueuedMessage,
+  RevertSessionResult,
   SessionContextStats,
   SessionDetail,
   SessionKind,
@@ -272,6 +274,37 @@ export const api = {
     requestJson<CompactSessionResult>(`/api/sessions/${encodeURIComponent(id)}/compact`, {
       method: "POST",
       body: JSON.stringify(model ? { model } : {}),
+    }),
+  listQueue: (id: string) =>
+    requestJson<{ items: QueuedMessage[] }>(`/api/sessions/${encodeURIComponent(id)}/queue`),
+  enqueueMessage: (
+    id: string,
+    payload: {
+      prompt: string;
+      attachedContext?: AttachedContext[];
+      adapterId: AdapterId;
+      model: string;
+      permissionMode: PermissionMode;
+    },
+  ) =>
+    requestJson<{ item: QueuedMessage; items: QueuedMessage[] }>(
+      `/api/sessions/${encodeURIComponent(id)}/queue`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  removeQueuedMessage: (id: string, messageId: string) =>
+    requestJson<{ items: QueuedMessage[] }>(
+      `/api/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(messageId)}`,
+      { method: "DELETE" },
+    ),
+  sendQueuedNow: (id: string, messageId: string) =>
+    requestJson<{ ok: boolean; abortedActive: boolean }>(
+      `/api/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(messageId)}/send-now`,
+      { method: "POST" },
+    ),
+  revertSession: (id: string, turnId: string) =>
+    requestJson<RevertSessionResult>(`/api/sessions/${encodeURIComponent(id)}/revert`, {
+      method: "POST",
+      body: JSON.stringify({ turnId }),
     }),
   uploadAttachments: async (
     sessionId: string,

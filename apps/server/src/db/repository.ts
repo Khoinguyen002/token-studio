@@ -7,6 +7,7 @@ import type {
   AttachedContext,
   PermissionMode,
   ProjectRecord,
+  QueuedMessage,
   SessionDetail,
   SessionKind,
   SessionSummary,
@@ -49,6 +50,7 @@ interface RawSessionRow {
   compacted_archive_path?: string | null;
   compacted_at?: number | null;
   compacted_up_to_seq?: number | null;
+  handover_kind?: string | null;
   pinned: number;
   archived: number;
   created_at: number;
@@ -131,12 +133,47 @@ function mapSessionRow(row: RawSessionRow): SessionSummary {
     compactedAt: row.compacted_at != null ? Number(row.compacted_at) : undefined,
     compactedUpToSeq: row.compacted_up_to_seq != null ? Number(row.compacted_up_to_seq) : undefined,
     hasCompactedSummary: Boolean(row.compacted_summary && String(row.compacted_summary).trim().length > 0),
+    handoverKind:
+      row.handover_kind === "revert" ? "revert" : row.handover_kind === "compact" ? "compact" : undefined,
     pinned: Boolean(row.pinned),
     archived: Boolean(row.archived),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
     lastMessageAt: Number(row.last_message_at),
     turnCount: Number(row.turn_count ?? 0),
+  };
+}
+
+interface RawQueuedMessageRow {
+  id: string;
+  session_id: string;
+  prompt: string;
+  attached_context_json: string | null;
+  adapter_id: AdapterId;
+  model: string;
+  permission_mode: PermissionMode;
+  created_at: number;
+}
+
+function mapQueuedMessageRow(row: RawQueuedMessageRow): QueuedMessage {
+  let attachedContext: AttachedContext[] | undefined;
+  if (row.attached_context_json) {
+    try {
+      const parsed = JSON.parse(String(row.attached_context_json)) as AttachedContext[];
+      if (Array.isArray(parsed) && parsed.length > 0) attachedContext = parsed;
+    } catch {
+      attachedContext = undefined;
+    }
+  }
+  return {
+    id: String(row.id),
+    sessionId: String(row.session_id),
+    prompt: String(row.prompt),
+    attachedContext,
+    adapterId: row.adapter_id as AdapterId,
+    model: String(row.model),
+    permissionMode: row.permission_mode as PermissionMode,
+    createdAt: Number(row.created_at),
   };
 }
 
@@ -401,10 +438,11 @@ export class StudioRepository {
     archivePath: string | null;
     compactedAt: number | null;
     compactedUpToSeq: number | null;
+    handoverKind: "compact" | "revert" | null;
   } | null {
     const row = this.db
       .prepare(
-        `SELECT compacted_summary, compacted_archive_path, compacted_at, compacted_up_to_seq
+        `SELECT compacted_summary, compacted_archive_path, compacted_at, compacted_up_to_seq, handover_kind
          FROM sessions
          WHERE id = ?`,
       )
@@ -414,6 +452,7 @@ export class StudioRepository {
           compacted_archive_path?: string | null;
           compacted_at?: number | null;
           compacted_up_to_seq?: number | null;
+          handover_kind?: string | null;
         }
       | undefined;
     if (!row) return null;
@@ -422,6 +461,8 @@ export class StudioRepository {
       archivePath: row.compacted_archive_path ? String(row.compacted_archive_path) : null,
       compactedAt: row.compacted_at != null ? Number(row.compacted_at) : null,
       compactedUpToSeq: row.compacted_up_to_seq != null ? Number(row.compacted_up_to_seq) : null,
+      handoverKind:
+        row.handover_kind === "revert" ? "revert" : row.handover_kind === "compact" ? "compact" : null,
     };
   }
 
@@ -571,6 +612,7 @@ export class StudioRepository {
       compactedAt?: number | null;
       compactedUpToSeq?: number | null;
       resetExternalSessionId?: boolean;
+      handoverKind?: "compact" | "revert" | null;
     },
   ): SessionSummary | null {
     const current = this.getSession(id);
@@ -595,6 +637,10 @@ export class StudioRepository {
     if (data.resetExternalSessionId) {
       sets.push("external_session_id = NULL");
     }
+    if (data.handoverKind !== undefined) {
+      sets.push("handover_kind = ?");
+      params.push(data.handoverKind);
+    }
 
     params.push(id);
     this.db.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE id = ?`).run(...params);
@@ -603,7 +649,7 @@ export class StudioRepository {
 
   clearPendingCompactedSummary(id: string): void {
     this.db
-      .prepare(`UPDATE sessions SET compacted_summary = NULL, updated_at = ? WHERE id = ?`)
+      .prepare(`UPDATE sessions SET compacted_summary = NULL, handover_kind = NULL, updated_at = ? WHERE id = ?`)
       .run(Date.now(), id);
   }
 
@@ -774,5 +820,103 @@ export class StudioRepository {
         patch.durationMs,
         turnId,
       );
+  }
+
+  /** Delete a turn and everything after it (revert). Returns the number of removed turns. */
+  deleteTurnsFromSeq(sessionId: string, fromSeq: number): number {
+    return withTransaction(this.db, () => {
+      const info = this.db
+        .prepare(`DELETE FROM turns WHERE session_id = ? AND seq >= ?`)
+        .run(sessionId, fromSeq);
+      const last = this.db
+        .prepare(
+          `SELECT MAX(COALESCE(finished_at, started_at)) AS ts FROM turns WHERE session_id = ?`,
+        )
+        .get(sessionId) as { ts?: number | null } | undefined;
+      const now = Date.now();
+      this.db
+        .prepare(`UPDATE sessions SET last_message_at = ?, updated_at = ? WHERE id = ?`)
+        .run(last?.ts != null ? Number(last.ts) : now, now, sessionId);
+      return Number(info.changes ?? 0);
+    });
+  }
+
+  // ---- Queued messages ----
+
+  listQueuedMessages(sessionId: string): QueuedMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM queued_messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(sessionId) as unknown as RawQueuedMessageRow[];
+    return rows.map(mapQueuedMessageRow);
+  }
+
+  getQueuedMessage(id: string): QueuedMessage | null {
+    const row = this.db
+      .prepare(`SELECT * FROM queued_messages WHERE id = ?`)
+      .get(id) as unknown as RawQueuedMessageRow | undefined;
+    return row ? mapQueuedMessageRow(row) : null;
+  }
+
+  insertQueuedMessage(input: {
+    id: string;
+    sessionId: string;
+    prompt: string;
+    attachedContext?: AttachedContext[];
+    adapterId: AdapterId;
+    model: string;
+    permissionMode: PermissionMode;
+    createdAt: number;
+  }): QueuedMessage {
+    this.db
+      .prepare(
+        `INSERT INTO queued_messages (
+           id, session_id, prompt, attached_context_json,
+           adapter_id, model, permission_mode, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.sessionId,
+        input.prompt,
+        input.attachedContext && input.attachedContext.length > 0
+          ? JSON.stringify(input.attachedContext)
+          : null,
+        input.adapterId,
+        input.model,
+        input.permissionMode,
+        input.createdAt,
+      );
+    return this.getQueuedMessage(input.id)!;
+  }
+
+  deleteQueuedMessage(id: string): boolean {
+    const info = this.db.prepare(`DELETE FROM queued_messages WHERE id = ?`).run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  /** Atomically fetch + remove a specific queued message (Send now). */
+  takeQueuedMessage(id: string): QueuedMessage | null {
+    return withTransaction(this.db, () => {
+      const msg = this.getQueuedMessage(id);
+      if (!msg) return null;
+      this.db.prepare(`DELETE FROM queued_messages WHERE id = ?`).run(id);
+      return msg;
+    });
+  }
+
+  /** Atomically pop the oldest queued message of a session (auto-drain). */
+  popNextQueuedMessage(sessionId: string): QueuedMessage | null {
+    return withTransaction(this.db, () => {
+      const row = this.db
+        .prepare(
+          `SELECT * FROM queued_messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 1`,
+        )
+        .get(sessionId) as unknown as RawQueuedMessageRow | undefined;
+      if (!row) return null;
+      this.db.prepare(`DELETE FROM queued_messages WHERE id = ?`).run(String(row.id));
+      return mapQueuedMessageRow(row);
+    });
   }
 }

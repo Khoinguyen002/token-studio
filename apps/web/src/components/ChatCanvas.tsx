@@ -6,6 +6,7 @@ import {
   type AttachedContext,
   type PermissionMode,
   type ProjectRecord,
+  type QueuedMessage,
   type SessionContextStats,
   type SessionDetail,
   type SessionSummary,
@@ -30,6 +31,7 @@ import {
   Gauge,
   GitBranch,
   Globe,
+  ListPlus,
   Loader2,
   Lock,
   MessageSquare,
@@ -47,14 +49,17 @@ import {
   Square,
   SquarePen,
   Terminal,
+  Undo2,
   Wrench,
   X,
+  Zap,
 } from "lucide-react";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useSmoothStream } from "../hooks/useSmoothStream";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../hooks/useStudioSessions";
 import { buildApiAssetUrl } from "../lib/api";
 import { MarkdownView } from "./MarkdownView";
+import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
 import { cn } from "../lib/cn";
 import { Button } from "./ui/Button";
@@ -104,6 +109,11 @@ interface ChatCanvasProps {
   contextStats?: SessionContextStats | null;
   isCompacting?: boolean;
   onCompactSession?: () => Promise<boolean>;
+  queue?: QueuedMessage[];
+  onSendQueuedNow?: (messageId: string) => void;
+  onRemoveQueued?: (messageId: string) => void;
+  onEditQueued?: (msg: QueuedMessage) => void;
+  onRevertTurn?: (sessionId: string, turnId: string) => Promise<boolean>;
   onOpenSessionLogs?: () => void;
   onInspectTurn: (turnId: string) => void;
   onOpenMobileSidebar?: () => void;
@@ -371,6 +381,8 @@ const TurnItem = memo(function TurnItem({
   onInspectTurn,
   onStreamProgress,
   onNotify,
+  onRevertTurn,
+  revertDisabled = false,
 }: {
   turn: StoredTurn;
   workDir: string;
@@ -379,6 +391,8 @@ const TurnItem = memo(function TurnItem({
   onInspectTurn: (turnId: string) => void;
   onStreamProgress?: () => void;
   onNotify: NotifyFn;
+  onRevertTurn?: (turn: StoredTurn) => void;
+  revertDisabled?: boolean;
 }) {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
@@ -683,6 +697,20 @@ const TurnItem = memo(function TurnItem({
             </Button>
           )}
 
+          {!isLive && onRevertTurn && !turn.id.startsWith("opt-") && (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={revertDisabled}
+              onClick={() => onRevertTurn(turn)}
+              title="Revert to here — xoá turn này và các turn sau, đưa prompt + file đính kèm về ô nhập"
+              aria-label="Revert to here"
+              className="-ml-1 gap-1 text-zinc-500 hover:text-amber-300 disabled:opacity-40"
+            >
+              <Undo2 className="w-4 h-4 sm:w-3 sm:h-3" />
+            </Button>
+          )}
+
           <span className="font-mono text-zinc-500">{turn.model}</span>
           {segments.length > 0 && turn.status === "queued" && (
             <span className="agy-shimmer-text font-medium">Queued</span>
@@ -761,6 +789,10 @@ interface ChatComposerProps {
   draft: string;
   attachedContext: AttachedContext[];
   pendingFiles: PendingUploadFile[];
+  queue?: QueuedMessage[];
+  onSendQueuedNow?: (messageId: string) => void;
+  onRemoveQueued?: (messageId: string) => void;
+  onEditQueued?: (msg: QueuedMessage) => void;
   onDraftChange: (v: string) => void;
   onRemoveContext: (idx: number) => void;
   onAddFiles: (files: File[]) => void;
@@ -825,6 +857,10 @@ const ChatComposer = memo(function ChatComposer({
   draft,
   attachedContext = [],
   pendingFiles = [],
+  queue = [],
+  onSendQueuedNow,
+  onRemoveQueued,
+  onEditQueued,
   onDraftChange,
   onRemoveContext,
   onAddFiles,
@@ -917,7 +953,7 @@ const ChatComposer = memo(function ChatComposer({
 
   const handleSubmit = () => {
     const trimmed = draft.trim();
-    if ((!trimmed && pendingFiles.length === 0) || isRunning || isSubmitting) return;
+    if ((!trimmed && pendingFiles.length === 0) || isSubmitting) return;
     if (!session.workDirExists) {
       onNotify(`Thư mục làm việc không còn tồn tại trên đĩa: ${session.workDir}`, "error");
       return;
@@ -960,6 +996,7 @@ const ChatComposer = memo(function ChatComposer({
     }
   };
 
+  const hasDraftToSend = draft.trim().length > 0 || pendingFiles.length > 0;
   const canSend =
     (draft.trim().length > 0 || pendingFiles.length > 0) &&
     session.workDirExists &&
@@ -1086,6 +1123,72 @@ const ChatComposer = memo(function ChatComposer({
             </div>
           )}
 
+        {queue.length > 0 && (
+          <div className="mb-2 space-y-1.5">
+            <div className="px-1 flex items-center gap-1.5 text-[11px] text-zinc-500">
+              <ListPlus className="w-3 h-3" />
+              <span>Hàng đợi ({queue.length}) — tự gửi lần lượt khi turn xong</span>
+            </div>
+            {queue.map((msg, idx) => (
+              <div
+                key={msg.id}
+                className="flex items-start gap-2 px-3 py-2 rounded-xl border border-white/[0.08] bg-agy-surface/80"
+              >
+                <span className="text-[10px] font-mono text-zinc-500 mt-0.5 shrink-0">{idx + 1}</span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-xs text-zinc-200 line-clamp-2 whitespace-pre-wrap break-words">
+                    {msg.prompt}
+                  </div>
+                  {msg.attachedContext && msg.attachedContext.length > 0 && (
+                    <div className="mt-0.5 inline-flex items-center gap-1 text-[10px] text-zinc-500">
+                      <Paperclip className="w-2.5 h-2.5" />
+                      {msg.attachedContext.length} file
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {onSendQueuedNow && (
+                    <Button
+                      variant="bare"
+                      size="icon-sm"
+                      onClick={() => onSendQueuedNow(msg.id)}
+                      title="Send now — dừng turn hiện tại và gửi ngay tin này"
+                      aria-label="Send now"
+                      className="text-amber-300 hover:bg-amber-500/15"
+                    >
+                      <Zap className="w-3.5 h-3.5" />
+                    </Button>
+                  )}
+                  {onEditQueued && (
+                    <Button
+                      variant="bare"
+                      size="icon-sm"
+                      onClick={() => onEditQueued(msg)}
+                      title="Sửa — đưa tin này về ô nhập"
+                      aria-label="Edit queued message"
+                      className="text-zinc-400 hover:text-zinc-100"
+                    >
+                      <SquarePen className="w-3.5 h-3.5" />
+                    </Button>
+                  )}
+                  {onRemoveQueued && (
+                    <Button
+                      variant="bare"
+                      size="icon-sm"
+                      onClick={() => onRemoveQueued(msg.id)}
+                      title="Xoá khỏi hàng đợi"
+                      aria-label="Remove queued message"
+                      className="text-zinc-400 hover:text-rose-300"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
         <div
           onDragOver={(e) => {
             if (e.dataTransfer.types.includes("Files")) {
@@ -1197,8 +1300,10 @@ const ChatComposer = memo(function ChatComposer({
             value={draft}
             onChange={(e) => onDraftChange(e.target.value)}
             onPaste={handlePaste}
+            enterKeyHint={isMobile ? "enter" : "send"}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              // On mobile the keyboard's return key must insert a newline; sending is button-only.
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !isMobile) {
                 e.preventDefault();
                 handleSubmit();
               }
@@ -1389,6 +1494,22 @@ const ChatComposer = memo(function ChatComposer({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {isRunning && hasDraftToSend && (
+                <Button
+                  variant="primary"
+                  size="icon-md"
+                  disabled={!canSend}
+                  onClick={handleSubmit}
+                  title="Xếp hàng (Enter) — tự gửi khi turn hiện tại xong"
+                  aria-label="Queue message"
+                >
+                  {isSubmitting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <ListPlus className="w-4.5 h-4.5 sm:w-4 sm:h-4" />
+                  )}
+                </Button>
+              )}
               {isRunning ? (
                 <Button
                   variant="destructive"
@@ -1489,6 +1610,11 @@ export function ChatCanvas({
   contextStats,
   isCompacting = false,
   onCompactSession,
+  queue = [],
+  onSendQueuedNow,
+  onRemoveQueued,
+  onEditQueued,
+  onRevertTurn,
   onOpenSessionLogs,
   onInspectTurn,
   onOpenMobileSidebar,
@@ -1504,6 +1630,12 @@ export function ChatCanvas({
     setShowSummaryPreview(false);
   }, [session?.id, session?.compactedAt]);
   const headerMenuRef = useRef<HTMLDivElement | null>(null);
+  const [revertTarget, setRevertTarget] = useState<StoredTurn | null>(null);
+  const [reverting, setReverting] = useState(false);
+
+  const handleRevertTurn = useCallback((turn: StoredTurn) => {
+    setRevertTarget(turn);
+  }, []);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -1944,10 +2076,16 @@ export function ChatCanvas({
                         <FileText className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-emerald-300" />
                         <div className="flex-1 min-w-0 whitespace-normal">
                           <div className="text-xs font-medium leading-tight">
-                            {showSummaryPreview ? "Ẩn tóm tắt đã nén" : "Xem tóm tắt đã nén"}
+                            {session.handoverKind === "revert"
+                              ? showSummaryPreview
+                                ? "Ẩn context sau revert"
+                                : "Xem context sau revert"
+                              : showSummaryPreview
+                                ? "Ẩn tóm tắt đã nén"
+                                : "Xem tóm tắt đã nén"}
                           </div>
                           <div className="text-[10px] text-zinc-500 mt-0.5 leading-snug">
-                            Bản nén lúc{" "}
+                            {session.handoverKind === "revert" ? "Revert lúc" : "Bản nén lúc"}{" "}
                             {session.compactedAt
                               ? new Date(session.compactedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
                               : "—"}
@@ -2050,6 +2188,8 @@ export function ChatCanvas({
                 onInspectTurn={onInspectTurn}
                 onStreamProgress={scrollToBottomIfNear}
                 onNotify={onNotify}
+                onRevertTurn={onRevertTurn ? handleRevertTurn : undefined}
+                revertDisabled={isRunning || isCompacting}
               />
             ))
           )}
@@ -2077,11 +2217,87 @@ export function ChatCanvas({
         onRemovePendingFile={onRemovePendingFile}
         onUpdatePrefs={(p) => void onUpdateSessionPrefs(p)}
         onSend={onSendPrompt}
+        queue={queue}
+        onSendQueuedNow={onSendQueuedNow}
+        onRemoveQueued={onRemoveQueued}
+        onEditQueued={onEditQueued}
         onAbort={onAbort}
         onOpenAddProject={onOpenAddProject}
         onOpenSettings={onOpenSettings}
         onNotify={onNotify}
       />
+
+      <ModalShell
+        open={Boolean(revertTarget)}
+        onClose={() => {
+          if (!reverting) setRevertTarget(null);
+        }}
+        ariaLabel="Revert conversation"
+        panelClassName="w-full max-w-md bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+      >
+        {revertTarget && session && (
+          <div className="p-4 sm:p-5 space-y-3">
+            <div className="flex items-center gap-2 text-zinc-100">
+              <Undo2 className="w-4 h-4 text-amber-300 shrink-0" />
+              <h3 className="text-sm font-semibold">
+                Revert về trước turn #{revertTarget.seq}?
+              </h3>
+            </div>
+            <div className="text-xs text-zinc-400 leading-relaxed space-y-2">
+              <p>
+                Xoá{" "}
+                <span className="text-zinc-200 font-medium">
+                  {session.turns.filter((t) => t.seq >= revertTarget.seq).length} turn
+                </span>{" "}
+                (#{revertTarget.seq} → #{session.turns[session.turns.length - 1]?.seq}). Prompt +
+                file đính kèm của turn này sẽ được đưa về ô nhập để sửa & gửi lại. Các turn bị xoá
+                được archive dạng markdown trong thư mục archives của phiên.
+              </p>
+              <p>
+                Agent sẽ tiếp tục với thread mới và chỉ nhớ các turn còn lại — không nhớ các turn
+                đã xoá.
+              </p>
+              <p className="text-amber-300/90">
+                Lưu ý: file trên đĩa đã bị agent sửa trong các turn bị xoá sẽ KHÔNG được rollback.
+              </p>
+            </div>
+            <div className="max-h-24 overflow-y-auto rounded-lg border border-white/[0.07] bg-white/[0.03] px-2.5 py-2 text-[11px] text-zinc-300 whitespace-pre-wrap break-words">
+              {revertTarget.prompt.slice(0, 600)}
+              {revertTarget.prompt.length > 600 ? "…" : ""}
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <Button
+                variant="ghost"
+                size="md"
+                disabled={reverting}
+                onClick={() => setRevertTarget(null)}
+              >
+                Huỷ
+              </Button>
+              <Button
+                variant="destructive"
+                size="md"
+                disabled={reverting}
+                onClick={() => {
+                  if (!revertTarget || !session || !onRevertTurn || reverting) return;
+                  setReverting(true);
+                  void onRevertTurn(session.id, revertTarget.id).then((ok) => {
+                    setReverting(false);
+                    if (ok) setRevertTarget(null);
+                  });
+                }}
+              >
+                {reverting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Undo2 className="w-3.5 h-3.5" />
+                )}
+                <span>Revert</span>
+              </Button>
+            </div>
+          </div>
+        )}
+      </ModalShell>
     </main>
   );
 }

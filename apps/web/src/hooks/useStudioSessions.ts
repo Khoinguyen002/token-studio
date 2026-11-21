@@ -7,6 +7,7 @@ import {
   type CompactSessionResult,
   type PermissionMode,
   type ProjectRecord,
+  type QueuedMessage,
   type SessionDetail,
   type SessionSummary,
   type StoredTurn,
@@ -197,6 +198,7 @@ export function useStudioSessions(onToast: NotifyFn) {
   >({});
   const [submittingSessionId, setSubmittingSessionId] = useState<string | null>(null);
   const [compactingSessionId, setCompactingSessionId] = useState<string | null>(null);
+  const [queueBySession, setQueueBySession] = useState<Record<string, QueuedMessage[]>>({});
 
   const wsRef = useRef<WebSocket | null>(null);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
@@ -346,6 +348,14 @@ export function useStudioSessions(onToast: NotifyFn) {
         }
 
         setActiveSession(hydrated);
+        void api
+          .listQueue(sessionId)
+          .then((r) => {
+            if (!ac.signal.aborted) {
+              setQueueBySession((prev) => ({ ...prev, [sessionId]: r.items }));
+            }
+          })
+          .catch(() => {});
       } catch (err) {
         if ((err as Error).name === "AbortError") return;
         hydratingSessionIdRef.current = null;
@@ -521,6 +531,25 @@ export function useStudioSessions(onToast: NotifyFn) {
                 }
               : prev,
           );
+          return;
+        }
+
+        if (event.type === "queue_updated") {
+          setQueueBySession((prev) => ({ ...prev, [event.sessionId]: event.items }));
+          return;
+        }
+
+        if (event.type === "turns_reverted") {
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === event.sessionId
+                ? { ...s, turnCount: event.turnCount, updatedAt: event.updatedAt }
+                : s,
+            ),
+          );
+          if (activeSessionIdRef.current === event.sessionId) {
+            void loadSessionDetail(event.sessionId);
+          }
           return;
         }
 
@@ -710,6 +739,7 @@ export function useStudioSessions(onToast: NotifyFn) {
               externalSessionId: event.externalSessionId ?? prev.externalSessionId,
               hasCompactedSummary: completedCleanly ? false : prev.hasCompactedSummary,
               compactedSummary: completedCleanly ? undefined : prev.compactedSummary,
+              handoverKind: completedCleanly ? undefined : prev.handoverKind,
               turns: prev.turns.map((t) =>
                 t.id === event.turnId ? applyEventToTurn(t, event) : t,
               ),
@@ -1021,6 +1051,12 @@ export function useStudioSessions(onToast: NotifyFn) {
         return next;
       });
       clearPendingFilesFor(sessionId);
+      setQueueBySession((prev) => {
+        if (!prev[sessionId]) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
       if (activeSessionIdRef.current === sessionId) {
         const remaining = sessions.filter((s) => s.id !== sessionId);
         selectSession(remaining[0]?.id ?? null);
@@ -1049,16 +1085,41 @@ export function useStudioSessions(onToast: NotifyFn) {
       if (creatingDraftRef.current || submittingSessionId === sessionId) {
         return false;
       }
-      if (runningMap[sessionId]) {
-        onToast("Phiên này đang chạy một lượt khác. Hãy chờ xong hoặc bấm Stop.", "warning");
-        return false;
-      }
-
       const pendingFiles = pendingFilesRef.current[sessionId] ?? [];
       const effectivePrompt =
         promptText.trim() ||
         (pendingFiles.length > 0 ? "Phân tích các tệp đính kèm giúp mình." : "");
       if (!effectivePrompt) return false;
+
+      // Session busy -> queue the message (auto-sends when the active turn ends).
+      if (runningMap[sessionId]) {
+        setSubmittingSessionId(sessionId);
+        try {
+          let uploaded: AttachedContext[] = [];
+          if (pendingFiles.length > 0) {
+            const up = await api.uploadAttachments(sessionId, pendingFiles.map((f) => f.file));
+            uploaded = up.attachments;
+          }
+          const merged = [...(opts.attachedContext ?? []), ...uploaded];
+          await api.enqueueMessage(sessionId, {
+            prompt: effectivePrompt,
+            attachedContext: merged.length > 0 ? merged : undefined,
+            adapterId: opts.adapterId,
+            model: opts.model,
+            permissionMode: opts.permissionMode,
+          });
+          setDrafts((prev) => ({ ...prev, [sessionId]: "" }));
+          setAttachedBySession((prev) => ({ ...prev, [sessionId]: [] }));
+          clearPendingFilesFor(sessionId);
+          onToast("Đã xếp hàng — tin nhắn sẽ tự gửi khi turn hiện tại xong.", "success");
+          return true;
+        } catch (err) {
+          onToast(err instanceof Error ? err.message : "Không thể xếp hàng tin nhắn.", "error");
+          return false;
+        } finally {
+          setSubmittingSessionId(null);
+        }
+      }
 
       let targetSessionId = sessionId;
       let createdSession: SessionSummary | null = null;
@@ -1244,6 +1305,116 @@ export function useStudioSessions(onToast: NotifyFn) {
     [compactingSessionId, onToast],
   );
 
+  const sendQueuedNow = useCallback(
+    async (sessionId: string, messageId: string): Promise<boolean> => {
+      try {
+        const res = await api.sendQueuedNow(sessionId, messageId);
+        if (res.abortedActive) {
+          onToast("Đã dừng turn hiện tại — gửi ngay tin nhắn đã chọn.", "warning");
+        }
+        return true;
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Không thể gửi ngay tin nhắn.", "error");
+        return false;
+      }
+    },
+    [onToast],
+  );
+
+  const removeQueuedMessage = useCallback(
+    async (sessionId: string, messageId: string): Promise<void> => {
+      try {
+        await api.removeQueuedMessage(sessionId, messageId);
+        setQueueBySession((prev) => ({
+          ...prev,
+          [sessionId]: (prev[sessionId] ?? []).filter((m) => m.id !== messageId),
+        }));
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Không thể xoá tin nhắn khỏi hàng đợi.", "error");
+      }
+    },
+    [onToast],
+  );
+
+  const editQueuedMessage = useCallback(
+    async (sessionId: string, msg: QueuedMessage): Promise<void> => {
+      try {
+        await api.removeQueuedMessage(sessionId, msg.id);
+        setQueueBySession((prev) => ({
+          ...prev,
+          [sessionId]: (prev[sessionId] ?? []).filter((m) => m.id !== msg.id),
+        }));
+        setDrafts((prev) => {
+          const cur = prev[sessionId] ?? "";
+          return {
+            ...prev,
+            [sessionId]: cur.trim() ? `${cur}\n\n${msg.prompt}` : msg.prompt,
+          };
+        });
+        if (msg.attachedContext && msg.attachedContext.length > 0) {
+          setAttachedBySession((prev) => {
+            const cur = prev[sessionId] ?? [];
+            const add = msg.attachedContext!.filter((a) => !cur.some((c) => c.path === a.path));
+            return { ...prev, [sessionId]: [...cur, ...add] };
+          });
+        }
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Không thể sửa tin nhắn trong hàng đợi.", "error");
+      }
+    },
+    [onToast],
+  );
+
+  const revertTurn = useCallback(
+    async (sessionId: string, turnId: string): Promise<boolean> => {
+      try {
+        const res = await api.revertSession(sessionId, turnId);
+        setActiveSession((prev) => (prev?.id === sessionId ? res.session : prev));
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  turnCount: res.session.turnCount,
+                  externalSessionId: res.session.externalSessionId,
+                  compactedAt: res.session.compactedAt,
+                  compactedUpToSeq: res.session.compactedUpToSeq,
+                  hasCompactedSummary: res.session.hasCompactedSummary,
+                  handoverKind: res.session.handoverKind,
+                  updatedAt: res.session.updatedAt,
+                  lastMessageAt: res.session.lastMessageAt,
+                }
+              : s,
+          ),
+        );
+        // Restore the reverted prompt + its attachments into the composer.
+        setDrafts((prev) => {
+          const cur = prev[sessionId] ?? "";
+          return {
+            ...prev,
+            [sessionId]: cur.trim() ? `${cur}\n\n${res.restoredPrompt}` : res.restoredPrompt,
+          };
+        });
+        if (res.restoredAttachments.length > 0) {
+          setAttachedBySession((prev) => {
+            const cur = prev[sessionId] ?? [];
+            const add = res.restoredAttachments.filter((a) => !cur.some((c) => c.path === a.path));
+            return { ...prev, [sessionId]: [...cur, ...add] };
+          });
+        }
+        onToast(
+          `Đã revert ${res.revertedTurns} turn — prompt & file đính kèm đã về ô nhập. Archive: ${res.archivePath}`,
+          "success",
+        );
+        return true;
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Không thể revert hội thoại.", "error");
+        return false;
+      }
+    },
+    [onToast],
+  );
+
   const setDraft = useCallback((sessionId: string, value: string) => {
     setDrafts((prev) => ({ ...prev, [sessionId]: value }));
   }, []);
@@ -1278,6 +1449,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     pendingFilesBySession,
     submittingSessionId,
     compactingSessionId,
+    queueBySession,
     refreshLists,
     selectSession,
     createConversation,
@@ -1289,6 +1461,10 @@ export function useStudioSessions(onToast: NotifyFn) {
     compactSession,
     sendPrompt,
     abortSession,
+    sendQueuedNow,
+    removeQueuedMessage,
+    editQueuedMessage,
+    revertTurn,
     setDraft,
     addAttachedContext,
     removeAttachedContext,

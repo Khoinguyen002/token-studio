@@ -497,6 +497,17 @@ export function App() {
           const res = await studio.compactSession(activeSession.id);
           return Boolean(res);
         }}
+        queue={activeSession ? studio.queueBySession[activeSession.id] ?? [] : []}
+        onSendQueuedNow={(messageId) => {
+          if (activeSession) void studio.sendQueuedNow(activeSession.id, messageId);
+        }}
+        onRemoveQueued={(messageId) => {
+          if (activeSession) void studio.removeQueuedMessage(activeSession.id, messageId);
+        }}
+        onEditQueued={(msg) => {
+          if (activeSession) void studio.editQueuedMessage(activeSession.id, msg);
+        }}
+        onRevertTurn={studio.revertTurn}
         onOpenSessionLogs={() => {
           setLogsTarget({ tab: "llm" });
           setLogsOpen(true);

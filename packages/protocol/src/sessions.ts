@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { AdapterIdSchema, PermissionModeSchema, type UsageMetrics } from "./events.js";
+import {
+  AdapterIdSchema,
+  AttachedContextSchema,
+  PermissionModeSchema,
+  type UsageMetrics,
+} from "./events.js";
 import type { AttachedContext } from "./adapter.js";
 
 export const SessionKindSchema = z.enum(["project", "conversation"]);
@@ -122,6 +127,8 @@ export interface SessionSummary {
   compactedAt?: number;
   compactedUpToSeq?: number;
   hasCompactedSummary?: boolean;
+  /** "compact" = LLM summary handover; "revert" = transcript handover after rolling turns back. */
+  handoverKind?: "compact" | "revert";
   pinned: boolean;
   archived: boolean;
   createdAt: number;
@@ -202,3 +209,23 @@ export const UpdateSessionSchema = z.object({
   workDir: z.string().min(1).optional(),
   projectId: z.string().min(1).nullable().optional(),
 });
+
+export const EnqueueMessageSchema = z.object({
+  prompt: z.string().min(1),
+  attachedContext: z.array(AttachedContextSchema).optional(),
+  adapterId: AdapterIdSchema,
+  model: z.string().min(1),
+  permissionMode: PermissionModeSchema.default("acceptEdits"),
+});
+
+export const RevertSessionSchema = z.object({
+  turnId: z.string().min(1),
+});
+
+export interface RevertSessionResult {
+  session: SessionDetail;
+  revertedTurns: number;
+  archivePath: string;
+  restoredPrompt: string;
+  restoredAttachments: AttachedContext[];
+}

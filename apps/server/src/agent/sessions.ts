@@ -13,6 +13,8 @@ import {
   type AttachedContext,
   type CompactSessionResult,
   type PermissionMode,
+  type QueuedMessage,
+  type RevertSessionResult,
   type SessionDetail,
   type SessionSummary,
   type StoredPermissionEvent,
@@ -57,6 +59,26 @@ export class SessionCompactionError extends Error {
   constructor(message: string, status = 400) {
     super(message);
     this.name = "SessionCompactionError";
+    this.status = status;
+  }
+}
+
+export class SessionQueueError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = "SessionQueueError";
+    this.status = status;
+  }
+}
+
+export class SessionRevertError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = "SessionRevertError";
     this.status = status;
   }
 }
@@ -218,6 +240,9 @@ export class AgentSessionManager {
   private readonly repo: StudioRepository;
   private readonly obs?: SessionObservability;
   private readonly getAvailableModels?: (apiKey: string) => Promise<string[] | undefined>;
+  private readonly getRuntimeDefaults?: () => { apiKey: string; globalSystemPrompt?: string };
+  /** Sessions whose queue auto-drain is paused after a manual Stop. */
+  private readonly queuePaused = new Set<string>();
   private shuttingDown = false;
 
   constructor(
@@ -225,11 +250,13 @@ export class AgentSessionManager {
     repo: StudioRepository,
     obs?: SessionObservability,
     getAvailableModels?: (apiKey: string) => Promise<string[] | undefined>,
+    getRuntimeDefaults?: () => { apiKey: string; globalSystemPrompt?: string },
   ) {
     this.registry = registry;
     this.repo = repo;
     this.obs = obs;
     this.getAvailableModels = getAvailableModels;
+    this.getRuntimeDefaults = getRuntimeDefaults;
 
     this.registry.semaphore.setOnChange((stats) => {
       this.broadcast({
@@ -336,6 +363,8 @@ export class AgentSessionManager {
   abortTurn(sessionId: string): boolean {
     const rt = this.activeTurns.get(sessionId);
     if (!rt) return false;
+    // Manual Stop: do not auto-start the next queued message behind the user's back.
+    this.queuePaused.add(sessionId);
     rt.abortController.abort();
     return true;
   }
@@ -352,6 +381,268 @@ export class AgentSessionManager {
       rt.donePromise,
       new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
     ]);
+  }
+
+  // ---- Per-session message queue ----
+
+  private broadcastQueueUpdated(sessionId: string): void {
+    this.broadcast({
+      type: "queue_updated",
+      sessionId,
+      items: this.repo.listQueuedMessages(sessionId),
+    });
+  }
+
+  private scheduleQueueDrain(sessionId: string): void {
+    const timer = setTimeout(() => {
+      void this.maybeDrainQueue(sessionId);
+    }, 0);
+    timer.unref();
+  }
+
+  private async maybeDrainQueue(sessionId: string): Promise<void> {
+    if (this.shuttingDown || this.deletingSessions.has(sessionId)) return;
+    if (this.activeTurns.has(sessionId) || this.queuePaused.has(sessionId)) return;
+    if (this.compactingSessions.has(sessionId)) return;
+    const session = this.repo.getSession(sessionId);
+    if (!session) return;
+    // Leave messages queued (visible in UI) when the workdir is gone; runTurn would reject them.
+    if (!session.isScratch && !fs.existsSync(session.workDir)) return;
+    const defaults = this.getRuntimeDefaults?.();
+    if (!defaults?.apiKey) return;
+    const next = this.repo.popNextQueuedMessage(sessionId);
+    if (!next) return;
+    this.broadcastQueueUpdated(sessionId);
+    await this.runTurn(
+      {
+        sessionId,
+        prompt: next.prompt,
+        adapterId: next.adapterId,
+        model: next.model,
+        permissionMode: next.permissionMode,
+        apiKey: defaults.apiKey,
+        globalSystemPrompt: defaults.globalSystemPrompt,
+        attachedContext: next.attachedContext,
+      },
+      { fromQueue: true },
+    );
+  }
+
+  enqueueMessage(params: {
+    sessionId: string;
+    prompt: string;
+    adapterId: AdapterId;
+    model: string;
+    permissionMode: PermissionMode;
+    attachedContext?: AttachedContext[];
+  }): QueuedMessage {
+    if (this.deletingSessions.has(params.sessionId)) {
+      throw new SessionQueueError("Session is being deleted.", 409);
+    }
+    const session = this.repo.getSession(params.sessionId);
+    if (!session) throw new SessionQueueError("Session not found.", 404);
+    const item = this.repo.insertQueuedMessage({
+      id: crypto.randomUUID(),
+      sessionId: params.sessionId,
+      prompt: params.prompt,
+      attachedContext: params.attachedContext,
+      adapterId: params.adapterId,
+      model: params.model,
+      permissionMode: params.permissionMode,
+      createdAt: Date.now(),
+    });
+    this.broadcastQueueUpdated(params.sessionId);
+    // Covers the race where the active turn finished before this enqueue landed.
+    this.scheduleQueueDrain(params.sessionId);
+    return item;
+  }
+
+  removeQueuedMessage(sessionId: string, messageId: string): boolean {
+    const msg = this.repo.getQueuedMessage(messageId);
+    if (!msg || msg.sessionId !== sessionId) return false;
+    const deleted = this.repo.deleteQueuedMessage(messageId);
+    if (deleted) this.broadcastQueueUpdated(sessionId);
+    return deleted;
+  }
+
+  /** Send a queued message immediately: aborts the active turn (if any), then runs it. */
+  async sendQueuedNow(
+    sessionId: string,
+    messageId: string,
+  ): Promise<{ ok: boolean; abortedActive: boolean }> {
+    if (this.deletingSessions.has(sessionId)) {
+      throw new SessionQueueError("Session is being deleted.", 409);
+    }
+    const session = this.repo.getSession(sessionId);
+    if (!session) throw new SessionQueueError("Session not found.", 404);
+    const msg = this.repo.getQueuedMessage(messageId);
+    if (!msg || msg.sessionId !== sessionId) {
+      throw new SessionQueueError("Queued message not found.", 404);
+    }
+    if (this.compactingSessions.has(sessionId)) {
+      throw new SessionQueueError("Session đang compact context — chờ xong rồi gửi ngay.", 409);
+    }
+    const defaults = this.getRuntimeDefaults?.();
+    if (!defaults?.apiKey) {
+      throw new SessionQueueError("Missing Alibaba Token Plan API Key. Configure it in Settings first.", 400);
+    }
+
+    const wasActive = this.activeTurns.has(sessionId);
+    if (wasActive) {
+      // Block the auto-drain scheduled by the aborted turn's finally from racing us.
+      this.queuePaused.add(sessionId);
+      await this.abortAndWait(sessionId, 4000);
+    }
+    const taken = this.repo.takeQueuedMessage(messageId);
+    if (!taken) {
+      this.queuePaused.delete(sessionId);
+      this.broadcastQueueUpdated(sessionId);
+      throw new SessionQueueError("Queued message was already removed.", 409);
+    }
+    if (this.activeTurns.has(sessionId)) {
+      // Another send raced us to the slot — put the message back and bail.
+      this.repo.insertQueuedMessage({ ...taken });
+      this.queuePaused.delete(sessionId);
+      this.broadcastQueueUpdated(sessionId);
+      throw new SessionQueueError("Session vừa có turn khác chạy — thử lại.", 409);
+    }
+    this.queuePaused.delete(sessionId);
+    this.broadcastQueueUpdated(sessionId);
+    // runTurn registers the active turn synchronously before its first await.
+    void this.runTurn({
+      sessionId,
+      prompt: taken.prompt,
+      adapterId: taken.adapterId,
+      model: taken.model,
+      permissionMode: taken.permissionMode,
+      apiKey: defaults.apiKey,
+      globalSystemPrompt: defaults.globalSystemPrompt,
+      attachedContext: taken.attachedContext,
+    });
+    return { ok: true, abortedActive: wasActive };
+  }
+
+  // ---- Revert ----
+
+  /**
+   * Roll the conversation back to just before `turnId`: archive + delete that turn
+   * and everything after it, reset the native adapter thread, and stage a transcript
+   * handover of the KEPT turns only (the agent must not remember deleted turns).
+   * The reverted prompt + its attachments are returned so the FE can restore them
+   * into the composer. Files on disk are NOT rolled back.
+   */
+  async revertToTurn(sessionId: string, turnId: string): Promise<RevertSessionResult> {
+    if (this.deletingSessions.has(sessionId)) {
+      throw new SessionRevertError("Session is being deleted.", 409);
+    }
+    if (this.activeTurns.has(sessionId)) {
+      throw new SessionRevertError("Phiên đang chạy một turn — hãy Stop trước khi revert.", 409);
+    }
+    if (this.compactingSessions.has(sessionId)) {
+      throw new SessionRevertError("Phiên đang compact context — chờ xong rồi revert.", 409);
+    }
+    const detail = this.repo.getSessionWithTurns(sessionId);
+    if (!detail) throw new SessionRevertError("Session not found.", 404);
+    const target = detail.turns.find((t) => t.id === turnId);
+    if (!target) throw new SessionRevertError("Turn not found in this session.", 404);
+
+    const removed = detail.turns.filter((t) => t.seq >= target.seq);
+    const remaining = detail.turns.filter((t) => t.seq < target.seq);
+    const startedAt = Date.now();
+
+    // Archive deleted turns to markdown BEFORE removing them from the DB.
+    const stamp = new Date(startedAt).toISOString().replace(/[:.]/g, "-");
+    let archiveDir: string;
+    if (detail.isScratch) {
+      const workDir = fs.existsSync(detail.workDir)
+        ? detail.workDir
+        : ensureScratchDir(detail.id);
+      archiveDir = path.join(workDir, "archive");
+      fs.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
+    } else {
+      archiveDir = ensureSessionArchiveDir(detail.id);
+    }
+    const archivePath = path.join(archiveDir, `revert-${stamp}.md`);
+    fs.writeFileSync(archivePath, formatArchiveMarkdown({ ...detail, turns: removed }), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+
+    this.repo.deleteTurnsFromSeq(sessionId, target.seq);
+
+    const now = Date.now();
+    if (remaining.length > 0) {
+      // Keep the previous compacted summary only if it covers turns strictly before
+      // the revert point; otherwise it would leak deleted-turn content to the agent.
+      const keepSummary =
+        Boolean(detail.compactedSummary?.trim()) &&
+        detail.compactedUpToSeq !== undefined &&
+        detail.compactedUpToSeq < target.seq;
+      const transcriptTurns = keepSummary
+        ? remaining.filter((t) => t.seq > (detail.compactedUpToSeq ?? 0))
+        : remaining;
+      const transcript = buildCompactInputTranscript({
+        ...detail,
+        turns: transcriptTurns,
+        compactedSummary: keepSummary ? detail.compactedSummary : undefined,
+      });
+      const lastSeq = remaining[remaining.length - 1]!.seq;
+      this.repo.setSessionCompaction(sessionId, {
+        summary: transcript,
+        archivePath,
+        compactedAt: now,
+        compactedUpToSeq: lastSeq,
+        resetExternalSessionId: true,
+        handoverKind: "revert",
+      });
+    } else {
+      // Reverted past the very first turn: fresh brain, no handover.
+      this.repo.setSessionCompaction(sessionId, {
+        summary: null,
+        archivePath: null,
+        compactedAt: null,
+        compactedUpToSeq: null,
+        resetExternalSessionId: true,
+        handoverKind: null,
+      });
+    }
+    // Queued messages are intentionally kept — the user can remove chips manually.
+
+    this.obs?.bus.info(
+      "agent",
+      "session.reverted",
+      `Reverted session ${sessionId} from turn #${target.seq} (${removed.length} turn(s) archived)`,
+      {
+        sessionId,
+        data: { fromSeq: target.seq, revertedTurns: removed.length, archivePath },
+      },
+    );
+
+    const updated = this.getSessionWithLiveState(sessionId);
+    if (!updated) throw new SessionRevertError("Session disappeared after revert.", 404);
+
+    this.broadcast({
+      type: "turns_reverted",
+      sessionId,
+      fromSeq: target.seq,
+      removedTurnIds: removed.map((t) => t.id),
+      turnCount: updated.turnCount,
+      updatedAt: now,
+    });
+    this.broadcast({
+      type: "session_updated",
+      sessionId,
+      updatedAt: now,
+      lastMessageAt: updated.lastMessageAt,
+    });
+
+    return {
+      session: updated,
+      revertedTurns: removed.length,
+      archivePath,
+      restoredPrompt: target.prompt,
+      restoredAttachments: target.attachedContext ?? [],
+    };
   }
 
   async deleteSessionSafe(sessionId: string): Promise<boolean> {
@@ -373,6 +664,7 @@ export class AgentSessionManager {
       return deleted;
     } finally {
       this.deletingSessions.delete(sessionId);
+      this.queuePaused.delete(sessionId);
     }
   }
 
@@ -428,7 +720,9 @@ export class AgentSessionManager {
     apiKey: string;
     globalSystemPrompt?: string;
     attachedContext?: AttachedContext[];
-  }): Promise<void> {
+  }, opts?: { fromQueue?: boolean }): Promise<void> {
+    // An explicit send (user or Send-now) resumes queue auto-drain after a manual Stop.
+    if (!opts?.fromQueue) this.queuePaused.delete(params.sessionId);
     if (this.shuttingDown) {
       this.broadcast({
         type: "error",
@@ -960,9 +1254,11 @@ export class AgentSessionManager {
       let adapterPrompt = params.prompt;
       if (!externalSessionId && compaction?.summary) {
         usedPendingCompaction = true;
-        const archiveHint = compaction.archivePath
-          ? `\n(Bản archive đầy đủ các turn cũ được lưu tại: ${compaction.archivePath})`
-          : "";
+        // Revert handovers must not point the agent at the archive of deleted turns.
+        const archiveHint =
+          compaction.archivePath && compaction.handoverKind !== "revert"
+            ? `\n(Bản archive đầy đủ các turn cũ được lưu tại: ${compaction.archivePath})`
+            : "";
         adapterPrompt = [
           "[COMPACTED CONTEXT HANDOVER FROM PREVIOUS TURNS]",
           compaction.summary.trim(),
@@ -996,7 +1292,10 @@ export class AgentSessionManager {
 
       aborted = Boolean(result.aborted) || abortController.signal.aborted;
       adapterDiagnostics = result.diagnostics;
-      if (adapter.supportsResume && result.externalSessionId && !aborted) {
+      // Persist the native thread id even on abort: codex/claude write the user prompt
+      // and completed items to their rollout before the process is killed, so resuming
+      // keeps full context after Stop / Send-now (verified against codex-cli 0.164.0).
+      if (adapter.supportsResume && result.externalSessionId) {
         nextExternalSessionId = result.externalSessionId;
       }
     } catch (err) {
@@ -1238,6 +1537,7 @@ export class AgentSessionManager {
         lastMessageAt: finishedAt,
       });
 
+      this.scheduleQueueDrain(session.id);
       resolveDone();
     }
   }
@@ -1434,6 +1734,7 @@ export class AgentSessionManager {
         compactedAt: now,
         compactedUpToSeq: lastSeq,
         resetExternalSessionId: true,
+        handoverKind: "compact",
       });
 
       this.obs?.bus.info(
@@ -1459,6 +1760,9 @@ export class AgentSessionManager {
         updatedAt: now,
         lastMessageAt: session.lastMessageAt,
       });
+
+      // Queued messages were held while compacting — resume them now.
+      this.scheduleQueueDrain(session.id);
 
       const updatedDetail = this.getSessionWithLiveState(session.id);
       if (!updatedDetail) {

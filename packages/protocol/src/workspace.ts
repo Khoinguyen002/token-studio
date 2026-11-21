@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AdapterIdSchema, PermissionModeSchema } from "./events.js";
+import { AdapterIdSchema, AttachedContextSchema, PermissionModeSchema } from "./events.js";
 
 export interface FileNode {
   name: string;
@@ -66,21 +66,7 @@ export const AgentPromptRequestSchema = z.object({
   adapterId: AdapterIdSchema,
   model: z.string().min(1),
   permissionMode: PermissionModeSchema.default("acceptEdits"),
-  attachedContext: z
-    .array(
-      z.object({
-        path: z.string(),
-        name: z.string().optional(),
-        mimeType: z.string().optional(),
-        size: z.number().int().nonnegative().optional(),
-        kind: z.enum(["workspace", "upload"]).optional(),
-        previewUrl: z.string().optional(),
-        selection: z.string().optional(),
-        startLine: z.number().int().positive().optional(),
-        endLine: z.number().int().positive().optional(),
-      }),
-    )
-    .optional(),
+  attachedContext: z.array(AttachedContextSchema).optional(),
 });
 
 export const AgentAbortRequestSchema = z.object({

@@ -10,7 +10,9 @@ import {
   CreatePathBodySchema,
   CreateProjectSchema,
   CreateSessionSchema,
+  EnqueueMessageSchema,
   isNightDiscountActive,
+  RevertSessionSchema,
   SaveFileBodySchema,
   TOKEN_PLAN_ENDPOINTS,
   UpdateProjectSchema,
@@ -20,7 +22,12 @@ import {
 } from "@studio/protocol";
 import { Hono } from "hono";
 import { WebSocketServer } from "ws";
-import { AgentSessionManager, SessionCompactionError } from "./agent/sessions.js";
+import {
+  AgentSessionManager,
+  SessionCompactionError,
+  SessionQueueError,
+  SessionRevertError,
+} from "./agent/sessions.js";
 import {
   initRuntimeConfig,
   saveStoredConfig,
@@ -142,6 +149,7 @@ const sessionManager = new AgentSessionManager(
     const catalog = await modelCatalog.getModels(apiKey);
     return catalog.models.map((m) => m.id);
   },
+  () => ({ apiKey: config.tokenPlanApiKey, globalSystemPrompt: config.systemPrompt }),
 );
 
 const ALLOWED_HOST_SET = new Set(config.allowedHosts);
@@ -710,6 +718,74 @@ app.delete("/api/sessions/:id", async (c) => {
 app.post("/api/sessions/:id/abort", (c) => {
   const ok = sessionManager.abortTurn(c.req.param("id"));
   return c.json({ ok });
+});
+
+// ---- Per-session message queue ----
+
+app.get("/api/sessions/:id/queue", (c) => {
+  const sessionId = c.req.param("id");
+  if (!repo.getSession(sessionId)) {
+    return c.json({ error: "Session not found" }, 404);
+  }
+  return c.json({ items: repo.listQueuedMessages(sessionId) });
+});
+
+app.post("/api/sessions/:id/queue", async (c) => {
+  const sessionId = c.req.param("id");
+  const body = await c.req.json().catch(() => null);
+  const parsed = EnqueueMessageSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: "Invalid queue payload", issues: parsed.error.issues.slice(0, 5) }, 400);
+  }
+  try {
+    const item = sessionManager.enqueueMessage({ sessionId, ...parsed.data });
+    return c.json({ item, items: repo.listQueuedMessages(sessionId) });
+  } catch (err) {
+    if (err instanceof SessionQueueError) {
+      return c.json({ error: err.message }, err.status as 400 | 404 | 409);
+    }
+    throw err;
+  }
+});
+
+app.delete("/api/sessions/:id/queue/:messageId", (c) => {
+  const ok = sessionManager.removeQueuedMessage(c.req.param("id"), c.req.param("messageId"));
+  if (!ok) {
+    return c.json({ error: "Queued message not found" }, 404);
+  }
+  return c.json({ items: repo.listQueuedMessages(c.req.param("id")) });
+});
+
+app.post("/api/sessions/:id/queue/:messageId/send-now", async (c) => {
+  try {
+    const result = await sessionManager.sendQueuedNow(c.req.param("id"), c.req.param("messageId"));
+    return c.json(result);
+  } catch (err) {
+    if (err instanceof SessionQueueError) {
+      return c.json({ error: err.message }, err.status as 400 | 404 | 409);
+    }
+    throw err;
+  }
+});
+
+// ---- Revert conversation to before a turn ----
+
+app.post("/api/sessions/:id/revert", async (c) => {
+  const sessionId = c.req.param("id");
+  const body = await c.req.json().catch(() => null);
+  const parsed = RevertSessionSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: "Invalid revert payload", issues: parsed.error.issues.slice(0, 5) }, 400);
+  }
+  try {
+    const result = await sessionManager.revertToTurn(sessionId, parsed.data.turnId);
+    return c.json(result);
+  } catch (err) {
+    if (err instanceof SessionRevertError) {
+      return c.json({ error: err.message }, err.status as 400 | 404 | 409);
+    }
+    throw err;
+  }
 });
 
 app.get("/api/sessions/:id/context-stats", (c) => {

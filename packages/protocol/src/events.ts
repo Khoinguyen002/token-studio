@@ -19,6 +19,31 @@ export const UsageMetricsSchema = z.object({
 });
 export type UsageMetrics = z.infer<typeof UsageMetricsSchema>;
 
+export const AttachedContextSchema = z.object({
+  path: z.string(),
+  name: z.string().optional(),
+  mimeType: z.string().optional(),
+  size: z.number().int().nonnegative().optional(),
+  kind: z.enum(["workspace", "upload"]).optional(),
+  previewUrl: z.string().optional(),
+  selection: z.string().optional(),
+  startLine: z.number().int().positive().optional(),
+  endLine: z.number().int().positive().optional(),
+});
+
+/** A user message waiting in the per-session queue until the active turn ends. */
+export const QueuedMessageSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  prompt: z.string(),
+  attachedContext: z.array(AttachedContextSchema).optional(),
+  adapterId: AdapterIdSchema,
+  model: z.string(),
+  permissionMode: PermissionModeSchema,
+  createdAt: z.number(),
+});
+export type QueuedMessage = z.infer<typeof QueuedMessageSchema>;
+
 export const StudioEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("turn_start"),
@@ -124,6 +149,19 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     title: z.string().optional(),
     updatedAt: z.number(),
     lastMessageAt: z.number(),
+  }),
+  z.object({
+    type: z.literal("queue_updated"),
+    sessionId: z.string(),
+    items: z.array(QueuedMessageSchema),
+  }),
+  z.object({
+    type: z.literal("turns_reverted"),
+    sessionId: z.string(),
+    fromSeq: z.number().int().positive(),
+    removedTurnIds: z.array(z.string()),
+    turnCount: z.number().int().nonnegative(),
+    updatedAt: z.number(),
   }),
   z.object({
     type: z.literal("concurrency_updated"),

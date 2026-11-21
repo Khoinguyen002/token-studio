@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 6;
+const CURRENT_SCHEMA_VERSION = 7;
 
 function ensureSessionCompactionColumns(db: DatabaseSync): void {
   const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
@@ -19,6 +19,26 @@ function ensureSessionCompactionColumns(db: DatabaseSync): void {
   if (!sessionColNames.has("compacted_up_to_seq")) {
     db.exec("ALTER TABLE sessions ADD COLUMN compacted_up_to_seq INTEGER;");
   }
+  if (!sessionColNames.has("handover_kind")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN handover_kind TEXT;");
+  }
+}
+
+function ensureQueuedMessagesTable(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS queued_messages (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      prompt TEXT NOT NULL,
+      attached_context_json TEXT,
+      adapter_id TEXT NOT NULL,
+      model TEXT NOT NULL,
+      permission_mode TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_queued_messages_session
+      ON queued_messages(session_id, created_at ASC);
+  `);
 }
 
 export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
@@ -168,6 +188,11 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         }
       }
 
+      if (currentVersion < 7) {
+        ensureQueuedMessagesTable(db);
+        ensureSessionCompactionColumns(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -180,6 +205,7 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
     db.exec("ALTER TABLE turns ADD COLUMN blocks_json TEXT NOT NULL DEFAULT '[]';");
   }
   ensureSessionCompactionColumns(db);
+  ensureQueuedMessagesTable(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;
   if (!new Set(projCols.map((c) => String(c.name ?? ""))).has("append_to_global")) {
