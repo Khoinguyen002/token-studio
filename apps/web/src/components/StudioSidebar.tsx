@@ -6,7 +6,6 @@ import type {
 import {
   Check,
   ChevronDown,
-  ChevronRight,
   Clock,
   Copy,
   FolderPlus,
@@ -26,7 +25,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "../lib/cn";
 import { Button } from "./ui/Button";
@@ -110,6 +109,69 @@ function formatRelativeTime(ts: number): string {
   return new Date(ts).toLocaleDateString();
 }
 
+/** Rows shown before the "Show more" toggle kicks in. */
+const SESSION_PREVIEW_COUNT = 5;
+
+/**
+ * Smooth open/close without measuring heights: animate grid-template-rows
+ * between 0fr and 1fr. Content stays mounted (cheap — the sidebar already
+ * rendered every row), while `visibility` keeps collapsed rows out of the
+ * tab order and a11y tree. Honors prefers-reduced-motion via index.css.
+ */
+function Collapse({ open, children }: { open: boolean; children: ReactNode }) {
+  return (
+    <div
+      aria-hidden={!open}
+      className={cn(
+        "grid transition-[grid-template-rows] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+        open ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
+      )}
+    >
+      <div className="min-h-0 overflow-hidden">
+        <div
+          className={cn(
+            "transition-[opacity,visibility] duration-200",
+            open ? "visible opacity-100" : "invisible opacity-0",
+          )}
+        >
+          {children}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Pill toggle that reveals/hides the rows beyond SESSION_PREVIEW_COUNT. */
+function ShowMoreButton({
+  expanded,
+  hiddenCount,
+  onToggle,
+}: {
+  expanded: boolean;
+  hiddenCount: number;
+  onToggle: () => void;
+}) {
+  return (
+    <Button
+      variant="ghost"
+      size="sm"
+      fullWidth
+      align="start"
+      aria-expanded={expanded}
+      onClick={onToggle}
+      className="text-zinc-500 hover:text-zinc-300"
+    >
+      <ChevronDown
+        className={cn(
+          "w-3 h-3 shrink-0 transition-transform duration-200",
+          expanded && "rotate-180",
+        )}
+      />
+      <span>{expanded ? "Show less" : `Show more (${hiddenCount})`}</span>
+    </Button>
+  );
+}
+
 function StudioMark({ className = "w-5 h-5" }: { className?: string }) {
   return (
     <svg
@@ -170,6 +232,8 @@ export function StudioSidebar({
 }: StudioSidebarProps) {
   const [recentOpen, setRecentOpen] = useState(true);
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [showAllConversations, setShowAllConversations] = useState(false);
+  const [showAllProjectSessions, setShowAllProjectSessions] = useState<Record<string, boolean>>({});
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
   const [openMenu, setOpenMenu] = useState<SessionMenuState | null>(null);
@@ -313,6 +377,25 @@ export function StudioSidebar({
     }
     return map;
   }, [sessions]);
+
+  // If the user jumps to a session hidden behind "Show more" (deep link,
+  // search, new chat below 5+ pinned rows), reveal it instead of stranding it.
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const active = sessions.find((x) => x.id === activeSessionId);
+    if (!active) return;
+    if (active.kind === "conversation") {
+      const idx = conversationSessions.findIndex((x) => x.id === activeSessionId);
+      if (idx >= SESSION_PREVIEW_COUNT) setShowAllConversations(true);
+    } else if (active.kind === "project" && active.projectId) {
+      const pid = active.projectId;
+      const list = sessionsByProject.get(pid) ?? [];
+      const idx = list.findIndex((x) => x.id === activeSessionId);
+      if (idx >= SESSION_PREVIEW_COUNT) {
+        setShowAllProjectSessions((prev) => (prev[pid] ? prev : { ...prev, [pid]: true }));
+      }
+    }
+  }, [activeSessionId, sessions, conversationSessions, sessionsByProject]);
 
   const startRename = (s: SessionSummary, rowKey: string) => {
     setEditingKey(rowKey);
@@ -694,19 +777,20 @@ export function StudioSidebar({
                 <Clock className="w-3 h-3" />
                 <span>Recent</span>
               </span>
-              {recentOpen ? (
-                <ChevronDown className="w-3 h-3" />
-              ) : (
-                <ChevronRight className="w-3 h-3" />
-              )}
+              <ChevronDown
+                className={cn(
+                  "w-3 h-3 transition-transform duration-200",
+                  !recentOpen && "-rotate-90",
+                )}
+              />
             </Button>
-            {recentOpen && (
+            <Collapse open={recentOpen}>
               <div className="space-y-0.5">
                 {recentSessions.map((s) =>
                   renderSessionRow(s, { sectionKey: "recent", showOriginBadge: true }),
                 )}
               </div>
-            )}
+            </Collapse>
           </section>
         )}
 
@@ -732,8 +816,24 @@ export function StudioSidebar({
             </p>
           ) : (
             <div className="space-y-0.5">
-              {conversationSessions.map((s) =>
-                renderSessionRow(s, { sectionKey: "conversations" }),
+              {conversationSessions
+                .slice(0, SESSION_PREVIEW_COUNT)
+                .map((s) => renderSessionRow(s, { sectionKey: "conversations" }))}
+              {conversationSessions.length > SESSION_PREVIEW_COUNT && (
+                <>
+                  <Collapse open={showAllConversations}>
+                    <div className="space-y-0.5">
+                      {conversationSessions
+                        .slice(SESSION_PREVIEW_COUNT)
+                        .map((s) => renderSessionRow(s, { sectionKey: "conversations" }))}
+                    </div>
+                  </Collapse>
+                  <ShowMoreButton
+                    expanded={showAllConversations}
+                    hiddenCount={conversationSessions.length - SESSION_PREVIEW_COUNT}
+                    onToggle={() => setShowAllConversations((v) => !v)}
+                  />
+                </>
               )}
             </div>
           )}
@@ -776,16 +876,26 @@ export function StudioSidebar({
                 return (
                   <div key={proj.id} className="space-y-0.5">
                     <div
+                      role="button"
+                      tabIndex={0}
+                      aria-expanded={isExpanded}
                       onClick={() =>
                         setExpandedProjects((prev) => ({ ...prev, [proj.id]: !isExpanded }))
                       }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setExpandedProjects((prev) => ({ ...prev, [proj.id]: !isExpanded }));
+                        }
+                      }}
                       className="group px-2 min-h-9 md:min-h-0 py-1 md:py-1.5 rounded-lg hover:bg-white/[0.045] cursor-pointer flex items-center gap-1.5 text-[13px] md:text-[13.5px] text-zinc-200 transition-colors"
                     >
-                      {isExpanded ? (
-                        <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                      ) : (
-                        <ChevronRight className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                      )}
+                      <ChevronDown
+                        className={cn(
+                          "w-3.5 h-3.5 text-zinc-500 shrink-0 transition-transform duration-200",
+                          !isExpanded && "-rotate-90",
+                        )}
+                      />
                       <span
                         className={`flex-1 truncate font-medium ${proj.exists ? "" : "text-rose-400"}`}
                         title={proj.exists ? proj.path : `Missing folder: ${proj.path}`}
@@ -834,7 +944,7 @@ export function StudioSidebar({
                       </div>
                     </div>
 
-                    {isExpanded && (
+                    <Collapse open={isExpanded}>
                       <div className="ml-3.5 pl-2 border-l border-white/[0.06] space-y-0.5">
                         {projSessions.length === 0 ? (
                           <Button
@@ -848,12 +958,39 @@ export function StudioSidebar({
                             + New chat
                           </Button>
                         ) : (
-                          projSessions.map((s) =>
-                            renderSessionRow(s, { sectionKey: `project:${proj.id}` }),
-                          )
+                          <>
+                            {projSessions
+                              .slice(0, SESSION_PREVIEW_COUNT)
+                              .map((s) =>
+                                renderSessionRow(s, { sectionKey: `project:${proj.id}` }),
+                              )}
+                            {projSessions.length > SESSION_PREVIEW_COUNT && (
+                              <>
+                                <Collapse open={showAllProjectSessions[proj.id] ?? false}>
+                                  <div className="space-y-0.5">
+                                    {projSessions
+                                      .slice(SESSION_PREVIEW_COUNT)
+                                      .map((s) =>
+                                        renderSessionRow(s, { sectionKey: `project:${proj.id}` }),
+                                      )}
+                                  </div>
+                                </Collapse>
+                                <ShowMoreButton
+                                  expanded={showAllProjectSessions[proj.id] ?? false}
+                                  hiddenCount={projSessions.length - SESSION_PREVIEW_COUNT}
+                                  onToggle={() =>
+                                    setShowAllProjectSessions((prev) => ({
+                                      ...prev,
+                                      [proj.id]: !(prev[proj.id] ?? false),
+                                    }))
+                                  }
+                                />
+                              </>
+                            )}
+                          </>
                         )}
                       </div>
-                    )}
+                    </Collapse>
                   </div>
                 );
               })}
