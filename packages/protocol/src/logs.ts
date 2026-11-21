@@ -138,6 +138,19 @@ export interface TurnTraceResponse {
   systemLogs: SystemLogEntry[];
 }
 
+export interface SessionContextStats {
+  sessionId: string;
+  requestCount: number;
+  totalInputTokens: number;
+  totalCachedTokens: number;
+  totalOutputTokens: number;
+  cacheHitRate: number | null;
+  lastInputTokens: number;
+  lastCachedTokens: number;
+  lastRequestAt: number | null;
+  coldMissCount: number;
+}
+
 export interface LogsStatsResponse {
   systemLogsCount: number;
   llmRequestsCount: number;
@@ -146,4 +159,11 @@ export interface LogsStatsResponse {
   totalBlobBytes: number;
   retentionDays: number;
   maxBytes: number;
+  totalInputTokens: number;
+  totalCachedTokens: number;
+  cacheHitRate: number | null;
+  coldMissCount: number;
+  todayInputTokens: number;
+  todayCachedTokens: number;
+  todayCacheHitRate: number | null;
 }

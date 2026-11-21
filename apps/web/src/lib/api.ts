@@ -4,6 +4,7 @@ import type {
   AdapterStatus,
   AttachedContext,
   BrowseDirResponse,
+  CompactSessionResult,
   FileNode,
   FileReadResult,
   GitStatusEntry,
@@ -12,6 +13,7 @@ import type {
   LogsStatsResponse,
   PermissionMode,
   ProjectRecord,
+  SessionContextStats,
   SessionDetail,
   SessionKind,
   SessionSummary,
@@ -189,6 +191,7 @@ export const api = {
       pinned?: boolean;
       defaultModel?: string | null;
       systemPrompt?: string | null;
+      appendToGlobalPrompt?: boolean;
     },
   ) =>
     requestJson<{ project: ProjectRecord }>(`/api/projects/${encodeURIComponent(id)}`, {
@@ -259,6 +262,15 @@ export const api = {
   abortSession: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/abort`, {
       method: "POST",
+    }),
+  getSessionContextStats: (id: string) =>
+    requestJson<{ stats: SessionContextStats }>(
+      `/api/sessions/${encodeURIComponent(id)}/context-stats`,
+    ),
+  compactSession: (id: string, model?: string) =>
+    requestJson<CompactSessionResult>(`/api/sessions/${encodeURIComponent(id)}/compact`, {
+      method: "POST",
+      body: JSON.stringify(model ? { model } : {}),
     }),
   uploadAttachments: async (
     sessionId: string,

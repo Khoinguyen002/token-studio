@@ -4,6 +4,7 @@ import {
   type ActiveSessionRuntimeSummary,
   type AdapterId,
   type AttachedContext,
+  type CompactSessionResult,
   type PermissionMode,
   type ProjectRecord,
   type SessionDetail,
@@ -180,7 +181,6 @@ export function useStudioSessions(onToast: NotifyFn) {
     sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY),
   );
   const [activeSession, setActiveSession] = useState<SessionDetail | null>(null);
-  const [initialLoading, setInitialLoading] = useState(true);
   const [loadingSession, setLoadingSession] = useState(false);
 
   const [runningMap, setRunningMap] = useState<Record<string, ActiveSessionRuntimeSummary>>({});
@@ -195,6 +195,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     Record<string, PendingUploadFile[]>
   >({});
   const [submittingSessionId, setSubmittingSessionId] = useState<string | null>(null);
+  const [compactingSessionId, setCompactingSessionId] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
@@ -387,43 +388,27 @@ export function useStudioSessions(onToast: NotifyFn) {
 
   // Initial load
   useEffect(() => {
-    let active = true;
     void refreshLists()
-      .then(async ({ sessions: loaded }) => {
-        if (!active) return;
+      .then(({ sessions: loaded }) => {
         const stored = sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
         const target =
           (stored && loaded.some((s) => s.id === stored) ? stored : loaded[0]?.id) ?? null;
         if (target) {
           setActiveSessionId(target);
-          await loadSessionDetail(target);
+          void loadSessionDetail(target);
         }
       })
       .catch((err) => {
         onToast(err instanceof Error ? err.message : "Failed to load sessions", "error");
-      })
-      .finally(() => {
-        if (active) setInitialLoading(false);
       });
-    return () => {
-      active = false;
-    };
   }, [refreshLists, loadSessionDetail, onToast]);
 
   // Multiplexed Agent WebSocket with auto-reconnect + zero-loss hydration
   useEffect(() => {
     let closed = false;
     let reconnectTimer: number | null = null;
-    let disconnectToastTimer: number | null = null;
     let attempt = 0;
     let hadConnected = false;
-
-    const clearDisconnectToast = () => {
-      if (disconnectToastTimer !== null) {
-        window.clearTimeout(disconnectToastTimer);
-        disconnectToastTimer = null;
-      }
-    };
 
     const connect = () => {
       if (closed) return;
@@ -434,7 +419,6 @@ export function useStudioSessions(onToast: NotifyFn) {
         const wasReconnect = hadConnected;
         hadConnected = true;
         attempt = 0;
-        clearDisconnectToast();
         setWsConnected(true);
         setClientTelemetryContext({ wsConnected: true });
         if (wasReconnect) {
@@ -450,23 +434,14 @@ export function useStudioSessions(onToast: NotifyFn) {
         setWsConnected(false);
         setClientTelemetryContext({ wsConnected: false });
         if (closed) return;
-        reportClientLog({
-          level: ev.code === 1000 || ev.code === 1001 ? "info" : "warn",
-          event: "ui.ws.close",
-          summary: `Agent WS disconnected (code=${ev.code}, clean=${ev.wasClean}${ev.reason ? `, ${ev.reason}` : ""})`,
-          data: { code: ev.code, reason: ev.reason || undefined, wasClean: ev.wasClean, attempt },
-        });
-        // Only nag the user if we are still down ~3s later: short blips (idle
-        // timeouts, proxy hiccups) heal by themselves and should stay silent.
-        if (hadConnected && disconnectToastTimer === null) {
-          disconnectToastTimer = window.setTimeout(() => {
-            disconnectToastTimer = null;
-            if (closed) return;
-            if (wsRef.current?.readyState === WebSocket.OPEN) return;
-            if (document.visibilityState === "visible") {
-              onToast("Mất kết nối WebSocket, đang tự động kết nối lại...", "warning");
-            }
-          }, 3000);
+        if (hadConnected && attempt === 0) {
+          onToast("Mất kết nối WebSocket, đang tự động kết nối lại...", "warning");
+          reportClientLog({
+            level: "warn",
+            event: "ui.ws.close",
+            summary: `Agent WS disconnected (code=${ev.code}, clean=${ev.wasClean}${ev.reason ? `, ${ev.reason}` : ""})`,
+            data: { code: ev.code, reason: ev.reason || undefined, wasClean: ev.wasClean, attempt },
+          });
         }
         const delay = Math.min(8000, 600 * Math.pow(1.6, attempt));
         attempt += 1;
@@ -699,11 +674,15 @@ export function useStudioSessions(onToast: NotifyFn) {
           }
 
           if (event.type === "turn_done") {
+            const completedCleanly =
+              event.status === "completed" || (!event.status && !event.aborted);
             return {
               ...prev,
               activeStatus: undefined,
               activeTurnId: undefined,
               externalSessionId: event.externalSessionId ?? prev.externalSessionId,
+              hasCompactedSummary: completedCleanly ? false : prev.hasCompactedSummary,
+              compactedSummary: completedCleanly ? undefined : prev.compactedSummary,
               turns: prev.turns.map((t) =>
                 t.id === event.turnId ? applyEventToTurn(t, event) : t,
               ),
@@ -731,7 +710,6 @@ export function useStudioSessions(onToast: NotifyFn) {
     return () => {
       closed = true;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      clearDisconnectToast();
       if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
       wsRef.current?.close();
       wsRef.current = null;
@@ -1198,6 +1176,45 @@ export function useStudioSessions(onToast: NotifyFn) {
     }
   }, []);
 
+  const compactSession = useCallback(
+    async (sessionId: string, model?: string): Promise<CompactSessionResult | null> => {
+      if (compactingSessionId === sessionId) return null;
+      setCompactingSessionId(sessionId);
+      try {
+        const result = await api.compactSession(sessionId, model);
+        setActiveSession((prev) => (prev?.id === sessionId ? result.session : prev));
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === sessionId
+              ? {
+                  ...s,
+                  externalSessionId: result.session.externalSessionId,
+                  compactedAt: result.session.compactedAt,
+                  compactedUpToSeq: result.session.compactedUpToSeq,
+                  hasCompactedSummary: result.session.hasCompactedSummary,
+                  updatedAt: result.session.updatedAt,
+                }
+              : s,
+          ),
+        );
+        onToast(
+          `Đã nén ${result.compactedTurns} lượt bằng ${result.compactModel} (~${result.estimatedSummaryTokens.toLocaleString()} tokens).`,
+          "success",
+        );
+        return result;
+      } catch (err) {
+        onToast(
+          err instanceof Error ? err.message : "Không thể nén context phiên này.",
+          "error",
+        );
+        return null;
+      } finally {
+        setCompactingSessionId((prev) => (prev === sessionId ? null : prev));
+      }
+    },
+    [compactingSessionId, onToast],
+  );
+
   const setDraft = useCallback((sessionId: string, value: string) => {
     setDrafts((prev) => ({ ...prev, [sessionId]: value }));
   }, []);
@@ -1221,7 +1238,6 @@ export function useStudioSessions(onToast: NotifyFn) {
     sessions,
     activeSessionId,
     activeSession,
-    initialLoading,
     loadingSession,
     runningMap,
     unreadMap,
@@ -1231,6 +1247,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     attachedBySession,
     pendingFilesBySession,
     submittingSessionId,
+    compactingSessionId,
     refreshLists,
     selectSession,
     createConversation,
@@ -1239,6 +1256,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     removeProject,
     updateSession,
     deleteSession,
+    compactSession,
     sendPrompt,
     abortSession,
     setDraft,

@@ -1,19 +1,21 @@
-import type {
-  ActiveSessionRuntimeSummary,
-  AdapterId,
-  AdapterStatus,
-  AttachedContext,
-  PermissionMode,
-  ProjectRecord,
-  SessionDetail,
-  SessionSummary,
-  StoredToolTrace,
-  StoredTurn,
-  TokenPlanModel,
+import {
+  getModelContextWindow,
+  type ActiveSessionRuntimeSummary,
+  type AdapterId,
+  type AdapterStatus,
+  type AttachedContext,
+  type PermissionMode,
+  type ProjectRecord,
+  type SessionContextStats,
+  type SessionDetail,
+  type StoredToolTrace,
+  type StoredTurn,
+  type TokenPlanModel,
 } from "@studio/protocol";
 import {
   Activity,
   AlertCircle,
+  AlertTriangle,
   ArrowUp,
   Check,
   ChevronDown,
@@ -30,6 +32,7 @@ import {
   Loader2,
   Lock,
   MessageSquare,
+  Minimize2,
   PanelLeft,
   PanelRight,
   Paperclip,
@@ -51,14 +54,9 @@ import { DRAFT_SESSION_ID, type PendingUploadFile } from "../hooks/useStudioSess
 import { buildApiAssetUrl } from "../lib/api";
 import { MarkdownView } from "./MarkdownView";
 import type { NotifyFn } from "./ToastViewport";
-import { cn } from "../lib/cn";
-import { Button } from "./ui/Button";
 
 interface ChatCanvasProps {
   session: SessionDetail | null;
-  activeSessionSummary?: SessionSummary | null;
-  isMobile?: boolean;
-  initialLoading?: boolean;
   loading: boolean;
   projects: ProjectRecord[];
   adapters: AdapterStatus[];
@@ -96,12 +94,35 @@ interface ChatCanvasProps {
   onOpenAddProject: () => void;
   onOpenSettings: () => void;
   turnLlmCounts: Record<string, number>;
+  contextStats?: SessionContextStats | null;
+  isCompacting?: boolean;
+  onCompactSession?: () => Promise<boolean>;
+  onOpenSessionLogs?: () => void;
   onInspectTurn: (turnId: string) => void;
   onOpenMobileSidebar?: () => void;
   onNotify: NotifyFn;
 }
 
 const WRITE_MODES = new Set<PermissionMode>(["acceptEdits", "dontAsk", "bypassPermissions"]);
+
+function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+  }
+  if (tokens >= 1_000) {
+    const k = tokens / 1_000;
+    return `${k >= 100 ? Math.round(k) : k.toFixed(1).replace(/\.0$/, "")}k`;
+  }
+  return String(tokens);
+}
+
+function formatIdleDuration(minutes: number): string {
+  if (minutes < 60) return `${minutes} phút`;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+}
 
 function formatBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return "";
@@ -308,7 +329,7 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex items-center gap-1.5 min-h-10 sm:min-h-0 py-2 sm:py-0.5 px-2 -ml-2 sm:px-1 sm:-ml-1 rounded-lg text-[13px] sm:text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors"
+        className="inline-flex items-center gap-1.5 text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors py-0.5"
       >
         {open ? (
           <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
@@ -477,7 +498,7 @@ const TurnItem = memo(function TurnItem({
                   onClick={() =>
                     setCollapsedGroups((prev) => ({ ...prev, [seg.id]: !isGroupCollapsed }))
                   }
-                  className="inline-flex items-center gap-1.5 min-h-10 sm:min-h-0 py-2 sm:py-0.5 px-2 -ml-2 sm:px-1 sm:-ml-1 rounded-lg text-[13px] sm:text-[12px] text-zinc-400 hover:text-zinc-200 transition-colors"
+                  className="inline-flex items-center gap-1.5 text-[12px] text-zinc-400 hover:text-zinc-200 transition-colors py-0.5"
                 >
                   {isGroupCollapsed ? (
                     <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
@@ -525,9 +546,9 @@ const TurnItem = memo(function TurnItem({
                               setExpandedTools((prev) => ({ ...prev, [tool.id]: !isExpanded }));
                             }
                           }}
-                          className="group/step -mx-2 px-2 min-h-10 sm:min-h-0 py-2 sm:py-1 rounded-lg flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
+                          className="group/step -mx-2 px-2 py-1 rounded-lg flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
                         >
-                          <div className="flex-1 flex items-center gap-2 min-w-0">
+                          <div className="flex items-center gap-2 min-w-0">
                             <Icon className={`w-3.5 h-3.5 shrink-0 ${accent}`} />
                             <span
                               className={`text-[12.5px] font-medium shrink-0 ${
@@ -544,23 +565,23 @@ const TurnItem = memo(function TurnItem({
                                   onOpenFile(relFile);
                                 }}
                                 title="Open file in Workspace Drawer"
-                                className="inline-flex items-center gap-1 min-w-0 max-w-full px-2 py-1 sm:px-1.5 sm:py-0.5 rounded-md bg-white/[0.05] hover:bg-amber-500/15 font-mono text-[11px] text-zinc-300 hover:text-amber-200 truncate transition-colors"
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white/[0.05] hover:bg-amber-500/15 font-mono text-[11px] text-zinc-300 hover:text-amber-200 truncate max-w-[120px] xs:max-w-[180px] sm:max-w-xs transition-colors"
                               >
                                 <FileCode2 className="w-3 h-3 shrink-0" />
                                 <span className="truncate">{relFile}</span>
                               </button>
                             )}
                             {hint && (
-                              <span className="font-mono text-[11.5px] text-zinc-500 min-w-0 flex-1 truncate">
+                              <span className="font-mono text-[11.5px] text-zinc-500 truncate max-w-[100px] xs:max-w-[160px] sm:max-w-xs md:max-w-lg">
                                 {hint}
                               </span>
                             )}
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             {isExpanded ? (
-                              <ChevronDown className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-zinc-500" />
+                              <ChevronDown className="w-3 h-3 text-zinc-500" />
                             ) : (
-                              <ChevronRight className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-zinc-600 opacity-60 sm:opacity-0 sm:group-hover/step:opacity-100 transition-opacity" />
+                              <ChevronRight className="w-3 h-3 text-zinc-600 opacity-0 group-hover/step:opacity-100 transition-opacity" />
                             )}
                             {finished &&
                               (tool.isError ? (
@@ -629,22 +650,21 @@ const TurnItem = memo(function TurnItem({
         {/* Understated AGY-style Turn Action & Metadata Bar */}
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-zinc-500 pt-0.5">
           {!isLive && turn.text && (
-            <Button
-              variant="ghost"
-              size="sm"
+            <button
+              type="button"
               onClick={handleCopyAnswer}
               title="Copy response"
-              className="-ml-2 gap-1 text-zinc-500 hover:text-zinc-200"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 -ml-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06] transition-colors"
             >
               {copiedAnswer ? (
                 <>
-                  <Check className="w-4 h-4 sm:w-3 sm:h-3 text-emerald-400" />
+                  <Check className="w-3 h-3 text-emerald-400" />
                   <span className="text-emerald-400">Copied</span>
                 </>
               ) : (
-                <Copy className="w-4 h-4 sm:w-3 sm:h-3" />
+                <Copy className="w-3 h-3" />
               )}
-            </Button>
+            </button>
           )}
 
           <span className="font-mono text-zinc-500">{turn.model}</span>
@@ -677,33 +697,31 @@ const TurnItem = memo(function TurnItem({
             <span className="text-amber-400 font-medium">Stopped</span>
           )}
           {turn.error && (
-            <Button
-              variant="bare"
-              size="sm"
+            <button
+              type="button"
               onClick={() => onNotify(turn.error!, "error")}
               title={turn.error}
-              className="gap-1 border border-rose-400/25 bg-rose-500/12 text-rose-300 transition-colors hover:bg-rose-500/20"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-rose-500/12 border border-rose-400/25 text-rose-300 hover:bg-rose-500/20 transition-colors"
             >
-              <AlertCircle className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+              <AlertCircle className="w-3 h-3" />
               <span>Error</span>
-            </Button>
+            </button>
           )}
 
           {!turn.id.startsWith("opt-") && (
-            <Button
-              variant="ghost"
-              size="sm"
+            <button
+              type="button"
               onClick={() => onInspectTurn(turn.id)}
               title="Inspect LLM wire requests, prompts, tools, and logs"
-              className="ml-auto gap-1 font-mono text-zinc-500 hover:text-zinc-200"
+              className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.06] transition-colors font-mono"
             >
-              <Activity className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-amber-400/80" />
+              <Activity className="w-3 h-3 text-amber-400/80" />
               <span>
                 {llmCount && llmCount > 0
                   ? `${llmCount} req${llmCount > 1 ? "s" : ""}`
                   : "Trace"}
               </span>
-            </Button>
+            </button>
           )}
         </div>
       </div>
@@ -713,13 +731,16 @@ const TurnItem = memo(function TurnItem({
 
 interface ChatComposerProps {
   session: SessionDetail;
-  isMobile?: boolean;
   projects: ProjectRecord[];
   adapters: AdapterStatus[];
   models: TokenPlanModel[];
   nightDiscountActive: boolean;
   isRunning: boolean;
   isSubmitting: boolean;
+  isCompacting: boolean;
+  isColdResumeRisk: boolean;
+  idleMinutes: number;
+  currentContextTokens: number;
   sameWorkDirWriteConflict: boolean;
   draft: string;
   attachedContext: AttachedContext[];
@@ -738,6 +759,7 @@ interface ChatComposerProps {
     prompt: string,
     opts: { adapterId: AdapterId; model: string; permissionMode: PermissionMode },
   ) => void;
+  onCompactSession?: () => Promise<boolean>;
   onAbort: () => void;
   onOpenAddProject: () => void;
   onOpenSettings: () => void;
@@ -761,14 +783,14 @@ const SANDBOX_MODES: Array<{
   {
     id: "acceptEdits",
     label: "Workspace",
-    desc: "Sửa file trong dự án & chạy lệnh có mạng (khóa ghi ngoài dự án)",
+    desc: "Sửa file & chạy lệnh trong sandbox dự án",
     icon: Shield,
     tone: "text-amber-200/80",
   },
   {
     id: "bypassPermissions",
     label: "Full access",
-    desc: "Tắt sandbox, toàn quyền đọc/ghi máy & shell",
+    desc: "Tắt sandbox, toàn quyền máy & mạng shell",
     icon: ShieldAlert,
     tone: "text-amber-300/90",
   },
@@ -776,13 +798,16 @@ const SANDBOX_MODES: Array<{
 
 const ChatComposer = memo(function ChatComposer({
   session,
-  isMobile = false,
   projects,
   adapters,
   models,
   nightDiscountActive,
   isRunning,
   isSubmitting,
+  isCompacting,
+  isColdResumeRisk,
+  idleMinutes,
+  currentContextTokens,
   sameWorkDirWriteConflict,
   draft,
   attachedContext = [],
@@ -793,6 +818,7 @@ const ChatComposer = memo(function ChatComposer({
   onRemovePendingFile,
   onUpdatePrefs,
   onSend,
+  onCompactSession,
   onAbort,
   onOpenAddProject,
   onOpenSettings,
@@ -803,6 +829,8 @@ const ChatComposer = memo(function ChatComposer({
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
   const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | null>(null);
   const [dragActive, setDragActive] = useState(false);
+  const [dismissedColdKey, setDismissedColdKey] = useState<string | null>(null);
+  const [showSummaryPreview, setShowSummaryPreview] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -816,15 +844,12 @@ const ChatComposer = memo(function ChatComposer({
     setPermissionMode(session.permissionMode);
   }, [session.id, session.adapterId, session.model, session.permissionMode]);
 
-  // Auto-resize textarea smoothly (1 line up to 120px on mobile, 200px on desktop)
+  // Auto-resize textarea smoothly (1 line up to 200px)
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    const isNarrow = window.innerWidth < 768;
-    const minH = isNarrow ? 34 : 40;
-    const maxH = isNarrow ? 120 : 200;
     el.style.height = "auto";
-    el.style.height = `${Math.min(maxH, Math.max(minH, el.scrollHeight))}px`;
+    el.style.height = `${Math.min(200, Math.max(40, el.scrollHeight))}px`;
   }, [draft, session.id]);
 
   // Close custom popovers on outside click (including elsewhere inside composer) or Escape
@@ -925,121 +950,199 @@ const ChatComposer = memo(function ChatComposer({
   const canSend =
     (draft.trim().length > 0 || pendingFiles.length > 0) &&
     session.workDirExists &&
-    !isSubmitting;
+    !isSubmitting &&
+    !isCompacting;
 
   const canSwitchProject = session.turnCount === 0 && !isRunning;
+  const coldKey = `${session.id}:${session.lastMessageAt}`;
+  const showColdBanner = isColdResumeRisk && dismissedColdKey !== coldKey;
+  const hasDraftToSend = draft.trim().length > 0 || pendingFiles.length > 0;
+
+  useEffect(() => {
+    setShowSummaryPreview(false);
+  }, [session.id, session.compactedAt]);
+
+  const handleCompactClick = async () => {
+    if (!onCompactSession || isRunning || isSubmitting || isCompacting) return;
+    const promptToSend = draft.trim();
+    const hadPending = pendingFiles.length > 0;
+    const ok = await onCompactSession();
+    if (ok && (promptToSend || hadPending)) {
+      onSend(promptToSend, { adapterId, model, permissionMode });
+    }
+  };
 
   return (
-    <div className="px-2 sm:px-4 pb-[max(0.375rem,env(safe-area-inset-bottom,0px))] sm:pb-4 pt-1 sm:pt-2 shrink-0 bg-gradient-to-t from-agy-canvas via-agy-canvas/95 to-transparent">
+    <div className="px-2 sm:px-4 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-4 pt-2 shrink-0 bg-gradient-to-t from-agy-canvas via-agy-canvas/95 to-transparent">
       <div className="max-w-3xl mx-auto">
+        {showColdBanner && (
+          <div className="mb-2 px-3 py-2 rounded-xl border border-amber-400/30 bg-amber-500/[0.08] flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 text-amber-200/95 min-w-0">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span className="leading-snug">
+                Phiên đã nghỉ <span className="font-semibold">{formatIdleDuration(idleMinutes)}</span> — prompt cache (~60 phút) đã hết hạn. Gửi tiếp sẽ tính full giá ~
+                <span className="font-mono font-semibold">{formatCompactTokens(currentContextTokens)}</span> input tokens.
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+              {onCompactSession && (
+                <button
+                  type="button"
+                  disabled={isCompacting || isRunning || isSubmitting}
+                  onClick={() => void handleCompactClick()}
+                  className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-zinc-950 font-semibold text-[11.5px] inline-flex items-center gap-1.5 transition-colors"
+                >
+                  {isCompacting ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Minimize2 className="w-3 h-3" />
+                  )}
+                  <span>{hasDraftToSend ? "Nén & Gửi" : "Nén gọn (Flash)"}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setDismissedColdKey(coldKey)}
+                title="Đóng cảnh báo"
+                aria-label="Đóng cảnh báo cold resume"
+                className="p-1 rounded-lg text-amber-300/70 hover:text-amber-100 hover:bg-amber-500/15 transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {session.hasCompactedSummary && (
+          <div className="mb-2 px-3 py-2 rounded-xl border border-emerald-400/25 bg-emerald-500/[0.07] text-xs space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-emerald-200/95 min-w-0">
+                <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span className="leading-snug">
+                  Context đã được nén
+                  {session.compactedAt
+                    ? ` (lúc ${new Date(session.compactedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`
+                    : ""}
+                  {" "}— tin nhắn tiếp theo sẽ bắt đầu thread mới gọn nhẹ (bản gốc vẫn giữ ở trên &amp; trong archive).
+                </span>
+              </div>
+              {session.compactedSummary && (
+                <button
+                  type="button"
+                  onClick={() => setShowSummaryPreview((v) => !v)}
+                  className="px-2 py-0.5 rounded-md border border-emerald-400/25 text-emerald-200 hover:bg-emerald-500/15 text-[11px] shrink-0 transition-colors"
+                >
+                  {showSummaryPreview ? "Ẩn tóm tắt" : "Xem tóm tắt"}
+                </button>
+              )}
+            </div>
+            {showSummaryPreview && session.compactedSummary && (
+              <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap text-[11px] font-mono text-zinc-300 bg-black/30 border border-white/[0.06] rounded-lg p-2.5 leading-relaxed">
+                {session.compactedSummary}
+              </pre>
+            )}
+          </div>
+        )}
+
         {/* AGY Studio Floating Composer — outer shell with project picker + inner composer card */}
         <div
-          className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border transition-all ${
+          className={`p-1 rounded-[24px] border transition-all ${
             dragActive
               ? "border-amber-300/60 bg-amber-300/[0.05] ring-2 ring-amber-300/15"
               : "border-white/[0.11] bg-white/[0.025] focus-within:border-amber-200/35 focus-within:bg-amber-200/[0.015]"
           }`}
         >
           {canSwitchProject && (
-            <div className="relative px-1.5 sm:px-2 pt-0.5 pb-1 sm:pb-1.5 flex items-center">
-              <div ref={projectMenuRef} className="min-w-0 flex sm:relative">
-                <Button
-                  align="start"
-                  variant="ghost"
-                  size="md"
+            <div className="relative px-2 pt-0.5 pb-1.5 flex items-center justify-between">
+              <div ref={projectMenuRef} className="relative">
+                <button
+                  type="button"
                   onClick={() => setOpenMenu((m) => (m === "project" ? null : "project"))}
-                  className={cn("max-w-full gap-1.5 sm:gap-2", openMenu === "project" && "bg-white/[0.07] text-zinc-100")}
+                  className={`inline-flex items-center gap-2 px-2 py-1 rounded-lg text-[13px] transition-colors ${
+                    openMenu === "project"
+                      ? "bg-white/[0.07] text-zinc-100"
+                      : "text-zinc-300 hover:text-zinc-100 hover:bg-white/[0.05]"
+                  }`}
                 >
                   {session.kind === "project" ? (
-                    <Folder className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
+                    <Folder className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                   ) : (
-                    <MessageSquare className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
+                    <MessageSquare className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                   )}
-                  <span className="truncate font-medium">
+                  <span className="truncate max-w-40 xs:max-w-52 font-medium">
                     {session.kind === "project" ? (session.projectName ?? "Project") : "Conversation"}
                   </span>
                   <ChevronDown
-                    className={`w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-500 shrink-0 transition-transform duration-150 ${
+                    className={`w-3.5 h-3.5 text-zinc-500 transition-transform duration-150 ${
                       openMenu === "project" ? "rotate-180 text-zinc-300" : ""
                     }`}
                   />
-                </Button>
+                </button>
 
                 {openMenu === "project" && (
-                  <div className="agy-pop-in absolute left-1 bottom-full mb-2 w-60 max-w-[calc(100%-0.5rem)] sm:left-0 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.6)] p-1 z-40">
-                    <div className="max-h-60 overflow-y-auto space-y-px">
-                      <Button
-                        align="between"
-                        variant="ghost"
-                        size="sm"
-                        fullWidth
+                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-60 max-w-[calc(100vw-2rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.6)] p-1 z-40">
+                    <div className="max-h-60 overflow-y-auto space-y-0.5">
+                      <button
+                        type="button"
                         onClick={() => {
                           onUpdatePrefs({ projectId: null });
                           setOpenMenu(null);
                         }}
-                        className={cn(
-                          "gap-2",
+                        className={`w-full px-2.5 py-1.5 rounded-lg text-left text-xs flex items-center justify-between gap-2 transition-colors ${
                           !session.projectId
                             ? "bg-white/[0.08] text-zinc-50 font-medium"
-                            : "text-zinc-300 hover:text-zinc-100",
-                        )}
+                            : "text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                        }`}
                       >
                         <span className="inline-flex items-center gap-2 min-w-0">
-                          <MessageSquare className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
+                          <MessageSquare className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                           <span className="truncate">Conversation</span>
                         </span>
                         {!session.projectId && (
-                          <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-300 shrink-0" />
+                          <Check className="w-3.5 h-3.5 text-amber-300 shrink-0" />
                         )}
-                      </Button>
+                      </button>
 
                       {projects.map((p) => {
                         const selected = session.projectId === p.id;
                         return (
-                          <Button
-                            align="between"
+                          <button
                             key={p.id}
-                            variant="ghost"
-                            size="sm"
-                            fullWidth
+                            type="button"
                             onClick={() => {
                               onUpdatePrefs({ projectId: p.id });
                               setOpenMenu(null);
                             }}
-                            className={cn(
-                              "gap-2",
+                            className={`w-full px-2.5 py-1.5 rounded-lg text-left text-xs flex items-center justify-between gap-2 transition-colors ${
                               selected
                                 ? "bg-white/[0.08] text-zinc-50 font-medium"
-                                : "text-zinc-300 hover:text-zinc-100",
-                            )}
+                                : "text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                            }`}
                           >
                             <span className="inline-flex items-center gap-2 min-w-0">
-                              <Folder className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
+                              <Folder className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                               <span className="truncate">{p.name}</span>
                             </span>
                             {selected && (
-                              <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-300 shrink-0" />
+                              <Check className="w-3.5 h-3.5 text-amber-300 shrink-0" />
                             )}
-                          </Button>
+                          </button>
                         );
                       })}
                     </div>
 
                     <div className="mt-1 pt-1 border-t border-white/[0.07]">
-                      <Button
-                        align="start"
-                        variant="ghost"
-                        size="sm"
-                        fullWidth
+                      <button
+                        type="button"
                         onClick={() => {
                           setOpenMenu(null);
                           onOpenAddProject();
                         }}
-                        className="gap-2"
+                        className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11.5px] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05] flex items-center gap-2 transition-colors"
                       >
-                        <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                        <Plus className="w-3.5 h-3.5" />
                         <span>Add project...</span>
-                      </Button>
+                      </button>
                     </div>
                   </div>
                 )}
@@ -1067,7 +1170,7 @@ const ChatComposer = memo(function ChatComposer({
               onAddFiles(Array.from(e.dataTransfer.files));
             }
           }}
-          className="rounded-[18px] sm:rounded-[20px] border border-white/[0.09] bg-agy-surface shadow-[0_8px_32px_rgba(0,0,0,0.45)] transition-colors"
+          className="rounded-[20px] border border-white/[0.09] bg-agy-surface shadow-[0_8px_32px_rgba(0,0,0,0.45)] transition-colors"
         >
           {(attachedContext.length > 0 || pendingFiles.length > 0) && (
             <div className="px-3.5 pt-3 pb-2.5 border-b border-white/[0.09] bg-white/[0.02] rounded-t-[19px] flex flex-wrap items-center gap-2.5">
@@ -1076,22 +1179,20 @@ const ChatComposer = memo(function ChatComposer({
                   <div
                     key={item.id}
                     title={`${item.name} (${formatBytes(item.size)})`}
-                    className="relative group w-14 h-14 shrink-0"
+                    className="relative group w-14 h-14 rounded-lg overflow-hidden border border-white/[0.18] ring-1 ring-black/40 bg-agy-code shadow-sm shrink-0"
                   >
-                    <div className="w-full h-full rounded-lg overflow-hidden border border-white/10 bg-agy-code">
-                      <img
-                        src={item.previewUrl}
-                        alt={item.name}
-                        className="w-full h-full object-cover"
-                      />
-                    </div>
+                    <img
+                      src={item.previewUrl}
+                      alt={item.name}
+                      className="w-full h-full object-cover"
+                    />
                     <button
                       type="button"
                       onClick={() => onRemovePendingFile(item.id)}
                       aria-label={`Remove ${item.name}`}
-                      className="absolute -top-1.5 -right-1.5 w-[18px] h-[18px] rounded-full bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black flex items-center justify-center shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                      className="absolute top-1 right-1 w-4 h-4 rounded-full bg-black/80 text-zinc-200 hover:text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
                     >
-                      <X className="w-2.5 h-2.5" strokeWidth={2.5} />
+                      <X className="w-2.5 h-2.5" />
                     </button>
                   </div>
                 ) : (
@@ -1102,15 +1203,14 @@ const ChatComposer = memo(function ChatComposer({
                     <FileText className="w-3 h-3 text-amber-200/90 shrink-0" />
                     <span className="truncate max-w-44">{item.name}</span>
                     <span className="text-[10px] text-zinc-500">{formatBytes(item.size)}</span>
-                    <Button
-                      variant="ghost"
-                      size="icon-xs"
+                    <button
+                      type="button"
                       onClick={() => onRemovePendingFile(item.id)}
                       aria-label={`Remove ${item.name}`}
-                      className="-mr-1 text-zinc-400 hover:text-white"
+                      className="text-zinc-400 hover:text-white"
                     >
-                      <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                    </Button>
+                      <X className="w-3 h-3" />
+                    </button>
                   </span>
                 ),
               )}
@@ -1125,15 +1225,14 @@ const ChatComposer = memo(function ChatComposer({
                     {ctx.path}
                     {ctx.startLine ? `:${ctx.startLine}-${ctx.endLine}` : ""}
                   </span>
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
+                  <button
+                    type="button"
                     onClick={() => onRemoveContext(idx)}
                     aria-label={`Remove ${ctx.path}`}
-                    className="-mr-1 text-zinc-400 hover:text-white"
+                    className="text-zinc-400 hover:text-white"
                   >
-                    <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                  </Button>
+                    <X className="w-3 h-3" />
+                  </button>
                 </span>
               ))}
             </div>
@@ -1167,90 +1266,78 @@ const ChatComposer = memo(function ChatComposer({
               dragActive
                 ? "Thả tệp hoặc ảnh vào đây để đính kèm..."
                 : session.kind === "project"
-                  ? isMobile
-                    ? `Ask anything in ${session.projectName ?? "project"}...`
-                    : `Ask anything in ${session.projectName ?? "project"}... (Cmd+V dán ảnh/file)`
-                  : isMobile
-                    ? "Ask anything..."
-                    : "Ask anything... (Cmd+V dán ảnh/file)"
+                  ? `Ask anything in ${session.projectName ?? "project"}... (Cmd+V dán ảnh/file)`
+                  : "Ask anything... (Cmd+V dán ảnh/file)"
             }
-            className="block w-full resize-none bg-transparent px-3 pt-2.5 pb-1 sm:px-4 sm:pt-3.5 sm:pb-1.5 text-[14px] md:text-[15px] text-zinc-100 placeholder:text-zinc-500 outline-none focus:outline-none leading-snug sm:leading-relaxed min-h-[34px] sm:min-h-[44px] max-h-[120px] md:max-h-[200px] overflow-y-auto"
+            className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1.5 text-base md:text-[15px] text-zinc-100 placeholder:text-zinc-500 outline-none focus:outline-none leading-relaxed min-h-[44px] max-h-[200px] overflow-y-auto"
           />
 
-          <div className="relative px-1.5 sm:px-2.5 pb-1.5 sm:pb-2.5 pt-0.5 sm:pt-1 flex items-center justify-between gap-1.5 sm:gap-2">
-            <div className="flex-1 min-w-0 flex items-center gap-1">
+          <div className="px-2.5 pb-2.5 pt-1 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1 min-w-0">
               {/* Upload File Button */}
-              <Button
-                size="icon-md"
+              <button
+                type="button"
                 onClick={() => fileInputRef.current?.click()}
                 title="Upload files or images (or paste with Cmd+V)"
                 aria-label="Upload files"
-                className="shrink-0"
+                className="w-7 h-7 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] flex items-center justify-center transition-colors shrink-0"
               >
-                <Paperclip className="w-4 h-4" />
-              </Button>
+                <Paperclip className="w-3.5 h-3.5" />
+              </button>
 
               {/* Custom Model Selector Popover */}
-              <div ref={modelMenuRef} className="min-w-0 flex sm:relative">
-                <Button
-                  align="start"
-                  variant="ghost"
-                  size="md"
+              <div ref={modelMenuRef} className="relative">
+                <button
+                  type="button"
                   onClick={() => setOpenMenu((m) => (m === "model" ? null : "model"))}
-                  className={cn(
-                    "max-w-full gap-1.5 font-medium sm:px-2.5",
-                    openMenu === "model" && "bg-white/[0.09] text-zinc-100",
-                  )}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[12px] font-medium transition-colors ${
+                    openMenu === "model"
+                      ? "bg-white/[0.09] text-zinc-100"
+                      : "text-zinc-300 hover:text-zinc-100 hover:bg-white/[0.06]"
+                  }`}
                 >
-                  <span className="truncate">{activeModelLabel}</span>
+                  <span className="truncate max-w-28 xs:max-w-36 sm:max-w-44">{activeModelLabel}</span>
                   {nightDiscountActive && activeModelMeta?.nightDiscountPercent && (
-                    <span className="text-[10px] font-mono text-amber-300/90 shrink-0">
+                    <span className="text-[10px] font-mono text-amber-300/90">
                       -{activeModelMeta.nightDiscountPercent}%
                     </span>
                   )}
                   <ChevronDown
-                    className={`w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-500 shrink-0 transition-transform duration-150 ${
+                    className={`w-3.5 h-3.5 text-zinc-500 transition-transform duration-150 ${
                       openMenu === "model" ? "rotate-180 text-zinc-300" : ""
                     }`}
                   />
-                </Button>
+                </button>
 
                 {openMenu === "model" && (
-                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-60 max-w-[calc(100%-1rem)] sm:left-0 sm:w-60 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40">
-                    <div className="max-h-64 overflow-y-auto space-y-px">
+                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-60 max-w-[calc(100vw-2rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40">
+                    <div className="max-h-64 overflow-y-auto space-y-0.5">
                       {!models.some((m) => m.id === model) && model && (
-                        <Button
-                          align="between"
-                          variant="ghost"
-                          size="sm"
-                          fullWidth
+                        <button
+                          type="button"
                           onClick={() => setOpenMenu(null)}
-                          className="gap-2 bg-white/[0.07] text-zinc-200"
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-white/[0.07] text-left text-xs text-zinc-200 flex items-center justify-between gap-2"
                         >
                           <span className="truncate">{model} (hidden)</span>
                           <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                        </Button>
+                        </button>
                       )}
                       {models.map((m) => {
                         const selected = m.id === model;
                         return (
-                          <Button
-                            align="between"
+                          <button
                             key={m.id}
-                            variant="ghost"
-                            size="sm"
-                            fullWidth
+                            type="button"
                             onClick={() => {
                               setModel(m.id);
                               onUpdatePrefs({ model: m.id });
                               setOpenMenu(null);
                             }}
-                            className={cn(
-                              "gap-2",
+                            className={`w-full px-2.5 py-1.5 rounded-lg text-left text-xs flex items-center justify-between gap-2 transition-colors ${
                               selected
                                 ? "bg-white/[0.08] text-zinc-50 font-medium"
-                                : "text-zinc-300 hover:text-zinc-100",
-                            )}
+                                : "text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                            }`}
                           >
                             <span className="truncate">{m.label}</span>
                             <span className="flex items-center gap-1.5 shrink-0">
@@ -1261,54 +1348,49 @@ const ChatComposer = memo(function ChatComposer({
                               )}
                               {selected && <Check className="w-3.5 h-3.5 text-amber-400" />}
                             </span>
-                          </Button>
+                          </button>
                         );
                       })}
                     </div>
                     <div className="mt-1 pt-1 border-t border-white/[0.07]">
-                      <Button
-                        align="start"
-                        variant="ghost"
-                        size="sm"
-                        fullWidth
+                      <button
+                        type="button"
                         onClick={() => {
                           setOpenMenu(null);
                           onOpenSettings();
                         }}
-                        className="gap-2"
+                        className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11.5px] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05] flex items-center gap-2 transition-colors"
                       >
-                        <SlidersHorizontal className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
                         <span>Manage visible models...</span>
-                      </Button>
+                      </button>
                     </div>
                   </div>
                 )}
               </div>
 
               {/* Custom Sandbox / Permission Mode Popover */}
-              <div ref={modeMenuRef} className="sm:relative shrink-0">
-                <Button
-                  variant="ghost"
-                  size="md"
+              <div ref={modeMenuRef} className="relative">
+                <button
+                  type="button"
                   onClick={() => setOpenMenu((m) => (m === "mode" ? null : "mode"))}
-                  title={`Mode: ${activeModeMeta.label}`}
-                  aria-label={`Permission mode: ${activeModeMeta.label}`}
-                  className={cn(
-                    "gap-1 sm:gap-1.5 sm:px-2.5",
-                    openMenu === "mode" && "bg-white/[0.09] text-zinc-100",
-                  )}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[12px] transition-colors ${
+                    openMenu === "mode"
+                      ? "bg-white/[0.09] text-zinc-100"
+                      : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.06]"
+                  }`}
                 >
-                  <ActiveModeIcon className={`w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0 ${activeModeMeta.tone}`} />
-                  <span className="hidden sm:inline">{activeModeMeta.label}</span>
+                  <ActiveModeIcon className={`w-3.5 h-3.5 ${activeModeMeta.tone}`} />
+                  <span className="hidden xs:inline">{activeModeMeta.label}</span>
                   <ChevronDown
-                    className={`w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-500 shrink-0 transition-transform duration-150 ${
+                    className={`w-3.5 h-3.5 text-zinc-500 transition-transform duration-150 ${
                       openMenu === "mode" ? "rotate-180 text-zinc-300" : ""
                     }`}
                   />
-                </Button>
+                </button>
 
                 {openMenu === "mode" && (
-                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-64 max-w-[calc(100%-1rem)] sm:left-0 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
+                  <div className="agy-pop-in absolute right-0 bottom-full mb-2 w-64 max-w-[calc(100vw-2rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-0.5">
                     {SANDBOX_MODES.map((item) => {
                       const Icon = item.icon;
                       const selected = item.id === normalizedMode;
@@ -1321,21 +1403,21 @@ const ChatComposer = memo(function ChatComposer({
                             onUpdatePrefs({ permissionMode: item.id });
                             setOpenMenu(null);
                           }}
-                          className={`w-full px-3 py-2.5 sm:px-2.5 sm:py-2 rounded-lg text-left flex items-start gap-2.5 transition-colors ${
+                          className={`w-full px-2.5 py-2 rounded-lg text-left flex items-start gap-2.5 transition-colors ${
                             selected
                               ? "bg-white/[0.08] text-zinc-100"
                               : "text-zinc-300 hover:bg-white/[0.05]"
                           }`}
                         >
-                          <Icon className={`w-4 h-4 sm:w-3.5 sm:h-3.5 mt-0.5 shrink-0 ${item.tone}`} />
+                          <Icon className={`w-3.5 h-3.5 mt-0.5 shrink-0 ${item.tone}`} />
                           <div className="flex-1 min-w-0">
-                            <div className="text-sm sm:text-xs font-medium leading-tight">{item.label}</div>
-                            <div className="text-[11.5px] sm:text-[10.5px] text-zinc-500 mt-0.5 leading-snug">
+                            <div className="text-xs font-medium leading-tight">{item.label}</div>
+                            <div className="text-[10.5px] text-zinc-500 mt-0.5 leading-snug">
                               {item.desc}
                             </div>
                           </div>
                           {selected && (
-                            <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                            <Check className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
                           )}
                         </button>
                       );
@@ -1347,30 +1429,30 @@ const ChatComposer = memo(function ChatComposer({
 
             <div className="flex items-center gap-2 shrink-0">
               {isRunning ? (
-                <Button
-                  variant="destructive"
-                  size="icon-md"
+                <button
+                  type="button"
                   onClick={onAbort}
                   title="Stop generation"
                   aria-label="Stop generation"
+                  className="w-8 h-8 rounded-full bg-rose-500 hover:bg-rose-400 text-white flex items-center justify-center transition-colors shadow-sm"
                 >
-                  <Square className="w-3.5 h-3.5 sm:w-3 sm:h-3 fill-current" />
-                </Button>
+                  <Square className="w-3 h-3 fill-current" />
+                </button>
               ) : (
-                <Button
-                  variant="primary"
-                  size="icon-md"
+                <button
+                  type="button"
                   disabled={!canSend}
                   onClick={handleSubmit}
                   title="Send (Enter)"
                   aria-label="Send message"
+                  className="w-8 h-8 rounded-full bg-amber-400 hover:bg-amber-300 disabled:bg-white/[0.08] disabled:text-zinc-500 text-zinc-950 flex items-center justify-center transition-all shadow-sm"
                 >
                   {isSubmitting ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
                   ) : (
-                    <ArrowUp className="w-4.5 h-4.5 sm:w-4 sm:h-4 stroke-[2.25]" />
+                    <ArrowUp className="w-4 h-4 stroke-[2.25]" />
                   )}
-                </Button>
+                </button>
               )}
             </div>
           </div>
@@ -1381,43 +1463,8 @@ const ChatComposer = memo(function ChatComposer({
   );
 });
 
-function ChatTurnsSkeleton() {
-  return (
-    <div className="space-y-6 animate-pulse" aria-label="Loading conversation">
-      {/* Turn 1 */}
-      <div className="space-y-3">
-        <div className="flex justify-end">
-          <div className="h-10 w-44 sm:w-64 rounded-[18px] rounded-br-md bg-white/[0.06] border border-white/[0.05]" />
-        </div>
-        <div className="space-y-2.5 max-w-xl">
-          <div className="h-3.5 w-24 rounded bg-white/[0.05]" />
-          <div className="h-3.5 w-full rounded bg-white/[0.06]" />
-          <div className="h-3.5 w-5/6 rounded bg-white/[0.055]" />
-          <div className="h-3.5 w-2/3 rounded bg-white/[0.045]" />
-        </div>
-      </div>
-
-      {/* Turn 2 */}
-      <div className="space-y-3">
-        <div className="flex justify-end">
-          <div className="h-12 w-56 sm:w-80 rounded-[18px] rounded-br-md bg-white/[0.06] border border-white/[0.05]" />
-        </div>
-        <div className="space-y-2.5 max-w-2xl">
-          <div className="h-3.5 w-28 rounded bg-white/[0.05]" />
-          <div className="h-20 w-full rounded-xl bg-white/[0.04] border border-white/[0.05]" />
-          <div className="h-3.5 w-4/5 rounded bg-white/[0.055]" />
-          <div className="h-3.5 w-3/5 rounded bg-white/[0.045]" />
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export function ChatCanvas({
   session,
-  activeSessionSummary = null,
-  isMobile = false,
-  initialLoading = false,
   loading,
   projects,
   adapters,
@@ -1443,12 +1490,24 @@ export function ChatCanvas({
   onOpenAddProject,
   onOpenSettings,
   turnLlmCounts,
+  contextStats,
+  isCompacting = false,
+  onCompactSession,
+  onOpenSessionLogs,
   onInspectTurn,
   onOpenMobileSidebar,
   onNotify,
 }: ChatCanvasProps) {
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
@@ -1476,18 +1535,6 @@ export function ChatCanvas({
   }, [scrollSignal]);
 
   useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
-      if (isNearBottomRef.current) {
-        el.scrollTop = el.scrollHeight;
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [session?.id]);
-
-  useEffect(() => {
     isNearBottomRef.current = true;
     setEditingTitle(false);
     if (session && !session.workDirExists) {
@@ -1496,65 +1543,18 @@ export function ChatCanvas({
   }, [session?.id, session?.workDirExists, session?.workDir, onNotify]);
 
   if (!session) {
-    if (initialLoading || loading) {
-      return (
-        <main className="flex-1 min-w-0 h-full flex flex-col bg-agy-canvas">
-          <header className="shrink-0 border-b border-white/[0.06] bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]">
-            <div className="h-12 px-2.5 sm:px-4 flex items-center justify-between gap-2 sm:gap-3 animate-pulse">
-              <div className="flex items-center gap-2 min-w-0">
-                {onOpenMobileSidebar && (
-                  <Button
-                    size="icon-md"
-                    onClick={onOpenMobileSidebar}
-                    title="Open sidebar"
-                    aria-label="Open sidebar"
-                    className="-ml-1 shrink-0 text-zinc-300 hover:text-zinc-100 md:hidden"
-                  >
-                    <PanelLeft className="w-4.5 h-4.5" />
-                  </Button>
-                )}
-                <div className="h-4 w-24 rounded bg-white/[0.07]" />
-                <div className="h-4 w-32 sm:w-48 rounded bg-white/[0.09]" />
-              </div>
-              <div className="h-8 w-9 sm:w-24 rounded-lg bg-white/[0.06]" />
-            </div>
-          </header>
-
-          <div className="flex-1 min-h-0 overflow-hidden px-2.5 sm:px-4 py-3 sm:py-4">
-            <div className="max-w-3xl mx-auto">
-              <ChatTurnsSkeleton />
-            </div>
-          </div>
-
-          <div className="px-2 sm:px-4 pb-[max(0.375rem,env(safe-area-inset-bottom,0px))] sm:pb-4 pt-1 shrink-0">
-            <div className="max-w-3xl mx-auto rounded-[20px] border border-white/[0.08] bg-agy-surface/70 p-3 space-y-2.5 animate-pulse">
-              <div className="h-5 w-44 rounded bg-white/[0.06]" />
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <div className="h-8 w-8 rounded-lg bg-white/[0.06]" />
-                  <div className="h-8 w-28 rounded-lg bg-white/[0.06]" />
-                </div>
-                <div className="h-8 w-8 rounded-full bg-white/[0.08]" />
-              </div>
-            </div>
-          </div>
-        </main>
-      );
-    }
-
     return (
       <main className="flex-1 min-w-0 h-full flex flex-col items-center justify-center bg-agy-canvas p-6 text-center relative overflow-hidden">
         {onOpenMobileSidebar && (
-          <div className="absolute top-[calc(0.75rem+env(safe-area-inset-top,0px))] left-3 md:hidden z-20">
-            <Button
-              variant="secondary"
-              size="md"
+          <div className="absolute top-3 left-3 md:hidden z-20">
+            <button
+              type="button"
               onClick={onOpenMobileSidebar}
-              className="gap-1.5 text-zinc-300 hover:text-white"
+              className="p-2 rounded-xl bg-agy-surface border border-white/[0.08] text-zinc-300 hover:text-white flex items-center gap-1.5 text-xs shadow-sm"
             >
-              <PanelLeft className="w-4.5 h-4.5" />
+              <PanelLeft className="w-4 h-4" />
               <span>Menu</span>
-            </Button>
+            </button>
           </div>
         )}
         <div
@@ -1588,24 +1588,22 @@ export function ChatCanvas({
             </p>
           </div>
           <div className="flex items-center justify-center gap-2.5 pt-1">
-            <Button
-              variant="primary"
-              size="lg"
+            <button
+              type="button"
               onClick={() => void onCreateConversation()}
-              className="gap-2 font-semibold"
+              className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-xs font-semibold text-zinc-950 flex items-center gap-2 transition-colors shadow-sm"
             >
-              <SquarePen className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              <SquarePen className="w-3.5 h-3.5" />
               <span>New conversation</span>
-            </Button>
-            <Button
-              variant="secondary"
-              size="lg"
+            </button>
+            <button
+              type="button"
               onClick={onOpenAddProject}
-              className="gap-2"
+              className="px-4 py-2 rounded-xl bg-agy-surface border border-white/[0.09] hover:bg-agy-elevated text-xs font-medium text-zinc-200 flex items-center gap-2 transition-colors"
             >
-              <FolderGit2 className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-400" />
+              <FolderGit2 className="w-3.5 h-3.5 text-amber-400" />
               <span>Add project</span>
-            </Button>
+            </button>
           </div>
         </div>
       </main>
@@ -1625,6 +1623,52 @@ export function ChatCanvas({
       WRITE_MODES.has(rt.permissionMode),
   );
 
+  const modelContextWindow =
+    models.find((m) => m.id === session.model)?.contextWindow ??
+    getModelContextWindow(session.model);
+  const latestTurnInputTokens = (() => {
+    for (let i = session.turns.length - 1; i >= 0; i -= 1) {
+      const inp = session.turns[i]?.usage?.inputTokens;
+      if (inp && inp > 0) return inp;
+    }
+    return 0;
+  })();
+  const compactedIsLatest = Boolean(
+    session.hasCompactedSummary &&
+      session.compactedAt &&
+      (!contextStats?.lastRequestAt || session.compactedAt >= contextStats.lastRequestAt),
+  );
+  const currentContextTokens = compactedIsLatest
+    ? Math.ceil((session.compactedSummary?.length ?? 0) / 4)
+    : contextStats && contextStats.lastInputTokens > 0
+      ? contextStats.lastInputTokens
+      : latestTurnInputTokens;
+  const lastActivityAt = contextStats?.lastRequestAt ?? session.lastMessageAt;
+  const idleMinutes = Math.max(0, Math.floor((nowMs - lastActivityAt) / 60_000));
+  const isColdResumeRisk =
+    !isDraftSession &&
+    !isRunning &&
+    session.turns.length > 0 &&
+    !session.hasCompactedSummary &&
+    idleMinutes >= 55 &&
+    currentContextTokens >= 30_000;
+  const contextUsageRatio = modelContextWindow > 0 ? currentContextTokens / modelContextWindow : 0;
+  const contextToneCls =
+    currentContextTokens >= 200_000 || contextUsageRatio >= 0.75
+      ? "text-rose-300 border-rose-400/30 bg-rose-500/10"
+      : currentContextTokens >= 100_000 || contextUsageRatio >= 0.5
+        ? "text-amber-200 border-amber-400/30 bg-amber-500/10"
+        : "text-zinc-300 border-white/[0.08] bg-white/[0.02]";
+  const hitRate = contextStats?.cacheHitRate ?? null;
+  const hitToneCls =
+    hitRate === null
+      ? "text-zinc-500"
+      : hitRate >= 70
+        ? "text-emerald-400"
+        : hitRate >= 30
+          ? "text-amber-300"
+          : "text-rose-400";
+
   const commitTitle = async () => {
     const trimmed = titleDraft.trim();
     setEditingTitle(false);
@@ -1633,105 +1677,129 @@ export function ChatCanvas({
     }
   };
 
-  const isSwitching = Boolean(
-    loading && activeSessionSummary && session.id !== activeSessionSummary.id,
-  );
-  const headerKind = isSwitching && activeSessionSummary ? activeSessionSummary.kind : session.kind;
-  const headerProjectName =
-    isSwitching && activeSessionSummary ? activeSessionSummary.projectName : session.projectName;
-  const headerTitle =
-    isSwitching && activeSessionSummary ? activeSessionSummary.title : session.title;
-  const showChatSkeleton = isSwitching || (loading && session.turns.length === 0);
-
   return (
     <main className="flex-1 min-w-0 h-full flex flex-col bg-agy-canvas">
       {/* Minimal Frosted Header */}
-      <header className="shrink-0 border-b border-white/[0.06] bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]">
-        <div className="h-12 px-2.5 sm:px-4 flex items-center justify-between gap-2 sm:gap-3">
-          <div className="flex-1 min-w-0 flex items-center gap-1.5 sm:gap-2 overflow-hidden">
-            {onOpenMobileSidebar && (
-              <Button
-                size="icon-md"
-                onClick={onOpenMobileSidebar}
-                title="Open sidebar"
-                aria-label="Open sidebar"
-                className="relative -ml-1 shrink-0 text-zinc-300 hover:text-zinc-100 md:hidden"
+      <header className="h-12 px-3 sm:px-4 border-b border-white/[0.06] flex items-center justify-between gap-2 sm:gap-3 shrink-0 bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+          {onOpenMobileSidebar && (
+            <button
+              type="button"
+              onClick={onOpenMobileSidebar}
+              title="Open sidebar"
+              aria-label="Open sidebar"
+              className="md:hidden p-1.5 -ml-1 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors relative shrink-0"
+            >
+              <PanelLeft className="w-4 h-4" />
+              {Object.keys(runningMap).length > 0 && (
+                <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+              )}
+            </button>
+          )}
+
+          {session.kind === "project" && (
+            <>
+              <span
+                title={session.workDir}
+                className="text-[13px] md:text-[14px] text-zinc-400 shrink-0 truncate max-w-24 xs:max-w-36 sm:max-w-44"
               >
-                <PanelLeft className="w-4.5 h-4.5" />
-                {Object.keys(runningMap).length > 0 && (
-                  <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
-                )}
-              </Button>
-            )}
+                {session.projectName ?? "Project"}
+              </span>
+              <span className="text-zinc-600 select-none shrink-0">/</span>
+            </>
+          )}
 
-            {headerKind === "project" && (
-              <>
-                <span
-                  title={session.workDir}
-                  className="text-[13.5px] md:text-[14px] text-zinc-400 shrink-0 truncate max-w-[34%] sm:max-w-48"
-                >
-                  {headerProjectName ?? "Project"}
-                </span>
-                <span className="text-zinc-600 select-none shrink-0">/</span>
-              </>
-            )}
+          {editingTitle ? (
+            <input
+              autoFocus
+              value={titleDraft}
+              onChange={(e) => setTitleDraft(e.target.value)}
+              onBlur={() => void commitTitle()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void commitTitle();
+                if (e.key === "Escape") setEditingTitle(false);
+              }}
+              className="bg-agy-surface border border-amber-200/40 rounded-lg px-2.5 py-0.5 text-[13.5px] md:text-[15px] font-medium text-zinc-100 focus:outline-none w-36 xs:w-48 sm:w-64"
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setTitleDraft(session.title);
+                setEditingTitle(true);
+              }}
+              title="Click to rename session"
+              className="text-[13.5px] md:text-[15px] font-semibold text-zinc-100 hover:text-white truncate max-w-[110px] xs:max-w-[160px] sm:max-w-xs text-left transition-colors"
+            >
+              {session.title}
+            </button>
+          )}
 
-            {editingTitle ? (
-              <input
-                autoFocus
-                value={titleDraft}
-                onChange={(e) => setTitleDraft(e.target.value)}
-                onBlur={() => void commitTitle()}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void commitTitle();
-                  if (e.key === "Escape") setEditingTitle(false);
-                }}
-                className="flex-1 min-w-0 max-w-md bg-agy-surface border border-amber-200/40 rounded-lg px-2.5 py-1.5 sm:py-0.5 text-base sm:text-[14px] md:text-[15px] font-medium text-zinc-100 focus:outline-none"
-              />
-            ) : (
+          {projectRecord?.gitBranch && (
+            <span className="hidden xl:inline-flex items-center gap-1 text-[11.5px] font-mono text-zinc-500 shrink-0 ml-1">
+              <GitBranch className="w-3 h-3 text-zinc-500" />
+              {projectRecord.gitBranch}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {!isDraftSession && session.turns.length > 0 && (
+            <>
               <button
                 type="button"
-                onClick={() => {
-                  setTitleDraft(headerTitle);
-                  setEditingTitle(true);
-                }}
-                title="Click to rename session"
-                className="min-w-0 truncate min-h-10 sm:min-h-0 py-1.5 sm:py-0.5 text-[14px] md:text-[15px] font-semibold text-zinc-100 hover:text-white text-left transition-colors"
+                onClick={onOpenSessionLogs}
+                title={`Context hiện tại ~${currentContextTokens.toLocaleString()} / ${modelContextWindow.toLocaleString()} tokens${hitRate !== null ? ` • Cache hit ${hitRate}%` : ""}`}
+                className={`hidden xs:inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-1 rounded-lg border transition-colors hover:bg-white/[0.05] ${contextToneCls}`}
               >
-                {headerTitle}
+                <span>
+                  {formatCompactTokens(currentContextTokens)} / {formatCompactTokens(modelContextWindow)}
+                </span>
+                {hitRate !== null && (
+                  <>
+                    <span className="text-zinc-600">•</span>
+                    <span className={hitToneCls}>Cache {Math.round(hitRate)}%</span>
+                  </>
+                )}
               </button>
-            )}
 
-            {projectRecord?.gitBranch && (
-              <span className="hidden xl:inline-flex items-center gap-1 text-[11.5px] font-mono text-zinc-500 shrink-0 ml-1">
-                <GitBranch className="w-3 h-3 text-zinc-500" />
-                {projectRecord.gitBranch}
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <Button
-              variant="bare"
-              size="md"
-              disabled={isDraftSession}
-              onClick={onToggleDrawer}
-              title={
-                isDraftSession
-                  ? "Gửi tin nhắn đầu tiên để tạo phiên và mở Workspace"
-                  : "Toggle Workspace Drawer (Files, Editor, Terminal, Changes)"
-              }
-              className={cn(
-                "gap-1.5 border transition-colors sm:px-2.5",
-                showDrawer && !isDraftSession
-                  ? "border-amber-400/35 bg-amber-500/15 text-amber-200"
-                  : "border-white/[0.08] bg-transparent text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100",
+              {onCompactSession && (
+                <button
+                  type="button"
+                  disabled={isRunning || isSubmitting || isCompacting}
+                  onClick={() => void onCompactSession()}
+                  title="Nén lịch sử phiên này bằng model Flash (vẫn lưu bản gốc vào archive)"
+                  className="flex items-center gap-1.5 text-xs px-2 py-1.5 rounded-lg border border-white/[0.08] text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 disabled:opacity-40 transition-colors"
+                >
+                  {isCompacting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
+                  ) : (
+                    <Minimize2 className="w-3.5 h-3.5" />
+                  )}
+                  <span className="hidden md:inline">Compact</span>
+                </button>
               )}
-            >
-              <PanelRight className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
-              <span className="hidden sm:inline">Workspace</span>
-            </Button>
-          </div>
+            </>
+          )}
+
+          <button
+            type="button"
+            disabled={isDraftSession}
+            onClick={onToggleDrawer}
+            title={
+              isDraftSession
+                ? "Gửi tin nhắn đầu tiên để tạo phiên và mở Workspace"
+                : "Toggle Workspace Drawer (Files, Editor, Terminal, Changes)"
+            }
+            className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border transition-colors disabled:opacity-40 ${
+              showDrawer && !isDraftSession
+                ? "bg-amber-500/15 border-amber-400/35 text-amber-200"
+                : "bg-transparent border-white/[0.08] text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+            }`}
+          >
+            <PanelRight className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Workspace</span>
+          </button>
         </div>
       </header>
 
@@ -1739,17 +1807,21 @@ export function ChatCanvas({
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-2.5 sm:px-4 py-2.5 sm:py-4"
+        className="flex-1 min-h-0 overflow-y-auto px-4 py-4"
       >
         <div
           className={`max-w-3xl mx-auto ${
-            !showChatSkeleton && !loading && session.turns.length === 0
+            !loading && session.turns.length === 0
               ? "min-h-full flex flex-col items-center justify-center"
-              : "space-y-3.5 sm:space-y-5"
+              : "space-y-5"
           }`}
         >
-          {showChatSkeleton ? (
-            <ChatTurnsSkeleton />
+          {loading && session.turns.length === 0 ? (
+            <div className="py-16 text-center flex items-center justify-center">
+              <span className="agy-shimmer-text text-[13.5px] font-medium tracking-[-0.01em]">
+                Loading conversation
+              </span>
+            </div>
           ) : session.turns.length === 0 ? (
             <div className="flex flex-col items-center justify-center text-center select-none pb-8">
               <svg
@@ -1805,13 +1877,16 @@ export function ChatCanvas({
       {/* Floating Composer */}
       <ChatComposer
         session={session}
-        isMobile={isMobile}
         projects={projects}
         adapters={adapters}
         models={models}
         nightDiscountActive={nightDiscountActive}
         isRunning={isRunning}
         isSubmitting={isSubmitting}
+        isCompacting={isCompacting}
+        isColdResumeRisk={isColdResumeRisk}
+        idleMinutes={idleMinutes}
+        currentContextTokens={currentContextTokens}
         sameWorkDirWriteConflict={sameWorkDirWriteConflict}
         draft={draft}
         attachedContext={attachedContext}
@@ -1822,6 +1897,7 @@ export function ChatCanvas({
         onRemovePendingFile={onRemovePendingFile}
         onUpdatePrefs={(p) => void onUpdateSessionPrefs(p)}
         onSend={onSendPrompt}
+        onCompactSession={onCompactSession}
         onAbort={onAbort}
         onOpenAddProject={onOpenAddProject}
         onOpenSettings={onOpenSettings}

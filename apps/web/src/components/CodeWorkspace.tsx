@@ -9,8 +9,6 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useRef } from "react";
-import { cn } from "../lib/cn";
-import { Button } from "./ui/Button";
 
 export interface OpenTab {
   path: string;
@@ -141,7 +139,7 @@ export function CodeWorkspace({
   return (
     <div className="h-full flex flex-col bg-agy-canvas min-w-0">
       {/* Tabs + Actions */}
-      <div className="h-11 sm:h-9 border-b border-white/[0.06] flex items-center justify-between bg-agy-sidebar shrink-0">
+      <div className="h-9 border-b border-white/[0.06] flex items-center justify-between bg-agy-sidebar shrink-0">
         <div className="flex items-center overflow-x-auto min-w-0 scrollbar-none">
           {tabs.map((tab) => {
             const tabDirty = tab.content !== tab.savedContent;
@@ -151,26 +149,26 @@ export function CodeWorkspace({
               <div
                 key={tab.path}
                 onClick={() => onSelectTab(tab.path)}
-                className={`group h-11 sm:h-9 px-3 flex items-center gap-2 border-r border-white/[0.06] text-xs font-mono cursor-pointer select-none shrink-0 transition-colors ${
+                className={`group h-9 px-3 flex items-center gap-2 border-r border-white/[0.06] text-xs font-mono cursor-pointer select-none shrink-0 transition-colors ${
                   active
                     ? "bg-agy-canvas text-zinc-100 border-b-2 border-b-amber-400"
                     : "bg-agy-sidebar text-zinc-400 hover:bg-white/[0.03] hover:text-zinc-200"
                 }`}
               >
-                <span className="truncate max-w-40 sm:max-w-52" title={tab.path}>
+                <span className="truncate max-w-28 xs:max-w-36 sm:max-w-44" title={tab.path}>
                   {name}
                 </span>
                 {tabDirty && <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />}
-                <Button
-                  size="icon-xs"
+                <button
+                  type="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     onCloseTab(tab.path);
                   }}
-                  className="opacity-80 hover:text-zinc-100 sm:opacity-60 sm:group-hover:opacity-100"
+                  className="opacity-60 group-hover:opacity-100 hover:text-zinc-100 p-0.5"
                 >
-                  <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                </Button>
+                  <X className="w-3 h-3" />
+                </button>
               </div>
             );
           })}
@@ -178,54 +176,49 @@ export function CodeWorkspace({
 
         {activeTab && (
           <div className="flex items-center gap-1 px-2 shrink-0">
-            <Button
-              variant="bare"
-              size="sm"
+            <button
+              type="button"
               onClick={handleAttach}
               title="Attach current file or selection to Agent prompt"
-              className="gap-1 border border-amber-400/25 bg-amber-500/12 text-amber-300 hover:bg-amber-500/20"
+              className="flex items-center gap-1 text-[11px] px-2 py-1 rounded-md bg-amber-500/12 text-amber-300 border border-amber-400/25 hover:bg-amber-500/20 transition-colors"
             >
-              <Paperclip className="w-4 h-4 sm:w-3 sm:h-3" />
+              <Paperclip className="w-3 h-3" />
               <span className="hidden sm:inline">Attach</span>
-            </Button>
-            <Button
-              variant="bare"
-              size="sm"
+            </button>
+            <button
+              type="button"
               onClick={() => void onToggleDiff(activeTab.path)}
               title="Toggle Git HEAD Diff"
-              className={cn(
-                "gap-1 border transition-colors",
+              className={`flex items-center gap-1 text-[11px] px-2 py-1 rounded-md border transition-colors ${
                 activeTab.showDiff
-                  ? "border-amber-400/35 bg-amber-500/15 text-amber-200"
-                  : "border-white/[0.08] bg-agy-surface text-zinc-300 hover:bg-agy-elevated",
-              )}
+                  ? "bg-amber-500/15 text-amber-200 border-amber-400/35"
+                  : "bg-agy-surface text-zinc-300 border-white/[0.08] hover:bg-agy-elevated"
+              }`}
             >
-              <Columns2 className="w-4 h-4 sm:w-3 sm:h-3" />
+              <Columns2 className="w-3 h-3" />
               <span className="hidden sm:inline">Diff</span>
-            </Button>
-            <Button
-              variant="bare"
-              size="sm"
+            </button>
+            <button
+              type="button"
               disabled={!isDirty}
               onClick={() => void onSaveTab(activeTab.path)}
               title="Save (Cmd/Ctrl+S)"
-              className={cn(
-                "gap-1 border transition-colors",
+              className={`flex items-center gap-1 text-[11px] px-2 py-1 rounded-md border transition-colors ${
                 isDirty
-                  ? "border-emerald-400/30 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
-                  : "border-white/[0.06] bg-agy-surface text-zinc-600",
-              )}
+                  ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/30 hover:bg-emerald-500/25"
+                  : "bg-agy-surface text-zinc-600 border-white/[0.06] cursor-not-allowed"
+              }`}
             >
-              <Save className="w-4 h-4 sm:w-3 sm:h-3" />
+              <Save className="w-3 h-3" />
               <span className="hidden sm:inline">Save</span>
-            </Button>
+            </button>
           </div>
         )}
       </div>
 
       {/* External disk conflict banner */}
       {activeTab?.externalChanged && (
-        <div className="px-3 py-1.5 bg-amber-500/12 border-b border-amber-400/25 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200 shrink-0">
+        <div className="px-3 py-1.5 bg-amber-500/12 border-b border-amber-400/25 flex items-center justify-between text-xs text-amber-200 shrink-0">
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span>
@@ -233,22 +226,21 @@ export function CodeWorkspace({
             </span>
           </div>
           <div className="flex items-center gap-1.5">
-            <Button
-              variant="bare"
-              size="sm"
+            <button
+              type="button"
               onClick={() => void onReloadTab(activeTab.path)}
-              className="gap-1 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
+              className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 hover:bg-amber-500/30 text-amber-100"
             >
               <RefreshCw className="w-3 h-3" />
               <span>Reload Disk</span>
-            </Button>
-            <Button
-              size="sm"
-              variant="subtle"
+            </button>
+            <button
+              type="button"
               onClick={() => void onSaveTab(activeTab.path, true)}
+              className="px-2 py-0.5 rounded-md bg-agy-elevated hover:bg-white/[0.12] text-zinc-200"
             >
               Overwrite Disk
-            </Button>
+            </button>
           </div>
         </div>
       )}

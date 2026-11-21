@@ -1,4 +1,9 @@
-import { isNightDiscountActive, type AdapterStatus, type TokenPlanModel } from "@studio/protocol";
+import {
+  isNightDiscountActive,
+  type AdapterStatus,
+  type SessionContextStats,
+  type TokenPlanModel,
+} from "@studio/protocol";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AddProjectModal } from "./components/AddProjectModal";
 import { AuxiliaryDrawer } from "./components/AuxiliaryDrawer";
@@ -14,7 +19,6 @@ import {
   type ToastVariant,
 } from "./components/ToastViewport";
 import { DRAFT_SESSION_ID, useStudioSessions } from "./hooks/useStudioSessions";
-import { useVisualViewport } from "./hooks/useVisualViewport";
 import { api, initClientToken, type HealthResponse } from "./lib/api";
 
 const DEFAULT_LEFT_WIDTH = 264;
@@ -35,7 +39,6 @@ function readStoredWidth(key: string, fallback: number, min: number, max: number
 }
 
 export function App() {
-  useVisualViewport();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [adapters, setAdapters] = useState<AdapterStatus[]>([]);
   const [models, setModels] = useState<TokenPlanModel[]>([]);
@@ -56,7 +59,6 @@ export function App() {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [showDrawer, setShowDrawer] = useState(false);
   const [drawerMounted, setDrawerMounted] = useState(false);
-  const [drawerVisible, setDrawerVisible] = useState(false);
   const [drawerOpenVisual, setDrawerOpenVisual] = useState(false);
   const [requestedFile, setRequestedFile] = useState<{ path: string; nonce: number } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -66,6 +68,7 @@ export function App() {
   const [logsOpen, setLogsOpen] = useState(false);
   const [logsTarget, setLogsTarget] = useState<LogInspectorTarget | null>(null);
   const [turnLlmCounts, setTurnLlmCounts] = useState<Record<string, number>>({});
+  const [sessionContextStats, setSessionContextStats] = useState<SessionContextStats | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const dismissTimersRef = useRef<Map<string, number>>(new Map());
@@ -225,10 +228,6 @@ export function App() {
   );
 
   const activeSession = studio.activeSession;
-  const activeSessionSummary = useMemo(
-    () => studio.sessions.find((s) => s.id === studio.activeSessionId) ?? null,
-    [studio.sessions, studio.activeSessionId],
-  );
   const activeDraft = activeSession ? (studio.drafts[activeSession.id] ?? "") : "";
   const activeAttached = activeSession ? (studio.attachedBySession[activeSession.id] ?? []) : [];
   const activePendingFiles = activeSession
@@ -246,21 +245,27 @@ export function App() {
   useEffect(() => {
     if (!activeSession || activeSession.id === DRAFT_SESSION_ID) {
       setTurnLlmCounts({});
+      setSessionContextStats(null);
       return;
     }
     let cancelled = false;
-    void api
-      .getTurnLlmCounts(activeSession.id)
-      .then((res) => {
-        if (!cancelled) setTurnLlmCounts(res.counts);
+    void Promise.all([
+      api.getTurnLlmCounts(activeSession.id),
+      api.getSessionContextStats(activeSession.id),
+    ])
+      .then(([countsRes, statsRes]) => {
+        if (!cancelled) {
+          setTurnLlmCounts(countsRes.counts);
+          setSessionContextStats(statsRes.stats);
+        }
       })
       .catch(() => {
-        // ignore transient count errors
+        // ignore transient count/stats errors
       });
     return () => {
       cancelled = true;
     };
-  }, [activeSession?.id, completedTurnKey]);
+  }, [activeSession?.id, completedTurnKey, activeSession?.compactedAt]);
 
   const canShowDrawer = Boolean(
     showDrawer &&
@@ -272,7 +277,6 @@ export function App() {
   useEffect(() => {
     if (canShowDrawer) {
       setDrawerMounted(true);
-      setDrawerVisible(true);
       let raf2 = 0;
       const raf1 = window.requestAnimationFrame(() => {
         raf2 = window.requestAnimationFrame(() => setDrawerOpenVisual(true));
@@ -283,15 +287,15 @@ export function App() {
       };
     }
     setDrawerOpenVisual(false);
-    const timer = window.setTimeout(() => setDrawerVisible(false), 230);
+    const timer = window.setTimeout(() => setDrawerMounted(false), 230);
     return () => window.clearTimeout(timer);
   }, [canShowDrawer]);
 
   return (
-    <div className="app-viewport-fixed flex bg-agy-canvas text-zinc-100 overflow-hidden">
+    <div className="h-screen h-[100dvh] w-screen flex bg-agy-canvas text-zinc-100 overflow-hidden relative">
       {mobileSidebarOpen && (
         <div
-          className="absolute inset-0 z-40 bg-black/60 backdrop-blur-xs md:hidden"
+          className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs md:hidden"
           onClick={() => setMobileSidebarOpen(false)}
         />
       )}
@@ -309,7 +313,6 @@ export function App() {
         concurrency={studio.concurrency}
         projects={studio.projects}
         sessions={studio.sessions}
-        initialLoading={studio.initialLoading}
         activeSessionId={studio.activeSessionId}
         runningMap={studio.runningMap}
         unreadMap={studio.unreadMap}
@@ -407,9 +410,6 @@ export function App() {
 
       <ChatCanvas
         session={activeSession}
-        activeSessionSummary={activeSessionSummary}
-        isMobile={isMobile}
-        initialLoading={studio.initialLoading}
         loading={studio.loadingSession}
         projects={studio.projects}
         adapters={adapters}
@@ -478,6 +478,17 @@ export function App() {
           setSettingsOpen(true);
         }}
         turnLlmCounts={turnLlmCounts}
+        contextStats={sessionContextStats}
+        isCompacting={Boolean(activeSession && studio.compactingSessionId === activeSession.id)}
+        onCompactSession={async () => {
+          if (!activeSession) return false;
+          const res = await studio.compactSession(activeSession.id);
+          return Boolean(res);
+        }}
+        onOpenSessionLogs={() => {
+          setLogsTarget({ tab: "llm" });
+          setLogsOpen(true);
+        }}
         onInspectTurn={(turnId) => {
           setLogsTarget({ tab: "trace", turnId });
           setLogsOpen(true);
@@ -507,36 +518,30 @@ export function App() {
             />
           )}
           <div
-            aria-hidden={!drawerOpenVisual}
             style={{
               width: isMobile
-                ? "100%"
+                ? (drawerOpenVisual ? "100%" : "0px")
                 : (drawerOpenVisual ? `${rightWidth}px` : "0px"),
             }}
-            className={`absolute inset-0 z-40 md:relative md:inset-auto md:z-auto shrink-0 h-full overflow-hidden border-l border-white/[0.06] bg-agy-sidebar ${
+            className={`fixed inset-0 z-40 md:relative md:inset-auto md:z-auto shrink-0 h-full overflow-hidden border-l border-white/[0.06] bg-agy-sidebar ${
               isResizingRight
                 ? "transition-none"
-                : "transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] md:transition-[width]"
+                : "transition-[width,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]"
             } ${
-              isMobile
-                ? (drawerOpenVisual ? "translate-x-0" : "translate-x-full pointer-events-none")
-                : (drawerOpenVisual ? "translate-x-0" : "pointer-events-none")
-            } ${
-              !drawerVisible ? "invisible pointer-events-none" : ""
+              isMobile && !drawerOpenVisual ? "pointer-events-none translate-x-full" : "translate-x-0"
             }`}
           >
             <div
-              className={`h-full md:transition-opacity md:duration-150 ${
+              className={`h-full transition-opacity duration-150 ${
                 drawerOpenVisual
-                  ? "opacity-100 pointer-events-auto md:delay-75"
-                  : "md:opacity-0 pointer-events-none"
+                  ? "opacity-100 pointer-events-auto delay-75"
+                  : "opacity-0 pointer-events-none"
               }`}
             >
               <AuxiliaryDrawer
                 sessionId={activeSession.id}
                 workDir={activeSession.workDir}
                 width={rightWidth}
-                visible={drawerOpenVisual}
                 requestedFile={requestedFile}
                 onAttachContext={(ctx) => studio.addAttachedContext(activeSession.id, ctx)}
                 onClose={() => setShowDrawer(false)}

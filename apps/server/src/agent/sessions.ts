@@ -1,19 +1,23 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import type { AdapterRegistry } from "@studio/adapters";
 import {
   appendTurnBlockDelta,
   appendTurnToolBlock,
   isNightDiscountActive,
+  TOKEN_PLAN_ENDPOINTS,
   type ActiveSessionRuntimeSummary,
   type AdapterId,
   type AdapterTurnDiagnostics,
   type AttachedContext,
+  type CompactSessionResult,
   type PermissionMode,
   type SessionDetail,
   type SessionSummary,
   type StoredPermissionEvent,
   type StoredToolTrace,
+  type StoredTurn,
   type StoredTurnBlock,
   type StudioEvent,
   type TurnStatus,
@@ -25,8 +29,10 @@ import type { LlmProxyLiveEvent, LlmProxyManager } from "../logging/llm-proxy.js
 import type { LogStore } from "../logging/store.js";
 import {
   ensureScratchDir,
+  ensureSessionArchiveDir,
   safeRemoveAttachmentsDir,
   safeRemoveScratchDir,
+  safeRemoveSessionArchivesDir,
 } from "../workspace/security.js";
 
 export interface SessionObservability {
@@ -41,6 +47,135 @@ const DEFAULT_UNTITLED = new Set([
   "New Project Chat",
   "Untitled Chat",
 ]);
+
+const COMPACT_FLASH_PREFERENCE = ["deepseek-v4.1-flash", "qwen3.8-flash", "qwen3.6-flash"];
+
+export class SessionCompactionError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = "SessionCompactionError";
+    this.status = status;
+  }
+}
+
+function formatArchiveMarkdown(session: SessionDetail): string {
+  const lines: string[] = [
+    `# Session Archive: ${session.title}`,
+    `- Session ID: \`${session.id}\``,
+    `- Kind: ${session.kind}`,
+    `- Model: ${session.model}`,
+    `- WorkDir: \`${session.workDir}\``,
+    `- Archived At: ${new Date().toISOString()}`,
+    `- Total Turns: ${session.turns.length}`,
+    "",
+  ];
+
+  for (const t of session.turns) {
+    lines.push(`## Turn #${t.seq} (${t.status}) — ${new Date(t.startedAt).toISOString()}`);
+    lines.push(`**Model:** ${t.model} (${t.adapterId})`);
+    lines.push("");
+    lines.push("### User");
+    lines.push(t.prompt);
+    lines.push("");
+
+    if (t.tools.length > 0) {
+      lines.push("### Tools");
+      for (const tool of t.tools) {
+        const inputStr =
+          typeof tool.input === "string"
+            ? tool.input
+            : JSON.stringify(tool.input ?? {});
+        const shortIn = inputStr.length > 500 ? `${inputStr.slice(0, 500)}…` : inputStr;
+        lines.push(`- \`${tool.name}\`${tool.isError ? " [ERROR]" : ""}: ${shortIn}`);
+      }
+      lines.push("");
+    }
+
+    if (t.text.trim()) {
+      lines.push("### Assistant");
+      lines.push(t.text);
+      lines.push("");
+    }
+    if (t.error) {
+      lines.push("### Error");
+      lines.push(t.error);
+      lines.push("");
+    }
+    lines.push("---");
+    lines.push("");
+  }
+
+  return lines.join("\n");
+}
+
+function buildCompactInputTranscript(session: SessionDetail): string {
+  const MAX_CHARS = 100_000;
+  const parts: string[] = [];
+
+  if (session.compactedSummary?.trim()) {
+    parts.push(`[PREVIOUS COMPACTED SUMMARY]\n${session.compactedSummary.trim()}`);
+  }
+
+  const turns = session.turns;
+  const recentStart = Math.max(0, turns.length - 3);
+  for (let i = 0; i < turns.length; i += 1) {
+    const t = turns[i]!;
+    const isRecent = i >= recentStart;
+    const promptCap = isRecent ? 6000 : 1800;
+    const textCap = isRecent ? 10_000 : 2500;
+    const promptPart =
+      t.prompt.length > promptCap ? `${t.prompt.slice(0, promptCap)}\n...[truncated]` : t.prompt;
+    const textPart =
+      t.text.length > textCap ? `${t.text.slice(0, textCap)}\n...[truncated]` : t.text;
+    const toolSummary =
+      t.tools.length > 0
+        ? `Tools (${t.tools.length}): ${t.tools
+            .slice(0, 20)
+            .map((tl) => {
+              const rawIn = typeof tl.input === "string" ? tl.input : JSON.stringify(tl.input ?? {});
+              const snippet = rawIn.length > 140 ? `${rawIn.slice(0, 140)}…` : rawIn;
+              return `${tl.name}${tl.isError ? "(err)" : ""}(${snippet})`;
+            })
+            .join("; ")}`
+        : "";
+
+    const block = [
+      `=== Turn #${t.seq} [${t.status}] ===`,
+      `USER: ${promptPart}`,
+      toolSummary,
+      textPart ? `ASSISTANT: ${textPart}` : "",
+      t.error ? `ERROR: ${t.error}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    parts.push(block);
+  }
+
+  const joined = parts.join("\n\n");
+  if (joined.length <= MAX_CHARS) return joined;
+  return `${joined.slice(0, 20_000)}\n\n...[middle turns truncated due to length]...\n\n${joined.slice(-(MAX_CHARS - 20_100))}`;
+}
+
+function pickCompactModel(
+  preferredModel: string | undefined,
+  availableModels: string[] | undefined,
+  sessionModel: string,
+): string {
+  const trimmedPref = preferredModel?.trim();
+  if (trimmedPref) return trimmedPref;
+
+  if (availableModels && availableModels.length > 0) {
+    const availSet = new Set(availableModels);
+    for (const candidate of COMPACT_FLASH_PREFERENCE) {
+      if (availSet.has(candidate)) return candidate;
+    }
+    return sessionModel;
+  }
+
+  return COMPACT_FLASH_PREFERENCE[0]!;
+}
 
 interface ActiveTurnRuntime {
   sessionId: string;
@@ -74,6 +209,7 @@ interface ActiveTurnRuntime {
 
 export class AgentSessionManager {
   private readonly activeTurns = new Map<string, ActiveTurnRuntime>();
+  private readonly compactingSessions = new Set<string>();
   private readonly deletingSessions = new Set<string>();
   private readonly subscribers = new Set<(event: StudioEvent) => void>();
   private readonly registry: AdapterRegistry;
@@ -224,6 +360,7 @@ export class AgentSessionManager {
       if (deleted) {
         this.obs?.store.deleteSessionLogs(sessionId);
         safeRemoveAttachmentsDir(sessionId);
+        safeRemoveSessionArchivesDir(sessionId);
         if (session.isScratch) {
           safeRemoveScratchDir(session.workDir, session.id, true);
         }
@@ -754,6 +891,7 @@ export class AgentSessionManager {
     let aborted = false;
     let nextExternalSessionId = externalSessionId;
     let adapterDiagnostics: AdapterTurnDiagnostics | undefined;
+    let usedPendingCompaction = false;
     const proxyConfig =
       this.obs && params.apiKey
         ? this.obs.proxy.issueTurnProxyConfig({
@@ -787,22 +925,45 @@ export class AgentSessionManager {
       }
 
       const project = session.projectId ? this.repo.getProject(session.projectId) : null;
+      const globalSystemPrompt = (params.globalSystemPrompt ?? "").trim();
+      const projectSystemPrompt = (project?.systemPrompt ?? "").trim();
+      // Per-project mode: append (default) = global first, project override after it;
+      // replace = project override only (checked off), empty project override = no prompt at all.
       const effectiveSystemPrompt =
-        project && project.systemPrompt !== null
-          ? project.systemPrompt
-          : (params.globalSystemPrompt ?? "");
+        project?.appendToGlobalPrompt === false
+          ? projectSystemPrompt
+          : [globalSystemPrompt, projectSystemPrompt].filter(Boolean).join("\n\n");
+
+      const compaction = this.repo.getSessionCompactionState(session.id);
+      let adapterPrompt = params.prompt;
+      if (!externalSessionId && compaction?.summary) {
+        usedPendingCompaction = true;
+        const archiveHint = compaction.archivePath
+          ? `\n(Bản archive đầy đủ các turn cũ được lưu tại: ${compaction.archivePath})`
+          : "";
+        adapterPrompt = [
+          "[COMPACTED CONTEXT HANDOVER FROM PREVIOUS TURNS]",
+          compaction.summary.trim(),
+          archiveHint,
+          "",
+          "[NEW USER MESSAGE]",
+          params.prompt,
+        ]
+          .filter((part) => part !== undefined)
+          .join("\n");
+      }
 
       const adapter = this.registry.get(params.adapterId);
       const result = await adapter.runTurn(
         {
           sessionId: session.id,
           turnId,
-          prompt: params.prompt,
+          prompt: adapterPrompt,
           workspaceRoot: workDir,
           model: params.model,
           apiKey: params.apiKey,
           permissionMode: params.permissionMode,
-          systemPrompt: effectiveSystemPrompt.trim() || undefined,
+          systemPrompt: effectiveSystemPrompt || undefined,
           externalSessionId: adapter.supportsResume ? externalSessionId : undefined,
           attachedContext: params.attachedContext,
           proxyConfig,
@@ -865,6 +1026,9 @@ export class AgentSessionManager {
             externalSessionId: nextExternalSessionId ?? null,
             lastMessageAt: finishedAt,
           });
+          if (usedPendingCompaction && finalStatus === "completed") {
+            this.repo.clearPendingCompactedSummary(session.id);
+          }
 
           // Fallback adapter_events LLM record when an adapter bypassed the wire proxy (e.g., opencode serve)
           if (this.obs && (rt.text || rt.thinking || rt.usage || rt.error)) {
@@ -1053,6 +1217,184 @@ export class AgentSessionManager {
       });
 
       resolveDone();
+    }
+  }
+
+  async compactSession(params: {
+    sessionId: string;
+    apiKey: string;
+    preferredModel?: string;
+    availableModels?: string[];
+  }): Promise<CompactSessionResult> {
+    if (this.shuttingDown) {
+      throw new SessionCompactionError("Server is shutting down.", 503);
+    }
+    if (!params.apiKey.trim()) {
+      throw new SessionCompactionError(
+        "Missing Alibaba Token Plan API Key. Configure it in Settings first.",
+        400,
+      );
+    }
+    if (this.activeTurns.has(params.sessionId)) {
+      throw new SessionCompactionError(
+        "Session is currently running a turn. Wait for it to finish or abort first.",
+        409,
+      );
+    }
+    if (this.compactingSessions.has(params.sessionId)) {
+      throw new SessionCompactionError("Compaction is already in progress for this session.", 409);
+    }
+
+    const session = this.repo.getSessionWithTurns(params.sessionId);
+    if (!session) {
+      throw new SessionCompactionError("Session not found.", 404);
+    }
+    if (session.turns.length === 0) {
+      throw new SessionCompactionError("Session has no turns to compact.", 400);
+    }
+
+    this.compactingSessions.add(params.sessionId);
+    const startedAt = Date.now();
+    try {
+      const compactModel = pickCompactModel(
+        params.preferredModel,
+        params.availableModels,
+        session.model,
+      );
+
+      // Write full original transcript archive before summarizing
+      const stamp = new Date(startedAt).toISOString().replace(/[:.]/g, "-");
+      let archivePath: string;
+      if (session.isScratch) {
+        const workDir = fs.existsSync(session.workDir)
+          ? session.workDir
+          : ensureScratchDir(session.id);
+        const archiveDir = path.join(workDir, "archive");
+        fs.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
+        archivePath = path.join(archiveDir, `session-archive-${stamp}.md`);
+      } else {
+        const archiveDir = ensureSessionArchiveDir(session.id);
+        archivePath = path.join(archiveDir, `archive-${stamp}.md`);
+      }
+      fs.writeFileSync(archivePath, formatArchiveMarkdown(session), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+
+      const transcript = buildCompactInputTranscript(session);
+      const endpoint = `${TOKEN_PLAN_ENDPOINTS.openaiBaseUrl.replace(/\/+$/, "")}/chat/completions`;
+
+      const systemInstruction = [
+        "You are a precise technical context compactor for a coding/agent workspace.",
+        "Summarize the conversation transcript into a concise, high-signal handover brief in the same language as the user's conversation (Vietnamese/English mix as used).",
+        "Preserve exact file paths, symbol names, commands, error messages, numbers, and architectural decisions.",
+        "Structure the output strictly into 4 short sections:",
+        "1. Mục tiêu & bối cảnh chính",
+        "2. Các quyết định kỹ thuật đã chốt",
+        "3. File, đường dẫn, lệnh & lỗi quan trọng",
+        "4. Trạng thái hiện tại & việc còn dở / bước tiếp theo",
+      ].join("\n");
+
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${params.apiKey.trim()}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: compactModel,
+          temperature: 0.2,
+          max_tokens: 4000,
+          messages: [
+            { role: "system", content: systemInstruction },
+            { role: "user", content: transcript },
+          ],
+        }),
+        signal: AbortSignal.timeout(90_000),
+      });
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => "");
+        throw new SessionCompactionError(
+          `Compaction model HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 240)}` : ""}`,
+          502,
+        );
+      }
+
+      const payload = (await res.json()) as {
+        choices?: Array<{
+          message?: {
+            content?: string | Array<{ type?: string; text?: string }>;
+          };
+        }>;
+      };
+      const rawContent = payload.choices?.[0]?.message?.content;
+      const summaryText = (
+        typeof rawContent === "string"
+          ? rawContent
+          : Array.isArray(rawContent)
+            ? rawContent.map((p) => (typeof p?.text === "string" ? p.text : "")).join("")
+            : ""
+      ).trim();
+
+      if (!summaryText) {
+        throw new SessionCompactionError(
+          "Compaction model returned an empty summary; original session kept untouched.",
+          502,
+        );
+      }
+
+      const finalSummary = `${summaryText}\n\n---\n_Archive transcript gốc đã lưu tại: \`${archivePath}\`_`;
+      const now = Date.now();
+      const lastSeq = session.turns[session.turns.length - 1]?.seq ?? session.turnCount;
+
+      this.repo.setSessionCompaction(session.id, {
+        summary: finalSummary,
+        archivePath,
+        compactedAt: now,
+        compactedUpToSeq: lastSeq,
+        resetExternalSessionId: true,
+      });
+
+      this.obs?.bus.info(
+        "agent",
+        "session.compacted",
+        `Compacted session ${session.id} (${session.turns.length} turns) via ${compactModel} -> ${finalSummary.length} chars`,
+        {
+          sessionId: session.id,
+          durationMs: now - startedAt,
+          data: {
+            compactModel,
+            compactedTurns: session.turns.length,
+            compactedUpToSeq: lastSeq,
+            summaryChars: finalSummary.length,
+            archivePath,
+          },
+        },
+      );
+
+      this.broadcast({
+        type: "session_updated",
+        sessionId: session.id,
+        updatedAt: now,
+        lastMessageAt: session.lastMessageAt,
+      });
+
+      const updatedDetail = this.getSessionWithLiveState(session.id);
+      if (!updatedDetail) {
+        throw new SessionCompactionError("Session disappeared after compaction.", 404);
+      }
+
+      return {
+        session: updatedDetail,
+        compactModel,
+        summaryChars: finalSummary.length,
+        estimatedSummaryTokens: Math.ceil(finalSummary.length / 4),
+        archivePath,
+        compactedTurns: session.turns.length,
+      };
+    } finally {
+      this.compactingSessions.delete(params.sessionId);
     }
   }
 }

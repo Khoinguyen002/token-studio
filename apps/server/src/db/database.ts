@@ -2,7 +2,24 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 4;
+const CURRENT_SCHEMA_VERSION = 6;
+
+function ensureSessionCompactionColumns(db: DatabaseSync): void {
+  const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
+  const sessionColNames = new Set(sessionCols.map((c) => String(c.name ?? "")));
+  if (!sessionColNames.has("compacted_summary")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN compacted_summary TEXT;");
+  }
+  if (!sessionColNames.has("compacted_archive_path")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN compacted_archive_path TEXT;");
+  }
+  if (!sessionColNames.has("compacted_at")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN compacted_at INTEGER;");
+  }
+  if (!sessionColNames.has("compacted_up_to_seq")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN compacted_up_to_seq INTEGER;");
+  }
+}
 
 export function withTransaction<T>(db: DatabaseSync, fn: () => T): T {
   db.exec("BEGIN IMMEDIATE");
@@ -139,6 +156,18 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         }
       }
 
+      if (currentVersion < 5) {
+        ensureSessionCompactionColumns(db);
+      }
+
+      if (currentVersion < 6) {
+        const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;
+        const projColNames = new Set(projCols.map((c) => String(c.name ?? "")));
+        if (!projColNames.has("append_to_global")) {
+          db.exec("ALTER TABLE projects ADD COLUMN append_to_global INTEGER NOT NULL DEFAULT 1;");
+        }
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -149,6 +178,12 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   const turnColNames = new Set(turnCols.map((c) => String(c.name ?? "")));
   if (!turnColNames.has("blocks_json")) {
     db.exec("ALTER TABLE turns ADD COLUMN blocks_json TEXT NOT NULL DEFAULT '[]';");
+  }
+  ensureSessionCompactionColumns(db);
+
+  const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;
+  if (!new Set(projCols.map((c) => String(c.name ?? ""))).has("append_to_global")) {
+    db.exec("ALTER TABLE projects ADD COLUMN append_to_global INTEGER NOT NULL DEFAULT 1;");
   }
 
   tightenFilePermissions(dbPath);

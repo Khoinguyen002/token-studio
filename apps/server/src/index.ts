@@ -19,8 +19,8 @@ import {
   type AttachedContext,
 } from "@studio/protocol";
 import { Hono } from "hono";
-import { WebSocketServer, type WebSocket } from "ws";
-import { AgentSessionManager } from "./agent/sessions.js";
+import { WebSocketServer } from "ws";
+import { AgentSessionManager, SessionCompactionError } from "./agent/sessions.js";
 import {
   initRuntimeConfig,
   saveStoredConfig,
@@ -704,6 +704,58 @@ app.post("/api/sessions/:id/abort", (c) => {
   return c.json({ ok });
 });
 
+app.get("/api/sessions/:id/context-stats", (c) => {
+  const sessionId = c.req.param("id");
+  const session = repo.getSession(sessionId);
+  if (!session) {
+    return c.json({ error: "Session not found" }, 404);
+  }
+  return c.json({ stats: logStore.getSessionContextStats(sessionId) });
+});
+
+app.post("/api/sessions/:id/compact", async (c) => {
+  const sessionId = c.req.param("id");
+  if (!config.tokenPlanApiKey) {
+    return c.json(
+      { error: "Missing Alibaba Token Plan API Key. Configure it in Settings first." },
+      400,
+    );
+  }
+
+  let preferredModel: string | undefined;
+  try {
+    const raw = (await c.req.json()) as { model?: unknown };
+    if (typeof raw?.model === "string" && raw.model.trim()) {
+      preferredModel = raw.model.trim();
+    }
+  } catch {
+    // empty JSON body is fine
+  }
+
+  let availableModels: string[] | undefined;
+  try {
+    const catalog = await modelCatalog.getModels(config.tokenPlanApiKey);
+    availableModels = catalog.models.map((m) => m.id);
+  } catch {
+    // fallback to default flash selection
+  }
+
+  try {
+    const result = await sessionManager.compactSession({
+      sessionId,
+      apiKey: config.tokenPlanApiKey,
+      preferredModel,
+      availableModels,
+    });
+    return c.json(result);
+  } catch (err) {
+    if (err instanceof SessionCompactionError) {
+      return c.json({ error: err.message }, err.status as 400 | 404 | 409 | 502 | 503);
+    }
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  }
+});
+
 const MAX_UPLOAD_FILES = 8;
 const MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024; // 10 MB per file
 const MAX_INLINE_TEXT_BYTES = 128 * 1024; // inline UTF-8 text up to 128 KB
@@ -1207,45 +1259,6 @@ const wss = new WebSocketServer({
   maxPayload: 2 * 1024 * 1024,
 });
 
-// ---- WebSocket keep-alive ----
-// Cloudflare (and most proxies) silently drop WebSockets after ~100s of silence,
-// which surfaced as spurious "reconnect" toasts between agent events. We send a
-// WS-level ping every 25s: browsers/fetch clients auto-reply with pong, and it is
-// a control frame so it cannot pollute the /ws/terminal or /ws/workspace payloads.
-const WS_HEARTBEAT_MS = 25_000;
-const liveSockets = new Set<WebSocket>();
-const wsAlive = new WeakMap<WebSocket, boolean>();
-
-function trackSocket(ws: WebSocket): void {
-  liveSockets.add(ws);
-  wsAlive.set(ws, true);
-  ws.on("pong", () => wsAlive.set(ws, true));
-  ws.on("close", () => liveSockets.delete(ws));
-}
-
-const wsHeartbeatInterval = setInterval(() => {
-  for (const ws of liveSockets) {
-    if (ws.readyState !== ws.OPEN) {
-      liveSockets.delete(ws);
-      continue;
-    }
-    if (wsAlive.get(ws) === false) {
-      // A full cycle passed without a pong: the socket is half-open, kill it so
-      // the client notices and reconnects instead of hanging forever.
-      ws.terminate();
-      liveSockets.delete(ws);
-      continue;
-    }
-    wsAlive.set(ws, false);
-    try {
-      ws.ping();
-    } catch {
-      // close/error handlers clean up
-    }
-  }
-}, WS_HEARTBEAT_MS);
-wsHeartbeatInterval.unref?.();
-
 server.on("upgrade", (req, socket, head) => {
   if (!isAllowedHost(req.headers.host)) {
     socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
@@ -1300,7 +1313,6 @@ server.on("upgrade", (req, socket, head) => {
   }
 
   wss.handleUpgrade(req, socket, head, (ws) => {
-    trackSocket(ws);
     if (pathname === "/ws/logs") {
       loggerBus.attachSocket(ws);
       return;
@@ -1446,7 +1458,6 @@ const shutdown = async () => {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(pruneInterval);
-  clearInterval(wsHeartbeatInterval);
   llmProxy.disposeAll();
   await sessionManager.abortAllAndShutdown(3000);
   terminalManager.killAll();

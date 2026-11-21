@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  getModelContextWindow,
   TOKEN_PLAN_ENDPOINTS,
   TOKEN_PLAN_MODELS,
   type AdapterStatus,
@@ -74,36 +75,41 @@ function ensureCodexHomeConfig(activeModel?: string): string {
       vendor: "Other",
       tier: "flagship",
       capabilities: ["text", "reasoning", "vision"],
+      contextWindow: getModelContextWindow(activeModel),
     });
   }
 
   const catalogPath = path.join(codexHome, "model-catalog.local.json");
   const catalog = {
-    models: catalogModels.map((m, idx) => ({
-      slug: m.id,
-      display_name: m.id,
-      description: `Alibaba Token Plan model: ${m.label}`,
-      default_reasoning_level: "medium",
-      supported_reasoning_levels: [
-        { effort: "low", description: "Fast responses with lighter reasoning" },
-        { effort: "medium", description: "Balances speed and reasoning depth" },
-        { effort: "high", description: "Greater reasoning depth for complex problems" },
-      ],
-      context_window: 1_000_000,
-      effective_context_window_percent: 95,
-      supports_parallel_tool_calls: true,
-      supports_image_detail_original: false,
-      input_modalities: m.capabilities.includes("vision") ? ["text", "image"] : ["text"],
-      shell_type: "default",
-      visibility: "list",
-      supported_in_api: true,
-      priority: idx + 1,
-      base_instructions: "",
-      support_verbosity: false,
-      supports_reasoning_summaries: true,
-      experimental_supported_tools: [],
-      truncation_policy: { mode: "bytes", limit: 10000 },
-    })),
+    models: catalogModels.map((m, idx) => {
+      const contextWindow = m.contextWindow ?? getModelContextWindow(m.id);
+      const effectivePercent = contextWindow >= 500_000 ? 25 : 80;
+      return {
+        slug: m.id,
+        display_name: m.id,
+        description: `Alibaba Token Plan model: ${m.label}`,
+        default_reasoning_level: "medium",
+        supported_reasoning_levels: [
+          { effort: "low", description: "Fast responses with lighter reasoning" },
+          { effort: "medium", description: "Balances speed and reasoning depth" },
+          { effort: "high", description: "Greater reasoning depth for complex problems" },
+        ],
+        context_window: contextWindow,
+        effective_context_window_percent: effectivePercent,
+        supports_parallel_tool_calls: true,
+        supports_image_detail_original: false,
+        input_modalities: m.capabilities.includes("vision") ? ["text", "image"] : ["text"],
+        shell_type: "default",
+        visibility: "list",
+        supported_in_api: true,
+        priority: idx + 1,
+        base_instructions: "",
+        support_verbosity: false,
+        supports_reasoning_summaries: true,
+        experimental_supported_tools: [],
+        truncation_policy: { mode: "bytes", limit: 10000 },
+      };
+    }),
   };
 
   fs.writeFileSync(catalogPath, JSON.stringify(catalog, null, 2), { encoding: "utf8", mode: 0o600 });
@@ -124,9 +130,6 @@ function ensureCodexHomeConfig(activeModel?: string): string {
     ``,
     `[agents]`,
     `max_threads = 2`,
-    ``,
-    `[sandbox_workspace_write]`,
-    `network_access = true`,
     ``,
   ].join("\n");
 
@@ -213,9 +216,6 @@ export class CodexAdapter implements AgentEngine {
     args.push("--json", "--skip-git-repo-check", "-m", input.model);
     args.push("-c", `model_providers.Token_Plan.base_url="${escapedBaseUrl}"`);
     args.push("-c", `sandbox_mode="${sandbox}"`);
-    if (sandbox === "workspace-write") {
-      args.push("-c", `sandbox_workspace_write.network_access=true`);
-    }
     args.push("-c", `approval_policy="never"`);
     if (input.systemPrompt && input.systemPrompt.trim().length > 0) {
       args.push("-c", `developer_instructions=${JSON.stringify(input.systemPrompt.trim())}`);

@@ -3,7 +3,6 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import { RotateCw, Terminal as TerminalIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { buildWsUrl } from "../lib/api";
-import { Button } from "./ui/Button";
 
 interface TerminalDrawerProps {
   sessionId: string;
@@ -147,7 +146,7 @@ export function TerminalDrawer({
 
   return (
     <div className="h-full flex flex-col bg-agy-sidebar">
-      <div className="h-11 sm:h-9 px-3 border-b border-white/[0.06] flex items-center justify-between shrink-0 select-none">
+      <div className="h-9 px-3 border-b border-white/[0.06] flex items-center justify-between shrink-0 select-none">
         <div className="flex items-center gap-2 text-xs text-zinc-300 min-w-0" title={workspaceRoot}>
           <TerminalIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" />
           <span className="font-medium shrink-0">Terminal</span>
@@ -157,9 +156,14 @@ export function TerminalDrawer({
             }`}
           />
         </div>
-        <Button size="icon-sm" onClick={() => setSessionNonce((n) => n + 1)} title="Restart Shell" className="shrink-0">
-          <RotateCw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-        </Button>
+        <button
+          type="button"
+          onClick={() => setSessionNonce((n) => n + 1)}
+          title="Restart Shell"
+          className="p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] shrink-0 transition-colors"
+        >
+          <RotateCw className="w-3.5 h-3.5" />
+        </button>
       </div>
       <div ref={containerRef} className="flex-1 min-h-0 p-2 overflow-hidden" />
     </div>

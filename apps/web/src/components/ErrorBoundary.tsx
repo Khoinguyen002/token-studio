@@ -1,7 +1,6 @@
 import { AlertTriangle, RotateCcw } from "lucide-react";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { reportClientLog } from "../lib/telemetry";
-import { Button } from "./ui/Button";
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -59,18 +58,21 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           </pre>
 
           <div className="flex items-center justify-end gap-2 pt-1">
-            <Button variant="subtle" size="sm" onClick={() => this.setState({ hasError: false, message: "" })}>
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, message: "" })}
+              className="px-3 py-1.5 rounded-lg text-xs text-zinc-300 hover:text-white bg-white/[0.06] hover:bg-white/[0.1] transition-colors"
+            >
               Try recover
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
+            </button>
+            <button
+              type="button"
               onClick={() => window.location.reload()}
-              className="gap-1.5 font-medium"
+              className="px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-950 bg-amber-400 hover:bg-amber-300 inline-flex items-center gap-1.5 transition-colors"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               Reload app
-            </Button>
+            </button>
           </div>
         </div>
       </div>

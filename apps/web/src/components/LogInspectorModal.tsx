@@ -27,7 +27,6 @@ import { useCallback, useEffect, useState } from "react";
 import { api, buildWsUrl } from "../lib/api";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
-import { Button } from "./ui/Button";
 
 export interface LogInspectorTarget {
   tab?: "llm" | "events" | "trace";
@@ -237,13 +236,17 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex items-center justify-between">
         <div className="text-[11px] text-zinc-400">
           System/Developer ({(topSystemText ? 1 : 0) + systemMessages.length}) • Tools ({tools.length}) • Chat History ({chatMessages.length})
         </div>
-        <Button size="sm" variant="secondary" onClick={() => setRawMode((v) => !v)}>
+        <button
+          type="button"
+          onClick={() => setRawMode((v) => !v)}
+          className="px-2 py-0.5 rounded bg-agy-surface border border-white/[0.08] text-[11px] text-zinc-300 hover:bg-agy-elevated"
+        >
           {rawMode ? "Switch to Readable View" : "Switch to Raw JSON"}
-        </Button>
+        </button>
       </div>
 
       {/* 1. System & Developer Prompts */}
@@ -283,15 +286,14 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
 
       {/* 2. Tools Loaded */}
       <div className="space-y-1.5">
-        <Button
-          variant="bare"
-          size="sm"
+        <button
+          type="button"
           onClick={() => setToolsListOpen((v) => !v)}
-          className="gap-1.5 font-semibold text-sky-300 hover:text-sky-200"
+          className="flex items-center gap-1.5 text-[11px] font-semibold text-sky-300 hover:text-sky-200"
         >
           {toolsListOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
           <span>Tools Loaded ({tools.length})</span>
-        </Button>
+        </button>
 
         {toolsListOpen &&
           (tools.length === 0 ? (
@@ -579,28 +581,18 @@ export function LogInspectorModal({
       panelClassName="w-full max-w-6xl h-[94dvh] sm:h-[86vh] bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
     >
         {/* Header */}
-        <div className="px-3 sm:px-4 py-2.5 sm:py-0 sm:min-h-12 border-b border-white/[0.08] flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2 sm:gap-3 shrink-0">
-          <div className="flex items-center justify-between gap-2 min-w-0">
-            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100 min-w-0">
+        <div className="h-12 px-3 sm:px-4 border-b border-white/[0.08] flex items-center justify-between gap-2 sm:gap-3 shrink-0 overflow-x-auto scrollbar-none">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100 shrink-0">
               <ScrollText className="w-4 h-4 text-amber-400 shrink-0" />
-              <span className="truncate">Observability & LLM Wire Inspector</span>
+              <span className="truncate max-w-[130px] xs:max-w-[200px] sm:max-w-none">Observability & LLM Wire Inspector</span>
             </div>
-            <Button
-              size="icon-md"
-              onClick={onClose}
-              aria-label="Close logs inspector"
-              className="shrink-0 lg:hidden"
-            >
-              <X className="w-5 h-5 sm:w-4 sm:h-4" />
-            </Button>
-          </div>
 
-          <div className="flex items-center justify-between gap-2 sm:gap-3 flex-1 min-w-0 overflow-x-auto scrollbar-none">
             <div className="flex items-center gap-1 bg-agy-surface p-0.5 rounded-lg border border-white/[0.08] shrink-0">
               <button
                 type="button"
                 onClick={() => setTab("llm")}
-                className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 rounded-md text-xs transition-colors ${
+                className={`px-2.5 py-1 rounded-md text-xs transition-colors ${
                   tab === "llm" ? "bg-agy-elevated text-zinc-100 font-medium" : "text-zinc-400 hover:text-zinc-200"
                 }`}
               >
@@ -609,7 +601,7 @@ export function LogInspectorModal({
               <button
                 type="button"
                 onClick={() => setTab("events")}
-                className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 rounded-md text-xs transition-colors ${
+                className={`px-2.5 py-1 rounded-md text-xs transition-colors ${
                   tab === "events" ? "bg-agy-elevated text-zinc-100 font-medium" : "text-zinc-400 hover:text-zinc-200"
                 }`}
               >
@@ -619,7 +611,7 @@ export function LogInspectorModal({
                 <button
                   type="button"
                   onClick={() => setTab("trace")}
-                  className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 rounded-md text-xs transition-colors ${
+                  className={`px-2.5 py-1 rounded-md text-xs transition-colors ${
                     tab === "trace" ? "bg-amber-500/20 text-amber-200 font-medium" : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
@@ -627,87 +619,109 @@ export function LogInspectorModal({
                 </button>
               )}
             </div>
+          </div>
 
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-              {stats && (
-                <span className="hidden xl:inline text-[11px] font-mono text-zinc-500">
+          <div className="flex items-center gap-2 shrink-0">
+            {stats && (
+              <div className="hidden lg:flex items-center gap-2 text-[11px] font-mono text-zinc-500">
+                <span>
                   {stats.llmRequestsCount} reqs • {stats.blobsCount} blobs ({formatBytes(stats.totalBlobBytes)})
                 </span>
-              )}
+                {stats.cacheHitRate !== null && (
+                  <span
+                    title={`Tổng cache: ${stats.totalCachedTokens.toLocaleString()} / ${stats.totalInputTokens.toLocaleString()} • Hôm nay: ${stats.todayCacheHitRate !== null ? `${stats.todayCacheHitRate}% (${stats.todayCachedTokens.toLocaleString()} / ${stats.todayInputTokens.toLocaleString()})` : "n/a"}`}
+                    className={`px-1.5 py-0.5 rounded border ${
+                      stats.cacheHitRate >= 70
+                        ? "text-emerald-300 border-emerald-500/30 bg-emerald-500/10"
+                        : stats.cacheHitRate >= 30
+                          ? "text-amber-300 border-amber-500/30 bg-amber-500/10"
+                          : "text-rose-300 border-rose-500/30 bg-rose-500/10"
+                    }`}
+                  >
+                    Cache {stats.cacheHitRate}%
+                    {stats.todayCacheHitRate !== null ? ` (24h ${stats.todayCacheHitRate}%)` : ""}
+                  </span>
+                )}
+                {stats.coldMissCount > 0 && (
+                  <span
+                    title="Số request hoàn tất có >= 20k input tokens nhưng cache hit < 30%"
+                    className="px-1.5 py-0.5 rounded border border-rose-500/30 bg-rose-500/10 text-rose-300"
+                  >
+                    {stats.coldMissCount} cold miss{stats.coldMissCount > 1 ? "es" : ""}
+                  </span>
+                )}
+              </div>
+            )}
 
-              {activeSessionId && (
-                <label className="min-h-9 sm:min-h-0 px-1.5 sm:px-0 flex items-center gap-1.5 text-xs text-zinc-400 cursor-pointer select-none whitespace-nowrap">
-                  <input
-                    type="checkbox"
-                    checked={scopeCurrentSession}
-                    onChange={(e) => setScopeCurrentSession(e.target.checked)}
-                    className="accent-amber-400 w-4 h-4 sm:w-3.5 sm:h-3.5"
-                  />
-                  <span>Current session</span>
-                </label>
-              )}
+            {activeSessionId && (
+              <label className="flex items-center gap-1.5 text-xs text-zinc-400 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={scopeCurrentSession}
+                  onChange={(e) => setScopeCurrentSession(e.target.checked)}
+                  className="accent-amber-400"
+                />
+                <span>Current session</span>
+              </label>
+            )}
 
-              {activeSessionId && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    void api
-                      .exportSessionJsonl(activeSessionId)
-                      .then(() => onToast("Đã xuất file JSONL.", "success"))
-                      .catch((err) =>
-                        onToast(err instanceof Error ? err.message : "Export failed", "error"),
-                      );
-                  }}
-                  title="Export active session as AGY-style JSONL"
-                  className="min-h-9 min-w-9 sm:min-h-0 sm:min-w-0 px-2.5 sm:px-2 py-1.5 sm:py-1 rounded-md bg-agy-surface border border-white/[0.08] hover:bg-agy-elevated text-xs text-zinc-300 flex items-center justify-center gap-1"
-                >
-                  <Download className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                  <span className="hidden sm:inline">JSONL</span>
-                </button>
-              )}
-
-              <Button
-                size="icon-sm"
-                variant="secondary"
-                onClick={() => void loadStatsAndLists()}
-                title="Refresh logs"
-                aria-label="Refresh logs"
-              >
-                <RefreshCw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-              </Button>
-
+            {activeSessionId && (
               <button
                 type="button"
                 onClick={() => {
                   void api
-                    .clearLogs()
-                    .then(() => {
-                      setSelectedLlmId(null);
-                      setSelectedDetail(null);
-                      setTraceData(null);
-                      void loadStatsAndLists();
-                      onToast("Đã xóa toàn bộ logs.", "success");
-                    })
-                    .catch((err) => {
-                      onToast(err instanceof Error ? err.message : "Failed to clear logs", "error");
-                    });
+                    .exportSessionJsonl(activeSessionId)
+                    .then(() => onToast("Đã xuất file JSONL.", "success"))
+                    .catch((err) =>
+                      onToast(err instanceof Error ? err.message : "Export failed", "error"),
+                    );
                 }}
-                title="Clear all logs"
-                aria-label="Clear all logs"
-                className="min-h-9 min-w-9 sm:min-h-0 sm:min-w-0 p-2 sm:p-1.5 rounded-md bg-agy-surface border border-white/[0.08] hover:bg-rose-500/20 text-zinc-400 hover:text-rose-300"
+                title="Export active session as AGY-style JSONL"
+                className="px-2 py-1 rounded-md bg-agy-surface border border-white/[0.08] hover:bg-agy-elevated text-xs text-zinc-300 flex items-center gap-1"
               >
-                <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">JSONL</span>
               </button>
+            )}
 
-              <Button
-                size="icon-sm"
-                onClick={onClose}
-                aria-label="Close logs inspector"
-                className="hidden shrink-0 lg:inline-flex"
-              >
-                <X className="w-4 h-4" />
-              </Button>
-            </div>
+            <button
+              type="button"
+              onClick={() => void loadStatsAndLists()}
+              title="Refresh logs"
+              className="p-1.5 rounded-md bg-agy-surface border border-white/[0.08] hover:bg-agy-elevated text-zinc-400 hover:text-zinc-100"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                void api
+                  .clearLogs()
+                  .then(() => {
+                    setSelectedLlmId(null);
+                    setSelectedDetail(null);
+                    setTraceData(null);
+                    void loadStatsAndLists();
+                    onToast("Đã xóa toàn bộ logs.", "success");
+                  })
+                  .catch((err) => {
+                    onToast(err instanceof Error ? err.message : "Failed to clear logs", "error");
+                  });
+              }}
+              title="Clear all logs"
+              className="p-1.5 rounded-md bg-agy-surface border border-white/[0.08] hover:bg-rose-500/20 text-zinc-400 hover:text-rose-300"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-agy-elevated"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         </div>
 
@@ -736,6 +750,11 @@ export function LogInspectorModal({
               ) : (
                 llmList.map((r) => {
                   const selected = r.id === selectedLlmId;
+                  const inTok = r.usage.inputTokens ?? 0;
+                  const cachedTok = r.usage.cachedTokens ?? 0;
+                  const hitPct = inTok > 0 ? Math.round((cachedTok / inTok) * 100) : null;
+                  const isColdMiss =
+                    r.status === "completed" && inTok >= 20_000 && hitPct !== null && hitPct < 30;
                   return (
                     <div
                       key={r.id}
@@ -748,7 +767,14 @@ export function LogInspectorModal({
                         <span className="text-xs font-mono font-medium text-zinc-100 truncate">
                           #{r.stepIndex} {r.actualModel ?? r.requestedModel ?? r.endpoint}
                         </span>
-                        <StatusBadge status={r.status} httpStatus={r.httpStatus} />
+                        <div className="flex items-center gap-1 shrink-0">
+                          {isColdMiss && (
+                            <span className="px-1.5 py-px rounded text-[9.5px] font-mono font-semibold bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                              COLD MISS
+                            </span>
+                          )}
+                          <StatusBadge status={r.status} httpStatus={r.httpStatus} />
+                        </div>
                       </div>
                       <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500">
                         <span className="truncate">
@@ -757,10 +783,20 @@ export function LogInspectorModal({
                         <span>{r.durationMs != null ? `${(r.durationMs / 1000).toFixed(2)}s` : "..."}</span>
                       </div>
                       <div className="flex items-center gap-2 text-[10px] font-mono text-zinc-400">
-                        <span>in:{r.usage.inputTokens ?? 0}</span>
-                        {r.usage.cachedTokens ? (
-                          <span className="text-emerald-400/90">cache:{r.usage.cachedTokens}</span>
-                        ) : null}
+                        <span>in:{inTok}</span>
+                        {hitPct !== null && (
+                          <span
+                            className={
+                              hitPct >= 70
+                                ? "text-emerald-400/90"
+                                : hitPct >= 30
+                                  ? "text-amber-300/90"
+                                  : "text-rose-400/90"
+                            }
+                          >
+                            cache:{cachedTok} ({hitPct}%)
+                          </span>
+                        )}
                         <span>out:{r.usage.outputTokens ?? 0}</span>
                         {r.ttftMs != null && <span>ttft:{r.ttftMs}ms</span>}
                       </div>
@@ -792,7 +828,7 @@ export function LogInspectorModal({
                       <button
                         type="button"
                         onClick={() => setSelectedLlmId(null)}
-                        className="md:hidden min-h-9 px-2.5 py-1.5 rounded bg-white/[0.07] text-zinc-300 hover:text-white text-xs flex items-center gap-1 shrink-0"
+                        className="md:hidden px-2 py-1 rounded bg-white/[0.07] text-zinc-300 hover:text-white text-xs flex items-center gap-1 shrink-0"
                       >
                         ← Back
                       </button>
@@ -813,7 +849,7 @@ export function LogInspectorModal({
                             key={st}
                             type="button"
                             onClick={() => setDetailSubTab(st)}
-                            className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 rounded text-xs shrink-0 ${
+                            className={`px-2.5 py-1 rounded text-xs ${
                               detailSubTab === st
                                 ? "bg-agy-elevated text-zinc-100 font-medium"
                                 : "text-zinc-400 hover:text-zinc-200"
@@ -824,7 +860,11 @@ export function LogInspectorModal({
                         );
                       })}
                     </div>
-                    <Button size="sm" variant="secondary" onClick={handleCopyCurl} className="gap-1">
+                    <button
+                      type="button"
+                      onClick={handleCopyCurl}
+                      className="px-2 py-1 rounded bg-agy-surface border border-white/[0.08] hover:bg-agy-elevated text-[11px] text-zinc-300 flex items-center gap-1"
+                    >
                       {copiedCurl ? (
                         <>
                           <Check className="w-3 h-3 text-emerald-400" />
@@ -836,7 +876,7 @@ export function LogInspectorModal({
                           <span>Copy redacted cURL</span>
                         </>
                       )}
-                    </Button>
+                    </button>
                   </div>
 
                   <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4 text-xs">
@@ -894,14 +934,14 @@ export function LogInspectorModal({
                           <button
                             type="button"
                             onClick={() => setDetailSubTab("input")}
-                            className="min-h-9 sm:min-h-0 px-3 py-2 sm:px-2.5 sm:py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/30 text-amber-200 hover:bg-amber-500/25 text-xs font-medium"
+                            className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/30 text-amber-200 hover:bg-amber-500/25 text-xs font-medium"
                           >
                             Xem System Prompt, {selectedDetail.tools?.length ?? 0} Tools & {selectedDetail.messages?.length ?? 0} Messages →
                           </button>
                           <button
                             type="button"
                             onClick={() => setDetailSubTab("output")}
-                            className="min-h-9 sm:min-h-0 px-3 py-2 sm:px-2.5 sm:py-1.5 rounded-lg bg-agy-surface border border-white/[0.08] text-zinc-200 hover:bg-agy-elevated text-xs"
+                            className="px-2.5 py-1.5 rounded-lg bg-agy-surface border border-white/[0.08] text-zinc-200 hover:bg-agy-elevated text-xs"
                           >
                             Xem Output ({selectedDetail.response?.toolCalls?.length ?? 0} tool calls) →
                           </button>
@@ -993,11 +1033,11 @@ export function LogInspectorModal({
         {/* TAB 2: System Events Stream */}
         {tab === "events" && (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-            <div className="px-3 sm:px-4 py-2 border-b border-white/[0.08] flex flex-wrap items-center gap-2 bg-agy-sidebar/70 shrink-0">
+            <div className="px-4 py-2 border-b border-white/[0.08] flex flex-wrap items-center gap-2 bg-agy-sidebar/70 shrink-0">
               <select
                 value={filterSub}
                 onChange={(e) => setFilterSub(e.target.value)}
-                className="min-h-9 sm:min-h-0 bg-agy-code border border-white/[0.08] rounded px-2 py-1.5 sm:py-1 text-base sm:text-xs text-zinc-300"
+                className="bg-agy-code border border-white/[0.08] rounded px-2 py-1 text-xs text-zinc-300"
               >
                 <option value="">All subsystems</option>
                 {SUBSYSTEMS.map((s) => (
@@ -1010,7 +1050,7 @@ export function LogInspectorModal({
               <select
                 value={filterLvl}
                 onChange={(e) => setFilterLvl(e.target.value)}
-                className="min-h-9 sm:min-h-0 bg-agy-code border border-white/[0.08] rounded px-2 py-1.5 sm:py-1 text-base sm:text-xs text-zinc-300"
+                className="bg-agy-code border border-white/[0.08] rounded px-2 py-1 text-xs text-zinc-300"
               >
                 <option value="">All levels</option>
                 {LEVELS.map((l) => (
@@ -1024,7 +1064,7 @@ export function LogInspectorModal({
                 value={searchQ}
                 onChange={(e) => setSearchQ(e.target.value)}
                 placeholder="Filter event, summary, or trace/turn/llm/session ID..."
-                className="min-h-9 sm:min-h-0 flex-1 min-w-48 bg-agy-code border border-white/[0.08] rounded px-2.5 py-1.5 sm:py-1 text-base sm:text-xs text-zinc-200 focus:outline-none focus:border-amber-400/50"
+                className="flex-1 min-w-48 bg-agy-code border border-white/[0.08] rounded px-2.5 py-1 text-xs text-zinc-200 focus:outline-none focus:border-amber-400/50"
               />
 
               {corrFilter && (
@@ -1034,32 +1074,30 @@ export function LogInspectorModal({
                   <span>
                     {corrFilter.kind}:{shortCorrelationId(corrFilter.value)}
                   </span>
-                  <Button
-                    variant="bare"
-                    size="icon-xs"
+                  <button
+                    type="button"
                     onClick={() => setCorrFilter(null)}
                     title="Clear correlation filter"
                     aria-label="Clear correlation filter"
                     className="hover:text-white"
                   >
-                    <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                  </Button>
+                    <X className="w-3 h-3" />
+                  </button>
                 </span>
               )}
 
-              <Button
-                variant="bare"
-                size="sm"
+              <button
+                type="button"
                 onClick={() => setLiveTail((v) => !v)}
-                className={`gap-1 border transition-colors ${
+                className={`px-2.5 py-1 rounded border text-xs flex items-center gap-1 ${
                   liveTail
-                    ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
-                    : "border-white/[0.08] bg-agy-surface text-zinc-400 hover:text-zinc-200"
+                    ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+                    : "bg-agy-surface border-white/[0.08] text-zinc-400"
                 }`}
               >
                 {liveTail ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
                 <span>{liveTail ? "Live" : "Paused"}</span>
-              </Button>
+              </button>
 
               {droppedCount > 0 && (
                 <span className="text-[11px] font-mono text-amber-300">
@@ -1094,11 +1132,11 @@ export function LogInspectorModal({
                   return (
                     <div
                       key={ev.id}
-                      className={`px-3 sm:px-4 py-2 hover:bg-agy-surface/65 flex flex-col gap-1 transition-colors ${
+                      className={`px-4 py-2 hover:bg-agy-surface/65 flex flex-col gap-1 transition-colors ${
                         isHighlighted ? "bg-amber-500/[0.07]" : ""
                       }`}
                     >
-                      <div className="flex flex-wrap sm:flex-nowrap items-start gap-x-2 gap-y-1">
+                      <div className="flex items-start gap-2">
                         <span className="text-[10.5px] text-zinc-600 shrink-0 w-16 tabular-nums">
                           {new Date(ev.ts).toLocaleTimeString()}
                         </span>
@@ -1109,7 +1147,7 @@ export function LogInspectorModal({
                           {ev.subsystem}
                         </span>
                         <span className="text-[11px] text-amber-300/90 shrink-0">{ev.event}</span>
-                        <span className="text-[11.5px] text-zinc-200 flex-1 min-w-[200px] sm:min-w-0 break-words">
+                        <span className="text-[11.5px] text-zinc-200 flex-1 min-w-0 break-words">
                           {ev.summary}
                         </span>
                         {ev.durationMs != null && (
@@ -1120,7 +1158,7 @@ export function LogInspectorModal({
                       </div>
 
                       {(primaryGroupId || ev.llmRequestId || ev.toolCallId || ev.sessionId) && (
-                        <div className="pl-0 sm:pl-[124px] flex flex-wrap items-center gap-1.5">
+                        <div className="pl-[124px] flex flex-wrap items-center gap-1.5">
                           {primaryGroupId && (
                             <button
                               type="button"
@@ -1132,7 +1170,7 @@ export function LogInspectorModal({
                                 )
                               }
                               title={`Filter all events with ${primaryGroupKind} ID: ${primaryGroupId}`}
-                              className={`min-h-8 sm:min-h-0 px-2 py-1 sm:px-1.5 sm:py-px text-[10px] rounded border transition-opacity hover:opacity-90 ${correlationColor(primaryGroupId)}`}
+                              className={`text-[10px] px-1.5 py-px rounded border transition-opacity hover:opacity-90 ${correlationColor(primaryGroupId)}`}
                             >
                               {primaryGroupKind}:{shortCorrelationId(primaryGroupId)}
                             </button>
@@ -1149,7 +1187,7 @@ export function LogInspectorModal({
                                 )
                               }
                               title={`Filter events for LLM Request: ${ev.llmRequestId}`}
-                              className="min-h-8 sm:min-h-0 px-2 py-1 sm:px-1.5 sm:py-px text-[10px] rounded border bg-agy-surface border-white/[0.1] text-zinc-300 hover:text-white hover:border-amber-400/40"
+                              className="text-[10px] px-1.5 py-px rounded border bg-agy-surface border-white/[0.1] text-zinc-300 hover:text-white hover:border-amber-400/40"
                             >
                               llm:{shortCorrelationId(ev.llmRequestId)}
                             </button>
@@ -1166,7 +1204,7 @@ export function LogInspectorModal({
                                 )
                               }
                               title={`Filter events for Tool Call: ${ev.toolCallId}`}
-                              className="min-h-8 sm:min-h-0 px-2 py-1 sm:px-1.5 sm:py-px text-[10px] rounded border bg-agy-surface border-white/[0.1] text-amber-300/90 hover:border-amber-400/40"
+                              className="text-[10px] px-1.5 py-px rounded border bg-agy-surface border-white/[0.1] text-amber-300/90 hover:border-amber-400/40"
                             >
                               tool:{shortCorrelationId(ev.toolCallId)}
                             </button>
@@ -1183,7 +1221,7 @@ export function LogInspectorModal({
                                 )
                               }
                               title={`Filter events for Session: ${ev.sessionId}`}
-                              className="min-h-8 sm:min-h-0 px-2 py-1 sm:px-1.5 sm:py-px text-[10px] rounded border bg-agy-code border-white/[0.07] text-zinc-400 hover:text-zinc-200 hover:border-white/[0.18]"
+                              className="text-[10px] px-1.5 py-px rounded border bg-agy-code border-white/[0.07] text-zinc-400 hover:text-zinc-200 hover:border-white/[0.18]"
                             >
                               sess:{shortCorrelationId(ev.sessionId)}
                             </button>
@@ -1196,7 +1234,7 @@ export function LogInspectorModal({
                                 setSelectedLlmId(ev.llmRequestId!);
                                 setTab("llm");
                               }}
-                              className="min-h-8 sm:min-h-0 px-1.5 py-1 sm:p-0 text-[10px] text-amber-400 hover:underline ml-1"
+                              className="text-[10px] text-amber-400 hover:underline ml-1"
                             >
                               inspect LLM →
                             </button>
@@ -1209,7 +1247,7 @@ export function LogInspectorModal({
                                 setTraceTurnId(ev.turnId!);
                                 setTab("trace");
                               }}
-                              className="min-h-8 sm:min-h-0 px-1.5 py-1 sm:p-0 text-[10px] text-zinc-400 hover:text-amber-300 hover:underline ml-1"
+                              className="text-[10px] text-zinc-400 hover:text-amber-300 hover:underline ml-1"
                             >
                               turn trace →
                             </button>
@@ -1252,14 +1290,14 @@ export function LogInspectorModal({
                             setSelectedLlmId(r.id);
                             setTab("llm");
                           }}
-                          className="p-2.5 rounded-lg bg-agy-surface/80 hover:bg-white/[0.05] border border-white/[0.08] cursor-pointer flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3 text-xs font-mono"
+                          className="p-2.5 rounded-lg bg-agy-surface/80 hover:bg-white/[0.05] border border-white/[0.08] cursor-pointer flex items-center justify-between gap-3 text-xs font-mono"
                         >
                           <div className="min-w-0">
                             <span className="text-amber-300">Step #{r.stepIndex}</span>{" "}
                             <span className="text-zinc-100">{r.actualModel ?? r.requestedModel ?? r.endpoint}</span>{" "}
                             <span className="text-zinc-500">({r.provider} {r.endpoint})</span>
                           </div>
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 shrink-0 text-[11px] text-zinc-400">
+                          <div className="flex items-center gap-3 shrink-0 text-[11px] text-zinc-400">
                             <span>
                               in:{r.usage.inputTokens ?? 0} / cache:{r.usage.cachedTokens ?? 0} / out:{r.usage.outputTokens ?? 0}
                             </span>
@@ -1315,12 +1353,12 @@ export function LogInspectorModal({
                   </div>
                   <div className="rounded-lg border border-white/[0.08] divide-y divide-white/[0.06] font-mono text-[11px]">
                     {traceData.systemLogs.map((ev) => (
-                      <div key={ev.id} className="px-3 py-1.5 flex flex-wrap sm:flex-nowrap items-center gap-x-2 gap-y-0.5">
+                      <div key={ev.id} className="px-3 py-1.5 flex items-center gap-2">
                         <span className="text-zinc-600 shrink-0">
                           {new Date(ev.ts).toLocaleTimeString()}
                         </span>
                         <span className="text-amber-300 shrink-0">{ev.event}</span>
-                        <span className="text-zinc-300 min-w-0 break-words sm:truncate">{ev.summary}</span>
+                        <span className="text-zinc-300 truncate">{ev.summary}</span>
                       </div>
                     ))}
                   </div>

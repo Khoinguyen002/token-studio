@@ -27,6 +27,7 @@ interface RawProjectRow {
   pinned: number;
   default_model?: string | null;
   system_prompt?: string | null;
+  append_to_global?: number | null;
   created_at: number;
   updated_at: number;
   session_count?: number;
@@ -44,6 +45,10 @@ interface RawSessionRow {
   model: string;
   permission_mode: PermissionMode;
   external_session_id: string | null;
+  compacted_summary?: string | null;
+  compacted_archive_path?: string | null;
+  compacted_at?: number | null;
+  compacted_up_to_seq?: number | null;
   pinned: number;
   archived: number;
   created_at: number;
@@ -98,6 +103,7 @@ function mapProjectRow(row: RawProjectRow, activeCounts?: Map<string, number>): 
     pinned: Boolean(row.pinned),
     defaultModel: row.default_model ? String(row.default_model) : null,
     systemPrompt: row.system_prompt != null ? String(row.system_prompt) : null,
+    appendToGlobalPrompt: row.append_to_global == null ? true : Boolean(row.append_to_global),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
     sessionCount: Number(row.session_count ?? 0),
@@ -122,6 +128,9 @@ function mapSessionRow(row: RawSessionRow): SessionSummary {
     model: String(row.model),
     permissionMode: row.permission_mode as PermissionMode,
     externalSessionId: row.external_session_id ? String(row.external_session_id) : undefined,
+    compactedAt: row.compacted_at != null ? Number(row.compacted_at) : undefined,
+    compactedUpToSeq: row.compacted_up_to_seq != null ? Number(row.compacted_up_to_seq) : undefined,
+    hasCompactedSummary: Boolean(row.compacted_summary && String(row.compacted_summary).trim().length > 0),
     pinned: Boolean(row.pinned),
     archived: Boolean(row.archived),
     createdAt: Number(row.created_at),
@@ -235,6 +244,7 @@ export class StudioRepository {
       pinned?: boolean;
       defaultModel?: string | null;
       systemPrompt?: string | null;
+      appendToGlobalPrompt?: boolean;
     },
   ): ProjectRecord | null {
     const current = this.getProject(id);
@@ -246,10 +256,14 @@ export class StudioRepository {
         : current.defaultModel;
     const nextSystemPrompt =
       patch.systemPrompt !== undefined ? patch.systemPrompt : current.systemPrompt;
+    const nextAppendToGlobal =
+      patch.appendToGlobalPrompt !== undefined
+        ? patch.appendToGlobalPrompt
+        : current.appendToGlobalPrompt;
     this.db
       .prepare(
         `UPDATE projects
-         SET name = ?, pinned = ?, default_model = ?, system_prompt = ?, updated_at = ?
+         SET name = ?, pinned = ?, default_model = ?, system_prompt = ?, append_to_global = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -257,6 +271,7 @@ export class StudioRepository {
         patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : current.pinned ? 1 : 0,
         nextDefaultModel,
         nextSystemPrompt,
+        nextAppendToGlobal ? 1 : 0,
         now,
         id,
       );
@@ -381,14 +396,46 @@ export class StudioRepository {
     return row ? mapSessionRow(row) : null;
   }
 
+  getSessionCompactionState(id: string): {
+    summary: string | null;
+    archivePath: string | null;
+    compactedAt: number | null;
+    compactedUpToSeq: number | null;
+  } | null {
+    const row = this.db
+      .prepare(
+        `SELECT compacted_summary, compacted_archive_path, compacted_at, compacted_up_to_seq
+         FROM sessions
+         WHERE id = ?`,
+      )
+      .get(id) as
+      | {
+          compacted_summary?: string | null;
+          compacted_archive_path?: string | null;
+          compacted_at?: number | null;
+          compacted_up_to_seq?: number | null;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      summary: row.compacted_summary ? String(row.compacted_summary) : null,
+      archivePath: row.compacted_archive_path ? String(row.compacted_archive_path) : null,
+      compactedAt: row.compacted_at != null ? Number(row.compacted_at) : null,
+      compactedUpToSeq: row.compacted_up_to_seq != null ? Number(row.compacted_up_to_seq) : null,
+    };
+  }
+
   getSessionWithTurns(id: string): SessionDetail | null {
     const session = this.getSession(id);
     if (!session) return null;
+    const compaction = this.getSessionCompactionState(id);
     const turnRows = this.db
       .prepare(`SELECT * FROM turns WHERE session_id = ? ORDER BY seq ASC`)
       .all(id) as unknown as RawTurnRow[];
     return {
       ...session,
+      compactedSummary: compaction?.summary ?? undefined,
+      compactedArchivePath: compaction?.archivePath ?? undefined,
       turns: turnRows.map(mapTurnRow),
     };
   }
@@ -514,6 +561,50 @@ export class StudioRepository {
       );
 
     return this.getSession(id);
+  }
+
+  setSessionCompaction(
+    id: string,
+    data: {
+      summary: string | null;
+      archivePath?: string | null;
+      compactedAt?: number | null;
+      compactedUpToSeq?: number | null;
+      resetExternalSessionId?: boolean;
+    },
+  ): SessionSummary | null {
+    const current = this.getSession(id);
+    if (!current) return null;
+
+    const now = Date.now();
+    const sets = ["compacted_summary = ?", "updated_at = ?"];
+    const params: Array<string | number | null> = [data.summary, now];
+
+    if (data.archivePath !== undefined) {
+      sets.push("compacted_archive_path = ?");
+      params.push(data.archivePath);
+    }
+    if (data.compactedAt !== undefined) {
+      sets.push("compacted_at = ?");
+      params.push(data.compactedAt);
+    }
+    if (data.compactedUpToSeq !== undefined) {
+      sets.push("compacted_up_to_seq = ?");
+      params.push(data.compactedUpToSeq);
+    }
+    if (data.resetExternalSessionId) {
+      sets.push("external_session_id = NULL");
+    }
+
+    params.push(id);
+    this.db.prepare(`UPDATE sessions SET ${sets.join(", ")} WHERE id = ?`).run(...params);
+    return this.getSession(id);
+  }
+
+  clearPendingCompactedSummary(id: string): void {
+    this.db
+      .prepare(`UPDATE sessions SET compacted_summary = NULL, updated_at = ? WHERE id = ?`)
+      .run(Date.now(), id);
   }
 
   deleteSession(id: string): boolean {

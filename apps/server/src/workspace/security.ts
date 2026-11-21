@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { BrowseDirEntry, BrowseDirResponse } from "@studio/protocol";
-import { ATTACHMENTS_ROOT, CONVERSATIONS_ROOT, STUDIO_CONFIG_DIR } from "../config.js";
+import { ARCHIVES_ROOT, ATTACHMENTS_ROOT, CONVERSATIONS_ROOT, STUDIO_CONFIG_DIR } from "../config.js";
 import { PathSecurityError } from "./fs.js";
 
 const BROWSE_SKIP_DIRS = new Set([
@@ -158,6 +158,33 @@ export function safeRemoveAttachmentsDir(sessionId: string): void {
     const target = path.join(ATTACHMENTS_ROOT, safeId);
     if (!fs.existsSync(target)) return;
     const realRoot = fs.realpathSync(ATTACHMENTS_ROOT);
+    const realTarget = fs.realpathSync(target);
+    if (path.dirname(realTarget) !== realRoot) return;
+    if (path.basename(realTarget) !== safeId) return;
+    fs.rmSync(realTarget, { recursive: true, force: true });
+  } catch {
+    // best-effort cleanup only
+  }
+}
+
+export function ensureSessionArchiveDir(sessionId: string): string {
+  fs.mkdirSync(ARCHIVES_ROOT, { recursive: true, mode: 0o700 });
+  const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, "");
+  if (!safeId) {
+    throw new PathSecurityError("Invalid session id for archives directory.");
+  }
+  const target = path.join(ARCHIVES_ROOT, safeId);
+  fs.mkdirSync(target, { recursive: true, mode: 0o700 });
+  return fs.realpathSync(target);
+}
+
+export function safeRemoveSessionArchivesDir(sessionId: string): void {
+  try {
+    const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, "");
+    if (!safeId) return;
+    const target = path.join(ARCHIVES_ROOT, safeId);
+    if (!fs.existsSync(target)) return;
+    const realRoot = fs.realpathSync(ARCHIVES_ROOT);
     const realTarget = fs.realpathSync(target);
     if (path.dirname(realTarget) !== realRoot) return;
     if (path.basename(realTarget) !== safeId) return;

@@ -16,6 +16,7 @@ import type {
   LogLevel,
   LogsStatsResponse,
   LogSubsystem,
+  SessionContextStats,
   SessionDetail,
   SystemLogEntry,
   ToolExecutionRecord,
@@ -1212,6 +1213,85 @@ export class LogStore {
     return { deletedLogs, deletedLlm, deletedBlobs };
   }
 
+  getSessionContextStats(sessionId: string): SessionContextStats {
+    if (this.closed) {
+      return {
+        sessionId,
+        requestCount: 0,
+        totalInputTokens: 0,
+        totalCachedTokens: 0,
+        totalOutputTokens: 0,
+        cacheHitRate: null,
+        lastInputTokens: 0,
+        lastCachedTokens: 0,
+        lastRequestAt: null,
+        coldMissCount: 0,
+      };
+    }
+
+    const agg = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS request_count,
+           COALESCE(SUM(input_tokens), 0) AS total_input,
+           COALESCE(SUM(cached_tokens), 0) AS total_cached,
+           COALESCE(SUM(output_tokens), 0) AS total_output,
+           COALESCE(SUM(
+             CASE
+               WHEN COALESCE(input_tokens, 0) >= 20000
+                 AND (COALESCE(cached_tokens, 0) * 1.0 / input_tokens) < 0.3
+               THEN 1
+               ELSE 0
+             END
+           ), 0) AS cold_miss_count
+         FROM llm_requests
+         WHERE session_id = ? AND status = 'completed'`,
+      )
+      .get(sessionId) as
+      | {
+          request_count?: number;
+          total_input?: number;
+          total_cached?: number;
+          total_output?: number;
+          cold_miss_count?: number;
+        }
+      | undefined;
+
+    const latest = this.db
+      .prepare(
+        `SELECT input_tokens, cached_tokens, started_at
+         FROM llm_requests
+         WHERE session_id = ? AND status = 'completed' AND input_tokens IS NOT NULL
+         ORDER BY started_at DESC
+         LIMIT 1`,
+      )
+      .get(sessionId) as
+      | {
+          input_tokens?: number;
+          cached_tokens?: number | null;
+          started_at?: number;
+        }
+      | undefined;
+
+    const totalInputTokens = Number(agg?.total_input ?? 0);
+    const totalCachedTokens = Number(agg?.total_cached ?? 0);
+    const cacheHitRate =
+      totalInputTokens > 0 ? Math.round((totalCachedTokens / totalInputTokens) * 1000) / 10 : null;
+
+    return {
+      sessionId,
+      requestCount: Number(agg?.request_count ?? 0),
+      totalInputTokens,
+      totalCachedTokens,
+      totalOutputTokens: Number(agg?.total_output ?? 0),
+      cacheHitRate,
+      lastInputTokens: Number(latest?.input_tokens ?? 0),
+      lastCachedTokens: Number(latest?.cached_tokens ?? 0),
+      lastRequestAt: latest?.started_at != null ? Number(latest.started_at) : null,
+      coldMissCount: Number(agg?.cold_miss_count ?? 0),
+    };
+  }
+
   getStats(): LogsStatsResponse {
     if (this.closed) {
       return {
@@ -1222,6 +1302,13 @@ export class LogStore {
         totalBlobBytes: 0,
         retentionDays: this.retentionDays,
         maxBytes: this.maxBytes,
+        totalInputTokens: 0,
+        totalCachedTokens: 0,
+        cacheHitRate: null,
+        coldMissCount: 0,
+        todayInputTokens: 0,
+        todayCachedTokens: 0,
+        todayCacheHitRate: null,
       };
     }
     const sys = this.db.prepare(`SELECT COUNT(*) AS c FROM system_logs`).get() as { c: number };
@@ -1231,6 +1318,46 @@ export class LogStore {
       .prepare(`SELECT COUNT(*) AS c, COALESCE(SUM(gz_bytes), 0) AS bytes FROM blobs`)
       .get() as { c: number; bytes: number };
 
+    const nowDate = new Date();
+    const startOfTodayMs = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth(),
+      nowDate.getDate(),
+    ).getTime();
+
+    const cacheAgg = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(input_tokens), 0) AS total_input,
+           COALESCE(SUM(cached_tokens), 0) AS total_cached,
+           COALESCE(SUM(
+             CASE
+               WHEN COALESCE(input_tokens, 0) >= 20000
+                 AND (COALESCE(cached_tokens, 0) * 1.0 / input_tokens) < 0.3
+               THEN 1
+               ELSE 0
+             END
+           ), 0) AS cold_miss_count,
+           COALESCE(SUM(CASE WHEN started_at >= ? THEN input_tokens ELSE 0 END), 0) AS today_input,
+           COALESCE(SUM(CASE WHEN started_at >= ? THEN cached_tokens ELSE 0 END), 0) AS today_cached
+         FROM llm_requests
+         WHERE status = 'completed'`,
+      )
+      .get(startOfTodayMs, startOfTodayMs) as
+      | {
+          total_input?: number;
+          total_cached?: number;
+          cold_miss_count?: number;
+          today_input?: number;
+          today_cached?: number;
+        }
+      | undefined;
+
+    const totalInputTokens = Number(cacheAgg?.total_input ?? 0);
+    const totalCachedTokens = Number(cacheAgg?.total_cached ?? 0);
+    const todayInputTokens = Number(cacheAgg?.today_input ?? 0);
+    const todayCachedTokens = Number(cacheAgg?.today_cached ?? 0);
+
     return {
       systemLogsCount: Number(sys?.c ?? 0),
       llmRequestsCount: Number(llm?.c ?? 0),
@@ -1239,6 +1366,15 @@ export class LogStore {
       totalBlobBytes: Number(blobs?.bytes ?? 0),
       retentionDays: this.retentionDays,
       maxBytes: this.maxBytes,
+      totalInputTokens,
+      totalCachedTokens,
+      cacheHitRate:
+        totalInputTokens > 0 ? Math.round((totalCachedTokens / totalInputTokens) * 1000) / 10 : null,
+      coldMissCount: Number(cacheAgg?.cold_miss_count ?? 0),
+      todayInputTokens,
+      todayCachedTokens,
+      todayCacheHitRate:
+        todayInputTokens > 0 ? Math.round((todayCachedTokens / todayInputTokens) * 1000) / 10 : null,
     };
   }
 

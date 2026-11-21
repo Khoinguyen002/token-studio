@@ -690,12 +690,24 @@ export class LlmProxyManager {
           : undefined;
       const tools = Array.isArray(parsedReqJson?.tools) ? parsedReqJson.tools : undefined;
       const rawSystem = parsedReqJson?.system ?? parsedReqJson?.instructions;
-      const systemPrompt =
+      let systemPrompt =
         typeof rawSystem === "string"
           ? rawSystem.trim().length > 0
             ? rawSystem
             : undefined
           : rawSystem;
+      if (systemPrompt === undefined && Array.isArray(messages)) {
+        const sysMsgs = messages.filter(
+          (m): m is Record<string, unknown> =>
+            Boolean(m) &&
+            typeof m === "object" &&
+            ((m as Record<string, unknown>).role === "developer" ||
+              (m as Record<string, unknown>).role === "system"),
+        );
+        if (sysMsgs.length > 0) {
+          systemPrompt = sysMsgs.length === 1 ? sysMsgs[0] : sysMsgs;
+        }
+      }
 
       // Capture ALL real top-level request parameters (excluding large fields stored in dedicated blobs)
       const EXCLUDED_PARAM_KEYS = new Set(["system", "instructions", "tools", "messages", "input"]);

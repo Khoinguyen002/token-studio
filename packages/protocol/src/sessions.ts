@@ -22,6 +22,8 @@ export interface ProjectRecord {
   pinned: boolean;
   defaultModel: string | null;
   systemPrompt: string | null;
+  /** true = global system prompt is prepended and `systemPrompt` is appended after it. */
+  appendToGlobalPrompt: boolean;
   createdAt: number;
   updatedAt: number;
   sessionCount: number;
@@ -117,6 +119,9 @@ export interface SessionSummary {
   model: string;
   permissionMode: z.infer<typeof PermissionModeSchema>;
   externalSessionId?: string;
+  compactedAt?: number;
+  compactedUpToSeq?: number;
+  hasCompactedSummary?: boolean;
   pinned: boolean;
   archived: boolean;
   createdAt: number;
@@ -129,6 +134,17 @@ export interface SessionSummary {
 
 export interface SessionDetail extends SessionSummary {
   turns: StoredTurn[];
+  compactedSummary?: string;
+  compactedArchivePath?: string;
+}
+
+export interface CompactSessionResult {
+  session: SessionDetail;
+  compactModel: string;
+  summaryChars: number;
+  estimatedSummaryTokens: number;
+  archivePath: string;
+  compactedTurns: number;
 }
 
 export interface ActiveSessionRuntimeSummary {
@@ -163,6 +179,7 @@ export const UpdateProjectSchema = z.object({
   pinned: z.boolean().optional(),
   defaultModel: z.string().trim().min(1).max(120).nullable().optional(),
   systemPrompt: z.string().max(32_000).nullable().optional(),
+  appendToGlobalPrompt: z.boolean().optional(),
 });
 
 export const CreateSessionSchema = z.object({

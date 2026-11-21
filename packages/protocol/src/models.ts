@@ -28,6 +28,7 @@ export interface TokenPlanModel {
   tier: "auto" | "flagship" | "fast";
   capabilities: ("text" | "reasoning" | "vision")[];
   modality?: TokenPlanModality;
+  contextWindow?: number;
   nightDiscountPercent?: number;
   notes?: string;
   source?: "live" | "fallback";
@@ -42,6 +43,7 @@ export const TOKEN_PLAN_MODELS: readonly TokenPlanModel[] = [
     tier: "auto",
     capabilities: ["text", "reasoning"],
     modality: "chat",
+    contextWindow: 262_144,
     notes: "Tự động chọn model cân bằng chất lượng & Credits",
   },
   {
@@ -51,6 +53,7 @@ export const TOKEN_PLAN_MODELS: readonly TokenPlanModel[] = [
     tier: "flagship",
     capabilities: ["text", "reasoning", "vision"],
     modality: "chat",
+    contextWindow: 1_000_000,
     nightDiscountPercent: 60,
     notes: "Flagship reasoning & coding mạnh nhất trong gói Token Plan",
   },
@@ -61,6 +64,7 @@ export const TOKEN_PLAN_MODELS: readonly TokenPlanModel[] = [
     tier: "flagship",
     capabilities: ["text", "reasoning", "vision"],
     modality: "chat",
+    contextWindow: 1_000_000,
   },
   {
     id: "qwen3.8-max",
@@ -69,6 +73,7 @@ export const TOKEN_PLAN_MODELS: readonly TokenPlanModel[] = [
     tier: "flagship",
     capabilities: ["text", "reasoning", "vision"],
     modality: "chat",
+    contextWindow: 1_000_000,
     nightDiscountPercent: 60,
   },
   {
@@ -78,6 +83,7 @@ export const TOKEN_PLAN_MODELS: readonly TokenPlanModel[] = [
     tier: "flagship",
     capabilities: ["text", "reasoning", "vision"],
     modality: "chat",
+    contextWindow: 262_144,
   },
   {
     id: "glm-5.3",
@@ -86,6 +92,7 @@ export const TOKEN_PLAN_MODELS: readonly TokenPlanModel[] = [
     tier: "flagship",
     capabilities: ["text", "reasoning"],
     modality: "chat",
+    contextWindow: 1_000_000,
   },
   {
     id: "glm-5.2",
@@ -94,6 +101,7 @@ export const TOKEN_PLAN_MODELS: readonly TokenPlanModel[] = [
     tier: "flagship",
     capabilities: ["text", "reasoning"],
     modality: "chat",
+    contextWindow: 262_144,
   },
   {
     id: "deepseek-v4-pro",
@@ -102,6 +110,7 @@ export const TOKEN_PLAN_MODELS: readonly TokenPlanModel[] = [
     tier: "flagship",
     capabilities: ["text", "reasoning"],
     modality: "chat",
+    contextWindow: 262_144,
     nightDiscountPercent: 50,
   },
   {
@@ -111,6 +120,7 @@ export const TOKEN_PLAN_MODELS: readonly TokenPlanModel[] = [
     tier: "fast",
     capabilities: ["text", "reasoning", "vision"],
     modality: "chat",
+    contextWindow: 1_000_000,
     nightDiscountPercent: 60,
     notes: "Nhanh, tiết kiệm Credits cho tác vụ nhẹ",
   },
@@ -121,6 +131,7 @@ export const TOKEN_PLAN_MODELS: readonly TokenPlanModel[] = [
     tier: "fast",
     capabilities: ["text", "reasoning", "vision"],
     modality: "chat",
+    contextWindow: 262_144,
   },
   {
     id: "qwen3.6-flash",
@@ -129,6 +140,7 @@ export const TOKEN_PLAN_MODELS: readonly TokenPlanModel[] = [
     tier: "fast",
     capabilities: ["text", "reasoning", "vision"],
     modality: "chat",
+    contextWindow: 262_144,
   },
   {
     id: "deepseek-v4.1-flash",
@@ -137,6 +149,7 @@ export const TOKEN_PLAN_MODELS: readonly TokenPlanModel[] = [
     tier: "fast",
     capabilities: ["text", "reasoning", "vision"],
     modality: "chat",
+    contextWindow: 1_000_000,
     nightDiscountPercent: 50,
   },
 ];
@@ -190,6 +203,15 @@ function formatModelLabel(modelId: string): string {
     .join(" ");
 }
 
+export function getModelContextWindow(modelId: string): number {
+  const known = KNOWN_MODEL_MAP.get(modelId);
+  if (known?.contextWindow) return known.contextWindow;
+  if (/^(qwen4|qwen3\.8|deepseek-v4\.1|glm-5\.3)/i.test(modelId.trim())) {
+    return 1_000_000;
+  }
+  return 262_144;
+}
+
 export function inferTokenPlanModelMeta(
   id: string,
   created?: number,
@@ -200,6 +222,7 @@ export function inferTokenPlanModelMeta(
     return {
       ...known,
       modality: known.modality ?? "chat",
+      contextWindow: known.contextWindow ?? getModelContextWindow(id),
       source,
       created,
     };
@@ -229,6 +252,7 @@ export function inferTokenPlanModelMeta(
     tier,
     capabilities,
     modality,
+    contextWindow: modality === "chat" ? getModelContextWindow(id) : undefined,
     source,
     created,
   };
