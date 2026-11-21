@@ -9,6 +9,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { useMemo, useState } from "react";
+import { Button } from "./ui/Button";
 
 interface FileExplorerProps {
   tree: FileNode[];
@@ -77,7 +78,7 @@ export function FileExplorer({
             type="button"
             onClick={() => (isDir ? toggleDir(node.path) : onOpenFile(node.path))}
             style={{ paddingLeft: `${depth * 12 + 8}px` }}
-            className={`w-full flex items-center justify-between pr-2 py-1 text-left text-xs rounded-md transition-colors ${
+            className={`w-full flex items-center justify-between pr-2 min-h-10 sm:min-h-0 py-2 sm:py-1 text-left text-xs rounded-md transition-colors ${
               isActive
                 ? "bg-white/[0.085] text-zinc-50 font-medium"
                 : "text-zinc-400 hover:bg-white/[0.045] hover:text-zinc-100"
@@ -122,27 +123,21 @@ export function FileExplorer({
 
   return (
     <aside className="h-full flex flex-col bg-agy-sidebar border-r border-white/[0.06] select-none">
-      <div className="h-9 px-3 border-b border-white/[0.06] flex items-center justify-between shrink-0">
+      <div className="h-11 sm:h-9 px-3 border-b border-white/[0.06] flex items-center justify-between shrink-0">
         <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
           Explorer
         </span>
         <div className="flex items-center gap-0.5">
-          <button
-            type="button"
+          <Button
+            size="icon-sm"
             onClick={() => setCreating((v) => !v)}
             title="New File"
-            className="p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
           >
-            <FilePlus className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={onRefresh}
-            title="Refresh Tree"
-            className="p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-          </button>
+            <FilePlus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+          </Button>
+          <Button size="icon-sm" onClick={onRefresh} title="Refresh Tree">
+            <RefreshCw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+          </Button>
         </div>
       </div>
 
@@ -157,7 +152,7 @@ export function FileExplorer({
               if (e.key === "Escape") setCreating(false);
             }}
             placeholder="src/example.ts"
-            className="w-full bg-agy-canvas border border-amber-400/50 rounded-md px-2 py-1 text-xs font-mono text-zinc-100 focus:outline-none"
+            className="w-full bg-agy-canvas border border-amber-400/50 rounded-md px-2 py-1.5 sm:py-1 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none"
           />
         </div>
       )}

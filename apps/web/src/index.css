@@ -2,6 +2,8 @@
 @import "@xterm/xterm/css/xterm.css";
 
 @theme {
+  /* Custom xs breakpoint (480px) used across responsive header/composer controls */
+  --breakpoint-xs: 30rem;
   /* High-contrast AGY Studio dark surfaces + warm gold accent */
   --color-agy-canvas: #09090b;
   --color-agy-sidebar: #131316;
@@ -15,12 +17,21 @@
 
 :root {
   color-scheme: dark;
+  --app-height: 100vh;
+  --app-top: 0px;
+}
+
+@supports (height: 100dvh) {
+  :root {
+    --app-height: 100dvh;
+  }
 }
 
 * {
   box-sizing: border-box;
 }
 
+/* Mobile-first type scale: 1rem = 14.5px on phones, 16px from md up. */
 html {
   font-size: 14.5px;
 }
@@ -35,7 +46,6 @@ html,
 body,
 #root {
   height: 100%;
-  min-height: 100%;
   width: 100%;
   margin: 0;
   padding: 0;
@@ -45,8 +55,16 @@ body,
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  -webkit-overflow-scrolling: touch;
-  overscroll-behavior-y: none;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+.app-viewport-fixed {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: var(--app-top, 0px);
+  height: var(--app-height, 100dvh);
 }
 
 /* Safe area insets helpers */
@@ -67,6 +85,13 @@ button,
 select,
 [role="button"] {
   cursor: pointer;
+}
+
+button,
+select,
+[role="button"],
+a {
+  touch-action: manipulation;
 }
 
 button:disabled,

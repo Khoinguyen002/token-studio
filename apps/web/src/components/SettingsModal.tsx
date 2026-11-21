@@ -25,6 +25,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type SettingsResponse } from "../lib/api";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
+import { Button } from "./ui/Button";
 
 export type SettingsTab = "global" | "projects" | "models" | "runtime";
 
@@ -333,14 +334,9 @@ export function SettingsModal({
             <SlidersHorizontal className="w-4 h-4 text-amber-400" />
             <span>Settings</span>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close settings"
-            className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <Button size="icon-md" onClick={onClose} aria-label="Close settings">
+            <X className="w-5 h-5 sm:w-4 sm:h-4" />
+          </Button>
         </div>
 
         <div
@@ -358,7 +354,7 @@ export function SettingsModal({
                 type="button"
                 aria-selected={active}
                 onClick={() => setActiveTab(t.id)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                className={`min-h-10 sm:min-h-0 px-3 py-2 sm:py-1.5 shrink-0 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors ${
                   active
                     ? "bg-agy-elevated text-zinc-100 shadow-xs"
                     : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.03]"
@@ -390,7 +386,7 @@ export function SettingsModal({
                 <select
                   value={defaultModel}
                   onChange={(e) => setDefaultModel(e.target.value)}
-                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
                 >
                   {!models.some((m) => m.id === defaultModel) && defaultModel && (
                     <option value={defaultModel} className="bg-agy-surface">
@@ -418,7 +414,7 @@ export function SettingsModal({
                   max={16}
                   value={maxConcurrent}
                   onChange={(e) => setMaxConcurrent(Number(e.target.value))}
-                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
                 />
                 <p className="text-[11px] text-zinc-500">
                   Lite: 1-2 · Essential: 2-3 · Standard: 3-4 · Pro: 6-8
@@ -440,7 +436,7 @@ export function SettingsModal({
                 value={systemPrompt}
                 onChange={(e) => setSystemPrompt(e.target.value)}
                 placeholder="Ví dụ: Luôn trả lời ngắn gọn bằng tiếng Việt, ưu tiên kiểm chứng bằng test trước khi báo xong..."
-                className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-xl px-3.5 py-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
+                className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-xl px-3.5 py-2.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
               />
               <p className="text-[11px] text-zinc-500 leading-relaxed">
                 Tự động nạp vào <code className="font-mono text-zinc-300">developer_instructions</code> (Codex) hoặc <code className="font-mono text-zinc-300">--append-system-prompt</code> (Claude Code) cho tất cả cuộc hội thoại và các Project chưa ghi đè riêng.
@@ -459,13 +455,13 @@ export function SettingsModal({
             ) : (
               <>
                 <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-agy-surface/70 border border-white/[0.07]">
-                  <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
                     <FolderGit2 className="w-4 h-4 text-amber-400 shrink-0" />
                     <span className="text-xs font-medium text-zinc-300 shrink-0">Project:</span>
                     <select
                       value={selectedProjectId}
                       onChange={(e) => setSelectedProjectId(e.target.value)}
-                      className="bg-agy-canvas border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-100 focus:outline-none focus:border-amber-400/50 max-w-64"
+                      className="min-w-0 flex-1 sm:flex-none sm:max-w-64 bg-agy-canvas border border-white/[0.09] rounded-lg px-2.5 py-2 sm:py-1.5 text-base sm:text-xs font-medium text-zinc-100 focus:outline-none focus:border-amber-400/50"
                     >
                       {projects.map((p) => {
                         const hasModelOverride = Boolean(p.defaultModel);
@@ -519,7 +515,7 @@ export function SettingsModal({
                           <button
                             type="button"
                             onClick={() => setProjInheritModel(true)}
-                            className={`px-2.5 py-1 rounded-md transition-colors ${
+                            className={`min-h-9 sm:min-h-0 px-3 py-1.5 sm:px-2.5 sm:py-1 rounded-md transition-colors ${
                               projInheritModel
                                 ? "bg-agy-elevated text-zinc-100 font-medium"
                                 : "text-zinc-400 hover:text-zinc-200"
@@ -530,7 +526,7 @@ export function SettingsModal({
                           <button
                             type="button"
                             onClick={() => setProjInheritModel(false)}
-                            className={`px-2.5 py-1 rounded-md transition-colors ${
+                            className={`min-h-9 sm:min-h-0 px-3 py-1.5 sm:px-2.5 sm:py-1 rounded-md transition-colors ${
                               !projInheritModel
                                 ? "bg-agy-elevated text-zinc-100 font-medium"
                                 : "text-zinc-400 hover:text-zinc-200"
@@ -542,7 +538,7 @@ export function SettingsModal({
                       </div>
 
                       {projInheritModel ? (
-                        <div className="px-3 py-2 rounded-lg bg-agy-code/70 border border-white/[0.06] text-xs text-zinc-400 flex items-center justify-between">
+                        <div className="px-3 py-2 rounded-lg bg-agy-code/70 border border-white/[0.06] text-xs text-zinc-400 flex items-center justify-between gap-2">
                           <span>Đang kế thừa Global Default Model:</span>
                           <span className="font-mono text-zinc-200">{globalModelLabel}</span>
                         </div>
@@ -550,7 +546,7 @@ export function SettingsModal({
                         <select
                           value={projModelOverride}
                           onChange={(e) => setProjModelOverride(e.target.value)}
-                          className="w-full bg-agy-canvas border border-white/[0.09] rounded-xl px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                          className="w-full bg-agy-canvas border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
                         >
                           {!models.some((m) => m.id === projModelOverride) && projModelOverride && (
                             <option value={projModelOverride} className="bg-agy-surface">
@@ -574,7 +570,7 @@ export function SettingsModal({
                             type="checkbox"
                             checked={projInheritPrompt}
                             onChange={(e) => setProjInheritPrompt(e.target.checked)}
-                            className="w-3.5 h-3.5 accent-amber-500 cursor-pointer"
+                            className="w-4 h-4 sm:w-3.5 sm:h-3.5 accent-amber-500 cursor-pointer"
                           />
                           <span className="text-xs font-semibold text-zinc-200">
                             Kế thừa Global System Prompt
@@ -601,25 +597,20 @@ export function SettingsModal({
                         </span>
                       </div>
 
-                      <p className="text-[11px] text-zinc-500 leading-relaxed">
-                        {projInheritPrompt
-                          ? "Global prompt được chèn trước, nội dung bên dưới nối ngay sau (ưu tiên hơn khi xung đột). Sau này Global đổi thì project này tự nhận theo."
-                          : "Bỏ tick = bỏ qua hoàn toàn Global prompt cho project này. Để trống ô bên dưới nếu muốn không gửi prompt nào."}
-                      </p>
-
-                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                         <span className="text-zinc-500">
                           Prompt riêng cho project {selectedProject.name}
                         </span>
-                        <button
-                          type="button"
+                        <Button
+                          size="sm"
+                          variant="secondary"
                           onClick={() => setProjPromptOverride("")}
                           disabled={!projPromptOverride}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-agy-sidebar border border-white/[0.08] text-zinc-400 hover:text-zinc-200 disabled:opacity-40 disabled:cursor-not-allowed"
+                          className="gap-1"
                         >
                           <RotateCcw className="w-3 h-3" />
                           <span>Clear</span>
-                        </button>
+                        </Button>
                       </div>
 
                       <textarea
@@ -627,7 +618,7 @@ export function SettingsModal({
                         value={projPromptOverride}
                         onChange={(e) => setProjPromptOverride(e.target.value)}
                         placeholder={`Hướng dẫn riêng cho project ${selectedProject.name} (nối sau Global prompt)...`}
-                        className="w-full resize-y bg-agy-canvas border border-white/[0.09] rounded-xl px-3.5 py-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
+                        className="w-full resize-y bg-agy-canvas border border-white/[0.09] rounded-xl px-3.5 py-2.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
                       />
 
                       <div className="rounded-lg bg-agy-code/60 border border-white/[0.06] p-2.5">
@@ -672,32 +663,24 @@ export function SettingsModal({
                 </p>
               </div>
               <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setSelectedIds(models.map((m) => m.id))}
-                  className="px-2.5 py-1 rounded-lg bg-agy-surface border border-white/[0.08] text-[11px] text-zinc-300 hover:bg-agy-elevated transition-colors inline-flex items-center gap-1"
-                >
-                  <ArrowRight className="w-3 h-3" />
+                <Button size="sm" variant="secondary" onClick={() => setSelectedIds(models.map((m) => m.id))} className="gap-1">
+                  <ArrowRight className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                   <span>All</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectedIds([])}
-                  className="px-2.5 py-1 rounded-lg bg-agy-surface border border-white/[0.08] text-[11px] text-zinc-300 hover:bg-agy-elevated transition-colors inline-flex items-center gap-1"
-                >
-                  <Trash2 className="w-3 h-3" />
+                </Button>
+                <Button size="sm" variant="secondary" onClick={() => setSelectedIds([])} className="gap-1">
+                  <Trash2 className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                   <span>Clear</span>
-                </button>
+                </Button>
                 {onRefreshModels && (
-                  <button
-                    type="button"
+                  <Button
+                    size="icon-sm"
+                    variant="secondary"
                     disabled={refreshingModels}
                     onClick={() => void handleRefreshModels()}
                     title="Sync latest models from Alibaba Token Plan"
-                    className="p-1.5 rounded-lg bg-agy-surface border border-white/[0.08] text-zinc-300 hover:bg-agy-elevated disabled:opacity-50 transition-colors"
                   >
-                    <RefreshCw className={`w-3 h-3 ${refreshingModels ? "animate-spin" : ""}`} />
-                  </button>
+                    <RefreshCw className={`w-3.5 h-3.5 sm:w-3 sm:h-3 ${refreshingModels ? "animate-spin" : ""}`} />
+                  </Button>
                 )}
               </div>
             </div>
@@ -740,7 +723,7 @@ export function SettingsModal({
                       value={leftSearch}
                       onChange={(e) => setLeftSearch(e.target.value)}
                       placeholder="Filter..."
-                      className="w-full bg-agy-surface border border-white/[0.08] rounded-lg pl-6 pr-2 py-0.5 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-amber-400/50"
+                      className="w-full bg-agy-surface border border-white/[0.08] rounded-lg pl-6 pr-2 py-1.5 sm:py-0.5 text-base sm:text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-amber-400/50"
                     />
                   </div>
                 </div>
@@ -782,14 +765,15 @@ export function SettingsModal({
                               -{m.nightDiscountPercent}%
                             </span>
                           )}
-                          <button
-                            type="button"
+                          <Button
+                            variant="bare"
+                            size="icon-2xs"
                             onClick={() => addModelAt(m.id)}
                             title="Add to Selected"
-                            className="p-0.5 rounded text-zinc-400 hover:text-amber-300 hover:bg-amber-500/20"
+                            className="text-zinc-400 hover:bg-amber-500/20 hover:text-amber-300"
                           >
-                            <Plus className="w-3.5 h-3.5" />
-                          </button>
+                            <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                          </Button>
                         </div>
                       </div>
                     ))
@@ -900,32 +884,35 @@ export function SettingsModal({
                                 -{m.nightDiscountPercent}%
                               </span>
                             )}
-                            <button
-                              type="button"
+                            <Button
+                              variant="bare"
+                              size="icon-2xs"
                               disabled={idx === 0}
                               onClick={() => nudgeModel(m.id, -1)}
                               title="Move up"
-                              className="p-0.5 rounded text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] disabled:opacity-25"
+                              className="text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
                             >
-                              <ArrowUp className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
+                              <ArrowUp className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                            </Button>
+                            <Button
+                              variant="bare"
+                              size="icon-2xs"
                               disabled={idx === selectedModels.length - 1}
                               onClick={() => nudgeModel(m.id, 1)}
                               title="Move down"
-                              className="p-0.5 rounded text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] disabled:opacity-25"
+                              className="text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
                             >
-                              <ArrowDown className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
+                              <ArrowDown className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                            </Button>
+                            <Button
+                              variant="bare"
+                              size="icon-2xs"
                               onClick={() => removeModel(m.id)}
                               title="Remove from Selected"
-                              className="p-0.5 rounded text-zinc-400 hover:text-rose-300 hover:bg-rose-500/15"
+                              className="text-zinc-400 hover:bg-rose-500/15 hover:text-rose-300"
                             >
-                              <X className="w-3 h-3" />
-                            </button>
+                              <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                            </Button>
                           </div>
                         </div>
                       );
@@ -941,7 +928,7 @@ export function SettingsModal({
         {activeTab === "runtime" && (
           <div className="space-y-5">
             <div className="p-3.5 rounded-xl bg-agy-surface/75 border border-white/[0.07] space-y-2">
-              <div className="flex items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="flex items-center gap-2 text-zinc-300 font-medium">
                   <Server className="w-3.5 h-3.5 text-amber-400" />
                   <span>Backend API Key (Server-managed)</span>
@@ -961,7 +948,7 @@ export function SettingsModal({
                   {keySourceLabel}
                 </span>
               </div>
-              <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
                 <span className="flex items-center gap-1.5">
                   <ShieldCheck className="w-3.5 h-3.5 text-zinc-400" />
                   <span>
@@ -983,7 +970,7 @@ export function SettingsModal({
                 <input
                   value={openCodeUrl}
                   onChange={(e) => setOpenCodeUrl(e.target.value)}
-                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
                 />
               </div>
               <div className="space-y-1">
@@ -992,7 +979,7 @@ export function SettingsModal({
                   value={acpCommand}
                   onChange={(e) => setAcpCommand(e.target.value)}
                   placeholder="qwen / opencode / agy"
-                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
                 />
               </div>
               <div className="space-y-1">
@@ -1001,7 +988,7 @@ export function SettingsModal({
                   value={acpArgs}
                   onChange={(e) => setAcpArgs(e.target.value)}
                   placeholder="--acp / acp"
-                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
                 />
               </div>
             </div>
@@ -1040,40 +1027,38 @@ export function SettingsModal({
       </div>
 
       {/* Footer */}
-      <div className="px-5 py-3.5 border-t border-white/[0.06] flex items-center justify-between gap-2 bg-agy-sidebar/50 shrink-0">
+      <div className="px-4 sm:px-5 py-3.5 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 bg-agy-sidebar/50 shrink-0">
         <span className="text-[11px] text-zinc-500 truncate">
           {activeTab === "projects" && selectedProject
             ? `Đang chỉnh sửa cấp Project: ${selectedProject.name}`
             : "Đang chỉnh sửa cấp Global"}
         </span>
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-3.5 py-1.5 rounded-xl bg-agy-surface border border-white/[0.08] text-xs text-zinc-300 hover:bg-agy-elevated transition-colors"
-          >
+        <div className="flex items-center gap-2 shrink-0 ml-auto">
+          <Button variant="secondary" size="md" onClick={onClose}>
             Close
-          </button>
+          </Button>
           {activeTab === "projects" ? (
-            <button
-              type="button"
+            <Button
+              variant="primary"
+              size="md"
               disabled={saving || !selectedProject}
               onClick={() => void handleSaveProject()}
-              className="px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-xs font-semibold text-zinc-950 flex items-center gap-1.5 transition-colors"
+              className="gap-1.5 font-semibold"
             >
               <Save className="w-3.5 h-3.5" />
               <span>{saving ? "Saving..." : "Save Project Settings"}</span>
-            </button>
+            </Button>
           ) : (
-            <button
-              type="button"
+            <Button
+              variant="primary"
+              size="md"
               disabled={saving || emptySelection}
               onClick={() => void handleSaveGlobal()}
-              className="px-3.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-xs font-semibold text-zinc-950 flex items-center gap-1.5 transition-colors"
+              className="gap-1.5 font-semibold"
             >
               <Save className="w-3.5 h-3.5" />
               <span>{saving ? "Saving..." : "Save Global Settings"}</span>
-            </button>
+            </Button>
           )}
         </div>
       </div>

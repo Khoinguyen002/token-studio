@@ -181,6 +181,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY),
   );
   const [activeSession, setActiveSession] = useState<SessionDetail | null>(null);
+  const [initialLoading, setInitialLoading] = useState(true);
   const [loadingSession, setLoadingSession] = useState(false);
 
   const [runningMap, setRunningMap] = useState<Record<string, ActiveSessionRuntimeSummary>>({});
@@ -388,27 +389,43 @@ export function useStudioSessions(onToast: NotifyFn) {
 
   // Initial load
   useEffect(() => {
+    let active = true;
     void refreshLists()
-      .then(({ sessions: loaded }) => {
+      .then(async ({ sessions: loaded }) => {
+        if (!active) return;
         const stored = sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
         const target =
           (stored && loaded.some((s) => s.id === stored) ? stored : loaded[0]?.id) ?? null;
         if (target) {
           setActiveSessionId(target);
-          void loadSessionDetail(target);
+          await loadSessionDetail(target);
         }
       })
       .catch((err) => {
         onToast(err instanceof Error ? err.message : "Failed to load sessions", "error");
+      })
+      .finally(() => {
+        if (active) setInitialLoading(false);
       });
+    return () => {
+      active = false;
+    };
   }, [refreshLists, loadSessionDetail, onToast]);
 
   // Multiplexed Agent WebSocket with auto-reconnect + zero-loss hydration
   useEffect(() => {
     let closed = false;
     let reconnectTimer: number | null = null;
+    let disconnectToastTimer: number | null = null;
     let attempt = 0;
     let hadConnected = false;
+
+    const clearDisconnectToast = () => {
+      if (disconnectToastTimer !== null) {
+        window.clearTimeout(disconnectToastTimer);
+        disconnectToastTimer = null;
+      }
+    };
 
     const connect = () => {
       if (closed) return;
@@ -419,6 +436,7 @@ export function useStudioSessions(onToast: NotifyFn) {
         const wasReconnect = hadConnected;
         hadConnected = true;
         attempt = 0;
+        clearDisconnectToast();
         setWsConnected(true);
         setClientTelemetryContext({ wsConnected: true });
         if (wasReconnect) {
@@ -434,14 +452,23 @@ export function useStudioSessions(onToast: NotifyFn) {
         setWsConnected(false);
         setClientTelemetryContext({ wsConnected: false });
         if (closed) return;
-        if (hadConnected && attempt === 0) {
-          onToast("Mất kết nối WebSocket, đang tự động kết nối lại...", "warning");
-          reportClientLog({
-            level: "warn",
-            event: "ui.ws.close",
-            summary: `Agent WS disconnected (code=${ev.code}, clean=${ev.wasClean}${ev.reason ? `, ${ev.reason}` : ""})`,
-            data: { code: ev.code, reason: ev.reason || undefined, wasClean: ev.wasClean, attempt },
-          });
+        reportClientLog({
+          level: ev.code === 1000 || ev.code === 1001 ? "info" : "warn",
+          event: "ui.ws.close",
+          summary: `Agent WS disconnected (code=${ev.code}, clean=${ev.wasClean}${ev.reason ? `, ${ev.reason}` : ""})`,
+          data: { code: ev.code, reason: ev.reason || undefined, wasClean: ev.wasClean, attempt },
+        });
+        // Only nag the user if we are still down ~3s later: short blips (idle
+        // timeouts, proxy hiccups) heal by themselves and should stay silent.
+        if (hadConnected && disconnectToastTimer === null) {
+          disconnectToastTimer = window.setTimeout(() => {
+            disconnectToastTimer = null;
+            if (closed) return;
+            if (wsRef.current?.readyState === WebSocket.OPEN) return;
+            if (document.visibilityState === "visible") {
+              onToast("Mất kết nối WebSocket, đang tự động kết nối lại...", "warning");
+            }
+          }, 3000);
         }
         const delay = Math.min(8000, 600 * Math.pow(1.6, attempt));
         attempt += 1;
@@ -710,6 +737,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     return () => {
       closed = true;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      clearDisconnectToast();
       if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
       wsRef.current?.close();
       wsRef.current = null;
@@ -1238,6 +1266,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     sessions,
     activeSessionId,
     activeSession,
+    initialLoading,
     loadingSession,
     runningMap,
     unreadMap,

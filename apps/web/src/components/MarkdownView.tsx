@@ -1,5 +1,6 @@
 import { Check, Copy } from "lucide-react";
 import { memo, useState, type ReactNode } from "react";
+import { Button } from "./ui/Button";
 
 interface MarkdownViewProps {
   content: string;
@@ -17,26 +18,26 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   };
 
   return (
-    <div className="my-2.5 rounded-xl border border-white/[0.07] bg-agy-code overflow-hidden">
+    <div className="my-2.5 max-w-full rounded-xl border border-white/[0.07] bg-agy-code overflow-hidden">
       <div className="px-3 py-1.5 bg-white/[0.025] border-b border-white/[0.06] flex items-center justify-between text-[11px] font-mono text-zinc-400">
         <span>{lang || "code"}</span>
-        <button
-          type="button"
+        <Button
+          size="sm"
           onClick={handleCopy}
-          className="flex items-center gap-1 text-zinc-400 hover:text-zinc-100 transition-colors"
+          className="-mr-1.5 gap-1.5 text-zinc-400 hover:text-zinc-100 sm:gap-1"
         >
           {copied ? (
             <>
-              <Check className="w-3 h-3 text-emerald-400" />
+              <Check className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-emerald-400" />
               <span className="text-emerald-400">Copied</span>
             </>
           ) : (
             <>
-              <Copy className="w-3 h-3" />
+              <Copy className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
               <span>Copy</span>
             </>
           )}
-        </button>
+        </Button>
       </div>
       <pre className="p-3 overflow-x-auto text-[12px] md:text-[12.5px] font-mono text-zinc-200 leading-[1.52]">
         <code>{code}</code>
@@ -84,7 +85,7 @@ function renderInline(text: string, fadeKeyPrefix?: string): ReactNode[] {
       tokens.push(
         <code
           key={`c-${tokenIdx}`}
-          className={`px-1.5 py-[0.5px] rounded-md bg-white/[0.045] border border-amber-200/[0.12] text-amber-100/85 font-mono text-[12px] md:text-[12.5px]${fadeCls}`}
+          className={`px-1.5 py-[0.5px] rounded-md bg-white/[0.045] border border-amber-200/[0.12] text-amber-100/85 font-mono text-[12px] md:text-[12.5px] [overflow-wrap:anywhere]${fadeCls}`}
         >
           {raw.slice(1, -1)}
         </code>,
