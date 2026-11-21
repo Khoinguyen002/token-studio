@@ -1,5 +1,5 @@
 import { AlertCircle, AlertTriangle, Check, Info, X } from "lucide-react";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "./ui/Button";
 
 export type ToastVariant = "info" | "success" | "warning" | "error";
@@ -54,6 +54,13 @@ const VARIANT_STYLES: Record<
   },
 };
 
+/** Horizontal drag distance (px) that commits a swipe-dismiss. */
+const SWIPE_THRESHOLD = 72;
+/** Collapsed stack: vertical peek offset + scale step per card behind the front. */
+const STACK_OFFSET = 10;
+const STACK_SCALE_STEP = 0.05;
+const STACK_VISIBLE_BEHIND = 2;
+
 function ToastCard({
   toast,
   onDismiss,
@@ -72,12 +79,28 @@ function ToastCard({
   const onDismissRef = useRef(onDismiss);
   onDismissRef.current = onDismiss;
 
+  const [dragX, setDragX] = useState(0);
+  const dragRef = useRef<{ startX: number; pointerId: number; active: boolean }>({
+    startX: 0,
+    pointerId: -1,
+    active: false,
+  });
+
   const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
   }, []);
+
+  const pauseTimer = useCallback(() => {
+    if (startedAtRef.current !== null) {
+      const elapsed = Date.now() - startedAtRef.current;
+      remainingRef.current = Math.max(0, remainingRef.current - elapsed);
+      startedAtRef.current = null;
+    }
+    clearTimer();
+  }, [clearTimer]);
 
   const scheduleTimer = useCallback(() => {
     clearTimer();
@@ -98,23 +121,13 @@ function ToastCard({
     }
     scheduleTimer();
     return () => {
-      if (startedAtRef.current !== null) {
-        const elapsed = Date.now() - startedAtRef.current;
-        remainingRef.current = Math.max(0, remainingRef.current - elapsed);
-        startedAtRef.current = null;
-      }
-      clearTimer();
+      pauseTimer();
     };
-  }, [toast.closing, scheduleTimer, clearTimer]);
+  }, [toast.closing, scheduleTimer, clearTimer, pauseTimer]);
 
   const handleMouseEnter = () => {
     hoveredRef.current = true;
-    if (startedAtRef.current !== null) {
-      const elapsed = Date.now() - startedAtRef.current;
-      remainingRef.current = Math.max(0, remainingRef.current - elapsed);
-      startedAtRef.current = null;
-    }
-    clearTimer();
+    pauseTimer();
   };
 
   const handleMouseLeave = () => {
@@ -122,14 +135,63 @@ function ToastCard({
     scheduleTimer();
   };
 
+  // Swipe horizontally to dismiss (touch or mouse drag). Vertical scroll stays native.
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (toast.closing) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("button")) return;
+    dragRef.current = { startX: e.clientX, pointerId: e.pointerId, active: true };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    hoveredRef.current = true;
+    pauseTimer();
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current.active || e.pointerId !== dragRef.current.pointerId) return;
+    setDragX(e.clientX - dragRef.current.startX);
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current.active || e.pointerId !== dragRef.current.pointerId) return;
+    const dx = e.clientX - dragRef.current.startX;
+    dragRef.current.active = false;
+    if (Math.abs(dx) > SWIPE_THRESHOLD) {
+      onDismissRef.current(toast.id);
+    } else {
+      setDragX(0);
+      hoveredRef.current = false;
+      scheduleTimer();
+    }
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current.active || e.pointerId !== dragRef.current.pointerId) return;
+    dragRef.current.active = false;
+    setDragX(0);
+    hoveredRef.current = false;
+    scheduleTimer();
+  };
+
+  const dragging = dragX !== 0;
+
   return (
     <div
       role={toast.variant === "error" ? "alert" : "status"}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerCancel}
+      style={{
+        touchAction: "pan-y",
+        transform: dragging ? `translateX(${dragX}px)` : undefined,
+        opacity: dragging ? Math.max(0.25, 1 - Math.abs(dragX) / 240) : undefined,
+        transition: dragging ? "none" : "transform 200ms ease-out, opacity 200ms ease-out",
+      }}
       className={`group relative overflow-hidden pointer-events-auto rounded-2xl bg-[#16161c]/95 backdrop-blur-xl border border-white/[0.095] ring-1 ring-inset ring-white/[0.04] shadow-[0_20px_50px_-12px_rgba(0,0,0,0.82),0_4px_16px_rgba(0,0,0,0.45)] ${
-        toast.closing ? "agy-toast-out" : "agy-toast-in"
-      }`}
+        dragging ? "select-none cursor-grabbing" : "cursor-grab"
+      } ${toast.closing ? "agy-toast-out" : "agy-toast-in"}`}
     >
       {/* Subtle ambient corner tint */}
       <div
@@ -172,18 +234,95 @@ function ToastCard({
 }
 
 export function ToastViewport({ toasts, onDismiss }: ToastViewportProps) {
-  if (toasts.length === 0) return null;
+  const [expanded, setExpanded] = useState(false);
+  const [frontH, setFrontH] = useState(64);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const frontRef = useRef<HTMLDivElement | null>(null);
+
+  const count = toasts.length;
+  const collapsed = count > 1 && !expanded;
+  const frontId = count > 0 ? toasts[count - 1]!.id : null;
+
+  // Measure the front card so the collapsed stack reserves the right height.
+  useLayoutEffect(() => {
+    const el = frontRef.current;
+    if (!el || !collapsed) return;
+    const measure = () => setFrontH(el.offsetHeight);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [frontId, collapsed]);
+
+  // Collapse again when tapping/clicking outside the stack (touch has no hover).
+  useEffect(() => {
+    if (!expanded) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && containerRef.current?.contains(target)) return;
+      setExpanded(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => window.removeEventListener("pointerdown", onPointerDown, true);
+  }, [expanded]);
+
+  if (count === 0) return null;
+
+  const behind = Math.min(count - 1, STACK_VISIBLE_BEHIND);
 
   return (
     <div
+      ref={containerRef}
       aria-live="polite"
       aria-atomic="false"
-      style={{ top: "calc(1rem + var(--app-top, 0px) + env(safe-area-inset-top, 0px))" }}
-      className="fixed right-4 z-[70] flex flex-col gap-2.5 max-sm:left-4 max-sm:right-4 w-auto sm:w-[min(390px,calc(100vw-2rem))] pointer-events-none"
+      onMouseEnter={() => setExpanded(true)}
+      onMouseLeave={() => setExpanded(false)}
+      style={{
+        top: "calc(1rem + var(--app-top, 0px) + env(safe-area-inset-top, 0px))",
+        height: collapsed ? frontH + behind * STACK_OFFSET + 6 : undefined,
+      }}
+      className={`fixed right-4 z-[70] max-sm:left-4 max-sm:right-4 w-auto sm:w-[min(390px,calc(100vw-2rem))] pointer-events-none ${
+        collapsed ? "" : "flex flex-col gap-2.5"
+      }`}
     >
-      {toasts.map((toast) => (
-        <ToastCard key={toast.id} toast={toast} onDismiss={onDismiss} />
-      ))}
+      {toasts.map((toast, idx) => {
+        const fromFront = count - 1 - idx;
+        const isFront = fromFront === 0;
+        const hiddenBehind = fromFront > STACK_VISIBLE_BEHIND;
+        const wrapperStyle: React.CSSProperties = collapsed
+          ? {
+              position: "absolute",
+              left: 0,
+              right: 0,
+              top: 0,
+              zIndex: idx + 1,
+              transform: `translateY(${fromFront * STACK_OFFSET}px) scale(${1 - fromFront * STACK_SCALE_STEP})`,
+              transformOrigin: "top center",
+              opacity: hiddenBehind ? 0 : 1,
+              pointerEvents: isFront ? "auto" : "none",
+              transition:
+                "transform 220ms cubic-bezier(0.22,1,0.36,1), opacity 180ms ease-out",
+            }
+          : {
+              position: "relative",
+              zIndex: idx + 1,
+              transition:
+                "transform 220ms cubic-bezier(0.22,1,0.36,1), opacity 180ms ease-out",
+            };
+        return (
+          <div
+            key={toast.id}
+            ref={isFront ? frontRef : undefined}
+            style={wrapperStyle}
+            onClick={() => {
+              if (collapsed && isFront) setExpanded(true);
+            }}
+          >
+            <ToastCard toast={toast} onDismiss={onDismiss} />
+          </div>
+        );
+      })}
     </div>
   );
 }

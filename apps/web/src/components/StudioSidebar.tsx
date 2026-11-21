@@ -26,7 +26,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "../lib/cn";
 import { Button } from "./ui/Button";
@@ -247,11 +247,17 @@ export function StudioSidebar({
     };
   }, [openMenu]);
 
-  useLayoutEffect(() => {
+  const positionMenu = useCallback(() => {
     if (!openMenu) {
       setMenuPos(null);
       return;
     }
+    if (!openMenu.triggerEl.isConnected) {
+      setOpenMenu(null);
+      return;
+    }
+    // Live rect (not the stale click-time anchor) so the menu follows its row on scroll.
+    const anchorRect = openMenu.triggerEl.getBoundingClientRect();
     const gap = 8;
     const margin = 8;
     const rect = menuRef.current?.getBoundingClientRect();
@@ -263,16 +269,20 @@ export function StudioSidebar({
     const vpHeight = vv?.height ?? window.innerHeight;
     const vpTop = vv?.offsetTop ?? 0;
 
-    let left = openMenu.anchorRect.right + gap;
+    let left = anchorRect.right + gap;
     if (left + menuWidth > vpWidth - margin) {
-      left = Math.max(margin, openMenu.anchorRect.left - menuWidth - gap);
+      left = Math.max(margin, anchorRect.left - menuWidth - gap);
     }
     const top = Math.max(
       vpTop + margin,
-      Math.min(openMenu.anchorRect.top - 4, vpTop + vpHeight - menuHeight - margin),
+      Math.min(anchorRect.top - 4, vpTop + vpHeight - menuHeight - margin),
     );
     setMenuPos({ top, left });
-  }, [openMenu, menuSession?.id, Boolean(menuSession && runningMap[menuSession.id])]);
+  }, [openMenu]);
+
+  useLayoutEffect(() => {
+    positionMenu();
+  }, [positionMenu, menuSession?.id, Boolean(menuSession && runningMap[menuSession.id])]);
 
   const runningSessions = useMemo(
     () => sessions.filter((s) => Boolean(runningMap[s.id])),
@@ -389,7 +399,7 @@ export function StudioSidebar({
             onCloseMobile?.();
           }
         }}
-        className={`group relative pl-2.5 pr-10 sm:pr-2.5 rounded-lg cursor-pointer flex items-center gap-2 transition-colors duration-150 ${
+        className={`group relative pl-2.5 pr-10 md:pr-2.5 rounded-lg cursor-pointer flex items-center gap-2 transition-colors duration-150 ${
           options.showOriginBadge ? "py-1.5 min-h-[42px] md:min-h-[46px]" : "min-h-9 py-1.5 md:py-0"
         } ${
           isActive
@@ -431,7 +441,7 @@ export function StudioSidebar({
         {!options.showOriginBadge && !rt && (
           <span
             className={`text-[10.5px] text-zinc-600 shrink-0 tabular-nums transition-opacity duration-150 ${
-              isMenuOpen ? "opacity-0" : "group-hover:opacity-0 group-focus-within:opacity-0"
+              isMenuOpen ? "opacity-0" : "md:group-hover:opacity-0 md:group-focus-within:opacity-0"
             }`}
           >
             {formatRelativeTime(s.lastMessageAt)}
@@ -462,7 +472,7 @@ export function StudioSidebar({
             "absolute right-1.5 top-1/2 -translate-y-1/2",
             isMenuOpen
               ? "opacity-100 pointer-events-auto text-zinc-100"
-              : "opacity-90 sm:opacity-0 pointer-events-auto sm:pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto text-zinc-400 hover:text-zinc-100",
+              : "opacity-90 md:opacity-0 pointer-events-auto md:pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto text-zinc-400 hover:text-zinc-100",
           )}
         >
           <MoreVertical className="w-3.5 h-3.5" />
@@ -634,7 +644,7 @@ export function StudioSidebar({
       {/* Scrollable Navigation */}
       <div
         onScroll={() => {
-          if (openMenu) setOpenMenu(null);
+          if (openMenu) positionMenu();
         }}
         className="flex-1 min-h-0 overflow-y-auto px-2 md:px-2.5 pb-2 md:pb-3 space-y-2.5 md:space-y-4"
       >
