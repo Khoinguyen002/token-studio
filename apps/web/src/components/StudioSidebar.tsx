@@ -27,7 +27,7 @@ import {
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "../lib/cn";
-import { Button } from "./ui/Button";
+import { Button, TOOLBAR_BTN } from "./ui/Button";
 import type { UnreadStatus } from "../hooks/useStudioSessions";
 import type { HealthResponse } from "../lib/api";
 import type { NotifyFn } from "./ToastViewport";
@@ -699,7 +699,7 @@ export function StudioSidebar({
             onClick={() => (isMobile && onCloseMobile ? onCloseMobile() : onToggleCollapsed())}
             title={isMobile ? "Close Sidebar" : "Collapse Sidebar"}
             aria-label={isMobile ? "Close Sidebar" : "Collapse Sidebar"}
-            className="text-zinc-500 hover:text-zinc-200"
+            className={cn(TOOLBAR_BTN, "text-zinc-400")}
           >
             <PanelLeftClose className="w-4 h-4" />
           </Button>

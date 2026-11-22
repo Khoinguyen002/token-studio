@@ -19,7 +19,7 @@ import { GitGraph as GitGraphView } from "./GitGraph";
 import { TerminalDrawer } from "./TerminalDrawer";
 import type { NotifyFn } from "./ToastViewport";
 import { cn } from "../lib/cn";
-import { Button } from "./ui/Button";
+import { Button, TOOLBAR_BTN } from "./ui/Button";
 
 export type DrawerTab = "editor" | "terminal" | "git";
 
@@ -151,8 +151,22 @@ export function AuxiliaryDrawer({
     return () => ws.close();
   }, [workDir, refreshWorkspace, updateWorkDirCache]);
 
+  // Chat links and the file tree can hand us the same file as "apps/x.ts",
+  // "./apps/x.ts" or "/home/.../apps/x.ts"; canonicalise to one relative path so
+  // dedupe and the fs watcher always agree.
+  const normalizeRelPath = useCallback(
+    (raw: string) => {
+      const root = workDir.replace(/\\/g, "/").replace(/\/+$/, "");
+      let out = raw.trim().replace(/\\/g, "/");
+      if (root && out.startsWith(root + "/")) out = out.slice(root.length + 1);
+      return out.replace(/^\.\//, "").replace(/^\/+/, "").replace(/\/{2,}/g, "/");
+    },
+    [workDir],
+  );
+
   const handleOpenFile = useCallback(
-    async (relPath: string, withDiff = false) => {
+    async (rawPath: string, withDiff = false) => {
+      const relPath = normalizeRelPath(rawPath);
       setActiveTab("editor");
       if (window.innerWidth < 768) {
         setShowTree(false);
@@ -193,7 +207,7 @@ export function AuxiliaryDrawer({
           tabs: [
             ...c.tabs,
             {
-              path: file.path,
+              path: normalizeRelPath(file.path),
               language: file.language,
               content: file.content,
               savedContent: file.content,
@@ -208,7 +222,7 @@ export function AuxiliaryDrawer({
         onToast(err instanceof Error ? err.message : "Failed to open file", "error");
       }
     },
-    [tabs, updateWorkDirCache, onToast],
+    [tabs, updateWorkDirCache, onToast, normalizeRelPath],
   );
 
   // Open file requested by clicking a tool call in ChatCanvas
@@ -391,10 +405,9 @@ export function AuxiliaryDrawer({
                 onClick={() => setShowTree((v) => !v)}
                 title="Toggle File Tree"
                 className={cn(
-                  "border transition-colors",
-                  showTree
-                    ? "border-white/[0.1] bg-agy-elevated text-zinc-100"
-                    : "border-transparent bg-transparent text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200",
+                  TOOLBAR_BTN,
+                  "transition-colors",
+                  showTree && "border-white/[0.12] bg-agy-elevated text-zinc-100",
                 )}
               >
                 <FolderTree className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
@@ -404,6 +417,7 @@ export function AuxiliaryDrawer({
               size="icon-md"
               onClick={onClose}
               title="Close Workspace Drawer"
+              className={TOOLBAR_BTN}
             >
               <X className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
             </Button>

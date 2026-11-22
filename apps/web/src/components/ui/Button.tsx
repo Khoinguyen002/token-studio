@@ -35,6 +35,10 @@ export type ButtonSize =
  * Mobile targets are deliberately LARGER than desktop: fingers need
  * ~34px+ to avoid mis-taps (hover-revealed desktop icons stay compact).
  */
+/** Shared chrome for icon/toolbar buttons (header, drawer, composer). */
+export const TOOLBAR_BTN =
+  "border border-white/[0.08] bg-transparent text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100";
+
 const BASE =
   "inline-flex items-center rounded-full font-medium whitespace-nowrap select-none " +
   "outline-none transition-colors duration-150 " +

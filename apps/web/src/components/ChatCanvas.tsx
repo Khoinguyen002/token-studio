@@ -66,7 +66,7 @@ import { OverflowTooltip } from "./ui/OverflowTooltip";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
 import { cn } from "../lib/cn";
-import { Button } from "./ui/Button";
+import { Button, TOOLBAR_BTN } from "./ui/Button";
 
 interface ChatCanvasProps {
   session: SessionDetail | null;
@@ -1377,7 +1377,11 @@ const ChatComposer = memo(function ChatComposer({
                   title="Đính kèm ảnh hoặc file (hoặc dán bằng Cmd+V)"
                   aria-label="Attach image or file"
                   aria-expanded={openMenu === "attach"}
-                  className={cn("shrink-0", openMenu === "attach" && "bg-white/[0.09] text-zinc-100")}
+                  className={cn(
+                    TOOLBAR_BTN,
+                    "shrink-0",
+                    openMenu === "attach" && "border-white/[0.14] bg-white/[0.09] text-zinc-100",
+                  )}
                 >
                   <Plus
                     className={cn(
@@ -2061,7 +2065,7 @@ export function ChatCanvas({
                 onClick={onOpenMobileSidebar}
                 title="Open sidebar"
                 aria-label="Open sidebar"
-                className="relative -ml-1 shrink-0 text-zinc-300 hover:text-zinc-100 md:hidden"
+                className={cn(TOOLBAR_BTN, "relative -ml-1 shrink-0 md:hidden")}
               >
                 <PanelLeft className="w-4.5 h-4.5" />
                 {Object.keys(runningMap).length > 0 && (
@@ -2120,8 +2124,9 @@ export function ChatCanvas({
                   aria-label="Context and compact menu"
                   aria-expanded={headerMenuOpen}
                   className={cn(
-                    "relative border border-white/[0.08] bg-transparent text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 sm:px-2.5",
-                    headerMenuOpen && "bg-white/[0.09] text-zinc-100",
+                    TOOLBAR_BTN,
+                    "relative sm:px-2",
+                    headerMenuOpen && "border-white/[0.14] bg-white/[0.09] text-zinc-100",
                     isColdResumeRisk && "border-amber-400/35 text-amber-200",
                   )}
                 >
@@ -2289,10 +2294,11 @@ export function ChatCanvas({
                   : "Toggle Workspace Drawer (Files, Editor, Terminal, Git)"
               }
               className={cn(
-                "gap-1.5 border transition-colors sm:px-2.5",
-                showDrawer && !isDraftSession
-                  ? "border-amber-400/35 bg-amber-500/15 text-amber-200"
-                  : "border-white/[0.08] bg-transparent text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100",
+                TOOLBAR_BTN,
+                "gap-1.5 transition-colors sm:px-2",
+                showDrawer &&
+                  !isDraftSession &&
+                  "border-amber-400/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/20 hover:text-amber-100",
               )}
             >
               <PanelRight className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />

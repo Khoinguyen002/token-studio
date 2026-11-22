@@ -40,6 +40,12 @@ interface CodeWorkspaceProps {
 type MonacoEditorInstance = Parameters<OnMount>[0];
 
 const defineAgyTheme: BeforeMount = (monaco) => {
+  // Monaco's in-browser TS worker has no node_modules/tsconfig resolution, so
+  // every workspace import (`@studio/protocol`) and JSX prop gets a bogus red
+  // squiggle. Keep syntax errors, drop semantic noise.
+  const diagnostics = { noSemanticValidation: true, noSyntaxValidation: false };
+  monaco.languages.typescript.typescriptDefaults.setDiagnosticsOptions(diagnostics);
+  monaco.languages.typescript.javascriptDefaults.setDiagnosticsOptions(diagnostics);
   monaco.editor.defineTheme("agy-dark", {
     base: "vs-dark",
     inherit: true,
