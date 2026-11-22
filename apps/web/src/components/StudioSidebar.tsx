@@ -50,11 +50,13 @@ interface StudioSidebarProps {
   activeSessionId: string | null;
   runningMap: Record<string, ActiveSessionRuntimeSummary>;
   unreadMap: Record<string, UnreadStatus>;
+  activityMap: Record<string, number>;
   onSelectSession: (id: string) => void;
   onCreateConversation: () => Promise<void>;
   onCreateProjectChat: (projectId: string) => Promise<void>;
   onOpenAddProject: () => void;
   onRemoveProject: (projectId: string) => Promise<void>;
+  onRenameProject: (projectId: string, name: string) => Promise<void>;
   onRenameSession: (id: string, title: string) => Promise<void>;
   onTogglePinSession: (id: string, pinned: boolean) => Promise<void>;
   onDeleteSession: (id: string) => Promise<void>;
@@ -65,12 +67,14 @@ interface StudioSidebarProps {
   onToast?: NotifyFn;
 }
 
-interface SessionMenuState {
+type SidebarMenuState = (
+  | { kind: "session"; sessionId: string }
+  | { kind: "project"; projectId: string }
+) & {
   rowKey: string;
-  sessionId: string;
   anchorRect: DOMRect;
   triggerEl: HTMLButtonElement;
-}
+};
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
   try {
@@ -216,11 +220,13 @@ export function StudioSidebar({
   activeSessionId,
   runningMap,
   unreadMap,
+  activityMap,
   onSelectSession,
   onCreateConversation,
   onCreateProjectChat,
   onOpenAddProject,
   onRemoveProject,
+  onRenameProject,
   onRenameSession,
   onTogglePinSession,
   onDeleteSession,
@@ -236,7 +242,7 @@ export function StudioSidebar({
   const [showAllProjectSessions, setShowAllProjectSessions] = useState<Record<string, boolean>>({});
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
-  const [openMenu, setOpenMenu] = useState<SessionMenuState | null>(null);
+  const [openMenu, setOpenMenu] = useState<SidebarMenuState | null>(null);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
@@ -271,8 +277,19 @@ export function StudioSidebar({
   };
 
   const menuSession = useMemo(
-    () => (openMenu ? (sessions.find((s) => s.id === openMenu.sessionId) ?? null) : null),
+    () =>
+      openMenu?.kind === "session"
+        ? (sessions.find((s) => s.id === openMenu.sessionId) ?? null)
+        : null,
     [openMenu, sessions],
+  );
+
+  const menuProject = useMemo(
+    () =>
+      openMenu?.kind === "project"
+        ? (projects.find((p) => p.id === openMenu.projectId) ?? null)
+        : null,
+    [openMenu, projects],
   );
 
   useEffect(() => {
@@ -282,10 +299,10 @@ export function StudioSidebar({
   }, [collapsed, openMenu]);
 
   useEffect(() => {
-    if (openMenu && !menuSession) {
+    if (openMenu && !menuSession && !menuProject) {
       setOpenMenu(null);
     }
-  }, [openMenu, menuSession]);
+  }, [openMenu, menuSession, menuProject]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -347,24 +364,38 @@ export function StudioSidebar({
 
   useLayoutEffect(() => {
     positionMenu();
-  }, [positionMenu, menuSession?.id, Boolean(menuSession && runningMap[menuSession.id])]);
+  }, [positionMenu, menuSession?.id, menuProject?.id, Boolean(menuSession && runningMap[menuSession.id])]);
 
   const runningSessions = useMemo(
     () => sessions.filter((s) => Boolean(runningMap[s.id])),
     [sessions, runningMap],
   );
 
+  // Live ordering: pinned first, then running turns, then most recent activity.
+  // activityMap ticks on every turn event (tool call, thinking, text...), so rows
+  // re-sort while a turn is still running — not only when it finishes.
+  const sortLive = useCallback(
+    (list: SessionSummary[]) =>
+      [...list].sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        const ra = runningMap[a.id] ? 1 : 0;
+        const rb = runningMap[b.id] ? 1 : 0;
+        if (ra !== rb) return rb - ra;
+        const aa = Math.max(activityMap[a.id] ?? 0, a.lastMessageAt);
+        const ab = Math.max(activityMap[b.id] ?? 0, b.lastMessageAt);
+        return ab - aa;
+      }),
+    [runningMap, activityMap],
+  );
+
   const recentSessions = useMemo(
-    () =>
-      [...sessions]
-        .sort((a, b) => b.lastMessageAt - a.lastMessageAt)
-        .slice(0, 5),
-    [sessions],
+    () => sortLive(sessions).slice(0, 5),
+    [sessions, sortLive],
   );
 
   const conversationSessions = useMemo(
-    () => sessions.filter((s) => s.kind === "conversation"),
-    [sessions],
+    () => sortLive(sessions.filter((s) => s.kind === "conversation")),
+    [sessions, sortLive],
   );
 
   const sessionsByProject = useMemo(() => {
@@ -376,8 +407,31 @@ export function StudioSidebar({
         map.set(s.projectId, list);
       }
     }
+    for (const [pid, list] of map) map.set(pid, sortLive(list));
     return map;
-  }, [sessions]);
+  }, [sessions, sortLive]);
+
+  // Projects follow their chats: a project with a running turn floats up, then
+  // most recent activity among its sessions. Empty projects keep server order.
+  const sortedProjects = useMemo(() => {
+    const stats = new Map<string, { running: boolean; activity: number }>();
+    for (const proj of projects) {
+      let running = false;
+      let activity = 0;
+      for (const s of sessionsByProject.get(proj.id) ?? []) {
+        if (runningMap[s.id]) running = true;
+        activity = Math.max(activity, activityMap[s.id] ?? 0, s.lastMessageAt);
+      }
+      stats.set(proj.id, { running, activity });
+    }
+    return [...projects].sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      const sa = stats.get(a.id)!;
+      const sb = stats.get(b.id)!;
+      if (sa.running !== sb.running) return sa.running ? -1 : 1;
+      return sb.activity - sa.activity;
+    });
+  }, [projects, sessionsByProject, runningMap, activityMap]);
 
   // If the user jumps to a session hidden behind "Show more" (deep link,
   // search, new chat below 5+ pinned rows), reveal it instead of stranding it.
@@ -408,6 +462,20 @@ export function StudioSidebar({
     setEditingKey(null);
     if (!next) return;
     await onRenameSession(id, next);
+  };
+
+  const projectRowKey = (projectId: string) => `project-row:${projectId}`;
+
+  const startProjectRename = (proj: ProjectRecord) => {
+    setEditingKey(projectRowKey(proj.id));
+    setDraftTitle(proj.name);
+  };
+
+  const commitProjectRename = async (projectId: string) => {
+    const next = draftTitle.trim();
+    setEditingKey(null);
+    if (!next) return;
+    await onRenameProject(projectId, next);
   };
 
   const handleCopySessionId = async (id: string) => {
@@ -539,6 +607,7 @@ export function StudioSidebar({
             }
             const triggerEl = e.currentTarget;
             setOpenMenu({
+              kind: "session",
               rowKey,
               sessionId: s.id,
               anchorRect: triggerEl.getBoundingClientRect(),
@@ -746,22 +815,7 @@ export function StudioSidebar({
           </div>
         ) : (
           <>
-        {/* Running Now */}
-        {runningSessions.length > 0 && (
-          <section className="space-y-1">
-            <div className="px-2 flex items-center gap-1.5 text-[11px] font-medium text-amber-300">
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-              <span>Running ({runningSessions.length})</span>
-            </div>
-            <div className="space-y-0.5">
-              {runningSessions.map((s) =>
-                renderSessionRow(s, { sectionKey: "running", showOriginBadge: true }),
-              )}
-            </div>
-          </section>
-        )}
-
-        {/* Recent Chats (Collapsible) */}
+        {/* Recent Chats (Collapsible) — running chats sort to the top live */}
         {recentSessions.length > 0 && (
           <section className="space-y-0.5">
             <Button
@@ -867,10 +921,50 @@ export function StudioSidebar({
             </Button>
           ) : (
             <div className="space-y-0.5">
-              {projects.map((proj) => {
+              {sortedProjects.map((proj) => {
                 const projSessions = sessionsByProject.get(proj.id) ?? [];
                 const isExpanded = expandedProjects[proj.id] ?? true;
                 const activeInProj = projSessions.filter((s) => Boolean(runningMap[s.id])).length;
+                const rowKey = projectRowKey(proj.id);
+                const isMenuOpen = openMenu?.rowKey === rowKey;
+
+                if (editingKey === rowKey) {
+                  return (
+                    <div
+                      key={proj.id}
+                      className="px-2 py-1 flex items-center gap-1 rounded-lg bg-agy-elevated border border-amber-400/50"
+                    >
+                      <input
+                        autoFocus
+                        value={draftTitle}
+                        onChange={(e) => setDraftTitle(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") void commitProjectRename(proj.id);
+                          if (e.key === "Escape") setEditingKey(null);
+                        }}
+                        className="flex-1 min-w-0 bg-transparent text-sm md:text-xs py-1 md:py-0 text-zinc-100 focus:outline-none"
+                      />
+                      <Button
+                        variant="bare"
+                        size="icon-sm"
+                        onClick={() => void commitProjectRename(proj.id)}
+                        aria-label="Save project name"
+                        className="text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/10"
+                      >
+                        <Check className="w-4 h-4 md:w-3.5 md:h-3.5" />
+                      </Button>
+                      <Button
+                        variant="bare"
+                        size="icon-sm"
+                        onClick={() => setEditingKey(null)}
+                        aria-label="Cancel rename"
+                        className="text-zinc-500 hover:text-zinc-300"
+                      >
+                        <X className="w-4 h-4 md:w-3.5 md:h-3.5" />
+                      </Button>
+                    </div>
+                  );
+                }
 
                 return (
                   <div key={proj.id} className="space-y-0.5">
@@ -887,7 +981,10 @@ export function StudioSidebar({
                           setExpandedProjects((prev) => ({ ...prev, [proj.id]: !isExpanded }));
                         }
                       }}
-                      className="group px-2 min-h-9 md:min-h-0 py-1 md:py-1.5 rounded-lg hover:bg-white/[0.045] cursor-pointer flex items-center gap-1.5 text-[13px] md:text-[13.5px] text-zinc-200 transition-colors"
+                      className={cn(
+                        "group px-2 min-h-9 md:min-h-0 py-1 md:py-1.5 rounded-lg cursor-pointer flex items-center gap-1.5 text-[13px] md:text-[13.5px] text-zinc-200 transition-colors",
+                        isMenuOpen ? "bg-white/[0.06]" : "hover:bg-white/[0.045]",
+                      )}
                     >
                       <ChevronDown
                         className={cn(
@@ -906,39 +1003,50 @@ export function StudioSidebar({
                           {activeInProj}
                         </span>
                       )}
-                      <div className="flex items-center gap-0.5 opacity-90 sm:opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                      {/* Only the two primary actions stay inline; rename /
+                          settings / remove live in the kebab menu. */}
+                      <div className="flex items-center gap-0.5 shrink-0">
                         <Button
                           size="icon-sm"
                           title={`New chat in ${proj.name}`}
+                          aria-label={`New chat in ${proj.name}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
                             void handleCreateProjectChat(proj.id);
                           }}
+                          className="opacity-90 md:[@media(hover:hover)]:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100"
                         >
                           <Plus className="w-3.5 h-3.5" />
                         </Button>
                         <Button
                           size="icon-sm"
-                          title={`Project settings for ${proj.name}`}
+                          title="Project actions"
+                          aria-label="Project actions"
+                          aria-haspopup="menu"
+                          aria-expanded={isMenuOpen}
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleOpenProjectSettings(proj.id);
+                            if (isMenuOpen) {
+                              setOpenMenu(null);
+                              return;
+                            }
+                            const triggerEl = e.currentTarget;
+                            setOpenMenu({
+                              kind: "project",
+                              rowKey,
+                              projectId: proj.id,
+                              anchorRect: triggerEl.getBoundingClientRect(),
+                              triggerEl,
+                            });
                           }}
+                          className={cn(
+                            isMenuOpen
+                              ? "opacity-100 text-zinc-100"
+                              : "opacity-90 text-zinc-400 hover:text-zinc-100 md:[@media(hover:hover)]:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100",
+                          )}
                         >
-                          <Settings className="w-3.5 h-3.5 md:w-3 md:h-3" />
-                        </Button>
-                        <Button
-                          variant="bare"
-                          size="icon-sm"
-                          title="Remove project from list"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void onRemoveProject(proj.id);
-                          }}
-                          className="text-zinc-500 hover:text-rose-300 hover:bg-rose-500/20"
-                        >
-                          <Trash2 className="w-3.5 h-3.5 md:w-3 md:h-3" />
+                          <MoreVertical className="w-3.5 h-3.5" />
                         </Button>
                       </div>
                     </div>
@@ -1039,13 +1147,13 @@ export function StudioSidebar({
       </div>
 
       {openMenu &&
-        menuSession &&
+        (menuSession || menuProject) &&
         typeof document !== "undefined" &&
         createPortal(
           <div
             ref={menuRef}
             role="menu"
-            aria-label="Conversation actions"
+            aria-label={menuSession ? "Conversation actions" : "Project actions"}
             style={{
               top: menuPos ? `${menuPos.top}px` : `${Math.max(8, openMenu.anchorRect.top - 4)}px`,
               left: menuPos ? `${menuPos.left}px` : `${openMenu.anchorRect.right + 8}px`,
@@ -1053,6 +1161,8 @@ export function StudioSidebar({
             onClick={(e) => e.stopPropagation()}
             className="agy-pop-in fixed z-50 w-44 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.65)] p-1 space-y-px select-none"
           >
+            {menuSession ? (
+              <>
             {runningMap[menuSession.id] && (
               <Button
                 align="start"
@@ -1144,6 +1254,61 @@ export function StudioSidebar({
               <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
               <span>Delete</span>
             </Button>
+              </>
+            ) : menuProject ? (
+              <>
+                <Button
+                  align="start"
+                  size="sm"
+                  fullWidth
+                  role="menuitem"
+                  onClick={() => {
+                    const proj = menuProject;
+                    setOpenMenu(null);
+                    startProjectRename(proj);
+                  }}
+                  className="gap-2 text-zinc-200 hover:text-zinc-50"
+                >
+                  <Pencil className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                  <span>Rename</span>
+                </Button>
+
+                <Button
+                  align="start"
+                  size="sm"
+                  fullWidth
+                  role="menuitem"
+                  onClick={() => {
+                    const id = menuProject.id;
+                    setOpenMenu(null);
+                    handleOpenProjectSettings(id);
+                  }}
+                  className="gap-2 text-zinc-200 hover:text-zinc-50"
+                >
+                  <Settings className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                  <span>Settings</span>
+                </Button>
+
+                <div className="my-1 border-t border-white/[0.07]" />
+
+                <Button
+                  align="start"
+                  variant="bare"
+                  size="sm"
+                  fullWidth
+                  role="menuitem"
+                  onClick={() => {
+                    const id = menuProject.id;
+                    setOpenMenu(null);
+                    void onRemoveProject(id);
+                  }}
+                  className="gap-2 text-rose-400 hover:bg-rose-500/15 hover:text-rose-300"
+                >
+                  <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                  <span>Remove</span>
+                </Button>
+              </>
+            ) : null}
           </div>,
           document.body,
         )}

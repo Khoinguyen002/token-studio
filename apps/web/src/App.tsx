@@ -341,6 +341,7 @@ export function App() {
         activeSessionId={studio.activeSessionId}
         runningMap={studio.runningMap}
         unreadMap={studio.unreadMap}
+        activityMap={studio.activityMap}
         onSelectSession={(id) => studio.selectSession(id)}
         onCreateConversation={async () => {
           try {
@@ -375,6 +376,13 @@ export function App() {
             );
           } catch (err) {
             showToast(err instanceof Error ? err.message : "Failed to remove project", "error");
+          }
+        }}
+        onRenameProject={async (projectId, name) => {
+          try {
+            await studio.renameProject(projectId, name);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : "Failed to rename project", "error");
           }
         }}
         onRenameSession={async (id, title) => {

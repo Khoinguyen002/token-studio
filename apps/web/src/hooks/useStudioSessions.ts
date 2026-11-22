@@ -187,6 +187,10 @@ export function useStudioSessions(onToast: NotifyFn) {
 
   const [runningMap, setRunningMap] = useState<Record<string, ActiveSessionRuntimeSummary>>({});
   const [unreadMap, setUnreadMap] = useState<Record<string, UnreadStatus>>({});
+  // Last live-activity timestamp per session (any turn event: tool call, thinking,
+  // text...). Drives the sidebar's running-first sort while a turn is still in flight.
+  const [activityMap, setActivityMap] = useState<Record<string, number>>({});
+  const activityRef = useRef<Record<string, number>>({});
   const [concurrency, setConcurrency] = useState({ active: 0, queued: 0, max: 2 });
   const [wsConnected, setWsConnected] = useState(false);
 
@@ -556,6 +560,17 @@ export function useStudioSessions(onToast: NotifyFn) {
 
         const sid = event.sessionId;
 
+        // Sidebar live-sort: bump activity for EVERY turn event (deltas, tool calls,
+        // status...), including background sessions. Throttled to 1s per session so
+        // token-rate deltas don't re-render the sidebar on every frame.
+        {
+          const now = Date.now();
+          if (now - (activityRef.current[sid] ?? 0) >= 1000) {
+            activityRef.current = { ...activityRef.current, [sid]: now };
+            setActivityMap(activityRef.current);
+          }
+        }
+
         // Route live errors & status advisories directly to Toast notifications
         if (event.type === "error" && event.message) {
           onToast(event.message, "error");
@@ -899,6 +914,19 @@ export function useStudioSessions(onToast: NotifyFn) {
     [refreshLists, selectSession, loadSessionDetail],
   );
 
+  const renameProject = useCallback(async (projectId: string, name: string) => {
+    const { project } = await api.updateProject(projectId, { name });
+    setProjects((prev) => prev.map((p) => (p.id === projectId ? project : p)));
+    // Session summaries embed projectName (origin badge) — keep them in sync.
+    setSessions((prev) =>
+      prev.map((s) => (s.projectId === projectId ? { ...s, projectName: project.name } : s)),
+    );
+    setActiveSession((prev) =>
+      prev && prev.projectId === projectId ? { ...prev, projectName: project.name } : prev,
+    );
+    return project;
+  }, []);
+
   const updateSession = useCallback(
     async (
       sessionId: string,
@@ -1035,6 +1063,12 @@ export function useStudioSessions(onToast: NotifyFn) {
     async (sessionId: string) => {
       await api.deleteSession(sessionId);
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      if (activityRef.current[sessionId] !== undefined) {
+        const next = { ...activityRef.current };
+        delete next[sessionId];
+        activityRef.current = next;
+        setActivityMap(next);
+      }
       setRunningMap((prev) => {
         if (!prev[sessionId]) return prev;
         const next = { ...prev };
@@ -1443,6 +1477,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     loadingSession,
     runningMap,
     unreadMap,
+    activityMap,
     concurrency,
     wsConnected,
     drafts,
@@ -1457,6 +1492,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     createProjectChat,
     addProject,
     removeProject,
+    renameProject,
     updateSession,
     deleteSession,
     compactSession,
