@@ -1454,11 +1454,6 @@ const ChatComposer = memo(function ChatComposer({
                       -{activeModelMeta.nightDiscountPercent}%
                     </span>
                   )}
-                  <ChevronDown
-                    className={`w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-500 shrink-0 transition-transform duration-150 ${
-                      openMenu === "model" ? "rotate-180 text-zinc-300" : ""
-                    }`}
-                  />
                 </Button>
 
                 {openMenu === "model" && (
@@ -1546,11 +1541,6 @@ const ChatComposer = memo(function ChatComposer({
                 >
                   <ActiveModeIcon className={`w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0 ${activeModeMeta.tone}`} />
                   <span className="hidden sm:inline">{activeModeMeta.label}</span>
-                  <ChevronDown
-                    className={`w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-500 shrink-0 transition-transform duration-150 ${
-                      openMenu === "mode" ? "rotate-180 text-zinc-300" : ""
-                    }`}
-                  />
                 </Button>
 
                 {openMenu === "mode" && (
