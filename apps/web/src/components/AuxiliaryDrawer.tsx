@@ -28,7 +28,7 @@ interface AuxiliaryDrawerProps {
   workDir: string;
   width: number;
   visible?: boolean;
-  requestedFile: { path: string; nonce: number } | null;
+  requestedFile: { path: string; nonce: number; sessionId: string } | null;
   onAttachContext: (ctx: AttachedContext) => void;
   onClose: () => void;
   onToast: NotifyFn;
@@ -216,7 +216,7 @@ export function AuxiliaryDrawer({
               diffOriginal,
             },
           ],
-          activePath: file.path,
+          activePath: normalizeRelPath(file.path),
         }));
       } catch (err) {
         onToast(err instanceof Error ? err.message : "Failed to open file", "error");
@@ -225,11 +225,21 @@ export function AuxiliaryDrawer({
     [tabs, updateWorkDirCache, onToast, normalizeRelPath],
   );
 
-  // Open file requested by clicking a tool call in ChatCanvas
+  // Open file requested by clicking a tool call in ChatCanvas. Each nonce is
+  // handled exactly once: `handleOpenFile` changes identity whenever a tab is
+  // added, which used to re-run this effect and keep reopening a stale path —
+  // after switching projects that stale relative path resolved inside the NEW
+  // workDir and produced an endless ENOENT toast loop.
+  const handleOpenFileRef = useRef(handleOpenFile);
+  handleOpenFileRef.current = handleOpenFile;
+  const handledRequestRef = useRef(0);
   useEffect(() => {
     if (!requestedFile) return;
-    void handleOpenFile(requestedFile.path);
-  }, [requestedFile, handleOpenFile]);
+    if (requestedFile.sessionId !== sessionIdRef.current) return;
+    if (requestedFile.nonce === handledRequestRef.current) return;
+    handledRequestRef.current = requestedFile.nonce;
+    void handleOpenFileRef.current(requestedFile.path);
+  }, [requestedFile?.nonce, requestedFile?.sessionId]);
 
   const handleSaveTab = useCallback(
     async (relPath: string, force = false) => {

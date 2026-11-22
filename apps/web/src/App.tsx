@@ -63,7 +63,11 @@ export function App() {
   const [drawerMounted, setDrawerMounted] = useState(false);
   const [drawerVisible, setDrawerVisible] = useState(false);
   const [drawerOpenVisual, setDrawerOpenVisual] = useState(false);
-  const [requestedFile, setRequestedFile] = useState<{ path: string; nonce: number } | null>(null);
+  const [requestedFile, setRequestedFile] = useState<{
+    path: string;
+    nonce: number;
+    sessionId: string;
+  } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("global");
   const [settingsInitialProjectId, setSettingsInitialProjectId] = useState<string | null>(null);
@@ -182,13 +186,25 @@ export function App() {
     });
   }, []);
 
-  const openFileInDrawer = useCallback((relPath: string) => {
-    setShowDrawer(true);
-    if (window.innerWidth < 1360) {
-      setSidebarCollapsed(true);
-    }
-    setRequestedFile({ path: relPath, nonce: Date.now() });
-  }, []);
+  const openFileInDrawer = useCallback(
+    (relPath: string) => {
+      setShowDrawer(true);
+      if (window.innerWidth < 1360) {
+        setSidebarCollapsed(true);
+      }
+      const ownerId = studio.activeSession?.id;
+      if (!ownerId) return;
+      setRequestedFile({ path: relPath, nonce: Date.now(), sessionId: ownerId });
+    },
+    [studio.activeSession?.id],
+  );
+
+  // A pending "open this file" request belongs to one session only; drop it when
+  // the user switches project/session so it can never be replayed against a
+  // different workDir.
+  useEffect(() => {
+    setRequestedFile(null);
+  }, [studio.activeSession?.id]);
 
   const handleResizeLeft = useCallback(
     (deltaX: number) => {
