@@ -450,7 +450,8 @@ export function useStudioSessions(onToast: NotifyFn) {
         setWsConnected(true);
         setClientTelemetryContext({ wsConnected: true });
         if (wasReconnect) {
-          onToast("Đã kết nối lại với Token Studio server.", "success");
+          // Reconnects are routine (idle proxy timeouts, mobile network blips):
+          // resync silently instead of toasting "connected" every time.
           void refreshLists();
           if (activeSessionIdRef.current && activeSessionIdRef.current !== DRAFT_SESSION_ID) {
             void loadSessionDetail(activeSessionIdRef.current);
@@ -468,7 +469,7 @@ export function useStudioSessions(onToast: NotifyFn) {
           summary: `Agent WS disconnected (code=${ev.code}, clean=${ev.wasClean}${ev.reason ? `, ${ev.reason}` : ""})`,
           data: { code: ev.code, reason: ev.reason || undefined, wasClean: ev.wasClean, attempt },
         });
-        // Only nag the user if we are still down ~3s later: short blips (idle
+        // Only nag the user if we are still down ~8s later: short blips (idle
         // timeouts, proxy hiccups) heal by themselves and should stay silent.
         if (hadConnected && disconnectToastTimer === null) {
           disconnectToastTimer = window.setTimeout(() => {
@@ -478,7 +479,7 @@ export function useStudioSessions(onToast: NotifyFn) {
             if (document.visibilityState === "visible") {
               onToast("Mất kết nối WebSocket, đang tự động kết nối lại...", "warning");
             }
-          }, 3000);
+          }, 8000);
         }
         const delay = Math.min(8000, 600 * Math.pow(1.6, attempt));
         attempt += 1;

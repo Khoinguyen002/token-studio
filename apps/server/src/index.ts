@@ -1444,6 +1444,27 @@ server.on("upgrade", (req, socket, head) => {
     if (pathname === "/ws/agent") {
       const clientId = `ws-${crypto.randomUUID().slice(0, 8)}`;
       let closed = false;
+      // Keepalive: proxies (nginx default proxy_read_timeout 60s, Cloudflare)
+      // drop idle upgraded connections, which the browser reports as code=1006
+      // and the UI used to surface as repeated "reconnected" toasts while the
+      // user was just typing. Ping every 25s and drop peers that stop answering.
+      let alive = true;
+      const pingTimer = setInterval(() => {
+        if (ws.readyState !== ws.OPEN) return;
+        if (!alive) {
+          ws.terminate();
+          return;
+        }
+        alive = false;
+        try {
+          ws.ping();
+        } catch {
+          /* socket already closing */
+        }
+      }, 25_000);
+      ws.on("pong", () => {
+        alive = true;
+      });
       loggerBus.debug("ws", "ws.agent.connect", `Agent WS connected (${clientId})`, {
         traceId: clientId,
       });
@@ -1470,6 +1491,7 @@ server.on("upgrade", (req, socket, head) => {
       const cleanup = (kind: "close" | "error", detail?: { code?: number; reason?: string; error?: string }) => {
         if (closed) return;
         closed = true;
+        clearInterval(pingTimer);
         unsubscribe();
         const abnormal =
           kind === "error" ||

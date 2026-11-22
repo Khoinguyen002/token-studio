@@ -409,12 +409,9 @@ export function StudioSidebar({
   };
 
   const handleCopySessionId = async (id: string) => {
+    // Copy succeeds silently — a toast for every copy is pure noise.
     const ok = await copyTextToClipboard(id);
-    if (ok) {
-      onToast?.(`Đã copy ID: ${id}`, "success");
-    } else {
-      onToast?.("Không thể copy ID đoạn chat.", "error");
-    }
+    if (!ok) onToast?.("Không thể copy ID đoạn chat.", "error");
   };
 
   const renderSessionRow = (

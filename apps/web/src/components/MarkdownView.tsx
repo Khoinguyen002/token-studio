@@ -197,7 +197,7 @@ type ParsedTextBlock =
   | { kind: "hr" }
   | { kind: "table"; headers: string[]; rows: string[][] }
   | { kind: "heading"; level: number; text: string }
-  | { kind: "list"; ordered: boolean; items: string[] }
+  | { kind: "list"; ordered: boolean; start?: number; items: string[] }
   | { kind: "quote"; text: string }
   | { kind: "para"; text: string };
 
@@ -206,6 +206,7 @@ function parseTextBlocks(text: string): ParsedTextBlock[] {
   const blocks: ParsedTextBlock[] = [];
   let listItems: string[] = [];
   let listOrdered = false;
+  let listStart = 1;
   let paraLines: string[] = [];
 
   const flushPara = () => {
@@ -216,7 +217,12 @@ function parseTextBlocks(text: string): ParsedTextBlock[] {
 
   const flushList = () => {
     if (listItems.length === 0) return;
-    blocks.push({ kind: "list", ordered: listOrdered, items: listItems });
+    blocks.push({
+      kind: "list",
+      ordered: listOrdered,
+      start: listOrdered ? listStart : undefined,
+      items: listItems,
+    });
     listItems = [];
   };
 
@@ -262,18 +268,28 @@ function parseTextBlocks(text: string): ParsedTextBlock[] {
       continue;
     }
 
-    const olMatch = /^\s*\d+\.\s+(.+)$/.exec(line);
+    const olMatch = /^\s*(\d+)\.\s+(.+)$/.exec(line);
     if (olMatch) {
       flushPara();
       if (listItems.length > 0 && !listOrdered) flushList();
+      if (listItems.length === 0) listStart = Number(olMatch[1]);
       listOrdered = true;
-      listItems.push(olMatch[1]!);
+      listItems.push(olMatch[2]!);
       continue;
     }
 
     if (line.trim() === "") {
       flushPara();
-      flushList();
+      // CommonMark keeps a list together across blank lines ("loose list").
+      // Only close it when the next non-blank line is not another item of the
+      // same kind — otherwise every item became its own <ol> and all rendered
+      // as "1.".
+      if (listItems.length > 0) {
+        const next = lines.slice(i + 1).find((l) => l.trim() !== "");
+        const nextIsUl = next ? /^\s*[-*]\s+/.test(next) : false;
+        const nextIsOl = next ? /^\s*\d+\.\s+/.test(next) : false;
+        if (listOrdered ? !nextIsOl : !nextIsUl) flushList();
+      }
       continue;
     }
 
@@ -368,6 +384,7 @@ function renderTextBlocks(
       return (
         <Tag
           key={key}
+          start={block.ordered && block.start && block.start > 1 ? block.start : undefined}
           className={`my-1.5 pl-5 space-y-1 ${block.ordered ? "list-decimal" : "list-disc"} marker:text-zinc-500`}
         >
           {block.items.map((item, idx) => (

@@ -55,7 +55,7 @@ const VARIANT_STYLES: Record<
 };
 
 /** Drag distance (px, any direction) that commits a swipe-dismiss. */
-const SWIPE_THRESHOLD = 72;
+const SWIPE_THRESHOLD = 42;
 /** How far the exit animation continues along the swipe direction. */
 const EXIT_DISTANCE = 90;
 /** Collapsed stack: vertical peek offset + scale step per card behind the front. */
@@ -88,7 +88,8 @@ function ToastCard({
     startY: number;
     pointerId: number;
     active: boolean;
-  }>({ startX: 0, startY: 0, pointerId: -1, active: false });
+    startedAt: number;
+  }>({ startX: 0, startY: 0, pointerId: -1, active: false, startedAt: 0 });
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -152,6 +153,7 @@ function ToastCard({
       startY: e.clientY,
       pointerId: e.pointerId,
       active: true,
+      startedAt: Date.now(),
     };
     e.currentTarget.setPointerCapture(e.pointerId);
     hoveredRef.current = true;
@@ -170,9 +172,11 @@ function ToastCard({
     if (!dragRef.current.active || e.pointerId !== dragRef.current.pointerId) return;
     const dx = e.clientX - dragRef.current.startX;
     const dy = e.clientY - dragRef.current.startY;
+    const gestureMs = Date.now() - dragRef.current.startedAt;
     dragRef.current.active = false;
     const dist = Math.hypot(dx, dy);
-    if (dist > SWIPE_THRESHOLD) {
+    // Dismiss on distance, or on a quick flick (short but fast gesture).
+    if (dist > SWIPE_THRESHOLD || (dist > 20 && gestureMs < 220)) {
       // Continue the exit animation along the swipe direction.
       const k = EXIT_DISTANCE / dist;
       setExitVec({ x: dx * k, y: dy * k });
@@ -197,28 +201,39 @@ function ToastCard({
 
   return (
     <div
-      role={toast.variant === "error" ? "alert" : "status"}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
+      className="relative pointer-events-auto"
       style={
         {
           touchAction: "none",
           transform: dragging ? `translate(${drag.x}px, ${drag.y}px)` : undefined,
           opacity: dragging ? Math.max(0.25, 1 - dragDist / 240) : undefined,
           transition: dragging ? "none" : "transform 200ms ease-out, opacity 200ms ease-out",
-          ...(exitVec
-            ? { "--toast-exit-x": `${exitVec.x}px`, "--toast-exit-y": `${exitVec.y}px` }
-            : null),
         } as React.CSSProperties
       }
-      className={`group relative overflow-hidden pointer-events-auto rounded-2xl bg-[#16161c]/95 backdrop-blur-xl border border-white/[0.095] ring-1 ring-inset ring-white/[0.04] shadow-[0_20px_50px_-12px_rgba(0,0,0,0.82),0_4px_16px_rgba(0,0,0,0.45)] ${
-        dragging ? "select-none cursor-grabbing" : "cursor-grab"
-      } ${toast.closing ? "agy-toast-out" : "agy-toast-in"}`}
     >
+      {/* The enter/exit animation lives on the inner card: CSS animations with
+          fill:forwards override inline transforms, which is why the dragged card
+          used to ignore the finger. The drag transform sits on the wrapper. */}
+      <div
+        role={toast.variant === "error" ? "alert" : "status"}
+        style={
+          exitVec
+            ? ({
+                "--toast-exit-x": `${exitVec.x}px`,
+                "--toast-exit-y": `${exitVec.y}px`,
+              } as React.CSSProperties)
+            : undefined
+        }
+        className={`group relative overflow-hidden rounded-2xl bg-[#16161c]/95 backdrop-blur-xl border border-white/[0.095] ring-1 ring-inset ring-white/[0.04] shadow-[0_20px_50px_-12px_rgba(0,0,0,0.82),0_4px_16px_rgba(0,0,0,0.45)] ${
+          dragging ? "select-none cursor-grabbing" : "cursor-grab"
+        } ${toast.closing ? "agy-toast-out" : "agy-toast-in"}`}
+      >
       {/* Subtle ambient corner tint */}
       <div
         aria-hidden="true"
@@ -255,6 +270,7 @@ function ToastCard({
           />
         </div>
       )}
+      </div>
     </div>
   );
 }
