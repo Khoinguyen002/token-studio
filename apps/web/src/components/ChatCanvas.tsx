@@ -2123,6 +2123,7 @@ export function ChatCanvas({
                   title="Context & Compact"
                   aria-label="Context and compact menu"
                   aria-expanded={headerMenuOpen}
+                  style={{ paddingLeft: 8, paddingRight: 8 }}
                   className={cn(
                     TOOLBAR_BTN,
                     "relative px-2 md:px-2",
@@ -2288,6 +2289,7 @@ export function ChatCanvas({
               size="md"
               disabled={isDraftSession}
               onClick={onToggleDrawer}
+              style={{ paddingLeft: 8, paddingRight: 8 }}
               title={
                 isDraftSession
                   ? "Gửi tin nhắn đầu tiên để tạo phiên và mở Workspace"
