@@ -21,14 +21,19 @@ export type ButtonSize =
 
 /**
  * Core button. One pill radius + one size scale for the whole app:
- * mobile first (smaller touch targets) and scaled up from `md` upward.
+ * touch-first on mobile (bigger targets), compact from `md` upward.
  *
  *  size      mobile      >= md
- *  sm        28px        32px
- *  md        32px        36px
- *  lg        36px        40px
- *  icon-sm   28x28       32x32
- *  icon-md   32x32       36x36
+ *  sm        34px        32px
+ *  md        38px        36px
+ *  lg        42px        40px
+ *  icon-2xs  28x28       24x24
+ *  icon-xs   26x26       20x20
+ *  icon-sm   34x34       32x32
+ *  icon-md   38x38       36x36
+ *
+ * Mobile targets are deliberately LARGER than desktop: fingers need
+ * ~34px+ to avoid mis-taps (hover-revealed desktop icons stay compact).
  */
 const BASE =
   "inline-flex items-center rounded-full font-medium whitespace-nowrap select-none " +
@@ -52,13 +57,13 @@ const VARIANTS: Record<ButtonVariant, string> = {
 // Pixel-based so the scale never shifts with the root font-size
 // (index.css keeps 1rem = 14.5px on mobile, 16px from md up).
 const SIZES: Record<ButtonSize, string> = {
-  sm: "h-[28px] px-[10px] gap-[4px] text-[11.5px] md:h-[32px] md:px-[12px] md:text-[12px]",
-  md: "h-[32px] px-[12px] gap-[6px] text-[12.5px] md:h-[36px] md:px-[14px] md:text-[13px]",
-  lg: "h-[36px] px-[16px] gap-[6px] text-[13px] md:h-[40px] md:text-[13.5px]",
-  "icon-2xs": "h-[24px] w-[24px]",
-  "icon-xs": "h-[20px] w-[20px]",
-  "icon-sm": "h-[28px] w-[28px] md:h-[32px] md:w-[32px]",
-  "icon-md": "h-[32px] w-[32px] md:h-[36px] md:w-[36px]",
+  sm: "h-[34px] px-[12px] gap-[4px] text-[12px] md:h-[32px] md:px-[12px] md:text-[12px]",
+  md: "h-[38px] px-[14px] gap-[6px] text-[13px] md:h-[36px] md:px-[14px] md:text-[13px]",
+  lg: "h-[42px] px-[16px] gap-[6px] text-[13.5px] md:h-[40px] md:text-[13.5px]",
+  "icon-2xs": "h-[28px] w-[28px] md:h-[24px] md:w-[24px]",
+  "icon-xs": "h-[26px] w-[26px] md:h-[20px] md:w-[20px]",
+  "icon-sm": "h-[34px] w-[34px] md:h-[32px] md:w-[32px]",
+  "icon-md": "h-[38px] w-[38px] md:h-[36px] md:w-[36px]",
   /**
    * No size classes — caller supplies height/padding/text size.
    * For composite rows (rich menu items, tree rows, micro chips, tabs with

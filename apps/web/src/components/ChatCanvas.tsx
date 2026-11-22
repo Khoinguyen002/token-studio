@@ -1269,27 +1269,62 @@ const ChatComposer = memo(function ChatComposer({
                 ),
               )}
 
-              {attachedContext.map((ctx, idx) => (
-                <span
-                  key={`${ctx.path}-${idx}`}
-                  className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.11] text-amber-200/90"
-                >
-                  <Paperclip className="w-3 h-3 text-zinc-400" />
-                  <span>
-                    {ctx.path}
-                    {ctx.startLine ? `:${ctx.startLine}-${ctx.endLine}` : ""}
-                  </span>
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    onClick={() => onRemoveContext(idx)}
-                    aria-label={`Remove ${ctx.path}`}
-                    className="-mr-1 text-zinc-400 hover:text-white"
+              {attachedContext.map((ctx, idx) => {
+                const isImageUpload =
+                  ctx.kind === "upload" &&
+                  Boolean(ctx.mimeType?.startsWith("image/")) &&
+                  Boolean(ctx.previewUrl);
+                if (isImageUpload) {
+                  // Image uploads restored into the composer (e.g. after a revert)
+                  // must render as thumbnails like fresh pending uploads, not as a
+                  // text chip showing the server path.
+                  return (
+                    <div
+                      key={`${ctx.path}-${idx}`}
+                      title={`${ctx.name ?? "attachment"}${ctx.size ? ` (${formatBytes(ctx.size)})` : ""}`}
+                      className="relative group w-14 h-14 shrink-0"
+                    >
+                      <div className="w-full h-full rounded-lg overflow-hidden border border-white/10 bg-agy-code">
+                        <img
+                          src={buildApiAssetUrl(ctx.previewUrl!)}
+                          alt={ctx.name ?? "attachment"}
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                      <Button
+                        variant="bare"
+                        size="icon-xs"
+                        onClick={() => onRemoveContext(idx)}
+                        aria-label={`Remove ${ctx.name ?? ctx.path}`}
+                        className="absolute -top-1.5 -right-1.5 bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                      >
+                        <X className="w-2.5 h-2.5" strokeWidth={2.5} />
+                      </Button>
+                    </div>
+                  );
+                }
+                return (
+                  <span
+                    key={`${ctx.path}-${idx}`}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.11] text-amber-200/90"
                   >
-                    <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                  </Button>
-                </span>
-              ))}
+                    <Paperclip className="w-3 h-3 text-zinc-400" />
+                    <span>
+                      {ctx.path}
+                      {ctx.startLine ? `:${ctx.startLine}-${ctx.endLine}` : ""}
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      onClick={() => onRemoveContext(idx)}
+                      aria-label={`Remove ${ctx.path}`}
+                      className="-mr-1 text-zinc-400 hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                    </Button>
+                  </span>
+                );
+              })}
             </div>
           )}
 

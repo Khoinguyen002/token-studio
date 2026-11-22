@@ -547,10 +547,15 @@ export function StudioSidebar({
             });
           }}
           className={cn(
+            // Never gate the kebab on pointer-events: on touch devices at >= md
+            // (tablets, phones in landscape, "desktop site") there is no hover, so
+            // `md:pointer-events-none` made it untappable and the tap fell through
+            // to the row, opening the session instead of the menu. Opacity alone
+            // is enough to hide it on pointer devices: hovering the row reveals it.
             "absolute right-1.5 top-1/2 -translate-y-1/2",
             isMenuOpen
-              ? "opacity-100 pointer-events-auto text-zinc-100"
-              : "opacity-90 md:opacity-0 pointer-events-auto md:pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto text-zinc-400 hover:text-zinc-100",
+              ? "opacity-100 text-zinc-100"
+              : "opacity-90 text-zinc-400 hover:text-zinc-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100",
           )}
         >
           <MoreVertical className="w-3.5 h-3.5" />
