@@ -2075,7 +2075,7 @@ export function ChatCanvas({
                 <OverflowTooltip
                   text={headerProjectName ?? "Project"}
                   ariaLabel={`Project: ${headerProjectName ?? "Project"}`}
-                  className="shrink-0 max-w-[26%] sm:max-w-36 text-[13px] md:text-[13.5px] text-zinc-400 hover:text-zinc-200"
+                  className="shrink-0 max-w-[24%] sm:max-w-32 text-[13px] md:text-[13.5px] text-zinc-400 hover:text-zinc-200"
                 />
                 <span className="text-zinc-600 select-none shrink-0">/</span>
               </>

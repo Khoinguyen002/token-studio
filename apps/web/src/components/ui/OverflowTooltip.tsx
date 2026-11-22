@@ -62,7 +62,7 @@ export function OverflowTooltip({ text, className, ariaLabel }: OverflowTooltipP
           });
         }}
         aria-label={ariaLabel ?? text}
-        className={cn("block min-w-0 max-w-full truncate text-left", className)}
+        className={cn("block min-w-0 truncate text-left", className)}
       >
         {text}
       </button>
