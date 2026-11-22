@@ -62,6 +62,7 @@ import { useSmoothStream } from "../hooks/useSmoothStream";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../hooks/useStudioSessions";
 import { api, buildApiAssetUrl } from "../lib/api";
 import { MarkdownView } from "./MarkdownView";
+import { OverflowTooltip } from "./ui/OverflowTooltip";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
 import { cn } from "../lib/cn";
@@ -1435,12 +1436,10 @@ const ChatComposer = memo(function ChatComposer({
                   aria-expanded={openMenu === "model"}
                   onClick={() => setOpenMenu((m) => (m === "model" ? null : "model"))}
                   className={cn(
-                    // Keyboard focus already tints the button; keep the same
-                    // look while the model popover is open so the trigger never
-                    // loses its "active" state.
-                    "max-w-full gap-1.5 font-medium sm:px-2.5 focus-visible:bg-white/[0.09]",
-                    openMenu === "model" &&
-                      "bg-white/[0.09] text-zinc-100 ring-2 ring-agy-accent/40",
+                    // Default state already carries the focus tint; opening the
+                    // picker adds the accent ring on top.
+                    "max-w-full gap-1.5 font-medium sm:px-2.5 bg-white/[0.09] text-zinc-200 hover:bg-white/[0.12] hover:text-zinc-100",
+                    openMenu === "model" && "text-zinc-100 ring-2 ring-agy-accent/40",
                   )}
                 >
                   <span className="truncate">{activeModelLabel}</span>
@@ -2073,12 +2072,11 @@ export function ChatCanvas({
 
             {headerKind === "project" && (
               <>
-                <span
-                  title={session.workDir}
-                  className="text-[13.5px] md:text-[14px] text-zinc-400 shrink-0 truncate max-w-[34%] sm:max-w-48"
-                >
-                  {headerProjectName ?? "Project"}
-                </span>
+                <OverflowTooltip
+                  text={headerProjectName ?? "Project"}
+                  ariaLabel={`Project: ${headerProjectName ?? "Project"}`}
+                  className="shrink-0 max-w-[26%] sm:max-w-36 text-[13px] md:text-[13.5px] text-zinc-400 hover:text-zinc-200"
+                />
                 <span className="text-zinc-600 select-none shrink-0">/</span>
               </>
             )}
@@ -2096,19 +2094,11 @@ export function ChatCanvas({
                 className="flex-1 min-w-0 max-w-md bg-agy-surface border border-amber-200/40 rounded-lg px-2.5 py-1.5 sm:py-0.5 text-base sm:text-[14px] md:text-[15px] font-medium text-zinc-100 focus:outline-none"
               />
             ) : (
-              <Button
-                variant="bare"
-                size="auto"
-                align="start"
-                onClick={() => {
-                  setTitleDraft(headerTitle);
-                  setEditingTitle(true);
-                }}
-                title="Click to rename session"
-                className="min-w-0 truncate min-h-10 sm:min-h-0 py-1.5 sm:py-0.5 text-[14px] md:text-[15px] font-semibold text-zinc-100 hover:text-white"
-              >
-                {headerTitle}
-              </Button>
+              <OverflowTooltip
+                text={headerTitle}
+                ariaLabel={`Session title: ${headerTitle}`}
+                className="flex-1 min-h-10 sm:min-h-0 py-1.5 sm:py-0.5 text-[14px] md:text-[15px] font-semibold text-zinc-100 hover:text-white"
+              />
             )}
 
             {projectRecord?.gitBranch && (
@@ -2143,6 +2133,25 @@ export function ChatCanvas({
 
                 {headerMenuOpen && (
                   <div className="agy-pop-in absolute right-0 top-full mt-1.5 w-64 max-w-[calc(100vw-1.5rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
+                    <Button
+                      variant="bare"
+                      size="auto"
+                      fullWidth
+                      align="start"
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        setTitleDraft(headerTitle);
+                        setEditingTitle(true);
+                      }}
+                      className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                    >
+                      <SquarePen className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-zinc-400" />
+                      <div className="flex-1 min-w-0 whitespace-normal">
+                        <div className="text-xs font-medium leading-tight">Rename title</div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">Đổi tên hiển thị của phiên</div>
+                      </div>
+                    </Button>
+
                     <Button
                       variant="bare"
                       size="auto"
