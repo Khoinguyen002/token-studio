@@ -247,7 +247,12 @@ export class CodexAdapter implements AgentEngine {
       args.push("--dangerously-bypass-approvals-and-sandbox");
     }
     for (const img of imageAttachments) {
-      args.push("-i", img.path);
+      // Must use the `--image=<path>` form: in `codex exec` the `-i/--image`
+      // option is variadic (`<FILE>...`), so passing it as two argv tokens
+      // would swallow the positional prompt that follows and the CLI ends up
+      // reading an empty stdin ("No prompt provided via stdin"). The attached
+      // form binds exactly one value and works for both exec and exec resume.
+      args.push(`--image=${img.path}`);
     }
 
     if (input.externalSessionId) {
