@@ -1,6 +1,7 @@
 import { AlertCircle, AlertTriangle, Check, Info, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "./ui/Button";
+import { guardClickAfterDismiss } from "../lib/click-guard";
 
 export type ToastVariant = "info" | "success" | "warning" | "error";
 
@@ -303,6 +304,7 @@ export function ToastViewport({ toasts, onDismiss }: ToastViewportProps) {
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (target && containerRef.current?.contains(target)) return;
+      guardClickAfterDismiss();
       setExpanded(false);
     };
     window.addEventListener("pointerdown", onPointerDown, true);

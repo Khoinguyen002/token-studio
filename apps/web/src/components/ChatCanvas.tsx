@@ -63,6 +63,7 @@ import { DRAFT_SESSION_ID, type PendingUploadFile } from "../hooks/useStudioSess
 import { api, buildApiAssetUrl } from "../lib/api";
 import { MarkdownView } from "./MarkdownView";
 import { OverflowTooltip } from "./ui/OverflowTooltip";
+import { guardClickAfterDismiss } from "../lib/click-guard";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
 import { cn } from "../lib/cn";
@@ -912,6 +913,7 @@ const ChatComposer = memo(function ChatComposer({
               ? attachMenuRef.current
               : modeMenuRef.current;
       if (target && (!activeContainer || !activeContainer.contains(target))) {
+        guardClickAfterDismiss();
         setOpenMenu(null);
       }
     };
@@ -1796,6 +1798,7 @@ export function ChatCanvas({
     if (!headerMenuOpen) return;
     const onPointerDown = (e: PointerEvent) => {
       if (headerMenuRef.current && !headerMenuRef.current.contains(e.target as Node)) {
+        guardClickAfterDismiss();
         setHeaderMenuOpen(false);
       }
     };

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "../../lib/cn";
+import { guardClickAfterDismiss } from "../../lib/click-guard";
 
 interface OverflowTooltipProps {
   text: string;
@@ -24,6 +25,7 @@ export function OverflowTooltip({ text, className, ariaLabel }: OverflowTooltipP
     if (!pos) return;
     const onDown = (e: PointerEvent) => {
       if (ref.current?.contains(e.target as Node)) return;
+      guardClickAfterDismiss();
       setPos(null);
     };
     const onKey = (e: KeyboardEvent) => {

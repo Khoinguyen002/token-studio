@@ -28,6 +28,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { createPortal } from "react-dom";
 import { cn } from "../lib/cn";
 import { Button, TOOLBAR_BTN } from "./ui/Button";
+import { guardClickAfterDismiss } from "../lib/click-guard";
 import type { UnreadStatus } from "../hooks/useStudioSessions";
 import type { HealthResponse } from "../lib/api";
 import type { NotifyFn } from "./ToastViewport";
@@ -294,6 +295,7 @@ export function StudioSidebar({
       if (menuRef.current?.contains(target) || openMenu.triggerEl.contains(target)) {
         return;
       }
+      guardClickAfterDismiss();
       setOpenMenu(null);
     };
     const onKeyDown = (e: KeyboardEvent) => {
