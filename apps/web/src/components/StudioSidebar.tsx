@@ -555,7 +555,7 @@ export function StudioSidebar({
             "absolute right-1.5 top-1/2 -translate-y-1/2",
             isMenuOpen
               ? "opacity-100 text-zinc-100"
-              : "opacity-90 text-zinc-400 hover:text-zinc-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100",
+              : "opacity-90 text-zinc-400 hover:text-zinc-100 md:[@media(hover:hover)]:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100",
           )}
         >
           <MoreVertical className="w-3.5 h-3.5" />
