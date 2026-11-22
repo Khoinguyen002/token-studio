@@ -125,7 +125,6 @@ interface ChatCanvasProps {
   onNotify: NotifyFn;
 }
 
-const WRITE_MODES = new Set<PermissionMode>(["acceptEdits", "dontAsk", "bypassPermissions"]);
 
 function formatCompactTokens(tokens: number): string {
   if (tokens >= 1_000_000) {
@@ -781,7 +780,6 @@ interface ChatComposerProps {
   isRunning: boolean;
   isSubmitting: boolean;
   isCompacting: boolean;
-  sameWorkDirWriteConflict: boolean;
   draft: string;
   attachedContext: AttachedContext[];
   pendingFiles: PendingUploadFile[];
@@ -849,7 +847,6 @@ const ChatComposer = memo(function ChatComposer({
   isRunning,
   isSubmitting,
   isCompacting,
-  sameWorkDirWriteConflict,
   draft,
   attachedContext = [],
   pendingFiles = [],
@@ -937,7 +934,6 @@ const ChatComposer = memo(function ChatComposer({
   const activeModelMeta = models.find((m) => m.id === model);
   const activeModelLabel = activeModelMeta?.label ?? model;
 
-  const showWorkDirConflict = sameWorkDirWriteConflict && WRITE_MODES.has(permissionMode);
 
   useEffect(() => {
     if (selectedAdapter && !selectedAdapter.available && selectedAdapter.reason) {
@@ -1362,12 +1358,6 @@ const ChatComposer = memo(function ChatComposer({
             }
             className="block w-full resize-none bg-transparent px-3 pt-3.5 pb-3 sm:px-4 sm:pt-3.5 sm:pb-1.5 text-[14px] md:text-[15px] text-zinc-100 placeholder:text-zinc-500 outline-none focus:outline-none leading-snug sm:leading-relaxed min-h-[34px] sm:min-h-[44px] max-h-[120px] md:max-h-[200px] overflow-y-auto"
           />
-
-          {showWorkDirConflict && (
-            <div className="px-3.5 sm:px-4 pb-0.5 text-[10.5px] leading-snug text-amber-300/85">
-              Phiên khác đang ghi cùng workDir — cân nhắc chuyển sang Read-only để tránh xung đột.
-            </div>
-          )}
 
           <div className="relative px-1.5 sm:px-2.5 pb-1.5 sm:pb-2.5 pt-1.5 sm:pt-1 flex items-center justify-between gap-1.5 sm:gap-2">
             <div className="flex-1 min-w-0 flex items-center gap-1">
@@ -1975,13 +1965,6 @@ export function ChatCanvas({
     ? projects.find((p) => p.id === session.projectId)
     : undefined;
 
-  const sameWorkDirWriteConflict = Object.values(runningMap).some(
-    (rt) =>
-      rt.sessionId !== session.id &&
-      rt.workDir === session.workDir &&
-      WRITE_MODES.has(rt.permissionMode),
-  );
-
   const modelContextWindow =
     models.find((m) => m.id === session.model)?.contextWindow ??
     getModelContextWindow(session.model);
@@ -2384,7 +2367,6 @@ export function ChatCanvas({
         isRunning={isRunning}
         isSubmitting={isSubmitting}
         isCompacting={isCompacting}
-        sameWorkDirWriteConflict={sameWorkDirWriteConflict}
         draft={draft}
         attachedContext={attachedContext}
         pendingFiles={pendingFiles}
