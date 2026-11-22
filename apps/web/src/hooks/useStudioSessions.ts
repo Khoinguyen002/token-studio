@@ -1565,7 +1565,19 @@ export function useStudioSessions(onToast: NotifyFn) {
       const { task } = await api.killTask(taskId);
       setTasksBySession((prev) => {
         const list = prev[sessionId] ?? [];
-        const next = [task, ...list.filter((t) => t.id !== task.id)];
+        const next = [task, ...list.filter((t) => t.id !== task.id)].sort((a, b) => {
+          const ar = a.status === "running" ? 0 : 1;
+          const br = b.status === "running" ? 0 : 1;
+          if (ar !== br) return ar - br;
+          return b.startedAt - a.startedAt;
+        });
+        const runningCount = next.filter((t) => t.status === "running").length;
+        setSessions((ss) =>
+          ss.map((s) => (s.id === sessionId ? { ...s, runningTaskCount: runningCount } : s)),
+        );
+        setActiveSession((act) =>
+          act && act.id === sessionId ? { ...act, runningTaskCount: runningCount } : act,
+        );
         return { ...prev, [sessionId]: next };
       });
     },
@@ -1580,7 +1592,19 @@ export function useStudioSessions(onToast: NotifyFn) {
     const { schedule } = await api.cancelSchedule(jobId);
     setSchedulesBySession((prev) => {
       const list = prev[sessionId] ?? [];
-      const next = [schedule, ...list.filter((j) => j.id !== schedule.id)];
+      const next = [schedule, ...list.filter((j) => j.id !== schedule.id)].sort((a, b) => {
+        const aa = a.status === "active" ? 0 : 1;
+        const ba = b.status === "active" ? 0 : 1;
+        if (aa !== ba) return aa - ba;
+        return b.createdAt - a.createdAt;
+      });
+      const activeCount = next.filter((j) => j.status === "active").length;
+      setSessions((ss) =>
+        ss.map((s) => (s.id === sessionId ? { ...s, activeScheduleCount: activeCount } : s)),
+      );
+      setActiveSession((act) =>
+        act && act.id === sessionId ? { ...act, activeScheduleCount: activeCount } : act,
+      );
       return { ...prev, [sessionId]: next };
     });
   }, []);

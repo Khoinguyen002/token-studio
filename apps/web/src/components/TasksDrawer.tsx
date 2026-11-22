@@ -104,6 +104,9 @@ export function TasksDrawer({
   const nextOffsetRef = useRef<number>(0);
   const logPreRef = useRef<HTMLPreElement | null>(null);
   const stickBottomRef = useRef(true);
+  const loadedTaskIdRef = useRef<string | null>(null);
+  const fetchingLogRef = useRef(false);
+  const prevStatusRef = useRef<{ id: string; status: BackgroundTaskSummary["status"] } | null>(null);
 
   const selectedTask = useMemo(
     () => tasks.find((t) => t.id === selectedTaskId) ?? null,
@@ -120,9 +123,11 @@ export function TasksDrawer({
 
   const loadInitialLog = useCallback(
     async (taskId: string) => {
+      loadedTaskIdRef.current = null;
       setLogLoading(true);
       try {
         const res = await api.readTaskLog(taskId, { tailBytes: 16384 });
+        loadedTaskIdRef.current = taskId;
         setLogText(res.output);
         nextOffsetRef.current = res.nextOffset;
         stickBottomRef.current = true;
@@ -135,8 +140,41 @@ export function TasksDrawer({
     [onToast],
   );
 
+  const fetchIncrementalLog = useCallback(
+    async (taskId: string) => {
+      if (fetchingLogRef.current) return;
+      if (loadedTaskIdRef.current !== taskId) {
+        await loadInitialLog(taskId);
+        return;
+      }
+      fetchingLogRef.current = true;
+      try {
+        const res = await api.readTaskLog(taskId, {
+          fromOffset: nextOffsetRef.current,
+          tailBytes: 16384,
+        });
+        if (loadedTaskIdRef.current !== taskId) return;
+        if (res.output) {
+          setLogText((prev) => {
+            const combined = prev + res.output;
+            return combined.length > MAX_BROWSER_LOG_CHARS
+              ? combined.slice(-MAX_BROWSER_LOG_CHARS)
+              : combined;
+          });
+        }
+        nextOffsetRef.current = res.nextOffset;
+      } catch {
+        // ignore transient poll error
+      } finally {
+        fetchingLogRef.current = false;
+      }
+    },
+    [loadInitialLog],
+  );
+
   useEffect(() => {
     if (!open || !selectedTaskId) {
+      loadedTaskIdRef.current = null;
       setLogText("");
       nextOffsetRef.current = 0;
       return;
@@ -144,28 +182,27 @@ export function TasksDrawer({
     void loadInitialLog(selectedTaskId);
   }, [open, selectedTaskId, loadInitialLog]);
 
-  // Incremental poll while selected task is running
+  // Incremental poll while running + final catch-up when transitioning out of running
   useEffect(() => {
-    if (!open || !selectedTask || selectedTask.status !== "running") return;
-    const id = selectedTask.id;
-    const timer = window.setInterval(() => {
-      void api
-        .readTaskLog(id, { fromOffset: nextOffsetRef.current, tailBytes: 16384 })
-        .then((res) => {
-          if (res.output) {
-            setLogText((prev) => {
-              const combined = prev + res.output;
-              return combined.length > MAX_BROWSER_LOG_CHARS
-                ? combined.slice(-MAX_BROWSER_LOG_CHARS)
-                : combined;
-            });
-          }
-          nextOffsetRef.current = res.nextOffset;
-        })
-        .catch(() => {});
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [open, selectedTask]);
+    if (!open || !selectedTaskId || !selectedTask) {
+      prevStatusRef.current = null;
+      return;
+    }
+    const prev = prevStatusRef.current;
+    prevStatusRef.current = { id: selectedTaskId, status: selectedTask.status };
+
+    if (selectedTask.status === "running") {
+      const id = selectedTaskId;
+      const timer = window.setInterval(() => {
+        void fetchIncrementalLog(id);
+      }, 1500);
+      return () => window.clearInterval(timer);
+    }
+
+    if (prev && prev.id === selectedTaskId && prev.status === "running") {
+      void fetchIncrementalLog(selectedTaskId);
+    }
+  }, [open, selectedTaskId, selectedTask?.status, fetchIncrementalLog]);
 
   // Auto-scroll log output when sticking to bottom
   useEffect(() => {
@@ -189,6 +226,10 @@ export function TasksDrawer({
     try {
       await onSendInput(selectedTask.id, raw);
       if (clearBox) setStdinValue("");
+      const targetId = selectedTask.id;
+      window.setTimeout(() => {
+        void fetchIncrementalLog(targetId);
+      }, 250);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to send input", "error");
     } finally {
@@ -292,24 +333,19 @@ export function TasksDrawer({
                   return (
                     <div
                       key={t.id}
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => setSelectedTaskId(t.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          setSelectedTaskId(t.id);
-                        }
-                      }}
                       className={cn(
-                        "rounded-xl border p-2.5 cursor-pointer transition-colors space-y-1.5",
+                        "rounded-xl border p-2.5 transition-colors space-y-1.5",
                         isSelected
                           ? "bg-white/[0.07] border-amber-400/40"
                           : "bg-agy-canvas/70 border-white/[0.07] hover:bg-white/[0.04]",
                       )}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedTaskId(t.id)}
+                          className="flex-1 flex items-center gap-1.5 min-w-0 text-left cursor-pointer"
+                        >
                           <span
                             className={cn(
                               "text-[10px] font-mono px-1.5 py-px rounded border uppercase",
@@ -324,14 +360,13 @@ export function TasksDrawer({
                           <span className="text-[11px] font-mono text-zinc-500 truncate">
                             {t.id}
                           </span>
-                        </div>
+                        </button>
                         {t.status === "running" && (
                           <Button
                             variant="bare"
                             size="auto"
                             disabled={busyActionId === `kill:${t.id}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
+                            onClick={() => {
                               setBusyActionId(`kill:${t.id}`);
                               void onKillTask(t.id)
                                 .catch((err) =>
@@ -342,7 +377,7 @@ export function TasksDrawer({
                                 )
                                 .finally(() => setBusyActionId(null));
                             }}
-                            className="px-2 py-0.5 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-rose-200 text-[11px] gap-1"
+                            className="shrink-0 px-2 py-0.5 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-rose-200 text-[11px] gap-1"
                             title="Kill task"
                           >
                             <Square className="w-2.5 h-2.5" />
@@ -350,23 +385,29 @@ export function TasksDrawer({
                           </Button>
                         )}
                       </div>
-                      <div className="text-xs font-medium text-zinc-100 truncate">
-                        {t.summary}
-                      </div>
-                      <div className="text-[11px] font-mono text-zinc-400 truncate">
-                        $ {t.command}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono text-zinc-500">
-                        {t.pid ? <span>PID {t.pid}</span> : null}
-                        {t.exitCode !== undefined && t.exitCode !== null ? (
-                          <span>exit {t.exitCode}</span>
-                        ) : null}
-                        <span>{formatDurationMs(t.startedAt, t.finishedAt)}</span>
-                        <span>{formatBytes(t.logBytes)}</span>
-                        {t.patternMatched ? (
-                          <span className="text-emerald-300">pattern matched</span>
-                        ) : null}
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedTaskId(t.id)}
+                        className="w-full text-left space-y-1 cursor-pointer"
+                      >
+                        <div className="text-xs font-medium text-zinc-100 truncate">
+                          {t.summary}
+                        </div>
+                        <div className="text-[11px] font-mono text-zinc-400 truncate">
+                          $ {t.command}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono text-zinc-500">
+                          {t.pid ? <span>PID {t.pid}</span> : null}
+                          {t.exitCode !== undefined && t.exitCode !== null ? (
+                            <span>exit {t.exitCode}</span>
+                          ) : null}
+                          <span>{formatDurationMs(t.startedAt, t.finishedAt)}</span>
+                          <span>{formatBytes(t.logBytes)}</span>
+                          {t.patternMatched ? (
+                            <span className="text-emerald-300">pattern matched</span>
+                          ) : null}
+                        </div>
+                      </button>
                     </div>
                   );
                 })}
