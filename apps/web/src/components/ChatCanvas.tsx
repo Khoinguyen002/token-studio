@@ -1847,7 +1847,7 @@ export function ChatCanvas({
       return (
         <main className="flex-1 min-w-0 h-full flex flex-col bg-agy-canvas">
           <header className="shrink-0 border-b border-white/[0.06] bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]">
-            <div className="h-12 px-2.5 sm:px-4 flex items-center justify-between gap-2 sm:gap-3 animate-pulse">
+            <div className="h-11 px-2.5 sm:px-4 flex items-center justify-between gap-2 sm:gap-3 animate-pulse">
               <div className="flex items-center gap-2 min-w-0">
                 {onOpenMobileSidebar && (
                   <Button
@@ -1860,10 +1860,13 @@ export function ChatCanvas({
                     <PanelLeft className="w-4.5 h-4.5" />
                   </Button>
                 )}
-                <div className="h-4 w-24 rounded bg-white/[0.07]" />
-                <div className="h-4 w-32 sm:w-48 rounded bg-white/[0.09]" />
+                <div className="h-4 flex-1 max-w-md rounded bg-white/[0.09]" />
               </div>
-              <div className="h-8 w-9 sm:w-24 rounded-lg bg-white/[0.06]" />
+              <div className="h-8 w-20 sm:w-28 rounded-lg bg-white/[0.06]" />
+            </div>
+            <div className="h-7 px-2.5 sm:px-4 pb-1 flex items-center justify-between gap-2 animate-pulse">
+              <div className="h-3 w-28 rounded bg-white/[0.06]" />
+              <div className="h-3 w-24 rounded bg-white/[0.05]" />
             </div>
           </header>
 
@@ -2027,13 +2030,18 @@ export function ChatCanvas({
     isSwitching && activeSessionSummary ? activeSessionSummary.projectName : session.projectName;
   const headerTitle =
     isSwitching && activeSessionSummary ? activeSessionSummary.title : session.title;
+  const headerModelLabel = models.find((m) => m.id === session.model)?.label ?? session.model;
+  const headerModeId = session.permissionMode === "dontAsk" ? "acceptEdits" : session.permissionMode;
+  const headerModeMeta = SANDBOX_MODES.find((m) => m.id === headerModeId) ?? SANDBOX_MODES[1]!;
+  const HeaderModeIcon = headerModeMeta.icon;
   const showChatSkeleton = isSwitching || (loading && session.turns.length === 0);
 
   return (
     <main className="flex-1 min-w-0 h-full flex flex-col bg-agy-canvas">
       {/* Minimal Frosted Header */}
       <header className="shrink-0 border-b border-white/[0.06] bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]">
-        <div className="h-12 px-2.5 sm:px-4 flex items-center justify-between gap-2 sm:gap-3">
+        {/* Row 1: identity + primary actions */}
+        <div className="h-11 px-2.5 sm:px-4 flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex-1 min-w-0 flex items-center gap-1.5 sm:gap-2 overflow-hidden">
             {onOpenMobileSidebar && (
               <Button
@@ -2048,17 +2056,6 @@ export function ChatCanvas({
                   <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
                 )}
               </Button>
-            )}
-
-            {headerKind === "project" && (
-              <>
-                <OverflowTooltip
-                  text={headerProjectName ?? "Project"}
-                  ariaLabel={`Project: ${headerProjectName ?? "Project"}`}
-                  className="shrink-0 max-w-[24%] sm:max-w-32 text-[13px] md:text-[13.5px] text-zinc-400 hover:text-zinc-200"
-                />
-                <span className="text-zinc-600 select-none shrink-0">/</span>
-              </>
             )}
 
             {editingTitle ? (
@@ -2081,12 +2078,6 @@ export function ChatCanvas({
               />
             )}
 
-            {projectRecord?.gitBranch && (
-              <span className="hidden xl:inline-flex items-center gap-1 text-[11.5px] font-mono text-zinc-500 shrink-0 ml-1">
-                <GitBranch className="w-3 h-3 text-zinc-500" />
-                {projectRecord.gitBranch}
-              </span>
-            )}
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
@@ -2282,6 +2273,43 @@ export function ChatCanvas({
               <PanelRight className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
               <span className="hidden sm:inline">Workspace</span>
             </Button>
+          </div>
+        </div>
+
+        {/* Row 2: metadata strip (breadcrumb + model + mode) */}
+        <div className="h-7 px-2.5 sm:px-4 pb-1 flex items-center gap-1.5 text-[11px] md:text-[11.5px] text-zinc-500 overflow-hidden">
+          <div className="flex items-center gap-1.5 min-w-0 max-w-[55%] shrink-0">
+            {headerKind === "project" && (
+              <>
+                <OverflowTooltip
+                  text={headerProjectName ?? "Project"}
+                  ariaLabel={`Project: ${headerProjectName ?? "Project"}`}
+                  className="min-w-0 max-w-[36vw] sm:max-w-40 truncate text-zinc-400 hover:text-zinc-200"
+                />
+                <span className="text-zinc-600 select-none shrink-0">/</span>
+              </>
+            )}
+            {projectRecord?.gitBranch && (
+              <span className="inline-flex items-center gap-1 font-mono text-zinc-500 min-w-0">
+                <GitBranch className="w-3 h-3 shrink-0" />
+                <span className="truncate">{projectRecord.gitBranch}</span>
+              </span>
+            )}
+          </div>
+          <div className="ml-auto flex items-center gap-2.5 min-w-0 shrink-0">
+            <span
+              className="font-mono text-zinc-500 truncate max-w-[38vw] sm:max-w-52"
+              title={session.model}
+            >
+              {headerModelLabel}
+            </span>
+            <span
+              className="inline-flex items-center gap-1 shrink-0"
+              title={`Permission mode: ${headerModeMeta.label}`}
+            >
+              <HeaderModeIcon className={cn("w-3 h-3 shrink-0", headerModeMeta.tone)} />
+              <span className="hidden xs:inline">{headerModeMeta.label}</span>
+            </span>
           </div>
         </div>
       </header>
