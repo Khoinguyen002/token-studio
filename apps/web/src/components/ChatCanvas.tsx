@@ -2125,7 +2125,7 @@ export function ChatCanvas({
                   aria-expanded={headerMenuOpen}
                   className={cn(
                     TOOLBAR_BTN,
-                    "relative px-2",
+                    "relative px-2 md:px-2",
                     headerMenuOpen && "border-white/[0.14] bg-white/[0.09] text-zinc-100",
                     isColdResumeRisk && "border-amber-400/35 text-amber-200",
                   )}
@@ -2295,7 +2295,7 @@ export function ChatCanvas({
               }
               className={cn(
                 TOOLBAR_BTN,
-                "gap-1.5 transition-colors px-2",
+                "gap-1.5 transition-colors px-2 md:px-2",
                 showDrawer &&
                   !isDraftSession &&
                   "border-amber-400/35 bg-amber-500/15 text-amber-200 hover:bg-amber-500/20 hover:text-amber-100",
