@@ -1,0 +1,539 @@
+import type {
+  BackgroundTaskSummary,
+  ScheduledJobSummary,
+  WakeupPausedState,
+} from "@studio/protocol";
+import {
+  Activity,
+  AlertTriangle,
+  Clock,
+  CornerDownLeft,
+  Play,
+  RefreshCw,
+  Square,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api } from "../lib/api";
+import { cn } from "../lib/cn";
+import { ModalShell } from "./ModalShell";
+import type { NotifyFn } from "./ToastViewport";
+import { Button } from "./ui/Button";
+
+interface TasksDrawerProps {
+  open: boolean;
+  sessionId: string | null;
+  tasks: BackgroundTaskSummary[];
+  schedules: ScheduledJobSummary[];
+  wakeupPaused: WakeupPausedState | null;
+  onClose: () => void;
+  onRefresh: () => Promise<void>;
+  onKillTask: (taskId: string) => Promise<void>;
+  onSendInput: (taskId: string, input: string) => Promise<void>;
+  onCancelSchedule: (jobId: string) => Promise<void>;
+  onResumeWakeups: () => Promise<void>;
+  onToast: NotifyFn;
+}
+
+const MAX_BROWSER_LOG_CHARS = 128_000;
+
+function formatDurationMs(startedAt: number, finishedAt?: number | null): string {
+  const end = finishedAt ?? Date.now();
+  const sec = Math.max(0, Math.round((end - startedAt) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (min < 60) return `${min}m ${rem}s`;
+  const hr = Math.floor(min / 60);
+  return `${hr}h ${min % 60}m`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function taskStatusBadge(status: BackgroundTaskSummary["status"]): string {
+  switch (status) {
+    case "running":
+      return "bg-emerald-500/15 text-emerald-300 border-emerald-400/30";
+    case "completed":
+      return "bg-zinc-500/15 text-zinc-300 border-white/10";
+    case "failed":
+      return "bg-rose-500/15 text-rose-300 border-rose-400/30";
+    case "killed":
+    case "orphaned":
+      return "bg-amber-500/15 text-amber-300 border-amber-400/30";
+  }
+}
+
+function scheduleStatusBadge(status: ScheduledJobSummary["status"]): string {
+  switch (status) {
+    case "active":
+      return "bg-sky-500/15 text-sky-300 border-sky-400/30";
+    case "fired":
+    case "completed":
+      return "bg-zinc-500/15 text-zinc-300 border-white/10";
+    case "cancelled":
+      return "bg-amber-500/15 text-amber-300 border-amber-400/30";
+  }
+}
+
+export function TasksDrawer({
+  open,
+  sessionId,
+  tasks,
+  schedules,
+  wakeupPaused,
+  onClose,
+  onRefresh,
+  onKillTask,
+  onSendInput,
+  onCancelSchedule,
+  onResumeWakeups,
+  onToast,
+}: TasksDrawerProps) {
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [logText, setLogText] = useState("");
+  const [logLoading, setLogLoading] = useState(false);
+  const [stdinValue, setStdinValue] = useState("");
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const nextOffsetRef = useRef<number>(0);
+  const logPreRef = useRef<HTMLPreElement | null>(null);
+  const stickBottomRef = useRef(true);
+
+  const selectedTask = useMemo(
+    () => tasks.find((t) => t.id === selectedTaskId) ?? null,
+    [tasks, selectedTaskId],
+  );
+
+  // Auto-select first task when drawer opens or session changes
+  useEffect(() => {
+    if (!open) return;
+    if (selectedTaskId && tasks.some((t) => t.id === selectedTaskId)) return;
+    const first = tasks.find((t) => t.status === "running") ?? tasks[0] ?? null;
+    setSelectedTaskId(first?.id ?? null);
+  }, [open, sessionId, tasks, selectedTaskId]);
+
+  const loadInitialLog = useCallback(
+    async (taskId: string) => {
+      setLogLoading(true);
+      try {
+        const res = await api.readTaskLog(taskId, { tailBytes: 16384 });
+        setLogText(res.output);
+        nextOffsetRef.current = res.nextOffset;
+        stickBottomRef.current = true;
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Failed to load task log", "error");
+      } finally {
+        setLogLoading(false);
+      }
+    },
+    [onToast],
+  );
+
+  useEffect(() => {
+    if (!open || !selectedTaskId) {
+      setLogText("");
+      nextOffsetRef.current = 0;
+      return;
+    }
+    void loadInitialLog(selectedTaskId);
+  }, [open, selectedTaskId, loadInitialLog]);
+
+  // Incremental poll while selected task is running
+  useEffect(() => {
+    if (!open || !selectedTask || selectedTask.status !== "running") return;
+    const id = selectedTask.id;
+    const timer = window.setInterval(() => {
+      void api
+        .readTaskLog(id, { fromOffset: nextOffsetRef.current, tailBytes: 16384 })
+        .then((res) => {
+          if (res.output) {
+            setLogText((prev) => {
+              const combined = prev + res.output;
+              return combined.length > MAX_BROWSER_LOG_CHARS
+                ? combined.slice(-MAX_BROWSER_LOG_CHARS)
+                : combined;
+            });
+          }
+          nextOffsetRef.current = res.nextOffset;
+        })
+        .catch(() => {});
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [open, selectedTask]);
+
+  // Auto-scroll log output when sticking to bottom
+  useEffect(() => {
+    const el = logPreRef.current;
+    if (!el || !stickBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [logText]);
+
+  const runningCount = useMemo(
+    () => tasks.filter((t) => t.status === "running").length,
+    [tasks],
+  );
+  const activeSchedCount = useMemo(
+    () => schedules.filter((j) => j.status === "active").length,
+    [schedules],
+  );
+
+  const handleSend = async (raw: string, clearBox: boolean) => {
+    if (!selectedTask || !raw) return;
+    setBusyActionId(`input:${selectedTask.id}`);
+    try {
+      await onSendInput(selectedTask.id, raw);
+      if (clearBox) setStdinValue("");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to send input", "error");
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  return (
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      ariaLabel="Background Tasks and Schedules"
+      panelClassName="bg-agy-surface border border-white/[0.1] rounded-2xl shadow-[0_24px_80px_rgba(0,0,0,0.6)] w-full max-w-4xl h-[84vh] max-h-[780px] flex flex-col overflow-hidden"
+    >
+      {/* Header */}
+      <div className="shrink-0 px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Activity className="w-4 h-4 text-emerald-400 shrink-0" />
+          <h2 className="text-sm font-semibold text-zinc-100 truncate">
+            Background Tasks &amp; Schedules
+          </h2>
+          <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-white/[0.06] text-zinc-300 border border-white/[0.08]">
+            {runningCount} running · {activeSchedCount} scheduled
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              void onRefresh();
+              if (selectedTaskId) void loadInitialLog(selectedTaskId);
+            }}
+            title="Refresh"
+            className="gap-1.5 text-xs text-zinc-300"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Refresh</span>
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            onClick={onClose}
+            aria-label="Close"
+            className="text-zinc-400 hover:text-zinc-100"
+          >
+            <X className="w-4 h-4" />
+          </Button>
+        </div>
+      </div>
+
+      {/* Paused wakeup warning banner */}
+      {wakeupPaused && (
+        <div className="shrink-0 px-4 py-2.5 bg-amber-500/10 border-b border-amber-400/25 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs text-amber-200 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span className="truncate">
+              {wakeupPaused.reason} ({wakeupPaused.pendingCount} pending event
+              {wakeupPaused.pendingCount === 1 ? "" : "s"})
+            </span>
+          </div>
+          <Button
+            variant="bare"
+            size="sm"
+            onClick={() => {
+              setBusyActionId("resume-wakeup");
+              void onResumeWakeups()
+                .catch((err) =>
+                  onToast(err instanceof Error ? err.message : "Failed to resume", "error"),
+                )
+                .finally(() => setBusyActionId(null));
+            }}
+            disabled={busyActionId === "resume-wakeup"}
+            className="gap-1.5 px-2.5 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/40 text-amber-100 text-xs font-medium"
+          >
+            <Play className="w-3 h-3" />
+            Resume auto-wakeup
+          </Button>
+        </div>
+      )}
+
+      {/* Body: Left lists + Right live log */}
+      <div className="flex-1 min-h-0 flex flex-col md:flex-row">
+        {/* Lists column */}
+        <div className="md:w-[44%] shrink-0 border-b md:border-b-0 md:border-r border-white/[0.08] overflow-y-auto p-3 space-y-4 max-h-[42%] md:max-h-none">
+          {/* Tasks Section */}
+          <section className="space-y-2">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                Tasks ({tasks.length})
+              </span>
+            </div>
+            {tasks.length === 0 ? (
+              <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-4 text-center text-xs text-zinc-500">
+                No background tasks in this session yet.
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {tasks.map((t) => {
+                  const isSelected = t.id === selectedTaskId;
+                  return (
+                    <div
+                      key={t.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedTaskId(t.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedTaskId(t.id);
+                        }
+                      }}
+                      className={cn(
+                        "rounded-xl border p-2.5 cursor-pointer transition-colors space-y-1.5",
+                        isSelected
+                          ? "bg-white/[0.07] border-amber-400/40"
+                          : "bg-agy-canvas/70 border-white/[0.07] hover:bg-white/[0.04]",
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={cn(
+                              "text-[10px] font-mono px-1.5 py-px rounded border uppercase",
+                              taskStatusBadge(t.status),
+                            )}
+                          >
+                            {t.status}
+                          </span>
+                          <span className="text-[10px] font-mono px-1.5 py-px rounded bg-white/[0.05] text-zinc-400">
+                            {t.tty ? "PTY" : t.kind === "daemon" ? "Daemon" : "Cmd"}
+                          </span>
+                          <span className="text-[11px] font-mono text-zinc-500 truncate">
+                            {t.id}
+                          </span>
+                        </div>
+                        {t.status === "running" && (
+                          <Button
+                            variant="bare"
+                            size="auto"
+                            disabled={busyActionId === `kill:${t.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setBusyActionId(`kill:${t.id}`);
+                              void onKillTask(t.id)
+                                .catch((err) =>
+                                  onToast(
+                                    err instanceof Error ? err.message : "Failed to kill task",
+                                    "error",
+                                  ),
+                                )
+                                .finally(() => setBusyActionId(null));
+                            }}
+                            className="px-2 py-0.5 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-rose-200 text-[11px] gap-1"
+                            title="Kill task"
+                          >
+                            <Square className="w-2.5 h-2.5" />
+                            Kill
+                          </Button>
+                        )}
+                      </div>
+                      <div className="text-xs font-medium text-zinc-100 truncate">
+                        {t.summary}
+                      </div>
+                      <div className="text-[11px] font-mono text-zinc-400 truncate">
+                        $ {t.command}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono text-zinc-500">
+                        {t.pid ? <span>PID {t.pid}</span> : null}
+                        {t.exitCode !== undefined && t.exitCode !== null ? (
+                          <span>exit {t.exitCode}</span>
+                        ) : null}
+                        <span>{formatDurationMs(t.startedAt, t.finishedAt)}</span>
+                        <span>{formatBytes(t.logBytes)}</span>
+                        {t.patternMatched ? (
+                          <span className="text-emerald-300">pattern matched</span>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Schedules Section */}
+          <section className="space-y-2">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                Schedules ({schedules.length})
+              </span>
+            </div>
+            {schedules.length === 0 ? (
+              <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-3 text-center text-xs text-zinc-500">
+                No timers or cron jobs in this session.
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {schedules.map((j) => (
+                  <div
+                    key={j.id}
+                    className="rounded-xl border border-white/[0.07] bg-agy-canvas/70 p-2.5 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={cn(
+                            "text-[10px] font-mono px-1.5 py-px rounded border uppercase",
+                            scheduleStatusBadge(j.status),
+                          )}
+                        >
+                          {j.status}
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-px rounded bg-white/[0.05] text-zinc-400">
+                          <Clock className="w-2.5 h-2.5" />
+                          {j.kind}
+                        </span>
+                        <span className="text-[11px] font-mono text-zinc-500 truncate">
+                          {j.id}
+                        </span>
+                      </div>
+                      {j.status === "active" && (
+                        <Button
+                          variant="bare"
+                          size="auto"
+                          disabled={busyActionId === `cancel:${j.id}`}
+                          onClick={() => {
+                            setBusyActionId(`cancel:${j.id}`);
+                            void onCancelSchedule(j.id)
+                              .catch((err) =>
+                                onToast(
+                                  err instanceof Error ? err.message : "Failed to cancel schedule",
+                                  "error",
+                                ),
+                              )
+                              .finally(() => setBusyActionId(null));
+                          }}
+                          className="px-2 py-0.5 rounded-md bg-white/[0.06] hover:bg-rose-500/20 border border-white/[0.08] hover:border-rose-400/30 text-zinc-300 hover:text-rose-200 text-[11px] gap-1"
+                          title="Cancel schedule"
+                        >
+                          <Trash2 className="w-2.5 h-2.5" />
+                          Cancel
+                        </Button>
+                      )}
+                    </div>
+                    <div className="text-xs text-zinc-200 line-clamp-2">{j.prompt}</div>
+                    <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono text-zinc-500">
+                      {j.cronExpr ? <span>cron: {j.cronExpr}</span> : null}
+                      {j.fireAt ? (
+                        <span>next: {new Date(j.fireAt).toLocaleTimeString()}</span>
+                      ) : null}
+                      <span>
+                        fired {j.firedCount}
+                        {j.maxIterations ? `/${j.maxIterations}` : "x"}
+                      </span>
+                      {j.kind === "timer" && j.cancelOn !== "never" ? (
+                        <span>cancelOn: {j.cancelOn}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* Log Viewer + Interactive Input Column */}
+        <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-agy-canvas">
+          {!selectedTask ? (
+            <div className="flex-1 flex flex-col items-center justify-center text-zinc-500 text-xs gap-2 p-6">
+              <Terminal className="w-6 h-6 text-zinc-600" />
+              <span>Select a task to inspect its live output and send stdin.</span>
+            </div>
+          ) : (
+            <>
+              <div className="shrink-0 px-3.5 py-2 border-b border-white/[0.07] flex items-center justify-between gap-2 bg-agy-surface/40">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-zinc-100 truncate">
+                    {selectedTask.summary}
+                  </div>
+                  <div className="text-[11px] font-mono text-zinc-500 truncate">
+                    {selectedTask.cwd}
+                  </div>
+                </div>
+                <span className="text-[11px] font-mono text-zinc-400 shrink-0">
+                  {formatBytes(selectedTask.logBytes)}
+                </span>
+              </div>
+
+              <pre
+                ref={logPreRef}
+                onScroll={(e) => {
+                  const el = e.currentTarget;
+                  stickBottomRef.current =
+                    el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+                }}
+                className="flex-1 min-h-0 overflow-auto p-3.5 text-[12px] leading-relaxed font-mono text-zinc-200 whitespace-pre-wrap break-all"
+              >
+                {logLoading && !logText
+                  ? "Loading output..."
+                  : logText || "(no output yet)"}
+              </pre>
+
+              {selectedTask.status === "running" && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!stdinValue) return;
+                    void handleSend(`${stdinValue}\n`, true);
+                  }}
+                  className="shrink-0 p-2.5 border-t border-white/[0.08] bg-agy-surface/60 flex items-center gap-2"
+                >
+                  <input
+                    value={stdinValue}
+                    onChange={(e) => setStdinValue(e.target.value)}
+                    placeholder="Send stdin to running task (Enter adds newline)..."
+                    className="flex-1 min-w-0 rounded-lg bg-agy-canvas border border-white/[0.1] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+                  />
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    disabled={!stdinValue || busyActionId === `input:${selectedTask.id}`}
+                    className="gap-1 text-xs shrink-0"
+                  >
+                    <CornerDownLeft className="w-3 h-3" />
+                    Send
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="bare"
+                    size="sm"
+                    disabled={busyActionId === `input:${selectedTask.id}`}
+                    onClick={() => void handleSend("\x03", false)}
+                    title="Send Ctrl-C (SIGINT)"
+                    className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-rose-200 text-xs font-mono shrink-0"
+                  >
+                    Ctrl-C
+                  </Button>
+                </form>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </ModalShell>
+  );
+}

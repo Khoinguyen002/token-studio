@@ -6,6 +6,7 @@ import {
   type UsageMetrics,
 } from "./events.js";
 import type { AttachedContext } from "./adapter.js";
+import type { TurnTrigger } from "./tasks.js";
 
 export const SessionKindSchema = z.enum(["project", "conversation"]);
 export type SessionKind = z.infer<typeof SessionKindSchema>;
@@ -91,6 +92,7 @@ export interface StoredTurn {
   id: string;
   sessionId: string;
   seq: number;
+  trigger?: TurnTrigger;
   prompt: string;
   attachedContext?: AttachedContext[];
   adapterId: z.infer<typeof AdapterIdSchema>;
@@ -137,6 +139,8 @@ export interface SessionSummary {
   turnCount: number;
   activeStatus?: "queued" | "running";
   activeTurnId?: string;
+  runningTaskCount?: number;
+  activeScheduleCount?: number;
 }
 
 export interface SessionDetail extends SessionSummary {

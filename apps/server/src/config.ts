@@ -41,6 +41,7 @@ const RUNTIME_TOKEN_FILE = path.join(STUDIO_CONFIG_DIR, "runtime.token");
 export const CONVERSATIONS_ROOT = path.join(STUDIO_CONFIG_DIR, "conversations");
 export const ATTACHMENTS_ROOT = path.join(STUDIO_CONFIG_DIR, "attachments");
 export const ARCHIVES_ROOT = path.join(STUDIO_CONFIG_DIR, "archives");
+export const TASKS_ROOT = path.join(STUDIO_CONFIG_DIR, "tasks");
 export const STUDIO_DB_PATH =
   process.env.STUDIO_DB_PATH?.trim() || path.join(STUDIO_CONFIG_DIR, "studio.db");
 export const STUDIO_LOGS_DIR =
@@ -52,6 +53,7 @@ function ensureConfigDir(): void {
   fs.mkdirSync(CONVERSATIONS_ROOT, { recursive: true, mode: 0o700 });
   fs.mkdirSync(ATTACHMENTS_ROOT, { recursive: true, mode: 0o700 });
   fs.mkdirSync(ARCHIVES_ROOT, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(TASKS_ROOT, { recursive: true, mode: 0o700 });
   fs.mkdirSync(STUDIO_LOGS_DIR, { recursive: true, mode: 0o700 });
 }
 

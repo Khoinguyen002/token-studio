@@ -3,6 +3,7 @@ import type {
   AdapterId,
   AdapterStatus,
   AttachedContext,
+  BackgroundTaskSummary,
   BrowseDirResponse,
   CompactSessionResult,
   FileNode,
@@ -16,6 +17,7 @@ import type {
   ProjectRecord,
   QueuedMessage,
   RevertSessionResult,
+  ScheduledJobSummary,
   SessionContextStats,
   SessionDetail,
   SessionKind,
@@ -23,6 +25,7 @@ import type {
   SystemLogEntry,
   TokenPlanModel,
   TurnTraceResponse,
+  WakeupPausedState,
 } from "@studio/protocol";
 
 import { reportClientLog } from "./telemetry";
@@ -453,4 +456,43 @@ export const api = {
     a.remove();
     URL.revokeObjectURL(url);
   },
+
+  // Background Tasks, Schedules & Reactive Wakeups
+  listSessionTasks: (sessionId: string) =>
+    requestJson<{
+      tasks: BackgroundTaskSummary[];
+      schedules: ScheduledJobSummary[];
+      wakeupPaused: WakeupPausedState | null;
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/tasks`),
+  readTaskLog: (taskId: string, opts?: { fromOffset?: number; tailBytes?: number }) => {
+    const qs = new URLSearchParams();
+    if (opts?.fromOffset !== undefined) qs.set("fromOffset", String(opts.fromOffset));
+    if (opts?.tailBytes !== undefined) qs.set("tailBytes", String(opts.tailBytes));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{
+      task: BackgroundTaskSummary;
+      output: string;
+      nextOffset: number;
+      logBytes: number;
+    }>(`/api/tasks/${encodeURIComponent(taskId)}/log${suffix}`);
+  },
+  sendTaskInput: (taskId: string, input: string) =>
+    requestJson<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(taskId)}/input`, {
+      method: "POST",
+      body: JSON.stringify({ input }),
+    }),
+  killTask: (taskId: string) =>
+    requestJson<{ ok: boolean; task: BackgroundTaskSummary }>(
+      `/api/tasks/${encodeURIComponent(taskId)}/kill`,
+      { method: "POST" },
+    ),
+  cancelSchedule: (jobId: string) =>
+    requestJson<{ ok: boolean; schedule: ScheduledJobSummary }>(
+      `/api/schedules/${encodeURIComponent(jobId)}`,
+      { method: "DELETE" },
+    ),
+  resumeWakeups: (sessionId: string) =>
+    requestJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/wakeup/resume`, {
+      method: "POST",
+    }),
 };

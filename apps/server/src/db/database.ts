@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 7;
+const CURRENT_SCHEMA_VERSION = 8;
 
 function ensureSessionCompactionColumns(db: DatabaseSync): void {
   const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
@@ -38,6 +38,69 @@ function ensureQueuedMessagesTable(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_queued_messages_session
       ON queued_messages(session_id, created_at ASC);
+  `);
+}
+
+function ensureTurnTriggerColumns(db: DatabaseSync): void {
+  const turnCols = db.prepare("PRAGMA table_info(turns)").all() as Array<{ name?: string }>;
+  if (!new Set(turnCols.map((c) => String(c.name ?? ""))).has("trigger")) {
+    db.exec("ALTER TABLE turns ADD COLUMN trigger TEXT NOT NULL DEFAULT 'user';");
+  }
+  const qCols = db.prepare("PRAGMA table_info(queued_messages)").all() as Array<{ name?: string }>;
+  if (!new Set(qCols.map((c) => String(c.name ?? ""))).has("trigger")) {
+    db.exec("ALTER TABLE queued_messages ADD COLUMN trigger TEXT NOT NULL DEFAULT 'user';");
+  }
+}
+
+function ensureBackgroundTasksTable(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS background_tasks (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      origin_turn_id TEXT,
+      kind TEXT NOT NULL CHECK(kind IN ('command', 'daemon')),
+      summary TEXT NOT NULL,
+      command TEXT NOT NULL,
+      cwd TEXT NOT NULL,
+      tty INTEGER NOT NULL DEFAULT 0 CHECK(tty IN (0, 1)),
+      pid INTEGER,
+      status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'failed', 'killed', 'orphaned')),
+      exit_code INTEGER,
+      signal TEXT,
+      wake_on_exit INTEGER NOT NULL DEFAULT 1 CHECK(wake_on_exit IN (0, 1)),
+      wake_on_pattern TEXT,
+      pattern_matched INTEGER NOT NULL DEFAULT 0 CHECK(pattern_matched IN (0, 1)),
+      log_path TEXT NOT NULL,
+      log_bytes INTEGER NOT NULL DEFAULT 0,
+      started_at INTEGER NOT NULL,
+      finished_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_background_tasks_session
+      ON background_tasks(session_id, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_background_tasks_status
+      ON background_tasks(status);
+  `);
+}
+
+function ensureScheduledJobsTable(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS scheduled_jobs (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL CHECK(kind IN ('timer', 'cron')),
+      prompt TEXT NOT NULL,
+      cron_expr TEXT,
+      fire_at INTEGER,
+      cancel_on TEXT NOT NULL DEFAULT 'never',
+      is_daemon INTEGER NOT NULL DEFAULT 0 CHECK(is_daemon IN (0, 1)),
+      max_iterations INTEGER,
+      fired_count INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL CHECK(status IN ('active', 'fired', 'cancelled', 'completed')),
+      created_at INTEGER NOT NULL,
+      last_fired_at INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_session
+      ON scheduled_jobs(session_id, status, fire_at ASC);
   `);
 }
 
@@ -193,6 +256,12 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         ensureSessionCompactionColumns(db);
       }
 
+      if (currentVersion < 8) {
+        ensureTurnTriggerColumns(db);
+        ensureBackgroundTasksTable(db);
+        ensureScheduledJobsTable(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -206,6 +275,9 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   }
   ensureSessionCompactionColumns(db);
   ensureQueuedMessagesTable(db);
+  ensureTurnTriggerColumns(db);
+  ensureBackgroundTasksTable(db);
+  ensureScheduledJobsTable(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;
   if (!new Set(projCols.map((c) => String(c.name ?? ""))).has("append_to_global")) {
@@ -214,6 +286,18 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
 
   tightenFilePermissions(dbPath);
   return db;
+}
+
+export function recoverOrphanedBackgroundTasks(db: DatabaseSync): number {
+  const now = Date.now();
+  const stmt = db.prepare(`
+    UPDATE background_tasks
+    SET status = 'orphaned',
+        finished_at = COALESCE(finished_at, ?)
+    WHERE status = 'running'
+  `);
+  const info = stmt.run(now);
+  return Number(info.changes ?? 0);
 }
 
 export function recoverInterruptedTurns(db: DatabaseSync): number {

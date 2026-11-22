@@ -22,6 +22,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   FileCode2,
   FilePenLine,
@@ -121,6 +122,10 @@ interface ChatCanvasProps {
   onRevertTurn?: (sessionId: string, turnId: string) => Promise<boolean>;
   onOpenSessionLogs?: () => void;
   onInspectTurn: (turnId: string) => void;
+  runningTaskCount?: number;
+  activeScheduleCount?: number;
+  wakeupPaused?: boolean;
+  onOpenTasks?: () => void;
   onOpenMobileSidebar?: () => void;
   onNotify: NotifyFn;
 }
@@ -417,6 +422,9 @@ const TurnItem = memo(function TurnItem({
     });
   };
 
+  const [triggerExpanded, setTriggerExpanded] = useState(false);
+  const isSystemTrigger = turn.trigger === "wakeup" || turn.trigger === "schedule";
+
   const uploadedImages = (turn.attachedContext ?? []).filter(
     (c) => c.kind === "upload" && c.mimeType?.startsWith("image/") && c.previewUrl,
   );
@@ -426,8 +434,51 @@ const TurnItem = memo(function TurnItem({
 
   return (
     <div className="space-y-3">
-      {/* User Prompt — AGY Studio quiet elevated neutral bubble */}
-      <div className="group/prompt flex justify-end items-center gap-1.5">
+      {isSystemTrigger ? (
+        <div className="group/prompt rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-2 text-xs text-zinc-400">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setTriggerExpanded((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-left text-zinc-300 hover:text-zinc-100 transition-colors"
+            >
+              {triggerExpanded ? (
+                <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+              )}
+              {turn.trigger === "schedule" ? (
+                <Clock className="w-3.5 h-3.5 text-sky-400" />
+              ) : (
+                <Activity className="w-3.5 h-3.5 text-emerald-400" />
+              )}
+              <span className="font-medium">
+                {turn.trigger === "schedule" ? "Scheduled wakeup" : "Background task wakeup"}
+              </span>
+            </button>
+            {!isLive && onRevertTurn && !turn.id.startsWith("opt-") && (
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                disabled={revertDisabled}
+                onClick={() => onRevertTurn(turn)}
+                title="Revert to here"
+                aria-label="Revert to here"
+                className="shrink-0 text-zinc-600 hover:text-amber-300 transition-opacity opacity-100 sm:opacity-0 sm:group-hover/prompt:opacity-100 disabled:opacity-30"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </Button>
+            )}
+          </div>
+          {triggerExpanded && (
+            <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-black/30 border border-white/[0.06] p-2.5 text-[11px] font-mono text-zinc-300 leading-relaxed">
+              {turn.prompt}
+            </pre>
+          )}
+        </div>
+      ) : (
+        /* User Prompt — AGY Studio quiet elevated neutral bubble */
+        <div className="group/prompt flex justify-end items-center gap-1.5">
         {!isLive && onRevertTurn && !turn.id.startsWith("opt-") && (
           <Button
             variant="ghost"
@@ -501,6 +552,7 @@ const TurnItem = memo(function TurnItem({
           <div className="whitespace-pre-wrap break-words leading-[1.54] tracking-[-0.006em]">{turn.prompt}</div>
         </div>
       </div>
+      )}
 
       {/* Assistant Turn — Interleaved AGY Studio Timeline (Thought -> Commentary -> Tools -> Final Answer) */}
       <div className="group/turn space-y-2">
@@ -1698,6 +1750,10 @@ export function ChatCanvas({
   onRevertTurn,
   onOpenSessionLogs,
   onInspectTurn,
+  runningTaskCount = 0,
+  activeScheduleCount = 0,
+  wakeupPaused = false,
+  onOpenTasks,
   onOpenMobileSidebar,
   onNotify,
 }: ChatCanvasProps) {
@@ -2249,6 +2305,38 @@ export function ChatCanvas({
                   </div>
                 )}
               </div>
+            )}
+
+            {!isDraftSession && onOpenTasks && (
+              <Button
+                variant="bare"
+                size="md"
+                onClick={onOpenTasks}
+                style={{ paddingLeft: 8, paddingRight: 8 }}
+                title="Background Tasks & Schedules"
+                aria-label="Background Tasks and Schedules"
+                className={cn(
+                  TOOLBAR_BTN,
+                  "relative gap-1.5 transition-colors px-2 md:px-2",
+                  wakeupPaused && "border-amber-400/40 text-amber-200",
+                )}
+              >
+                <Activity
+                  className={cn(
+                    "w-4.5 h-4.5 sm:w-3.5 sm:h-3.5",
+                    runningTaskCount > 0 ? "text-emerald-400" : "",
+                  )}
+                />
+                <span className="hidden sm:inline">Tasks</span>
+                {runningTaskCount + activeScheduleCount > 0 && (
+                  <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 leading-none">
+                    {runningTaskCount + activeScheduleCount}
+                  </span>
+                )}
+                {wakeupPaused && (
+                  <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+                )}
+              </Button>
             )}
 
             <Button

@@ -23,6 +23,7 @@ import {
   type StoredTurnBlock,
   type StudioEvent,
   type TurnStatus,
+  type TurnTrigger,
   type UsageMetrics,
 } from "@studio/protocol";
 import { requestSessionTitle } from "./title.js";
@@ -38,11 +39,32 @@ import {
   safeRemoveSessionArchivesDir,
 } from "../workspace/security.js";
 
+import type { TaskMcpServer } from "../tasks/mcp-server.js";
+import type { ScheduleManager } from "../tasks/schedule-manager.js";
+import type { BackgroundTaskManager } from "../tasks/task-manager.js";
+import type { WakeupDispatcher } from "../tasks/wakeup-dispatcher.js";
+
 export interface SessionObservability {
   store: LogStore;
   bus: LoggerBus;
   proxy: LlmProxyManager;
 }
+
+export interface SessionTaskServices {
+  taskManager: BackgroundTaskManager;
+  scheduleManager: ScheduleManager;
+  wakeupDispatcher: WakeupDispatcher;
+  mcpServer: TaskMcpServer;
+}
+
+const BACKGROUND_TASKS_PROMPT_BLOCK = [
+  "[BACKGROUND TASKS & SCHEDULING (studio_tasks MCP)]",
+  "You have MCP tools under `studio_tasks`: `run_background_command`, `manage_task`, and `schedule`.",
+  "- Use your normal shell tool for quick commands (<5s).",
+  "- For long-running commands, builds, or interactive prompts/logins (e.g. `gh auth login`, dev servers, test suites), use `studio_tasks:run_background_command` (`tty: true` for interactive prompts, `isDaemon: true` for servers/watchers).",
+  "- Never run blocking `sleep` loops or background `&` jobs in Bash expecting them to notify you later; start a background task or `studio_tasks:schedule` and finish your turn. You will wake up automatically when it exits, matches `wakeOnPattern`, or a timer/cron fires.",
+  "- Use `studio_tasks:manage_task` to list tasks/schedules, read incremental logs (`fromOffset`), send stdin/Ctrl-C (`\x03`), or kill/cancel.",
+].join("\n");
 
 const DEFAULT_UNTITLED = new Set([
   "New Chat",
@@ -244,6 +266,7 @@ export class AgentSessionManager {
   /** Sessions whose queue auto-drain is paused after a manual Stop. */
   private readonly queuePaused = new Set<string>();
   private shuttingDown = false;
+  private taskServices?: SessionTaskServices;
 
   constructor(
     registry: AdapterRegistry,
@@ -266,6 +289,30 @@ export class AgentSessionManager {
         max: stats.max,
       });
     });
+  }
+
+  setTaskServices(services: SessionTaskServices): void {
+    this.taskServices = services;
+  }
+
+  broadcastEvent(event: StudioEvent): void {
+    this.broadcast(event);
+  }
+
+  isQueuePaused(sessionId: string): boolean {
+    return this.queuePaused.has(sessionId);
+  }
+
+  clearQueuePaused(sessionId: string): void {
+    this.queuePaused.delete(sessionId);
+  }
+
+  hasQueuedMessages(sessionId: string): boolean {
+    return this.repo.listQueuedMessages(sessionId).length > 0;
+  }
+
+  getRuntimeDefaultsSafe(): { apiKey: string; globalSystemPrompt?: string } | undefined {
+    return this.getRuntimeDefaults?.();
   }
 
   subscribe(listener: (event: StudioEvent) => void): () => void {
@@ -420,6 +467,7 @@ export class AgentSessionManager {
         adapterId: next.adapterId,
         model: next.model,
         permissionMode: next.permissionMode,
+        trigger: next.trigger ?? "user",
         apiKey: defaults.apiKey,
         globalSystemPrompt: defaults.globalSystemPrompt,
         attachedContext: next.attachedContext,
@@ -569,6 +617,7 @@ export class AgentSessionManager {
     });
 
     this.repo.deleteTurnsFromSeq(sessionId, target.seq);
+    this.taskServices?.scheduleManager.cancelSessionOneShotTimers(sessionId);
 
     const now = Date.now();
     if (remaining.length > 0) {
@@ -652,11 +701,15 @@ export class AgentSessionManager {
     this.deletingSessions.add(sessionId);
     try {
       await this.abortAndWait(sessionId, 3000);
+      await this.taskServices?.taskManager.killSessionTasks(sessionId);
+      this.taskServices?.scheduleManager.cancelSessionJobs(sessionId);
+      this.taskServices?.wakeupDispatcher.clearSession(sessionId);
       const deleted = this.repo.deleteSession(sessionId);
       if (deleted) {
         this.obs?.store.deleteSessionLogs(sessionId);
         safeRemoveAttachmentsDir(sessionId);
         safeRemoveSessionArchivesDir(sessionId);
+        this.taskServices?.taskManager.removeSessionLogs(sessionId);
         if (session.isScratch) {
           safeRemoveScratchDir(session.workDir, session.id, true);
         }
@@ -713,6 +766,7 @@ export class AgentSessionManager {
   async runTurn(params: {
     sessionId: string;
     clientTurnId?: string;
+    trigger?: TurnTrigger;
     prompt: string;
     adapterId: AdapterId;
     model: string;
@@ -721,8 +775,9 @@ export class AgentSessionManager {
     globalSystemPrompt?: string;
     attachedContext?: AttachedContext[];
   }, opts?: { fromQueue?: boolean }): Promise<void> {
+    const trigger: TurnTrigger = params.trigger ?? "user";
     // An explicit send (user or Send-now) resumes queue auto-drain after a manual Stop.
-    if (!opts?.fromQueue) this.queuePaused.delete(params.sessionId);
+    if (trigger === "user" && !opts?.fromQueue) this.queuePaused.delete(params.sessionId);
     if (this.shuttingDown) {
       this.broadcast({
         type: "error",
@@ -803,6 +858,7 @@ export class AgentSessionManager {
     const storedTurn = this.repo.createTurn({
       id: turnId,
       sessionId: session.id,
+      trigger,
       prompt: params.prompt,
       attachedContext: params.attachedContext,
       adapterId: params.adapterId,
@@ -822,7 +878,7 @@ export class AgentSessionManager {
       DEFAULT_UNTITLED.has(session.title) ||
       session.title.startsWith("Session ") ||
       (truncatedPrompt.length > 0 && session.title === truncatedPrompt);
-    if (storedTurn.seq === 1 && titleIsAuto) {
+    if (trigger === "user" && storedTurn.seq === 1 && titleIsAuto) {
       // Empty prompt + attachments only: keep current title as placeholder; the
       // LLM label can still be generated from the attachments.
       const autoTitle = truncatedPrompt || session.title;
@@ -1045,6 +1101,7 @@ export class AgentSessionManager {
       type: "turn_start",
       sessionId: session.id,
       turnId,
+      trigger,
       clientTurnId: params.clientTurnId,
       seq: storedTurn.seq,
       prompt: params.prompt,
@@ -1208,6 +1265,7 @@ export class AgentSessionManager {
     let nextExternalSessionId = externalSessionId;
     let adapterDiagnostics: AdapterTurnDiagnostics | undefined;
     let usedPendingCompaction = false;
+    let taskMcp: import("@studio/protocol").TaskMcpConfig | undefined;
     const proxyConfig =
       this.obs && params.apiKey
         ? this.obs.proxy.issueTurnProxyConfig({
@@ -1245,13 +1303,32 @@ export class AgentSessionManager {
       const projectSystemPrompt = (project?.systemPrompt ?? "").trim();
       // Per-project mode: append (default) = global first, project override after it;
       // replace = project override only (checked off), empty project override = no prompt at all.
-      const effectiveSystemPrompt =
+      const baseSystemPrompt =
         project?.appendToGlobalPrompt === false
           ? projectSystemPrompt
           : [globalSystemPrompt, projectSystemPrompt].filter(Boolean).join("\n\n");
 
+      taskMcp =
+        params.adapterId === "codex" && this.taskServices?.mcpServer
+          ? this.taskServices.mcpServer.registerTurnToken({
+              sessionId: session.id,
+              turnId,
+              workDir,
+              permissionMode: params.permissionMode,
+            })
+          : undefined;
+
+      const effectiveSystemPrompt = taskMcp
+        ? [baseSystemPrompt, BACKGROUND_TASKS_PROMPT_BLOCK].filter(Boolean).join("\n\n")
+        : baseSystemPrompt;
+
+      const absorbedWakeup =
+        trigger === "user" && this.taskServices?.wakeupDispatcher
+          ? this.taskServices.wakeupDispatcher.notifyUserTurn(session.id)
+          : null;
+
       const compaction = this.repo.getSessionCompactionState(session.id);
-      let adapterPrompt = params.prompt;
+      let adapterPrompt = absorbedWakeup ? `${absorbedWakeup}\n\n${params.prompt}` : params.prompt;
       if (!externalSessionId && compaction?.summary) {
         usedPendingCompaction = true;
         // Revert handovers must not point the agent at the archive of deleted turns.
@@ -1265,7 +1342,7 @@ export class AgentSessionManager {
           archiveHint,
           "",
           "[NEW USER MESSAGE]",
-          params.prompt,
+          adapterPrompt,
         ]
           .filter((part) => part !== undefined)
           .join("\n");
@@ -1285,6 +1362,7 @@ export class AgentSessionManager {
           externalSessionId: adapter.supportsResume ? externalSessionId : undefined,
           attachedContext: params.attachedContext,
           proxyConfig,
+          taskMcp,
         },
         adapterEmit,
         abortController.signal,
@@ -1315,6 +1393,9 @@ export class AgentSessionManager {
       release?.();
       if (proxyConfig && this.obs) {
         this.obs.proxy.releaseTurnProxyConfig(proxyConfig.ephemeralToken);
+      }
+      if (taskMcp && this.taskServices?.mcpServer) {
+        this.taskServices.mcpServer.revokeTurnToken(taskMcp.bearerToken);
       }
       if (rt.flushTimer) {
         clearTimeout(rt.flushTimer);
@@ -1538,6 +1619,7 @@ export class AgentSessionManager {
       });
 
       this.scheduleQueueDrain(session.id);
+      this.taskServices?.wakeupDispatcher.onTurnFinished(session.id);
       resolveDone();
     }
   }

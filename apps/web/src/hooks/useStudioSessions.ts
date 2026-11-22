@@ -3,6 +3,9 @@ import {
   appendTurnToolBlock,
   type ActiveSessionRuntimeSummary,
   type AdapterId,
+  type BackgroundTaskSummary,
+  type ScheduledJobSummary,
+  type WakeupPausedState,
   type AttachedContext,
   type CompactSessionResult,
   type PermissionMode,
@@ -203,6 +206,11 @@ export function useStudioSessions(onToast: NotifyFn) {
   const [submittingSessionId, setSubmittingSessionId] = useState<string | null>(null);
   const [compactingSessionId, setCompactingSessionId] = useState<string | null>(null);
   const [queueBySession, setQueueBySession] = useState<Record<string, QueuedMessage[]>>({});
+  const [tasksBySession, setTasksBySession] = useState<Record<string, BackgroundTaskSummary[]>>({});
+  const [schedulesBySession, setSchedulesBySession] = useState<Record<string, ScheduledJobSummary[]>>({});
+  const [wakeupPausedBySession, setWakeupPausedBySession] = useState<
+    Record<string, WakeupPausedState | null>
+  >({});
 
   const wsRef = useRef<WebSocket | null>(null);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
@@ -357,6 +365,16 @@ export function useStudioSessions(onToast: NotifyFn) {
           .then((r) => {
             if (!ac.signal.aborted) {
               setQueueBySession((prev) => ({ ...prev, [sessionId]: r.items }));
+            }
+          })
+          .catch(() => {});
+        void api
+          .listSessionTasks(sessionId)
+          .then((r) => {
+            if (!ac.signal.aborted) {
+              setTasksBySession((prev) => ({ ...prev, [sessionId]: r.tasks }));
+              setSchedulesBySession((prev) => ({ ...prev, [sessionId]: r.schedules }));
+              setWakeupPausedBySession((prev) => ({ ...prev, [sessionId]: r.wakeupPaused }));
             }
           })
           .catch(() => {});
@@ -544,6 +562,60 @@ export function useStudioSessions(onToast: NotifyFn) {
           return;
         }
 
+        if (event.type === "task_updated") {
+          const sid = event.sessionId;
+          setTasksBySession((prev) => {
+            const list = prev[sid] ?? [];
+            const filtered = list.filter((t) => t.id !== event.task.id);
+            const next = [event.task, ...filtered].sort((a, b) => {
+              const ar = a.status === "running" ? 0 : 1;
+              const br = b.status === "running" ? 0 : 1;
+              if (ar !== br) return ar - br;
+              return b.startedAt - a.startedAt;
+            });
+            const runningCount = next.filter((t) => t.status === "running").length;
+            setSessions((ss) =>
+              ss.map((s) => (s.id === sid ? { ...s, runningTaskCount: runningCount } : s)),
+            );
+            setActiveSession((act) =>
+              act && act.id === sid ? { ...act, runningTaskCount: runningCount } : act,
+            );
+            return { ...prev, [sid]: next };
+          });
+          return;
+        }
+
+        if (event.type === "schedule_updated") {
+          const sid = event.sessionId;
+          setSchedulesBySession((prev) => {
+            const list = prev[sid] ?? [];
+            const filtered = list.filter((j) => j.id !== event.job.id);
+            const next = [event.job, ...filtered].sort((a, b) => {
+              const aa = a.status === "active" ? 0 : 1;
+              const ba = b.status === "active" ? 0 : 1;
+              if (aa !== ba) return aa - ba;
+              return b.createdAt - a.createdAt;
+            });
+            const activeCount = next.filter((j) => j.status === "active").length;
+            setSessions((ss) =>
+              ss.map((s) => (s.id === sid ? { ...s, activeScheduleCount: activeCount } : s)),
+            );
+            setActiveSession((act) =>
+              act && act.id === sid ? { ...act, activeScheduleCount: activeCount } : act,
+            );
+            return { ...prev, [sid]: next };
+          });
+          return;
+        }
+
+        if (event.type === "wakeup_paused") {
+          setWakeupPausedBySession((prev) => ({
+            ...prev,
+            [event.sessionId]: { reason: event.reason, pendingCount: event.pendingCount },
+          }));
+          return;
+        }
+
         if (event.type === "turns_reverted") {
           setSessions((prev) =>
             prev.map((s) =>
@@ -585,6 +657,9 @@ export function useStudioSessions(onToast: NotifyFn) {
 
         // Update global runningMap & sidebar summary for ALL sessions (including background)
         if (event.type === "turn_start") {
+          if (!event.trigger || event.trigger === "user") {
+            setWakeupPausedBySession((prev) => (prev[sid] ? { ...prev, [sid]: null } : prev));
+          }
           setSessions((prev) => {
             const match = prev.find((s) => s.id === sid);
             if (match) {
@@ -724,6 +799,7 @@ export function useStudioSessions(onToast: NotifyFn) {
               id: event.turnId,
               sessionId: sid,
               seq: event.seq ?? prev.turns.length + 1,
+              trigger: event.trigger,
               prompt: event.prompt ?? "",
               adapterId: event.adapterId,
               model: event.model,
@@ -1468,6 +1544,52 @@ export function useStudioSessions(onToast: NotifyFn) {
     }));
   }, []);
 
+  const refreshSessionTasks = useCallback(async (sessionId: string) => {
+    const res = await api.listSessionTasks(sessionId);
+    setTasksBySession((prev) => ({ ...prev, [sessionId]: res.tasks }));
+    setSchedulesBySession((prev) => ({ ...prev, [sessionId]: res.schedules }));
+    setWakeupPausedBySession((prev) => ({ ...prev, [sessionId]: res.wakeupPaused }));
+    const runningCount = res.tasks.filter((t) => t.status === "running").length;
+    const activeCount = res.schedules.filter((j) => j.status === "active").length;
+    setSessions((ss) =>
+      ss.map((s) =>
+        s.id === sessionId
+          ? { ...s, runningTaskCount: runningCount, activeScheduleCount: activeCount }
+          : s,
+      ),
+    );
+  }, []);
+
+  const killBackgroundTask = useCallback(
+    async (sessionId: string, taskId: string) => {
+      const { task } = await api.killTask(taskId);
+      setTasksBySession((prev) => {
+        const list = prev[sessionId] ?? [];
+        const next = [task, ...list.filter((t) => t.id !== task.id)];
+        return { ...prev, [sessionId]: next };
+      });
+    },
+    [],
+  );
+
+  const sendBackgroundTaskInput = useCallback(async (taskId: string, input: string) => {
+    await api.sendTaskInput(taskId, input);
+  }, []);
+
+  const cancelScheduledJob = useCallback(async (sessionId: string, jobId: string) => {
+    const { schedule } = await api.cancelSchedule(jobId);
+    setSchedulesBySession((prev) => {
+      const list = prev[sessionId] ?? [];
+      const next = [schedule, ...list.filter((j) => j.id !== schedule.id)];
+      return { ...prev, [sessionId]: next };
+    });
+  }, []);
+
+  const resumeSessionWakeups = useCallback(async (sessionId: string) => {
+    await api.resumeWakeups(sessionId);
+    setWakeupPausedBySession((prev) => ({ ...prev, [sessionId]: null }));
+  }, []);
+
   return {
     projects,
     sessions,
@@ -1486,7 +1608,15 @@ export function useStudioSessions(onToast: NotifyFn) {
     submittingSessionId,
     compactingSessionId,
     queueBySession,
+    tasksBySession,
+    schedulesBySession,
+    wakeupPausedBySession,
     refreshLists,
+    refreshSessionTasks,
+    killBackgroundTask,
+    sendBackgroundTaskInput,
+    cancelScheduledJob,
+    resumeSessionWakeups,
     selectSession,
     createConversation,
     createProjectChat,

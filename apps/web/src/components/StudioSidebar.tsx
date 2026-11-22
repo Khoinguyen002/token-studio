@@ -583,6 +583,16 @@ export function StudioSidebar({
           )}
         </div>
 
+        {((s.runningTaskCount ?? 0) > 0 || (s.activeScheduleCount ?? 0) > 0) && (
+          <span
+            className="shrink-0 inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-px rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-400/25"
+            title={`${s.runningTaskCount ?? 0} background task(s), ${s.activeScheduleCount ?? 0} schedule(s)`}
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+            {(s.runningTaskCount ?? 0) + (s.activeScheduleCount ?? 0)}
+          </span>
+        )}
+
         {!options.showOriginBadge && !rt && (
           <span
             className={`text-[10.5px] text-zinc-600 shrink-0 tabular-nums transition-opacity duration-150 ${

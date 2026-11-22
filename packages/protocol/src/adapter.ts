@@ -31,6 +31,12 @@ export interface ProxyConfig {
   ephemeralToken: string;
 }
 
+export interface TaskMcpConfig {
+  url: string;
+  bearerToken: string;
+  envVarName: string;
+}
+
 export interface RunTurnInput {
   sessionId: string;
   turnId: string;
@@ -43,6 +49,7 @@ export interface RunTurnInput {
   externalSessionId?: string;
   attachedContext?: AttachedContext[];
   proxyConfig?: ProxyConfig;
+  taskMcp?: TaskMcpConfig;
 }
 
 export interface AdapterTurnDiagnostics {

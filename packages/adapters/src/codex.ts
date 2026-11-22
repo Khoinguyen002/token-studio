@@ -236,6 +236,14 @@ export class CodexAdapter implements AgentEngine {
     args.push("-c", `model_providers.Token_Plan.base_url="${escapedBaseUrl}"`);
     args.push("-c", `sandbox_mode="${sandbox}"`);
     args.push("-c", `approval_policy="never"`);
+    if (input.taskMcp) {
+      const escapedMcpUrl = input.taskMcp.url.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const envVar = input.taskMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
+      args.push(
+        "-c",
+        `mcp_servers.studio_tasks={url="${escapedMcpUrl}",bearer_token_env_var="${envVar}",tools={run_background_command={approval_mode="approve"},manage_task={approval_mode="approve"},schedule={approval_mode="approve"}}}`,
+      );
+    }
     if (input.systemPrompt && input.systemPrompt.trim().length > 0) {
       args.push("-c", `developer_instructions=${JSON.stringify(input.systemPrompt.trim())}`);
     }
@@ -267,6 +275,10 @@ export class CodexAdapter implements AgentEngine {
     delete childEnv.OPENAI_BASE_URL;
     delete childEnv.ANTHROPIC_API_KEY;
     delete childEnv.ANTHROPIC_AUTH_TOKEN;
+    delete childEnv.STUDIO_TASK_MCP_TOKEN;
+    if (input.taskMcp) {
+      childEnv[input.taskMcp.envVarName] = input.taskMcp.bearerToken;
+    }
 
     childEnv.CODEX_HOME = codexHome;
     childEnv.TOKEN_STUDIO_CODEX_KEY = input.proxyConfig

@@ -9,6 +9,7 @@ import { AddProjectModal } from "./components/AddProjectModal";
 import { AuxiliaryDrawer } from "./components/AuxiliaryDrawer";
 import { ChatCanvas } from "./components/ChatCanvas";
 import { LogInspectorModal, type LogInspectorTarget } from "./components/LogInspectorModal";
+import { TasksDrawer } from "./components/TasksDrawer";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import { StudioSidebar } from "./components/StudioSidebar";
@@ -73,6 +74,7 @@ export function App() {
   const [settingsInitialProjectId, setSettingsInitialProjectId] = useState<string | null>(null);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
+  const [tasksOpen, setTasksOpen] = useState(false);
   const [logsTarget, setLogsTarget] = useState<LogInspectorTarget | null>(null);
   const [turnLlmCounts, setTurnLlmCounts] = useState<Record<string, number>>({});
   const [sessionContextStats, setSessionContextStats] = useState<SessionContextStats | null>(null);
@@ -540,6 +542,31 @@ export function App() {
           setLogsTarget({ tab: "trace", turnId });
           setLogsOpen(true);
         }}
+        runningTaskCount={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (studio.tasksBySession[activeSession.id]?.filter((t) => t.status === "running").length ??
+                activeSession.runningTaskCount ??
+                0)
+            : 0
+        }
+        activeScheduleCount={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (studio.schedulesBySession[activeSession.id]?.filter((j) => j.status === "active").length ??
+                activeSession.activeScheduleCount ??
+                0)
+            : 0
+        }
+        wakeupPaused={Boolean(
+          activeSession &&
+            activeSession.id !== DRAFT_SESSION_ID &&
+            studio.wakeupPausedBySession[activeSession.id],
+        )}
+        onOpenTasks={() => {
+          if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+            void studio.refreshSessionTasks(activeSession.id);
+          }
+          setTasksOpen(true);
+        }}
         onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
         onNotify={showToast}
       />
@@ -641,6 +668,51 @@ export function App() {
         activeSessionId={studio.activeSessionId}
         target={logsTarget}
         onClose={() => setLogsOpen(false)}
+        onToast={showToast}
+      />
+
+      <TasksDrawer
+        open={tasksOpen}
+        sessionId={activeSession && activeSession.id !== DRAFT_SESSION_ID ? activeSession.id : null}
+        tasks={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (studio.tasksBySession[activeSession.id] ?? [])
+            : []
+        }
+        schedules={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (studio.schedulesBySession[activeSession.id] ?? [])
+            : []
+        }
+        wakeupPaused={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (studio.wakeupPausedBySession[activeSession.id] ?? null)
+            : null
+        }
+        onClose={() => setTasksOpen(false)}
+        onRefresh={async () => {
+          if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+            await studio.refreshSessionTasks(activeSession.id);
+          }
+        }}
+        onKillTask={async (taskId) => {
+          if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+            await studio.killBackgroundTask(activeSession.id, taskId);
+          }
+        }}
+        onSendInput={async (taskId, input) => {
+          await studio.sendBackgroundTaskInput(taskId, input);
+        }}
+        onCancelSchedule={async (jobId) => {
+          if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+            await studio.cancelScheduledJob(activeSession.id, jobId);
+          }
+        }}
+        onResumeWakeups={async () => {
+          if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+            await studio.resumeSessionWakeups(activeSession.id);
+          }
+        }}
         onToast={showToast}
       />
     </div>

@@ -38,7 +38,12 @@ import {
   closeStudioDatabase,
   openStudioDatabase,
   recoverInterruptedTurns,
+  recoverOrphanedBackgroundTasks,
 } from "./db/database.js";
+import { TaskMcpServer } from "./tasks/mcp-server.js";
+import { ScheduleManager } from "./tasks/schedule-manager.js";
+import { BackgroundTaskError, BackgroundTaskManager } from "./tasks/task-manager.js";
+import { WakeupDispatcher } from "./tasks/wakeup-dispatcher.js";
 import { StudioRepository } from "./db/repository.js";
 import { LoggerBus } from "./logging/bus.js";
 import { LlmProxyManager } from "./logging/llm-proxy.js";
@@ -66,6 +71,10 @@ const db = openStudioDatabase(STUDIO_DB_PATH);
 const recoveredCount = recoverInterruptedTurns(db);
 if (recoveredCount > 0) {
   console.log(`[token-studio] Recovered ${recoveredCount} interrupted turn(s) on boot.`);
+}
+const recoveredTasks = recoverOrphanedBackgroundTasks(db);
+if (recoveredTasks > 0) {
+  console.log(`[token-studio] Marked ${recoveredTasks} orphaned background task(s) on boot.`);
 }
 const repo = new StudioRepository(db);
 
@@ -96,6 +105,7 @@ const registry = new AdapterRegistry({
 
 // Observability core: Redactor + SQLite LogStore (logs.db + async .json.gz blobs) + LoggerBus + LLM Wire Proxy
 let llmProxyRef: LlmProxyManager | null = null;
+let taskMcpRef: TaskMcpServer | null = null;
 const redactContext: RedactContext = {
   getExactSecrets: () => {
     const out: Array<{ value: string; mask: string }> = [];
@@ -110,6 +120,9 @@ const redactContext: RedactContext = {
     }
     if (llmProxyRef) {
       out.push(...llmProxyRef.getActiveEphemeralSecrets());
+    }
+    if (taskMcpRef) {
+      out.push(...taskMcpRef.getActiveEphemeralSecrets());
     }
     return out;
   },
@@ -151,6 +164,79 @@ const sessionManager = new AgentSessionManager(
   },
   () => ({ apiKey: config.tokenPlanApiKey, globalSystemPrompt: config.systemPrompt }),
 );
+
+let wakeupDispatcherRef: WakeupDispatcher | null = null;
+
+const scheduleManager = new ScheduleManager({
+  repo,
+  bus: loggerBus,
+  callbacks: {
+    onScheduleUpdated: (job) => {
+      sessionManager.broadcastEvent({
+        type: "schedule_updated",
+        sessionId: job.sessionId,
+        job,
+      });
+    },
+    onJobFired: (job) => {
+      wakeupDispatcherRef?.enqueueScheduleFired(job);
+    },
+  },
+});
+
+const taskManager = new BackgroundTaskManager({
+  repo,
+  redactContext,
+  bus: loggerBus,
+  callbacks: {
+    onTaskUpdated: (task) => {
+      sessionManager.broadcastEvent({
+        type: "task_updated",
+        sessionId: task.sessionId,
+        task,
+      });
+    },
+    onTaskFinished: (task, tail) => {
+      wakeupDispatcherRef?.enqueueTaskFinished(task, tail);
+    },
+    onPatternMatched: (task, snippet, tail) => {
+      wakeupDispatcherRef?.enqueueTaskPatternMatched(task, snippet, tail);
+    },
+  },
+});
+
+const wakeupDispatcher = new WakeupDispatcher({
+  repo,
+  scheduleManager,
+  bus: loggerBus,
+  host: {
+    isSessionBusy: (sid) => sessionManager.isSessionActive(sid),
+    isQueuePaused: (sid) => sessionManager.isQueuePaused(sid),
+    clearQueuePaused: (sid) => sessionManager.clearQueuePaused(sid),
+    hasQueuedMessages: (sid) => sessionManager.hasQueuedMessages(sid),
+    getRuntimeDefaultsSafe: () => sessionManager.getRuntimeDefaultsSafe(),
+    runWakeupTurn: (p) => sessionManager.runTurn(p),
+    broadcast: (ev) => sessionManager.broadcastEvent(ev),
+  },
+});
+wakeupDispatcherRef = wakeupDispatcher;
+
+const taskMcpServer = new TaskMcpServer({
+  portProvider: () => {
+    const addr = server.address();
+    return typeof addr === "object" && addr && "port" in addr ? Number(addr.port) : config.port;
+  },
+  taskManager,
+  scheduleManager,
+});
+taskMcpRef = taskMcpServer;
+
+sessionManager.setTaskServices({
+  taskManager,
+  scheduleManager,
+  wakeupDispatcher,
+  mcpServer: taskMcpServer,
+});
 
 const ALLOWED_HOST_SET = new Set(config.allowedHosts);
 
@@ -768,6 +854,86 @@ app.post("/api/sessions/:id/queue/:messageId/send-now", async (c) => {
   }
 });
 
+// ---- Background Tasks, Schedules & Reactive Wakeups ----
+
+app.get("/api/sessions/:id/tasks", (c) => {
+  const sessionId = c.req.param("id");
+  if (!repo.getSession(sessionId)) {
+    return c.json({ error: "Session not found" }, 404);
+  }
+  return c.json({
+    tasks: taskManager.listTasks(sessionId),
+    schedules: scheduleManager.listJobs(sessionId),
+    wakeupPaused: wakeupDispatcher.getPausedState(sessionId),
+  });
+});
+
+app.get("/api/tasks/:taskId/log", (c) => {
+  const taskId = c.req.param("taskId");
+  const fromOffsetRaw = c.req.query("fromOffset");
+  const tailBytesRaw = c.req.query("tailBytes");
+  const fromOffset =
+    fromOffsetRaw !== undefined && /^\d+$/.test(fromOffsetRaw) ? Number(fromOffsetRaw) : undefined;
+  const tailBytes =
+    tailBytesRaw !== undefined && /^\d+$/.test(tailBytesRaw) ? Number(tailBytesRaw) : undefined;
+  try {
+    return c.json(taskManager.readTaskLog(taskId, { fromOffset, tailBytes }));
+  } catch (err) {
+    if (err instanceof BackgroundTaskError && err.code === "TASK_NOT_FOUND") {
+      return c.json({ error: err.message }, 404);
+    }
+    throw err;
+  }
+});
+
+app.post("/api/tasks/:taskId/input", async (c) => {
+  const taskId = c.req.param("taskId");
+  const body = await c.req.json().catch(() => null);
+  const input = typeof body?.input === "string" ? body.input : null;
+  if (!input || input.length > 16384) {
+    return c.json({ error: "Invalid input payload (must be 1..16384 chars)" }, 400);
+  }
+  try {
+    return c.json(taskManager.sendInput(taskId, input));
+  } catch (err) {
+    if (err instanceof BackgroundTaskError) {
+      const status = err.code === "TASK_NOT_FOUND" ? 404 : 409;
+      return c.json({ error: err.message }, status);
+    }
+    throw err;
+  }
+});
+
+app.post("/api/tasks/:taskId/kill", async (c) => {
+  const taskId = c.req.param("taskId");
+  try {
+    const task = await taskManager.killTask(taskId);
+    return c.json({ ok: true, task });
+  } catch (err) {
+    if (err instanceof BackgroundTaskError && err.code === "TASK_NOT_FOUND") {
+      return c.json({ error: err.message }, 404);
+    }
+    throw err;
+  }
+});
+
+app.delete("/api/schedules/:jobId", (c) => {
+  const job = scheduleManager.cancelJob(c.req.param("jobId"));
+  if (!job) {
+    return c.json({ error: "Scheduled job not found" }, 404);
+  }
+  return c.json({ ok: true, schedule: job });
+});
+
+app.post("/api/sessions/:id/wakeup/resume", (c) => {
+  const sessionId = c.req.param("id");
+  if (!repo.getSession(sessionId)) {
+    return c.json({ error: "Session not found" }, 404);
+  }
+  wakeupDispatcher.resumeSession(sessionId);
+  return c.json({ ok: true });
+});
+
 // ---- Revert conversation to before a turn ----
 
 app.post("/api/sessions/:id/revert", async (c) => {
@@ -1320,6 +1486,7 @@ app.delete("/api/logs", (c) => {
 
 // ---- Local Transparent LLM Wire Proxy (MUST be registered BEFORE static fallback `*`) ----
 app.all("/llm-proxy/*", (c) => llmProxy.handleProxyRequest(c));
+app.all("/internal/mcp", (c) => taskMcpServer.handleRequest(c));
 
 // Static fallback for production build (apps/web/dist)
 const webDistDir = path.resolve(__dirname, "../../web/dist");
@@ -1562,6 +1729,12 @@ server.on("upgrade", (req, socket, head) => {
 });
 
 server.listen(config.port, "127.0.0.1", () => {
+  const restoredSched = scheduleManager.restoreOnBoot();
+  if (restoredSched.armed > 0 || restoredSched.misfired > 0 || restoredSched.cancelled > 0) {
+    console.log(
+      `[token-studio] Schedules restored on boot: armed=${restoredSched.armed}, misfired=${restoredSched.misfired}, cancelled=${restoredSched.cancelled}`,
+    );
+  }
   console.log(`[token-studio] Server listening on http://127.0.0.1:${config.port}`);
   console.log(`[token-studio] SQLite DB: ${STUDIO_DB_PATH}`);
   console.log(`[token-studio] Logs DB: ${logStore.dbPath}`);
@@ -1581,8 +1754,12 @@ const shutdown = async () => {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(pruneInterval);
+  scheduleManager.shutdownAll();
+  wakeupDispatcher.disposeAll();
+  taskMcpServer.disposeAll();
   llmProxy.disposeAll();
   await sessionManager.abortAllAndShutdown(3000);
+  await taskManager.shutdownAll(1500);
   terminalManager.killAll();
   await watcherManager.stopAll();
   for (const client of wss.clients) {

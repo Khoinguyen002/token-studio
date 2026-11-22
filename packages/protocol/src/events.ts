@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  BackgroundTaskSummarySchema,
+  ScheduledJobSummarySchema,
+  TurnTriggerSchema,
+} from "./tasks.js";
 
 export const AdapterIdSchema = z.enum(["claude-code", "codex", "opencode", "acp"]);
 export type AdapterId = z.infer<typeof AdapterIdSchema>;
@@ -35,6 +40,7 @@ export const AttachedContextSchema = z.object({
 export const QueuedMessageSchema = z.object({
   id: z.string(),
   sessionId: z.string(),
+  trigger: TurnTriggerSchema.optional(),
   prompt: z.string(),
   attachedContext: z.array(AttachedContextSchema).optional(),
   adapterId: AdapterIdSchema,
@@ -49,6 +55,7 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     type: z.literal("turn_start"),
     sessionId: z.string(),
     turnId: z.string(),
+    trigger: TurnTriggerSchema.optional(),
     clientTurnId: z.string().optional(),
     seq: z.number().int().positive().optional(),
     prompt: z.string().optional(),
@@ -168,6 +175,22 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     active: z.number().int().nonnegative(),
     queued: z.number().int().nonnegative(),
     max: z.number().int().positive(),
+  }),
+  z.object({
+    type: z.literal("task_updated"),
+    sessionId: z.string(),
+    task: BackgroundTaskSummarySchema,
+  }),
+  z.object({
+    type: z.literal("schedule_updated"),
+    sessionId: z.string(),
+    job: ScheduledJobSummarySchema,
+  }),
+  z.object({
+    type: z.literal("wakeup_paused"),
+    sessionId: z.string(),
+    reason: z.string(),
+    pendingCount: z.number().int().nonnegative(),
   }),
 ]);
 

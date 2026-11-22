@@ -1,0 +1,843 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { getRequestListener } from "@hono/node-server";
+import { Hono } from "hono";
+import {
+  closeStudioDatabase,
+  openStudioDatabase,
+  recoverOrphanedBackgroundTasks,
+} from "../../dist/db/database.js";
+import { StudioRepository } from "../../dist/db/repository.js";
+import { nextCronTimestamp, parseCronExpression } from "../../dist/tasks/cron.js";
+import { TaskMcpServer } from "../../dist/tasks/mcp-server.js";
+import { ScheduleManager } from "../../dist/tasks/schedule-manager.js";
+import { BackgroundTaskManager } from "../../dist/tasks/task-manager.js";
+import { WakeupDispatcher } from "../../dist/tasks/wakeup-dispatcher.js";
+import { AgentSessionManager } from "../../dist/agent/sessions.js";
+import { ConcurrencySemaphore } from "@studio/adapters";
+
+function createTestEnv() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ts-tasks-test-"));
+  const dbPath = path.join(root, "studio.db");
+  const tasksRoot = path.join(root, "tasks");
+  const workDir = path.join(root, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const db = openStudioDatabase(dbPath);
+  const repo = new StudioRepository(db);
+  const sess = repo.createSession({
+    kind: "conversation",
+    projectId: null,
+    workDir,
+    isScratch: false,
+    title: "Test Session",
+    adapterId: "codex",
+    model: "qwen4-max-preview",
+    permissionMode: "acceptEdits",
+  });
+  return {
+    root,
+    workDir,
+    tasksRoot,
+    db,
+    repo,
+    session: sess,
+    cleanup() {
+      closeStudioDatabase(db);
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+function waitUntil(fn, timeoutMs = 8000, intervalMs = 40) {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const tick = () => {
+      try {
+        const res = fn();
+        if (res) {
+          resolve(res);
+          return;
+        }
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      if (Date.now() - start >= timeoutMs) {
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for condition`));
+        return;
+      }
+      setTimeout(tick, intervalMs);
+    };
+    tick();
+  });
+}
+
+test("cron parser validates syntax and computes next timestamps accurately", () => {
+  assert.throws(() => parseCronExpression("* * *"), /exactly 5 fields/);
+  assert.throws(() => parseCronExpression("61 * * * *"), /out of bounds/);
+  assert.throws(() => parseCronExpression("*/0 * * * *"), /Step must be > 0/);
+  assert.throws(() => nextCronTimestamp("0 0 31 2 *"), /never matches/);
+
+  // Exact match: 2026-11-22 10:03:20 -> next */5 is 10:05:00
+  const base = new Date(2026, 10, 22, 10, 3, 20, 0).getTime();
+  const next5 = nextCronTimestamp("*/5 * * * *", base);
+  const d5 = new Date(next5);
+  assert.equal(d5.getHours(), 10);
+  assert.equal(d5.getMinutes(), 5);
+  assert.equal(d5.getSeconds(), 0);
+
+  // Sunday 7 == 0
+  const mon = new Date(2026, 10, 23, 8, 0, 0, 0).getTime(); // Monday
+  const nextSun = nextCronTimestamp("0 9 * * 7", mon);
+  assert.equal(new Date(nextSun).getDay(), 0);
+  assert.equal(new Date(nextSun).getHours(), 9);
+
+  // Leap year Feb 29 (from 2026 -> 2028-02-29)
+  const nextLeap = nextCronTimestamp("0 0 29 2 *", base);
+  const dl = new Date(nextLeap);
+  assert.equal(dl.getFullYear(), 2028);
+  assert.equal(dl.getMonth(), 1);
+  assert.equal(dl.getDate(), 29);
+});
+
+test("BackgroundTaskManager: sync completion, async backgrounding, 0600 logs, incremental offset, and redaction", async () => {
+  const env = createTestEnv();
+  const finishedEvents = [];
+  const taskUpdates = [];
+  const tm = new BackgroundTaskManager({
+    repo: env.repo,
+    tasksRoot: env.tasksRoot,
+    redactContext: {
+      getExactSecrets: () => [{ value: "super-secret-token-xyz", mask: "[MASKED]" }],
+    },
+    callbacks: {
+      onTaskUpdated: (t) => taskUpdates.push(t),
+      onTaskFinished: (t, tail) => finishedEvents.push({ t, tail }),
+    },
+  });
+
+  try {
+    // 1. Sync fast command -> no wakeup
+    const fast = await tm.startCommand({
+      sessionId: env.session.id,
+      command: "echo fast-ok && echo key=sk-sp-1234567890abcdef && echo tok=super-secret-token-xyz",
+      cwd: env.workDir,
+      summary: "Fast echo",
+      waitMsBeforeAsync: 3000,
+    });
+    assert.equal(fast.backgrounded, false);
+    assert.equal(fast.status, "completed");
+    assert.equal(fast.task.exitCode, 0);
+    assert.match(fast.output, /fast-ok/);
+    assert.ok(!fast.output.includes("1234567890abcdef"), "API key should be redacted");
+    assert.ok(!fast.output.includes("super-secret-token-xyz"), "Exact secret should be redacted");
+    assert.equal(finishedEvents.length, 0);
+
+    // Log file exists with 0600 permissions
+    const rec = env.repo.getBackgroundTask(fast.task.id);
+    assert.ok(rec);
+    const mode = fs.statSync(rec.logPath).mode & 0o777;
+    assert.equal(mode, 0o600);
+
+    // 2. Async command -> backgrounds after 500ms, wakes up on exit
+    const asyncRes = await tm.startCommand({
+      sessionId: env.session.id,
+      command: "echo part1; sleep 0.9; echo part2",
+      cwd: env.workDir,
+      summary: "Async sleep echo",
+      waitMsBeforeAsync: 500,
+    });
+    assert.equal(asyncRes.backgrounded, true);
+    assert.equal(asyncRes.status, "running");
+
+    // Repository session list reflects runningTaskCount = 1
+    const sessSnap = env.repo.getSession(env.session.id);
+    assert.equal(sessSnap?.runningTaskCount, 1);
+
+    await waitUntil(() => finishedEvents.length === 1, 5000);
+    assert.equal(finishedEvents[0].t.id, asyncRes.task.id);
+    assert.equal(finishedEvents[0].t.status, "completed");
+    assert.match(finishedEvents[0].tail, /part1/);
+    assert.match(finishedEvents[0].tail, /part2/);
+
+    // Incremental offset read
+    const read1 = tm.readTaskLog(asyncRes.task.id, { fromOffset: 0, tailBytes: 6 });
+    const read2 = tm.readTaskLog(asyncRes.task.id, { fromOffset: read1.nextOffset, tailBytes: 256 });
+    assert.equal(read1.output + read2.output, "part1\npart2\n");
+  } finally {
+    await tm.shutdownAll(1000);
+    env.cleanup();
+  }
+});
+
+test("BackgroundTaskManager PTY runner: sendInput, trailing output drain, and exact non-zero exit code 42", async () => {
+  const env = createTestEnv();
+  const finished = [];
+  const tm = new BackgroundTaskManager({
+    repo: env.repo,
+    tasksRoot: env.tasksRoot,
+    callbacks: {
+      onTaskFinished: (t, tail) => finished.push({ t, tail }),
+    },
+  });
+
+  try {
+    const startRes = await tm.startCommand({
+      sessionId: env.session.id,
+      command:
+        'python3 -c \'import sys; print("ENTER_PIN:", flush=True); x = sys.stdin.readline().strip(); print("GOT:" + x + ":END", flush=True); sys.exit(42)\'',
+      cwd: env.workDir,
+      summary: "PTY interactive test",
+      tty: true,
+      waitMsBeforeAsync: 500,
+    });
+    assert.equal(startRes.backgrounded, true);
+
+    await waitUntil(() => {
+      const r = tm.readTaskLog(startRes.task.id);
+      return r.output.includes("ENTER_PIN:") ? r : null;
+    }, 5000);
+
+    tm.sendInput(startRes.task.id, "9876\n", env.session.id);
+
+    await waitUntil(() => finished.length === 1, 5000);
+    assert.equal(finished[0].t.status, "failed");
+    assert.equal(finished[0].t.exitCode, 42);
+    assert.match(finished[0].tail, /GOT:9876:END/);
+  } finally {
+    await tm.shutdownAll(1000);
+    env.cleanup();
+  }
+});
+
+test("BackgroundTaskManager: wakeOnPattern, isDaemon crash vs normal exit, and killTask process group", async () => {
+  const env = createTestEnv();
+  const finished = [];
+  const patterns = [];
+  const tm = new BackgroundTaskManager({
+    repo: env.repo,
+    tasksRoot: env.tasksRoot,
+    callbacks: {
+      onTaskFinished: (t, tail) => finished.push({ t, tail }),
+      onPatternMatched: (t, snippet) => patterns.push({ t, snippet }),
+    },
+  });
+
+  try {
+    // 1. Daemon with wakeOnPattern + intentional kill (no exit wakeup!)
+    const daemon = await tm.startCommand({
+      sessionId: env.session.id,
+      command: "sleep 0.8; echo READY_ON_PORT_4310; sleep 20",
+      cwd: env.workDir,
+      summary: "Daemon pattern test",
+      isDaemon: true,
+      waitMsBeforeAsync: 500,
+      wakeOnPattern: "READY_ON_PORT_\\d+",
+    });
+    assert.equal(daemon.backgrounded, true);
+
+    await waitUntil(() => patterns.length === 1, 5000);
+    assert.equal(patterns[0].t.id, daemon.task.id);
+    assert.equal(patterns[0].t.patternMatched, true);
+    assert.match(patterns[0].snippet, /READY_ON_PORT_4310/);
+
+    const killed = await tm.killTask(daemon.task.id, env.session.id);
+    assert.equal(killed.status, "killed");
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(finished.length, 0, "Intentional kill must not trigger exit wakeup");
+
+    // 2. Daemon normal exit 0 -> NO wakeup
+    const daemonClean = await tm.startCommand({
+      sessionId: env.session.id,
+      command: "sleep 0.7; echo clean-bye",
+      cwd: env.workDir,
+      summary: "Daemon clean exit",
+      isDaemon: true,
+      waitMsBeforeAsync: 500,
+    });
+    assert.equal(daemonClean.backgrounded, true);
+    await waitUntil(() => tm.getTask(daemonClean.task.id)?.status === "completed", 5000);
+    assert.equal(finished.length, 0, "Daemon normal exit 0 must not trigger wakeup");
+
+    // 3. Daemon crash exit 7 -> DOES trigger wakeup
+    const daemonCrash = await tm.startCommand({
+      sessionId: env.session.id,
+      command: "sleep 0.7; echo boom >&2; exit 7",
+      cwd: env.workDir,
+      summary: "Daemon crash",
+      isDaemon: true,
+      waitMsBeforeAsync: 500,
+    });
+    assert.equal(daemonCrash.backgrounded, true);
+    await waitUntil(() => finished.length === 1, 5000);
+    assert.equal(finished[0].t.id, daemonCrash.task.id);
+    assert.equal(finished[0].t.exitCode, 7);
+    assert.match(finished[0].tail, /boom/);
+  } finally {
+    await tm.shutdownAll(1000);
+    env.cleanup();
+  }
+});
+
+test("DB recoverOrphanedBackgroundTasks marks stale running tasks orphaned", () => {
+  const env = createTestEnv();
+  try {
+    env.repo.insertBackgroundTask({
+      id: "task_orphan1",
+      sessionId: env.session.id,
+      kind: "command",
+      summary: "Stale task",
+      command: "sleep 99",
+      cwd: env.workDir,
+      tty: false,
+      pid: 999999,
+      status: "running",
+      wakeOnExit: true,
+      logPath: path.join(env.tasksRoot, "fake.log"),
+      startedAt: Date.now() - 10_000,
+    });
+    const count = recoverOrphanedBackgroundTasks(env.db);
+    assert.equal(count, 1);
+    const updated = env.repo.getBackgroundTask("task_orphan1");
+    assert.equal(updated?.status, "orphaned");
+    assert.ok(updated?.finishedAt);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("ScheduleManager + WakeupDispatcher: coalescing, cancelOn atomic cancel, loop guard, queuePaused, user-turn merge, and restoreOnBoot", async () => {
+  const env = createTestEnv();
+  let busy = false;
+  let paused = false;
+  let hasQueue = false;
+  const wakeupTurns = [];
+  const broadcasts = [];
+
+  const sm = new ScheduleManager({
+    repo: env.repo,
+    callbacks: {
+      onJobFired: (job) => wd.enqueueScheduleFired(job),
+    },
+  });
+
+  const wd = new WakeupDispatcher({
+    repo: env.repo,
+    scheduleManager: sm,
+    coalesceMs: 120,
+    maxAutoWakeups: 3,
+    host: {
+      isSessionBusy: () => busy,
+      isQueuePaused: () => paused,
+      clearQueuePaused: () => {
+        paused = false;
+      },
+      hasQueuedMessages: () => hasQueue,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "sk-sp-test-key" }),
+      runWakeupTurn: async (p) => {
+        wakeupTurns.push(p);
+        wd.onTurnFinished(p.sessionId);
+      },
+      broadcast: (ev) => broadcasts.push(ev),
+    },
+  });
+
+  try {
+    // 1. Atomic cancelOn: create two timers ('any' and 'task_abc'), finish task_abc -> both cancelled!
+    const t1 = sm.createSchedule({
+      sessionId: env.session.id,
+      durationSeconds: 10,
+      prompt: "Should be cancelled by any",
+      cancelOn: "any",
+    });
+    const t2 = sm.createSchedule({
+      sessionId: env.session.id,
+      durationSeconds: 10,
+      prompt: "Should be cancelled by task_abc",
+      cancelOn: "task_abc",
+    });
+    const t3 = sm.createSchedule({
+      sessionId: env.session.id,
+      durationSeconds: 10,
+      prompt: "Should stay active",
+      cancelOn: "task_other",
+    });
+
+    // 2. Coalesce 3 concurrent task finishes into 1 wakeup turn
+    const mkTask = (id) => ({
+      id,
+      sessionId: env.session.id,
+      kind: "command",
+      summary: `Job ${id}`,
+      command: "echo ok",
+      cwd: env.workDir,
+      tty: false,
+      status: "completed",
+      exitCode: 0,
+      wakeOnExit: true,
+      patternMatched: false,
+      logBytes: 3,
+      startedAt: Date.now() - 1000,
+      finishedAt: Date.now(),
+    });
+    wd.enqueueTaskFinished(mkTask("task_abc"), "out1");
+    wd.enqueueTaskFinished(mkTask("task_def"), "out2");
+    wd.enqueueTaskFinished(mkTask("task_ghi"), "out3");
+
+    assert.equal(sm.listJobs(env.session.id).find((j) => j.id === t1.id)?.status, "cancelled");
+    assert.equal(sm.listJobs(env.session.id).find((j) => j.id === t2.id)?.status, "cancelled");
+    assert.equal(sm.listJobs(env.session.id).find((j) => j.id === t3.id)?.status, "active");
+    sm.cancelJob(t3.id, env.session.id);
+
+    await waitUntil(() => wakeupTurns.length === 1, 3000);
+    assert.equal(wakeupTurns[0].trigger, "wakeup");
+    assert.match(wakeupTurns[0].prompt, /task_abc/);
+    assert.match(wakeupTurns[0].prompt, /task_def/);
+    assert.match(wakeupTurns[0].prompt, /task_ghi/);
+
+    // 3. queuePaused holds pending event & emits wakeup_paused, resumeSession flushes
+    paused = true;
+    wd.enqueueTaskFinished(mkTask("task_paused"), "paused-out");
+    await waitUntil(() => broadcasts.some((b) => b.type === "wakeup_paused"), 3000);
+    assert.equal(wakeupTurns.length, 1);
+    wd.resumeSession(env.session.id);
+    await waitUntil(() => wakeupTurns.length === 2, 3000);
+    assert.match(wakeupTurns[1].prompt, /task_paused/);
+
+    // 4. Loop guard (maxAutoWakeups = 3): turns #1 (just ran), #2, #3 succeed; #4 pauses!
+    wd.enqueueTaskFinished(mkTask("task_lg2"), "lg2");
+    await waitUntil(() => wakeupTurns.length === 3, 3000);
+    wd.enqueueTaskFinished(mkTask("task_lg3"), "lg3");
+    await waitUntil(() => wakeupTurns.length === 4, 3000);
+
+    broadcasts.length = 0;
+    wd.enqueueTaskFinished(mkTask("task_lg4"), "lg4");
+    await waitUntil(() => broadcasts.some((b) => b.type === "wakeup_paused"), 3000);
+    assert.equal(wakeupTurns.length, 4, "Loop guard must block 4th consecutive auto-wakeup");
+
+    // 5. notifyUserTurn resets guard AND returns pending item merged for user turn
+    const merged = wd.notifyUserTurn(env.session.id);
+    assert.ok(merged);
+    assert.match(merged, /task_lg4/);
+    assert.equal(wd.getPausedState(env.session.id), null);
+
+    // 6. restoreOnBoot: future timer, recent misfire (<5min), stale misfire (>5min)
+    const now = Date.now();
+    env.repo.insertScheduledJob({
+      id: "sched_future",
+      sessionId: env.session.id,
+      kind: "timer",
+      prompt: "future",
+      fireAt: now + 60_000,
+      createdAt: now,
+    });
+    env.repo.insertScheduledJob({
+      id: "sched_misfire",
+      sessionId: env.session.id,
+      kind: "timer",
+      prompt: "misfire",
+      fireAt: now - 30_000,
+      createdAt: now - 60_000,
+    });
+    env.repo.insertScheduledJob({
+      id: "sched_stale",
+      sessionId: env.session.id,
+      kind: "timer",
+      prompt: "stale",
+      fireAt: now - 10 * 60_000,
+      createdAt: now - 12 * 60_000,
+    });
+    const restored = sm.restoreOnBoot();
+    assert.equal(restored.armed, 1);
+    assert.equal(restored.misfired, 1);
+    assert.equal(restored.cancelled, 1);
+    assert.equal(env.repo.getScheduledJob("sched_stale")?.status, "cancelled");
+  } finally {
+    wd.disposeAll();
+    sm.shutdownAll();
+    env.cleanup();
+  }
+});
+
+test("TaskMcpServer + REAL codex-cli 0.164.0 end-to-end round-trip and security boundaries", async () => {
+  const env = createTestEnv();
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codex-e2e-"));
+  const tm = new BackgroundTaskManager({ repo: env.repo, tasksRoot: env.tasksRoot });
+  const sm = new ScheduleManager({ repo: env.repo });
+
+  let port = 0;
+  const mcpServer = new TaskMcpServer({
+    portProvider: () => port,
+    taskManager: tm,
+    scheduleManager: sm,
+  });
+
+  const app = new Hono();
+  app.all("/internal/mcp", (c) => mcpServer.handleRequest(c));
+  const httpServer = http.createServer(getRequestListener(app.fetch));
+
+  let llmCallCount = 0;
+  const llmServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      llmCallCount += 1;
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      const sendEv = (type, obj) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...obj })}\n\n`);
+      const respId = `resp_${llmCallCount}`;
+      sendEv("response.created", { response: { id: respId, status: "in_progress", output: [] } });
+
+      if (llmCallCount === 1) {
+        const mcpNs = (body.tools || []).find((t) => String(t.name).includes("studio_tasks"));
+        const callItem = mcpNs?.type === "namespace"
+          ? {
+              id: "fc_1",
+              type: "function_call",
+              call_id: "call_e2e_1",
+              namespace: mcpNs.name,
+              name: "run_background_command",
+              arguments: JSON.stringify({
+                command: "echo CODEX_MCP_E2E_OK > e2e.txt && cat e2e.txt",
+                summary: "Write marker file",
+                waitMsBeforeAsync: 3000,
+              }),
+              status: "completed",
+            }
+          : {
+              id: "fc_1",
+              type: "function_call",
+              call_id: "call_e2e_1",
+              name: "mcp__studio_tasks__run_background_command",
+              arguments: JSON.stringify({
+                command: "echo CODEX_MCP_E2E_OK > e2e.txt && cat e2e.txt",
+                summary: "Write marker file",
+                waitMsBeforeAsync: 3000,
+              }),
+              status: "completed",
+            };
+        sendEv("response.output_item.done", { output_index: 0, item: callItem });
+        sendEv("response.completed", {
+          response: { id: respId, status: "completed", output: [callItem], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } },
+        });
+      } else {
+        const msgItem = {
+          id: "msg_2",
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: "E2E_VERIFIED" }],
+        };
+        sendEv("response.output_item.done", { output_index: 0, item: msgItem });
+        sendEv("response.completed", {
+          response: { id: respId, status: "completed", output: [msgItem], usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 } },
+        });
+      }
+      res.end();
+    });
+  });
+
+  try {
+    await new Promise((r) => httpServer.listen(0, "127.0.0.1", r));
+    await new Promise((r) => llmServer.listen(0, "127.0.0.1", r));
+    port = httpServer.address().port;
+    const llmPort = llmServer.address().port;
+
+    // Security tests via direct HTTP fetch:
+    // A) Bad Host -> 403, Bad Token -> 401
+    const badAuth = await fetch(`http://127.0.0.1:${port}/internal/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer wrong" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    assert.equal(badAuth.status, 401);
+
+    // B) Plan mode blocks mutating tools
+    const planCfg = mcpServer.registerTurnToken({
+      sessionId: env.session.id,
+      turnId: "turn-plan",
+      workDir: env.workDir,
+      permissionMode: "plan",
+    });
+    const planListRes = await fetch(planCfg.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${planCfg.bearerToken}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    const planListJson = await planListRes.json();
+    assert.deepEqual(
+      planListJson.result.tools.map((t) => t.name),
+      ["manage_task"],
+    );
+
+    const planExecRes = await fetch(planCfg.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${planCfg.bearerToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "run_background_command", arguments: { command: "echo nope" } },
+      }),
+    });
+    const planExecJson = await planExecRes.json();
+    assert.equal(planExecJson.result.isError, true);
+    assert.match(planExecJson.result.content[0].text, /Permission denied/);
+
+    // C) Out-of-workspace cwd rejected in acceptEdits / workspace-write mode
+    const wsCfg = mcpServer.registerTurnToken({
+      sessionId: env.session.id,
+      turnId: "turn-ws",
+      workDir: env.workDir,
+      permissionMode: "acceptEdits",
+    });
+    const escapeRes = await fetch(wsCfg.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${wsCfg.bearerToken}` },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "run_background_command", arguments: { command: "pwd", cwd: "/tmp" } },
+      }),
+    });
+    const escapeJson = await escapeRes.json();
+    assert.equal(escapeJson.result.isError, true);
+    assert.match(escapeJson.result.content[0].text, /escapes session workspace root/);
+
+    // D) Real codex-cli 0.164.0 invocation under workspace-write!
+    fs.writeFileSync(
+      path.join(codexHome, "config.toml"),
+      [
+        `model_provider = "Mock"`,
+        `model = "mock-model"`,
+        `[model_providers.Mock]`,
+        `name = "Mock"`,
+        `base_url = "http://127.0.0.1:${llmPort}"`,
+        `env_key = "MOCK_KEY"`,
+        `wire_api = "responses"`,
+      ].join("\n"),
+    );
+
+    const args = [
+      "exec",
+      "--json",
+      "--skip-git-repo-check",
+      "-C",
+      env.workDir,
+      "-s",
+      "workspace-write",
+      "-c",
+      'sandbox_mode="workspace-write"',
+      "-c",
+      'approval_policy="never"',
+      "-c",
+      `mcp_servers.studio_tasks={url="${wsCfg.url}",bearer_token_env_var="${wsCfg.envVarName}",tools={run_background_command={approval_mode="approve"},manage_task={approval_mode="approve"},schedule={approval_mode="approve"}}}`,
+      "run e2e command",
+    ];
+
+    const stdoutLines = [];
+    const code = await new Promise((resolve) => {
+      const child = spawn("codex", args, {
+        cwd: env.workDir,
+        env: {
+          ...process.env,
+          CODEX_HOME: codexHome,
+          MOCK_KEY: "dummy",
+          [wsCfg.envVarName]: wsCfg.bearerToken,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        resolve(-99);
+      }, 20000);
+      child.stdout.on("data", (d) => stdoutLines.push(d.toString()));
+      child.on("close", (c) => {
+        clearTimeout(timer);
+        resolve(c);
+      });
+    });
+
+    assert.equal(code, 0);
+    const outText = stdoutLines.join("");
+    assert.match(outText, /"type":"mcp_tool_call"/);
+    assert.match(outText, /"status":"completed"/);
+    assert.match(outText, /E2E_VERIFIED/);
+    assert.equal(fs.readFileSync(path.join(env.workDir, "e2e.txt"), "utf8").trim(), "CODEX_MCP_E2E_OK");
+  } finally {
+    mcpServer.disposeAll();
+    sm.shutdownAll();
+    await tm.shutdownAll(1000);
+    httpServer.close();
+    llmServer.close();
+    fs.rmSync(codexHome, { recursive: true, force: true });
+    env.cleanup();
+  }
+});
+
+test("ScheduleManager: rejects impossible calendar cron and fires real one-shot timer", async () => {
+  const env = createTestEnv();
+  const fired = [];
+  const sm = new ScheduleManager({
+    repo: env.repo,
+    callbacks: { onJobFired: (j) => fired.push(j) },
+  });
+  try {
+    assert.throws(
+      () =>
+        sm.createSchedule({
+          sessionId: env.session.id,
+          cronExpression: "0 0 31 2 *",
+          prompt: "impossible",
+        }),
+      /never matches/,
+    );
+    const job = sm.createSchedule({
+      sessionId: env.session.id,
+      durationSeconds: 5,
+      prompt: "Timer ping!",
+    });
+    assert.equal(env.repo.getSession(env.session.id)?.activeScheduleCount, 1);
+    await waitUntil(() => fired.length === 1, 7500, 100);
+    assert.equal(fired[0].id, job.id);
+    assert.equal(env.repo.getScheduledJob(job.id)?.status, "fired");
+    assert.equal(env.repo.getSession(env.session.id)?.activeScheduleCount, 0);
+  } finally {
+    sm.shutdownAll();
+    env.cleanup();
+  }
+});
+
+test("AgentSessionManager integration: taskMcp token injection, static prompt, wakeup merge, and deleteSessionSafe cleanup", async () => {
+  const env = createTestEnv();
+  const capturedInputs = [];
+  const semaphore = new ConcurrencySemaphore(2);
+  const fakeRegistry = {
+    semaphore,
+    get: () => ({
+      id: "codex",
+      label: "Fake Codex",
+      description: "Fake",
+      protocol: "fake",
+      supportsResume: true,
+      checkAvailability: async () => ({ available: true }),
+      runTurn: async (input, emit) => {
+        capturedInputs.push(input);
+        emit({
+          type: "text_delta",
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          delta: "ack",
+        });
+        return { externalSessionId: "ext-fake-1", aborted: false };
+      },
+    }),
+  };
+
+  const sm = new ScheduleManager({ repo: env.repo });
+  const tm = new BackgroundTaskManager({ repo: env.repo, tasksRoot: env.tasksRoot });
+  const mcpServer = new TaskMcpServer({ portProvider: () => 4310, taskManager: tm, scheduleManager: sm });
+  const sessionManager = new AgentSessionManager(
+    fakeRegistry,
+    env.repo,
+    undefined,
+    undefined,
+    () => ({ apiKey: "sk-sp-fake-key", globalSystemPrompt: "Base prompt" }),
+  );
+  const wd = new WakeupDispatcher({
+    repo: env.repo,
+    scheduleManager: sm,
+    coalesceMs: 100,
+    host: {
+      isSessionBusy: (sid) => sessionManager.isSessionActive(sid),
+      isQueuePaused: (sid) => sessionManager.isQueuePaused(sid),
+      clearQueuePaused: (sid) => sessionManager.clearQueuePaused(sid),
+      hasQueuedMessages: (sid) => sessionManager.hasQueuedMessages(sid),
+      getRuntimeDefaultsSafe: () => sessionManager.getRuntimeDefaultsSafe(),
+      runWakeupTurn: (p) => sessionManager.runTurn(p),
+      broadcast: (ev) => sessionManager.broadcastEvent(ev),
+    },
+  });
+  sessionManager.setTaskServices({
+    taskManager: tm,
+    scheduleManager: sm,
+    wakeupDispatcher: wd,
+    mcpServer,
+  });
+
+  try {
+    // Seed a pending notification before user turn (e.g. paused state)
+    wd.enqueueTaskFinished(
+      {
+        id: "task_pre1",
+        sessionId: env.session.id,
+        kind: "command",
+        summary: "Pre-existing task",
+        command: "echo done",
+        cwd: env.workDir,
+        tty: false,
+        status: "completed",
+        exitCode: 0,
+        wakeOnExit: true,
+        patternMatched: false,
+        logBytes: 4,
+        startedAt: Date.now() - 500,
+        finishedAt: Date.now(),
+      },
+      "done",
+    );
+
+    await sessionManager.runTurn({
+      sessionId: env.session.id,
+      prompt: "User message here",
+      adapterId: "codex",
+      model: "qwen4-max-preview",
+      permissionMode: "acceptEdits",
+      apiKey: "sk-sp-fake-key",
+      globalSystemPrompt: "Base prompt",
+    });
+
+    assert.equal(capturedInputs.length, 1);
+    assert.ok(capturedInputs[0].taskMcp?.bearerToken.startsWith("ts-mcp-"));
+    assert.match(capturedInputs[0].systemPrompt, /BACKGROUND TASKS & SCHEDULING/);
+    // Adapter sees absorbed wakeup + user prompt, while DB turn keeps clean user prompt!
+    assert.match(capturedInputs[0].prompt, /task_pre1/);
+    assert.match(capturedInputs[0].prompt, /User message here/);
+    const detail = env.repo.getSessionWithTurns(env.session.id);
+    assert.equal(detail.turns[0].prompt, "User message here");
+    assert.equal(detail.turns[0].trigger, "user");
+
+    // Start a long task & active schedule, then verify deleteSessionSafe kills & cancels both
+    const bg = await tm.startCommand({
+      sessionId: env.session.id,
+      command: "sleep 30",
+      cwd: env.workDir,
+      summary: "Sleeper",
+      waitMsBeforeAsync: 500,
+    });
+    const sched = sm.createSchedule({
+      sessionId: env.session.id,
+      durationSeconds: 30,
+      prompt: "later",
+    });
+    assert.equal(bg.status, "running");
+    assert.equal(sched.status, "active");
+
+    const deleted = await sessionManager.deleteSessionSafe(env.session.id);
+    assert.equal(deleted, true);
+    assert.equal(env.repo.countRunningTasks(env.session.id), 0);
+    assert.equal(env.repo.listActiveScheduledJobs().filter((j) => j.sessionId === env.session.id).length, 0);
+  } finally {
+    mcpServer.disposeAll();
+    wd.disposeAll();
+    sm.shutdownAll();
+    await tm.shutdownAll(1000);
+    env.cleanup();
+  }
+});

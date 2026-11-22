@@ -15,7 +15,14 @@ import type {
   StoredToolTrace,
   StoredTurn,
   StoredTurnBlock,
+  BackgroundTaskKind,
+  BackgroundTaskStatus,
+  BackgroundTaskSummary,
+  ScheduledJobKind,
+  ScheduledJobStatus,
+  ScheduledJobSummary,
   TurnStatus,
+  TurnTrigger,
   UsageMetrics,
 } from "@studio/protocol";
 import { withTransaction } from "./database.js";
@@ -57,12 +64,15 @@ interface RawSessionRow {
   updated_at: number;
   last_message_at: number;
   turn_count?: number;
+  running_task_count?: number;
+  active_schedule_count?: number;
 }
 
 interface RawTurnRow {
   id: string;
   session_id: string;
   seq: number;
+  trigger?: TurnTrigger;
   prompt: string;
   attached_context_json: string | null;
   adapter_id: AdapterId;
@@ -141,12 +151,15 @@ function mapSessionRow(row: RawSessionRow): SessionSummary {
     updatedAt: Number(row.updated_at),
     lastMessageAt: Number(row.last_message_at),
     turnCount: Number(row.turn_count ?? 0),
+    runningTaskCount: Number(row.running_task_count ?? 0),
+    activeScheduleCount: Number(row.active_schedule_count ?? 0),
   };
 }
 
 interface RawQueuedMessageRow {
   id: string;
   session_id: string;
+  trigger?: TurnTrigger;
   prompt: string;
   attached_context_json: string | null;
   adapter_id: AdapterId;
@@ -168,6 +181,7 @@ function mapQueuedMessageRow(row: RawQueuedMessageRow): QueuedMessage {
   return {
     id: String(row.id),
     sessionId: String(row.session_id),
+    trigger: (row.trigger as TurnTrigger | undefined) ?? "user",
     prompt: String(row.prompt),
     attachedContext,
     adapterId: row.adapter_id as AdapterId,
@@ -182,6 +196,7 @@ function mapTurnRow(row: RawTurnRow): StoredTurn {
     id: String(row.id),
     sessionId: String(row.session_id),
     seq: Number(row.seq),
+    trigger: (row.trigger as TurnTrigger | undefined) ?? "user",
     prompt: String(row.prompt),
     attachedContext: safeJsonParse<AttachedContext[] | undefined>(
       row.attached_context_json,
@@ -201,6 +216,96 @@ function mapTurnRow(row: RawTurnRow): StoredTurn {
     startedAt: Number(row.started_at),
     finishedAt: row.finished_at != null ? Number(row.finished_at) : undefined,
     durationMs: row.duration_ms != null ? Number(row.duration_ms) : undefined,
+  };
+}
+
+
+export interface BackgroundTaskRecord extends BackgroundTaskSummary {
+  logPath: string;
+}
+
+interface RawBackgroundTaskRow {
+  id: string;
+  session_id: string;
+  origin_turn_id: string | null;
+  kind: BackgroundTaskKind;
+  summary: string;
+  command: string;
+  cwd: string;
+  tty: number;
+  pid: number | null;
+  status: BackgroundTaskStatus;
+  exit_code: number | null;
+  signal: string | null;
+  wake_on_exit: number;
+  wake_on_pattern: string | null;
+  pattern_matched: number;
+  log_path: string;
+  log_bytes: number;
+  started_at: number;
+  finished_at: number | null;
+}
+
+function mapBackgroundTaskRow(row: RawBackgroundTaskRow): BackgroundTaskRecord {
+  return {
+    id: String(row.id),
+    sessionId: String(row.session_id),
+    originTurnId: row.origin_turn_id ? String(row.origin_turn_id) : undefined,
+    kind: row.kind as BackgroundTaskKind,
+    summary: String(row.summary),
+    command: String(row.command),
+    cwd: String(row.cwd),
+    tty: Boolean(row.tty),
+    pid: row.pid != null ? Number(row.pid) : null,
+    status: row.status as BackgroundTaskStatus,
+    exitCode: row.exit_code != null ? Number(row.exit_code) : null,
+    signal: row.signal != null ? String(row.signal) : null,
+    wakeOnExit: Boolean(row.wake_on_exit),
+    wakeOnPattern: row.wake_on_pattern != null ? String(row.wake_on_pattern) : null,
+    patternMatched: Boolean(row.pattern_matched),
+    logPath: String(row.log_path),
+    logBytes: Number(row.log_bytes ?? 0),
+    startedAt: Number(row.started_at),
+    finishedAt: row.finished_at != null ? Number(row.finished_at) : null,
+  };
+}
+
+export function toBackgroundTaskSummary(rec: BackgroundTaskRecord): BackgroundTaskSummary {
+  const { logPath: _ignored, ...summary } = rec;
+  return summary;
+}
+
+interface RawScheduledJobRow {
+  id: string;
+  session_id: string;
+  kind: ScheduledJobKind;
+  prompt: string;
+  cron_expr: string | null;
+  fire_at: number | null;
+  cancel_on: string;
+  is_daemon: number;
+  max_iterations: number | null;
+  fired_count: number;
+  status: ScheduledJobStatus;
+  created_at: number;
+  last_fired_at: number | null;
+}
+
+function mapScheduledJobRow(row: RawScheduledJobRow): ScheduledJobSummary {
+  return {
+    id: String(row.id),
+    sessionId: String(row.session_id),
+    kind: row.kind as ScheduledJobKind,
+    prompt: String(row.prompt),
+    cronExpr: row.cron_expr != null ? String(row.cron_expr) : null,
+    fireAt: row.fire_at != null ? Number(row.fire_at) : null,
+    cancelOn: String(row.cancel_on ?? "never"),
+    isDaemon: Boolean(row.is_daemon),
+    maxIterations: row.max_iterations != null ? Number(row.max_iterations) : null,
+    firedCount: Number(row.fired_count ?? 0),
+    status: row.status as ScheduledJobStatus,
+    createdAt: Number(row.created_at),
+    lastFiredAt: row.last_fired_at != null ? Number(row.last_fired_at) : null,
   };
 }
 
@@ -404,7 +509,9 @@ export class StudioRepository {
         `
         SELECT s.*,
           p.name AS project_name,
-          (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count
+          (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count,
+          (SELECT COUNT(*) FROM background_tasks bt WHERE bt.session_id = s.id AND bt.status = 'running') AS running_task_count,
+          (SELECT COUNT(*) FROM scheduled_jobs sj WHERE sj.session_id = s.id AND sj.status = 'active') AS active_schedule_count
         FROM sessions s
         LEFT JOIN projects p ON p.id = s.project_id
         ${whereClause}
@@ -423,7 +530,9 @@ export class StudioRepository {
         `
         SELECT s.*,
           p.name AS project_name,
-          (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count
+          (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count,
+          (SELECT COUNT(*) FROM background_tasks bt WHERE bt.session_id = s.id AND bt.status = 'running') AS running_task_count,
+          (SELECT COUNT(*) FROM scheduled_jobs sj WHERE sj.session_id = s.id AND sj.status = 'active') AS active_schedule_count
         FROM sessions s
         LEFT JOIN projects p ON p.id = s.project_id
         WHERE s.id = ?
@@ -663,6 +772,7 @@ export class StudioRepository {
   createTurn(input: {
     id: string;
     sessionId: string;
+    trigger?: TurnTrigger;
     prompt: string;
     attachedContext?: AttachedContext[];
     adapterId: AdapterId;
@@ -680,16 +790,17 @@ export class StudioRepository {
       this.db
         .prepare(
           `INSERT INTO turns (
-             id, session_id, seq, prompt, attached_context_json,
+             id, session_id, seq, trigger, prompt, attached_context_json,
              adapter_id, model, permission_mode,
              thinking, text, tools_json, blocks_json, permissions_json,
              usage_json, error, status, started_at, finished_at, duration_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', '[]', '[]', '[]', NULL, NULL, ?, ?, NULL, NULL)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '[]', '[]', '[]', NULL, NULL, ?, ?, NULL, NULL)`,
         )
         .run(
           input.id,
           input.sessionId,
           seq,
+          input.trigger ?? "user",
           input.prompt,
           input.attachedContext && input.attachedContext.length > 0
             ? JSON.stringify(input.attachedContext)
@@ -862,6 +973,7 @@ export class StudioRepository {
   insertQueuedMessage(input: {
     id: string;
     sessionId: string;
+    trigger?: TurnTrigger;
     prompt: string;
     attachedContext?: AttachedContext[];
     adapterId: AdapterId;
@@ -872,13 +984,14 @@ export class StudioRepository {
     this.db
       .prepare(
         `INSERT INTO queued_messages (
-           id, session_id, prompt, attached_context_json,
+           id, session_id, trigger, prompt, attached_context_json,
            adapter_id, model, permission_mode, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
         input.sessionId,
+        input.trigger ?? "user",
         input.prompt,
         input.attachedContext && input.attachedContext.length > 0
           ? JSON.stringify(input.attachedContext)
@@ -918,5 +1031,241 @@ export class StudioRepository {
       this.db.prepare(`DELETE FROM queued_messages WHERE id = ?`).run(String(row.id));
       return mapQueuedMessageRow(row);
     });
+  }
+
+  // ---- Background Tasks ----
+
+  insertBackgroundTask(input: {
+    id: string;
+    sessionId: string;
+    originTurnId?: string;
+    kind: BackgroundTaskKind;
+    summary: string;
+    command: string;
+    cwd: string;
+    tty: boolean;
+    pid?: number | null;
+    status?: BackgroundTaskStatus;
+    wakeOnExit: boolean;
+    wakeOnPattern?: string | null;
+    logPath: string;
+    startedAt: number;
+  }): BackgroundTaskRecord {
+    this.db
+      .prepare(
+        `INSERT INTO background_tasks (
+           id, session_id, origin_turn_id, kind, summary, command, cwd, tty, pid,
+           status, exit_code, signal, wake_on_exit, wake_on_pattern, pattern_matched,
+           log_path, log_bytes, started_at, finished_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 0, ?, 0, ?, NULL)`,
+      )
+      .run(
+        input.id,
+        input.sessionId,
+        input.originTurnId ?? null,
+        input.kind,
+        input.summary,
+        input.command,
+        input.cwd,
+        input.tty ? 1 : 0,
+        input.pid ?? null,
+        input.status ?? "running",
+        input.wakeOnExit ? 1 : 0,
+        input.wakeOnPattern ?? null,
+        input.logPath,
+        input.startedAt,
+      );
+    return this.getBackgroundTask(input.id)!;
+  }
+
+  updateBackgroundTask(
+    id: string,
+    patch: {
+      pid?: number | null;
+      status?: BackgroundTaskStatus;
+      exitCode?: number | null;
+      signal?: string | null;
+      patternMatched?: boolean;
+      logBytes?: number;
+      finishedAt?: number | null;
+    },
+  ): BackgroundTaskRecord | null {
+    const sets: string[] = [];
+    const params: Array<string | number | null> = [];
+    if (patch.pid !== undefined) {
+      sets.push("pid = ?");
+      params.push(patch.pid);
+    }
+    if (patch.status !== undefined) {
+      sets.push("status = ?");
+      params.push(patch.status);
+    }
+    if (patch.exitCode !== undefined) {
+      sets.push("exit_code = ?");
+      params.push(patch.exitCode);
+    }
+    if (patch.signal !== undefined) {
+      sets.push("signal = ?");
+      params.push(patch.signal);
+    }
+    if (patch.patternMatched !== undefined) {
+      sets.push("pattern_matched = ?");
+      params.push(patch.patternMatched ? 1 : 0);
+    }
+    if (patch.logBytes !== undefined) {
+      sets.push("log_bytes = ?");
+      params.push(patch.logBytes);
+    }
+    if (patch.finishedAt !== undefined) {
+      sets.push("finished_at = ?");
+      params.push(patch.finishedAt);
+    }
+    if (sets.length > 0) {
+      params.push(id);
+      this.db.prepare(`UPDATE background_tasks SET ${sets.join(", ")} WHERE id = ?`).run(...params);
+    }
+    return this.getBackgroundTask(id);
+  }
+
+  getBackgroundTask(id: string): BackgroundTaskRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM background_tasks WHERE id = ?`)
+      .get(id) as unknown as RawBackgroundTaskRow | undefined;
+    return row ? mapBackgroundTaskRow(row) : null;
+  }
+
+  listBackgroundTasks(sessionId?: string, limit = 50): BackgroundTaskRecord[] {
+    const capped = Math.min(Math.max(limit, 1), 200);
+    const rows = sessionId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM background_tasks
+             WHERE session_id = ?
+             ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, started_at DESC
+             LIMIT ?`,
+          )
+          .all(sessionId, capped) as unknown as RawBackgroundTaskRow[])
+      : (this.db
+          .prepare(
+            `SELECT * FROM background_tasks
+             ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, started_at DESC
+             LIMIT ?`,
+          )
+          .all(capped) as unknown as RawBackgroundTaskRow[]);
+    return rows.map(mapBackgroundTaskRow);
+  }
+
+  countRunningTasks(sessionId?: string): number {
+    const row = sessionId
+      ? (this.db
+          .prepare(`SELECT COUNT(*) AS n FROM background_tasks WHERE session_id = ? AND status = 'running'`)
+          .get(sessionId) as { n?: number } | undefined)
+      : (this.db
+          .prepare(`SELECT COUNT(*) AS n FROM background_tasks WHERE status = 'running'`)
+          .get() as { n?: number } | undefined);
+    return Number(row?.n ?? 0);
+  }
+
+  // ---- Scheduled Jobs ----
+
+  insertScheduledJob(input: {
+    id: string;
+    sessionId: string;
+    kind: ScheduledJobKind;
+    prompt: string;
+    cronExpr?: string | null;
+    fireAt?: number | null;
+    cancelOn?: string;
+    isDaemon?: boolean;
+    maxIterations?: number | null;
+    createdAt: number;
+  }): ScheduledJobSummary {
+    this.db
+      .prepare(
+        `INSERT INTO scheduled_jobs (
+           id, session_id, kind, prompt, cron_expr, fire_at,
+           cancel_on, is_daemon, max_iterations, fired_count, status,
+           created_at, last_fired_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, NULL)`,
+      )
+      .run(
+        input.id,
+        input.sessionId,
+        input.kind,
+        input.prompt,
+        input.cronExpr ?? null,
+        input.fireAt ?? null,
+        input.cancelOn ?? "never",
+        input.isDaemon ? 1 : 0,
+        input.maxIterations ?? null,
+        input.createdAt,
+      );
+    return this.getScheduledJob(input.id)!;
+  }
+
+  updateScheduledJob(
+    id: string,
+    patch: {
+      fireAt?: number | null;
+      firedCount?: number;
+      status?: ScheduledJobStatus;
+      lastFiredAt?: number | null;
+    },
+  ): ScheduledJobSummary | null {
+    const sets: string[] = [];
+    const params: Array<string | number | null> = [];
+    if (patch.fireAt !== undefined) {
+      sets.push("fire_at = ?");
+      params.push(patch.fireAt);
+    }
+    if (patch.firedCount !== undefined) {
+      sets.push("fired_count = ?");
+      params.push(patch.firedCount);
+    }
+    if (patch.status !== undefined) {
+      sets.push("status = ?");
+      params.push(patch.status);
+    }
+    if (patch.lastFiredAt !== undefined) {
+      sets.push("last_fired_at = ?");
+      params.push(patch.lastFiredAt);
+    }
+    if (sets.length > 0) {
+      params.push(id);
+      this.db.prepare(`UPDATE scheduled_jobs SET ${sets.join(", ")} WHERE id = ?`).run(...params);
+    }
+    return this.getScheduledJob(id);
+  }
+
+  getScheduledJob(id: string): ScheduledJobSummary | null {
+    const row = this.db
+      .prepare(`SELECT * FROM scheduled_jobs WHERE id = ?`)
+      .get(id) as unknown as RawScheduledJobRow | undefined;
+    return row ? mapScheduledJobRow(row) : null;
+  }
+
+  listScheduledJobs(sessionId?: string): ScheduledJobSummary[] {
+    const rows = sessionId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM scheduled_jobs
+             WHERE session_id = ?
+             ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at DESC`,
+          )
+          .all(sessionId) as unknown as RawScheduledJobRow[])
+      : (this.db
+          .prepare(
+            `SELECT * FROM scheduled_jobs
+             ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at DESC`,
+          )
+          .all() as unknown as RawScheduledJobRow[]);
+    return rows.map(mapScheduledJobRow);
+  }
+
+  listActiveScheduledJobs(): ScheduledJobSummary[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM scheduled_jobs WHERE status = 'active' ORDER BY created_at ASC`)
+      .all() as unknown as RawScheduledJobRow[];
+    return rows.map(mapScheduledJobRow);
   }
 }
