@@ -731,19 +731,6 @@ const TurnItem = memo(function TurnItem({
               <span className="font-mono tabular-nums">{(turn.durationMs / 1000).toFixed(1)}s</span>
             </>
           )}
-          {!isLive && turn.usage && (
-            <>
-              <span className="text-zinc-700">·</span>
-              <span className="font-mono tabular-nums">
-                {turn.usage.inputTokens ?? 0} in / {turn.usage.outputTokens ?? 0} out
-              </span>
-              {turn.usage.cachedTokens ? (
-                <span className="font-mono tabular-nums text-emerald-400/75">
-                  ({turn.usage.cachedTokens.toLocaleString()} cached)
-                </span>
-              ) : null}
-            </>
-          )}
           {turn.status === "aborted" && (
             <span className="text-amber-400 font-medium">Stopped</span>
           )}
@@ -765,15 +752,15 @@ const TurnItem = memo(function TurnItem({
               variant="ghost"
               size="sm"
               onClick={() => onInspectTurn(turn.id)}
-              title="Inspect LLM wire requests, prompts, tools, and logs"
-              className="ml-auto gap-1 font-mono text-zinc-500 hover:text-zinc-200"
+              aria-label="Inspect LLM requests"
+              title={
+                llmCount && llmCount > 0
+                  ? `Inspect ${llmCount} LLM request${llmCount > 1 ? "s" : ""}, prompts, tools, logs`
+                  : "Inspect LLM wire requests, prompts, tools, and logs"
+              }
+              className="ml-auto font-mono text-zinc-500 hover:text-zinc-200"
             >
               <Activity className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-amber-400/80" />
-              <span>
-                {llmCount && llmCount > 0
-                  ? `${llmCount} req${llmCount > 1 ? "s" : ""}`
-                  : "Trace"}
-              </span>
             </Button>
           )}
         </div>
