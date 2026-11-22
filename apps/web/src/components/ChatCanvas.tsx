@@ -1431,10 +1431,16 @@ const ChatComposer = memo(function ChatComposer({
                   align="start"
                   variant="ghost"
                   size="md"
+                  aria-haspopup="listbox"
+                  aria-expanded={openMenu === "model"}
                   onClick={() => setOpenMenu((m) => (m === "model" ? null : "model"))}
                   className={cn(
-                    "max-w-full gap-1.5 font-medium sm:px-2.5",
-                    openMenu === "model" && "bg-white/[0.09] text-zinc-100",
+                    // Keyboard focus already tints the button; keep the same
+                    // look while the model popover is open so the trigger never
+                    // loses its "active" state.
+                    "max-w-full gap-1.5 font-medium sm:px-2.5 focus-visible:bg-white/[0.09]",
+                    openMenu === "model" &&
+                      "bg-white/[0.09] text-zinc-100 ring-2 ring-agy-accent/40",
                   )}
                 >
                   <span className="truncate">{activeModelLabel}</span>
