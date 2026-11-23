@@ -71,35 +71,70 @@ function formatTime(ms: number | null | undefined): string {
   return `${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
 }
 
+function formatVersion(version: string): string {
+  const trimmed = version.trim();
+  if (!trimmed) return "";
+  return /^v/i.test(trimmed) || !/^\d/.test(trimmed) ? trimmed : `v${trimmed}`;
+}
+
 async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
     return true;
   } catch {
-    return false;
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      ta.style.top = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
   }
 }
+
+type ConnectOsTab = "unix" | "win" | "win-cmd";
 
 function CopyButton({
   text,
   label = "Copy",
+  disabled = false,
   onToast,
 }: {
   text: string;
   label?: string;
+  disabled?: boolean;
   onToast: NotifyFn;
 }) {
   const [copied, setCopied] = useState(false);
   const doCopy = async () => {
+    if (disabled) return;
     if (await copyText(text)) {
       setCopied(true);
+      onToast("Đã copy vào clipboard.", "success");
       window.setTimeout(() => setCopied(false), 1500);
     } else {
       onToast("Không copy được vào clipboard — tự chọn và copy tay.", "warning");
     }
   };
   return (
-    <Button variant="subtle" size="sm" className="gap-1 shrink-0" onClick={() => void doCopy()}>
+    <Button
+      variant="subtle"
+      size="sm"
+      disabled={disabled}
+      className="gap-1 shrink-0"
+      onClick={() => void doCopy()}
+    >
       {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
       <span>{copied ? "Copied" : label}</span>
     </Button>
@@ -135,6 +170,20 @@ function formatJoinCommand(
   return out;
 }
 
+function toPowerShellEncodedCommand(psCmd: string): string {
+  const bytes = new Uint8Array(psCmd.length * 2);
+  for (let i = 0; i < psCmd.length; i++) {
+    const code = psCmd.charCodeAt(i);
+    bytes[i * 2] = code & 0xff;
+    bytes[i * 2 + 1] = (code >> 8) & 0xff;
+  }
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i] ?? 0);
+  }
+  return `powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${btoa(bin)}`;
+}
+
 function ConnectDevicePanel({
   joinInfo,
   releasesAvailable,
@@ -158,11 +207,13 @@ function ConnectDevicePanel({
   onCfClientSecretChange: (v: string) => void;
   onOmitCfHeadersChange: (v: boolean) => void;
   issuing: boolean;
-  onIssue: (osTab: "unix" | "win") => Promise<void>;
+  onIssue: (osTab: ConnectOsTab) => Promise<void>;
   onClose: () => void;
   onToast: NotifyFn;
 }) {
-  const [osTab, setOsTab] = useState<"unix" | "win">("unix");
+  const [osTab, setOsTab] = useState<ConnectOsTab>(() =>
+    typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent) ? "win" : "unix",
+  );
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -177,21 +228,42 @@ function ConnectDevicePanel({
   const mm = Math.floor(Math.max(0, remainingMs) / 60_000);
   const ss = Math.floor((Math.max(0, remainingMs) % 60_000) / 1000);
   const rawCmd = joinInfo ? (osTab === "unix" ? joinInfo.bashCommand : joinInfo.windowsCommand) : "";
-  const activeCmd = formatJoinCommand(rawCmd, osTab, cfClientId, cfClientSecret, omitCfHeaders);
+  const formattedCmd = formatJoinCommand(
+    rawCmd,
+    osTab === "unix" ? "unix" : "win",
+    cfClientId,
+    cfClientSecret,
+    omitCfHeaders,
+  );
   const missingCfInCmd =
-    !omitCfHeaders && (activeCmd.includes("<CF_CLIENT_ID>") || activeCmd.includes("<CF_CLIENT_SECRET>"));
+    !omitCfHeaders && (formattedCmd.includes("<CF_CLIENT_ID>") || formattedCmd.includes("<CF_CLIENT_SECRET>"));
+  const activeCmd =
+    osTab === "win-cmd" && formattedCmd && !missingCfInCmd
+      ? toPowerShellEncodedCommand(formattedCmd)
+      : formattedCmd;
 
   return (
-    <div className="border-b border-white/[0.06] bg-agy-surface/70 px-4 py-3 space-y-2.5 shrink-0">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+    <div className="flex flex-col min-h-0 max-h-[88dvh]">
+      <div className="px-4 py-3 border-b border-white/[0.06] bg-agy-surface/70 flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
           <Cable className="w-4 h-4 text-amber-300 shrink-0" />
-          <span className="text-xs font-semibold text-zinc-100">Connect New Machine (ssh-fleet)</span>
-          <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-agy-canvas border border-white/[0.06]">
+          <span className="text-sm font-semibold text-zinc-100 truncate">
+            Connect New Machine (ssh-fleet)
+          </span>
+        </div>
+        <Button size="icon-sm" onClick={onClose} aria-label="Close connect dialog">
+          <X className="w-4 h-4" />
+        </Button>
+      </div>
+
+      <div className="p-4 space-y-3 overflow-y-auto min-h-0">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-agy-surface border border-white/[0.06]">
             {(
               [
                 ["unix", "Linux / macOS"],
-                ["win", "Windows"],
+                ["win", "Windows (PowerShell)"],
+                ["win-cmd", "Windows (CMD)"],
               ] as const
             ).map(([k, lbl]) => (
               <Button
@@ -210,109 +282,128 @@ function ConnectDevicePanel({
               </Button>
             ))}
           </div>
-        </div>
-        <div className="flex items-center gap-2">
-          {joinInfo && (
-            <span
-              className={cn(
-                "px-2 py-0.5 rounded-full border text-[10.5px] font-mono",
-                expired
-                  ? "bg-rose-500/10 border-rose-400/25 text-rose-300"
-                  : "bg-emerald-500/10 border-emerald-400/25 text-emerald-300",
-              )}
-            >
-              {expired ? "token hết hạn" : `còn ${mm}:${String(ss).padStart(2, "0")}`}
-            </span>
-          )}
-          <Button variant="primary" size="sm" disabled={issuing} onClick={() => void onIssue(osTab)}>
-            {issuing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cable className="w-3.5 h-3.5" />}
-            <span>{joinInfo ? "Mint Fresh Token" : "Generate Join Command"}</span>
-          </Button>
-          <Button size="icon-sm" onClick={onClose} aria-label="Hide connect panel">
-            <X className="w-3.5 h-3.5" />
-          </Button>
-        </div>
-      </div>
-
-      {releasesAvailable === false && (
-        <div className="rounded-lg border border-amber-400/25 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200/90">
-          Hub chưa có binary release (<code>/dl/sf-*</code>) — chạy{" "}
-          <code className="text-amber-200">pnpm build:sf</code> trên VPS (cấu hình{" "}
-          <code className="text-amber-200">SF_RELEASES_DIR</code> cho <code>sf hub</code>) trước khi join máy mới.
-        </div>
-      )}
-
-      <div className="rounded-lg border border-white/[0.06] bg-agy-canvas/70 px-3 py-2 space-y-1.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[11px] text-zinc-400">
-            CF Access Service Token (chỉ điền trên trình duyệt để nhúng vào lệnh copy, không gửi hay lưu trên server)
-          </span>
-          <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={omitCfHeaders}
-              onChange={(e) => onOmitCfHeadersChange(e.target.checked)}
-              className="accent-amber-400 rounded"
-            />
-            <span>Local/LAN (bỏ qua CF Access)</span>
-          </label>
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-          <input
-            type="text"
-            value={cfClientId}
-            onChange={(e) => onCfClientIdChange(e.target.value)}
-            disabled={omitCfHeaders}
-            autoComplete="off"
-            spellCheck={false}
-            placeholder="CF-Access-Client-Id (vd: ...access)"
-            className="h-7 px-2.5 rounded-md bg-agy-surface border border-white/[0.08] text-[11px] font-mono text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50 disabled:opacity-45"
-          />
-          <input
-            type="password"
-            value={cfClientSecret}
-            onChange={(e) => onCfClientSecretChange(e.target.value)}
-            disabled={omitCfHeaders}
-            autoComplete="off"
-            spellCheck={false}
-            placeholder="CF-Access-Client-Secret"
-            className="h-7 px-2.5 rounded-md bg-agy-surface border border-white/[0.08] text-[11px] font-mono text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50 disabled:opacity-45"
-          />
-        </div>
-      </div>
-
-      {joinInfo ? (
-        <div className="space-y-2">
           <div className="flex items-center gap-2">
-            <code className="flex-1 min-w-0 overflow-x-auto whitespace-nowrap rounded-lg border border-white/[0.08] bg-agy-canvas px-3 py-2 text-[11.5px] font-mono text-amber-200/90 select-all">
-              {activeCmd}
-            </code>
-            <CopyButton text={activeCmd} onToast={onToast} />
+            {joinInfo && (
+              <span
+                className={cn(
+                  "px-2 py-0.5 rounded-full border text-[10.5px] font-mono",
+                  expired
+                    ? "bg-rose-500/10 border-rose-400/25 text-rose-300"
+                    : "bg-emerald-500/10 border-emerald-400/25 text-emerald-300",
+                )}
+              >
+                {expired ? "token hết hạn" : `còn ${mm}:${String(ss).padStart(2, "0")}`}
+              </span>
+            )}
+            <Button variant="primary" size="sm" disabled={issuing} onClick={() => void onIssue(osTab)}>
+              {issuing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cable className="w-3.5 h-3.5" />}
+              <span>{joinInfo ? "Mint Fresh Token" : "Generate Join Command"}</span>
+            </Button>
           </div>
-          {joinInfo.hubUrlIsLoopback && (
-            <p className="text-[11px] text-amber-300/90">
-              Lưu ý: Hub URL hiện là loopback (<code>{joinInfo.hubUrl}</code>). Để connect từ máy khác, cấu hình{" "}
-              <code className="text-amber-200">SF_HUB_PUBLIC_URL</code> trong Token Studio hoặc{" "}
-              <code className="text-amber-200">SF_PUBLIC_URL</code> trên <code>sf hub</code>.
-            </p>
-          )}
-          {missingCfInCmd && (
-            <p className="text-[11px] text-amber-300/90">
-              Lệnh vẫn còn placeholder <code className="text-amber-200">&lt;CF_CLIENT_ID&gt;</code> /{" "}
-              <code className="text-amber-200">&lt;CF_CLIENT_SECRET&gt;</code> — điền ở ô trên (hoặc bật Local/LAN nếu không đi qua CF Access) trước khi chạy.
-            </p>
-          )}
-          <p className="text-[11px] text-zinc-500">
-            Token dùng 1 lần (hết hạn sau {Math.round(joinInfo.ttlSec / 60)} phút), tải trực tiếp{" "}
-            <code>/dl/install.{osTab === "win" ? "ps1" : "sh"}</code> + binary <code>sf</code> từ Hub (xác thực 2 lớp + SHA-256, không qua URL công khai) và tự cài service nền.
-          </p>
         </div>
-      ) : (
-        <p className="text-[11.5px] text-zinc-400">
-          Bấm <span className="text-zinc-200 font-medium">Generate Join Command</span> để xin one-time join token từ{" "}
-          <code className="text-amber-200/90">sf hub</code> và copy lệnh cài + kết nối 1 dòng.
-        </p>
-      )}
+
+        {releasesAvailable === false && (
+          <div className="rounded-lg border border-amber-400/25 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200/90">
+            Hub chưa có binary release (<code>/dl/sf-*</code>) — chạy{" "}
+            <code className="text-amber-200">pnpm build:sf</code> trên VPS (cấu hình{" "}
+            <code className="text-amber-200">SF_RELEASES_DIR</code> cho <code>sf hub</code>) trước khi join máy mới.
+          </div>
+        )}
+
+        <div className="rounded-lg border border-white/[0.06] bg-agy-surface/70 px-3 py-2.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] text-zinc-400">
+              CF Access Service Token (chỉ điền trên trình duyệt để nhúng vào lệnh copy, không gửi hay lưu trên server)
+            </span>
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={omitCfHeaders}
+                onChange={(e) => onOmitCfHeadersChange(e.target.checked)}
+                className="accent-amber-400 rounded"
+              />
+              <span>Local/LAN (bỏ qua CF Access)</span>
+            </label>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <input
+              type="text"
+              value={cfClientId}
+              onChange={(e) => onCfClientIdChange(e.target.value)}
+              disabled={omitCfHeaders}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="CF-Access-Client-Id (vd: ...access)"
+              className="h-8 px-2.5 rounded-md bg-agy-canvas border border-white/[0.08] text-[11px] font-mono text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50 disabled:opacity-45"
+            />
+            <input
+              type="password"
+              value={cfClientSecret}
+              onChange={(e) => onCfClientSecretChange(e.target.value)}
+              disabled={omitCfHeaders}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="CF-Access-Client-Secret"
+              className="h-8 px-2.5 rounded-md bg-agy-canvas border border-white/[0.08] text-[11px] font-mono text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50 disabled:opacity-45"
+            />
+          </div>
+        </div>
+
+        {joinInfo ? (
+          <div className="space-y-2">
+            <div className="flex items-start gap-2">
+              <code className="flex-1 min-w-0 max-h-40 overflow-y-auto break-all whitespace-pre-wrap rounded-lg border border-white/[0.08] bg-agy-surface px-3 py-2 text-[11.5px] font-mono text-amber-200/90 select-all">
+                {activeCmd}
+              </code>
+              <CopyButton
+                text={activeCmd}
+                disabled={osTab === "win-cmd" && missingCfInCmd}
+                onToast={onToast}
+              />
+            </div>
+            {osTab === "win-cmd" ? (
+              missingCfInCmd ? (
+                <p className="text-[11px] text-amber-300/90">
+                  Điền CF-Access-Client-Id &amp; Secret ở trên (hoặc bật Local/LAN) để tự động mã hoá lệnh chạy được trực tiếp trong CMD (không lỗi ký tự đặc biệt).
+                </p>
+              ) : (
+                <p className="text-[11px] text-emerald-300/90">
+                  Lệnh Base64 (<code className="text-emerald-200">-EncodedCommand</code>) chạy trực tiếp được trong cả{" "}
+                  <span className="font-medium">cmd.exe</span>, <span className="font-medium">PowerShell</span>, lẫn{" "}
+                  <span className="font-medium">Win+R</span> — không dính ký tự <code>$</code>, <code>&lt;</code> hay ngoặc kép. Nếu Windows Console không nhận Ctrl+V, dùng chuột phải hoặc Shift+Insert để dán.
+                </p>
+              )
+            ) : osTab === "win" ? (
+              <p className="text-[11px] text-zinc-300">
+                Chạy trong <span className="font-medium text-amber-200">Windows PowerShell</span> (nếu muốn chạy trong{" "}
+                <code>cmd.exe</code>, chuyển sang tab <span className="font-medium text-amber-200">Windows (CMD)</span>). Nếu cửa sổ Console không nhận Ctrl+V, thử chuột phải hoặc Shift+Insert để dán.
+              </p>
+            ) : null}
+            {joinInfo.hubUrlIsLoopback && (
+              <p className="text-[11px] text-amber-300/90">
+                Lưu ý: Hub URL hiện là loopback (<code>{joinInfo.hubUrl}</code>). Để connect từ máy khác, cấu hình{" "}
+                <code className="text-amber-200">SF_HUB_PUBLIC_URL</code> trong Token Studio hoặc{" "}
+                <code className="text-amber-200">SF_PUBLIC_URL</code> trên <code>sf hub</code>.
+              </p>
+            )}
+            {missingCfInCmd && osTab !== "win-cmd" && (
+              <p className="text-[11px] text-amber-300/90">
+                Lệnh vẫn còn placeholder <code className="text-amber-200">&lt;CF_CLIENT_ID&gt;</code> /{" "}
+                <code className="text-amber-200">&lt;CF_CLIENT_SECRET&gt;</code> — điền ở ô trên (hoặc bật Local/LAN nếu không đi qua CF Access) trước khi chạy.
+              </p>
+            )}
+            <p className="text-[11px] text-zinc-500">
+              Token dùng 1 lần (hết hạn sau {Math.round(joinInfo.ttlSec / 60)} phút), tải trực tiếp{" "}
+              <code>/dl/install.{osTab === "unix" ? "sh" : "ps1"}</code> + binary <code>sf</code> từ Hub (xác thực 2 lớp + SHA-256, không qua URL công khai) và tự cài service nền.
+            </p>
+          </div>
+        ) : (
+          <p className="text-[11.5px] text-zinc-400">
+            Bấm <span className="text-zinc-200 font-medium">Generate Join Command</span> để xin one-time join token từ{" "}
+            <code className="text-amber-200/90">sf hub</code> và copy lệnh cài + kết nối 1 dòng.
+          </p>
+        )}
+      </div>
     </div>
   );
 }
@@ -447,6 +538,7 @@ export function NodesModal({
   useEffect(() => {
     if (!open) {
       // Clear transient sensitive values when closing modal.
+      setConnectOpen(false);
       setJoinInfo(null);
       setCfClientId("");
       setCfClientSecret("");
@@ -524,16 +616,44 @@ export function NodesModal({
     [loadDir],
   );
 
-  const issueJoinToken = async (osTab: "unix" | "win" = "unix") => {
+  const issueJoinToken = async (osTab: ConnectOsTab = "unix") => {
     if (issuingJoin) return;
     setIssuingJoin(true);
     try {
       const res = await api.createNodeJoinToken();
       setJoinInfo(res.connect);
-      const rawCmd = osTab === "win" ? res.connect.windowsCommand : res.connect.bashCommand;
-      const cmd = formatJoinCommand(rawCmd, osTab, cfClientId, cfClientSecret, omitCfHeaders);
+      const rawCmd = osTab === "unix" ? res.connect.bashCommand : res.connect.windowsCommand;
+      const formatted = formatJoinCommand(
+        rawCmd,
+        osTab === "unix" ? "unix" : "win",
+        cfClientId,
+        cfClientSecret,
+        omitCfHeaders,
+      );
+      if (osTab === "win-cmd") {
+        const missingCf =
+          !omitCfHeaders &&
+          (formatted.includes("<CF_CLIENT_ID>") || formatted.includes("<CF_CLIENT_SECRET>"));
+        if (missingCf) {
+          onToast(
+            "Đã tạo join token — điền CF-Access-Client-Id & Secret ở trên (hoặc bật Local/LAN) để mã hoá lệnh cho CMD.",
+            "warning",
+          );
+          return;
+        }
+        const encoded = toPowerShellEncodedCommand(formatted);
+        if (await copyText(encoded)) {
+          onToast(
+            "Đã tạo join token (hết hạn sau 5 phút) và copy lệnh Windows CMD (Base64).",
+            "success",
+          );
+        } else {
+          onToast("Đã tạo join token — copy lệnh CMD bên dưới.", "success");
+        }
+        return;
+      }
       const osLabel = osTab === "win" ? "Windows PowerShell" : "Linux/macOS";
-      if (await copyText(cmd)) {
+      if (await copyText(formatted)) {
         onToast(`Đã tạo join token (hết hạn sau 5 phút) và copy lệnh ${osLabel}.`, "success");
       } else {
         onToast("Đã tạo join token — copy lệnh bên dưới.", "success");
@@ -891,10 +1011,19 @@ export function NodesModal({
   const selectedPowerMeta = selectedNode ? getPowerStateMeta(selectedNode) : null;
   const isKeepAwake = selectedNode?.powerState === "keep-awake";
 
+  const handleMainClose = useCallback(() => {
+    if (connectOpen) {
+      setConnectOpen(false);
+    } else {
+      onClose();
+    }
+  }, [connectOpen, onClose]);
+
   return (
+    <>
     <ModalShell
       open={open}
-      onClose={onClose}
+      onClose={handleMainClose}
       ariaLabel="Fleet & Remote Nodes"
       panelClassName="w-[min(1260px,96vw)] h-[min(820px,92dvh)] sm:h-[min(820px,88vh)] bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
     >
@@ -945,7 +1074,7 @@ export function NodesModal({
           {hub?.reachable && hub.version && (
             <span className="hidden lg:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-white/[0.07] bg-agy-surface text-[10.5px] font-mono text-zinc-400">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-              sf hub {hub.version}
+              sf hub {formatVersion(hub.version)}
             </span>
           )}
         </div>
@@ -984,24 +1113,6 @@ export function NodesModal({
             Kiểm tra SF_HUB_URL ({hub.url}) &amp; SF_HUB_TOKEN
           </span>
         </div>
-      )}
-
-      {/* Collapsible Connect Device panel */}
-      {connectOpen && (
-        <ConnectDevicePanel
-          joinInfo={joinInfo}
-          releasesAvailable={hub?.releasesAvailable}
-          cfClientId={cfClientId}
-          cfClientSecret={cfClientSecret}
-          omitCfHeaders={omitCfHeaders}
-          onCfClientIdChange={setCfClientId}
-          onCfClientSecretChange={setCfClientSecret}
-          onOmitCfHeadersChange={setOmitCfHeaders}
-          issuing={issuingJoin}
-          onIssue={issueJoinToken}
-          onClose={() => setConnectOpen(false)}
-          onToast={onToast}
-        />
       )}
 
       {/* Main content */}
@@ -1374,7 +1485,7 @@ export function NodesModal({
                     {selectedNode.localIps && selectedNode.localIps.length > 0 && (
                       <span>ip: {selectedNode.localIps.join(", ")}</span>
                     )}
-                    {selectedNode.version && <span>v{selectedNode.version}</span>}
+                    {selectedNode.version && <span>{formatVersion(selectedNode.version)}</span>}
                     <span>seen: {formatTime(selectedNode.lastSeenAt)}</span>
                   </div>
 
@@ -1910,5 +2021,28 @@ export function NodesModal({
         </div>
       )}
     </ModalShell>
+
+    <ModalShell
+      open={open && connectOpen}
+      onClose={() => setConnectOpen(false)}
+      ariaLabel="Connect New Machine"
+      panelClassName="w-[min(680px,94vw)] max-h-[88dvh] bg-agy-canvas border border-white/[0.10] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden"
+    >
+      <ConnectDevicePanel
+        joinInfo={joinInfo}
+        releasesAvailable={hub?.releasesAvailable}
+        cfClientId={cfClientId}
+        cfClientSecret={cfClientSecret}
+        omitCfHeaders={omitCfHeaders}
+        onCfClientIdChange={setCfClientId}
+        onCfClientSecretChange={setCfClientSecret}
+        onOmitCfHeadersChange={setOmitCfHeaders}
+        issuing={issuingJoin}
+        onIssue={issueJoinToken}
+        onClose={() => setConnectOpen(false)}
+        onToast={onToast}
+      />
+    </ModalShell>
+    </>
   );
 }

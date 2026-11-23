@@ -1,6 +1,6 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal as XTerm } from "@xterm/xterm";
-import { RotateCw, Terminal as TerminalIcon } from "lucide-react";
+import { ClipboardPaste, RotateCw, Terminal as TerminalIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { buildWsUrl } from "../lib/api";
 import { Button } from "./ui/Button";
@@ -82,6 +82,40 @@ export function TerminalDrawer({
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(el);
+    term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type !== "keydown") return true;
+      const key = ev.key.toLowerCase();
+      if (ev.ctrlKey && !ev.metaKey && !ev.altKey && key === "c") {
+        if (ev.shiftKey || term.hasSelection()) {
+          const sel = term.getSelection();
+          if (sel) {
+            void navigator.clipboard?.writeText(sel).catch(() => {});
+          }
+          term.clearSelection();
+          ev.preventDefault();
+          return false;
+        }
+        return true;
+      }
+      if (ev.ctrlKey && !ev.metaKey && !ev.altKey && key === "v") {
+        if (!ev.shiftKey) {
+          // Let xterm's textarea receive the browser's native paste event instead of sending ^V
+          return false;
+        }
+        ev.preventDefault();
+        void navigator.clipboard
+          ?.readText()
+          .then((text) => {
+            if (text) term.paste(text);
+          })
+          .catch(() => {});
+        return false;
+      }
+      if (ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key === "Insert") {
+        return false;
+      }
+      return true;
+    });
     termRef.current = term;
     fitAddonRef.current = fitAddon;
 
@@ -166,6 +200,18 @@ export function TerminalDrawer({
     };
   }, [workspaceRoot, directNodeKey, directDirKey, sessionNonce]);
 
+  const handleToolbarPaste = () => {
+    void navigator.clipboard
+      ?.readText()
+      .then((text) => {
+        if (text && termRef.current) {
+          termRef.current.paste(text);
+          termRef.current.focus();
+        }
+      })
+      .catch(() => {});
+  };
+
   return (
     <div className="h-full flex flex-col bg-agy-sidebar">
       <div className="h-11 sm:h-9 px-3 border-b border-white/[0.06] flex items-center justify-between shrink-0 select-none">
@@ -178,9 +224,19 @@ export function TerminalDrawer({
             }`}
           />
         </div>
-        <Button size="icon-sm" onClick={() => setSessionNonce((n) => n + 1)} title="Restart Shell" className="shrink-0">
-          <RotateCw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-        </Button>
+        <div className="flex items-center gap-1 shrink-0">
+          <Button
+            size="icon-sm"
+            onClick={handleToolbarPaste}
+            title="Paste from clipboard"
+            className="shrink-0"
+          >
+            <ClipboardPaste className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+          </Button>
+          <Button size="icon-sm" onClick={() => setSessionNonce((n) => n + 1)} title="Restart Shell" className="shrink-0">
+            <RotateCw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+          </Button>
+        </div>
       </div>
       <div ref={containerRef} className="flex-1 min-h-0 p-2 overflow-hidden" />
     </div>

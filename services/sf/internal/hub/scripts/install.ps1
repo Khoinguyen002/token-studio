@@ -1,4 +1,5 @@
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Hub = if ($env:SF_HUB) { $env:SF_HUB.Trim().TrimEnd("/") } else { "" }
 $Token = if ($env:SF_TOKEN) { $env:SF_TOKEN.Trim() } else { "" }
@@ -56,6 +57,17 @@ try {
         throw "Checksum mismatch for $Asset (got $GotSum, want $WantSum)"
     }
 
+    Get-Process -Name sf -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
+    if (Test-Path $Target) {
+        $OldTarget = "$Target.old"
+        Remove-Item -Force -Path $OldTarget -ErrorAction SilentlyContinue
+        try {
+            Move-Item -Force -Path $Target -Destination $OldTarget -ErrorAction Stop
+        } catch {
+            # ignore if already removed
+        }
+    }
     Move-Item -Force -Path $TmpFile -Destination $Target
 } finally {
     if (Test-Path $TmpFile) { Remove-Item -Force $TmpFile -ErrorAction SilentlyContinue }

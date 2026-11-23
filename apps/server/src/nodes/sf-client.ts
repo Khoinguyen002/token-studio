@@ -523,6 +523,7 @@ export class SfClient {
       `$env:SF_HUB="${hubUrl}"; $env:SF_TOKEN="${jt.join_token}"; ` +
       `$env:SF_CF_CLIENT_ID="<CF_CLIENT_ID>"; $env:SF_CF_CLIENT_SECRET="<CF_CLIENT_SECRET>"; ` +
       `if($env:SF_CF_CLIENT_ID -like "<*" -or $env:SF_CF_CLIENT_SECRET -like "<*"){throw "Replace <CF_CLIENT_ID> and <CF_CLIENT_SECRET> first"}; ` +
+      `[Net.ServicePointManager]::SecurityProtocol=3072; ` +
       `$h=@{"Authorization"="Bearer $env:SF_TOKEN"}; ` +
       `if($env:SF_CF_CLIENT_ID -and $env:SF_CF_CLIENT_SECRET){$h["CF-Access-Client-Id"]=$env:SF_CF_CLIENT_ID; $h["CF-Access-Client-Secret"]=$env:SF_CF_CLIENT_SECRET}; ` +
       `irm "$env:SF_HUB/dl/install.ps1" -Headers $h | iex`;
