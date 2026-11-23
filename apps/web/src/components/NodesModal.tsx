@@ -1,34 +1,63 @@
-import type { RemoteDirEntry, RemoteNodeConnectInfo, RemoteNodeSummary } from "@studio/protocol";
+import type {
+  CreateWakeRelayResult,
+  FleetHubInfo,
+  FleetJoinTokenResult,
+  NodePowerAction,
+  RemoteDirEntry,
+  RemoteNodeSummary,
+  WakeRelaySummary,
+} from "@studio/protocol";
 import {
+  ArrowUpCircle,
   Cable,
   Check,
   ChevronRight,
+  Coffee,
   Copy,
+  ExternalLink,
   FileCode2,
   FilePlus,
   Folder,
   FolderPlus,
+  KeyRound,
   Laptop,
-  Plus,
+  Loader2,
+  Lock,
+  Moon,
+  Pencil,
+  Power,
+  PowerOff,
+  Radio,
   RefreshCw,
+  RotateCw,
+  Search,
   Terminal,
   Trash2,
-  Unplug,
+  Wifi,
   X,
+  Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { cn } from "../lib/cn";
+import { canWakeNode, getPowerStateMeta } from "../lib/node-status";
 import { CodeWorkspace, type OpenTab } from "./CodeWorkspace";
 import { ModalShell } from "./ModalShell";
-import { Button } from "./ui/Button";
+import { TerminalDrawer } from "./TerminalDrawer";
 import type { NotifyFn } from "./ToastViewport";
+import { Button } from "./ui/Button";
 
 interface NodesModalProps {
   open: boolean;
   onClose: () => void;
   onToast: NotifyFn;
+  onSelectWorkspace?: (nodeId: string) => void;
+  onNodesChanged?: () => void;
 }
+
+type TopTab = "machines" | "relays";
+type DetailTab = "files" | "terminal";
+type NodeFilter = "all" | "online" | "offline";
 
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -36,8 +65,8 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function formatMtime(ms: number): string {
-  if (!ms) return "";
+function formatTime(ms: number | null | undefined): string {
+  if (!ms) return "never";
   const d = new Date(ms);
   return `${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
 }
@@ -51,284 +80,744 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-function ConnectPanel({ nodeId, onToast }: { nodeId: string; onToast: NotifyFn }) {
-  // The connect command (and its token) only exists after the user presses
-  // Copy: the server issues a one-time token with a 5-minute TTL at that moment.
-  const [connect, setConnect] = useState<RemoteNodeConnectInfo | null>(null);
-  const [copied, setCopied] = useState<"bash" | "win" | null>(null);
-  const [issuing, setIssuing] = useState<"bash" | "win" | null>(null);
+function CopyButton({
+  text,
+  label = "Copy",
+  onToast,
+}: {
+  text: string;
+  label?: string;
+  onToast: NotifyFn;
+}) {
+  const [copied, setCopied] = useState(false);
+  const doCopy = async () => {
+    if (await copyText(text)) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } else {
+      onToast("Không copy được vào clipboard — tự chọn và copy tay.", "warning");
+    }
+  };
+  return (
+    <Button variant="subtle" size="sm" className="gap-1 shrink-0" onClick={() => void doCopy()}>
+      {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+      <span>{copied ? "Copied" : label}</span>
+    </Button>
+  );
+}
+
+function escapeDoubleQuotedShell(val: string): string {
+  return val.replace(/([\\"$`])/g, "\\$1");
+}
+
+function escapeDoubleQuotedPowerShell(val: string): string {
+  return val.replace(/([`"$])/g, "`$1");
+}
+
+function formatJoinCommand(
+  rawCmd: string,
+  osTab: "unix" | "win",
+  cfClientId: string,
+  cfClientSecret: string,
+  omitCfHeaders: boolean,
+): string {
+  if (!rawCmd) return "";
+  const idVal = omitCfHeaders ? "" : cfClientId.trim();
+  const secretVal = omitCfHeaders ? "" : cfClientSecret.trim();
+  const escapeFn = osTab === "win" ? escapeDoubleQuotedPowerShell : escapeDoubleQuotedShell;
+  let out = rawCmd;
+  if (omitCfHeaders || idVal) {
+    out = out.replace("<CF_CLIENT_ID>", () => escapeFn(idVal));
+  }
+  if (omitCfHeaders || secretVal) {
+    out = out.replace("<CF_CLIENT_SECRET>", () => escapeFn(secretVal));
+  }
+  return out;
+}
+
+function ConnectDevicePanel({
+  joinInfo,
+  releasesAvailable,
+  cfClientId,
+  cfClientSecret,
+  omitCfHeaders,
+  onCfClientIdChange,
+  onCfClientSecretChange,
+  onOmitCfHeadersChange,
+  issuing,
+  onIssue,
+  onClose,
+  onToast,
+}: {
+  joinInfo: FleetJoinTokenResult | null;
+  releasesAvailable?: boolean;
+  cfClientId: string;
+  cfClientSecret: string;
+  omitCfHeaders: boolean;
+  onCfClientIdChange: (v: string) => void;
+  onCfClientSecretChange: (v: string) => void;
+  onOmitCfHeadersChange: (v: boolean) => void;
+  issuing: boolean;
+  onIssue: (osTab: "unix" | "win") => Promise<void>;
+  onClose: () => void;
+  onToast: NotifyFn;
+}) {
+  const [osTab, setOsTab] = useState<"unix" | "win">("unix");
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
-    if (!connect) return;
+    if (!joinInfo) return;
+    setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [connect]);
+  }, [joinInfo]);
 
-  const doCopy = async (kind: "bash" | "win") => {
-    if (issuing) return;
-    setIssuing(kind);
-    try {
-      const res = await api.issueNodeConnectToken(nodeId);
-      setConnect(res.connect);
-      setNow(Date.now());
-      const text = kind === "bash" ? res.connect.bashCommand : res.connect.windowsCommand;
-      if (await copyText(text)) {
-        setCopied(kind);
-        window.setTimeout(() => setCopied((v) => (v === kind ? null : v)), 1500);
-        onToast("Đã copy lệnh connect + cài service — token dùng 1 lần, hết hạn sau 5 phút.", "success");
-      } else {
-        onToast("Không copy được vào clipboard — lệnh đã hiện bên dưới, tự copy tay.", "warning");
-      }
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Failed to issue connect token", "error");
-    } finally {
-      setIssuing(null);
-    }
-  };
-
-  const remainingMs = connect ? connect.expiresAt - now : 0;
-  const expired = connect !== null && remainingMs <= 0;
+  const remainingMs = joinInfo ? joinInfo.expiresAt - now : 0;
+  const expired = joinInfo !== null && remainingMs <= 0;
   const mm = Math.floor(Math.max(0, remainingMs) / 60_000);
   const ss = Math.floor((Math.max(0, remainingMs) % 60_000) / 1000);
-
-  const block = (kind: "bash" | "win", label: string, command: string | null) => (
-    <div className="space-y-1">
-      <div className="flex items-center justify-between">
-        <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">{label}</span>
-        <Button
-          variant="subtle"
-          size="sm"
-          className="gap-1"
-          disabled={issuing !== null}
-          onClick={() => void doCopy(kind)}
-        >
-          {copied === kind ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-          <span>{issuing === kind ? "Issuing…" : copied === kind ? "Copied" : "Copy"}</span>
-        </Button>
-      </div>
-      <code className="block w-full overflow-x-auto whitespace-nowrap rounded-lg border border-white/[0.08] bg-agy-canvas px-3 py-2 text-[11.5px] font-mono text-amber-200/90 select-all">
-        {command ?? "Bấm Copy để sinh lệnh — token chỉ được tạo lúc copy."}
-      </code>
-    </div>
-  );
+  const rawCmd = joinInfo ? (osTab === "unix" ? joinInfo.bashCommand : joinInfo.windowsCommand) : "";
+  const activeCmd = formatJoinCommand(rawCmd, osTab, cfClientId, cfClientSecret, omitCfHeaders);
+  const missingCfInCmd =
+    !omitCfHeaders && (activeCmd.includes("<CF_CLIENT_ID>") || activeCmd.includes("<CF_CLIENT_SECRET>"));
 
   return (
-    <div className="space-y-3 border-b border-white/[0.06] bg-agy-surface/50 px-3 py-3">
-      <div className="flex items-start justify-between gap-2">
-        <p className="text-[12px] text-zinc-400 leading-relaxed">
-          Mở terminal trên máy cần connect, chạy <span className="text-zinc-200 font-medium">đúng 1 lệnh</span> dưới đây:
-          connect + cài service nền tự khởi động theo OS — <span className="text-zinc-200 font-medium">đóng terminal không chết</span>.
-          Root mặc định là thư mục chạy lệnh; muốn chia sẻ thư mục khác: thêm{" "}
-          <code className="text-amber-200/90">--root DIR</code> (bash) hoặc đặt{" "}
-          <code className="text-amber-200/90">$env:K_ROOT='DIR'</code> (Windows).
-        </p>
-        {connect && (
-          <span
-            className={cn(
-              "shrink-0 px-2 py-0.5 rounded-md border text-[10.5px] font-mono",
-              expired
-                ? "bg-rose-500/10 border-rose-400/25 text-rose-300"
-                : "bg-emerald-500/10 border-emerald-400/25 text-emerald-300",
-            )}
-          >
-            {expired ? "token hết hạn" : `token còn ${mm}:${String(ss).padStart(2, "0")}`}
-          </span>
-        )}
+    <div className="border-b border-white/[0.06] bg-agy-surface/70 px-4 py-3 space-y-2.5 shrink-0">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Cable className="w-4 h-4 text-amber-300 shrink-0" />
+          <span className="text-xs font-semibold text-zinc-100">Connect New Machine (ssh-fleet)</span>
+          <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-agy-canvas border border-white/[0.06]">
+            {(
+              [
+                ["unix", "Linux / macOS"],
+                ["win", "Windows"],
+              ] as const
+            ).map(([k, lbl]) => (
+              <Button
+                key={k}
+                variant="bare"
+                size="auto"
+                onClick={() => setOsTab(k)}
+                className={cn(
+                  "px-2.5 py-1 text-[11px]",
+                  osTab === k
+                    ? "bg-agy-elevated text-zinc-100"
+                    : "text-zinc-400 hover:text-zinc-200",
+                )}
+              >
+                {lbl}
+              </Button>
+            ))}
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          {joinInfo && (
+            <span
+              className={cn(
+                "px-2 py-0.5 rounded-full border text-[10.5px] font-mono",
+                expired
+                  ? "bg-rose-500/10 border-rose-400/25 text-rose-300"
+                  : "bg-emerald-500/10 border-emerald-400/25 text-emerald-300",
+              )}
+            >
+              {expired ? "token hết hạn" : `còn ${mm}:${String(ss).padStart(2, "0")}`}
+            </span>
+          )}
+          <Button variant="primary" size="sm" disabled={issuing} onClick={() => void onIssue(osTab)}>
+            {issuing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cable className="w-3.5 h-3.5" />}
+            <span>{joinInfo ? "Mint Fresh Token" : "Generate Join Command"}</span>
+          </Button>
+          <Button size="icon-sm" onClick={onClose} aria-label="Hide connect panel">
+            <X className="w-3.5 h-3.5" />
+          </Button>
+        </div>
       </div>
-      {block("bash", "Linux / macOS", connect?.bashCommand ?? null)}
-      {block("win", "Windows (cmd hoặc PowerShell)", connect?.windowsCommand ?? null)}
-      <p className="text-[11px] text-zinc-500 leading-relaxed">
-        Token dùng <span className="text-zinc-300">1 lần</span>, hết hạn sau{" "}
-        <span className="text-zinc-300">5 phút</span>, chỉ sinh khi bấm Copy — copy lại là token mới, token cũ thành vô hiệu. Chạy lệnh mới tự động ghi đè credential cũ trên máy đó và thu hồi credential trước của node này.
-        {expired ? " Token cũ đã hết hạn: bấm Copy để tạo token mới." : ""}
-      </p>
-      <p className="text-[11px] text-zinc-500 leading-relaxed">
-        Muốn chạy foreground (không service): bỏ{" "}
-        <code className="text-zinc-300">--install-service</code> /{" "}
-        <code className="text-zinc-300">$env:K_INSTALL_SERVICE='1'</code> khỏi lệnh. Đã cài service thì đừng chạy connect tay song song.
-      </p>
-      <p className="text-[11px] text-zinc-500 leading-relaxed">
-        Script báo redirect 302? Vào Cloudflare Zero Trust → Access → Applications, thêm app self-hosted cho path{" "}
-        <code className="text-zinc-300">tunnel</code> của domain này với policy <span className="text-zinc-300">Bypass (Everyone)</span>.
-        Tunnel được bảo vệ bằng token riêng của node.
-      </p>
+
+      {releasesAvailable === false && (
+        <div className="rounded-lg border border-amber-400/25 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200/90">
+          Hub chưa có binary release (<code>/dl/sf-*</code>) — chạy{" "}
+          <code className="text-amber-200">pnpm build:sf</code> trên VPS (cấu hình{" "}
+          <code className="text-amber-200">SF_RELEASES_DIR</code> cho <code>sf hub</code>) trước khi join máy mới.
+        </div>
+      )}
+
+      <div className="rounded-lg border border-white/[0.06] bg-agy-canvas/70 px-3 py-2 space-y-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-zinc-400">
+            CF Access Service Token (chỉ điền trên trình duyệt để nhúng vào lệnh copy, không gửi hay lưu trên server)
+          </span>
+          <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={omitCfHeaders}
+              onChange={(e) => onOmitCfHeadersChange(e.target.checked)}
+              className="accent-amber-400 rounded"
+            />
+            <span>Local/LAN (bỏ qua CF Access)</span>
+          </label>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <input
+            type="text"
+            value={cfClientId}
+            onChange={(e) => onCfClientIdChange(e.target.value)}
+            disabled={omitCfHeaders}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="CF-Access-Client-Id (vd: ...access)"
+            className="h-7 px-2.5 rounded-md bg-agy-surface border border-white/[0.08] text-[11px] font-mono text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50 disabled:opacity-45"
+          />
+          <input
+            type="password"
+            value={cfClientSecret}
+            onChange={(e) => onCfClientSecretChange(e.target.value)}
+            disabled={omitCfHeaders}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="CF-Access-Client-Secret"
+            className="h-7 px-2.5 rounded-md bg-agy-surface border border-white/[0.08] text-[11px] font-mono text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50 disabled:opacity-45"
+          />
+        </div>
+      </div>
+
+      {joinInfo ? (
+        <div className="space-y-2">
+          <div className="flex items-center gap-2">
+            <code className="flex-1 min-w-0 overflow-x-auto whitespace-nowrap rounded-lg border border-white/[0.08] bg-agy-canvas px-3 py-2 text-[11.5px] font-mono text-amber-200/90 select-all">
+              {activeCmd}
+            </code>
+            <CopyButton text={activeCmd} onToast={onToast} />
+          </div>
+          {joinInfo.hubUrlIsLoopback && (
+            <p className="text-[11px] text-amber-300/90">
+              Lưu ý: Hub URL hiện là loopback (<code>{joinInfo.hubUrl}</code>). Để connect từ máy khác, cấu hình{" "}
+              <code className="text-amber-200">SF_HUB_PUBLIC_URL</code> trong Token Studio hoặc{" "}
+              <code className="text-amber-200">SF_PUBLIC_URL</code> trên <code>sf hub</code>.
+            </p>
+          )}
+          {missingCfInCmd && (
+            <p className="text-[11px] text-amber-300/90">
+              Lệnh vẫn còn placeholder <code className="text-amber-200">&lt;CF_CLIENT_ID&gt;</code> /{" "}
+              <code className="text-amber-200">&lt;CF_CLIENT_SECRET&gt;</code> — điền ở ô trên (hoặc bật Local/LAN nếu không đi qua CF Access) trước khi chạy.
+            </p>
+          )}
+          <p className="text-[11px] text-zinc-500">
+            Token dùng 1 lần (hết hạn sau {Math.round(joinInfo.ttlSec / 60)} phút), tải trực tiếp{" "}
+            <code>/dl/install.{osTab === "win" ? "ps1" : "sh"}</code> + binary <code>sf</code> từ Hub (xác thực 2 lớp + SHA-256, không qua URL công khai) và tự cài service nền.
+          </p>
+        </div>
+      ) : (
+        <p className="text-[11.5px] text-zinc-400">
+          Bấm <span className="text-zinc-200 font-medium">Generate Join Command</span> để xin one-time join token từ{" "}
+          <code className="text-amber-200/90">sf hub</code> và copy lệnh cài + kết nối 1 dòng.
+        </p>
+      )}
     </div>
   );
 }
 
-export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
+export function NodesModal({
+  open,
+  onClose,
+  onToast,
+  onSelectWorkspace,
+  onNodesChanged,
+}: NodesModalProps) {
+  const [topTab, setTopTab] = useState<TopTab>("machines");
+  const [hub, setHub] = useState<FleetHubInfo | null>(null);
   const [nodes, setNodes] = useState<RemoteNodeSummary[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [newName, setNewName] = useState("");
-  const [creatingNode, setCreatingNode] = useState(false);
-  const [showConnect, setShowConnect] = useState(false);
+  const [wakeRelays, setWakeRelays] = useState<WakeRelaySummary[]>([]);
+  const [loadingFleet, setLoadingFleet] = useState(false);
 
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [filterQuery, setFilterQuery] = useState("");
+  const [filterStatus, setFilterStatus] = useState<NodeFilter>("all");
+  const [detailTab, setDetailTab] = useState<DetailTab>("files");
+
+  // Connect panel state (proxied to sf hub /api/v1/join-tokens)
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [joinInfo, setJoinInfo] = useState<FleetJoinTokenResult | null>(null);
+  const [cfClientId, setCfClientId] = useState("");
+  const [cfClientSecret, setCfClientSecret] = useState("");
+  const [omitCfHeaders, setOmitCfHeaders] = useState(false);
+  const [issuingJoin, setIssuingJoin] = useState(false);
+
+  // Rename state
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [savingRename, setSavingRename] = useState(false);
+
+  // Power / Wake / Keyring / WoL / Update state
+  const [powerBusy, setPowerBusy] = useState(false);
+  const [wakePanelOpen, setWakePanelOpen] = useState(false);
+  const [wakeKeyringPassword, setWakeKeyringPassword] = useState("");
+  const [wakingNodeId, setWakingNodeId] = useState<string | null>(null);
+  const [unlockPassword, setUnlockPassword] = useState("");
+  const [unlockBusy, setUnlockBusy] = useState(false);
+  const [updatingNode, setUpdatingNode] = useState(false);
+
+  const [wolOpen, setWolOpen] = useState(false);
+  const [wolMac, setWolMac] = useState("");
+  const [wolBroadcast, setWolBroadcast] = useState("");
+  const [wolPort, setWolPort] = useState("9");
+  const [wolRelayId, setWolRelayId] = useState("");
+  const [wolSaving, setWolSaving] = useState(false);
+
+  // File browser / editor / exec state
   const [cwd, setCwd] = useState("");
   const [entries, setEntries] = useState<RemoteDirEntry[]>([]);
   const [loadingDir, setLoadingDir] = useState(false);
   const [dirError, setDirError] = useState<string | null>(null);
-
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
-
   const [creating, setCreating] = useState<"file" | "directory" | null>(null);
   const [newEntryName, setNewEntryName] = useState("");
-
   const [execOpen, setExecOpen] = useState(false);
   const [execInput, setExecInput] = useState("");
   const [execBusy, setExecBusy] = useState(false);
   const [execResult, setExecResult] = useState<{ exitCode: number; output: string } | null>(null);
+
+  // Wake Relays tab state
+  const [newRelayName, setNewRelayName] = useState("");
+  const [creatingRelay, setCreatingRelay] = useState(false);
+  const [revealedRelay, setRevealedRelay] = useState<CreateWakeRelayResult | null>(null);
+  const [relayBusyId, setRelayBusyId] = useState<string | null>(null);
 
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedId;
   const cwdRef = useRef("");
   cwdRef.current = cwd;
 
-  const selectedNode = nodes.find((n) => n.id === selectedId) ?? null;
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.id === selectedId) ?? null,
+    [nodes, selectedId],
+  );
 
-  const refreshNodes = useCallback(async () => {
+  const filteredNodes = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    return nodes.filter((n) => {
+      if (filterStatus === "online" && !n.online) return false;
+      if (filterStatus === "offline" && n.online) return false;
+      if (!q) return true;
+      return (
+        n.name.toLowerCase().includes(q) ||
+        n.id.toLowerCase().includes(q) ||
+        (n.hostname ?? "").toLowerCase().includes(q) ||
+        (n.platform ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [nodes, filterQuery, filterStatus]);
+
+  const refreshAll = useCallback(async (showSpinner = false) => {
+    if (showSpinner) setLoadingFleet(true);
     try {
-      const res = await api.listNodes();
-      setNodes(res.nodes);
+      const [nodesRes, relaysRes] = await Promise.all([
+        api.listNodes(),
+        api.listWakeRelays().catch(() => ({ wakeRelays: [] as WakeRelaySummary[] })),
+      ]);
+      setHub(nodesRes.hub);
+      setNodes(nodesRes.nodes);
+      setWakeRelays(relaysRes.wakeRelays);
+      return nodesRes.nodes;
     } catch {
-      // silent: periodic refresh
+      return null;
+    } finally {
+      if (showSpinner) setLoadingFleet(false);
     }
   }, []);
 
-  const loadDir = useCallback(
-    async (nodeId: string, path: string) => {
-      setLoadingDir(true);
-      setDirError(null);
-      try {
-        const res = await api.nodeList(nodeId, path);
-        if (selectedIdRef.current !== nodeId) return;
-        setEntries(res.entries);
-        setCwd(path);
-      } catch (err) {
-        if (selectedIdRef.current !== nodeId) return;
-        setEntries([]);
-        setDirError(err instanceof Error ? err.message : String(err));
-      } finally {
-        if (selectedIdRef.current === nodeId) setLoadingDir(false);
-      }
-    },
-    [],
-  );
+  const loadDir = useCallback(async (nodeId: string, dirPath: string) => {
+    setLoadingDir(true);
+    setDirError(null);
+    try {
+      const res = await api.nodeList(nodeId, dirPath);
+      if (selectedIdRef.current !== nodeId) return;
+      setEntries(res.entries);
+      setCwd(dirPath);
+    } catch (err) {
+      if (selectedIdRef.current !== nodeId) return;
+      setEntries([]);
+      setDirError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (selectedIdRef.current === nodeId) setLoadingDir(false);
+    }
+  }, []);
 
   useEffect(() => {
-    if (!open) return;
-    void refreshNodes();
-    const timer = window.setInterval(() => void refreshNodes(), 5000);
+    if (!open) {
+      // Clear transient sensitive values when closing modal.
+      setJoinInfo(null);
+      setCfClientId("");
+      setCfClientSecret("");
+      setOmitCfHeaders(false);
+      setRevealedRelay(null);
+      setWakeKeyringPassword("");
+      setUnlockPassword("");
+      setWakingNodeId(null);
+      return;
+    }
+    void refreshAll(true);
+    const timer = window.setInterval(() => void refreshAll(false), 5000);
     return () => window.clearInterval(timer);
-  }, [open, refreshNodes]);
+  }, [open, refreshAll]);
+
+  // Poll rapidly while waiting for a woken machine to come back online.
+  useEffect(() => {
+    if (!open || !wakingNodeId) return;
+    let attempts = 0;
+    const targetId = wakingNodeId;
+    const timer = window.setInterval(() => {
+      attempts += 1;
+      void refreshAll(false).then((latest) => {
+        const match = latest?.find((n) => n.id === targetId);
+        if (match && match.online && match.powerState !== "soft-sleep") {
+          setWakingNodeId(null);
+          onToast(`${match.name} đã online trở lại!`, "success");
+          onNodesChanged?.();
+          if (selectedIdRef.current === targetId) {
+            void loadDir(targetId, cwdRef.current);
+          }
+          return;
+        }
+        if (attempts >= 30) {
+          setWakingNodeId(null);
+          onToast("Đã hết 60s đợi máy wake online — kiểm tra lại LAN/ESP32 hoặc bật thủ công.", "warning");
+        }
+      });
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [open, wakingNodeId, refreshAll, loadDir, onToast, onNodesChanged]);
+
+  // Keep WoL edit draft synced when toggling open or changing selection.
+  useEffect(() => {
+    if (!selectedNode) {
+      setWolOpen(false);
+      return;
+    }
+    setWolMac(selectedNode.wol?.mac || selectedNode.macAddrs?.[0] || "");
+    setWolBroadcast(selectedNode.wol?.broadcastIp || selectedNode.broadcastIp || "");
+    setWolPort(String(selectedNode.wol?.port || 9));
+    setWolRelayId(selectedNode.wol?.wakeRelayId || wakeRelays[0]?.id || "");
+  }, [selectedNode?.id, wolOpen]);
 
   const selectNode = useCallback(
-    (id: string | null) => {
+    (node: RemoteNodeSummary | null) => {
+      const id = node?.id ?? null;
       setSelectedId(id);
-      setShowConnect(false);
+      setRenamingId(null);
+      setWakePanelOpen(false);
+      setWakeKeyringPassword("");
+      setUnlockPassword("");
+      setWolOpen(false);
       setEntries([]);
       setDirError(null);
       setCwd("");
       setTabs([]);
       setActivePath(null);
       setExecResult(null);
-      if (!id) return;
-      void loadDir(id, "");
+      setDetailTab("files");
+      if (node && node.online) {
+        void loadDir(node.id, "");
+      }
     },
     [loadDir],
   );
 
-  const addNode = async () => {
-    const name = newName.trim();
-    if (!name || creatingNode) return;
-    setCreatingNode(true);
+  const issueJoinToken = async (osTab: "unix" | "win" = "unix") => {
+    if (issuingJoin) return;
+    setIssuingJoin(true);
     try {
-      const res = await api.createNode(name);
-      setNewName("");
-      await refreshNodes();
-      selectNode(res.node.id);
-      setShowConnect(true);
-      onToast(`Đã tạo node "${name}". Bấm Copy để lấy lệnh connect (token 1 lần, 5 phút).`, "success");
+      const res = await api.createNodeJoinToken();
+      setJoinInfo(res.connect);
+      const rawCmd = osTab === "win" ? res.connect.windowsCommand : res.connect.bashCommand;
+      const cmd = formatJoinCommand(rawCmd, osTab, cfClientId, cfClientSecret, omitCfHeaders);
+      const osLabel = osTab === "win" ? "Windows PowerShell" : "Linux/macOS";
+      if (await copyText(cmd)) {
+        onToast(`Đã tạo join token (hết hạn sau 5 phút) và copy lệnh ${osLabel}.`, "success");
+      } else {
+        onToast("Đã tạo join token — copy lệnh bên dưới.", "success");
+      }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Failed to create node", "error");
+      onToast(err instanceof Error ? err.message : "Failed to issue join token", "error");
     } finally {
-      setCreatingNode(false);
+      setIssuingJoin(false);
+    }
+  };
+
+  const commitRename = async () => {
+    if (!selectedNode || savingRename) return;
+    const clean = renameDraft.trim();
+    if (!clean) return;
+    setSavingRename(true);
+    try {
+      await api.renameNode(selectedNode.id, clean);
+      setRenamingId(null);
+      await refreshAll(false);
+      onNodesChanged?.();
+      onToast(`Đã đổi tên thành "${clean}".`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to rename machine", "error");
+    } finally {
+      setSavingRename(false);
     }
   };
 
   const removeNode = async (node: RemoteNodeSummary) => {
-    if (!window.confirm(`Xoá node "${node.name}"? Toàn bộ project và chat của node này sẽ bị xoá; máy đang connect mất quyền truy cập.`)) return;
+    if (
+      !window.confirm(
+        `Xoá machine "${node.name}" khỏi ssh-fleet & Token Studio? Toàn bộ project và chat gắn với node này sẽ bị xoá.`,
+      )
+    ) {
+      return;
+    }
     try {
       await api.deleteNode(node.id);
       if (selectedIdRef.current === node.id) selectNode(null);
-      await refreshNodes();
+      await refreshAll(false);
+      onNodesChanged?.();
+      onToast(`Đã xoá "${node.name}".`, "success");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to delete node", "error");
     }
   };
 
-  const revokeNode = async (node: RemoteNodeSummary) => {
-    if (!window.confirm(`Thu hồi credential của node "${node.name}"? Máy đang connect sẽ bị ngắt ngay (project và chat vẫn giữ nguyên). Bấm Copy để cấp lệnh connect mới.`)) return;
+  const runPowerAction = async (
+    node: RemoteNodeSummary,
+    action: NodePowerAction,
+    opts?: { confirmMsg?: string; keyringPassword?: string },
+  ) => {
+    if (powerBusy) return;
+    if (opts?.confirmMsg && !window.confirm(opts.confirmMsg)) return;
+    setPowerBusy(true);
+    const pw = opts?.keyringPassword;
+    setWakeKeyringPassword("");
     try {
-      await api.revokeNodeToken(node.id);
-      await refreshNodes();
-      onToast(`Đã thu hồi credential của node "${node.name}".`, "success");
+      const res = await api.nodePower(node.id, {
+        action,
+        ...(pw ? { keyringPassword: pw } : {}),
+      });
+      if (!res.ok) {
+        onToast(res.error || `Action ${action} failed`, "error");
+        return;
+      }
+      if (action === "wake") {
+        setWakePanelOpen(false);
+        if (res.method === "direct-soft-wake") {
+          onToast(`${node.name} đã bật lại (soft-wake).`, "success");
+          void loadDir(node.id, cwdRef.current);
+        } else {
+          setWakingNodeId(node.id);
+          onToast(
+            `Đã gửi Magic Packet tới ${node.name} — đang đợi agent online…`,
+            "success",
+          );
+        }
+      } else {
+        onToast(`Đã gửi lệnh "${action}" tới ${node.name}.`, "success");
+      }
+      await refreshAll(false);
+      onNodesChanged?.();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Failed to revoke credential", "error");
+      onToast(err instanceof Error ? err.message : `Power action "${action}" failed`, "error");
+    } finally {
+      setPowerBusy(false);
     }
   };
 
-  const openFile = async (path: string) => {
+  const submitUnlockKeyring = async () => {
+    if (!selectedNode || !unlockPassword || unlockBusy) return;
+    const pw = unlockPassword;
+    setUnlockPassword("");
+    setUnlockBusy(true);
+    try {
+      const res = await api.unlockNodeKeyring(selectedNode.id, pw);
+      if (!res.ok) {
+        onToast(res.error || "Mở khóa keyring thất bại", "error");
+      } else {
+        onToast(`Đã mở khóa keyring trên ${selectedNode.name}.`, "success");
+      }
+      await refreshAll(false);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Unlock keyring failed", "error");
+    } finally {
+      setUnlockBusy(false);
+    }
+  };
+
+  const triggerAgentUpdate = async (node: RemoteNodeSummary) => {
+    if (updatingNode) return;
+    setUpdatingNode(true);
+    try {
+      const res = await api.updateNodeAgent(node.id);
+      if (!res.ok) {
+        onToast(res.error || "Update agent failed", "error");
+      } else if (res.updated) {
+        onToast(
+          `${node.name} đã cập nhật lên ${res.version || "bản mới nhất"} và đang restart…`,
+          "success",
+        );
+      } else {
+        onToast(`${node.name} đang ở bản mới nhất (${res.version || "current"}).`, "success");
+      }
+      await refreshAll(false);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Update failed", "error");
+    } finally {
+      setUpdatingNode(false);
+    }
+  };
+
+  const saveWolConfig = async () => {
+    if (!selectedNode || wolSaving) return;
+    const mac = wolMac.trim();
+    const relayId = wolRelayId.trim();
+    if (!mac || !relayId) {
+      onToast("Cần nhập MAC address và chọn ESP32 Wake Relay.", "error");
+      return;
+    }
+    const portNum = Number(wolPort) || 9;
+    setWolSaving(true);
+    try {
+      await api.updateNodeWol(selectedNode.id, {
+        mac,
+        broadcastIp: wolBroadcast.trim() || undefined,
+        port: portNum > 0 && portNum <= 65535 ? portNum : 9,
+        wakeRelayId: relayId,
+      });
+      setWolOpen(false);
+      await refreshAll(false);
+      onNodesChanged?.();
+      onToast(`Đã bind Wake-on-LAN cho ${selectedNode.name}.`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to save WoL config", "error");
+    } finally {
+      setWolSaving(false);
+    }
+  };
+
+  const unbindWolConfig = async () => {
+    if (!selectedNode || wolSaving) return;
+    setWolSaving(true);
+    try {
+      await api.updateNodeWol(selectedNode.id, null);
+      setWolOpen(false);
+      await refreshAll(false);
+      onNodesChanged?.();
+      onToast(`Đã gỡ cấu hình Wake-on-LAN của ${selectedNode.name}.`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to unbind WoL", "error");
+    } finally {
+      setWolSaving(false);
+    }
+  };
+
+  const createRelay = async () => {
+    const name = newRelayName.trim();
+    if (!name || creatingRelay) return;
+    setCreatingRelay(true);
+    try {
+      const res = await api.createWakeRelay(name);
+      setNewRelayName("");
+      setRevealedRelay(res);
+      await refreshAll(false);
+      onToast(`Đã tạo ESP32 Wake Relay "${res.relay.name}". Copy token 1 lần bên dưới.`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to create wake relay", "error");
+    } finally {
+      setCreatingRelay(false);
+    }
+  };
+
+  const rotateRelay = async (relay: WakeRelaySummary) => {
+    if (!window.confirm(`Rotate token của relay "${relay.name}"? Token cũ sẽ bị ngắt ngay lập tức.`)) {
+      return;
+    }
+    setRelayBusyId(relay.id);
+    try {
+      const res = await api.rotateWakeRelay(relay.id);
+      setRevealedRelay(res);
+      await refreshAll(false);
+      onToast(`Đã cấp token mới cho relay "${relay.name}".`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to rotate relay token", "error");
+    } finally {
+      setRelayBusyId(null);
+    }
+  };
+
+  const removeRelay = async (relay: WakeRelaySummary) => {
+    if (!window.confirm(`Xoá Wake Relay "${relay.name}" (${relay.id})?`)) return;
+    setRelayBusyId(relay.id);
+    try {
+      await api.deleteWakeRelay(relay.id);
+      if (revealedRelay?.relay.id === relay.id) setRevealedRelay(null);
+      await refreshAll(false);
+      onToast(`Đã xoá Wake Relay "${relay.name}".`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to delete relay", "error");
+    } finally {
+      setRelayBusyId(null);
+    }
+  };
+
+  // Remote File Explorer helpers
+  const openFile = async (filePath: string) => {
     if (!selectedId) return;
-    const existing = tabs.find((t) => t.path === path);
+    const existing = tabs.find((t) => t.path === filePath);
     if (existing) {
-      setActivePath(path);
+      setActivePath(filePath);
       return;
     }
     try {
-      const file = await api.nodeRead(selectedId, path);
+      const file = await api.nodeRead(selectedId, filePath);
       setTabs((prev) => [
         ...prev,
         {
-          path,
+          path: filePath,
           language: file.language,
           content: file.content,
           savedContent: file.content,
           hash: file.hash,
         },
       ]);
-      setActivePath(path);
+      setActivePath(filePath);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to read file", "error");
     }
   };
 
-  const saveTab = async (path: string) => {
+  const saveTab = async (filePath: string) => {
     if (!selectedId) return;
-    const tab = tabs.find((t) => t.path === path);
+    const tab = tabs.find((t) => t.path === filePath);
     if (!tab) return;
     try {
-      const res = await api.nodeWrite(selectedId, path, tab.content);
+      const res = await api.nodeWrite(selectedId, filePath, tab.content);
       setTabs((prev) =>
         prev.map((t) =>
-          t.path === path ? { ...t, savedContent: t.content, hash: res.hash } : t,
+          t.path === filePath ? { ...t, savedContent: t.content, hash: res.hash } : t,
         ),
       );
-      onToast(`Đã lưu ${path} lên node.`, "success");
+      onToast(`Đã lưu ${filePath} lên node.`, "success");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to save file", "error");
     }
   };
 
-  const reloadTab = async (path: string) => {
+  const reloadTab = async (filePath: string) => {
     if (!selectedId) return;
     try {
-      const file = await api.nodeRead(selectedId, path);
+      const file = await api.nodeRead(selectedId, filePath);
       setTabs((prev) =>
         prev.map((t) =>
-          t.path === path
-            ? { ...t, content: file.content, savedContent: file.content, hash: file.hash, language: file.language }
+          t.path === filePath
+            ? {
+                ...t,
+                content: file.content,
+                savedContent: file.content,
+                hash: file.hash,
+                language: file.language,
+              }
             : t,
         ),
       );
@@ -347,15 +836,15 @@ export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
       onToast("Tên không hợp lệ", "error");
       return;
     }
-    const path = cwd ? `${cwd}/${name}` : name;
+    const targetPath = cwd ? `${cwd}/${name}` : name;
     try {
       if (kind === "directory") {
-        await api.nodeMkdir(selectedId, path);
+        await api.nodeMkdir(selectedId, targetPath);
         await loadDir(selectedId, cwdRef.current);
       } else {
-        await api.nodeWrite(selectedId, path, "");
+        await api.nodeWrite(selectedId, targetPath, "");
         await loadDir(selectedId, cwdRef.current);
-        await openFile(path);
+        await openFile(targetPath);
       }
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to create path", "error");
@@ -368,7 +857,9 @@ export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
     if (!window.confirm(`Xoá ${label} "${entry.path}" trên máy remote?`)) return;
     try {
       await api.nodeDelete(selectedId, entry.path);
-      setTabs((prev) => prev.filter((t) => t.path !== entry.path && !t.path.startsWith(`${entry.path}/`)));
+      setTabs((prev) =>
+        prev.filter((t) => t.path !== entry.path && !t.path.startsWith(`${entry.path}/`)),
+      );
       setActivePath((prev) =>
         prev && (prev === entry.path || prev.startsWith(`${entry.path}/`)) ? null : prev,
       );
@@ -395,290 +886,1029 @@ export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
   };
 
   const crumbs = cwd ? cwd.split("/") : [];
+  const onlineRelaysCount = wakeRelays.filter((r) => r.online).length;
+  const selectedCanWake = selectedNode ? canWakeNode(selectedNode) : false;
+  const selectedPowerMeta = selectedNode ? getPowerStateMeta(selectedNode) : null;
+  const isKeepAwake = selectedNode?.powerState === "keep-awake";
 
   return (
     <ModalShell
       open={open}
       onClose={onClose}
-      ariaLabel="K Studio Remote Nodes"
-      panelClassName="w-[min(1240px,96vw)] h-[min(780px,92dvh)] sm:h-[min(780px,88vh)] bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+      ariaLabel="Fleet & Remote Nodes"
+      panelClassName="w-[min(1260px,96vw)] h-[min(820px,92dvh)] sm:h-[min(820px,88vh)] bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
     >
-      <div className="h-12 px-4 flex items-center justify-between border-b border-white/[0.06] shrink-0">
-        <div className="flex items-center gap-2">
-          <Laptop className="w-4 h-4 text-amber-400" />
-          <span className="text-sm font-semibold text-zinc-100">Remote Nodes</span>
-          <span className="text-[11px] text-zinc-500 hidden sm:inline">
-            connect máy local bằng 1 lệnh — đọc/ghi file như SSH
-          </span>
-        </div>
-        <Button size="icon-sm" onClick={onClose} aria-label="Close">
-          <X className="w-4 h-4" />
-        </Button>
-      </div>
+      {/* Header */}
+      <div className="min-h-12 px-3 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <Laptop className="w-4 h-4 text-amber-300 shrink-0" />
+            <span className="text-sm font-semibold text-zinc-100 truncate">
+              Fleet &amp; Remote Nodes
+            </span>
+          </div>
 
-      <div className="flex-1 min-h-0 flex flex-col md:flex-row">
-        {/* Node list */}
-        <div className="md:w-60 shrink-0 border-b md:border-b-0 md:border-r border-white/[0.06] flex flex-col max-h-44 md:max-h-none">
-          <div className="p-2 flex items-center gap-1.5 border-b border-white/[0.06]">
-            <input
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void addNode();
-              }}
-              placeholder="Tên node mới…"
-              className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-agy-canvas border border-white/[0.09] text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50"
-            />
-            <Button size="icon-sm" variant="secondary" onClick={() => void addNode()} disabled={creatingNode || !newName.trim()} title="Add node">
-              <Plus className="w-4 h-4" />
+          <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-agy-sidebar border border-white/[0.06]">
+            <Button
+              variant="bare"
+              size="auto"
+              onClick={() => setTopTab("machines")}
+              className={cn(
+                "px-3 py-1 text-xs gap-1.5",
+                topTab === "machines"
+                  ? "bg-agy-elevated text-zinc-100"
+                  : "text-zinc-400 hover:text-zinc-200",
+              )}
+            >
+              <span>Machines</span>
+              <span className="text-[10.5px] font-mono text-zinc-400">{nodes.length}</span>
+            </Button>
+            <Button
+              variant="bare"
+              size="auto"
+              onClick={() => setTopTab("relays")}
+              className={cn(
+                "px-3 py-1 text-xs gap-1.5",
+                topTab === "relays"
+                  ? "bg-agy-elevated text-zinc-100"
+                  : "text-zinc-400 hover:text-zinc-200",
+              )}
+            >
+              <Radio className="w-3.5 h-3.5 text-amber-300" />
+              <span>Wake Relays</span>
+              <span className="text-[10.5px] font-mono text-zinc-400">
+                {onlineRelaysCount}/{wakeRelays.length}
+              </span>
             </Button>
           </div>
-          <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
-            {nodes.length === 0 && (
-              <p className="px-2 py-3 text-[11.5px] text-zinc-500 leading-relaxed">
-                Chưa có node nào. Đặt tên rồi bấm + để tạo, sau đó chạy lệnh connect trên máy cần chia sẻ.
-              </p>
-            )}
-            {nodes.map((node) => (
-              <div
-                key={node.id}
-                className={cn(
-                  "group rounded-lg px-2 py-1.5 cursor-pointer border transition-colors",
-                  node.id === selectedId
-                    ? "bg-white/[0.07] border-white/[0.1]"
-                    : "border-transparent hover:bg-white/[0.04]",
-                )}
-                onClick={() => selectNode(node.id)}
-              >
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span
-                    title={node.online ? "Online" : "Offline"}
-                    className={cn(
-                      "w-1.5 h-1.5 rounded-full shrink-0",
-                      node.online ? "bg-emerald-400" : "bg-zinc-600",
-                    )}
-                  />
-                  <span className="text-xs font-medium text-zinc-100 truncate flex-1">{node.name}</span>
-                  <Button
-                    size="icon-xs"
-                    className="opacity-60 group-hover:opacity-100"
-                    title="Connect command"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (selectedIdRef.current !== node.id) selectNode(node.id);
-                      setShowConnect((v) => (selectedIdRef.current === node.id ? !v : true));
-                    }}
-                  >
-                    <Cable className="w-3.5 h-3.5" />
-                  </Button>
-                  <Button
-                    size="icon-xs"
-                    className="opacity-60 group-hover:opacity-100 hover:text-amber-300"
-                    title="Revoke credential"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void revokeNode(node);
-                    }}
-                  >
-                    <Unplug className="w-3.5 h-3.5" />
-                  </Button>
-                  <Button
-                    size="icon-xs"
-                    className="opacity-60 group-hover:opacity-100 hover:text-rose-300"
-                    title="Delete node"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void removeNode(node);
-                    }}
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </Button>
-                </div>
-                <div className="pl-3 text-[10.5px] text-zinc-500 truncate">
-                  {node.hostname || "chưa connect"}
-                  {node.platform ? ` · ${node.platform}` : ""}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
 
-        {/* Right pane */}
-        <div className="flex-1 min-w-0 min-h-0 flex flex-col">
-          {!selectedNode ? (
-            <div className="flex-1 flex items-center justify-center p-6 text-center">
-              <p className="text-xs text-zinc-500 max-w-sm leading-relaxed">
-                Chọn một node để duyệt file, hoặc tạo node mới. Mỗi node connect bằng một lệnh duy nhất chạy trên máy đó.
-              </p>
-            </div>
-          ) : (
-            <>
-              {(showConnect || !selectedNode.online) && (
-                <ConnectPanel key={selectedNode.id} nodeId={selectedNode.id} onToast={onToast} />
-              )}
-
-              {/* Browser toolbar */}
-              <div className="h-10 px-2.5 flex items-center gap-1 border-b border-white/[0.06] shrink-0">
-                <div className="flex items-center gap-0.5 min-w-0 flex-1 overflow-x-auto scrollbar-none text-[11.5px] font-mono">
-                  <Button variant="bare" size="auto" className="px-1 py-0.5 text-zinc-300 hover:text-zinc-100" onClick={() => void loadDir(selectedNode.id, "")}>
-                    {selectedNode.name}
-                  </Button>
-                  {crumbs.map((seg, i) => {
-                    const target = crumbs.slice(0, i + 1).join("/");
-                    return (
-                      <span key={target} className="flex items-center gap-0.5 shrink-0">
-                        <ChevronRight className="w-3 h-3 text-zinc-600" />
-                        <Button variant="bare" size="auto" className="px-1 py-0.5 text-zinc-300 hover:text-zinc-100" onClick={() => void loadDir(selectedNode.id, target)}>
-                          {seg}
-                        </Button>
-                      </span>
-                    );
-                  })}
-                </div>
-                {!selectedNode.online && (
-                  <span className="text-[10.5px] text-amber-300/90 shrink-0 px-1.5 py-0.5 rounded-md bg-amber-500/10 border border-amber-400/20">
-                    offline
-                  </span>
-                )}
-                <Button size="icon-sm" title="Refresh" onClick={() => void loadDir(selectedNode.id, cwd)}>
-                  <RefreshCw className={cn("w-4 h-4", loadingDir && "animate-spin")} />
-                </Button>
-                <Button size="icon-sm" title="New file" onClick={() => setCreating("file")}>
-                  <FilePlus className="w-4 h-4" />
-                </Button>
-                <Button size="icon-sm" title="New folder" onClick={() => setCreating("directory")}>
-                  <FolderPlus className="w-4 h-4" />
-                </Button>
-                <Button
-                  size="icon-sm"
-                  title="Run command on node"
-                  className={cn(execOpen && "bg-white/[0.08]")}
-                  onClick={() => setExecOpen((v) => !v)}
-                >
-                  <Terminal className="w-4 h-4" />
-                </Button>
-              </div>
-
-              {creating && (
-                <div className="px-2.5 py-2 border-b border-white/[0.06] bg-agy-surface/60 flex items-center gap-2">
-                  <span className="text-[11px] text-zinc-500 shrink-0">
-                    {creating === "file" ? "File mới:" : "Thư mục mới:"}
-                  </span>
-                  <input
-                    autoFocus
-                    value={newEntryName}
-                    onChange={(e) => setNewEntryName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void submitNewEntry();
-                      if (e.key === "Escape") setCreating(null);
-                    }}
-                    placeholder={cwd ? `${cwd}/…` : "tên…"}
-                    className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-agy-canvas border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:border-agy-accent/50"
-                  />
-                  <Button size="sm" variant="secondary" onClick={() => void submitNewEntry()}>
-                    Create
-                  </Button>
-                </div>
-              )}
-
-              {/* Entries */}
-              <div className={cn("overflow-y-auto min-h-0", tabs.length > 0 ? "h-[38%] shrink-0" : "flex-1")}>
-                {dirError ? (
-                  <p className="px-3 py-4 text-xs text-rose-300">{dirError}</p>
-                ) : entries.length === 0 && !loadingDir ? (
-                  <p className="px-3 py-4 text-xs text-zinc-500">Thư mục trống.</p>
-                ) : (
-                  entries.map((entry) => (
-                    <div
-                      key={entry.path}
-                      className="group flex items-center gap-2 px-2.5 py-1.5 hover:bg-white/[0.04] cursor-pointer border-b border-white/[0.03]"
-                      onClick={() =>
-                        entry.type === "directory"
-                          ? void loadDir(selectedNode.id, entry.path)
-                          : void openFile(entry.path)
-                      }
-                    >
-                      {entry.type === "directory" ? (
-                        <Folder className="w-3.5 h-3.5 text-amber-400/70 shrink-0" />
-                      ) : (
-                        <FileCode2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                      )}
-                      <span className="flex-1 min-w-0 truncate text-xs font-mono text-zinc-200">{entry.name}</span>
-                      <span className="text-[10px] text-zinc-600 font-mono shrink-0 hidden sm:inline">
-                        {entry.type === "file" ? formatSize(entry.size) : ""}
-                      </span>
-                      <span className="text-[10px] text-zinc-600 font-mono shrink-0 hidden md:inline">
-                        {formatMtime(entry.mtimeMs)}
-                      </span>
-                      <Button
-                        size="icon-xs"
-                        className="opacity-0 group-hover:opacity-100 hover:text-rose-300 shrink-0"
-                        title="Delete on remote"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void removeEntry(entry);
-                        }}
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </Button>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              {/* Exec bar */}
-              {execOpen && (
-                <div className="border-t border-white/[0.06] bg-agy-surface/50 px-2.5 py-2 space-y-1.5 shrink-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[11px] font-mono text-amber-300/80 shrink-0">
-                      {selectedNode.platform === "Windows" ? ">" : "$"}
-                    </span>
-                    <input
-                      value={execInput}
-                      onChange={(e) => setExecInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") void runExec();
-                      }}
-                      placeholder={`chạy lệnh trong ${cwd || "root"} của node…`}
-                      className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-agy-canvas border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:border-agy-accent/50"
-                    />
-                    <Button size="sm" variant="secondary" disabled={execBusy || !execInput.trim()} onClick={() => void runExec()}>
-                      {execBusy ? "Running…" : "Run"}
-                    </Button>
-                  </div>
-                  {execResult && (
-                    <pre className="max-h-36 overflow-auto rounded-lg border border-white/[0.08] bg-agy-canvas px-2.5 py-2 text-[11px] font-mono text-zinc-300 whitespace-pre-wrap">
-                      {execResult.output || "(no output)"}
-                      {"\n"}[exit {execResult.exitCode}]
-                    </pre>
-                  )}
-                </div>
-              )}
-
-              {/* Editor */}
-              {tabs.length > 0 && (
-                <div className="flex-1 min-h-0 border-t border-white/[0.06]">
-                  <CodeWorkspace
-                    workDir={`node:${selectedNode.name}`}
-                    tabs={tabs}
-                    activePath={activePath}
-                    onSelectTab={setActivePath}
-                    onCloseTab={(path) => {
-                      setTabs((prev) => prev.filter((t) => t.path !== path));
-                      setActivePath((prev) => (prev === path ? null : prev));
-                    }}
-                    onChangeContent={(path, content) =>
-                      setTabs((prev) => prev.map((t) => (t.path === path ? { ...t, content } : t)))
-                    }
-                    onSaveTab={saveTab}
-                    onReloadTab={reloadTab}
-                  />
-                </div>
-              )}
-            </>
+          {hub?.reachable && hub.version && (
+            <span className="hidden lg:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-white/[0.07] bg-agy-surface text-[10.5px] font-mono text-zinc-400">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              sf hub {hub.version}
+            </span>
           )}
         </div>
+
+        <div className="flex items-center gap-1.5">
+          <Button
+            size="sm"
+            variant={connectOpen ? "primary" : "secondary"}
+            onClick={() => setConnectOpen((v) => !v)}
+          >
+            <Cable className="w-3.5 h-3.5" />
+            <span>Connect Device</span>
+          </Button>
+          <Button
+            size="icon-sm"
+            title="Refresh Fleet"
+            onClick={() => void refreshAll(true)}
+            disabled={loadingFleet}
+          >
+            <RefreshCw className={cn("w-4 h-4", loadingFleet && "animate-spin")} />
+          </Button>
+          <Button size="icon-sm" onClick={onClose} aria-label="Close">
+            <X className="w-4 h-4" />
+          </Button>
+        </div>
       </div>
+
+      {/* Hub reachability banner */}
+      {hub && (!hub.configured || !hub.reachable) && (
+        <div className="px-4 py-2 border-b border-rose-500/25 bg-rose-950/40 text-xs text-rose-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <span>
+            <strong className="font-semibold">sf hub chưa sẵn sàng:</strong>{" "}
+            {hub.error || "Không kết nối được tới ssh-fleet hub"}
+          </span>
+          <span className="font-mono text-[11px] text-rose-300/90">
+            Kiểm tra SF_HUB_URL ({hub.url}) &amp; SF_HUB_TOKEN
+          </span>
+        </div>
+      )}
+
+      {/* Collapsible Connect Device panel */}
+      {connectOpen && (
+        <ConnectDevicePanel
+          joinInfo={joinInfo}
+          releasesAvailable={hub?.releasesAvailable}
+          cfClientId={cfClientId}
+          cfClientSecret={cfClientSecret}
+          omitCfHeaders={omitCfHeaders}
+          onCfClientIdChange={setCfClientId}
+          onCfClientSecretChange={setCfClientSecret}
+          onOmitCfHeadersChange={setOmitCfHeaders}
+          issuing={issuingJoin}
+          onIssue={issueJoinToken}
+          onClose={() => setConnectOpen(false)}
+          onToast={onToast}
+        />
+      )}
+
+      {/* Main content */}
+      {topTab === "relays" ? (
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+          <div className="rounded-xl border border-white/[0.08] bg-agy-surface p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-zinc-100">
+                  ESP32 Wake Relays (Wake-on-LAN qua Cloud)
+                </h3>
+                <p className="text-[11.5px] text-zinc-400 mt-0.5">
+                  Tạo relay để lấy token kết nối nạp vào ESP32 trong LAN nhà mày (<code className="text-amber-200">/hub/ws/wake</code>).
+                </p>
+                <p className="text-[11px] text-zinc-500 mt-0.5">
+                  Nếu domain đi qua Cloudflare Access, firmware ESP32 cần gửi thêm header{" "}
+                  <code className="text-zinc-300">CF-Access-Client-Id</code> &amp;{" "}
+                  <code className="text-zinc-300">CF-Access-Client-Secret</code> cùng{" "}
+                  <code className="text-zinc-300">Authorization: Bearer &lt;token&gt;</code>.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  value={newRelayName}
+                  onChange={(e) => setNewRelayName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void createRelay();
+                  }}
+                  placeholder="Tên relay (vd: Home-LAN-ESP32)"
+                  className="h-8 w-52 px-2.5 rounded-lg bg-agy-canvas border border-white/[0.09] text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50"
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={creatingRelay || !newRelayName.trim()}
+                  onClick={() => void createRelay()}
+                >
+                  {creatingRelay ? "Creating…" : "Create Relay"}
+                </Button>
+              </div>
+            </div>
+
+            {revealedRelay && (
+              <div className="rounded-xl border border-amber-400/30 bg-amber-950/30 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-amber-200">
+                    Token 1 lần cho relay “{revealedRelay.relay.name}” ({revealedRelay.relay.id})
+                  </span>
+                  <Button size="sm" variant="ghost" onClick={() => setRevealedRelay(null)}>
+                    Dismiss
+                  </Button>
+                </div>
+                <p className="text-[11px] text-amber-300/90">
+                  Lưu ngay — token này không được lưu dạng plaintext trên Hub và chỉ hiển thị 1 lần duy nhất.
+                </p>
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-mono text-zinc-400 w-16 shrink-0">Token</span>
+                    <code className="flex-1 min-w-0 overflow-x-auto rounded-lg bg-agy-canvas border border-white/[0.08] px-2.5 py-1.5 text-[11.5px] font-mono text-amber-200 select-all">
+                      {revealedRelay.token}
+                    </code>
+                    <CopyButton text={revealedRelay.token} onToast={onToast} />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-mono text-zinc-400 w-16 shrink-0">WS URL</span>
+                    <code className="flex-1 min-w-0 overflow-x-auto rounded-lg bg-agy-canvas border border-white/[0.08] px-2.5 py-1.5 text-[11.5px] font-mono text-zinc-200 select-all">
+                      {revealedRelay.wsUrl}
+                    </code>
+                    <CopyButton text={revealedRelay.wsUrl} onToast={onToast} />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            {wakeRelays.length === 0 ? (
+              <div className="rounded-xl border border-white/[0.06] bg-agy-surface/50 p-6 text-center text-xs text-zinc-500">
+                Chưa có ESP32 Wake Relay nào. Tạo relay ở trên để kết nối phần cứng WoL.
+              </div>
+            ) : (
+              wakeRelays.map((relay) => (
+                <div
+                  key={relay.id}
+                  className="rounded-xl border border-white/[0.08] bg-agy-surface px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className={cn(
+                        "w-2 h-2 rounded-full shrink-0",
+                        relay.online ? "bg-emerald-400" : "bg-zinc-600",
+                      )}
+                    />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-semibold text-zinc-100 truncate">
+                          {relay.name}
+                        </span>
+                        <code className="text-[10.5px] font-mono text-zinc-400">{relay.id}</code>
+                        <span
+                          className={cn(
+                            "text-[10px] px-1.5 py-0.5 rounded-full border font-mono",
+                            relay.online
+                              ? "bg-emerald-500/10 text-emerald-300 border-emerald-400/25"
+                              : "bg-white/[0.04] text-zinc-400 border-white/[0.08]",
+                          )}
+                        >
+                          {relay.online ? "online" : "offline"}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-zinc-500 font-mono mt-0.5">
+                        {relay.firmwareVersion ? `fw ${relay.firmwareVersion} · ` : ""}
+                        last seen: {formatTime(relay.lastSeenAt)}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={relayBusyId === relay.id}
+                      onClick={() => void rotateRelay(relay)}
+                    >
+                      <RotateCw className="w-3.5 h-3.5" />
+                      <span>Rotate Token</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      disabled={relayBusyId === relay.id}
+                      onClick={() => void removeRelay(relay)}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete</span>
+                    </Button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="flex-1 min-h-0 flex flex-col md:flex-row">
+          {/* Left machine sidebar */}
+          <div className="md:w-64 shrink-0 border-b md:border-b-0 md:border-r border-white/[0.06] flex flex-col max-h-52 md:max-h-none bg-agy-sidebar/40">
+            <div className="p-2 space-y-1.5 border-b border-white/[0.06]">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  value={filterQuery}
+                  onChange={(e) => setFilterQuery(e.target.value)}
+                  placeholder="Tìm máy…"
+                  className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-agy-canvas border border-white/[0.08] text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50"
+                />
+              </div>
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    ["all", `All (${nodes.length})`],
+                    ["online", `Online (${nodes.filter((n) => n.online).length})`],
+                    ["offline", `Offline (${nodes.filter((n) => !n.online).length})`],
+                  ] as const
+                ).map(([k, lbl]) => (
+                  <Button
+                    key={k}
+                    variant="bare"
+                    size="auto"
+                    onClick={() => setFilterStatus(k)}
+                    className={cn(
+                      "px-2 py-0.5 text-[10.5px]",
+                      filterStatus === k
+                        ? "bg-agy-elevated text-zinc-100"
+                        : "text-zinc-400 hover:text-zinc-200",
+                    )}
+                  >
+                    {lbl}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+              {filteredNodes.length === 0 && (
+                <p className="px-2 py-3 text-[11.5px] text-zinc-500 leading-relaxed">
+                  {nodes.length === 0
+                    ? "Chưa có machine nào trên sf hub. Bấm Connect Device ở góc trên để thêm máy."
+                    : "Không có machine nào khớp bộ lọc."}
+                </p>
+              )}
+              {filteredNodes.map((node) => {
+                const pm = getPowerStateMeta(node);
+                const wakeable = canWakeNode(node);
+                return (
+                  <div
+                    key={node.id}
+                    className={cn(
+                      "group rounded-lg px-2 py-1.5 cursor-pointer border transition-colors",
+                      node.id === selectedId
+                        ? "bg-white/[0.07] border-white/[0.1]"
+                        : "border-transparent hover:bg-white/[0.04]",
+                    )}
+                    onClick={() => selectNode(node)}
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        title={pm.label}
+                        className={cn("w-2 h-2 rounded-full shrink-0", pm.dotClass)}
+                      />
+                      <span className="text-xs font-medium text-zinc-100 truncate flex-1">
+                        {node.name}
+                      </span>
+                      {node.isVps && (
+                        <span className="text-[9.5px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400 shrink-0">
+                          VPS
+                        </span>
+                      )}
+                      {node.online && node.keyringLocked === true && (
+                        <span title="GNOME keyring locked">
+                          <Lock className="w-3 h-3 text-amber-300 shrink-0" />
+                        </span>
+                      )}
+                    </div>
+                    <div className="pl-3.5 mt-0.5 flex items-center justify-between gap-1 text-[10.5px] text-zinc-500">
+                      <span className="truncate">
+                        {node.hostname || node.id}
+                        {node.platform ? ` · ${node.platform}` : ""}
+                      </span>
+                      {(node.powerState !== "active" || wakeable) && (
+                        <span className="shrink-0 font-mono text-[10px] text-zinc-400">
+                          {node.powerState !== "active" ? node.powerState : ""}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Right detail pane */}
+          <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+            {!selectedNode ? (
+              <div className="flex-1 flex items-center justify-center p-6 text-center">
+                <p className="text-xs text-zinc-500 max-w-sm leading-relaxed">
+                  Chọn một machine ở cột trái để điều khiển nguồn, cấu hình Wake-on-LAN, duyệt file hoặc mở Terminal.
+                </p>
+              </div>
+            ) : (
+              <>
+                {/* Machine detail header & power controls */}
+                <div className="px-3 py-2.5 border-b border-white/[0.06] bg-agy-surface/40 space-y-2 shrink-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      {renamingId === selectedNode.id ? (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            autoFocus
+                            value={renameDraft}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") void commitRename();
+                              if (e.key === "Escape") setRenamingId(null);
+                            }}
+                            className="h-7 px-2 rounded-lg bg-agy-canvas border border-agy-accent/50 text-xs text-zinc-100 outline-none"
+                          />
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={savingRename || !renameDraft.trim()}
+                            onClick={() => void commitRename()}
+                          >
+                            Save
+                          </Button>
+                          <Button size="sm" variant="ghost" onClick={() => setRenamingId(null)}>
+                            Cancel
+                          </Button>
+                        </div>
+                      ) : (
+                        <>
+                          <span
+                            className={cn(
+                              "w-2 h-2 rounded-full shrink-0",
+                              selectedPowerMeta?.dotClass,
+                            )}
+                          />
+                          <span className="text-sm font-semibold text-zinc-100 truncate">
+                            {selectedNode.name}
+                          </span>
+                          <Button
+                            size="icon-xs"
+                            title="Rename machine"
+                            onClick={() => {
+                              setRenamingId(selectedNode.id);
+                              setRenameDraft(selectedNode.name);
+                            }}
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </Button>
+                          {selectedPowerMeta && (
+                            <span
+                              className={cn(
+                                "text-[10.5px] font-mono px-2 py-0.5 rounded-full border shrink-0",
+                                selectedPowerMeta.badgeClass,
+                              )}
+                            >
+                              {selectedPowerMeta.label}
+                            </span>
+                          )}
+                          {wakingNodeId === selectedNode.id && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-mono text-amber-300">
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                              waking…
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {onSelectWorkspace && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            onSelectWorkspace(selectedNode.id);
+                            onClose();
+                          }}
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Open Workspace</span>
+                        </Button>
+                      )}
+                      {selectedNode.online && (
+                        <Button
+                          size="sm"
+                          variant="subtle"
+                          disabled={updatingNode}
+                          onClick={() => void triggerAgentUpdate(selectedNode)}
+                          title="Self-update sf agent"
+                        >
+                          {updatingNode ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <ArrowUpCircle className="w-3.5 h-3.5" />
+                          )}
+                          <span>Update</span>
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        onClick={() => void removeNode(selectedNode)}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Metadata line */}
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-zinc-400">
+                    <span>id: {selectedNode.id}</span>
+                    {selectedNode.hostname && <span>host: {selectedNode.hostname}</span>}
+                    {selectedNode.platform && <span>{selectedNode.platform}</span>}
+                    {selectedNode.sshUser && (
+                      <span>
+                        ssh: {selectedNode.sshUser}:{selectedNode.sshPort ?? 22}
+                      </span>
+                    )}
+                    {selectedNode.localIps && selectedNode.localIps.length > 0 && (
+                      <span>ip: {selectedNode.localIps.join(", ")}</span>
+                    )}
+                    {selectedNode.version && <span>v{selectedNode.version}</span>}
+                    <span>seen: {formatTime(selectedNode.lastSeenAt)}</span>
+                  </div>
+
+                  {/* Power & WoL control bar */}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {selectedCanWake && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={powerBusy}
+                        onClick={() => setWakePanelOpen((v) => !v)}
+                      >
+                        <Zap className="w-3.5 h-3.5" />
+                        <span>Wake</span>
+                      </Button>
+                    )}
+
+                    {selectedNode.online && (
+                      <>
+                        <Button
+                          size="sm"
+                          variant={isKeepAwake ? "primary" : "secondary"}
+                          disabled={powerBusy}
+                          onClick={() =>
+                            void runPowerAction(
+                              selectedNode,
+                              isKeepAwake ? "keep-awake-off" : "keep-awake-on",
+                            )
+                          }
+                        >
+                          <Coffee className="w-3.5 h-3.5" />
+                          <span>{isKeepAwake ? "Keep-Awake: ON" : "Keep-Awake"}</span>
+                        </Button>
+                        {!selectedNode.isVps && (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={powerBusy}
+                              onClick={() => void runPowerAction(selectedNode, "soft-sleep")}
+                            >
+                              <Moon className="w-3.5 h-3.5" />
+                              <span>Soft Sleep</span>
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={powerBusy}
+                              onClick={() =>
+                                void runPowerAction(selectedNode, "hard-sleep", {
+                                  confirmMsg: `Đưa "${selectedNode.name}" vào Hard Sleep (S3)? Nếu không có ESP32 Wake Relay cùng LAN sẽ không wake từ xa được.`,
+                                })
+                              }
+                            >
+                              <Power className="w-3.5 h-3.5" />
+                              <span>Hard Sleep</span>
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              disabled={powerBusy}
+                              onClick={() =>
+                                void runPowerAction(selectedNode, "poweroff", {
+                                  confirmMsg: `Tắt nguồn hoàn toàn "${selectedNode.name}"?`,
+                                })
+                              }
+                            >
+                              <PowerOff className="w-3.5 h-3.5" />
+                              <span>Power Off</span>
+                            </Button>
+                          </>
+                        )}
+                      </>
+                    )}
+
+                    {!selectedNode.isVps && (
+                      <Button
+                        size="sm"
+                        variant="subtle"
+                        onClick={() => setWolOpen((v) => !v)}
+                        className="ml-auto"
+                      >
+                        <Wifi className="w-3.5 h-3.5 text-amber-300" />
+                        <span>
+                          {selectedNode.wol?.wakeRelayId
+                            ? `WoL: ${selectedNode.wol.mac}`
+                            : "Bind WoL"}
+                        </span>
+                      </Button>
+                    )}
+                  </div>
+
+                  {/* Wake inline confirmation + optional GNOME keyring password */}
+                  {wakePanelOpen && selectedCanWake && (
+                    <div className="rounded-lg border border-amber-400/25 bg-agy-canvas p-2.5 flex flex-wrap items-center gap-2">
+                      <span className="text-[11.5px] text-zinc-300">
+                        {selectedNode.powerState === "soft-sleep"
+                          ? "Đánh thức khỏi Soft Sleep:"
+                          : `Gửi Wake-on-LAN tới ${selectedNode.wol?.mac || selectedNode.name}:`}
+                      </span>
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={wakeKeyringPassword}
+                        onChange={(e) => setWakeKeyringPassword(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            void runPowerAction(selectedNode, "wake", {
+                              keyringPassword: wakeKeyringPassword || undefined,
+                            });
+                          }
+                        }}
+                        placeholder="GNOME keyring password (tùy chọn, Linux)"
+                        className="flex-1 min-w-52 h-8 px-2.5 rounded-lg bg-agy-surface border border-white/[0.09] text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50"
+                      />
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={powerBusy}
+                        onClick={() =>
+                          void runPowerAction(selectedNode, "wake", {
+                            keyringPassword: wakeKeyringPassword || undefined,
+                          })
+                        }
+                      >
+                        Send Wake
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setWakePanelOpen(false);
+                          setWakeKeyringPassword("");
+                        }}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  )}
+
+                  {/* GNOME keyring unlock bar */}
+                  {selectedNode.online &&
+                    (selectedNode.keyringLocked === true || Boolean(selectedNode.keyringUnlockError)) && (
+                      <div className="rounded-lg border border-amber-400/25 bg-amber-950/25 px-2.5 py-2 flex flex-wrap items-center gap-2">
+                        <KeyRound className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                        <span className="text-[11.5px] text-amber-200">
+                          Keyring đang khóa
+                          {selectedNode.keyringUnlockError
+                            ? ` (${selectedNode.keyringUnlockError})`
+                            : ""}
+                          :
+                        </span>
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          value={unlockPassword}
+                          onChange={(e) => setUnlockPassword(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void submitUnlockKeyring();
+                          }}
+                          placeholder="Mật khẩu GNOME keyring…"
+                          className="flex-1 min-w-48 h-8 px-2.5 rounded-lg bg-agy-canvas border border-white/[0.09] text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50"
+                        />
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={unlockBusy || !unlockPassword}
+                          onClick={() => void submitUnlockKeyring()}
+                        >
+                          {unlockBusy ? "Unlocking…" : "Unlock Keyring"}
+                        </Button>
+                      </div>
+                    )}
+
+                  {/* WoL bind panel */}
+                  {wolOpen && !selectedNode.isVps && (
+                    <div className="rounded-lg border border-white/[0.09] bg-agy-canvas p-2.5 space-y-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                        <div>
+                          <label className="block text-[10.5px] text-zinc-400 mb-1">MAC Address</label>
+                          <input
+                            value={wolMac}
+                            onChange={(e) => setWolMac(e.target.value)}
+                            placeholder="aa:bb:cc:dd:ee:ff"
+                            className="w-full h-8 px-2.5 rounded-lg bg-agy-surface border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:border-agy-accent/50"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10.5px] text-zinc-400 mb-1">
+                            Broadcast IP (optional)
+                          </label>
+                          <input
+                            value={wolBroadcast}
+                            onChange={(e) => setWolBroadcast(e.target.value)}
+                            placeholder="192.168.1.255"
+                            className="w-full h-8 px-2.5 rounded-lg bg-agy-surface border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:border-agy-accent/50"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10.5px] text-zinc-400 mb-1">UDP Port</label>
+                          <input
+                            value={wolPort}
+                            onChange={(e) => setWolPort(e.target.value)}
+                            placeholder="9"
+                            className="w-full h-8 px-2.5 rounded-lg bg-agy-surface border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:border-agy-accent/50"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[10.5px] text-zinc-400 mb-1">
+                            ESP32 Wake Relay
+                          </label>
+                          <select
+                            value={wolRelayId}
+                            onChange={(e) => setWolRelayId(e.target.value)}
+                            className="w-full h-8 px-2 rounded-lg bg-agy-surface border border-white/[0.09] text-xs text-zinc-100 outline-none focus:border-agy-accent/50"
+                          >
+                            <option value="">-- Select relay --</option>
+                            {wakeRelays.map((r) => (
+                              <option key={r.id} value={r.id}>
+                                {r.name} ({r.online ? "online" : "offline"})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                      {selectedNode.macAddrs && selectedNode.macAddrs.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1 text-[10.5px] text-zinc-400">
+                          <span>MAC phát hiện:</span>
+                          {selectedNode.macAddrs.map((m) => (
+                            <Button
+                              key={m}
+                              variant="subtle"
+                              size="auto"
+                              onClick={() => setWolMac(m)}
+                              className="px-2 py-0.5 text-[10.5px] font-mono"
+                            >
+                              {m}
+                            </Button>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex items-center justify-end gap-1.5">
+                        {selectedNode.wol?.wakeRelayId && (
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            disabled={wolSaving}
+                            onClick={() => void unbindWolConfig()}
+                          >
+                            Unbind
+                          </Button>
+                        )}
+                        <Button size="sm" variant="ghost" onClick={() => setWolOpen(false)}>
+                          Cancel
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          disabled={wolSaving || !wolMac.trim() || !wolRelayId.trim()}
+                          onClick={() => void saveWolConfig()}
+                        >
+                          {wolSaving ? "Saving…" : "Save WoL"}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Detail sub-tabs */}
+                  <div className="flex items-center gap-1 pt-0.5">
+                    <Button
+                      variant="bare"
+                      size="auto"
+                      onClick={() => setDetailTab("files")}
+                      className={cn(
+                        "px-3 py-1 text-xs gap-1.5",
+                        detailTab === "files"
+                          ? "bg-agy-elevated text-zinc-100"
+                          : "text-zinc-400 hover:text-zinc-200",
+                      )}
+                    >
+                      <Folder className="w-3.5 h-3.5" />
+                      <span>Files &amp; Editor</span>
+                    </Button>
+                    <Button
+                      variant="bare"
+                      size="auto"
+                      onClick={() => setDetailTab("terminal")}
+                      className={cn(
+                        "px-3 py-1 text-xs gap-1.5",
+                        detailTab === "terminal"
+                          ? "bg-agy-elevated text-zinc-100"
+                          : "text-zinc-400 hover:text-zinc-200",
+                      )}
+                    >
+                      <Terminal className="w-3.5 h-3.5" />
+                      <span>Terminal</span>
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Files & Editor view */}
+                {detailTab === "files" ? (
+                  <>
+                    <div className="h-10 px-2.5 flex items-center gap-1 border-b border-white/[0.06] shrink-0">
+                      <div className="flex items-center gap-0.5 min-w-0 flex-1 overflow-x-auto scrollbar-none text-[11.5px] font-mono">
+                        <Button
+                          variant="bare"
+                          size="auto"
+                          className="px-1 py-0.5 text-zinc-300 hover:text-zinc-100"
+                          onClick={() => void loadDir(selectedNode.id, "")}
+                        >
+                          {selectedNode.name}
+                        </Button>
+                        {crumbs.map((seg, i) => {
+                          const target = crumbs.slice(0, i + 1).join("/");
+                          return (
+                            <span key={target} className="flex items-center gap-0.5 shrink-0">
+                              <ChevronRight className="w-3 h-3 text-zinc-600" />
+                              <Button
+                                variant="bare"
+                                size="auto"
+                                className="px-1 py-0.5 text-zinc-300 hover:text-zinc-100"
+                                onClick={() => void loadDir(selectedNode.id, target)}
+                              >
+                                {seg}
+                              </Button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                      <Button
+                        size="icon-sm"
+                        title="Refresh"
+                        onClick={() => void loadDir(selectedNode.id, cwd)}
+                      >
+                        <RefreshCw className={cn("w-4 h-4", loadingDir && "animate-spin")} />
+                      </Button>
+                      <Button
+                        size="icon-sm"
+                        title="New file"
+                        onClick={() => setCreating("file")}
+                      >
+                        <FilePlus className="w-4 h-4" />
+                      </Button>
+                      <Button
+                        size="icon-sm"
+                        title="New folder"
+                        onClick={() => setCreating("directory")}
+                      >
+                        <FolderPlus className="w-4 h-4" />
+                      </Button>
+                      <Button
+                        size="icon-sm"
+                        title="One-shot command"
+                        className={cn(execOpen && "bg-white/[0.08]")}
+                        onClick={() => setExecOpen((v) => !v)}
+                      >
+                        <Terminal className="w-4 h-4" />
+                      </Button>
+                    </div>
+
+                    {creating && (
+                      <div className="px-2.5 py-2 border-b border-white/[0.06] bg-agy-surface/60 flex items-center gap-2">
+                        <span className="text-[11px] text-zinc-500 shrink-0">
+                          {creating === "file" ? "File mới:" : "Thư mục mới:"}
+                        </span>
+                        <input
+                          autoFocus
+                          value={newEntryName}
+                          onChange={(e) => setNewEntryName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void submitNewEntry();
+                            if (e.key === "Escape") setCreating(null);
+                          }}
+                          placeholder={cwd ? `${cwd}/…` : "tên…"}
+                          className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-agy-canvas border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:border-agy-accent/50"
+                        />
+                        <Button size="sm" variant="secondary" onClick={() => void submitNewEntry()}>
+                          Create
+                        </Button>
+                      </div>
+                    )}
+
+                    {/* Entries */}
+                    <div
+                      className={cn(
+                        "overflow-y-auto min-h-0",
+                        tabs.length > 0 ? "h-[36%] shrink-0" : "flex-1",
+                      )}
+                    >
+                      {!selectedNode.online ? (
+                        <p className="px-3 py-4 text-xs text-zinc-500">
+                          Machine đang offline — hãy Wake hoặc khởi động <code>sf agent</code> để duyệt file.
+                        </p>
+                      ) : dirError ? (
+                        <p className="px-3 py-4 text-xs text-rose-300">{dirError}</p>
+                      ) : entries.length === 0 && !loadingDir ? (
+                        <p className="px-3 py-4 text-xs text-zinc-500">Thư mục trống.</p>
+                      ) : (
+                        entries.map((entry) => (
+                          <div
+                            key={entry.path}
+                            className="group flex items-center gap-2 px-2.5 py-1.5 hover:bg-white/[0.04] cursor-pointer border-b border-white/[0.03]"
+                            onClick={() =>
+                              entry.type === "directory"
+                                ? void loadDir(selectedNode.id, entry.path)
+                                : void openFile(entry.path)
+                            }
+                          >
+                            {entry.type === "directory" ? (
+                              <Folder className="w-3.5 h-3.5 text-amber-400/70 shrink-0" />
+                            ) : (
+                              <FileCode2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                            )}
+                            <span className="flex-1 min-w-0 truncate text-xs font-mono text-zinc-200">
+                              {entry.name}
+                            </span>
+                            <span className="text-[10px] text-zinc-600 font-mono shrink-0 hidden sm:inline">
+                              {entry.type === "file" ? formatSize(entry.size) : ""}
+                            </span>
+                            <span className="text-[10px] text-zinc-600 font-mono shrink-0 hidden md:inline">
+                              {formatTime(entry.mtimeMs)}
+                            </span>
+                            <Button
+                              size="icon-xs"
+                              className="opacity-0 group-hover:opacity-100 hover:text-rose-300 shrink-0"
+                              title="Delete on remote"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void removeEntry(entry);
+                              }}
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </Button>
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    {/* One-shot Exec bar */}
+                    {execOpen && (
+                      <div className="border-t border-white/[0.06] bg-agy-surface/50 px-2.5 py-2 space-y-1.5 shrink-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] font-mono text-amber-300/80 shrink-0">
+                            {selectedNode.os === "windows" ? ">" : "$"}
+                          </span>
+                          <input
+                            value={execInput}
+                            onChange={(e) => setExecInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") void runExec();
+                            }}
+                            placeholder={`chạy lệnh trong ${cwd || "root"} của node…`}
+                            className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-agy-canvas border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:border-agy-accent/50"
+                          />
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={execBusy || !execInput.trim()}
+                            onClick={() => void runExec()}
+                          >
+                            {execBusy ? "Running…" : "Run"}
+                          </Button>
+                        </div>
+                        {execResult && (
+                          <pre className="max-h-36 overflow-auto rounded-lg border border-white/[0.08] bg-agy-canvas px-2.5 py-2 text-[11px] font-mono text-zinc-300 whitespace-pre-wrap">
+                            {execResult.output || "(no output)"}
+                            {"\n"}[exit {execResult.exitCode}]
+                          </pre>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Code Editor */}
+                    {tabs.length > 0 && (
+                      <div className="flex-1 min-h-0 border-t border-white/[0.06]">
+                        <CodeWorkspace
+                          workDir={`node:${selectedNode.name}`}
+                          tabs={tabs}
+                          activePath={activePath}
+                          onSelectTab={setActivePath}
+                          onCloseTab={(p) => {
+                            setTabs((prev) => prev.filter((t) => t.path !== p));
+                            setActivePath((prev) => (prev === p ? null : prev));
+                          }}
+                          onChangeContent={(p, content) =>
+                            setTabs((prev) =>
+                              prev.map((t) => (t.path === p ? { ...t, content } : t)),
+                            )
+                          }
+                          onSaveTab={saveTab}
+                          onReloadTab={reloadTab}
+                        />
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="flex-1 min-h-0">
+                    {selectedNode.online ? (
+                      <TerminalDrawer
+                        key={selectedNode.id}
+                        nodeId={selectedNode.id}
+                        remoteDir={cwd}
+                        workspaceRoot={`node:${selectedNode.id}:${cwd}`}
+                        title={`${selectedNode.name} — ${cwd || "~"}`}
+                        visible={topTab === "machines" && detailTab === "terminal"}
+                      />
+                    ) : (
+                      <div className="h-full flex flex-col items-center justify-center p-6 text-center gap-3">
+                        <p className="text-xs text-zinc-400">
+                          Machine “{selectedNode.name}” đang offline. Wake hoặc bật{" "}
+                          <code>sf agent</code> để mở interactive terminal.
+                        </p>
+                        {selectedCanWake && (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            onClick={() => {
+                              setWakePanelOpen(true);
+                            }}
+                          >
+                            <Zap className="w-3.5 h-3.5" />
+                            <span>Wake Machine</span>
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </ModalShell>
   );
 }

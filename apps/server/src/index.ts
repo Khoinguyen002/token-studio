@@ -2,20 +2,25 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { getRequestListener } from "@hono/node-server";
 import { AdapterRegistry } from "@studio/adapters";
 import {
   AgentClientMessageSchema,
-  CreateNodeBodySchema,
   CreatePathBodySchema,
   CreateProjectSchema,
   CreateSessionSchema,
+  CreateWakeRelayBodySchema,
   EnqueueMessageSchema,
   isNightDiscountActive,
   NodeExecBodySchema,
   NodePathBodySchema,
+  NodePowerBodySchema,
+  NodeUnlockKeyringBodySchema,
+  NodeWolBodySchema,
   NodeWriteBodySchema,
+  RenameNodeBodySchema,
   RevertSessionSchema,
   SaveFileBodySchema,
   TOKEN_PLAN_ENDPOINTS,
@@ -25,13 +30,13 @@ import {
   UpdateSkillPrefBodySchema,
   UpsertMcpServerBodySchema,
   type AttachedContext,
-  type McpServerConfig,
   type FileNode,
+  type FleetHubInfo,
+  type McpServerConfig,
   type RemoteDirEntry,
-  type RemoteNodeConnectInfo,
 } from "@studio/protocol";
 import { Hono, type Context } from "hono";
-import { WebSocketServer } from "ws";
+import WebSocket, { WebSocketServer } from "ws";
 import {
   AgentSessionManager,
   SessionCompactionError,
@@ -71,21 +76,17 @@ import { LlmProxyManager } from "./logging/llm-proxy.js";
 import { maskSecretValue, type RedactContext } from "./logging/redact.js";
 import { LogStore } from "./logging/store.js";
 import { ModelCatalogService } from "./models/catalog.js";
+import { NodeMcpServer } from "./nodes/mcp-server.js";
 import {
-  NodeHub,
   NodeOfflineError,
   NodeTimeoutError,
-  TunnelRateLimiter,
+  SfHubError,
+  assertSafeNodeId,
+  isLikelyBinaryBuffer,
   nodePathError,
-  parseDirList,
   resolveNodeScopedPath,
-  type NodeCommand,
-  type NodeCommandResult,
-  type NodeOp,
-  type NodeSocketHandle,
-} from "./nodes/hub.js";
-import { NodeMcpServer } from "./nodes/mcp-server.js";
-import { NodeStore, type RemoteNodeRecord } from "./nodes/store.js";
+} from "./nodes/paths.js";
+import { SfClient, type SfFsEntry } from "./nodes/sf-client.js";
 import { ConflictError, PathSecurityError, WorkspaceFsService, inferLanguage, sha256 } from "./workspace/fs.js";
 import { getGitFileOriginal, getGitLog, getGitStatus } from "./workspace/git.js";
 import {
@@ -113,8 +114,7 @@ if (recoveredTasks > 0) {
   console.log(`[token-studio] Marked ${recoveredTasks} orphaned background task(s) on boot.`);
 }
 const repo = new StudioRepository(db);
-const nodeStore = new NodeStore(db);
-const nodeHub = new NodeHub();
+const sfClient = new SfClient(config.sfHub);
 
 // Seed default project on first boot if database has no projects yet
 if (repo.listProjects().length === 0) {
@@ -156,6 +156,18 @@ const redactContext: RedactContext = {
     }
     if (config.authToken) {
       out.push({ value: config.authToken, mask: "[REDACTED_STUDIO_TOKEN]" });
+    }
+    if (config.sfHub.token) {
+      out.push({
+        value: config.sfHub.token,
+        mask: maskSecretValue(config.sfHub.token),
+      });
+    }
+    if (config.sfHub.cfClientSecret) {
+      out.push({
+        value: config.sfHub.cfClientSecret,
+        mask: "[REDACTED_CF_SECRET]",
+      });
     }
     if (llmProxyRef) {
       out.push(...llmProxyRef.getActiveEphemeralSecrets());
@@ -276,8 +288,7 @@ const nodeMcpServer = new NodeMcpServer({
     const addr = server.address();
     return typeof addr === "object" && addr && "port" in addr ? Number(addr.port) : config.port;
   },
-  store: nodeStore,
-  hub: nodeHub,
+  sf: sfClient,
 });
 nodeMcpRef = nodeMcpServer;
 
@@ -297,8 +308,7 @@ sessionManager.setTaskServices({
   wakeupDispatcher,
   mcpServer: taskMcpServer,
   nodeMcpServer,
-  nodeHub,
-  nodeStore,
+  sfClient,
 });
 
 const ALLOWED_HOST_SET = new Set(config.allowedHosts);
@@ -751,28 +761,29 @@ app.post("/api/projects", async (c) => {
   try {
     const d = parsed.data;
     if (d.nodeId) {
-      const node = nodeStore.getById(d.nodeId);
+      if (!assertSafeNodeId(d.nodeId)) return c.json({ error: "Invalid nodeId" }, 400);
+      let node;
+      try {
+        node = await sfClient.getNode(d.nodeId);
+      } catch (err) {
+        return nodeRouteError(c, err);
+      }
       if (!node) return c.json({ error: `Node not found: ${d.nodeId}` }, 404);
       const rel = assertSafeNodeRelPath(d.path);
       // Verify the folder exists on the node before registering the project.
       try {
-        const res = await nodeHub.enqueue(
-          node.id,
-          node.lastSeenAt,
-          { op: "list", path: rel, cwd: "", body: null },
-          15_000,
-        );
+        const res = await sfClient.fsRequest(node.id, { op: "list", path: rel }, 15_000);
         if (!res.ok) {
-          return c.json({ error: `Not a directory on node: ${rel || "/"}` }, 400);
+          return c.json({ error: res.error || `Not a directory on node: ${rel || "/"}` }, 400);
         }
       } catch (err) {
         if (err instanceof NodeOfflineError) {
-          return c.json({ error: "Node đang offline — connect node trước khi thêm project." }, 409);
+          return c.json({ error: "Node đang offline — bật sf agent hoặc wake máy trước khi thêm project." }, 409);
         }
         if (err instanceof NodeTimeoutError) {
           return c.json({ error: "Node không phản hồi (timeout)." }, 504);
         }
-        throw err;
+        return nodeRouteError(c, err);
       }
       const project = repo.createProject({ path: rel, name: d.name, nodeId: d.nodeId });
       return c.json({ project }, 201);
@@ -851,8 +862,14 @@ app.post("/api/sessions", async (c) => {
   }
   const d = parsed.data;
   const id = crypto.randomUUID();
-  if (d.nodeId && !nodeStore.getById(d.nodeId)) {
-    return c.json({ error: `Node not found: ${d.nodeId}` }, 404);
+  if (d.nodeId) {
+    if (!assertSafeNodeId(d.nodeId)) return c.json({ error: "Invalid nodeId" }, 400);
+    try {
+      const node = await sfClient.getNode(d.nodeId);
+      if (!node) return c.json({ error: `Node not found: ${d.nodeId}` }, 404);
+    } catch (err) {
+      return nodeRouteError(c, err);
+    }
   }
 
   try {
@@ -969,8 +986,14 @@ app.patch("/api/sessions/:id", async (c) => {
   }
 
   const d = parsed.data;
-  if (d.nodeId && !nodeStore.getById(d.nodeId)) {
-    return c.json({ error: `Node not found: ${d.nodeId}` }, 404);
+  if (d.nodeId) {
+    if (!assertSafeNodeId(d.nodeId)) return c.json({ error: "Invalid nodeId" }, 400);
+    try {
+      const node = await sfClient.getNode(d.nodeId);
+      if (!node) return c.json({ error: `Node not found: ${d.nodeId}` }, 404);
+    } catch (err) {
+      return nodeRouteError(c, err);
+    }
   }
   if (d.nodeId !== undefined && sessionManager.isSessionActive(sessionId)) {
     return c.json({ error: "Cannot change the remote node while a turn is running." }, 409);
@@ -1482,33 +1505,27 @@ function getWorkDirFromContext(c: { req: { query: (k: string) => string | undefi
 }
 
 
-// ---- Node-backed workspace (sessions bound to a remote node) ----
+// ---- Node-backed workspace (sessions bound to a remote node via ssh-fleet) ----
 
-const NODE_TREE_IGNORED = new Set(["node_modules", ".git", "dist", ".pnpm-store", ".next", ".turbo", "coverage"]);
-
-interface NodeWorkspaceContext {
-  node: RemoteNodeRecord;
+interface NodeWorkspaceScope {
+  nodeId: string;
   basePath: string;
 }
 
-function getNodeContext(c: Context): NodeWorkspaceContext | null {
+function getNodeScope(c: Context): NodeWorkspaceScope | null {
   const sessionId = c.req.query("sessionId")?.trim();
   if (sessionId) {
     const session = repo.getSession(sessionId);
     if (!session?.nodeId) return null;
-    const node = nodeStore.getById(session.nodeId);
-    if (!node) return null;
     const project = session.projectId ? repo.getProject(session.projectId) : null;
-    const basePath = project && project.nodeId === node.id ? project.path : "";
-    return { node, basePath };
+    const basePath = project && project.nodeId === session.nodeId ? project.path : "";
+    return { nodeId: session.nodeId, basePath };
   }
   const projectId = c.req.query("projectId")?.trim();
   if (projectId) {
     const project = repo.getProject(projectId);
     if (!project?.nodeId) return null;
-    const node = nodeStore.getById(project.nodeId);
-    if (!node) return null;
-    return { node, basePath: project.path };
+    return { nodeId: project.nodeId, basePath: project.path };
   }
   return null;
 }
@@ -1516,28 +1533,24 @@ function getNodeContext(c: Context): NodeWorkspaceContext | null {
 function nodeRouteError(c: Context, err: unknown): Response {
   if (err instanceof NodeOfflineError) return c.json({ error: err.message }, 409);
   if (err instanceof NodeTimeoutError) return c.json({ error: err.message }, 504);
+  if (err instanceof SfHubError) {
+    const status = err.status >= 400 && err.status < 600 ? err.status : 502;
+    return c.json({ error: err.message, ...(err.code ? { code: err.code } : {}) }, status as 400);
+  }
   return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
 }
 
-function nodeRpc(node: RemoteNodeRecord, input: Omit<NodeCommand, "id">, timeoutMs = NODE_FS_TIMEOUT_MS) {
-  return nodeHub.enqueue(node.id, node.lastSeenAt, input, timeoutMs);
-}
-
-function buildNodeTree(body: Buffer): FileNode[] {
+function buildNodeTreeFromEntries(rawEntries: SfFsEntry[]): FileNode[] {
   const byPath = new Map<string, FileNode>();
-  for (const line of body.toString("utf8").split("\n")) {
-    if (!line) continue;
-    const t1 = line.indexOf("\t");
-    const t2 = line.indexOf("\t", t1 + 1);
-    if (t1 < 1 || t2 < 0) continue;
-    const rel = line.slice(t2 + 1);
+  for (const e of rawEntries) {
+    const rel = (e.path || "").replace(/\\/g, "/").replace(/^\/+/, "");
     if (!rel || byPath.has(rel)) continue;
-    const type = line.slice(0, t1) === "d" ? "directory" : "file";
+    const type = e.type === "directory" ? "directory" : "file";
     const fn: FileNode = {
-      name: rel.split("/").pop() ?? rel,
+      name: e.name || rel.split("/").pop() || rel,
       path: rel,
       type,
-      size: Number(line.slice(t1 + 1, t2)) || 0,
+      size: Number(e.size) || 0,
     };
     if (type === "directory") fn.children = [];
     byPath.set(rel, fn);
@@ -1550,63 +1563,31 @@ function buildNodeTree(body: Buffer): FileNode[] {
     else roots.push(fn);
   }
   const sortRec = (ns: FileNode[]) => {
-    ns.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "directory" ? -1 : 1));
+    ns.sort((a, b) =>
+      a.type === b.type ? a.name.localeCompare(b.name) : a.type === "directory" ? -1 : 1,
+    );
     for (const n of ns) if (n.children) sortRec(n.children);
   };
   sortRec(roots);
   return roots;
 }
 
-/** Fallback for nodes running an older script without the "tree" op: BFS list, capped. */
-async function nodeTreeFallback(node: RemoteNodeRecord, basePath: string): Promise<FileNode[]> {
-  const roots: FileNode[] = [];
-  const queue: Array<{ rel: string; nodeRel: string; depth: number; children: FileNode[] }> = [
-    { rel: "", nodeRel: basePath, depth: 0, children: roots },
-  ];
-  let ops = 0;
-  while (queue.length > 0 && ops < 150) {
-    const item = queue.shift()!;
-    ops++;
-    try {
-      const r = await nodeRpc(node, { op: "list", path: item.nodeRel, cwd: "", body: null });
-      if (!r.ok) continue;
-      for (const e of parseDirList(r.body, item.rel)) {
-        const fn: FileNode = { name: e.name, path: e.path, type: e.type, size: e.size };
-        if (e.type === "directory") {
-          fn.children = [];
-          if (item.depth < 4 && !NODE_TREE_IGNORED.has(e.name)) {
-            const childNodeRel = basePath ? `${basePath}/${e.path}` : e.path;
-            queue.push({ rel: e.path, nodeRel: childNodeRel, depth: item.depth + 1, children: fn.children });
-          }
-        }
-        item.children.push(fn);
-      }
-    } catch (err) {
-      if (ops === 1) throw err;
-      // offline/timeout mid-tree: return partial tree
-      break;
-    }
-  }
-  return roots;
-}
-
-async function nodeWorkspaceTree(c: Context, ctx: NodeWorkspaceContext): Promise<Response> {
+async function nodeWorkspaceTree(c: Context, scope: NodeWorkspaceScope): Promise<Response> {
   try {
-    let tree: FileNode[];
-    const r = await nodeRpc(ctx.node, { op: "tree", path: ctx.basePath, cwd: "", body: null });
-    if (!r.ok) {
-      const errMsg = r.body.toString("utf8") || "tree failed";
-      if (errMsg.includes("unknown op")) {
-        tree = await nodeTreeFallback(ctx.node, ctx.basePath);
-      } else {
-        return c.json({ error: errMsg }, 400);
-      }
-    } else {
-      tree = buildNodeTree(r.body);
+    const [res, nodeInfo] = await Promise.all([
+      sfClient.fsRequest(
+        scope.nodeId,
+        { op: "tree", path: scope.basePath, max_depth: 4, max_results: 2000 },
+        NODE_FS_TIMEOUT_MS,
+      ),
+      sfClient.getNode(scope.nodeId).catch(() => null),
+    ]);
+    if (!res.ok) {
+      return c.json({ error: res.error || "tree failed" }, 400);
     }
-    const workspaceRoot = ctx.basePath
-      ? `node:${ctx.node.name}/${ctx.basePath}`
-      : `node:${ctx.node.name}`;
+    const tree = buildNodeTreeFromEntries(res.entries ?? []);
+    const nodeLabel = nodeInfo?.name ?? scope.nodeId;
+    const workspaceRoot = scope.basePath ? `node:${nodeLabel}/${scope.basePath}` : `node:${nodeLabel}`;
     return c.json({ workspaceRoot, tree });
   } catch (err) {
     return nodeRouteError(c, err);
@@ -1614,8 +1595,8 @@ async function nodeWorkspaceTree(c: Context, ctx: NodeWorkspaceContext): Promise
 }
 
 app.get("/api/workspace/tree", async (c) => {
-  const nodeCtx = getNodeContext(c);
-  if (nodeCtx) return nodeWorkspaceTree(c, nodeCtx);
+  const nodeScope = getNodeScope(c);
+  if (nodeScope) return nodeWorkspaceTree(c, nodeScope);
   try {
     const workDir = getWorkDirFromContext(c);
     const tree = fsService.listTree(workDir);
@@ -1631,19 +1612,27 @@ app.get("/api/workspace/tree", async (c) => {
 app.get("/api/workspace/file", async (c) => {
   const relPath = c.req.query("path");
   if (!relPath) return c.json({ error: "Missing ?path=" }, 400);
-  const nodeCtx = getNodeContext(c);
-  if (nodeCtx) {
-    const scoped = resolveNodeScopedPath(nodeCtx.basePath, relPath, false);
+  const nodeScope = getNodeScope(c);
+  if (nodeScope) {
+    const scoped = resolveNodeScopedPath(nodeScope.basePath, relPath, false);
     if (!scoped.ok) return c.json({ error: scoped.error }, 400);
     try {
-      const r = await nodeRpc(nodeCtx.node, { op: "read", path: scoped.nodePath, cwd: "", body: null });
-      if (!r.ok) return c.json({ error: r.body.toString("utf8") || "read failed" }, 400);
+      const r = await sfClient.fsRequest(
+        nodeScope.nodeId,
+        { op: "read", path: scoped.nodePath },
+        NODE_FS_TIMEOUT_MS,
+      );
+      if (!r.ok) return c.json({ error: r.error || "read failed" }, 400);
+      const buf = Buffer.from(r.content_b64 ?? "", "base64");
+      if (isLikelyBinaryBuffer(buf)) {
+        return c.json({ error: `Refusing to read binary file: ${scoped.displayPath}` }, 400);
+      }
       return c.json({
         path: scoped.displayPath,
-        content: r.body.toString("utf8"),
-        hash: sha256(r.body),
-        size: r.body.length,
-        mtimeMs: r.mtimeMs ?? 0,
+        content: buf.toString("utf8"),
+        hash: sha256(buf),
+        size: buf.length,
+        mtimeMs: r.mtime_ms ?? 0,
         language: inferLanguage(scoped.displayPath),
       });
     } catch (err) {
@@ -1669,22 +1658,43 @@ app.put("/api/workspace/file", async (c) => {
   const body = SaveFileBodySchema.safeParse(await c.req.json());
   if (!body.success) return c.json({ error: body.error.flatten() }, 400);
 
-  const nodeCtx = getNodeContext(c);
-  if (nodeCtx) {
-    const scoped = resolveNodeScopedPath(nodeCtx.basePath, body.data.path, false);
+  const nodeScope = getNodeScope(c);
+  if (nodeScope) {
+    const scoped = resolveNodeScopedPath(nodeScope.basePath, body.data.path, false);
     if (!scoped.ok) return c.json({ error: scoped.error }, 400);
     try {
       if (body.data.expectedHash && !body.data.force) {
-        const cur = await nodeRpc(nodeCtx.node, { op: "read", path: scoped.nodePath, cwd: "", body: null });
-        const currentHash = cur.ok ? sha256(cur.body) : "";
+        const cur = await sfClient.fsRequest(
+          nodeScope.nodeId,
+          { op: "read", path: scoped.nodePath },
+          NODE_FS_TIMEOUT_MS,
+        );
+        const curBuf = cur.ok ? Buffer.from(cur.content_b64 ?? "", "base64") : null;
+        const currentHash = curBuf ? sha256(curBuf) : "";
         if (currentHash && currentHash !== body.data.expectedHash) {
-          return c.json({ error: "File changed on the node since it was opened.", code: "CONFLICT", currentHash }, 409);
+          return c.json(
+            {
+              error: "File changed on the node since it was opened.",
+              code: "CONFLICT",
+              currentHash,
+            },
+            409,
+          );
         }
       }
       const bytes = Buffer.from(body.data.content, "utf8");
-      const r = await nodeRpc(nodeCtx.node, { op: "write", path: scoped.nodePath, cwd: "", body: bytes });
-      if (!r.ok) return c.json({ error: r.body.toString("utf8") || "write failed" }, 400);
-      return c.json({ ok: true, hash: sha256(bytes), size: bytes.length, mtimeMs: Date.now() });
+      const r = await sfClient.fsRequest(
+        nodeScope.nodeId,
+        { op: "write", path: scoped.nodePath, content_b64: bytes.toString("base64") },
+        NODE_FS_TIMEOUT_MS,
+      );
+      if (!r.ok) return c.json({ error: r.error || "write failed" }, 400);
+      return c.json({
+        ok: true,
+        hash: sha256(bytes),
+        size: bytes.length,
+        mtimeMs: r.mtime_ms ?? Date.now(),
+      });
     } catch (err) {
       return nodeRouteError(c, err);
     }
@@ -1721,19 +1731,28 @@ app.post("/api/workspace/path", async (c) => {
   const body = CreatePathBodySchema.safeParse(await c.req.json());
   if (!body.success) return c.json({ error: body.error.flatten() }, 400);
 
-  const nodeCtx = getNodeContext(c);
-  if (nodeCtx) {
-    const scoped = resolveNodeScopedPath(nodeCtx.basePath, body.data.path, false);
+  const nodeScope = getNodeScope(c);
+  if (nodeScope) {
+    const scoped = resolveNodeScopedPath(nodeScope.basePath, body.data.path, false);
     if (!scoped.ok) return c.json({ error: scoped.error }, 400);
     try {
-      const op: NodeOp = body.data.type === "directory" ? "mkdir" : "write";
-      const r = await nodeRpc(nodeCtx.node, {
-        op,
-        path: scoped.nodePath,
-        cwd: "",
-        body: op === "write" ? Buffer.from(body.data.content ?? "", "utf8") : null,
-      });
-      if (!r.ok) return c.json({ error: r.body.toString("utf8") || "create failed" }, 400);
+      const r =
+        body.data.type === "directory"
+          ? await sfClient.fsRequest(
+              nodeScope.nodeId,
+              { op: "mkdir", path: scoped.nodePath },
+              NODE_FS_TIMEOUT_MS,
+            )
+          : await sfClient.fsRequest(
+              nodeScope.nodeId,
+              {
+                op: "write",
+                path: scoped.nodePath,
+                content_b64: Buffer.from(body.data.content ?? "", "utf8").toString("base64"),
+              },
+              NODE_FS_TIMEOUT_MS,
+            );
+      if (!r.ok) return c.json({ error: r.error || "create failed" }, 400);
       return c.json({ ok: true, path: scoped.displayPath });
     } catch (err) {
       return nodeRouteError(c, err);
@@ -1761,13 +1780,17 @@ app.post("/api/workspace/path", async (c) => {
 app.delete("/api/workspace/path", async (c) => {
   const relPath = c.req.query("path");
   if (!relPath) return c.json({ error: "Missing ?path=" }, 400);
-  const nodeCtx = getNodeContext(c);
-  if (nodeCtx) {
-    const scoped = resolveNodeScopedPath(nodeCtx.basePath, relPath, false);
+  const nodeScope = getNodeScope(c);
+  if (nodeScope) {
+    const scoped = resolveNodeScopedPath(nodeScope.basePath, relPath, false);
     if (!scoped.ok) return c.json({ error: scoped.error }, 400);
     try {
-      const r = await nodeRpc(nodeCtx.node, { op: "delete", path: scoped.nodePath, cwd: "", body: null });
-      if (!r.ok) return c.json({ error: r.body.toString("utf8") || "delete failed" }, 400);
+      const r = await sfClient.fsRequest(
+        nodeScope.nodeId,
+        { op: "delete", path: scoped.nodePath },
+        NODE_FS_TIMEOUT_MS,
+      );
+      if (!r.ok) return c.json({ error: r.error || "delete failed" }, 400);
       return c.json({ ok: true });
     } catch (err) {
       return nodeRouteError(c, err);
@@ -1787,7 +1810,7 @@ app.delete("/api/workspace/path", async (c) => {
 });
 
 app.get("/api/workspace/git-status", async (c) => {
-  if (getNodeContext(c)) return c.json({ isGitRepo: false, entries: [] });
+  if (getNodeScope(c)) return c.json({ isGitRepo: false, entries: [] });
   try {
     const workDir = getWorkDirFromContext(c);
     const status = await getGitStatus(workDir);
@@ -1801,7 +1824,7 @@ app.get("/api/workspace/git-status", async (c) => {
 });
 
 app.get("/api/workspace/git-log", async (c) => {
-  if (getNodeContext(c)) return c.json({ isGitRepo: false, commits: [] });
+  if (getNodeScope(c)) return c.json({ isGitRepo: false, commits: [] });
   const limitRaw = Number(c.req.query("limit") ?? 60);
   const limit = Number.isFinite(limitRaw)
     ? Math.min(200, Math.max(1, Math.floor(limitRaw)))
@@ -1821,7 +1844,7 @@ app.get("/api/workspace/git-log", async (c) => {
 app.get("/api/workspace/git-diff", async (c) => {
   const relPath = c.req.query("path");
   if (!relPath) return c.json({ error: "Missing ?path=" }, 400);
-  if (getNodeContext(c)) return c.json({ original: "", diff: "" });
+  if (getNodeScope(c)) return c.json({ original: "", diff: "" });
   try {
     const workDir = getWorkDirFromContext(c);
     const result = await getGitFileOriginal(workDir, relPath);
@@ -1838,20 +1861,10 @@ app.get("/api/workspace/git-diff", async (c) => {
 // ---- Observability: Logs, LLM Request Inspector & AGY JSONL Export ----
 
 
-// ---- Remote Nodes (outbound tunnel registry + file/exec RPC) ----
+// ---- Remote Nodes (proxied to ssh-fleet / sf hub; FS & exec over WS streams) ----
 
 const NODE_FS_TIMEOUT_MS = 30_000;
-const NODE_EXEC_TIMEOUT_MS = 120_000;
 const WEB_NODE_EXEC_TIMEOUT_MS = 90_000;
-const NODE_ASSETS_DIR = path.resolve(__dirname, "../assets");
-const NODE_MAX_RESULT_BYTES = 8 * 1024 * 1024;
-
-function getRequestBaseUrl(c: Context): string {
-  const rawProto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
-  const proto = rawProto === "https" ? "https" : "http";
-  const host = (c.req.header("host") ?? "127.0.0.1").replace(/[\r\n\s'"]/g, "");
-  return `${proto}://${host}`;
-}
 
 /** Node project paths are relative to the node root; "" addresses the root. */
 function assertSafeNodeRelPath(raw: string): string {
@@ -1866,71 +1879,56 @@ function assertSafeNodeRelPath(raw: string): string {
   return segs.join("/");
 }
 
-function buildNodeConnectInfo(
-  node: RemoteNodeRecord,
-  baseUrl: string,
-  connectToken: string,
-  expiresAt: number,
-): RemoteNodeConnectInfo {
-  return {
-    nodeId: node.id,
-    token: connectToken,
-    expiresAt,
-    baseUrl,
-    // One paste does it all: bootstrap + persist credential + install the OS
-    // service (launchd/systemd-user/Scheduled Task) so closing the terminal
-    // does not kill the node. Drop the flag to run foreground instead.
-    bashCommand: `curl -fsSL ${baseUrl}/tunnel/k-node.sh | bash -s -- --url ${baseUrl} --token ${connectToken} --install-service`,
-    windowsCommand: `powershell -NoProfile -Command "$env:K_URL='${baseUrl}'; $env:K_TOKEN='${connectToken}'; $env:K_INSTALL_SERVICE='1'; irm ${baseUrl}/tunnel/k-node.ps1 | iex"`,
-  };
-}
-
-type NodeCommandOutcome =
-  | { ok: true; result: NodeCommandResult }
-  | { ok: false; response: Response };
-
-async function nodeCommand(
-  c: Context,
-  input: Omit<NodeCommand, "id">,
-  timeoutMs: number,
-): Promise<NodeCommandOutcome> {
-  const node = nodeStore.getById(c.req.param("id") ?? "");
-  if (!node) return { ok: false, response: c.json({ error: "Node not found" }, 404) };
-  try {
-    const result = await nodeHub.enqueue(node.id, node.lastSeenAt, input, timeoutMs);
-    return { ok: true, result };
-  } catch (err) {
-    if (err instanceof NodeOfflineError) return { ok: false, response: c.json({ error: err.message }, 409) };
-    if (err instanceof NodeTimeoutError) return { ok: false, response: c.json({ error: err.message }, 504) };
-    return {
-      ok: false,
-      response: c.json({ error: err instanceof Error ? err.message : String(err) }, 400),
-    };
+app.get("/api/nodes", async (c) => {
+  const hub = await sfClient.getHubInfo();
+  if (!hub.configured || !hub.reachable) {
+    return c.json({ nodes: [], hub });
   }
-}
-
-app.get("/api/nodes", (c) => {
-  const nodes = nodeStore
-    .list()
-    .map((n) => nodeStore.toSummary(n, nodeHub.isOnline(n.id, n.lastSeenAt)));
-  return c.json({ nodes });
+  try {
+    const { nodes } = await sfClient.listNodes();
+    return c.json({ nodes, hub });
+  } catch (err) {
+    const failedHub: FleetHubInfo = {
+      ...hub,
+      reachable: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+    return c.json({ nodes: [], hub: failedHub });
+  }
 });
 
-app.post("/api/nodes", async (c) => {
-  const body = CreateNodeBodySchema.safeParse(await c.req.json().catch(() => null));
+app.post("/api/nodes/join-token", async (c) => {
+  try {
+    const connect = await sfClient.createJoinToken();
+    return c.json({ connect });
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
+});
+
+app.patch("/api/nodes/:id", async (c) => {
+  const id = c.req.param("id") ?? "";
+  if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
+  const body = RenameNodeBodySchema.safeParse(await c.req.json().catch(() => null));
   if (!body.success) return c.json({ error: body.error.flatten() }, 400);
-  const node = nodeStore.create(body.data.name);
-  // No token here: connect tokens are one-time + short-lived and are only
-  // issued when the user actually copies the connect command.
-  return c.json({ node: nodeStore.toSummary(node, false) });
+  try {
+    const node = await sfClient.renameNode(id, body.data.name);
+    return c.json({ node });
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
 });
 
 app.delete("/api/nodes/:id", async (c) => {
-  const id = c.req.param("id");
-  if (!nodeStore.getById(id)) return c.json({ error: "Node not found" }, 404);
-  // Node projects cascade-delete with the node; their sessions would block
-  // the FK (ON DELETE RESTRICT), and conversation sessions bound to this node
-  // would otherwise fall back to VPS via ON DELETE SET NULL. Clean up all.
+  const id = c.req.param("id") ?? "";
+  if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
+  try {
+    await sfClient.deleteNode(id);
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
+
+  // Clean up all Token Studio sessions and projects bound to this remote node.
   const projectIds = repo
     .listProjects()
     .filter((proj) => proj.nodeId === id)
@@ -1942,132 +1940,247 @@ app.delete("/api/nodes/:id", async (c) => {
   for (const pid of projectIds) {
     repo.deleteProject(pid, { deleteSessions: true });
   }
-  nodeHub.drop(id);
-  nodeStore.delete(id);
   return c.json({ ok: true });
 });
 
-app.post("/api/nodes/:id/revoke", (c) => {
-  const id = c.req.param("id");
-  if (!nodeStore.getById(id)) return c.json({ error: "Node not found" }, 404);
-  nodeStore.revokeToken(id);
-  nodeHub.drop(id);
-  return c.json({ ok: true });
+app.post("/api/nodes/:id/power", async (c) => {
+  const id = c.req.param("id") ?? "";
+  if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
+  const body = NodePowerBodySchema.safeParse(await c.req.json().catch(() => null));
+  if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+  try {
+    const result = await sfClient.powerNode(id, body.data);
+    return c.json(result);
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
 });
 
-// Issue a fresh one-time connect token (5 min TTL). Issuing revokes any
-// previous unused token for this node. The long-lived node credential is
-// never returned by the web API.
-app.post("/api/nodes/:id/connect-token", (c) => {
-  const node = nodeStore.getById(c.req.param("id"));
-  if (!node) return c.json({ error: "Node not found" }, 404);
-  const issued = nodeStore.issueConnectToken(node.id);
-  if (!issued) return c.json({ error: "Node not found" }, 404);
-  return c.json({
-    connect: buildNodeConnectInfo(node, getRequestBaseUrl(c), issued.token, issued.expiresAt),
-  });
+app.patch("/api/nodes/:id/wol", async (c) => {
+  const id = c.req.param("id") ?? "";
+  if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
+  const body = NodeWolBodySchema.safeParse(await c.req.json().catch(() => null));
+  if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+  try {
+    const node = await sfClient.updateNodeWol(id, body.data.wol);
+    return c.json({ node });
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
+});
+
+app.post("/api/nodes/:id/unlock-keyring", async (c) => {
+  const id = c.req.param("id") ?? "";
+  if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
+  const body = NodeUnlockKeyringBodySchema.safeParse(await c.req.json().catch(() => null));
+  if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+  try {
+    const result = await sfClient.unlockKeyring(id, body.data.password);
+    return c.json(result);
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
+});
+
+app.post("/api/nodes/:id/update", async (c) => {
+  const id = c.req.param("id") ?? "";
+  if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
+  try {
+    const result = await sfClient.updateNode(id);
+    return c.json(result);
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
+});
+
+app.get("/api/wake-relays", async (c) => {
+  try {
+    const wakeRelays = await sfClient.listWakeRelays();
+    return c.json({ wakeRelays });
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
+});
+
+app.post("/api/wake-relays", async (c) => {
+  const body = CreateWakeRelayBodySchema.safeParse(await c.req.json().catch(() => null));
+  if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+  try {
+    const created = await sfClient.createWakeRelay(body.data.name);
+    return c.json(created, 201);
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
+});
+
+app.post("/api/wake-relays/:id/rotate", async (c) => {
+  const id = c.req.param("id") ?? "";
+  if (!assertSafeNodeId(id)) return c.json({ error: "Invalid wake relay id" }, 400);
+  try {
+    const rotated = await sfClient.rotateWakeRelay(id);
+    return c.json(rotated);
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
+});
+
+app.delete("/api/wake-relays/:id", async (c) => {
+  const id = c.req.param("id") ?? "";
+  if (!assertSafeNodeId(id)) return c.json({ error: "Invalid wake relay id" }, 400);
+  try {
+    await sfClient.deleteWakeRelay(id);
+    return c.json({ ok: true });
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
 });
 
 app.post("/api/nodes/:id/list", async (c) => {
+  const id = c.req.param("id") ?? "";
+  if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
   const body = NodePathBodySchema.safeParse(await c.req.json().catch(() => null));
   if (!body.success) return c.json({ error: body.error.flatten() }, 400);
   const pathError = nodePathError(body.data.path, true);
   if (pathError) return c.json({ error: pathError }, 400);
-  const outcome = await nodeCommand(c, { op: "list", path: body.data.path, cwd: "", body: null }, NODE_FS_TIMEOUT_MS);
-  if (!outcome.ok) return outcome.response;
-  const result = outcome.result;
-  if (!result.ok) return c.json({ error: result.body.toString("utf8") || "list failed" }, 400);
-  const entries: RemoteDirEntry[] = [];
-  for (const line of result.body.toString("utf8").split("\n")) {
-    if (!line) continue;
-    const t1 = line.indexOf("\t");
-    const t2 = line.indexOf("\t", t1 + 1);
-    const t3 = line.indexOf("\t", t2 + 1);
-    if (t1 < 1 || t2 < 0 || t3 < 0) continue;
-    const name = line.slice(t3 + 1);
-    if (!name) continue;
-    entries.push({
-      name,
-      path: body.data.path ? `${body.data.path}/${name}` : name,
-      type: line.slice(0, t1) === "d" ? "directory" : "file",
-      size: Number(line.slice(t1 + 1, t2)) || 0,
-      mtimeMs: (Number(line.slice(t2 + 1, t3)) || 0) * 1000,
-    });
+  try {
+    const res = await sfClient.fsRequest(
+      id,
+      { op: "list", path: body.data.path },
+      NODE_FS_TIMEOUT_MS,
+    );
+    if (!res.ok) return c.json({ error: res.error || "list failed" }, 400);
+    const entries: RemoteDirEntry[] = (res.entries ?? []).map((e) => ({
+      name: e.name,
+      path: body.data.path ? `${body.data.path}/${e.name}` : e.name,
+      type: e.type,
+      size: Number(e.size) || 0,
+      mtimeMs: Number(e.mtime_ms) || 0,
+    }));
+    entries.sort((a, b) =>
+      a.type === b.type ? a.name.localeCompare(b.name) : a.type === "directory" ? -1 : 1,
+    );
+    return c.json({ path: body.data.path, entries });
+  } catch (err) {
+    return nodeRouteError(c, err);
   }
-  entries.sort((a, b) =>
-    a.type === b.type ? a.name.localeCompare(b.name) : a.type === "directory" ? -1 : 1,
-  );
-  return c.json({ path: body.data.path, entries });
 });
 
 app.post("/api/nodes/:id/read", async (c) => {
+  const id = c.req.param("id") ?? "";
+  if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
   const body = NodePathBodySchema.safeParse(await c.req.json().catch(() => null));
   if (!body.success) return c.json({ error: body.error.flatten() }, 400);
   const pathError = nodePathError(body.data.path, false);
   if (pathError) return c.json({ error: pathError }, 400);
-  const outcome = await nodeCommand(c, { op: "read", path: body.data.path, cwd: "", body: null }, NODE_FS_TIMEOUT_MS);
-  if (!outcome.ok) return outcome.response;
-  const result = outcome.result;
-  if (!result.ok) return c.json({ error: result.body.toString("utf8") || "read failed" }, 400);
-  return c.json({
-    path: body.data.path,
-    content: result.body.toString("utf8"),
-    hash: sha256(result.body),
-    size: result.body.length,
-    mtimeMs: result.mtimeMs ?? 0,
-    language: inferLanguage(body.data.path),
-  });
+  try {
+    const res = await sfClient.fsRequest(
+      id,
+      { op: "read", path: body.data.path },
+      NODE_FS_TIMEOUT_MS,
+    );
+    if (!res.ok) return c.json({ error: res.error || "read failed" }, 400);
+    const buf = Buffer.from(res.content_b64 ?? "", "base64");
+    if (isLikelyBinaryBuffer(buf)) {
+      return c.json({ error: `Refusing to read binary file: ${body.data.path}` }, 400);
+    }
+    return c.json({
+      path: body.data.path,
+      content: buf.toString("utf8"),
+      hash: sha256(buf),
+      size: buf.length,
+      mtimeMs: res.mtime_ms ?? 0,
+      language: inferLanguage(body.data.path),
+    });
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
 });
 
 app.post("/api/nodes/:id/write", async (c) => {
+  const id = c.req.param("id") ?? "";
+  if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
   const body = NodeWriteBodySchema.safeParse(await c.req.json().catch(() => null));
   if (!body.success) return c.json({ error: body.error.flatten() }, 400);
   const pathError = nodePathError(body.data.path, false);
   if (pathError) return c.json({ error: pathError }, 400);
   const bytes = Buffer.from(body.data.content, "utf8");
-  const outcome = await nodeCommand(c, { op: "write", path: body.data.path, cwd: "", body: bytes }, NODE_FS_TIMEOUT_MS);
-  if (!outcome.ok) return outcome.response;
-  const result = outcome.result;
-  if (!result.ok) return c.json({ error: result.body.toString("utf8") || "write failed" }, 400);
-  return c.json({ ok: true, hash: sha256(bytes), size: bytes.length, mtimeMs: Date.now() });
+  try {
+    const res = await sfClient.fsRequest(
+      id,
+      { op: "write", path: body.data.path, content_b64: bytes.toString("base64") },
+      NODE_FS_TIMEOUT_MS,
+    );
+    if (!res.ok) return c.json({ error: res.error || "write failed" }, 400);
+    return c.json({
+      ok: true,
+      hash: sha256(bytes),
+      size: bytes.length,
+      mtimeMs: res.mtime_ms ?? Date.now(),
+    });
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
 });
 
 app.post("/api/nodes/:id/mkdir", async (c) => {
+  const id = c.req.param("id") ?? "";
+  if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
   const body = NodePathBodySchema.safeParse(await c.req.json().catch(() => null));
   if (!body.success) return c.json({ error: body.error.flatten() }, 400);
   const pathError = nodePathError(body.data.path, false);
   if (pathError) return c.json({ error: pathError }, 400);
-  const outcome = await nodeCommand(c, { op: "mkdir", path: body.data.path, cwd: "", body: null }, NODE_FS_TIMEOUT_MS);
-  if (!outcome.ok) return outcome.response;
-  if (!outcome.result.ok) return c.json({ error: outcome.result.body.toString("utf8") || "mkdir failed" }, 400);
-  return c.json({ ok: true });
+  try {
+    const res = await sfClient.fsRequest(
+      id,
+      { op: "mkdir", path: body.data.path },
+      NODE_FS_TIMEOUT_MS,
+    );
+    if (!res.ok) return c.json({ error: res.error || "mkdir failed" }, 400);
+    return c.json({ ok: true });
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
 });
 
 app.post("/api/nodes/:id/delete", async (c) => {
+  const id = c.req.param("id") ?? "";
+  if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
   const body = NodePathBodySchema.safeParse(await c.req.json().catch(() => null));
   if (!body.success) return c.json({ error: body.error.flatten() }, 400);
   const pathError = nodePathError(body.data.path, false);
   if (pathError) return c.json({ error: pathError }, 400);
-  const outcome = await nodeCommand(c, { op: "delete", path: body.data.path, cwd: "", body: null }, NODE_FS_TIMEOUT_MS);
-  if (!outcome.ok) return outcome.response;
-  if (!outcome.result.ok) return c.json({ error: outcome.result.body.toString("utf8") || "delete failed" }, 400);
-  return c.json({ ok: true });
+  try {
+    const res = await sfClient.fsRequest(
+      id,
+      { op: "delete", path: body.data.path },
+      NODE_FS_TIMEOUT_MS,
+    );
+    if (!res.ok) return c.json({ error: res.error || "delete failed" }, 400);
+    return c.json({ ok: true });
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
 });
 
 app.post("/api/nodes/:id/exec", async (c) => {
+  const id = c.req.param("id") ?? "";
+  if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
   const body = NodeExecBodySchema.safeParse(await c.req.json().catch(() => null));
   if (!body.success) return c.json({ error: body.error.flatten() }, 400);
   const cwdError = nodePathError(body.data.cwd ?? "", true);
   if (cwdError) return c.json({ error: cwdError }, 400);
-  const outcome = await nodeCommand(
-    c,
-    { op: "exec", path: "", cwd: body.data.cwd ?? "", body: Buffer.from(body.data.command, "utf8") },
-    WEB_NODE_EXEC_TIMEOUT_MS,
-  );
-  if (!outcome.ok) return outcome.response;
-  const result = outcome.result;
-  if (!result.ok) return c.json({ error: result.body.toString("utf8") || "exec failed" }, 400);
-  return c.json({ exitCode: result.exitCode ?? -1, output: result.body.toString("utf8") });
+  try {
+    const res = await sfClient.exec(
+      id,
+      body.data.command,
+      body.data.cwd ?? "",
+      WEB_NODE_EXEC_TIMEOUT_MS,
+      c.req.raw.signal,
+    );
+    return c.json({ exitCode: res.exitCode, output: res.output });
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
 });
 
 app.get("/api/logs/stats", (c) => {
@@ -2217,204 +2330,6 @@ app.all("/llm-proxy/*", (c) => llmProxy.handleProxyRequest(c));
 app.all("/internal/mcp", (c) => taskMcpServer.handleRequest(c));
 app.all("/internal/node-mcp", (c) => nodeMcpServer.handleRequest(c));
 
-
-// ---- Node tunnel (outbound long-poll; node-token auth, outside /api/* studio auth) ----
-// These paths must be excluded from Cloudflare Access (Bypass app for path "tunnel"),
-// otherwise the node script receives a 302 to the Access login page.
-
-const tunnelAuthFailLimiter = new TunnelRateLimiter({ windowMs: 60_000, maxHits: 20 });
-const tunnelBootstrapLimiter = new TunnelRateLimiter({ windowMs: 60_000, maxHits: 15 });
-const tunnelScriptLimiter = new TunnelRateLimiter({ windowMs: 60_000, maxHits: 30 });
-
-function getTunnelClientIp(c: Context): string {
-  const cf = c.req.header("cf-connecting-ip")?.trim();
-  if (cf) return cf;
-  const realIp = c.req.header("x-real-ip")?.trim();
-  if (realIp) return realIp;
-  const xff = c.req.header("x-forwarded-for")?.split(",")[0]?.trim();
-  return xff || "local";
-}
-
-function parseTunnelNodeMeta(c: Context): { hostname: string | null; platform: string | null } {
-  let hostname: string | null = null;
-  const hostHeader = c.req.header("x-k-host");
-  if (hostHeader) {
-    try {
-      hostname = Buffer.from(hostHeader, "base64").toString("utf8").slice(0, 120) || null;
-    } catch {
-      hostname = null;
-    }
-  }
-  const platform = c.req.header("x-k-platform")?.slice(0, 40) ?? null;
-  return { hostname, platform };
-}
-
-function tunnelAuthNode(c: Context): RemoteNodeRecord | null {
-  if (!isAllowedHost(c.req.header("host"))) return null;
-  const auth = c.req.header("authorization");
-  const token = auth?.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  return nodeStore.getByToken(token);
-}
-
-function serveNodeScript(c: Context, file: string): Response {
-  if (!isAllowedHost(c.req.header("host"))) return c.json({ error: "Forbidden host" }, 403);
-  const ip = getTunnelClientIp(c);
-  const rl = tunnelScriptLimiter.check(ip);
-  if (!rl.allowed) {
-    return c.json({ error: "Too many requests" }, 429, { "Retry-After": String(rl.retryAfterSec) });
-  }
-  const target = path.join(NODE_ASSETS_DIR, file);
-  if (!fs.existsSync(target)) return c.text("Node script missing on server", 500);
-  let content = fs.readFileSync(target);
-  if (content.length >= 3 && content[0] === 0xef && content[1] === 0xbb && content[2] === 0xbf) {
-    content = content.subarray(3);
-  }
-  return new Response(content, {
-    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
-  });
-}
-
-app.get("/tunnel/k-node.sh", (c) => serveNodeScript(c, "k-node.sh"));
-app.get("/tunnel/k-node.ps1", (c) => serveNodeScript(c, "k-node.ps1"));
-
-app.post("/tunnel/bootstrap", (c) => {
-  if (!isAllowedHost(c.req.header("host"))) return c.json({ error: "Forbidden host" }, 403);
-  const ip = getTunnelClientIp(c);
-  const bRl = tunnelBootstrapLimiter.check(ip);
-  if (!bRl.allowed) {
-    return c.json({ error: "Too many bootstrap requests" }, 429, { "Retry-After": String(bRl.retryAfterSec) });
-  }
-  const failCheck = tunnelAuthFailLimiter.isBlocked(ip);
-  if (failCheck.blocked) {
-    return c.json({ error: "Too many unauthorized attempts" }, 429, { "Retry-After": String(failCheck.retryAfterSec) });
-  }
-
-  const auth = c.req.header("authorization");
-  const bearer = auth?.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-  const consumed = nodeStore.consumeConnectToken(bearer);
-  if (!consumed) {
-    const stillAllowed = tunnelAuthFailLimiter.record(ip);
-    if (stillAllowed) {
-      loggerBus.warn("http", "tunnel.bootstrap_unauthorized", `Unauthorized tunnel bootstrap from host ${c.req.header("host") || "unknown"}`);
-    }
-    return c.json({ error: "Unauthorized or expired connect token" }, 401);
-  }
-
-  const { hostname, platform } = parseTunnelNodeMeta(c);
-  nodeStore.touch(consumed.node.id, hostname, platform);
-  // Drop any stale session/waiter running on the previous credential.
-  nodeHub.drop(consumed.node.id);
-  return c.json(
-    { nodeId: consumed.node.id, token: consumed.token },
-    200,
-    { "Cache-Control": "no-store" },
-  );
-});
-
-app.post("/tunnel/heartbeat", (c) => {
-  if (!isAllowedHost(c.req.header("host"))) return c.json({ error: "Forbidden host" }, 403);
-  const ip = getTunnelClientIp(c);
-  const failCheck = tunnelAuthFailLimiter.isBlocked(ip);
-  if (failCheck.blocked) {
-    return c.json({ error: "Too many unauthorized attempts" }, 429, { "Retry-After": String(failCheck.retryAfterSec) });
-  }
-  const node = tunnelAuthNode(c);
-  if (!node) {
-    tunnelAuthFailLimiter.record(ip);
-    return c.json({ error: "Unauthorized node token" }, 401);
-  }
-  nodeHub.heartbeat(node.id);
-  if (nodeHub.consumeDbTouch(node.id)) {
-    nodeStore.touch(node.id, null, null);
-  }
-  return c.body(null, 204);
-});
-
-app.get("/tunnel/poll", async (c) => {
-  if (!isAllowedHost(c.req.header("host"))) {
-    return c.json({ error: "Unauthorized node token" }, 401);
-  }
-  const ip = getTunnelClientIp(c);
-  const failCheck = tunnelAuthFailLimiter.isBlocked(ip);
-  if (failCheck.blocked) {
-    return c.json({ error: "Too many unauthorized attempts" }, 429, { "Retry-After": String(failCheck.retryAfterSec) });
-  }
-
-  const node = tunnelAuthNode(c);
-  if (!node) {
-    const stillAllowed = tunnelAuthFailLimiter.record(ip);
-    if (stillAllowed) {
-      loggerBus.warn("http", "tunnel.unauthorized", `Unauthorized tunnel poll from host ${c.req.header("host") || "unknown"}`);
-    }
-    return c.json({ error: "Unauthorized node token" }, 401);
-  }
-
-  const { hostname, platform } = parseTunnelNodeMeta(c);
-  const metaChanged =
-    (hostname !== null && hostname !== node.hostname) ||
-    (platform !== null && platform !== node.platform);
-  if (nodeHub.consumeDbTouch(node.id) || metaChanged) {
-    nodeStore.touch(node.id, hostname, platform);
-  }
-
-  const { cmd, superseded } = await nodeHub.poll(node.id, c.req.raw.signal);
-  if (superseded) {
-    return c.json(
-      { error: "Superseded by another tunnel connection" },
-      409,
-      { "X-K-Superseded": "1", "Cache-Control": "no-store" },
-    );
-  }
-  if (!cmd) return c.body(null, 204, { "Cache-Control": "no-store" });
-  const timeoutSec = Math.max(5, Math.ceil((cmd.timeoutMs ?? NODE_FS_TIMEOUT_MS) / 1000));
-  return new Response(cmd.body ?? null, {
-    status: 200,
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "Cache-Control": "no-store",
-      "X-K-Id": cmd.id,
-      "X-K-Op": cmd.op,
-      "X-K-Path": Buffer.from(cmd.path, "utf8").toString("base64"),
-      "X-K-Cwd": Buffer.from(cmd.cwd, "utf8").toString("base64"),
-      "X-K-Timeout": String(timeoutSec),
-    },
-  });
-});
-
-app.post("/tunnel/result", async (c) => {
-  if (!isAllowedHost(c.req.header("host"))) return c.json({ error: "Forbidden host" }, 403);
-  const ip = getTunnelClientIp(c);
-  const failCheck = tunnelAuthFailLimiter.isBlocked(ip);
-  if (failCheck.blocked) {
-    return c.json({ error: "Too many unauthorized attempts" }, 429, { "Retry-After": String(failCheck.retryAfterSec) });
-  }
-  const node = tunnelAuthNode(c);
-  if (!node) {
-    tunnelAuthFailLimiter.record(ip);
-    return c.json({ error: "Unauthorized node token" }, 401);
-  }
-  const cl = Number(c.req.header("content-length") ?? "0");
-  if (Number.isFinite(cl) && cl > NODE_MAX_RESULT_BYTES) {
-    return c.json({ error: "Result too large" }, 413);
-  }
-  const commandId = c.req.header("x-k-id") ?? "";
-  const ok = (c.req.header("x-k-status") ?? "ok") === "ok";
-  const exitRaw = c.req.header("x-k-exit");
-  const mtimeRaw = c.req.header("x-k-mtime");
-  const raw = await c.req.arrayBuffer();
-  if (raw.byteLength > NODE_MAX_RESULT_BYTES) return c.json({ error: "Result too large" }, 413);
-  const accepted = nodeHub.complete(node.id, commandId, {
-    ok,
-    exitCode: exitRaw ? Number(exitRaw) : null,
-    mtimeMs: mtimeRaw ? Number(mtimeRaw) * 1000 : null,
-    body: Buffer.from(raw),
-  });
-  return c.json({ ok: true, accepted });
-});
-
-app.all("/tunnel", (c) => c.json({ error: "Not found" }, 404));
-app.all("/tunnel/*", (c) => c.json({ error: "Not found" }, 404));
-
 // Static fallback for production build (apps/web/dist)
 const webDistDir = path.resolve(__dirname, "../../web/dist");
 app.get("*", (c) => {
@@ -2454,19 +2369,169 @@ const wss = new WebSocketServer({
   maxPayload: 2 * 1024 * 1024,
 });
 
-const tunnelWss = new WebSocketServer({
-  noServer: true,
-  maxPayload: 12 * 1024 * 1024,
-});
+function attachRemoteTerminalBridge(
+  browserWs: WebSocket,
+  target: { nodeId: string; dir: string },
+  opts: { cols: number; rows: number; sessionId?: string },
+): void {
+  const traceId = `rterm-${crypto.randomUUID().slice(0, 8)}`;
+  loggerBus.info(
+    "terminal",
+    "terminal.remote_spawn",
+    `Remote PTY requested on node ${target.nodeId} (${opts.cols}x${opts.rows}${target.dir ? `, dir=${target.dir}` : ""})`,
+    { traceId, sessionId: opts.sessionId },
+  );
 
-function getRawClientIp(req: http.IncomingMessage): string {
-  const cf = req.headers["cf-connecting-ip"];
-  if (typeof cf === "string" && cf.trim()) return cf.trim();
-  const realIp = req.headers["x-real-ip"];
-  if (typeof realIp === "string" && realIp.trim()) return realIp.trim();
-  const xff = req.headers["x-forwarded-for"];
-  if (typeof xff === "string" && xff.trim()) return xff.split(",")[0]?.trim() || "local";
-  return "local";
+  let sfWs: WebSocket | null = null;
+  let closed = false;
+  const pendingInputs: Buffer[] = [];
+  let pendingBytes = 0;
+  const decoder = new StringDecoder("utf8");
+
+  let alive = true;
+  const pingTimer = setInterval(() => {
+    if (browserWs.readyState !== browserWs.OPEN) return;
+    if (!alive) {
+      browserWs.terminate();
+      return;
+    }
+    alive = false;
+    try {
+      browserWs.ping();
+    } catch {
+      // ignore
+    }
+  }, 25_000);
+  pingTimer.unref?.();
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(pingTimer);
+    if (sfWs) {
+      try {
+        sfWs.close();
+      } catch {
+        sfWs.terminate();
+      }
+      sfWs = null;
+    }
+  };
+
+  browserWs.on("pong", () => {
+    alive = true;
+  });
+
+  browserWs.on("message", (raw) => {
+    if (closed) return;
+    try {
+      const msg = JSON.parse(String(raw)) as { type?: string; data?: string };
+      if (msg.type === "input" && typeof msg.data === "string" && msg.data.length > 0) {
+        const buf = Buffer.from(msg.data, "utf8");
+        if (sfWs && sfWs.readyState === WebSocket.OPEN) {
+          sfWs.send(buf, { binary: true });
+        } else if (pendingBytes + buf.length <= 64 * 1024) {
+          pendingInputs.push(buf);
+          pendingBytes += buf.length;
+        }
+      }
+    } catch {
+      // ignore malformed messages
+    }
+  });
+
+  browserWs.on("close", cleanup);
+  browserWs.on("error", cleanup);
+
+  void sfClient
+    .openShellStream(target.nodeId, {
+      cols: opts.cols,
+      rows: opts.rows,
+      dir: target.dir,
+    })
+    .then((remoteWs) => {
+      if (closed || browserWs.readyState !== browserWs.OPEN) {
+        try {
+          remoteWs.close();
+        } catch {
+          remoteWs.terminate();
+        }
+        return;
+      }
+      sfWs = remoteWs;
+      while (pendingInputs.length > 0) {
+        const chunk = pendingInputs.shift()!;
+        remoteWs.send(chunk, { binary: true });
+      }
+      pendingBytes = 0;
+
+      remoteWs.on("message", (rawData) => {
+        if (closed || browserWs.readyState !== browserWs.OPEN) return;
+        const buf = Buffer.isBuffer(rawData)
+          ? rawData
+          : Array.isArray(rawData)
+            ? Buffer.concat(rawData)
+            : Buffer.from(rawData);
+        const text = decoder.write(buf);
+        if (text) {
+          try {
+            browserWs.send(JSON.stringify({ type: "output", data: text }));
+          } catch {
+            // ignore
+          }
+        }
+      });
+
+      remoteWs.on("close", () => {
+        if (closed) return;
+        const tail = decoder.end();
+        if (browserWs.readyState === browserWs.OPEN) {
+          try {
+            if (tail) {
+              browserWs.send(JSON.stringify({ type: "output", data: tail }));
+            }
+            browserWs.send(JSON.stringify({ type: "exit", code: 0 }));
+            browserWs.close();
+          } catch {
+            // ignore
+          }
+        }
+        cleanup();
+      });
+
+      remoteWs.on("error", (err) => {
+        if (closed) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (browserWs.readyState === browserWs.OPEN) {
+          try {
+            browserWs.send(
+              JSON.stringify({ type: "output", data: `\r\n\x1b[31m[remote shell error: ${msg}]\x1b[0m\r\n` }),
+            );
+            browserWs.send(JSON.stringify({ type: "exit", code: 1 }));
+            browserWs.close();
+          } catch {
+            // ignore
+          }
+        }
+        cleanup();
+      });
+    })
+    .catch((err) => {
+      if (closed) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (browserWs.readyState === browserWs.OPEN) {
+        try {
+          browserWs.send(
+            JSON.stringify({ type: "output", data: `\r\n\x1b[31m[remote shell unavailable: ${msg}]\x1b[0m\r\n` }),
+          );
+          browserWs.send(JSON.stringify({ type: "exit", code: 1 }));
+          browserWs.close();
+        } catch {
+          // ignore
+        }
+      }
+      cleanup();
+    });
 }
 
 server.on("upgrade", (req, socket, head) => {
@@ -2479,154 +2544,6 @@ server.on("upgrade", (req, socket, head) => {
 
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = url.pathname;
-
-    // Multiplexed remote-node tunnel WS: uses node Bearer token (not CF Access / Origin).
-    if (pathname === "/tunnel/ws") {
-      const ip = getRawClientIp(req);
-      const failCheck = tunnelAuthFailLimiter.isBlocked(ip);
-      if (failCheck.blocked) {
-        socket.write(
-          `HTTP/1.1 429 Too Many Requests\r\nRetry-After: ${failCheck.retryAfterSec}\r\n\r\n`,
-        );
-        socket.destroy();
-        return;
-      }
-      const auth = req.headers.authorization;
-      const bearer = typeof auth === "string" && auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-      const node = nodeStore.getByToken(bearer);
-      if (!node) {
-        const stillAllowed = tunnelAuthFailLimiter.record(ip);
-        if (stillAllowed) {
-          loggerBus.warn(
-            "ws",
-            "tunnel.ws_unauthorized",
-            `Unauthorized tunnel WS from host ${req.headers.host || "unknown"}`,
-          );
-        }
-        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
-        socket.destroy();
-        return;
-      }
-
-      let hostname: string | null = null;
-      const hostHdr = req.headers["x-k-host"];
-      if (typeof hostHdr === "string" && hostHdr) {
-        try {
-          hostname = Buffer.from(hostHdr, "base64").toString("utf8").slice(0, 120) || null;
-        } catch {
-          hostname = null;
-        }
-      }
-      const platHdr = req.headers["x-k-platform"];
-      const platform = typeof platHdr === "string" ? platHdr.slice(0, 40) : null;
-      nodeStore.touch(node.id, hostname, platform);
-
-      tunnelWss.handleUpgrade(req, socket, head, (ws) => {
-        const handle: NodeSocketHandle = {
-          send: (cmd) => {
-            if (ws.readyState !== ws.OPEN) return false;
-            try {
-              const timeoutSec = Math.max(
-                5,
-                Math.ceil((cmd.timeoutMs ?? NODE_FS_TIMEOUT_MS) / 1000),
-              );
-              ws.send(
-                JSON.stringify({
-                  type: "cmd",
-                  id: cmd.id,
-                  op: cmd.op,
-                  path: cmd.path,
-                  cwd: cmd.cwd,
-                  body: cmd.body ? cmd.body.toString("base64") : "",
-                  timeoutSec,
-                }),
-              );
-              return true;
-            } catch {
-              return false;
-            }
-          },
-          close: (code, reason) => {
-            try {
-              ws.close(code, reason);
-            } catch {
-              // ignore
-            }
-          },
-        };
-
-        nodeHub.attachSocket(node.id, handle);
-
-        let alive = true;
-        const pingTimer = setInterval(() => {
-          if (ws.readyState !== ws.OPEN) return;
-          if (!alive) {
-            ws.terminate();
-            return;
-          }
-          alive = false;
-          try {
-            ws.ping();
-          } catch {
-            // ignore
-          }
-        }, 25_000);
-        ws.on("pong", () => {
-          alive = true;
-          nodeHub.heartbeat(node.id);
-          if (nodeHub.consumeDbTouch(node.id)) {
-            nodeStore.touch(node.id, null, null);
-          }
-        });
-
-        ws.on("message", (raw) => {
-          try {
-            const msg = JSON.parse(String(raw)) as {
-              type?: string;
-              id?: string;
-              ok?: boolean;
-              exitCode?: number | null;
-              mtimeMs?: number | null;
-              body?: string;
-            };
-            if (msg.type === "ping") {
-              nodeHub.heartbeat(node.id);
-              if (nodeHub.consumeDbTouch(node.id)) {
-                nodeStore.touch(node.id, null, null);
-              }
-              if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: "pong" }));
-              return;
-            }
-            if (msg.type === "result" && typeof msg.id === "string" && msg.id) {
-              const bodyBuf =
-                typeof msg.body === "string" && msg.body.length > 0
-                  ? Buffer.from(msg.body, "base64")
-                  : Buffer.alloc(0);
-              if (bodyBuf.byteLength > NODE_MAX_RESULT_BYTES) return;
-              nodeHub.complete(node.id, msg.id, {
-                ok: msg.ok !== false,
-                exitCode: typeof msg.exitCode === "number" ? msg.exitCode : null,
-                mtimeMs: typeof msg.mtimeMs === "number" ? msg.mtimeMs * 1000 : null,
-                body: bodyBuf,
-              });
-              if (nodeHub.consumeDbTouch(node.id)) {
-                nodeStore.touch(node.id, null, null);
-              }
-            }
-          } catch {
-            // ignore malformed tunnel frames
-          }
-        });
-
-        const cleanup = () => {
-          clearInterval(pingTimer);
-          nodeHub.detachSocket(node.id, handle);
-        };
-        ws.on("close", cleanup);
-        ws.on("error", cleanup);
-      });
-      return;
-    }
 
     const origin = req.headers.origin;
     if (origin && !isAllowedOrigin(origin)) {
@@ -2662,9 +2579,10 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
 
-  // Validate scoped workDir BEFORE upgrading workspace or terminal WebSockets
+  // Validate scoped workDir (or remote node target for /ws/terminal) BEFORE upgrading
   let scopedWorkDir: string | null = null;
-  if (pathname === "/ws/workspace" || pathname === "/ws/terminal") {
+  let remoteTerminalTarget: { nodeId: string; dir: string } | null = null;
+  if (pathname === "/ws/workspace") {
     try {
       scopedWorkDir = resolveAuthorizedWorkDir({
         sessionId: url.searchParams.get("sessionId"),
@@ -2676,6 +2594,57 @@ server.on("upgrade", (req, socket, head) => {
       socket.write(`HTTP/1.1 ${code} ${reason}\r\n\r\n`);
       socket.destroy();
       return;
+    }
+  } else if (pathname === "/ws/terminal") {
+    const directNodeId = url.searchParams.get("nodeId")?.trim() || "";
+    const directDir = url.searchParams.get("dir")?.trim() || "";
+    const termSessionId = url.searchParams.get("sessionId")?.trim() || "";
+    const termProjectId = url.searchParams.get("projectId")?.trim() || "";
+
+    if (directNodeId && !termSessionId && !termProjectId) {
+      if (!assertSafeNodeId(directNodeId) || nodePathError(directDir, true)) {
+        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      remoteTerminalTarget = { nodeId: directNodeId, dir: directDir };
+    } else if (termSessionId) {
+      const sess = repo.getSession(termSessionId);
+      if (!sess) {
+        socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      if (sess.nodeId) {
+        const proj = sess.projectId ? repo.getProject(sess.projectId) : null;
+        const dir = proj && proj.nodeId === sess.nodeId ? proj.path : "";
+        remoteTerminalTarget = { nodeId: sess.nodeId, dir };
+      }
+    } else if (termProjectId) {
+      const proj = repo.getProject(termProjectId);
+      if (!proj) {
+        socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      if (proj.nodeId) {
+        remoteTerminalTarget = { nodeId: proj.nodeId, dir: proj.path };
+      }
+    }
+
+    if (!remoteTerminalTarget) {
+      try {
+        scopedWorkDir = resolveAuthorizedWorkDir({
+          sessionId: url.searchParams.get("sessionId"),
+          projectId: url.searchParams.get("projectId"),
+        });
+      } catch (err) {
+        const code = err instanceof AuthorizedWorkDirError ? err.status : 400;
+        const reason = code === 404 ? "Not Found" : "Bad Request";
+        socket.write(`HTTP/1.1 ${code} ${reason}\r\n\r\n`);
+        socket.destroy();
+        return;
+      }
     }
   }
 
@@ -2690,20 +2659,30 @@ server.on("upgrade", (req, socket, head) => {
       return;
     }
 
-    if (pathname === "/ws/terminal" && scopedWorkDir) {
+    if (pathname === "/ws/terminal") {
       const cols = Number(url.searchParams.get("cols") ?? 100);
       const rows = Number(url.searchParams.get("rows") ?? 28);
       const termSessionId = url.searchParams.get("sessionId") || undefined;
-      loggerBus.info(
-        "terminal",
-        "terminal.spawn",
-        `PTY attached (${cols}x${rows}) at ${scopedWorkDir}`,
-        {
-          traceId: `term-${crypto.randomUUID().slice(0, 8)}`,
+      if (remoteTerminalTarget) {
+        attachRemoteTerminalBridge(ws, remoteTerminalTarget, {
+          cols,
+          rows,
           sessionId: termSessionId,
-        },
-      );
-      terminalManager.attach(ws, scopedWorkDir, cols, rows);
+        });
+        return;
+      }
+      if (scopedWorkDir) {
+        loggerBus.info(
+          "terminal",
+          "terminal.spawn",
+          `PTY attached (${cols}x${rows}) at ${scopedWorkDir}`,
+          {
+            traceId: `term-${crypto.randomUUID().slice(0, 8)}`,
+            sessionId: termSessionId,
+          },
+        );
+        terminalManager.attach(ws, scopedWorkDir, cols, rows);
+      }
       return;
     }
 
@@ -2870,13 +2849,12 @@ const shutdown = async () => {
   wakeupDispatcher.disposeAll();
   taskMcpServer.disposeAll();
   nodeMcpServer.disposeAll();
-  nodeHub.dropAll();
   llmProxy.disposeAll();
   await sessionManager.abortAllAndShutdown(3000);
   await taskManager.shutdownAll(1500);
   terminalManager.killAll();
   await watcherManager.stopAll();
-  for (const client of [...wss.clients, ...tunnelWss.clients]) {
+  for (const client of wss.clients) {
     try {
       client.close();
     } catch {

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 13;
+const CURRENT_SCHEMA_VERSION = 14;
 
 function ensureSessionCompactionColumns(db: DatabaseSync): void {
   const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
@@ -108,8 +108,114 @@ function ensureScheduledJobsTable(db: DatabaseSync): void {
 function ensureSessionNodeColumn(db: DatabaseSync): void {
   const cols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
   if (!new Set(cols.map((c) => String(c.name ?? ""))).has("node_id")) {
-    db.exec("ALTER TABLE sessions ADD COLUMN node_id TEXT REFERENCES remote_nodes(id) ON DELETE SET NULL;");
+    db.exec("ALTER TABLE sessions ADD COLUMN node_id TEXT;");
   }
+}
+
+function tableHasForeignKeyTo(db: DatabaseSync, table: string, targetTable: string): boolean {
+  const fks = db.prepare(`PRAGMA foreign_key_list(${table})`).all() as Array<{ table?: string }>;
+  return fks.some((fk) => fk.table === targetTable);
+}
+
+/**
+ * v14: ssh-fleet (`sf hub`) is now the single source of truth for remote nodes.
+ * Drop the legacy `remote_nodes` table and rebuild `projects` and `sessions` to
+ * remove foreign-key references to `remote_nodes(id)` while preserving all rows
+ * and existing `node_id` values. Runs inside the migration transaction with
+ * PRAGMA foreign_keys = OFF so child rows (turns, queue, tasks, schedules) stay
+ * intact and re-attach to the renamed `sessions` / `projects` tables by name.
+ */
+function migrateDropRemoteNodesTable(db: DatabaseSync): void {
+  const projCols = new Set(
+    (db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>).map((c) =>
+      String(c.name ?? ""),
+    ),
+  );
+  if (!projCols.has("default_model")) db.exec("ALTER TABLE projects ADD COLUMN default_model TEXT;");
+  if (!projCols.has("system_prompt")) db.exec("ALTER TABLE projects ADD COLUMN system_prompt TEXT;");
+  if (!projCols.has("append_to_global")) {
+    db.exec("ALTER TABLE projects ADD COLUMN append_to_global INTEGER NOT NULL DEFAULT 1;");
+  }
+  if (!projCols.has("node_id")) db.exec("ALTER TABLE projects ADD COLUMN node_id TEXT;");
+
+  if (tableHasForeignKeyTo(db, "projects", "remote_nodes")) {
+    db.exec(`
+      CREATE TABLE projects_new (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        path TEXT NOT NULL,
+        node_id TEXT,
+        pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0, 1)),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        default_model TEXT,
+        system_prompt TEXT,
+        append_to_global INTEGER NOT NULL DEFAULT 1
+      );
+      INSERT INTO projects_new (id, name, path, node_id, pinned, created_at, updated_at, default_model, system_prompt, append_to_global)
+        SELECT id, name, path, node_id, pinned, created_at, updated_at, default_model, system_prompt, append_to_global FROM projects;
+      DROP TABLE projects;
+      ALTER TABLE projects_new RENAME TO projects;
+      CREATE UNIQUE INDEX idx_projects_vps_path ON projects(path) WHERE node_id IS NULL;
+      CREATE UNIQUE INDEX idx_projects_node_path ON projects(node_id, path) WHERE node_id IS NOT NULL;
+    `);
+  }
+
+  ensureSessionCompactionColumns(db);
+  ensureSessionNodeColumn(db);
+  if (tableHasForeignKeyTo(db, "sessions", "remote_nodes")) {
+    db.exec(`
+      CREATE TABLE sessions_new (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK(kind IN ('project', 'conversation')),
+        project_id TEXT REFERENCES projects(id) ON DELETE RESTRICT,
+        work_dir TEXT NOT NULL,
+        is_scratch INTEGER NOT NULL DEFAULT 0 CHECK(is_scratch IN (0, 1)),
+        title TEXT NOT NULL,
+        adapter_id TEXT NOT NULL DEFAULT 'codex',
+        model TEXT NOT NULL DEFAULT 'qwen4-max-preview',
+        permission_mode TEXT NOT NULL DEFAULT 'acceptEdits',
+        external_session_id TEXT,
+        pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0, 1)),
+        archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0, 1)),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_message_at INTEGER NOT NULL,
+        compacted_summary TEXT,
+        compacted_archive_path TEXT,
+        compacted_at INTEGER,
+        compacted_up_to_seq INTEGER,
+        handover_kind TEXT,
+        node_id TEXT,
+        CHECK (
+          (kind = 'project' AND project_id IS NOT NULL)
+          OR (kind = 'conversation' AND project_id IS NULL)
+        )
+      );
+      INSERT INTO sessions_new (
+        id, kind, project_id, work_dir, is_scratch, title, adapter_id, model,
+        permission_mode, external_session_id, pinned, archived, created_at,
+        updated_at, last_message_at, compacted_summary, compacted_archive_path,
+        compacted_at, compacted_up_to_seq, handover_kind, node_id
+      )
+      SELECT
+        id, kind, project_id, work_dir, is_scratch, title, adapter_id, model,
+        permission_mode, external_session_id, pinned, archived, created_at,
+        updated_at, last_message_at, compacted_summary, compacted_archive_path,
+        compacted_at, compacted_up_to_seq, handover_kind, node_id
+      FROM sessions;
+      DROP TABLE sessions;
+      ALTER TABLE sessions_new RENAME TO sessions;
+      CREATE INDEX IF NOT EXISTS idx_sessions_recent
+        ON sessions(archived, pinned DESC, last_message_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_sessions_kind
+        ON sessions(kind, archived, last_message_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_sessions_project
+        ON sessions(project_id, archived, last_message_at DESC);
+    `);
+  }
+
+  db.exec("DROP TABLE IF EXISTS remote_nodes;");
 }
 
 /**
@@ -125,7 +231,7 @@ function rebuildProjectsTableWithNodeId(db: DatabaseSync): void {
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       path TEXT NOT NULL,
-      node_id TEXT REFERENCES remote_nodes(id) ON DELETE CASCADE,
+      node_id TEXT,
       pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0, 1)),
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
@@ -397,6 +503,10 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         repairLocalProjectScratchWorkDirs(db);
       }
 
+      if (currentVersion < 14) {
+        migrateDropRemoteNodesTable(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -415,10 +525,7 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureTurnTriggerColumns(db);
   ensureBackgroundTasksTable(db);
   ensureScheduledJobsTable(db);
-  ensureRemoteNodesTable(db);
   ensureSessionNodeColumn(db);
-  ensureNodeConnectTokenColumns(db);
-  migrateNodeTokensToSha256(db);
   ensureProjectNodeIdColumn(db);
   repairLocalProjectScratchWorkDirs(db);
 

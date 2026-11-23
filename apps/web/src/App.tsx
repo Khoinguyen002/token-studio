@@ -388,6 +388,28 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string | null }) {
     [navigate],
   );
 
+  const handleWakeNode = useCallback(
+    async (node: RemoteNodeSummary) => {
+      try {
+        const res = await api.nodePower(node.id, { action: "wake" });
+        if (!res.ok) {
+          showToast(res.error || `Không thể wake ${node.name}`, "error");
+          return;
+        }
+        showToast(
+          res.method === "direct-soft-wake"
+            ? `${node.name} đã bật lại (soft-wake).`
+            : `Đã gửi Magic Packet tới ${node.name} — đang đợi agent online…`,
+          "success",
+        );
+        void refreshNodes();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : `Wake ${node.name} failed`, "error");
+      }
+    },
+    [refreshNodes, showToast],
+  );
+
   const toggleDrawer = useCallback(() => {
     setShowDrawer((prev) => {
       const next = !prev;
@@ -653,6 +675,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string | null }) {
         workspaceNodeId={workspaceNodeId}
         nodes={nodes}
         onSelectWorkspace={handleSelectWorkspace}
+        onWakeNode={(n) => void handleWakeNode(n)}
         onToast={showToast}
       />
 
@@ -888,6 +911,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string | null }) {
         open={nodesOpen}
         onClose={() => setNodesOpen(false)}
         onToast={showToast}
+        onSelectWorkspace={(nid) => handleSelectWorkspace(nid)}
+        onNodesChanged={() => void refreshNodes()}
       />
 
       <SettingsModal

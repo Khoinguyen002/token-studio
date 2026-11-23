@@ -26,12 +26,14 @@ import {
   SquarePen,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "../lib/cn";
 import { Button, TOOLBAR_BTN } from "./ui/Button";
 import { guardClickAfterDismiss } from "../lib/click-guard";
+import { canWakeNode, getPowerStateMeta } from "../lib/node-status";
 import type { UnreadStatus } from "../hooks/useStudioSessions";
 import type { HealthResponse } from "../lib/api";
 import type { NotifyFn } from "./ToastViewport";
@@ -71,6 +73,7 @@ interface StudioSidebarProps {
   workspaceNodeId: string | null;
   nodes: RemoteNodeSummary[];
   onSelectWorkspace: (nodeId: string | null) => void;
+  onWakeNode?: (node: RemoteNodeSummary) => void;
   onToast?: NotifyFn;
 }
 
@@ -229,6 +232,7 @@ export function StudioSidebar({
   workspaceNodeId,
   nodes,
   onSelectWorkspace,
+  onWakeNode,
   onToast,
 }: StudioSidebarProps) {
   const [recentOpen, setRecentOpen] = useState(true);
@@ -880,41 +884,75 @@ export function StudioSidebar({
               </span>
               {!workspaceNodeId && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
             </Button>
-            {nodes.map((n) => (
-              <Button
-                key={n.id}
-                align="start"
-                variant="bare"
-                size="auto"
-                fullWidth
-                onClick={() => {
-                  setWorkspaceMenuOpen(false);
-                  onSelectWorkspace(n.id);
-                }}
-                className={cn(
-                  "px-2.5 py-2 text-left gap-2.5",
-                  workspaceNodeId === n.id
-                    ? "bg-white/[0.08] text-zinc-100"
-                    : "text-zinc-300 hover:bg-white/[0.05]",
-                )}
-              >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full shrink-0 mt-1 ${n.online ? "bg-emerald-400" : "bg-zinc-600"}`}
-                />
-                <span className="flex-1 min-w-0">
-                  <span className="block text-xs font-medium truncate">{n.name}</span>
-                  <span className="block text-[10.5px] text-zinc-500 truncate">
-                    {n.hostname || "chưa connect"}{n.platform ? ` · ${n.platform}` : ""}
+            {nodes.map((n) => {
+              const pm = getPowerStateMeta(n);
+              const wakeable = canWakeNode(n);
+              return (
+                <div
+                  key={n.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    setWorkspaceMenuOpen(false);
+                    onSelectWorkspace(n.id);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setWorkspaceMenuOpen(false);
+                      onSelectWorkspace(n.id);
+                    }
+                  }}
+                  className={cn(
+                    "w-full rounded-full px-2.5 py-2 text-left flex items-center gap-2.5 cursor-pointer transition-colors",
+                    workspaceNodeId === n.id
+                      ? "bg-white/[0.08] text-zinc-100"
+                      : "text-zinc-300 hover:bg-white/[0.05]",
+                  )}
+                >
+                  <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", pm.dotClass)} />
+                  <span className="flex-1 min-w-0">
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-xs font-medium truncate">{n.name}</span>
+                      {n.powerState && n.powerState !== "active" && (
+                        <span
+                          className={cn(
+                            "text-[9.5px] font-mono px-1.5 py-px rounded-full border shrink-0",
+                            pm.badgeClass,
+                          )}
+                        >
+                          {pm.label}
+                        </span>
+                      )}
+                    </span>
+                    <span className="block text-[10.5px] text-zinc-500 truncate">
+                      {n.hostname || n.id}
+                      {n.platform ? ` · ${n.platform}` : ""}
+                    </span>
                   </span>
-                </span>
-                {workspaceNodeId === n.id && (
-                  <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                )}
-              </Button>
-            ))}
+                  {wakeable && onWakeNode && (
+                    <Button
+                      size="icon-xs"
+                      variant="subtle"
+                      title={`Wake ${n.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setWorkspaceMenuOpen(false);
+                        onWakeNode(n);
+                      }}
+                    >
+                      <Zap className="w-3 h-3 text-amber-300" />
+                    </Button>
+                  )}
+                  {workspaceNodeId === n.id && (
+                    <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  )}
+                </div>
+              );
+            })}
             {nodes.length === 0 && (
               <p className="px-2.5 py-2 text-[11px] text-zinc-500 leading-relaxed">
-                Chưa có node. Bấm Manage nodes bên dưới để tạo + lấy lệnh connect.
+                Chưa có node trên sf hub. Bấm Manage nodes bên dưới để kết nối máy.
               </p>
             )}
             <div className="mt-1 pt-1 border-t border-white/[0.07]">

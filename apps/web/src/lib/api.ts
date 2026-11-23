@@ -6,22 +6,29 @@ import type {
   BackgroundTaskSummary,
   BrowseDirResponse,
   CompactSessionResult,
+  CreateWakeRelayResult,
   DiscoveredSkill,
   ExtensionLoadMode,
   FileNode,
   FileReadResult,
+  FleetHubInfo,
+  FleetJoinTokenResult,
   GitLogEntry,
   GitStatusEntry,
   LlmRequestDetail,
   LlmRequestSummary,
   LogsStatsResponse,
   McpToolSummary,
+  NodePowerAction,
+  NodePowerResult,
+  NodeUnlockKeyringResult,
+  NodeUpdateResult,
+  NodeWolConfig,
   PermissionMode,
   ProjectRecord,
   PublicMcpServerConfig,
   QueuedMessage,
   RemoteDirEntry,
-  RemoteNodeConnectInfo,
   RemoteNodeExecResult,
   RemoteNodeSummary,
   RevertSessionResult,
@@ -35,6 +42,7 @@ import type {
   SystemLogEntry,
   TokenPlanModel,
   TurnTraceResponse,
+  WakeRelaySummary,
   WakeupPausedState,
 } from "@studio/protocol";
 
@@ -579,26 +587,67 @@ export const api = {
       method: "POST",
     }),
 
-  // Remote nodes (tunnel)
-  listNodes: () => requestJson<{ nodes: RemoteNodeSummary[] }>("/api/nodes"),
-  createNode: (name: string) =>
-    requestJson<{ node: RemoteNodeSummary }>("/api/nodes", {
+  // Remote nodes (proxied to ssh-fleet / sf hub)
+  listNodes: () =>
+    requestJson<{ nodes: RemoteNodeSummary[]; hub: FleetHubInfo }>("/api/nodes"),
+  createNodeJoinToken: () =>
+    requestJson<{ connect: FleetJoinTokenResult }>("/api/nodes/join-token", {
       method: "POST",
+    }),
+  renameNode: (id: string, name: string) =>
+    requestJson<{ node: RemoteNodeSummary }>(`/api/nodes/${encodeURIComponent(id)}`, {
+      method: "PATCH",
       body: JSON.stringify({ name }),
     }),
   deleteNode: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/nodes/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  revokeNodeToken: (id: string) =>
-    requestJson<{ ok: boolean }>(`/api/nodes/${encodeURIComponent(id)}/revoke`, {
+  nodePower: (
+    id: string,
+    payload: {
+      action: NodePowerAction;
+      mac?: string;
+      broadcastIp?: string;
+      relayNodeId?: string;
+      keyringPassword?: string;
+    },
+  ) =>
+    requestJson<NodePowerResult>(`/api/nodes/${encodeURIComponent(id)}/power`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateNodeWol: (id: string, wol: NodeWolConfig | null) =>
+    requestJson<{ node: RemoteNodeSummary }>(`/api/nodes/${encodeURIComponent(id)}/wol`, {
+      method: "PATCH",
+      body: JSON.stringify({ wol }),
+    }),
+  unlockNodeKeyring: (id: string, password: string) =>
+    requestJson<NodeUnlockKeyringResult>(
+      `/api/nodes/${encodeURIComponent(id)}/unlock-keyring`,
+      {
+        method: "POST",
+        body: JSON.stringify({ password }),
+      },
+    ),
+  updateNodeAgent: (id: string) =>
+    requestJson<NodeUpdateResult>(`/api/nodes/${encodeURIComponent(id)}/update`, {
       method: "POST",
     }),
-  // One-time connect token (5 min TTL) — issued only when the user copies the
-  // connect command. Each call revokes the previous unused token.
-  issueNodeConnectToken: (id: string) =>
-    requestJson<{ connect: RemoteNodeConnectInfo }>(
-      `/api/nodes/${encodeURIComponent(id)}/connect-token`,
+  listWakeRelays: () =>
+    requestJson<{ wakeRelays: WakeRelaySummary[] }>("/api/wake-relays"),
+  createWakeRelay: (name: string) =>
+    requestJson<CreateWakeRelayResult>("/api/wake-relays", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+  rotateWakeRelay: (id: string) =>
+    requestJson<CreateWakeRelayResult>(
+      `/api/wake-relays/${encodeURIComponent(id)}/rotate`,
       { method: "POST" },
     ),
+  deleteWakeRelay: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/wake-relays/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
   nodeList: (id: string, path: string) =>
     requestJson<{ path: string; entries: RemoteDirEntry[] }>(
       `/api/nodes/${encodeURIComponent(id)}/list`,

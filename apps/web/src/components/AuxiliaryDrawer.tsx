@@ -542,21 +542,13 @@ export function AuxiliaryDrawer({
 
       {/* Body: Terminal (stays mounted with hidden so PTY survives tab switching) */}
       <div className={`flex-1 min-h-0 ${activeTab === "terminal" ? "" : "hidden"}`}>
-        {nodeId ? (
-          <div className="h-full flex items-center justify-center p-6 text-center">
-            <p className="text-xs text-zinc-500 max-w-sm leading-relaxed">
-              Terminal interactive chưa hỗ trợ node remote. Dùng lệnh{" "}
-              <code className="text-zinc-300">node_exec</code> trong chat (agent chạy lệnh trên node),
-              hoặc ô Terminal trong panel Remote Nodes.
-            </p>
-          </div>
-        ) : (
-          <TerminalDrawer
-            sessionId={sessionId}
-            workspaceRoot={workDir}
-            visible={visible && activeTab === "terminal"}
-          />
-        )}
+        <TerminalDrawer
+          sessionId={sessionId}
+          nodeId={nodeId}
+          workspaceRoot={nodeId ? `node:${nodeId}:${workDir}` : workDir}
+          title={nodeId ? "Remote Terminal" : "Terminal"}
+          visible={visible && activeTab === "terminal"}
+        />
       </div>
 
       {/* Body: Git (working-tree changes + commit history merged) */}

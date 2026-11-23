@@ -155,6 +155,8 @@ Nếu chỉ đổi web: bỏ bước 5, nhưng vẫn phải verify (`curl` 200 +
 | Codex home | `/var/lib/token-studio/codex-home` |
 | Web build | `apps/web/dist` (node serve trực tiếp, không cần root riêng trong nginx) |
 | Service | `token-studio` — kiểm bằng `systemctl cat token-studio` |
+| ssh-fleet (`sf`) | `services/sf/` (Go daemon + CLI); test bằng `pnpm test:sf`, build release `/dl/*` bằng `pnpm build:sf` → `services/sf/dist/` |
+| `sf hub` releases | `SF_RELEASES_DIR` (hoặc `<DataDir>/releases`): chứa `sf-*`, `SHA256SUMS.txt`, `VERSION` phục vụ qua `/dl/*` (bearer token + CF Service Token, không dùng URL public) |
 
 Migration DB tự chạy lúc boot (`openDb`), idempotent, tăng `user_version`. Không chạy migration tay.
 
@@ -168,6 +170,7 @@ Migration DB tự chạy lúc boot (`openDb`), idempotent, tăng `user_version`.
 4. Tưởng build web phải restart server. Không cần, nhưng nhớ FE mới **live ngay**.
 5. `pnpm typecheck` ở root báo TS6310 (pre-existing) — dùng typecheck per-package.
 6. `packages/protocol` sửa type mà quên build → `apps/server/dist` vẫn dùng **d.ts + zod cũ** trong `packages/protocol/dist`; zod sẽ strip field mới và lỗi xảy ra **âm thầm** (API trả 200 nhưng field không lưu).
+7. Sửa Go code ở `services/sf/` nhưng quên chạy `pnpm build:sf` / build lại binary và restart service `sf hub` riêng (khác với `token-studio`, `pnpm build` ở root chỉ build JS/TS).
 
 ---
 

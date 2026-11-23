@@ -16,6 +16,12 @@ const SENSITIVE_KEYS = new Set([
   "access_token",
   "refresh_token",
   "private_key",
+  "keyringpassword",
+  "keyring_password",
+  "password",
+  "sf_hub_token",
+  "cf-access-client-secret",
+  "sf_cf_client_secret",
 ]);
 
 const SECRET_PATTERNS: Array<{ regex: RegExp; replace: (m: string) => string }> = [
@@ -26,6 +32,22 @@ const SECRET_PATTERNS: Array<{ regex: RegExp; replace: (m: string) => string }> 
   {
     regex: /(?<![A-Za-z0-9_-])(sk-sp-[A-Za-z0-9_-]{8,})/g,
     replace: (m) => `sk-sp-…${m.slice(-4)}`,
+  },
+  {
+    regex: /(?<![A-Za-z0-9_-])(sf_[A-Za-z0-9_-]{12,})/g,
+    replace: (m) => `sf_…${m.slice(-4)}`,
+  },
+  {
+    regex: /(?<![A-Za-z0-9_-])(sfn_[A-Za-z0-9_-]{12,})/g,
+    replace: (m) => `sfn_…${m.slice(-4)}`,
+  },
+  {
+    regex: /(?<![A-Za-z0-9_-])(sfj_[A-Za-z0-9_-]{12,})/g,
+    replace: (m) => `sfj_…${m.slice(-4)}`,
+  },
+  {
+    regex: /(?<![A-Za-z0-9_-])(sfw_[A-Za-z0-9_-]{12,})/g,
+    replace: (m) => `sfw_…${m.slice(-4)}`,
   },
   {
     regex: /(?<![A-Za-z0-9_-])(knode_[A-Za-z0-9_-]{16,})/g,

@@ -1,17 +1,16 @@
 import crypto from "node:crypto";
-import type { NodeMcpConfig, PermissionMode } from "@studio/protocol";
+import type { NodeMcpConfig, PermissionMode, RemoteDirEntry } from "@studio/protocol";
 import type { Context } from "hono";
 import { z } from "zod";
 import {
   isLikelyBinaryBuffer,
   NodeAbortedError,
-  NodeHub,
   NodeOfflineError,
   NodeTimeoutError,
-  parseDirList,
   resolveNodeScopedPath,
-} from "./hub.js";
-import type { NodeStore } from "./store.js";
+  SfHubError,
+} from "./paths.js";
+import type { SfClient, SfFsRequest, SfFsResponse } from "./sf-client.js";
 import { sha256 } from "../workspace/fs.js";
 
 const MCP_TOKEN_GRACE_MS = 5_000;
@@ -66,8 +65,14 @@ const EditArgs = z.object({
   replaceAll: z.boolean().optional(),
   expectedHash: z.string().max(128).optional(),
 });
-const WriteArgs = z.object({ path: z.string().min(1).max(4096), content: z.string().max(4 * 1024 * 1024) });
-const ExecArgs = z.object({ command: z.string().min(1).max(20_000), cwd: z.string().max(4096).optional() });
+const WriteArgs = z.object({
+  path: z.string().min(1).max(4096),
+  content: z.string().max(4 * 1024 * 1024),
+});
+const ExecArgs = z.object({
+  command: z.string().min(1).max(20_000),
+  cwd: z.string().max(4096).optional(),
+});
 
 function jsonRpcResult(id: string | number | null, result: unknown) {
   return { jsonrpc: "2.0", id, result };
@@ -84,19 +89,17 @@ function mcpToolErr(message: string) {
 
 /**
  * MCP bridge: the VPS-side codex CLI talks MCP over HTTP to this server;
- * each tool call is translated into a tunnel command executed by the node
- * script on the user's machine. The node itself never speaks MCP.
+ * each tool call is translated into an ssh-fleet (sf hub) stream request
+ * executed by the remote machine's `sf agent`.
  */
 export class NodeMcpServer {
   private readonly portProvider: () => number;
-  private readonly store: NodeStore;
-  private readonly hub: NodeHub;
+  private readonly sf: SfClient;
   private readonly tokens = new Map<string, NodeMcpTurnContext>();
 
-  constructor(opts: { portProvider: () => number; store: NodeStore; hub: NodeHub }) {
+  constructor(opts: { portProvider: () => number; sf: SfClient }) {
     this.portProvider = opts.portProvider;
-    this.store = opts.store;
-    this.hub = opts.hub;
+    this.sf = opts.sf;
   }
 
   registerTurnToken(params: {
@@ -151,60 +154,82 @@ export class NodeMcpServer {
     const tools: Array<Record<string, unknown>> = [
       {
         name: "node_list",
-        description: "List a directory on the remote node. Paths are relative to the active project directory (or node root); \"\" = current scope root.",
+        description:
+          'List a directory on the remote node. Paths are relative to the active project directory (or node root); "" = current scope root.',
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
-          properties: { path: { type: "string", description: "Relative directory path (\"\" for scope root)" } },
+          properties: {
+            path: { type: "string", description: 'Relative directory path ("" for scope root)' },
+          },
           required: ["path"],
         },
       },
       {
         name: "node_tree",
-        description: "List recursive directory tree (depth <=4, skips node_modules/.git/dist) on the remote node in one call.",
+        description:
+          "List recursive directory tree (depth <=4, skips node_modules/.git/dist) on the remote node in one call.",
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
           properties: {
             path: { type: "string", description: "Relative directory path (default scope root)" },
-            maxEntries: { type: "integer", description: "Max entries to return (1..2000, default 500)" },
+            maxEntries: {
+              type: "integer",
+              description: "Max entries to return (1..2000, default 500)",
+            },
           },
         },
       },
       {
         name: "node_glob",
-        description: "Find files matching a glob pattern (e.g. \"**/*.ts\", \"*.json\") on the remote node.",
+        description:
+          'Find files matching a glob pattern (e.g. "**/*.ts", "*.json") on the remote node.',
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
           properties: {
             pattern: { type: "string", description: "Glob pattern to match file paths" },
             path: { type: "string", description: "Relative search directory (default scope root)" },
-            maxResults: { type: "integer", description: "Max matches to return (1..500, default 200)" },
+            maxResults: {
+              type: "integer",
+              description: "Max matches to return (1..500, default 200)",
+            },
           },
           required: ["pattern"],
         },
       },
       {
         name: "node_grep",
-        description: "Search text/code inside files on the remote node (skips node_modules/.git/binary files). Returns matching file, line number, and snippet.",
+        description:
+          "Search text/code inside files on the remote node (skips node_modules/.git/binary files). Returns matching file, line number, and snippet.",
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
           properties: {
-            pattern: { type: "string", description: "Search query (literal by default; set regex=true for regex)" },
-            path: { type: "string", description: "Relative directory or file path (default scope root)" },
-            glob: { type: "string", description: "Optional file glob filter (e.g. \"*.ts\")" },
+            pattern: {
+              type: "string",
+              description: "Search query (literal by default; set regex=true for regex)",
+            },
+            path: {
+              type: "string",
+              description: "Relative directory or file path (default scope root)",
+            },
+            glob: { type: "string", description: 'Optional file glob filter (e.g. "*.ts")' },
             caseSensitive: { type: "boolean", description: "Case-sensitive search (default false)" },
             regex: { type: "boolean", description: "Treat pattern as regex (default false)" },
-            maxResults: { type: "integer", description: "Max matches to return (1..200, default 100)" },
+            maxResults: {
+              type: "integer",
+              description: "Max matches to return (1..200, default 100)",
+            },
           },
           required: ["pattern"],
         },
       },
       {
         name: "node_read",
-        description: "Read a UTF-8 text file (<=4MB) on the remote node; rejects binary files. Supports optional 1-based startLine/endLine slicing and returns sha256 hash for node_edit.",
+        description:
+          "Read a UTF-8 text file (<=4MB) on the remote node; rejects binary files. Supports optional 1-based startLine/endLine slicing and returns sha256 hash for node_edit.",
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
@@ -221,7 +246,8 @@ export class NodeMcpServer {
     tools.push(
       {
         name: "node_edit",
-        description: "Targeted search-and-replace edit in a text file on the remote node. Prefer this over node_write for modifying existing files; pass expectedHash from node_read to avoid overwriting concurrent changes.",
+        description:
+          "Targeted search-and-replace edit in a text file on the remote node. Prefer this over node_write for modifying existing files; pass expectedHash from node_read to avoid overwriting concurrent changes.",
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
@@ -229,15 +255,22 @@ export class NodeMcpServer {
             path: { type: "string", description: "Relative file path" },
             oldString: { type: "string", description: "Exact text to find and replace" },
             newString: { type: "string", description: "Replacement text" },
-            replaceAll: { type: "boolean", description: "Replace all occurrences instead of requiring a unique match" },
-            expectedHash: { type: "string", description: "Optional sha256 hash from node_read for optimistic concurrency check" },
+            replaceAll: {
+              type: "boolean",
+              description: "Replace all occurrences instead of requiring a unique match",
+            },
+            expectedHash: {
+              type: "string",
+              description: "Optional sha256 hash from node_read for optimistic concurrency check",
+            },
           },
           required: ["path", "oldString", "newString"],
         },
       },
       {
         name: "node_write",
-        description: "Write/overwrite a full text file on the remote node (creates parent dirs). Prefer node_edit for small edits; use node_write for new files or full rewrites.",
+        description:
+          "Write/overwrite a full text file on the remote node (creates parent dirs). Prefer node_edit for small edits; use node_write for new files or full rewrites.",
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
@@ -260,7 +293,8 @@ export class NodeMcpServer {
       },
       {
         name: "node_delete",
-        description: "Delete a file or directory (recursive) on the remote node. Destructive — confirm intent with the user first.",
+        description:
+          "Delete a file or directory (recursive) on the remote node. Destructive — confirm intent with the user first.",
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
@@ -270,13 +304,17 @@ export class NodeMcpServer {
       },
       {
         name: "node_exec",
-        description: "Run a shell command ON THE REMOTE NODE (bash on Linux/macOS, cmd.exe on Windows). Returns combined output + exit code. Use for ALL shell work on the node (builds, git, tests...). Output capped at 1MB; server timeout 120s.",
+        description:
+          "Run a shell command ON THE REMOTE NODE (bash on Linux/macOS, cmd.exe on Windows). Returns combined output + exit code. Use for ALL shell work on the node (builds, git, tests...). Output capped at 1MB; server timeout 120s.",
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
           properties: {
             command: { type: "string", description: "Shell command text" },
-            cwd: { type: "string", description: "Relative working directory inside scope (default scope root)" },
+            cwd: {
+              type: "string",
+              description: "Relative working directory inside scope (default scope root)",
+            },
           },
           required: ["command"],
         },
@@ -285,34 +323,34 @@ export class NodeMcpServer {
     return tools;
   }
 
-  private async runOp(
+  private translateError(ctx: NodeMcpTurnContext, err: unknown) {
+    if (err instanceof NodeAbortedError) return mcpToolErr("Turn aborted");
+    if (err instanceof NodeOfflineError) {
+      return mcpToolErr(
+        `Node "${ctx.nodeName}" is offline. Ask the user to start sf agent or wake that machine.`,
+      );
+    }
+    if (err instanceof NodeTimeoutError) return mcpToolErr(err.message);
+    if (err instanceof SfHubError) return mcpToolErr(err.message);
+    return mcpToolErr(err instanceof Error ? err.message : String(err));
+  }
+
+  private async runFs(
     ctx: NodeMcpTurnContext,
-    op: "list" | "read" | "write" | "mkdir" | "delete" | "exec" | "tree" | "glob" | "grep",
-    path: string,
-    cwd: string,
-    body: Buffer | null,
-    timeoutMs: number,
+    req: Omit<SfFsRequest, "id">,
     reqSignal?: AbortSignal,
-  ) {
-    const node = this.store.getById(ctx.nodeId);
-    if (!node) return mcpToolErr(`Node "${ctx.nodeName}" no longer exists on the server.`);
+  ): Promise<SfFsResponse | ReturnType<typeof mcpToolErr>> {
     try {
-      const result = await this.hub.enqueue(
+      const res = await this.sf.fsRequest(
         ctx.nodeId,
-        node.lastSeenAt,
-        { op, path, cwd, body },
-        timeoutMs,
+        req,
+        FS_TIMEOUT_MS,
         combineSignals(ctx.abortSignal, reqSignal),
       );
-      if (!result.ok) return mcpToolErr(result.body.toString("utf8") || `${op} failed on node`);
-      return result;
+      if (!res.ok) return mcpToolErr(res.error || `${req.op} failed on node`);
+      return res;
     } catch (err) {
-      if (err instanceof NodeAbortedError) return mcpToolErr("Turn aborted");
-      if (err instanceof NodeOfflineError) {
-        return mcpToolErr(`Node "${ctx.nodeName}" is offline. Ask the user to run the connect command on that machine.`);
-      }
-      if (err instanceof NodeTimeoutError) return mcpToolErr(err.message);
-      return mcpToolErr(err instanceof Error ? err.message : String(err));
+      return this.translateError(ctx, err);
     }
   }
 
@@ -329,37 +367,42 @@ export class NodeMcpServer {
         if (!parsed.success) return mcpToolErr("Invalid args: path required");
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, true);
         if (!scoped.ok) return mcpToolErr(scoped.error);
-        const r = await this.runOp(ctx, "list", scoped.nodePath, "", null, FS_TIMEOUT_MS, reqSignal);
+        const r = await this.runFs(ctx, { op: "list", path: scoped.nodePath }, reqSignal);
         if ("isError" in r) return r;
-        return mcpToolOk({ path: scoped.displayPath, entries: parseDirList(r.body, scoped.displayPath) });
+        const entries: RemoteDirEntry[] = (r.entries ?? []).map((e) => ({
+          name: e.name,
+          path: scoped.displayPath ? `${scoped.displayPath}/${e.name}` : e.name,
+          type: e.type,
+          size: e.size,
+          mtimeMs: e.mtime_ms,
+        }));
+        entries.sort((x, y) =>
+          x.type === y.type ? x.name.localeCompare(y.name) : x.type === "directory" ? -1 : 1,
+        );
+        return mcpToolOk({ path: scoped.displayPath, entries });
       }
       case "node_tree": {
         const parsed = TreeArgs.safeParse(a);
         if (!parsed.success) return mcpToolErr("Invalid args for node_tree");
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path ?? "", true);
         if (!scoped.ok) return mcpToolErr(scoped.error);
-        const r = await this.runOp(ctx, "tree", scoped.nodePath, "", null, FS_TIMEOUT_MS, reqSignal);
-        if ("isError" in r) return r;
         const maxEntries = parsed.data.maxEntries ?? 500;
-        const all: Array<{ path: string; type: "directory" | "file"; size: number }> = [];
-        for (const line of r.body.toString("utf8").split("\n")) {
-          if (!line) continue;
-          const t1 = line.indexOf("\t");
-          const t2 = line.indexOf("\t", t1 + 1);
-          if (t1 < 1 || t2 < 0) continue;
-          const rel = line.slice(t2 + 1);
-          if (!rel) continue;
-          all.push({
-            path: rel,
-            type: line.slice(0, t1) === "d" ? "directory" : "file",
-            size: Number(line.slice(t1 + 1, t2)) || 0,
-          });
-        }
+        const r = await this.runFs(
+          ctx,
+          { op: "tree", path: scoped.nodePath, max_depth: 4, max_results: maxEntries },
+          reqSignal,
+        );
+        if ("isError" in r) return r;
+        const all = (r.entries ?? []).map((e) => ({
+          path: e.path,
+          type: e.type,
+          size: e.size,
+        }));
         const entries = all.slice(0, maxEntries);
         return mcpToolOk({
           path: scoped.displayPath,
           count: entries.length,
-          truncated: all.length > maxEntries,
+          truncated: Boolean(r.truncated || all.length > maxEntries),
           entries,
         });
       }
@@ -368,27 +411,25 @@ export class NodeMcpServer {
         if (!parsed.success) return mcpToolErr("Invalid args: pattern required");
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path ?? "", true);
         if (!scoped.ok) return mcpToolErr(scoped.error);
-        const r = await this.runOp(
+        const maxResults = parsed.data.maxResults ?? 200;
+        const r = await this.runFs(
           ctx,
-          "glob",
-          scoped.nodePath,
-          "",
-          Buffer.from(parsed.data.pattern, "utf8"),
-          FS_TIMEOUT_MS,
+          {
+            op: "glob",
+            path: scoped.nodePath,
+            pattern: parsed.data.pattern,
+            max_results: maxResults,
+          },
           reqSignal,
         );
         if ("isError" in r) return r;
-        const maxResults = parsed.data.maxResults ?? 200;
-        const all = r.body
-          .toString("utf8")
-          .split(/\r?\n/)
-          .filter(Boolean);
+        const all = r.matches ?? [];
         const matches = all.slice(0, maxResults);
         return mcpToolOk({
           basePath: scoped.displayPath,
           pattern: parsed.data.pattern,
           count: matches.length,
-          truncated: all.length > maxResults,
+          truncated: Boolean(r.truncated || all.length > maxResults),
           matches,
         });
       }
@@ -398,37 +439,27 @@ export class NodeMcpServer {
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path ?? "", true);
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const maxResults = parsed.data.maxResults ?? 100;
-        const safeGlob = (parsed.data.glob ?? "").replace(/[\r\n:]/g, "");
-        const flags = `${parsed.data.caseSensitive ? "1" : "0"}:${parsed.data.regex ? "1" : "0"}:${maxResults}:${safeGlob}`;
-        const r = await this.runOp(
+        const r = await this.runFs(
           ctx,
-          "grep",
-          scoped.nodePath,
-          flags,
-          Buffer.from(parsed.data.pattern, "utf8"),
-          FS_TIMEOUT_MS,
+          {
+            op: "grep",
+            path: scoped.nodePath,
+            pattern: parsed.data.pattern,
+            glob: parsed.data.glob || undefined,
+            case_sensitive: Boolean(parsed.data.caseSensitive),
+            regex: Boolean(parsed.data.regex),
+            max_results: maxResults,
+          },
           reqSignal,
         );
         if ("isError" in r) return r;
-        const matches: Array<{ path: string; line: number; text: string }> = [];
-        for (const rawLine of r.body.toString("utf8").split(/\r?\n/)) {
-          if (!rawLine) continue;
-          const mFull = /^(.+?):(\d+):(.*)$/.exec(rawLine);
-          if (mFull) {
-            matches.push({ path: mFull[1]!, line: Number(mFull[2]), text: mFull[3]! });
-          } else {
-            const mSingle = /^(\d+):(.*)$/.exec(rawLine);
-            if (mSingle) {
-              matches.push({ path: scoped.displayPath, line: Number(mSingle[1]), text: mSingle[2]! });
-            }
-          }
-          if (matches.length >= maxResults) break;
-        }
+        const all = r.grep ?? [];
+        const matches = all.slice(0, maxResults);
         return mcpToolOk({
           basePath: scoped.displayPath,
           pattern: parsed.data.pattern,
           count: matches.length,
-          truncated: matches.length >= maxResults,
+          truncated: Boolean(r.truncated || all.length > maxResults),
           matches,
         });
       }
@@ -440,14 +471,17 @@ export class NodeMcpServer {
         }
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
         if (!scoped.ok) return mcpToolErr(scoped.error);
-        const r = await this.runOp(ctx, "read", scoped.nodePath, "", null, FS_TIMEOUT_MS, reqSignal);
+        const r = await this.runFs(ctx, { op: "read", path: scoped.nodePath }, reqSignal);
         if ("isError" in r) return r;
-        if (isLikelyBinaryBuffer(r.body)) {
-          return mcpToolErr(`Refusing to read binary file: ${scoped.displayPath} (${r.body.length} bytes)`);
+        const buf = Buffer.from(r.content_b64 ?? "", "base64");
+        if (isLikelyBinaryBuffer(buf)) {
+          return mcpToolErr(
+            `Refusing to read binary file: ${scoped.displayPath} (${buf.length} bytes)`,
+          );
         }
-        const hash = sha256(r.body);
-        const fullText = r.body.toString("utf8");
-        const lines = r.body.length === 0 ? [] : fullText.split(/\r?\n/);
+        const hash = sha256(buf);
+        const fullText = buf.toString("utf8");
+        const lines = buf.length === 0 ? [] : fullText.split(/\r?\n/);
         const totalLines = lines.length;
         if (parsed.data.startLine !== undefined || parsed.data.endLine !== undefined) {
           const from = Math.max(1, parsed.data.startLine ?? 1);
@@ -456,8 +490,8 @@ export class NodeMcpServer {
           return mcpToolOk({
             path: scoped.displayPath,
             hash,
-            size: r.body.length,
-            mtimeMs: r.mtimeMs ?? 0,
+            size: buf.length,
+            mtimeMs: r.mtime_ms ?? 0,
             totalLines,
             startLine: from,
             endLine: to,
@@ -467,8 +501,8 @@ export class NodeMcpServer {
         return mcpToolOk({
           path: scoped.displayPath,
           hash,
-          size: r.body.length,
-          mtimeMs: r.mtimeMs ?? 0,
+          size: buf.length,
+          mtimeMs: r.mtime_ms ?? 0,
           totalLines,
           content: fullText,
         });
@@ -479,18 +513,19 @@ export class NodeMcpServer {
         if (!parsed.success) return mcpToolErr("Invalid args: path, oldString, and newString required");
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
         if (!scoped.ok) return mcpToolErr(scoped.error);
-        const cur = await this.runOp(ctx, "read", scoped.nodePath, "", null, FS_TIMEOUT_MS, reqSignal);
+        const cur = await this.runFs(ctx, { op: "read", path: scoped.nodePath }, reqSignal);
         if ("isError" in cur) return cur;
-        if (isLikelyBinaryBuffer(cur.body)) {
+        const curBuf = Buffer.from(cur.content_b64 ?? "", "base64");
+        if (isLikelyBinaryBuffer(curBuf)) {
           return mcpToolErr(`Refusing to edit binary file: ${scoped.displayPath}`);
         }
-        const currentHash = sha256(cur.body);
+        const currentHash = sha256(curBuf);
         if (parsed.data.expectedHash && parsed.data.expectedHash !== currentHash) {
           return mcpToolErr(
             `Conflict: ${scoped.displayPath} changed on node (expected ${parsed.data.expectedHash}, current ${currentHash}). Re-read the file first.`,
           );
         }
-        const content = cur.body.toString("utf8");
+        const content = curBuf.toString("utf8");
         let matchOld = parsed.data.oldString;
         let matchNew = parsed.data.newString;
         let parts = content.split(matchOld);
@@ -516,7 +551,11 @@ export class NodeMcpServer {
           ? parts.join(matchNew)
           : parts[0]! + matchNew + parts.slice(1).join(matchOld);
         const nextBytes = Buffer.from(nextContent, "utf8");
-        const wRes = await this.runOp(ctx, "write", scoped.nodePath, "", nextBytes, FS_TIMEOUT_MS, reqSignal);
+        const wRes = await this.runFs(
+          ctx,
+          { op: "write", path: scoped.nodePath, content_b64: nextBytes.toString("base64") },
+          reqSignal,
+        );
         if ("isError" in wRes) return wRes;
         return mcpToolOk({
           ok: true,
@@ -533,7 +572,11 @@ export class NodeMcpServer {
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const bytes = Buffer.from(parsed.data.content, "utf8");
-        const r = await this.runOp(ctx, "write", scoped.nodePath, "", bytes, FS_TIMEOUT_MS, reqSignal);
+        const r = await this.runFs(
+          ctx,
+          { op: "write", path: scoped.nodePath, content_b64: bytes.toString("base64") },
+          reqSignal,
+        );
         if ("isError" in r) return r;
         return mcpToolOk({ ok: true, path: scoped.displayPath, size: bytes.length });
       }
@@ -543,7 +586,7 @@ export class NodeMcpServer {
         if (!parsed.success) return mcpToolErr("Invalid args: path required");
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
         if (!scoped.ok) return mcpToolErr(scoped.error);
-        const r = await this.runOp(ctx, "mkdir", scoped.nodePath, "", null, FS_TIMEOUT_MS, reqSignal);
+        const r = await this.runFs(ctx, { op: "mkdir", path: scoped.nodePath }, reqSignal);
         if ("isError" in r) return r;
         return mcpToolOk({ ok: true, path: scoped.displayPath });
       }
@@ -553,7 +596,7 @@ export class NodeMcpServer {
         if (!parsed.success) return mcpToolErr("Invalid args: path required");
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
         if (!scoped.ok) return mcpToolErr(scoped.error);
-        const r = await this.runOp(ctx, "delete", scoped.nodePath, "", null, FS_TIMEOUT_MS, reqSignal);
+        const r = await this.runFs(ctx, { op: "delete", path: scoped.nodePath }, reqSignal);
         if ("isError" in r) return r;
         return mcpToolOk({ ok: true, path: scoped.displayPath });
       }
@@ -563,11 +606,18 @@ export class NodeMcpServer {
         if (!parsed.success) return mcpToolErr("Invalid args: command required");
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.cwd ?? "", true);
         if (!scoped.ok) return mcpToolErr(scoped.error);
-        const r = await this.runOp(
-          ctx, "exec", "", scoped.nodePath, Buffer.from(parsed.data.command, "utf8"), EXEC_TIMEOUT_MS, reqSignal,
-        );
-        if ("isError" in r) return r;
-        return mcpToolOk({ exitCode: r.exitCode ?? -1, output: r.body.toString("utf8") });
+        try {
+          const r = await this.sf.exec(
+            ctx.nodeId,
+            parsed.data.command,
+            scoped.nodePath,
+            EXEC_TIMEOUT_MS,
+            combineSignals(ctx.abortSignal, reqSignal),
+          );
+          return mcpToolOk({ exitCode: r.exitCode, output: r.output });
+        } catch (err) {
+          return this.translateError(ctx, err);
+        }
       }
       default:
         return mcpToolErr(`Unknown tool: ${name}`);
@@ -589,7 +639,12 @@ export class NodeMcpServer {
     if (method === "DELETE") return new Response(null, { status: 204 });
     if (method !== "POST") return c.text("Method Not Allowed", 405);
 
-    let body: { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
+    let body: {
+      jsonrpc?: string;
+      id?: string | number | null;
+      method?: string;
+      params?: Record<string, unknown>;
+    };
     try {
       body = (await c.req.json()) as typeof body;
     } catch {
@@ -600,7 +655,10 @@ export class NodeMcpServer {
 
     if (rpcMethod.startsWith("notifications/")) return new Response(null, { status: 202 });
     if (rpcMethod === "initialize") {
-      const protoVer = typeof body.params?.protocolVersion === "string" ? body.params.protocolVersion : "2025-06-18";
+      const protoVer =
+        typeof body.params?.protocolVersion === "string"
+          ? body.params.protocolVersion
+          : "2025-06-18";
       return c.json(
         jsonRpcResult(id, {
           protocolVersion: protoVer,

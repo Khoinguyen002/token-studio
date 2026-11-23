@@ -27,6 +27,14 @@ export interface StudioCfAccessConfig {
   allowHeaderOnlyFallback: boolean;
 }
 
+export interface StudioSfHubConfig {
+  url: string;
+  token: string;
+  publicUrl: string;
+  cfClientId: string;
+  cfClientSecret: string;
+}
+
 export interface StudioRuntimeConfig {
   port: number;
   authToken: string;
@@ -43,6 +51,7 @@ export interface StudioRuntimeConfig {
   acpCommand: string;
   acpArgs: string;
   enabledModels: string[] | null;
+  sfHub: StudioSfHubConfig;
 }
 
 export const STUDIO_CONFIG_DIR =
@@ -159,6 +168,46 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     .filter(Boolean);
   const allowedHosts = [...new Set(["127.0.0.1", "localhost", ...extraHosts])];
 
+  const envSfUrl = process.env.SF_HUB_URL?.trim().replace(/\/+$/, "") || "";
+  const envSfToken = process.env.SF_HUB_TOKEN?.trim() || "";
+  const envSfPublicUrl = process.env.SF_HUB_PUBLIC_URL?.trim().replace(/\/+$/, "") || "";
+  const envSfCfId = process.env.SF_CF_CLIENT_ID?.trim() || "";
+  const envSfCfSecret = process.env.SF_CF_CLIENT_SECRET?.trim() || "";
+
+  let fallbackSfUrl = "";
+  let fallbackSfToken = "";
+  let fallbackSfCfId = "";
+  let fallbackSfCfSecret = "";
+  if (!envSfToken) {
+    try {
+      const sfConfigPath =
+        process.env.SF_CONFIG?.trim() ||
+        path.join(os.homedir(), ".config", "ssh-fleet", "config.json");
+      if (fs.existsSync(sfConfigPath)) {
+        const sfParsed = JSON.parse(fs.readFileSync(sfConfigPath, "utf8")) as {
+          hub_url?: unknown;
+          hub_token?: unknown;
+          token?: unknown;
+          cf_client_id?: unknown;
+          cf_client_secret?: unknown;
+        };
+        if (typeof sfParsed.hub_token === "string") fallbackSfToken = sfParsed.hub_token.trim();
+        else if (typeof sfParsed.token === "string") fallbackSfToken = sfParsed.token.trim();
+        if (typeof sfParsed.hub_url === "string") {
+          fallbackSfUrl = sfParsed.hub_url.trim().replace(/\/+$/, "");
+        }
+        if (typeof sfParsed.cf_client_id === "string") {
+          fallbackSfCfId = sfParsed.cf_client_id.trim();
+        }
+        if (typeof sfParsed.cf_client_secret === "string") {
+          fallbackSfCfSecret = sfParsed.cf_client_secret.trim();
+        }
+      }
+    } catch {
+      // ignore missing/unreadable ssh-fleet config
+    }
+  }
+
   return {
     port,
     authToken,
@@ -183,5 +232,12 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     acpCommand: stored.acpCommand ?? process.env.ACP_COMMAND ?? "qwen",
     acpArgs: stored.acpArgs ?? process.env.ACP_ARGS ?? "--acp",
     enabledModels: Array.isArray(stored.enabledModels) ? stored.enabledModels : null,
+    sfHub: {
+      url: envSfUrl || fallbackSfUrl || "http://127.0.0.1:8090",
+      token: envSfToken || fallbackSfToken,
+      publicUrl: envSfPublicUrl,
+      cfClientId: envSfCfId || fallbackSfCfId,
+      cfClientSecret: envSfCfSecret || fallbackSfCfSecret,
+    },
   };
 }

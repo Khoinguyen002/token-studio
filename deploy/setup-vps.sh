@@ -78,6 +78,12 @@ EXISTING_AUTH_TOKEN=""
 EXISTING_CF_TEAM=""
 EXISTING_CF_AUD=""
 EXISTING_CF_EMAILS=""
+EXISTING_SF_HUB_URL=""
+EXISTING_SF_HUB_TOKEN=""
+EXISTING_SF_HUB_PUBLIC_URL=""
+EXISTING_SF_CF_CLIENT_ID=""
+EXISTING_SF_CF_CLIENT_SECRET=""
+EXISTING_SF_RELEASES_DIR=""
 if [[ -f "$ENV_FILE" ]]; then
   info "Found existing ${ENV_FILE} — press Enter on any prompt to keep current value."
   EXISTING_API_KEY="$(grep -E '^TOKEN_PLAN_API_KEY=' "$ENV_FILE" | head -n1 | cut -d= -f2- || true)"
@@ -85,6 +91,12 @@ if [[ -f "$ENV_FILE" ]]; then
   EXISTING_CF_TEAM="$(grep -E '^STUDIO_CF_ACCESS_TEAM_DOMAIN=' "$ENV_FILE" | head -n1 | cut -d= -f2- || true)"
   EXISTING_CF_AUD="$(grep -E '^STUDIO_CF_ACCESS_AUD=' "$ENV_FILE" | head -n1 | cut -d= -f2- || true)"
   EXISTING_CF_EMAILS="$(grep -E '^STUDIO_CF_ACCESS_ALLOWED_EMAILS=' "$ENV_FILE" | head -n1 | cut -d= -f2- || true)"
+  EXISTING_SF_HUB_URL="$(grep -E '^SF_HUB_URL=' "$ENV_FILE" | head -n1 | cut -d= -f2- || true)"
+  EXISTING_SF_HUB_TOKEN="$(grep -E '^SF_HUB_TOKEN=' "$ENV_FILE" | head -n1 | cut -d= -f2- || true)"
+  EXISTING_SF_HUB_PUBLIC_URL="$(grep -E '^SF_HUB_PUBLIC_URL=' "$ENV_FILE" | head -n1 | cut -d= -f2- || true)"
+  EXISTING_SF_CF_CLIENT_ID="$(grep -E '^SF_CF_CLIENT_ID=' "$ENV_FILE" | head -n1 | cut -d= -f2- || true)"
+  EXISTING_SF_CF_CLIENT_SECRET="$(grep -E '^SF_CF_CLIENT_SECRET=' "$ENV_FILE" | head -n1 | cut -d= -f2- || true)"
+  EXISTING_SF_RELEASES_DIR="$(grep -E '^SF_RELEASES_DIR=' "$ENV_FILE" | head -n1 | cut -d= -f2- || true)"
 fi
 
 echo ""
@@ -178,6 +190,9 @@ ok "codex CLI: $(command -v codex)"
 
 # ---------- 4. Write hardened environment file (0600) ----------
 STUDIO_AUTH_TOKEN="${EXISTING_AUTH_TOKEN:-$(openssl rand -hex 24)}"
+SF_HUB_URL="${EXISTING_SF_HUB_URL:-http://127.0.0.1:8090}"
+SF_HUB_TOKEN="${EXISTING_SF_HUB_TOKEN}"
+SF_HUB_PUBLIC_URL="${EXISTING_SF_HUB_PUBLIC_URL}"
 
 cat > "$ENV_FILE" <<EOF
 NODE_ENV=production
@@ -191,7 +206,21 @@ STUDIO_CF_ACCESS_AUD=${CF_AUD}
 STUDIO_CF_ACCESS_ALLOWED_EMAILS=${CF_EMAILS}
 STUDIO_AUTH_TOKEN=${STUDIO_AUTH_TOKEN}
 TOKEN_PLAN_API_KEY=${TOKEN_PLAN_API_KEY}
+SF_HUB_URL=${SF_HUB_URL}
+SF_HUB_TOKEN=${SF_HUB_TOKEN}
+SF_HUB_PUBLIC_URL=${SF_HUB_PUBLIC_URL}
 EOF
+if [[ -n "$EXISTING_SF_CF_CLIENT_ID" ]]; then
+  printf 'SF_CF_CLIENT_ID=%s\n' "$EXISTING_SF_CF_CLIENT_ID" >> "$ENV_FILE"
+fi
+if [[ -n "$EXISTING_SF_CF_CLIENT_SECRET" ]]; then
+  printf 'SF_CF_CLIENT_SECRET=%s\n' "$EXISTING_SF_CF_CLIENT_SECRET" >> "$ENV_FILE"
+fi
+if [[ -n "$EXISTING_SF_RELEASES_DIR" ]]; then
+  printf 'SF_RELEASES_DIR=%s\n' "$EXISTING_SF_RELEASES_DIR" >> "$ENV_FILE"
+else
+  printf '# SF_RELEASES_DIR=%s/services/sf/dist\n' "$APP_DIR" >> "$ENV_FILE"
+fi
 
 chown "${APP_USER}:${APP_USER}" "$ENV_FILE"
 chmod 600 "$ENV_FILE"
@@ -307,21 +336,6 @@ server {
     }
     location ^~ /llm-proxy/ {
         return 404;
-    }
-
-    # Multiplexed remote-node tunnel WebSocket
-    location = /tunnel/ws {
-        proxy_pass http://127.0.0.1:${STUDIO_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection \$connection_upgrade;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
-        proxy_buffering off;
     }
 
     # WebSocket endpoints (/ws/agent, /ws/workspace, /ws/terminal, /ws/logs)

@@ -33,7 +33,7 @@ import { resolveTurnExtensions } from "../extensions/manager.js";
 import type { LoggerBus } from "../logging/bus.js";
 import type { LlmProxyLiveEvent, LlmProxyManager } from "../logging/llm-proxy.js";
 import type { LogStore } from "../logging/store.js";
-import { resolveNodeScopedPath } from "../nodes/hub.js";
+import { resolveNodeScopedPath } from "../nodes/paths.js";
 import {
   ensureScratchDir,
   ensureSessionArchiveDir,
@@ -59,8 +59,7 @@ export interface SessionTaskServices {
   wakeupDispatcher: WakeupDispatcher;
   mcpServer: TaskMcpServer;
   nodeMcpServer?: import("../nodes/mcp-server.js").NodeMcpServer;
-  nodeHub?: import("../nodes/hub.js").NodeHub;
-  nodeStore?: import("../nodes/store.js").NodeStore;
+  sfClient?: import("../nodes/sf-client.js").SfClient;
 }
 
 const BACKGROUND_TASKS_PROMPT_BLOCK = [
@@ -1370,22 +1369,20 @@ export class AgentSessionManager {
       const nodeProjectPath =
         session.nodeId && project && project.nodeId === session.nodeId ? project.path : "";
       const nodeRecord =
-        session.nodeId && this.taskServices?.nodeStore
-          ? this.taskServices.nodeStore.getById(session.nodeId)
+        session.nodeId && this.taskServices?.sfClient
+          ? await this.taskServices.sfClient.getNode(session.nodeId).catch(() => null)
           : null;
 
       if (session.nodeId && params.adapterId === "codex" && this.taskServices?.nodeMcpServer) {
-        if (nodeRecord) {
-          nodeMcp = this.taskServices.nodeMcpServer.registerTurnToken({
-            sessionId: session.id,
-            turnId,
-            nodeId: session.nodeId,
-            nodeName: nodeRecord.name,
-            projectPath: nodeProjectPath,
-            permissionMode: params.permissionMode,
-            abortSignal: rt.abortController.signal,
-          });
-        }
+        nodeMcp = this.taskServices.nodeMcpServer.registerTurnToken({
+          sessionId: session.id,
+          turnId,
+          nodeId: session.nodeId,
+          nodeName: nodeRecord?.name ?? session.nodeId,
+          projectPath: nodeProjectPath,
+          permissionMode: params.permissionMode,
+          abortSignal: rt.abortController.signal,
+        });
       }
 
       const resolvedExt = resolveTurnExtensions({
@@ -1452,31 +1449,32 @@ export class AgentSessionManager {
       }
 
       let turnAttachedContext = params.attachedContext;
-      if (nodeMcp && turnAttachedContext && turnAttachedContext.length > 0 && this.taskServices?.nodeHub && this.taskServices?.nodeStore) {
-        const hub = this.taskServices.nodeHub;
-        const store = this.taskServices.nodeStore;
-        const attachedNode = store.getById(session.nodeId!);
+      if (nodeMcp && turnAttachedContext && turnAttachedContext.length > 0 && this.taskServices?.sfClient) {
+        const sf = this.taskServices.sfClient;
+        const targetNodeId = session.nodeId!;
+        const targetNodeName = nodeRecord?.name ?? targetNodeId;
         turnAttachedContext = await Promise.all(
           turnAttachedContext.map(async (ctx) => {
-            if (ctx.kind === "upload" || !attachedNode) return ctx;
+            if (ctx.kind === "upload") return ctx;
             const scoped = resolveNodeScopedPath(nodeProjectPath, ctx.path, false);
             if (!scoped.ok) {
               return { ...ctx, selection: `(node path rejected: ${scoped.error})` };
             }
             try {
-              const res = await hub.enqueue(
-                attachedNode.id,
-                attachedNode.lastSeenAt,
-                { op: "read", path: scoped.nodePath, cwd: "", body: null },
+              const res = await sf.fsRequest(
+                targetNodeId,
+                { op: "read", path: scoped.nodePath },
                 15_000,
                 rt.abortController.signal,
               );
-              let content = res.ok ? res.body.toString("utf8") : `(node read failed: ${res.body.toString("utf8")})`;
+              let content = res.ok
+                ? Buffer.from(res.content_b64 ?? "", "base64").toString("utf8")
+                : `(node read failed: ${res.error || "read failed"})`;
               if (res.ok && ctx.startLine && ctx.endLine) {
                 content = content.split("\n").slice(ctx.startLine - 1, ctx.endLine).join("\n");
               }
               if (content.length > 200_000) content = content.slice(0, 200_000) + "\n…(truncated)";
-              return { ...ctx, path: `node:${attachedNode.name}/${scoped.nodePath}`, selection: content };
+              return { ...ctx, path: `node:${targetNodeName}/${scoped.nodePath}`, selection: content };
             } catch (err) {
               return { ...ctx, selection: `(node file unavailable: ${err instanceof Error ? err.message : String(err)})` };
             }

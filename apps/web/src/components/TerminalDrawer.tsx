@@ -6,14 +6,20 @@ import { buildWsUrl } from "../lib/api";
 import { Button } from "./ui/Button";
 
 interface TerminalDrawerProps {
-  sessionId: string;
+  sessionId?: string;
+  nodeId?: string | null;
+  remoteDir?: string;
   workspaceRoot: string;
+  title?: string;
   visible?: boolean;
 }
 
 export function TerminalDrawer({
   sessionId,
+  nodeId,
+  remoteDir,
   workspaceRoot,
+  title,
   visible = true,
 }: TerminalDrawerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -22,6 +28,10 @@ export function TerminalDrawer({
   const wsRef = useRef<WebSocket | null>(null);
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
+  const nodeIdRef = useRef(nodeId);
+  nodeIdRef.current = nodeId;
+  const remoteDirRef = useRef(remoteDir);
+  remoteDirRef.current = remoteDir;
 
   const [sessionNonce, setSessionNonce] = useState(0);
   const [connected, setConnected] = useState(false);
@@ -49,7 +59,11 @@ export function TerminalDrawer({
     return () => window.cancelAnimationFrame(id);
   }, [visible]);
 
-  // Key terminal lifecycle ONLY by workspaceRoot + manual restart nonce so switching chats in the same project keeps PTY alive!
+  const directNodeKey = sessionId ? "" : (nodeId ?? "");
+  const directDirKey = sessionId ? "" : (remoteDir ?? "");
+
+  // Key terminal lifecycle ONLY by workspaceRoot (+ direct node/dir when not session-bound) + manual restart nonce
+  // so switching chats in the same project keeps PTY alive!
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -85,13 +99,20 @@ export function TerminalDrawer({
 
     safeFit();
 
-    const ws = new WebSocket(
-      buildWsUrl("/ws/terminal", {
-        sessionId: sessionIdRef.current,
-        cols: String(Math.max(40, term.cols || 80)),
-        rows: String(Math.max(12, term.rows || 24)),
-      }),
-    );
+    const params: Record<string, string> = {
+      cols: String(Math.max(40, term.cols || 80)),
+      rows: String(Math.max(12, term.rows || 24)),
+    };
+    if (sessionIdRef.current) {
+      params.sessionId = sessionIdRef.current;
+    } else if (nodeIdRef.current) {
+      params.nodeId = nodeIdRef.current;
+      if (remoteDirRef.current) {
+        params.dir = remoteDirRef.current;
+      }
+    }
+
+    const ws = new WebSocket(buildWsUrl("/ws/terminal", params));
     wsRef.current = ws;
 
     ws.onopen = () => {
@@ -143,14 +164,14 @@ export function TerminalDrawer({
       termRef.current = null;
       term.dispose();
     };
-  }, [workspaceRoot, sessionNonce]);
+  }, [workspaceRoot, directNodeKey, directDirKey, sessionNonce]);
 
   return (
     <div className="h-full flex flex-col bg-agy-sidebar">
       <div className="h-11 sm:h-9 px-3 border-b border-white/[0.06] flex items-center justify-between shrink-0 select-none">
         <div className="flex items-center gap-2 text-xs text-zinc-300 min-w-0" title={workspaceRoot}>
           <TerminalIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-          <span className="font-medium shrink-0">Terminal</span>
+          <span className="font-medium truncate">{title || "Terminal"}</span>
           <span
             className={`w-1.5 h-1.5 rounded-full shrink-0 ${
               connected ? "bg-emerald-400" : "bg-zinc-600"
