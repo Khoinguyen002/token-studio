@@ -95,7 +95,7 @@ RestartSec=3
 [Install]
 WantedBy=default.target
 UNIT
-      systemctl --user daemon-reload || exit 2
+      systemctl --user daemon-reload || { echo "[k-node] no systemd user bus (headless/SSH session?) — run this from a logged-in desktop session" >&2; exit 2; }
       systemctl --user enable --now "$SERVICE_NAME.service" || { echo "[k-node] cannot start user service (no user systemd bus?)" >&2; exit 2; }
       loginctl enable-linger "$USER" 2>/dev/null || echo "[k-node] note: enable-linger failed — service starts at login, not boot"
       echo "[k-node] systemd user service installed + running: $SERVICE_NAME.service"

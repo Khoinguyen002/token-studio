@@ -1828,8 +1828,11 @@ function buildNodeConnectInfo(
     token: connectToken,
     expiresAt,
     baseUrl,
-    bashCommand: `curl -fsSL ${baseUrl}/tunnel/k-node.sh | bash -s -- --url ${baseUrl} --token ${connectToken}`,
-    windowsCommand: `powershell -NoProfile -Command "$env:K_URL='${baseUrl}'; $env:K_TOKEN='${connectToken}'; irm ${baseUrl}/tunnel/k-node.ps1 | iex"`,
+    // One paste does it all: bootstrap + persist credential + install the OS
+    // service (launchd/systemd-user/Scheduled Task) so closing the terminal
+    // does not kill the node. Drop the flag to run foreground instead.
+    bashCommand: `curl -fsSL ${baseUrl}/tunnel/k-node.sh | bash -s -- --url ${baseUrl} --token ${connectToken} --install-service`,
+    windowsCommand: `powershell -NoProfile -Command "$env:K_URL='${baseUrl}'; $env:K_TOKEN='${connectToken}'; $env:K_INSTALL_SERVICE='1'; irm ${baseUrl}/tunnel/k-node.ps1 | iex"`,
   };
 }
 

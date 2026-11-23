@@ -75,7 +75,7 @@ function ConnectPanel({ nodeId, onToast }: { nodeId: string; onToast: NotifyFn }
       if (await copyText(text)) {
         setCopied(kind);
         window.setTimeout(() => setCopied((v) => (v === kind ? null : v)), 1500);
-        onToast("Đã copy lệnh connect — token dùng 1 lần, hết hạn sau 5 phút.", "success");
+        onToast("Đã copy lệnh connect + cài service — token dùng 1 lần, hết hạn sau 5 phút.", "success");
       } else {
         onToast("Không copy được vào clipboard — lệnh đã hiện bên dưới, tự copy tay.", "warning");
       }
@@ -116,7 +116,8 @@ function ConnectPanel({ nodeId, onToast }: { nodeId: string; onToast: NotifyFn }
     <div className="space-y-3 border-b border-white/[0.06] bg-agy-surface/50 px-3 py-3">
       <div className="flex items-start justify-between gap-2">
         <p className="text-[12px] text-zinc-400 leading-relaxed">
-          Mở terminal trên máy cần connect, chạy <span className="text-zinc-200 font-medium">đúng 1 lệnh</span> dưới đây.
+          Mở terminal trên máy cần connect, chạy <span className="text-zinc-200 font-medium">đúng 1 lệnh</span> dưới đây:
+          connect + cài service nền tự khởi động theo OS — <span className="text-zinc-200 font-medium">đóng terminal không chết</span>.
           Root mặc định là thư mục chạy lệnh; muốn chia sẻ thư mục khác: thêm{" "}
           <code className="text-amber-200/90">--root DIR</code> (bash) hoặc đặt{" "}
           <code className="text-amber-200/90">$env:K_ROOT='DIR'</code> (Windows).
@@ -142,9 +143,9 @@ function ConnectPanel({ nodeId, onToast }: { nodeId: string; onToast: NotifyFn }
         {expired ? " Token cũ đã hết hạn: bấm Copy để tạo token mới." : ""}
       </p>
       <p className="text-[11px] text-zinc-500 leading-relaxed">
-        Muốn node chạy nền + tự khởi động theo OS: sau lần connect đầu, chạy lại lệnh với{" "}
-        <code className="text-amber-200/90">--install-service</code> (Linux/macOS) hoặc đặt{" "}
-        <code className="text-amber-200/90">$env:K_INSTALL_SERVICE='1'</code> (Windows).
+        Muốn chạy foreground (không service): bỏ{" "}
+        <code className="text-zinc-300">--install-service</code> /{" "}
+        <code className="text-zinc-300">$env:K_INSTALL_SERVICE='1'</code> khỏi lệnh. Đã cài service thì đừng chạy connect tay song song.
       </p>
       <p className="text-[11px] text-zinc-500 leading-relaxed">
         Script báo redirect 302? Vào Cloudflare Zero Trust → Access → Applications, thêm app self-hosted cho path{" "}
