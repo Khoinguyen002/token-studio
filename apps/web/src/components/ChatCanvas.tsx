@@ -667,9 +667,6 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
               >
                 <pre className="text-[12px] font-mono text-zinc-400/90 whitespace-pre-wrap break-words leading-relaxed">
                   {smoothThinking}
-                  {isActiveThinking && isStreamingVisual && (
-                    <span className="agy-stream-caret" aria-hidden="true" />
-                  )}
                 </pre>
               </div>
             </div>

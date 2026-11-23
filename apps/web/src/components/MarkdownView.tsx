@@ -467,7 +467,6 @@ export const MarkdownView = memo(function MarkdownView({
   return (
     <div className="text-[13.5px] md:text-[14px] text-zinc-100/95 tracking-[-0.006em] break-words">
       {segments}
-      {streaming && <span className="agy-stream-caret" aria-hidden="true" />}
     </div>
   );
 });

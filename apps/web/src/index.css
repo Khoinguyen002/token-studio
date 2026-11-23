@@ -192,26 +192,6 @@ a:focus-visible,
   animation: agy-ink-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-@keyframes agy-caret-blink {
-  0%, 100% {
-    opacity: 0.45;
-  }
-  50% {
-    opacity: 0.12;
-  }
-}
-
-.agy-stream-caret {
-  display: inline-block;
-  width: 5px;
-  height: 13px;
-  border-radius: 2px;
-  background: rgba(202, 188, 165, 0.62);
-  vertical-align: -2px;
-  margin-left: 3px;
-  animation: agy-caret-blink 1400ms ease-in-out infinite;
-}
-
 .agy-toast-out {
   animation: agy-toast-out 170ms ease-in forwards;
 }
