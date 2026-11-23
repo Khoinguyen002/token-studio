@@ -726,17 +726,15 @@ export function StudioSidebar({
           <SquarePen className="w-4 h-4" />
         </Button>
 
-        {!workspaceNodeId && (
-          <Button
-            size="icon-md"
-            tabIndex={collapsed ? 0 : -1}
-            onClick={handleOpenAddProject}
-            title="Add Project"
-            aria-label="Add Project"
-          >
-            <FolderPlus className="w-4 h-4" />
-          </Button>
-        )}
+        <Button
+          size="icon-md"
+          tabIndex={collapsed ? 0 : -1}
+          onClick={handleOpenAddProject}
+          title="Add Project"
+          aria-label="Add Project"
+        >
+          <FolderPlus className="w-4 h-4" />
+        </Button>
 
         {runningSessions.length > 0 && (
           <Button
@@ -1054,8 +1052,7 @@ export function StudioSidebar({
           )}
         </section>
 
-        {/* Projects — VPS workspace only (projects live on VPS disk) */}
-        {!workspaceNodeId && (
+        {/* Projects */}
         <section className="space-y-1">
           <div className="px-1.5 min-h-8 md:min-h-0 flex items-center justify-between">
             <span className="text-[11px] font-medium text-zinc-500">
@@ -1267,7 +1264,6 @@ export function StudioSidebar({
             </div>
           )}
         </section>
-        )}
           </>
         )}
       </div>

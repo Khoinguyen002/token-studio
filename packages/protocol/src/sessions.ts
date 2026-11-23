@@ -23,7 +23,10 @@ export type TurnStatus = z.infer<typeof TurnStatusSchema>;
 export interface ProjectRecord {
   id: string;
   name: string;
+  /** VPS: absolute path. Remote node: path relative to the node root ("" = root). */
   path: string;
+  /** null = project lives on the VPS disk; otherwise on this remote node. */
+  nodeId: string | null;
   exists: boolean;
   pinned: boolean;
   defaultModel: string | null;
@@ -213,8 +216,9 @@ export interface BrowseDirResponse {
 }
 
 export const CreateProjectSchema = z.object({
-  path: z.string().min(1),
+  path: z.string(),
   name: z.string().trim().min(1).max(120).optional(),
+  nodeId: z.string().min(1).nullable().optional(),
 });
 
 export const UpdateProjectSchema = z.object({

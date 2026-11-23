@@ -1,4 +1,4 @@
-import type { BrowseDirResponse } from "@studio/protocol";
+import type { BrowseDirEntry, BrowseDirResponse } from "@studio/protocol";
 import { ArrowUp, Folder, FolderPlus, GitBranch, Home, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../lib/api";
@@ -8,12 +8,14 @@ import { Button } from "./ui/Button";
 
 interface AddProjectModalProps {
   open: boolean;
+  /** null/undefined = browse the VPS disk; otherwise browse this node's root. */
+  nodeId?: string | null;
   onClose: () => void;
   onConfirm: (path: string, name?: string) => Promise<void>;
   onToast: NotifyFn;
 }
 
-export function AddProjectModal({ open, onClose, onConfirm, onToast }: AddProjectModalProps) {
+export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: AddProjectModalProps) {
   const [browse, setBrowse] = useState<BrowseDirResponse | null>(null);
   const [selectedPath, setSelectedPath] = useState("");
   const [customName, setCustomName] = useState("");
@@ -24,10 +26,27 @@ export function AddProjectModal({ open, onClose, onConfirm, onToast }: AddProjec
     async (targetPath?: string) => {
       setLoading(true);
       try {
-        const res = await api.browseDir(targetPath);
-        setBrowse(res);
-        if (targetPath) {
-          setSelectedPath(res.currentPath);
+        if (nodeId) {
+          // Node mode: paths are relative to the node root; "" = root itself.
+          const rel = targetPath ?? "";
+          const res = await api.nodeList(nodeId, rel);
+          const dirs: BrowseDirEntry[] = res.entries
+            .filter((e) => e.type === "directory")
+            .map((e) => ({ name: e.name, path: e.path, isGitRepo: false }));
+          setBrowse({
+            currentPath: res.path,
+            parentPath: rel ? rel.split("/").slice(0, -1).join("/") : null,
+            homePath: "",
+            entries: dirs,
+            truncated: false,
+          });
+          setSelectedPath(res.path);
+        } else {
+          const res = await api.browseDir(targetPath);
+          setBrowse(res);
+          if (targetPath) {
+            setSelectedPath(res.currentPath);
+          }
         }
       } catch (err) {
         onToast(err instanceof Error ? err.message : "Failed to browse directory", "error");
@@ -35,7 +54,7 @@ export function AddProjectModal({ open, onClose, onConfirm, onToast }: AddProjec
         setLoading(false);
       }
     },
-    [onToast],
+    [onToast, nodeId],
   );
 
   useEffect(() => {
@@ -47,7 +66,7 @@ export function AddProjectModal({ open, onClose, onConfirm, onToast }: AddProjec
 
   const handleSubmit = async () => {
     const target = selectedPath.trim();
-    if (!target) {
+    if (!target && !nodeId) {
       onToast("Hãy chọn một thư mục hoặc nhập đường dẫn tuyệt đối.", "warning");
       return;
     }
@@ -85,14 +104,16 @@ export function AddProjectModal({ open, onClose, onConfirm, onToast }: AddProjec
 
       <div className="p-4 sm:p-5 space-y-3.5 overflow-y-auto flex-1">
         <div className="space-y-1">
-          <label className="text-xs font-medium text-zinc-300">Project Directory Path</label>
+          <label className="text-xs font-medium text-zinc-300">
+            {nodeId ? "Project Directory (relative to node root — empty = root)" : "Project Directory Path"}
+          </label>
           <input
             value={selectedPath}
             onChange={(e) => setSelectedPath(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") void handleSubmit();
             }}
-            placeholder="/Users/admin/Documents/my-project"
+            placeholder={nodeId ? "vd: apps/web — để trống = root node" : "/Users/admin/Documents/my-project"}
             className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 transition-colors"
           />
         </div>
@@ -123,8 +144,8 @@ export function AddProjectModal({ open, onClose, onConfirm, onToast }: AddProjec
               </Button>
               <Button
                 size="icon-sm"
-                disabled={!browse?.parentPath}
-                onClick={() => browse?.parentPath && void loadDir(browse.parentPath)}
+                disabled={browse?.parentPath == null}
+                onClick={() => browse?.parentPath != null && void loadDir(browse.parentPath)}
                 title="Parent folder"
                 className="shrink-0"
               >

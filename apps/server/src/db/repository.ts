@@ -33,6 +33,7 @@ interface RawProjectRow {
   id: string;
   name: string;
   path: string;
+  node_id?: string | null;
   pinned: number;
   default_model?: string | null;
   system_prompt?: string | null;
@@ -107,12 +108,16 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
 }
 
 function mapProjectRow(row: RawProjectRow, activeCounts?: Map<string, number>): ProjectRecord {
-  const exists = fs.existsSync(row.path);
-  const git = exists ? getFastGitBranch(row.path) : { isGitRepo: false };
+  const nodeId = row.node_id ? String(row.node_id) : null;
+  // Node projects live on the remote disk; existence was verified via the
+  // tunnel at creation time. No cheap way to re-stat them on every list.
+  const exists = nodeId ? true : fs.existsSync(row.path);
+  const git = !nodeId && exists ? getFastGitBranch(row.path) : { isGitRepo: false };
   return {
     id: String(row.id),
     name: String(row.name),
     path: String(row.path),
+    nodeId,
     exists,
     pinned: Boolean(row.pinned),
     defaultModel: row.default_model ? String(row.default_model) : null,
@@ -349,35 +354,37 @@ export class StudioRepository {
     return row ? mapProjectRow(row) : null;
   }
 
-  getProjectByPath(canonicalPath: string): ProjectRecord | null {
+  getProjectByPath(canonicalPath: string, nodeId: string | null = null): ProjectRecord | null {
     const row = this.db
       .prepare(
         `
         SELECT p.*,
           (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS session_count
         FROM projects p
-        WHERE p.path = ?
+        WHERE p.path = ? AND p.node_id IS ?
       `,
       )
-      .get(canonicalPath) as unknown as RawProjectRow | undefined;
+      .get(canonicalPath, nodeId) as unknown as RawProjectRow | undefined;
     return row ? mapProjectRow(row) : null;
   }
 
-  createProject(input: { path: string; name?: string }): ProjectRecord {
-    const existing = this.getProjectByPath(input.path);
+  createProject(input: { path: string; name?: string; nodeId?: string | null }): ProjectRecord {
+    const nodeId = input.nodeId ?? null;
+    const existing = this.getProjectByPath(input.path, nodeId);
     if (existing) {
       return existing;
     }
     const id = crypto.randomUUID();
     const now = Date.now();
-    const name = input.name?.trim() || path.basename(input.path) || input.path;
+    const name =
+      input.name?.trim() || path.basename(input.path) || (nodeId ? "root" : input.path);
 
     this.db
       .prepare(
-        `INSERT INTO projects (id, name, path, pinned, created_at, updated_at)
-         VALUES (?, ?, ?, 0, ?, ?)`,
+        `INSERT INTO projects (id, name, path, node_id, pinned, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, ?, ?)`,
       )
-      .run(id, name, input.path, now, now);
+      .run(id, name, input.path, nodeId, now, now);
 
     return this.getProject(id)!;
   }

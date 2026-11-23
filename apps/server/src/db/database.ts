@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 11;
+const CURRENT_SCHEMA_VERSION = 12;
 
 function ensureSessionCompactionColumns(db: DatabaseSync): void {
   const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
@@ -111,6 +111,47 @@ function ensureSessionNodeColumn(db: DatabaseSync): void {
   }
 }
 
+/**
+ * v12: projects gain node_id. The old table had path UNIQUE globally, which
+ * breaks relative node paths (two nodes can both have "app", every node root
+ * is ""). Rebuild with partial unique indexes per scope. Runs with FKs OFF so
+ * DROP TABLE does not trip sessions.project_id ON DELETE RESTRICT; ids are
+ * preserved, so child rows re-attach to the renamed table by name.
+ */
+function rebuildProjectsTableWithNodeId(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE projects_new (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      path TEXT NOT NULL,
+      node_id TEXT REFERENCES remote_nodes(id) ON DELETE CASCADE,
+      pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0, 1)),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      default_model TEXT,
+      system_prompt TEXT,
+      append_to_global INTEGER NOT NULL DEFAULT 1
+    );
+    INSERT INTO projects_new (id, name, path, node_id, pinned, created_at, updated_at, default_model, system_prompt, append_to_global)
+      SELECT id, name, path, NULL, pinned, created_at, updated_at, default_model, system_prompt, append_to_global FROM projects;
+    DROP TABLE projects;
+    ALTER TABLE projects_new RENAME TO projects;
+    CREATE UNIQUE INDEX idx_projects_vps_path ON projects(path) WHERE node_id IS NULL;
+    CREATE UNIQUE INDEX idx_projects_node_path ON projects(node_id, path) WHERE node_id IS NOT NULL;
+  `);
+}
+
+function ensureProjectNodeIdColumn(db: DatabaseSync): void {
+  const cols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;
+  if (new Set(cols.map((c) => String(c.name ?? ""))).has("node_id")) return;
+  db.exec("PRAGMA foreign_keys = OFF;");
+  try {
+    rebuildProjectsTableWithNodeId(db);
+  } finally {
+    db.exec("PRAGMA foreign_keys = ON;");
+  }
+}
+
 function ensureNodeConnectTokenColumns(db: DatabaseSync): void {
   const cols = db.prepare("PRAGMA table_info(remote_nodes)").all() as Array<{ name?: string }>;
   const names = new Set(cols.map((c) => String(c.name ?? "")));
@@ -172,8 +213,11 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA synchronous = NORMAL;");
-  db.exec("PRAGMA foreign_keys = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
+  // node:sqlite enables FK constraints by default; force them OFF during
+  // migrations (v12 rebuilds the projects table past sessions' RESTRICT),
+  // then re-enable right after the migration block below.
+  db.exec("PRAGMA foreign_keys = OFF;");
 
   tightenFilePermissions(dbPath);
 
@@ -306,9 +350,15 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         ensureNodeConnectTokenColumns(db);
       }
 
+      if (currentVersion < 12) {
+        rebuildProjectsTableWithNodeId(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
+
+  db.exec("PRAGMA foreign_keys = ON;");
 
   // Idempotent guard: ensure incremental columns exist even if user_version
   // was advanced during hot-reload between partial edits.
@@ -325,6 +375,7 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureRemoteNodesTable(db);
   ensureSessionNodeColumn(db);
   ensureNodeConnectTokenColumns(db);
+  ensureProjectNodeIdColumn(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;
   if (!new Set(projCols.map((c) => String(c.name ?? ""))).has("append_to_global")) {

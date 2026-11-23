@@ -201,7 +201,15 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
   const storageKey = workspaceNodeId
     ? `${ACTIVE_SESSION_STORAGE_KEY}:node:${workspaceNodeId}`
     : ACTIVE_SESSION_STORAGE_KEY;
-  const [projects, setProjects] = useState<ProjectRecord[]>([]);
+  const [allProjects, setAllProjects] = useState<ProjectRecord[]>([]);
+  // Workspace scoping for projects (VPS disk vs a remote node's disk).
+  const projects = useMemo(
+    () =>
+      allProjects.filter((p) =>
+        workspaceNodeId ? p.nodeId === workspaceNodeId : !p.nodeId,
+      ),
+    [allProjects, workspaceNodeId],
+  );
   const [allSessions, setAllSessions] = useState<SessionSummary[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(() =>
     sessionStorage.getItem(storageKey),
@@ -250,7 +258,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
 
   activeSessionIdRef.current = activeSessionId;
   activeSessionRef.current = activeSession;
-  projectsRef.current = projects;
+  projectsRef.current = allProjects;
   pendingFilesRef.current = pendingFilesBySession;
 
   // Workspace scoping: VPS shows local sessions; a node route shows only that
@@ -324,7 +332,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
       api.listSessions({ view: "all", limit: 300 }),
       api.health(),
     ]);
-    setProjects(projRes.projects);
+    setAllProjects(projRes.projects);
     setAllSessions(sessRes.sessions);
     setConcurrency(healthRes.concurrency);
     const nextRunning: Record<string, ActiveSessionRuntimeSummary> = {};
@@ -333,7 +341,9 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
     }
     setRunningMap(nextRunning);
     return {
-      projects: projRes.projects,
+      projects: projRes.projects.filter((p) =>
+        workspaceNodeId ? p.nodeId === workspaceNodeId : !p.nodeId,
+      ),
       sessions: sessRes.sessions.filter((s) =>
         workspaceNodeId ? s.nodeId === workspaceNodeId : !s.nodeId,
       ),
@@ -963,11 +973,9 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
       permissionMode?: PermissionMode;
     }): SessionDetail => {
       const currentActive = activeSessionRef.current;
-      // Remote workspaces have no VPS projects — chats are always conversations.
-      const project =
-        !workspaceNodeId && opts.projectId
-          ? projectsRef.current.find((p) => p.id === opts.projectId)
-          : undefined;
+      const project = opts.projectId
+        ? projectsRef.current.find((p) => p.id === opts.projectId)
+        : undefined;
       const now = Date.now();
       return {
         id: DRAFT_SESSION_ID,
@@ -977,7 +985,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
         workDir: project ? project.path : "",
         workDirExists: project ? project.exists : true,
         isScratch: !project,
-        nodeId: workspaceNodeId,
+        nodeId: project?.nodeId ?? workspaceNodeId,
         title: opts.title ?? (project ? "New Project Chat" : "New Conversation"),
         adapterId: opts.adapterId ?? currentActive?.adapterId ?? "codex",
         model: opts.model ?? currentActive?.model ?? "glm-5.3",
@@ -1039,8 +1047,8 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
   );
 
   const addProject = useCallback(
-    async (targetPath: string, name?: string) => {
-      const { project } = await api.createProject({ path: targetPath, name });
+    async (targetPath: string, name?: string, nodeId?: string | null) => {
+      const { project } = await api.createProject({ path: targetPath, name, nodeId: nodeId ?? undefined });
       await refreshLists();
       return project;
     },
@@ -1080,7 +1088,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
 
   const renameProject = useCallback(async (projectId: string, name: string) => {
     const { project } = await api.updateProject(projectId, { name });
-    setProjects((prev) => prev.map((p) => (p.id === projectId ? project : p)));
+    setAllProjects((prev) => prev.map((p) => (p.id === projectId ? project : p)));
     // Session summaries embed projectName (origin badge) — keep them in sync.
     setAllSessions((prev) =>
       prev.map((s) => (s.projectId === projectId ? { ...s, projectName: project.name } : s)),
@@ -1355,7 +1363,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
 
           setAllSessions((prev) => [session, ...prev]);
           if (session.projectId) {
-            setProjects((prev) =>
+            setAllProjects((prev) =>
               prev.map((p) =>
                 p.id === session.projectId ? { ...p, sessionCount: p.sessionCount + 1 } : p,
               ),

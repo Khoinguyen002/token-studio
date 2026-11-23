@@ -740,10 +740,39 @@ app.post("/api/projects", async (c) => {
     return c.json({ error: parsed.error.flatten() }, 400);
   }
   try {
-    const canonicalPath = assertSafeProjectPath(parsed.data.path);
+    const d = parsed.data;
+    if (d.nodeId) {
+      const node = nodeStore.getById(d.nodeId);
+      if (!node) return c.json({ error: `Node not found: ${d.nodeId}` }, 404);
+      const rel = assertSafeNodeRelPath(d.path);
+      // Verify the folder exists on the node before registering the project.
+      try {
+        const res = await nodeHub.enqueue(
+          node.id,
+          node.lastSeenAt,
+          { op: "list", path: rel, cwd: "", body: null },
+          15_000,
+        );
+        if (!res.ok) {
+          return c.json({ error: `Not a directory on node: ${rel || "/"}` }, 400);
+        }
+      } catch (err) {
+        if (err instanceof NodeOfflineError) {
+          return c.json({ error: "Node đang offline — connect node trước khi thêm project." }, 409);
+        }
+        if (err instanceof NodeTimeoutError) {
+          return c.json({ error: "Node không phản hồi (timeout)." }, 504);
+        }
+        throw err;
+      }
+      const project = repo.createProject({ path: rel, name: d.name, nodeId: d.nodeId });
+      return c.json({ project }, 201);
+    }
+    if (!d.path.trim()) return c.json({ error: "Path is required." }, 400);
+    const canonicalPath = assertSafeProjectPath(d.path);
     const project = repo.createProject({
       path: canonicalPath,
-      name: parsed.data.name,
+      name: d.name,
     });
     return c.json({ project }, 201);
   } catch (err) {
@@ -826,17 +855,24 @@ app.post("/api/sessions", async (c) => {
       if (!project) {
         return c.json({ error: `Project not found: ${d.projectId}` }, 404);
       }
-      if (!fs.existsSync(project.path) || !fs.statSync(project.path).isDirectory()) {
+      if (
+        !project.nodeId &&
+        (!fs.existsSync(project.path) || !fs.statSync(project.path).isDirectory())
+      ) {
         return c.json({ error: `Project directory does not exist: ${project.path}` }, 400);
       }
+      if (d.nodeId && project.nodeId && d.nodeId !== project.nodeId) {
+        return c.json({ error: "nodeId does not match the project's node." }, 400);
+      }
+      const effectiveNodeId = project.nodeId ?? d.nodeId ?? null;
 
       const session = repo.createSession({
         id,
         kind: "project",
         projectId: project.id,
-        workDir: d.nodeId ? ensureScratchDir(id) : project.path,
-        isScratch: Boolean(d.nodeId),
-        nodeId: d.nodeId ?? null,
+        workDir: effectiveNodeId ? ensureScratchDir(id) : project.path,
+        isScratch: Boolean(effectiveNodeId),
+        nodeId: effectiveNodeId,
         title: d.title ?? "New Project Chat",
         adapterId: d.adapterId,
         model: d.model ?? project.defaultModel ?? config.defaultModel,
@@ -955,6 +991,7 @@ app.patch("/api/sessions/:id", async (c) => {
     let nextProjectId = current.projectId;
     let nextWorkDir = current.workDir;
     let nextIsScratch = current.isScratch;
+    let nextNodeId = current.nodeId ?? null;
     const oldScratchDir = current.isScratch ? current.workDir : null;
 
     if (d.projectId !== undefined) {
@@ -975,6 +1012,7 @@ app.patch("/api/sessions/:id", async (c) => {
         }
         nextKind = "project";
         nextProjectId = project.id;
+        nextNodeId = project.nodeId ?? null;
         nextWorkDir = project.path;
         nextIsScratch = false;
       }
@@ -982,10 +1020,14 @@ app.patch("/api/sessions/:id", async (c) => {
       nextWorkDir = assertSafeProjectPath(d.workDir);
       nextKind = "conversation";
       nextProjectId = null;
+      nextNodeId = null;
       nextIsScratch = false;
     }
+    // Explicit nodeId wins; switching to "Conversation" keeps the current node
+    // so a remote chat stays on its machine.
+    if (d.nodeId !== undefined) nextNodeId = d.nodeId ?? null;
 
-    if (d.nodeId) {
+    if (nextNodeId) {
       nextWorkDir = ensureScratchDir(current.id);
       nextIsScratch = true;
     }
@@ -1001,7 +1043,7 @@ app.patch("/api/sessions/:id", async (c) => {
       projectId: nextProjectId,
       workDir: nextWorkDir,
       isScratch: nextIsScratch,
-      nodeId: d.nodeId,
+      nodeId: nextNodeId,
     });
 
     if (oldScratchDir && !nextIsScratch) {
@@ -1762,6 +1804,19 @@ function getRequestBaseUrl(c: Context): string {
   return `${proto}://${host}`;
 }
 
+/** Node project paths are relative to the node root; "" addresses the root. */
+function assertSafeNodeRelPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("/") || trimmed.includes("\\") || /^[A-Za-z]:/.test(trimmed)) {
+    throw new PathSecurityError("Node project path must be relative to the node root.");
+  }
+  const segs = trimmed.split("/").filter((seg) => seg.length > 0 && seg !== ".");
+  if (segs.includes("..")) {
+    throw new PathSecurityError("Node project path must stay inside the node root.");
+  }
+  return segs.join("/");
+}
+
 function buildNodeConnectInfo(
   node: RemoteNodeRecord,
   baseUrl: string,
@@ -1818,10 +1873,25 @@ app.post("/api/nodes", async (c) => {
   return c.json({ node: nodeStore.toSummary(node, false) });
 });
 
-app.delete("/api/nodes/:id", (c) => {
+app.delete("/api/nodes/:id", async (c) => {
   const id = c.req.param("id");
+  if (!nodeStore.getById(id)) return c.json({ error: "Node not found" }, 404);
+  // Node projects cascade-delete with the node; their sessions would block
+  // the FK (ON DELETE RESTRICT), so abort + remove them explicitly first.
+  const projectIds = repo
+    .listProjects()
+    .filter((proj) => proj.nodeId === id)
+    .map((proj) => proj.id);
+  const sessionIds = projectIds.flatMap((pid) => repo.listProjectSessionIds(pid));
+  await Promise.all(sessionIds.map((sid) => sessionManager.abortAndWait(sid, 3000)));
+  for (const pid of projectIds) {
+    repo.deleteProject(pid, { deleteSessions: true });
+  }
+  for (const sid of sessionIds) {
+    logStore.deleteSessionLogs(sid);
+  }
   nodeHub.drop(id);
-  if (!nodeStore.delete(id)) return c.json({ error: "Node not found" }, 404);
+  nodeStore.delete(id);
   return c.json({ ok: true });
 });
 

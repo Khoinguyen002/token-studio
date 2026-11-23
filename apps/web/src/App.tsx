@@ -879,18 +879,17 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string | null }) {
 
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
 
-      {!workspaceNodeId && (
-        <AddProjectModal
-          open={addProjectOpen}
-          onClose={() => setAddProjectOpen(false)}
-          onToast={showToast}
-          onConfirm={async (targetPath, name) => {
-            const project = await studio.addProject(targetPath, name);
-            await studio.createProjectChat(project.id, { model: defaultNewModel });
-            showToast(`Đã thêm project "${project.name}".`, "success");
-          }}
-        />
-      )}
+      <AddProjectModal
+        open={addProjectOpen}
+        nodeId={workspaceNodeId}
+        onClose={() => setAddProjectOpen(false)}
+        onToast={showToast}
+        onConfirm={async (targetPath, name) => {
+          const project = await studio.addProject(targetPath, name, workspaceNodeId);
+          await studio.createProjectChat(project.id, { model: defaultNewModel });
+          showToast(`Đã thêm project "${project.name}".`, "success");
+        }}
+      />
 
       <NodesModal
         open={nodesOpen}

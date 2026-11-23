@@ -199,7 +199,7 @@ export const api = {
 
   // Projects
   listProjects: () => requestJson<{ projects: ProjectRecord[] }>("/api/projects"),
-  createProject: (payload: { path: string; name?: string }) =>
+  createProject: (payload: { path: string; name?: string; nodeId?: string | null }) =>
     requestJson<{ project: ProjectRecord }>("/api/projects", {
       method: "POST",
       body: JSON.stringify(payload),

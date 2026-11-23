@@ -251,7 +251,7 @@ export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
   };
 
   const removeNode = async (node: RemoteNodeSummary) => {
-    if (!window.confirm(`Xoá node "${node.name}"? Máy đang connect sẽ mất quyền truy cập.`)) return;
+    if (!window.confirm(`Xoá node "${node.name}"? Project + chat của node này sẽ bị xoá; máy đang connect mất quyền truy cập.`)) return;
     try {
       await api.deleteNode(node.id);
       if (selectedIdRef.current === node.id) selectNode(null);

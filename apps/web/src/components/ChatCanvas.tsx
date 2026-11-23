@@ -1724,7 +1724,7 @@ const ChatComposer = memo(function ChatComposer({
     !isSubmitting &&
     !isCompacting;
 
-  const canSwitchProject = session.turnCount === 0 && !isRunning && !workspaceNodeId;
+  const canSwitchProject = session.turnCount === 0 && !isRunning;
 
   // Detect active `/command` trigger right before caret
   const slashTrigger = useMemo(() => {
@@ -3062,17 +3062,15 @@ export function ChatCanvas({
               <SquarePen className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               <span>New conversation</span>
             </Button>
-            {!workspaceNodeId && (
-              <Button
-                variant="secondary"
-                size="lg"
-                onClick={onOpenAddProject}
-                className="gap-2"
-              >
-                <FolderGit2 className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-400" />
-                <span>Add project</span>
-              </Button>
-            )}
+            <Button
+              variant="secondary"
+              size="lg"
+              onClick={onOpenAddProject}
+              className="gap-2"
+            >
+              <FolderGit2 className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-400" />
+              <span>Add project</span>
+            </Button>
           </div>
         </div>
       </main>
