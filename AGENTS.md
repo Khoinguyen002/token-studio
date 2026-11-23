@@ -5,17 +5,25 @@ Contract của repo. Codex đọc file này native (project scope). Áp dụng c
 
 ---
 
-## 0. Sự thật cốt lõi
+## 0. Sự thật cốt lõi & Kiến trúc Pure Hub
 
-- Prod chạy tại `/home/admin/token-studio`, service `token-studio` (systemd), `127.0.0.1:4310`, phía trước là nginx + Cloudflare Access (`agent.dounus.id.vn`).
-- Node `24.20.0`, pnpm `10.6.3` (pin trong `packageManager`).
+- **100% Pure Hub**: Token Studio là Control Plane / Hub (`127.0.0.1:4310`, service `token-studio`, phía trước là nginx + Cloudflare Access `agent.dounus.id.vn`). UI không còn workspace `VPS (server local)`, không expose host FS (`/api/fs/browse` & `/ws/workspace` trả `410`; mọi `/api/workspace/*`, `/ws/terminal`, `POST /api/projects`, `POST/PATCH /api/sessions` đều bắt buộc gắn `nodeId`).
+- **Mọi máy đều là remote node qua `ssh-fleet` (`sf`)**:
+  - Kể cả chính con VPS đang host Hub cũng kết nối như 1 node (`VPS-Khoinguyen`, `sf agent` chạy user service với `fs_root=/home/admin`), ngang hàng với Windows PC / Linux laptop / Mac qua `sf hub` (`127.0.0.1:8090` / `ssh.dounus.id.vn`).
+  - Hub chỉ dùng đĩa local tại `/var/lib/token-studio` (`studio.db`, `logs/logs.db`, `tasks/`, `attachments/`, `archives/`, và các scratch dir rỗng `conversations/<sessionId>` để spawn `codex` với `sandbox_mode="read-only"`).
+- **Cầu nối Agent ↔ Node** (hỗ trợ adapter `codex` trên node sessions): mỗi turn server dựng 2 HTTP MCP nội bộ (loopback) cho `codex`:
+  - `studio_node` (`/internal/node-mcp`): `node_list`, `node_tree`, `node_glob`, `node_grep`, `node_read`, `node_edit`, `node_write`, `node_mkdir`, `node_delete`, `node_exec` (đi qua `/tunnel/client-fs` & `/tunnel/client-exec`).
+  - `studio_tasks` (`/internal/mcp`): `run_background_command` (streaming qua `/tunnel/client-exec`, hỗ trợ `ExecFrameStdin`/`ExecFrameCancel` + `wakeOnPattern`), `manage_task`, `schedule` (timer/cron + auto-wakeup trên Hub).
+  - `tools/list` bơm đích danh tên node + OS/shell (`powershell.exe -NoProfile -NonInteractive -Command` trên Windows; `bash` trên Linux/macOS) vào schema mỗi turn.
+- **UI Workspace trên remote node**: File tree + Monaco editor (auto-refresh qua `workspaceRefreshNonce` khi `node_*` mutating tools / turn xong), Remote Git UI (`git-status`, `git-log`, `git-diff`, `GitGraph`), Remote Terminal (`/tunnel/client-shell`), Drawer Background Tasks & Schedules.
+- **Runtime**: Node `24.x` (VPS đang chạy `v24.22.3`), pnpm `10.6.3` (pin trong `packageManager`), Go `1.22.12` (`/home/admin/.local/go/bin/go`) cho `services/sf/` (hiện tại `v1.4.1`).
 - **Prod phải luôn chạy đúng một commit đã push trên `main`.** Không có ngoại lệ.
-- Không đưa code lên prod bằng rsync / scp / copy tay.
-- "Xong" = typecheck pass + build pass + verify sau restart + báo cáo sha/file/dirty.
+- Không đưa code lên prod bằng `rsync` / `scp` / copy tay.
+- "Xong" = typecheck pass + test pass (khi chạm server/nodes/sf) + build pass + verify sau restart + báo cáo sha/file/dirty.
 
 ---
 
-## 1. Trước khi sửa (bắt buộc)
+## 1. Trước khi sửa & Quy trình Git (bắt buộc)
 
 ```bash
 git fetch -q origin
@@ -36,22 +44,32 @@ Xử lý theo tình huống:
 
 Lý do: repo này từng bị 2 phiên agent ghi đè chéo lên cùng working tree, và từng deploy code chưa commit → mất code.
 
+**Quy ước Git bắt buộc:**
+- Commit message theo **Conventional Commits** (`feat(...):`, `fix(...):`, `chore(...):`, `docs(...):`).
+- Chỉ stage tường minh các file thuộc scope (`git add <path> [<path> ...]`). Cấm `git add -A` / `git commit -a`.
+- Chạy per-package typecheck + test liên quan trước khi commit & push lên `main`; không `push --force` hay `reset --hard`.
+
 ---
 
-## 2. Trường hợp A — m đang đứng trên VPS (agent chạy trực tiếp)
+## 2. Trường hợp A — Đứng trên VPS (agent chạy trực tiếp hoặc qua node VPS)
 
-Dấu hiệu: `/home/admin/token-studio/.git` tồn tại, `systemctl is-active token-studio` = `active`.
+Dấu hiệu: đang đứng tại `/home/admin/token-studio` (hoặc qua `sf` node `VPS-Khoinguyen` với `fs_root=/home/admin`), `systemctl is-active token-studio` = `active`.
 
 **Thứ tự bắt buộc:**
 
 1. **Sửa code** trong scope được giao.
-2. **Build libs + Typecheck** (chạy trước khi commit/push; `pnpm typecheck` ở root có lỗi TS6310 pre-existing, dùng per-package):
+2. **Build libs + Typecheck + Test** (chạy trước khi commit/push; `pnpm typecheck` ở root có lỗi TS6310 pre-existing, dùng per-package):
    ```bash
    pnpm run build:libs
    pnpm --filter @studio/protocol typecheck
    pnpm --filter @studio/adapters typecheck
    pnpm --filter @studio/server typecheck
    pnpm --filter @studio/web typecheck
+   # Nếu chạm server/nodes/tasks/db:
+   node --test apps/server/src/nodes/nodes.test.mjs
+   node --test apps/server/src/tasks/tasks.test.mjs
+   # Nếu chạm Go (services/sf/**):
+   pnpm test:sf
    ```
 3. **Commit + push** — chỉ stage file thuộc scope:
    ```bash
@@ -65,36 +83,45 @@ Dấu hiệu: `/home/admin/token-studio/.git` tồn tại, `systemctl is-active 
    Cả `pnpm build` và `pnpm --filter @studio/web build` đều chạy `prebuild` (`scripts/guard-prod-build.mjs`): trên VPS sẽ tự **chặn build (`exit 1`)** nếu working tree còn dirty hoặc `HEAD != origin/main` (chỉ vượt qua bằng `ALLOW_DIRTY_BUILD=1` khi khẩn cấp).
    Build fail → **dừng tại đây**. Không restart. Prod vẫn đang chạy bản cũ, đó là trạng thái an toàn.
 5. **Restart** (bắt buộc khi chạm server/packages/env/unit):
-   - Kiểm trước `activeSessions` để không giết turn đang chạy dở (kể cả project khác):
+   - Kiểm trước `activeSessions` để không giết turn đang chạy dở (kể cả session ở node khác):
      ```bash
      curl -fsS http://127.0.0.1:4310/api/health
      ```
-     **Lưu ý auth:** `/api/health` đi qua middleware auth của `/api/*` (cần `x-studio-token` hoặc Cloudflare Access). Khi prod đã cấu hình `authToken`, curl trần từ shell trả **401**. Agent không được đọc token/config → dùng fallback **read-only DB** (status turn được flush ngay mỗi `turn_status`, phản ánh live state):
+     **Lưu ý auth:** `/api/health` đi qua middleware auth của `/api/*` (`x-studio-token` hoặc Cloudflare Access). Khi prod đã cấu hình auth, curl trần từ shell trả **401**. Agent không được đọc token/config → dùng fallback **read-only DB** (status turn được flush ngay mỗi `turn_status`, phản ánh live state):
      ```bash
      node -e 'const{DatabaseSync}=require("node:sqlite");const db=new DatabaseSync("/var/lib/token-studio/studio.db",{readOnly:true});console.log(db.prepare("SELECT t.id,t.session_id,t.seq,t.status,s.title FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.status IN (?,?)").all("queued","running"));db.close();'
      ```
    - Khi `activeSessions` rỗng (hoặc được user xác nhận):
-     ```bash
-     sudo systemctl restart token-studio
-     ```
-     Deploy từ trong app: turn duy nhất đang chạy thường là **turn của chính agent deploy** — restart sẽ giết nó (`status='error'`). Phải nêu rõ và chờ user xác nhận. Quy trình: restart là **hành động cuối** của turn (agent chết ngay sau đó); user reload browser; **turn mới** chạy verify 3 lệnh ở bước 6 + `PRAGMA user_version` rồi báo cáo. Không dùng script detached.
+     - Nếu chạm `apps/server/**` / `packages/**` / `token-studio` env:
+       ```bash
+       sudo systemctl restart token-studio
+       ```
+       Deploy từ trong app: turn duy nhất đang chạy thường là **turn của chính agent deploy** — restart sẽ giết nó (`status='error'`). Phải nêu rõ và chờ user xác nhận. Quy trình: restart là **hành động cuối** của turn (agent chết ngay sau đó); user reload browser; **turn mới** chạy verify 3 lệnh ở bước 6 + `PRAGMA user_version` rồi báo cáo. Không dùng script detached.
+     - Nếu chạm `services/sf/**` (`sf` Go): build lại bằng `pnpm build:sf /home/admin/.config/ssh-fleet/hub-data/releases` (chỉ tăng `services/sf/VERSION` trước khi commit nếu release), cài binary mới ra `/home/admin/.local/bin/sf` (atomic `install -m 0755`), rồi `systemctl --user restart ssh-fleet-hub ssh-fleet-agent` (lưu ý: sẽ ngắt các tunnel đang nối — nếu đang chạy qua node VPS phải cảnh báo và chờ xác nhận). Các node từ xa tự cập nhật qua nút Update trong UI (`/dl/*`).
    Vì sao phải restart: node giữ module cũ trong RAM, `apps/server/dist` mới chỉ có trên đĩa; migration DB + `recoverInterruptedTurns()` chỉ chạy lúc boot.
-   Downtime ~15–16s; turn đang chạy bị đánh `status='error'`.
+   Downtime `token-studio` ~15–16s; turn đang chạy bị đánh `status='error'`.
 6. **Verify** — 3 lệnh này, dán output vào báo cáo:
    ```bash
    systemctl is-active token-studio
    curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:4310/     # phải là 200
    journalctl -u token-studio -n 15 --no-pager | tail -5               # phải thấy "Server listening"
    ```
-7. **Báo cáo**: commit sha, file đã sửa, kết quả verify, phần còn dirty ngoài scope.
+   Nếu có restart `ssh-fleet-*`, kiểm thêm:
+   ```bash
+   systemctl --user is-active ssh-fleet-hub ssh-fleet-agent
+   curl -fsS http://127.0.0.1:8090/health
+   /home/admin/.local/bin/sf --version
+   ```
+7. **Báo cáo**: commit sha, file đã sửa, kết quả test/verify, phần còn dirty ngoài scope.
 
 ### Sửa ở đâu thì cần gì
 
 | Thay đổi | Build | Restart |
 |---|---|---|
 | `apps/web/**` (UI thuần) | `pnpm --filter @studio/web build` | ❌ — node serve `apps/web/dist` read-from-disk mỗi request, chỉ cần user reload browser. **Nhưng FE mới live ngay trên prod** |
-| `apps/server/**`, `packages/**` | `pnpm build` | ✅ |
-| `apps/server/src/db/database.ts` (migration) | `pnpm build` | ✅ — migration chạy lúc boot |
+| `apps/server/**`, `packages/**` | `pnpm build` | ✅ `sudo systemctl restart token-studio` |
+| `apps/server/src/db/database.ts` (migration) | `pnpm build` | ✅ — migration chạy lúc boot (`VACUUM INTO` backup trước nếu migrate dữ liệu lớn; có sẵn helper `migrateLocalWorkspaceToNode` / `SF_MIGRATE_LOCAL_TO_NODE_ID`) |
+| `services/sf/**` (Go hub/agent) | `pnpm test:sf && pnpm build:sf /home/admin/.config/ssh-fleet/hub-data/releases` | ✅ atomic copy `/home/admin/.local/bin/sf` + `systemctl --user restart ssh-fleet-hub ssh-fleet-agent` |
 | `.env` / unit file / nginx | — | ✅ — và phải nêu rõ đây là cấu hình prod |
 
 Nếu chỉ đổi web: bỏ bước 5, nhưng vẫn phải verify (`curl` 200 + xác nhận `index.html` trỏ tới bundle mới).
@@ -108,7 +135,7 @@ Nếu chỉ đổi web: bỏ bước 5, nhưng vẫn phải verify (`curl` 200 +
    git clone https://github.com/Khoinguyen002/token-studio.git && cd token-studio
    pnpm install --frozen-lockfile
    ```
-2. Dev local: `pnpm dev` (build libs + server + vite).
+2. Dev local: `pnpm dev` (build libs + server + vite). Chạy `pnpm run build:libs` + typecheck/test trước khi push.
 3. Deploy: **push trước, rồi để VPS pull**.
    - Nếu chỉ sửa `apps/web/**` (UI thuần):
      ```bash
@@ -118,7 +145,9 @@ Nếu chỉ đổi web: bỏ bước 5, nhưng vẫn phải verify (`curl` 200 +
        && pnpm install --frozen-lockfile \
        && pnpm --filter @studio/web build'
      ```
-   - Nếu sửa `apps/server/**` hoặc `packages/**` (kiểm active turns trước khi restart — `/api/health` cần auth nên dùng fallback DB read-only ở bước 5 mục 2; còn turn đang chạy thì **dừng, hỏi user**):
+   - Nếu sửa `apps/server/**` hoặc `packages/**`:
+     1) Kiểm active turns trước bằng DB read-only query (`turns WHERE status IN ('queued','running')` — xem mục 2 bước 5); còn turn đang chạy thì **dừng, hỏi user**.
+     2) Pull, build, restart và chạy verify 3 lệnh:
      ```bash
      ssh vps 'cd /home/admin/token-studio \
        && git fetch -q origin \
@@ -126,7 +155,22 @@ Nếu chỉ đổi web: bỏ bước 5, nhưng vẫn phải verify (`curl` 200 +
        && pnpm install --frozen-lockfile \
        && pnpm build \
        && sudo systemctl restart token-studio \
-       && systemctl is-active token-studio'
+       && systemctl is-active token-studio \
+       && curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:4310/ \
+       && journalctl -u token-studio -n 15 --no-pager | tail -5'
+     ```
+   - Nếu sửa `services/sf/**` (Go):
+     ```bash
+     ssh vps 'cd /home/admin/token-studio \
+       && git fetch -q origin \
+       && git merge --ff-only origin/main \
+       && pnpm test:sf \
+       && pnpm build:sf /home/admin/.config/ssh-fleet/hub-data/releases \
+       && install -m 0755 /home/admin/.config/ssh-fleet/hub-data/releases/sf /home/admin/.local/bin/sf \
+       && systemctl --user restart ssh-fleet-hub ssh-fleet-agent \
+       && systemctl --user is-active ssh-fleet-hub ssh-fleet-agent \
+       && curl -fsS http://127.0.0.1:8090/health \
+       && /home/admin/.local/bin/sf --version'
      ```
    `--ff-only` chặn trường hợp VPS có commit lạ mà m không biết. Fail → **dừng, báo**, không `reset --hard`.
    `--frozen-lockfile` chặn lockfile drift giữa máy m và VPS.
@@ -141,24 +185,29 @@ Nếu chỉ đổi web: bỏ bước 5, nhưng vẫn phải verify (`curl` 200 +
 - `git add -A`, `git commit -a`, `git push --force`, `git reset --hard`, `git clean -fd` khi chưa được yêu cầu rõ ràng.
 - Stage/commit hunk của người khác.
 - Tự build/restart/deploy/commit/push khi chưa được yêu cầu.
-- Đọc/in `config.json`, `runtime.token`, `.env`, `/proc/*/environ`.
+- Đọc/in `config.json`, `runtime.token`, `.env`, `/etc/token-studio/env`, `~/.config/ssh-fleet/*`, `~/.config/systemd/user/ssh-fleet-hub.service`, `/proc/*/environ`.
+- Mở lại local host FS browser (`/api/fs/browse`), local workspace fallback, hoặc local host PTY trên Hub server (vi phạm ranh giới Pure Hub).
 
 ---
 
-## 5. Đường dẫn vận hành
+## 5. Đường dẫn vận hành & Services
 
-| Thứ | Đường dẫn |
+| Thứ | Đường dẫn / Unit |
 |---|---|
-| DB | `/var/lib/token-studio/studio.db` (sqlite, version ở `PRAGMA user_version`) |
-| Logs DB | `/var/lib/token-studio/logs/logs.db` |
-| Config | `/var/lib/token-studio/config.json` ← chứa API key, **không đọc/in** |
+| DB | `/var/lib/token-studio/studio.db` (sqlite, version ở `PRAGMA user_version`, hiện tại `14`) |
+| Logs DB | `/var/lib/token-studio/logs/logs.db` (+ `.json.gz` blobs trong `logs/`) |
+| Background task logs | `/var/lib/token-studio/tasks/<sessionId>/<taskId>.log` |
+| Codex scratch dirs | `/var/lib/token-studio/conversations/<sessionId>` (thư mục rỗng để spawn `codex`) |
+| Config & Env | `/var/lib/token-studio/config.json`, `/etc/token-studio/env` ← chứa secret/token, **không đọc/in** |
 | Codex home | `/var/lib/token-studio/codex-home` |
 | Web build | `apps/web/dist` (node serve trực tiếp, không cần root riêng trong nginx) |
-| Service | `token-studio` — kiểm bằng `systemctl cat token-studio` |
-| ssh-fleet (`sf`) | `services/sf/` (Go daemon + CLI); test bằng `pnpm test:sf`, build release `/dl/*` bằng `pnpm build:sf` → `services/sf/dist/` |
-| `sf hub` releases | `SF_RELEASES_DIR` (hoặc `<DataDir>/releases`): chứa `sf-*`, `SHA256SUMS.txt`, `VERSION` phục vụ qua `/dl/*` (bearer token + CF Service Token, không dùng URL public) |
+| Token Studio service | `token-studio.service` (system unit, `127.0.0.1:4310`) — kiểm bằng `systemctl cat token-studio` |
+| `sf` Go source & binary | `services/sf/` · binary VPS: `/home/admin/.local/bin/sf` |
+| `sf` systemd services | User units dưới `admin`: `ssh-fleet-hub.service` (`127.0.0.1:8090`), `ssh-fleet-agent.service` (`VPS-Khoinguyen`, `fs_root=/home/admin`) |
+| `sf hub` releases | `/home/admin/.config/ssh-fleet/hub-data/releases` (hoặc `SF_RELEASES_DIR`): chứa `sf-*`, `SHA256SUMS.txt`, `VERSION` phục vụ qua `/dl/*` (bearer token + CF Service Token, không dùng URL public) |
 
-Migration DB tự chạy lúc boot (`openDb`), idempotent, tăng `user_version`. Không chạy migration tay.
+Migration schema DB tự chạy lúc boot (`openStudioDatabase`), idempotent, tăng `user_version`. Không chạy migration schema tay.
+Bộ test chính: `node --test apps/server/src/nodes/nodes.test.mjs`, `node --test apps/server/src/tasks/tasks.test.mjs` (test real `codex` cần binary `codex`), `pnpm test:sf`.
 
 ---
 
@@ -170,13 +219,17 @@ Migration DB tự chạy lúc boot (`openDb`), idempotent, tăng `user_version`.
 4. Tưởng build web phải restart server. Không cần, nhưng nhớ FE mới **live ngay**.
 5. `pnpm typecheck` ở root báo TS6310 (pre-existing) — dùng typecheck per-package.
 6. `packages/protocol` sửa type mà quên build → `apps/server/dist` vẫn dùng **d.ts + zod cũ** trong `packages/protocol/dist`; zod sẽ strip field mới và lỗi xảy ra **âm thầm** (API trả 200 nhưng field không lưu).
-7. Sửa Go code ở `services/sf/` nhưng quên chạy `pnpm build:sf` / build lại binary và restart service `sf hub` riêng (khác với `token-studio`, `pnpm build` ở root chỉ build JS/TS).
+7. Sửa Go code ở `services/sf/` nhưng quên `pnpm build:sf <releases_dir>`, quên cài `/home/admin/.local/bin/sf`, hoặc quên `systemctl --user restart ssh-fleet-hub ssh-fleet-agent` (`pnpm build` ở root chỉ build JS/TS).
+8. Reused `tool_call_id` (`item_0`, `proxy-...:ws:...`) giữa các turn hoặc gọi `recordToolCall` 2 lần (`web_search_start` rồi `web_search_done`) → phải luôn scope theo `turn_id` và dedup theo `(turn_id, tool_call_id)` trong `LogStore`.
+9. `codex exec resume` giữ nguyên `developer_instructions` từ Turn #1 → thông tin động của node (tên máy + OS/shell `powershell.exe` hay `bash`) phải đưa vào schema `tools/list` (lấy mới mỗi turn) chứ không chỉ đặt trong system prompt.
+10. Windows `sf agent` chạy `powershell.exe -NoProfile -NonInteractive -Command` (UTF-8 bật từ `sf v1.4.1`), không phải `cmd.exe`/`bash` — mọi caller dùng `sf.exec` đa nền tảng (như remote Git UI) phải quote arg theo OS (`shellQuote`) và strip `\r`.
 
 ---
 
 ## 7. Sudo / quyền
 
-Hiện tại `admin` chỉ được NOPASSWD đúng 2 lệnh:
+- `ssh-fleet-hub.service` và `ssh-fleet-agent.service` là systemd **`--user` units** chạy dưới user `admin` — quản lý bằng `systemctl --user ...`, **không cần `sudo`**.
+- Với system unit `token-studio.service`, hiện tại `admin` chỉ được NOPASSWD đúng 2 lệnh:
 
 ```
 (root) NOPASSWD: /usr/bin/systemctl restart token-studio
