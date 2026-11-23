@@ -6,6 +6,8 @@
   "packageManager": "pnpm@10.6.3",
   "scripts": {
     "build:libs": "tsc -b packages/protocol packages/adapters apps/server",
+    "build:sf": "bash scripts/build-sf.sh",
+    "test:sf": "cd services/sf && go test -race -count=1 ./... && go vet ./...",
     "prebuild": "node scripts/guard-prod-build.mjs",
     "build": "pnpm run build:libs && pnpm --filter @studio/web build",
     "typecheck": "tsc -b --noEmit packages/protocol packages/adapters apps/server && pnpm --filter @studio/web typecheck",
