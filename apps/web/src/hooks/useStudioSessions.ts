@@ -16,7 +16,7 @@ import {
   type StoredTurn,
   type StudioEvent,
 } from "@studio/protocol";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { NotifyFn } from "../components/ToastViewport";
 import { api, buildWsUrl } from "../lib/api";
 import { reportClientLog, setClientTelemetryContext } from "../lib/telemetry";
@@ -196,11 +196,15 @@ function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTurn {
   }
 }
 
-export function useStudioSessions(onToast: NotifyFn) {
+export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | null = null) {
+  // Each workspace (VPS or a remote node) remembers its own last active session.
+  const storageKey = workspaceNodeId
+    ? `${ACTIVE_SESSION_STORAGE_KEY}:node:${workspaceNodeId}`
+    : ACTIVE_SESSION_STORAGE_KEY;
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
-  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [allSessions, setAllSessions] = useState<SessionSummary[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(() =>
-    sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY),
+    sessionStorage.getItem(storageKey),
   );
   const [activeSession, setActiveSession] = useState<SessionDetail | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
@@ -248,6 +252,17 @@ export function useStudioSessions(onToast: NotifyFn) {
   activeSessionRef.current = activeSession;
   projectsRef.current = projects;
   pendingFilesRef.current = pendingFilesBySession;
+
+  // Workspace scoping: VPS shows local sessions; a node route shows only that
+  // node's sessions. The raw list stays intact so WS events belonging to other
+  // workspaces never leak into this view.
+  const sessions = useMemo(
+    () =>
+      allSessions.filter((s) =>
+        workspaceNodeId ? s.nodeId === workspaceNodeId : !s.nodeId,
+      ),
+    [allSessions, workspaceNodeId],
+  );
 
   // Revoke any remaining blob preview URLs on unmount
   useEffect(() => {
@@ -310,15 +325,20 @@ export function useStudioSessions(onToast: NotifyFn) {
       api.health(),
     ]);
     setProjects(projRes.projects);
-    setSessions(sessRes.sessions);
+    setAllSessions(sessRes.sessions);
     setConcurrency(healthRes.concurrency);
     const nextRunning: Record<string, ActiveSessionRuntimeSummary> = {};
     for (const active of healthRes.activeSessions) {
       nextRunning[active.sessionId] = active;
     }
     setRunningMap(nextRunning);
-    return { projects: projRes.projects, sessions: sessRes.sessions };
-  }, []);
+    return {
+      projects: projRes.projects,
+      sessions: sessRes.sessions.filter((s) =>
+        workspaceNodeId ? s.nodeId === workspaceNodeId : !s.nodeId,
+      ),
+    };
+  }, [workspaceNodeId]);
 
   const loadSessionDetail = useCallback(
     async (sessionId: string) => {
@@ -457,7 +477,7 @@ export function useStudioSessions(onToast: NotifyFn) {
       setLoadingOlderTurns(false);
       setActiveSessionId(sessionId);
       if (sessionId) {
-        sessionStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, sessionId);
+        sessionStorage.setItem(storageKey, sessionId);
         setUnreadMap((prev) => {
           if (!prev[sessionId]) return prev;
           const next = { ...prev };
@@ -466,11 +486,11 @@ export function useStudioSessions(onToast: NotifyFn) {
         });
         void loadSessionDetail(sessionId);
       } else {
-        sessionStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY);
+        sessionStorage.removeItem(storageKey);
         setActiveSession(null);
       }
     },
-    [loadSessionDetail],
+    [loadSessionDetail, storageKey],
   );
 
   useEffect(() => {
@@ -486,7 +506,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     void refreshLists()
       .then(async ({ sessions: loaded }) => {
         if (!active) return;
-        const stored = sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+        const stored = sessionStorage.getItem(storageKey);
         const target =
           (stored && loaded.some((s) => s.id === stored) ? stored : loaded[0]?.id) ?? null;
         if (target) {
@@ -503,7 +523,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     return () => {
       active = false;
     };
-  }, [refreshLists, loadSessionDetail, onToast]);
+  }, [refreshLists, loadSessionDetail, onToast, storageKey]);
 
   // Multiplexed Agent WebSocket with auto-reconnect + zero-loss hydration
   useEffect(() => {
@@ -593,7 +613,7 @@ export function useStudioSessions(onToast: NotifyFn) {
         }
 
         if (event.type === "session_updated") {
-          setSessions((prev) =>
+          setAllSessions((prev) =>
             prev.map((s) =>
               s.id === event.sessionId
                 ? {
@@ -635,7 +655,7 @@ export function useStudioSessions(onToast: NotifyFn) {
               return b.startedAt - a.startedAt;
             });
             const runningCount = next.filter((t) => t.status === "running").length;
-            setSessions((ss) =>
+            setAllSessions((ss) =>
               ss.map((s) => (s.id === sid ? { ...s, runningTaskCount: runningCount } : s)),
             );
             setActiveSession((act) =>
@@ -658,7 +678,7 @@ export function useStudioSessions(onToast: NotifyFn) {
               return b.createdAt - a.createdAt;
             });
             const activeCount = next.filter((j) => j.status === "active").length;
-            setSessions((ss) =>
+            setAllSessions((ss) =>
               ss.map((s) => (s.id === sid ? { ...s, activeScheduleCount: activeCount } : s)),
             );
             setActiveSession((act) =>
@@ -678,7 +698,7 @@ export function useStudioSessions(onToast: NotifyFn) {
         }
 
         if (event.type === "turns_reverted") {
-          setSessions((prev) =>
+          setAllSessions((prev) =>
             prev.map((s) =>
               s.id === event.sessionId
                 ? { ...s, turnCount: event.turnCount, updatedAt: event.updatedAt }
@@ -721,7 +741,7 @@ export function useStudioSessions(onToast: NotifyFn) {
           if (!event.trigger || event.trigger === "user") {
             setWakeupPausedBySession((prev) => (prev[sid] ? { ...prev, [sid]: null } : prev));
           }
-          setSessions((prev) => {
+          setAllSessions((prev) => {
             const match = prev.find((s) => s.id === sid);
             if (match) {
               setRunningMap((rm) => ({
@@ -754,7 +774,7 @@ export function useStudioSessions(onToast: NotifyFn) {
           setRunningMap((rm) =>
             rm[sid] ? { ...rm, [sid]: { ...rm[sid], status: event.status } } : rm,
           );
-          setSessions((prev) =>
+          setAllSessions((prev) =>
             prev.map((s) => (s.id === sid ? { ...s, activeStatus: event.status } : s)),
           );
         } else if (event.type === "turn_done") {
@@ -764,7 +784,7 @@ export function useStudioSessions(onToast: NotifyFn) {
             delete next[sid];
             return next;
           });
-          setSessions((prev) =>
+          setAllSessions((prev) =>
             prev.map((s) =>
               s.id === sid
                 ? {
@@ -943,9 +963,11 @@ export function useStudioSessions(onToast: NotifyFn) {
       permissionMode?: PermissionMode;
     }): SessionDetail => {
       const currentActive = activeSessionRef.current;
-      const project = opts.projectId
-        ? projectsRef.current.find((p) => p.id === opts.projectId)
-        : undefined;
+      // Remote workspaces have no VPS projects — chats are always conversations.
+      const project =
+        !workspaceNodeId && opts.projectId
+          ? projectsRef.current.find((p) => p.id === opts.projectId)
+          : undefined;
       const now = Date.now();
       return {
         id: DRAFT_SESSION_ID,
@@ -955,6 +977,7 @@ export function useStudioSessions(onToast: NotifyFn) {
         workDir: project ? project.path : "",
         workDirExists: project ? project.exists : true,
         isScratch: !project,
+        nodeId: workspaceNodeId,
         title: opts.title ?? (project ? "New Project Chat" : "New Conversation"),
         adapterId: opts.adapterId ?? currentActive?.adapterId ?? "codex",
         model: opts.model ?? currentActive?.model ?? "glm-5.3",
@@ -968,7 +991,7 @@ export function useStudioSessions(onToast: NotifyFn) {
         turns: [],
       };
     },
-    [],
+    [workspaceNodeId],
   );
 
   const createConversation = useCallback(
@@ -1059,7 +1082,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     const { project } = await api.updateProject(projectId, { name });
     setProjects((prev) => prev.map((p) => (p.id === projectId ? project : p)));
     // Session summaries embed projectName (origin badge) — keep them in sync.
-    setSessions((prev) =>
+    setAllSessions((prev) =>
       prev.map((s) => (s.projectId === projectId ? { ...s, projectName: project.name } : s)),
     );
     setActiveSession((prev) =>
@@ -1080,7 +1103,6 @@ export function useStudioSessions(onToast: NotifyFn) {
         permissionMode?: PermissionMode;
         workDir?: string;
         projectId?: string | null;
-        nodeId?: string | null;
       },
     ) => {
       if (sessionId === DRAFT_SESSION_ID) {
@@ -1127,7 +1149,7 @@ export function useStudioSessions(onToast: NotifyFn) {
       }
 
       const { session } = await api.updateSession(sessionId, patch);
-      setSessions((prev) => prev.map((s) => (s.id === sessionId ? session : s)));
+      setAllSessions((prev) => prev.map((s) => (s.id === sessionId ? session : s)));
       setActiveSession((prev) =>
         prev && prev.id === sessionId ? { ...prev, ...session } : prev,
       );
@@ -1204,7 +1226,7 @@ export function useStudioSessions(onToast: NotifyFn) {
   const deleteSession = useCallback(
     async (sessionId: string) => {
       await api.deleteSession(sessionId);
-      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      setAllSessions((prev) => prev.filter((s) => s.id !== sessionId));
       if (activityRef.current[sessionId] !== undefined) {
         const next = { ...activityRef.current };
         delete next[sessionId];
@@ -1322,6 +1344,7 @@ export function useStudioSessions(onToast: NotifyFn) {
           const { session } = await api.createSession({
             kind: draftMeta?.kind ?? "conversation",
             projectId: draftMeta?.projectId ?? undefined,
+            nodeId: draftMeta?.nodeId ?? undefined,
             title: customTitle,
             adapterId: opts.adapterId,
             model: opts.model,
@@ -1330,7 +1353,7 @@ export function useStudioSessions(onToast: NotifyFn) {
           createdSession = session;
           targetSessionId = session.id;
 
-          setSessions((prev) => [session, ...prev]);
+          setAllSessions((prev) => [session, ...prev]);
           if (session.projectId) {
             setProjects((prev) =>
               prev.map((p) =>
@@ -1450,7 +1473,7 @@ export function useStudioSessions(onToast: NotifyFn) {
       try {
         const result = await api.compactSession(sessionId, model);
         setActiveSession((prev) => (prev?.id === sessionId ? result.session : prev));
-        setSessions((prev) =>
+        setAllSessions((prev) =>
           prev.map((s) =>
             s.id === sessionId
               ? {
@@ -1547,7 +1570,7 @@ export function useStudioSessions(onToast: NotifyFn) {
       try {
         const res = await api.revertSession(sessionId, turnId);
         setActiveSession((prev) => (prev?.id === sessionId ? res.session : prev));
-        setSessions((prev) =>
+        setAllSessions((prev) =>
           prev.map((s) =>
             s.id === sessionId
               ? {
@@ -1617,7 +1640,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     setWakeupPausedBySession((prev) => ({ ...prev, [sessionId]: res.wakeupPaused }));
     const runningCount = res.tasks.filter((t) => t.status === "running").length;
     const activeCount = res.schedules.filter((j) => j.status === "active").length;
-    setSessions((ss) =>
+    setAllSessions((ss) =>
       ss.map((s) =>
         s.id === sessionId
           ? { ...s, runningTaskCount: runningCount, activeScheduleCount: activeCount }
@@ -1638,7 +1661,7 @@ export function useStudioSessions(onToast: NotifyFn) {
           return b.startedAt - a.startedAt;
         });
         const runningCount = next.filter((t) => t.status === "running").length;
-        setSessions((ss) =>
+        setAllSessions((ss) =>
           ss.map((s) => (s.id === sessionId ? { ...s, runningTaskCount: runningCount } : s)),
         );
         setActiveSession((act) =>
@@ -1665,7 +1688,7 @@ export function useStudioSessions(onToast: NotifyFn) {
         return b.createdAt - a.createdAt;
       });
       const activeCount = next.filter((j) => j.status === "active").length;
-      setSessions((ss) =>
+      setAllSessions((ss) =>
         ss.map((s) => (s.id === sessionId ? { ...s, activeScheduleCount: activeCount } : s)),
       );
       setActiveSession((act) =>

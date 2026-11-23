@@ -249,6 +249,7 @@ export const api = {
     adapterId?: AdapterId;
     model?: string;
     permissionMode?: PermissionMode;
+    nodeId?: string | null;
   }) =>
     requestJson<{ session: SessionSummary }>("/api/sessions", {
       method: "POST",
@@ -281,7 +282,6 @@ export const api = {
       permissionMode?: PermissionMode;
       workDir?: string;
       projectId?: string | null;
-      nodeId?: string | null;
     },
   ) =>
     requestJson<{ session: SessionSummary }>(`/api/sessions/${encodeURIComponent(id)}`, {

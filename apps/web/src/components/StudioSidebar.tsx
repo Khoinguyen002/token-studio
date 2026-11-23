@@ -1,6 +1,7 @@
 import type {
   ActiveSessionRuntimeSummary,
   ProjectRecord,
+  RemoteNodeSummary,
   SessionSummary,
 } from "@studio/protocol";
 import {
@@ -19,6 +20,7 @@ import {
   PinOff,
   Plus,
   ScrollText,
+  Server,
   Settings,
   Square,
   SquarePen,
@@ -66,6 +68,9 @@ interface StudioSidebarProps {
   onOpenSettings: () => void;
   onOpenNodes: () => void;
   onOpenLogs: () => void;
+  workspaceNodeId: string | null;
+  nodes: RemoteNodeSummary[];
+  onSelectWorkspace: (nodeId: string | null) => void;
   onToast?: NotifyFn;
 }
 
@@ -221,6 +226,9 @@ export function StudioSidebar({
   onOpenSettings,
   onOpenNodes,
   onOpenLogs,
+  workspaceNodeId,
+  nodes,
+  onSelectWorkspace,
   onToast,
 }: StudioSidebarProps) {
   const [recentOpen, setRecentOpen] = useState(true);
@@ -232,6 +240,30 @@ export function StudioSidebar({
   const [openMenu, setOpenMenu] = useState<SidebarMenuState | null>(null);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
+  const workspaceMenuRef = useRef<HTMLDivElement | null>(null);
+  const workspaceNode = nodes.find((n) => n.id === workspaceNodeId) ?? null;
+  const workspaceLabel = workspaceNodeId ? (workspaceNode?.name ?? "Remote node") : "VPS";
+
+  // Close the workspace menu on outside click / Escape.
+  useEffect(() => {
+    if (!workspaceMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && workspaceMenuRef.current && !workspaceMenuRef.current.contains(target)) {
+        setWorkspaceMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setWorkspaceMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [workspaceMenuOpen]);
 
   const handleCreateConversation = async () => {
     onCloseMobile?.();
@@ -671,6 +703,20 @@ export function StudioSidebar({
 
         <Button
           size="icon-md"
+          tabIndex={collapsed ? 0 : -1}
+          onClick={onToggleCollapsed}
+          title={`Workspace: ${workspaceLabel}`}
+          aria-label={`Workspace: ${workspaceLabel}`}
+        >
+          {workspaceNodeId ? (
+            <Laptop className="w-4 h-4 text-emerald-300" />
+          ) : (
+            <Server className="w-4 h-4 text-amber-300" />
+          )}
+        </Button>
+
+        <Button
+          size="icon-md"
           variant="secondary"
           tabIndex={collapsed ? 0 : -1}
           onClick={() => void handleCreateConversation()}
@@ -680,15 +726,17 @@ export function StudioSidebar({
           <SquarePen className="w-4 h-4" />
         </Button>
 
-        <Button
-          size="icon-md"
-          tabIndex={collapsed ? 0 : -1}
-          onClick={handleOpenAddProject}
-          title="Add Project"
-          aria-label="Add Project"
-        >
-          <FolderPlus className="w-4 h-4" />
-        </Button>
+        {!workspaceNodeId && (
+          <Button
+            size="icon-md"
+            tabIndex={collapsed ? 0 : -1}
+            onClick={handleOpenAddProject}
+            title="Add Project"
+            aria-label="Add Project"
+          >
+            <FolderPlus className="w-4 h-4" />
+          </Button>
+        )}
 
         {runningSessions.length > 0 && (
           <Button
@@ -791,6 +839,119 @@ export function StudioSidebar({
             <PanelLeftClose className="w-4 h-4" />
           </Button>
         </div>
+      </div>
+
+      {/* Workspace switcher — VPS (default) or a remote node route */}
+      <div ref={workspaceMenuRef} className="relative px-2.5 md:px-3 pb-2 shrink-0">
+        <Button
+          align="between"
+          variant="secondary"
+          size="md"
+          fullWidth
+          onClick={() => setWorkspaceMenuOpen((v) => !v)}
+          aria-haspopup="menu"
+          aria-expanded={workspaceMenuOpen}
+          title={workspaceNodeId ? `Remote node: ${workspaceLabel}` : "VPS (server local)"}
+          className={cn("gap-2", workspaceMenuOpen && "bg-white/[0.09]")}
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            {workspaceNodeId ? (
+              <Laptop className="w-4 h-4 text-emerald-300 shrink-0" />
+            ) : (
+              <Server className="w-4 h-4 text-amber-300 shrink-0" />
+            )}
+            <span className="truncate font-medium text-zinc-100">{workspaceLabel}</span>
+            {workspaceNodeId && workspaceNode && !workspaceNode.online && (
+              <span className="text-[10px] text-rose-300 shrink-0">offline</span>
+            )}
+          </span>
+          <ChevronDown
+            className={cn(
+              "w-3.5 h-3.5 text-zinc-500 shrink-0 transition-transform duration-150",
+              workspaceMenuOpen && "rotate-180",
+            )}
+          />
+        </Button>
+
+        {workspaceMenuOpen && (
+          <div className="agy-pop-in absolute left-2.5 right-2.5 md:left-3 md:right-3 top-full mt-1 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-50 space-y-px">
+            <Button
+              align="start"
+              variant="bare"
+              size="auto"
+              fullWidth
+              onClick={() => {
+                setWorkspaceMenuOpen(false);
+                onSelectWorkspace(null);
+              }}
+              className={cn(
+                "px-2.5 py-2 text-left gap-2.5",
+                !workspaceNodeId
+                  ? "bg-white/[0.08] text-zinc-100"
+                  : "text-zinc-300 hover:bg-white/[0.05]",
+              )}
+            >
+              <Server className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              <span className="flex-1 min-w-0">
+                <span className="block text-xs font-medium truncate">VPS (server local)</span>
+              </span>
+              {!workspaceNodeId && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+            </Button>
+            {nodes.map((n) => (
+              <Button
+                key={n.id}
+                align="start"
+                variant="bare"
+                size="auto"
+                fullWidth
+                onClick={() => {
+                  setWorkspaceMenuOpen(false);
+                  onSelectWorkspace(n.id);
+                }}
+                className={cn(
+                  "px-2.5 py-2 text-left gap-2.5",
+                  workspaceNodeId === n.id
+                    ? "bg-white/[0.08] text-zinc-100"
+                    : "text-zinc-300 hover:bg-white/[0.05]",
+                )}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 mt-1 ${n.online ? "bg-emerald-400" : "bg-zinc-600"}`}
+                />
+                <span className="flex-1 min-w-0">
+                  <span className="block text-xs font-medium truncate">{n.name}</span>
+                  <span className="block text-[10.5px] text-zinc-500 truncate">
+                    {n.hostname || "chưa connect"}{n.platform ? ` · ${n.platform}` : ""}
+                  </span>
+                </span>
+                {workspaceNodeId === n.id && (
+                  <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                )}
+              </Button>
+            ))}
+            {nodes.length === 0 && (
+              <p className="px-2.5 py-2 text-[11px] text-zinc-500 leading-relaxed">
+                Chưa có node. Mở Remote Nodes để tạo + lấy lệnh connect.
+              </p>
+            )}
+            <div className="mt-1 pt-1 border-t border-white/[0.07]">
+              <Button
+                align="start"
+                variant="ghost"
+                size="sm"
+                fullWidth
+                onClick={() => {
+                  setWorkspaceMenuOpen(false);
+                  handleOpenNodes();
+                }}
+                className="gap-2"
+              >
+                <Laptop className="w-3.5 h-3.5" />
+                <span>Manage nodes...</span>
+              </Button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Primary Action */}
@@ -908,7 +1069,8 @@ export function StudioSidebar({
           )}
         </section>
 
-        {/* Projects */}
+        {/* Projects — VPS workspace only (projects live on VPS disk) */}
+        {!workspaceNodeId && (
         <section className="space-y-1">
           <div className="px-1.5 min-h-8 md:min-h-0 flex items-center justify-between">
             <span className="text-[11px] font-medium text-zinc-500">
@@ -1120,6 +1282,7 @@ export function StudioSidebar({
             </div>
           )}
         </section>
+        )}
           </>
         )}
       </div>

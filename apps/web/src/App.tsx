@@ -2,10 +2,12 @@ import {
   isNightDiscountActive,
   type AdapterStatus,
   type SessionContextStats,
+  type RemoteNodeSummary,
   type SlashCommandItem,
   type TokenPlanModel,
 } from "@studio/protocol";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Navigate, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import { AddProjectModal } from "./components/AddProjectModal";
 import { AuxiliaryDrawer, type DrawerTab } from "./components/AuxiliaryDrawer";
 import { ChatCanvas } from "./components/ChatCanvas";
@@ -201,10 +203,24 @@ export function App() {
     );
   }
 
-  return <StudioApp />;
+  return (
+    <Routes>
+      <Route path="/" element={<StudioApp key="vps" workspaceNodeId={null} />} />
+      <Route path="/node/:nodeId" element={<NodeWorkspaceRoute />} />
+      <Route path="*" element={<Navigate to="/" replace />} />
+    </Routes>
+  );
 }
 
-function StudioApp() {
+function NodeWorkspaceRoute() {
+  const { nodeId } = useParams<{ nodeId: string }>();
+  if (!nodeId) return <Navigate to="/" replace />;
+  // key: switching workspace remounts the studio — sessions, drafts and UI
+  // state of VPS and remote nodes never bleed into each other.
+  return <StudioApp key={`node:${nodeId}`} workspaceNodeId={nodeId} />;
+}
+
+function StudioApp({ workspaceNodeId }: { workspaceNodeId: string | null }) {
   useVisualViewport();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [adapters, setAdapters] = useState<AdapterStatus[]>([]);
@@ -343,7 +359,39 @@ function StudioApp() {
     });
   }, [refreshMeta, showToast]);
 
-  const studio = useStudioSessions(showToast);
+  const studio = useStudioSessions(showToast, workspaceNodeId);
+
+  const navigate = useNavigate();
+  const [nodes, setNodes] = useState<RemoteNodeSummary[]>([]);
+  const refreshNodes = useCallback(async () => {
+    try {
+      const res = await api.listNodes();
+      setNodes(res.nodes);
+    } catch {
+      // ignore transient node-list errors
+    }
+  }, []);
+  useEffect(() => {
+    void refreshNodes();
+    const timer = window.setInterval(() => void refreshNodes(), 30_000);
+    return () => window.clearInterval(timer);
+  }, [refreshNodes]);
+  useEffect(() => {
+    // Nodes may have been created/deleted inside the modal.
+    if (!nodesOpen) void refreshNodes();
+  }, [nodesOpen, refreshNodes]);
+
+  const workspaceNode = useMemo(
+    () => nodes.find((n) => n.id === workspaceNodeId) ?? null,
+    [nodes, workspaceNodeId],
+  );
+  const workspaceLabel = workspaceNodeId ? (workspaceNode?.name ?? "Remote node") : "VPS";
+  const handleSelectWorkspace = useCallback(
+    (nodeId: string | null) => {
+      navigate(nodeId ? `/node/${encodeURIComponent(nodeId)}` : "/");
+    },
+    [navigate],
+  );
 
   const toggleDrawer = useCallback(() => {
     setShowDrawer((prev) => {
@@ -607,6 +655,9 @@ function StudioApp() {
           setLogsTarget({ tab: "llm" });
           setLogsOpen(true);
         }}
+        workspaceNodeId={workspaceNodeId}
+        nodes={nodes}
+        onSelectWorkspace={handleSelectWorkspace}
         onToast={showToast}
       />
 
@@ -637,6 +688,8 @@ function StudioApp() {
         projects={studio.projects}
         adapters={adapters}
         models={visibleModels}
+        workspaceNodeId={workspaceNodeId}
+        workspaceLabel={workspaceLabel}
         nightDiscountActive={nightDiscountActive}
         runningMap={studio.runningMap}
         draft={activeDraft}
@@ -826,16 +879,18 @@ function StudioApp() {
 
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
 
-      <AddProjectModal
-        open={addProjectOpen}
-        onClose={() => setAddProjectOpen(false)}
-        onToast={showToast}
-        onConfirm={async (targetPath, name) => {
-          const project = await studio.addProject(targetPath, name);
-          await studio.createProjectChat(project.id, { model: defaultNewModel });
-          showToast(`Đã thêm project "${project.name}".`, "success");
-        }}
-      />
+      {!workspaceNodeId && (
+        <AddProjectModal
+          open={addProjectOpen}
+          onClose={() => setAddProjectOpen(false)}
+          onToast={showToast}
+          onConfirm={async (targetPath, name) => {
+            const project = await studio.addProject(targetPath, name);
+            await studio.createProjectChat(project.id, { model: defaultNewModel });
+            showToast(`Đã thêm project "${project.name}".`, "success");
+          }}
+        />
+      )}
 
       <NodesModal
         open={nodesOpen}
