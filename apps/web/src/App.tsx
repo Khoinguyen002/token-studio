@@ -381,11 +381,6 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string | null }) {
     if (!nodesOpen) void refreshNodes();
   }, [nodesOpen, refreshNodes]);
 
-  const workspaceNode = useMemo(
-    () => nodes.find((n) => n.id === workspaceNodeId) ?? null,
-    [nodes, workspaceNodeId],
-  );
-  const workspaceLabel = workspaceNodeId ? (workspaceNode?.name ?? "Remote node") : "VPS";
   const handleSelectWorkspace = useCallback(
     (nodeId: string | null) => {
       navigate(nodeId ? `/node/${encodeURIComponent(nodeId)}` : "/");
@@ -688,8 +683,6 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string | null }) {
         projects={studio.projects}
         adapters={adapters}
         models={visibleModels}
-        workspaceNodeId={workspaceNodeId}
-        workspaceLabel={workspaceLabel}
         nightDiscountActive={nightDiscountActive}
         runningMap={studio.runningMap}
         draft={activeDraft}

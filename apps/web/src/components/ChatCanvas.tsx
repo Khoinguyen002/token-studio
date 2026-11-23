@@ -34,7 +34,6 @@ import {
   GitBranch,
   Hash,
   Image as ImageIcon,
-  Laptop,
   ListPlus,
   Loader2,
   Lock,
@@ -47,7 +46,6 @@ import {
   Plug,
   Plus,
   RotateCw,
-  Server,
   Shield,
   ShieldAlert,
   SlidersHorizontal,
@@ -83,8 +81,6 @@ interface ChatCanvasProps {
   projects: ProjectRecord[];
   adapters: AdapterStatus[];
   models: TokenPlanModel[];
-  workspaceNodeId: string | null;
-  workspaceLabel: string;
   nightDiscountActive: boolean;
   runningMap: Record<string, ActiveSessionRuntimeSummary>;
   draft: string;
@@ -1493,8 +1489,6 @@ interface ChatComposerProps {
   projects: ProjectRecord[];
   adapters: AdapterStatus[];
   models: TokenPlanModel[];
-  workspaceNodeId: string | null;
-  workspaceLabel: string;
   nightDiscountActive: boolean;
   isRunning: boolean;
   isSubmitting: boolean;
@@ -1565,8 +1559,6 @@ const ChatComposer = memo(function ChatComposer({
   projects,
   adapters,
   models,
-  workspaceNodeId,
-  workspaceLabel,
   nightDiscountActive,
   isRunning,
   isSubmitting,
@@ -2561,26 +2553,6 @@ const ChatComposer = memo(function ChatComposer({
                 )}
               </div>
 
-              {/* Workspace badge — fixed per route; switch via the sidebar workspace menu */}
-              <div
-                className={cn(
-                  "inline-flex items-center gap-1 sm:gap-1.5 px-2 md:px-[14px] h-[38px] md:h-[36px] shrink-0 rounded-lg text-[13px]",
-                  session.nodeId ? "text-emerald-300" : "text-zinc-400",
-                )}
-                title={
-                  session.nodeId
-                    ? "Agent tool calls target the remote node"
-                    : "Agent runs on the VPS"
-                }
-              >
-                {session.nodeId ? (
-                  <Laptop className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
-                ) : (
-                  <Server className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
-                )}
-                <span className="hidden sm:inline max-w-24 truncate">{workspaceLabel}</span>
-              </div>
-
               {/* Custom Sandbox / Permission Mode Popover */}
               <div ref={modeMenuRef} className="sm:relative shrink-0">
                 <Button
@@ -2735,8 +2707,6 @@ export function ChatCanvas({
   projects,
   adapters,
   models,
-  workspaceNodeId,
-  workspaceLabel,
   nightDiscountActive,
   runningMap,
   draft,
@@ -3569,8 +3539,6 @@ export function ChatCanvas({
         projects={projects}
         adapters={adapters}
         models={models}
-        workspaceNodeId={workspaceNodeId}
-        workspaceLabel={workspaceLabel}
         nightDiscountActive={nightDiscountActive}
         isRunning={isRunning}
         isSubmitting={isSubmitting}
