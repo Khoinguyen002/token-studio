@@ -290,6 +290,14 @@ export class CodexAdapter implements AgentEngine {
         `mcp_servers.studio_tasks={url="${escapedMcpUrl}",bearer_token_env_var="${envVar}",tools={run_background_command={approval_mode="approve"},manage_task={approval_mode="approve"},schedule={approval_mode="approve"}}}`,
       );
     }
+    if (input.nodeMcp) {
+      const escapedNodeMcpUrl = input.nodeMcp.url.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const nodeEnvVar = input.nodeMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
+      args.push(
+        "-c",
+        `mcp_servers.node={url="${escapedNodeMcpUrl}",bearer_token_env_var="${nodeEnvVar}",tools={node_list={approval_mode="approve"},node_read={approval_mode="approve"},node_write={approval_mode="approve"},node_mkdir={approval_mode="approve"},node_delete={approval_mode="approve"},node_exec={approval_mode="approve"}}}`,
+      );
+    }
     if (input.systemPrompt && input.systemPrompt.trim().length > 0) {
       args.push("-c", `developer_instructions=${JSON.stringify(input.systemPrompt.trim())}`);
     }
@@ -322,8 +330,12 @@ export class CodexAdapter implements AgentEngine {
     delete childEnv.ANTHROPIC_API_KEY;
     delete childEnv.ANTHROPIC_AUTH_TOKEN;
     delete childEnv.STUDIO_TASK_MCP_TOKEN;
+    delete childEnv.STUDIO_NODE_MCP_TOKEN;
     if (input.taskMcp) {
       childEnv[input.taskMcp.envVarName] = input.taskMcp.bearerToken;
+    }
+    if (input.nodeMcp) {
+      childEnv[input.nodeMcp.envVarName] = input.nodeMcp.bearerToken;
     }
 
     childEnv.CODEX_HOME = codexHome;

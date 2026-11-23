@@ -49,6 +49,7 @@ interface RawSessionRow {
   project_name?: string | null;
   work_dir: string;
   is_scratch: number;
+  node_id?: string | null;
   title: string;
   adapter_id: AdapterId;
   model: string;
@@ -136,6 +137,7 @@ function mapSessionRow(row: RawSessionRow): SessionSummary {
     workDir,
     workDirExists: fs.existsSync(workDir),
     isScratch: Boolean(row.is_scratch),
+    nodeId: row.node_id ? String(row.node_id) : null,
     title: String(row.title),
     adapterId: row.adapter_id as AdapterId,
     model: String(row.model),
@@ -647,6 +649,7 @@ export class StudioRepository {
     adapterId: AdapterId;
     model: string;
     permissionMode: PermissionMode;
+    nodeId?: string | null;
   }): SessionSummary {
     const id = input.id ?? crypto.randomUUID();
     const now = Date.now();
@@ -655,10 +658,10 @@ export class StudioRepository {
       this.db
         .prepare(
           `INSERT INTO sessions (
-             id, kind, project_id, work_dir, is_scratch, title,
+             id, kind, project_id, work_dir, is_scratch, node_id, title,
              adapter_id, model, permission_mode, external_session_id,
              pinned, archived, created_at, updated_at, last_message_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, ?, ?)`,
         )
         .run(
           id,
@@ -666,6 +669,7 @@ export class StudioRepository {
           input.projectId ?? null,
           input.workDir,
           input.isScratch ? 1 : 0,
+          input.nodeId ?? null,
           input.title,
           input.adapterId,
           input.model,
@@ -699,6 +703,7 @@ export class StudioRepository {
       projectId?: string | null;
       workDir?: string;
       isScratch?: boolean;
+      nodeId?: string | null;
       lastMessageAt?: number;
     },
   ): SessionSummary | null {
@@ -713,8 +718,11 @@ export class StudioRepository {
     const nextAdapterId = patch.adapterId ?? current.adapterId;
 
     // Reset externalSessionId whenever adapterId or workDir changes
+    const nextNodeId = patch.nodeId !== undefined ? patch.nodeId : (current.nodeId ?? null);
     const resetResume =
-      nextAdapterId !== current.adapterId || nextWorkDir !== current.workDir;
+      nextAdapterId !== current.adapterId ||
+      nextWorkDir !== current.workDir ||
+      nextNodeId !== (current.nodeId ?? null);
     const nextExternalSessionId =
       patch.externalSessionId !== undefined
         ? patch.externalSessionId
@@ -729,6 +737,7 @@ export class StudioRepository {
              project_id = ?,
              work_dir = ?,
              is_scratch = ?,
+             node_id = ?,
              title = ?,
              adapter_id = ?,
              model = ?,
@@ -745,6 +754,7 @@ export class StudioRepository {
         nextProjectId ?? null,
         nextWorkDir,
         patch.isScratch !== undefined ? (patch.isScratch ? 1 : 0) : current.isScratch ? 1 : 0,
+        nextNodeId,
         patch.title !== undefined ? patch.title : current.title,
         nextAdapterId,
         patch.model ?? current.model,

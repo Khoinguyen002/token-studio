@@ -135,6 +135,24 @@ while :; do
           STATUS="error"; echo "nothing to delete: $P" > "$TMP/out"
         fi
         ;;
+      tree)
+        D="$ROOT/${P:-.}"
+        if [ -d "$D" ]; then
+          ( cd "$D" && find . -mindepth 1 -maxdepth 4 \
+              \( -name node_modules -o -name .git -o -name dist -o -name .pnpm-store \
+                 -o -name .next -o -name .turbo -o -name coverage \) -prune \
+              -o -print ) 2>/dev/null | while IFS= read -r rel; do
+            rel="${rel#./}"
+            [ -n "$rel" ] || continue
+            case "$rel" in *$'\t'*) continue;; esac
+            f="$D/$rel"
+            if [ -d "$f" ]; then t="d"; s=0; else t="f"; s="$(fsize "$f")"; fi
+            printf '%s\t%s\t%s\n' "$t" "${s:-0}" "$rel" >> "$TMP/out"
+          done
+        else
+          STATUS="error"; echo "not a directory: ${P:-/}" > "$TMP/out"
+        fi
+        ;;
       exec)
         WD="$ROOT/${CWDREL:-.}"
         if [ -d "$WD" ]; then

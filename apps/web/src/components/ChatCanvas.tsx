@@ -8,6 +8,7 @@ import {
   type FileNode,
   type ProjectRecord,
   type QueuedMessage,
+  type RemoteNodeSummary,
   type SessionContextStats,
   type SessionDetail,
   type SessionSummary,
@@ -34,6 +35,7 @@ import {
   GitBranch,
   Hash,
   Image as ImageIcon,
+  Laptop,
   ListPlus,
   Loader2,
   Lock,
@@ -100,6 +102,7 @@ interface ChatCanvasProps {
     model?: string;
     permissionMode?: PermissionMode;
     projectId?: string | null;
+    nodeId?: string | null;
   }) => Promise<void>;
   onSendPrompt: (
     prompt: string,
@@ -1509,6 +1512,7 @@ interface ChatComposerProps {
     model?: string;
     permissionMode?: PermissionMode;
     projectId?: string | null;
+    nodeId?: string | null;
   }) => void;
   onSend: (
     prompt: string,
@@ -1587,7 +1591,8 @@ const ChatComposer = memo(function ChatComposer({
   const [adapterId, setAdapterId] = useState<AdapterId>(session.adapterId);
   const [model, setModel] = useState<string>(session.model);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
-  const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | "node" | null>(null);
+  const [nodeOptions, setNodeOptions] = useState<RemoteNodeSummary[]>([]);
   const [dragActive, setDragActive] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -1600,6 +1605,7 @@ const ChatComposer = memo(function ChatComposer({
   const projectMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
+  const nodeMenuRef = useRef<HTMLDivElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -1631,7 +1637,9 @@ const ChatComposer = memo(function ChatComposer({
             ? modelMenuRef.current
             : openMenu === "attach"
               ? attachMenuRef.current
-              : modeMenuRef.current;
+              : openMenu === "node"
+                ? nodeMenuRef.current
+                : modeMenuRef.current;
       if (target && (!activeContainer || !activeContainer.contains(target))) {
         guardClickAfterDismiss();
         setOpenMenu(null);
@@ -2549,6 +2557,85 @@ const ChatComposer = memo(function ChatComposer({
                         <span>Manage visible models...</span>
                       </Button>
                     </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Remote node picker */}
+              <div ref={nodeMenuRef} className="sm:relative shrink-0">
+                <Button
+                  variant="ghost"
+                  size="md"
+                  onClick={() => {
+                    setOpenMenu((m) => (m === "node" ? null : "node"));
+                    if (openMenu !== "node") {
+                      void api.listNodes().then((r) => setNodeOptions(r.nodes)).catch(() => undefined);
+                    }
+                  }}
+                  title={session.nodeId ? "Agent tool calls target the remote node" : "Agent runs on the VPS"}
+                  aria-label="Remote node"
+                  className={cn(
+                    "gap-1 sm:gap-1.5 sm:px-2.5",
+                    openMenu === "node" && "bg-white/[0.09] text-zinc-100",
+                    session.nodeId && "text-emerald-300",
+                  )}
+                >
+                  <Laptop className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+                  <span className="hidden sm:inline max-w-24 truncate">
+                    {session.nodeId
+                      ? (nodeOptions.find((n) => n.id === session.nodeId)?.name ?? "node")
+                      : "VPS"}
+                  </span>
+                </Button>
+
+                {openMenu === "node" && (
+                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-72 max-w-[calc(100vw-2rem)] sm:left-0 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
+                    <Button
+                      align="start"
+                      variant="bare"
+                      size="auto"
+                      fullWidth
+                      onClick={() => {
+                        onUpdatePrefs({ nodeId: null });
+                        setOpenMenu(null);
+                      }}
+                      className={`px-3 py-2.5 sm:px-2.5 sm:py-2 text-left gap-2.5 ${
+                        !session.nodeId ? "bg-white/[0.08] text-zinc-100" : "text-zinc-300 hover:bg-white/[0.05]"
+                      }`}
+                    >
+                      <span className="text-sm sm:text-xs font-medium">VPS (server local)</span>
+                      {!session.nodeId && <Check className="w-3.5 h-3.5 text-amber-400 ml-auto" />}
+                    </Button>
+                    {nodeOptions.map((n) => (
+                      <Button
+                        key={n.id}
+                        align="start"
+                        variant="bare"
+                        size="auto"
+                        fullWidth
+                        onClick={() => {
+                          onUpdatePrefs({ nodeId: n.id });
+                          setOpenMenu(null);
+                        }}
+                        className={`px-3 py-2.5 sm:px-2.5 sm:py-2 text-left gap-2.5 ${
+                          session.nodeId === n.id ? "bg-white/[0.08] text-zinc-100" : "text-zinc-300 hover:bg-white/[0.05]"
+                        }`}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 mt-1 ${n.online ? "bg-emerald-400" : "bg-zinc-600"}`} />
+                        <span className="flex-1 min-w-0">
+                          <span className="block text-sm sm:text-xs font-medium truncate">{n.name}</span>
+                          <span className="block text-[10.5px] text-zinc-500 truncate">
+                            {n.hostname || "chưa connect"}{n.platform ? ` · ${n.platform}` : ""}
+                          </span>
+                        </span>
+                        {session.nodeId === n.id && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                      </Button>
+                    ))}
+                    {nodeOptions.length === 0 && (
+                      <p className="px-3 py-2 text-[11px] text-zinc-500 leading-relaxed">
+                        Chưa có node. Mở Remote Nodes ở sidebar để tạo + lấy lệnh connect.
+                      </p>
+                    )}
                   </div>
                 )}
               </div>

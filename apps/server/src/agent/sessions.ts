@@ -57,6 +57,9 @@ export interface SessionTaskServices {
   scheduleManager: ScheduleManager;
   wakeupDispatcher: WakeupDispatcher;
   mcpServer: TaskMcpServer;
+  nodeMcpServer?: import("../nodes/mcp-server.js").NodeMcpServer;
+  nodeHub?: import("../nodes/hub.js").NodeHub;
+  nodeStore?: import("../nodes/store.js").NodeStore;
 }
 
 const BACKGROUND_TASKS_PROMPT_BLOCK = [
@@ -67,6 +70,18 @@ const BACKGROUND_TASKS_PROMPT_BLOCK = [
   "- Never run blocking `sleep` loops or background `&` jobs in Bash expecting them to notify you later; start a background task or `studio_tasks:schedule` and finish your turn. You will wake up automatically when it exits, matches `wakeOnPattern`, or a timer/cron fires.",
   "- Use `studio_tasks:manage_task` to list tasks/schedules, read incremental logs (`fromOffset`), send stdin/Ctrl-C (`\x03`), or kill/cancel.",
 ].join("\n");
+
+function nodeWorkPromptBlock(nodeName: string): string {
+  return [
+    `[REMOTE NODE WORKSPACE (studio_node MCP)]`,
+    `This session works on the user's remote machine "${nodeName}" (connected via tunnel).`,
+    `You have MCP tools: node_list, node_read, node_write, node_mkdir, node_delete, node_exec.`,
+    `- ALL file browsing/reading/editing and ALL shell commands for the user's real work MUST go through these node_* tools. Paths are relative to the node root.`,
+    `- Your local workspace is an empty scratch dir on the server: native file/shell tools only affect that scratch, NOT the user's machine. Never use native tools for the user's project files.`,
+    `- node_exec runs bash on Linux/macOS nodes and cmd.exe on Windows nodes; pick command syntax accordingly (check node_list/platform hints or ask).`,
+    `- If a node tool reports the node is offline, stop and tell the user to run the connect command on that machine.`,
+  ].join("\n");
+}
 
 const DEFAULT_UNTITLED = new Set([
   "New Chat",
@@ -829,8 +844,12 @@ export class AgentSessionManager {
     }
 
     // Ensure working directory exists (auto-create scratch dir if needed; reject deleted project folder)
+    // Node sessions: the agent's native tools run in a server-side scratch dir;
+    // real work happens on the node through the studio_node MCP tools.
     let workDir = session.workDir;
-    if (session.isScratch && !fs.existsSync(workDir)) {
+    if (session.nodeId) {
+      workDir = ensureScratchDir(session.id);
+    } else if (session.isScratch && !fs.existsSync(workDir)) {
       workDir = ensureScratchDir(session.id);
     }
     if (!fs.existsSync(workDir) || !fs.statSync(workDir).isDirectory()) {
@@ -1274,6 +1293,7 @@ export class AgentSessionManager {
     let adapterDiagnostics: AdapterTurnDiagnostics | undefined;
     let usedPendingCompaction = false;
     let taskMcp: import("@studio/protocol").TaskMcpConfig | undefined;
+    let nodeMcp: import("@studio/protocol").NodeMcpConfig | undefined;
     const proxyConfig =
       this.obs && params.apiKey
         ? this.obs.proxy.issueTurnProxyConfig({
@@ -1326,6 +1346,19 @@ export class AgentSessionManager {
             })
           : undefined;
 
+      if (session.nodeId && params.adapterId === "codex" && this.taskServices?.nodeMcpServer) {
+        const nodeRecord = this.taskServices.nodeStore?.getById(session.nodeId);
+        if (nodeRecord) {
+          nodeMcp = this.taskServices.nodeMcpServer.registerTurnToken({
+            sessionId: session.id,
+            turnId,
+            nodeId: session.nodeId,
+            nodeName: nodeRecord.name,
+            permissionMode: params.permissionMode,
+          });
+        }
+      }
+
       const resolvedExt = resolveTurnExtensions({
         prompt: params.prompt,
         workDir,
@@ -1335,6 +1368,7 @@ export class AgentSessionManager {
       const effectiveSystemPrompt = [
         baseSystemPrompt,
         taskMcp ? BACKGROUND_TASKS_PROMPT_BLOCK : "",
+        nodeMcp ? nodeWorkPromptBlock(nodeMcp.nodeName) : "",
         resolvedExt.extensionsPromptAddition.trim(),
       ]
         .filter(Boolean)
@@ -1388,6 +1422,34 @@ export class AgentSessionManager {
           .join("\n");
       }
 
+      let turnAttachedContext = params.attachedContext;
+      if (nodeMcp && turnAttachedContext && turnAttachedContext.length > 0 && this.taskServices?.nodeHub && this.taskServices?.nodeStore) {
+        const hub = this.taskServices.nodeHub;
+        const store = this.taskServices.nodeStore;
+        const nodeRecord = store.getById(session.nodeId!);
+        turnAttachedContext = await Promise.all(
+          turnAttachedContext.map(async (ctx) => {
+            if (ctx.kind === "upload" || !nodeRecord) return ctx;
+            try {
+              const res = await hub.enqueue(
+                nodeRecord.id,
+                nodeRecord.lastSeenAt,
+                { op: "read", path: ctx.path, cwd: "", body: null },
+                15_000,
+              );
+              let content = res.ok ? res.body.toString("utf8") : `(node read failed: ${res.body.toString("utf8")})`;
+              if (res.ok && ctx.startLine && ctx.endLine) {
+                content = content.split("\n").slice(ctx.startLine - 1, ctx.endLine).join("\n");
+              }
+              if (content.length > 200_000) content = content.slice(0, 200_000) + "\n…(truncated)";
+              return { ...ctx, path: `node:${nodeRecord.name}/${ctx.path}`, selection: content };
+            } catch (err) {
+              return { ...ctx, selection: `(node file unavailable: ${err instanceof Error ? err.message : String(err)})` };
+            }
+          }),
+        );
+      }
+
       const adapter = this.registry.get(params.adapterId);
       const result = await adapter.runTurn(
         {
@@ -1411,9 +1473,10 @@ export class AgentSessionManager {
               }
             }
           },
-          attachedContext: params.attachedContext,
+          attachedContext: turnAttachedContext,
           proxyConfig,
           taskMcp,
+          nodeMcp,
           mcpServers: resolvedExt.mcpServers,
         },
         adapterEmit,
@@ -1448,6 +1511,9 @@ export class AgentSessionManager {
       }
       if (taskMcp && this.taskServices?.mcpServer) {
         this.taskServices.mcpServer.revokeTurnToken(taskMcp.bearerToken);
+      }
+      if (nodeMcp && this.taskServices?.nodeMcpServer) {
+        this.taskServices.nodeMcpServer.revokeTurnToken(nodeMcp.bearerToken);
       }
       if (rt.flushTimer) {
         clearTimeout(rt.flushTimer);

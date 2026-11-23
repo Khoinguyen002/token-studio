@@ -38,6 +38,13 @@ export interface TaskMcpConfig {
   envVarName: string;
 }
 
+export interface NodeMcpConfig {
+  url: string;
+  bearerToken: string;
+  envVarName: string;
+  nodeName: string;
+}
+
 export interface RunTurnInput {
   sessionId: string;
   turnId: string;
@@ -52,6 +59,7 @@ export interface RunTurnInput {
   attachedContext?: AttachedContext[];
   proxyConfig?: ProxyConfig;
   taskMcp?: TaskMcpConfig;
+  nodeMcp?: NodeMcpConfig;
   mcpServers?: McpServerRuntimeConfig[];
 }
 

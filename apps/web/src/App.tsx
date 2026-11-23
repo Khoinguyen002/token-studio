@@ -73,6 +73,7 @@ function StandaloneWorkspaceView({
 }) {
   useVisualViewport();
   const [workDir, setWorkDir] = useState<string | null>(null);
+  const [nodeId, setNodeId] = useState<string | null>(null);
   const [title, setTitle] = useState<string>("Workspace");
   const [error, setError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -133,6 +134,7 @@ function StandaloneWorkspaceView({
         const label = s.projectName || s.title || "Workspace";
         setTitle(label);
         setWorkDir(s.workDir);
+        setNodeId(s.nodeId ?? null);
         document.title = `${label} — Workspace · K Studio`;
       })
       .catch((err) => {
@@ -171,6 +173,7 @@ function StandaloneWorkspaceView({
       <AuxiliaryDrawer
         sessionId={sessionId}
         workDir={workDir}
+        nodeId={nodeId}
         fullScreen
         title={title}
         initialTab={initialTab}
@@ -808,6 +811,7 @@ function StudioApp() {
               <AuxiliaryDrawer
                 sessionId={activeSession.id}
                 workDir={activeSession.workDir}
+                nodeId={activeSession.nodeId ?? null}
                 width={rightWidth}
                 visible={drawerOpenVisual}
                 requestedFile={requestedFile}

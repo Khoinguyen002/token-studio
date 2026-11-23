@@ -26,6 +26,7 @@ import {
   UpsertMcpServerBodySchema,
   type AttachedContext,
   type McpServerConfig,
+  type FileNode,
   type RemoteDirEntry,
   type RemoteNodeConnectInfo,
 } from "@studio/protocol";
@@ -70,7 +71,8 @@ import { LlmProxyManager } from "./logging/llm-proxy.js";
 import { maskSecretValue, type RedactContext } from "./logging/redact.js";
 import { LogStore } from "./logging/store.js";
 import { ModelCatalogService } from "./models/catalog.js";
-import { NodeHub, NodeOfflineError, NodeTimeoutError, type NodeCommand, type NodeCommandResult } from "./nodes/hub.js";
+import { NodeHub, NodeOfflineError, NodeTimeoutError, nodePathError, parseDirList, type NodeCommand, type NodeCommandResult, type NodeOp } from "./nodes/hub.js";
+import { NodeMcpServer } from "./nodes/mcp-server.js";
 import { NodeStore, type RemoteNodeRecord } from "./nodes/store.js";
 import { ConflictError, PathSecurityError, WorkspaceFsService, inferLanguage, sha256 } from "./workspace/fs.js";
 import { getGitFileOriginal, getGitLog, getGitStatus } from "./workspace/git.js";
@@ -130,6 +132,7 @@ const registry = new AdapterRegistry({
 // Observability core: Redactor + SQLite LogStore (logs.db + async .json.gz blobs) + LoggerBus + LLM Wire Proxy
 let llmProxyRef: LlmProxyManager | null = null;
 let taskMcpRef: TaskMcpServer | null = null;
+let nodeMcpRef: NodeMcpServer | null = null;
 const redactContext: RedactContext = {
   getExactSecrets: () => {
     const out: Array<{ value: string; mask: string }> = [];
@@ -147,6 +150,12 @@ const redactContext: RedactContext = {
     }
     if (taskMcpRef) {
       out.push(...taskMcpRef.getActiveEphemeralSecrets());
+    }
+    if (nodeMcpRef) {
+      out.push(...nodeMcpRef.getActiveEphemeralSecrets());
+    }
+    for (const n of nodeStore.list()) {
+      out.push({ value: n.token, mask: `knode_…${n.token.slice(-4)}` });
     }
     const storedForRedact = loadStoredConfig();
     for (const srv of Object.values(storedForRedact.mcpServers ?? {})) {
@@ -253,6 +262,16 @@ const wakeupDispatcher = new WakeupDispatcher({
 });
 wakeupDispatcherRef = wakeupDispatcher;
 
+const nodeMcpServer = new NodeMcpServer({
+  portProvider: () => {
+    const addr = server.address();
+    return typeof addr === "object" && addr && "port" in addr ? Number(addr.port) : config.port;
+  },
+  store: nodeStore,
+  hub: nodeHub,
+});
+nodeMcpRef = nodeMcpServer;
+
 const taskMcpServer = new TaskMcpServer({
   portProvider: () => {
     const addr = server.address();
@@ -268,6 +287,9 @@ sessionManager.setTaskServices({
   scheduleManager,
   wakeupDispatcher,
   mcpServer: taskMcpServer,
+  nodeMcpServer,
+  nodeHub,
+  nodeStore,
 });
 
 const ALLOWED_HOST_SET = new Set(config.allowedHosts);
@@ -791,6 +813,9 @@ app.post("/api/sessions", async (c) => {
   }
   const d = parsed.data;
   const id = crypto.randomUUID();
+  if (d.nodeId && !nodeStore.getById(d.nodeId)) {
+    return c.json({ error: `Node not found: ${d.nodeId}` }, 404);
+  }
 
   try {
     if (d.kind === "project") {
@@ -809,8 +834,9 @@ app.post("/api/sessions", async (c) => {
         id,
         kind: "project",
         projectId: project.id,
-        workDir: project.path,
-        isScratch: false,
+        workDir: d.nodeId ? ensureScratchDir(id) : project.path,
+        isScratch: Boolean(d.nodeId),
+        nodeId: d.nodeId ?? null,
         title: d.title ?? "New Project Chat",
         adapterId: d.adapterId,
         model: d.model ?? project.defaultModel ?? config.defaultModel,
@@ -822,7 +848,10 @@ app.post("/api/sessions", async (c) => {
     // Conversation (chat outside project)
     let workDir: string;
     let isScratch = false;
-    if (d.workDir) {
+    if (d.nodeId) {
+      workDir = ensureScratchDir(id);
+      isScratch = true;
+    } else if (d.workDir) {
       workDir = assertSafeProjectPath(d.workDir);
     } else {
       // Create scratch directory eagerly so Auxiliary Drawer / Terminal works immediately
@@ -836,6 +865,7 @@ app.post("/api/sessions", async (c) => {
       projectId: null,
       workDir,
       isScratch,
+      nodeId: d.nodeId ?? null,
       title: d.title ?? "New Conversation",
       adapterId: d.adapterId,
       model: d.model ?? config.defaultModel,
@@ -894,6 +924,12 @@ app.patch("/api/sessions/:id", async (c) => {
   }
 
   const d = parsed.data;
+  if (d.nodeId && !nodeStore.getById(d.nodeId)) {
+    return c.json({ error: `Node not found: ${d.nodeId}` }, 404);
+  }
+  if (d.nodeId !== undefined && sessionManager.isSessionActive(sessionId)) {
+    return c.json({ error: "Cannot change the remote node while a turn is running." }, 409);
+  }
   const changingWorkScope = d.workDir !== undefined || d.projectId !== undefined;
 
   if (changingWorkScope) {
@@ -949,6 +985,11 @@ app.patch("/api/sessions/:id", async (c) => {
       nextIsScratch = false;
     }
 
+    if (d.nodeId) {
+      nextWorkDir = ensureScratchDir(current.id);
+      nextIsScratch = true;
+    }
+
     const updated = repo.updateSession(sessionId, {
       title: d.title,
       pinned: d.pinned,
@@ -960,6 +1001,7 @@ app.patch("/api/sessions/:id", async (c) => {
       projectId: nextProjectId,
       workDir: nextWorkDir,
       isScratch: nextIsScratch,
+      nodeId: d.nodeId,
     });
 
     if (oldScratchDir && !nextIsScratch) {
@@ -1378,7 +1420,113 @@ function getWorkDirFromContext(c: { req: { query: (k: string) => string | undefi
   });
 }
 
-app.get("/api/workspace/tree", (c) => {
+
+// ---- Node-backed workspace (sessions bound to a remote node) ----
+
+const NODE_TREE_IGNORED = new Set(["node_modules", ".git", "dist", ".pnpm-store", ".next", ".turbo", "coverage"]);
+
+function getNodeContext(c: Context): RemoteNodeRecord | null {
+  const sessionId = c.req.query("sessionId");
+  if (!sessionId) return null;
+  const session = repo.getSession(sessionId);
+  if (!session?.nodeId) return null;
+  return nodeStore.getById(session.nodeId);
+}
+
+function nodeRouteError(c: Context, err: unknown): Response {
+  if (err instanceof NodeOfflineError) return c.json({ error: err.message }, 409);
+  if (err instanceof NodeTimeoutError) return c.json({ error: err.message }, 504);
+  return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+}
+
+function nodeRpc(node: RemoteNodeRecord, input: Omit<NodeCommand, "id">, timeoutMs = NODE_FS_TIMEOUT_MS) {
+  return nodeHub.enqueue(node.id, node.lastSeenAt, input, timeoutMs);
+}
+
+function buildNodeTree(body: Buffer): FileNode[] {
+  const byPath = new Map<string, FileNode>();
+  for (const line of body.toString("utf8").split("\n")) {
+    if (!line) continue;
+    const t1 = line.indexOf("\t");
+    const t2 = line.indexOf("\t", t1 + 1);
+    if (t1 < 1 || t2 < 0) continue;
+    const rel = line.slice(t2 + 1);
+    if (!rel || byPath.has(rel)) continue;
+    const type = line.slice(0, t1) === "d" ? "directory" : "file";
+    const fn: FileNode = {
+      name: rel.split("/").pop() ?? rel,
+      path: rel,
+      type,
+      size: Number(line.slice(t1 + 1, t2)) || 0,
+    };
+    if (type === "directory") fn.children = [];
+    byPath.set(rel, fn);
+  }
+  const roots: FileNode[] = [];
+  for (const [rel, fn] of byPath) {
+    const i = rel.lastIndexOf("/");
+    const parent = i > 0 ? byPath.get(rel.slice(0, i)) : undefined;
+    if (parent?.children) parent.children.push(fn);
+    else roots.push(fn);
+  }
+  const sortRec = (ns: FileNode[]) => {
+    ns.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "directory" ? -1 : 1));
+    for (const n of ns) if (n.children) sortRec(n.children);
+  };
+  sortRec(roots);
+  return roots;
+}
+
+/** Fallback for nodes running an older script without the "tree" op: BFS list, capped. */
+async function nodeTreeFallback(node: RemoteNodeRecord): Promise<FileNode[]> {
+  const roots: FileNode[] = [];
+  const queue: Array<{ rel: string; depth: number; children: FileNode[] }> = [
+    { rel: "", depth: 0, children: roots },
+  ];
+  let ops = 0;
+  while (queue.length > 0 && ops < 150) {
+    const item = queue.shift()!;
+    ops++;
+    try {
+      const r = await nodeRpc(node, { op: "list", path: item.rel, cwd: "", body: null });
+      if (!r.ok) continue;
+      for (const e of parseDirList(r.body, item.rel)) {
+        const fn: FileNode = { name: e.name, path: e.path, type: e.type, size: e.size };
+        if (e.type === "directory") {
+          fn.children = [];
+          if (item.depth < 4 && !NODE_TREE_IGNORED.has(e.name)) {
+            queue.push({ rel: e.path, depth: item.depth + 1, children: fn.children });
+          }
+        }
+        item.children.push(fn);
+      }
+    } catch {
+      // offline/timeout mid-tree: return what we have
+      break;
+    }
+  }
+  return roots;
+}
+
+async function nodeWorkspaceTree(c: Context, node: RemoteNodeRecord): Promise<Response> {
+  try {
+    let tree: FileNode[];
+    try {
+      const r = await nodeRpc(node, { op: "tree", path: "", cwd: "", body: null });
+      if (!r.ok) throw new Error(r.body.toString("utf8") || "tree failed");
+      tree = buildNodeTree(r.body);
+    } catch {
+      tree = await nodeTreeFallback(node);
+    }
+    return c.json({ workspaceRoot: `node:${node.name}`, tree });
+  } catch (err) {
+    return nodeRouteError(c, err);
+  }
+}
+
+app.get("/api/workspace/tree", async (c) => {
+  const nodeCtx = getNodeContext(c);
+  if (nodeCtx) return nodeWorkspaceTree(c, nodeCtx);
   try {
     const workDir = getWorkDirFromContext(c);
     const tree = fsService.listTree(workDir);
@@ -1391,9 +1539,28 @@ app.get("/api/workspace/tree", (c) => {
   }
 });
 
-app.get("/api/workspace/file", (c) => {
+app.get("/api/workspace/file", async (c) => {
   const relPath = c.req.query("path");
   if (!relPath) return c.json({ error: "Missing ?path=" }, 400);
+  const nodeCtx = getNodeContext(c);
+  if (nodeCtx) {
+    const pe = nodePathError(relPath, false);
+    if (pe) return c.json({ error: pe }, 400);
+    try {
+      const r = await nodeRpc(nodeCtx, { op: "read", path: relPath, cwd: "", body: null });
+      if (!r.ok) return c.json({ error: r.body.toString("utf8") || "read failed" }, 400);
+      return c.json({
+        path: relPath,
+        content: r.body.toString("utf8"),
+        hash: sha256(r.body),
+        size: r.body.length,
+        mtimeMs: r.mtimeMs ?? 0,
+        language: inferLanguage(relPath),
+      });
+    } catch (err) {
+      return nodeRouteError(c, err);
+    }
+  }
   try {
     const workDir = getWorkDirFromContext(c);
     const file = fsService.readFile(workDir, relPath);
@@ -1412,6 +1579,27 @@ app.get("/api/workspace/file", (c) => {
 app.put("/api/workspace/file", async (c) => {
   const body = SaveFileBodySchema.safeParse(await c.req.json());
   if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+
+  const nodeCtx = getNodeContext(c);
+  if (nodeCtx) {
+    const pe = nodePathError(body.data.path, false);
+    if (pe) return c.json({ error: pe }, 400);
+    try {
+      if (body.data.expectedHash && !body.data.force) {
+        const cur = await nodeRpc(nodeCtx, { op: "read", path: body.data.path, cwd: "", body: null });
+        const currentHash = cur.ok ? sha256(cur.body) : "";
+        if (currentHash && currentHash !== body.data.expectedHash) {
+          return c.json({ error: "File changed on the node since it was opened.", code: "CONFLICT", currentHash }, 409);
+        }
+      }
+      const bytes = Buffer.from(body.data.content, "utf8");
+      const r = await nodeRpc(nodeCtx, { op: "write", path: body.data.path, cwd: "", body: bytes });
+      if (!r.ok) return c.json({ error: r.body.toString("utf8") || "write failed" }, 400);
+      return c.json({ ok: true, hash: sha256(bytes), size: bytes.length, mtimeMs: Date.now() });
+    } catch (err) {
+      return nodeRouteError(c, err);
+    }
+  }
 
   try {
     const workDir = getWorkDirFromContext(c);
@@ -1444,6 +1632,25 @@ app.post("/api/workspace/path", async (c) => {
   const body = CreatePathBodySchema.safeParse(await c.req.json());
   if (!body.success) return c.json({ error: body.error.flatten() }, 400);
 
+  const nodeCtx = getNodeContext(c);
+  if (nodeCtx) {
+    const pe = nodePathError(body.data.path, false);
+    if (pe) return c.json({ error: pe }, 400);
+    try {
+      const op: NodeOp = body.data.type === "directory" ? "mkdir" : "write";
+      const r = await nodeRpc(nodeCtx, {
+        op,
+        path: body.data.path,
+        cwd: "",
+        body: op === "write" ? Buffer.from(body.data.content ?? "", "utf8") : null,
+      });
+      if (!r.ok) return c.json({ error: r.body.toString("utf8") || "create failed" }, 400);
+      return c.json({ ok: true, path: body.data.path });
+    } catch (err) {
+      return nodeRouteError(c, err);
+    }
+  }
+
   try {
     const workDir = getWorkDirFromContext(c);
     const res = fsService.createPath(
@@ -1462,9 +1669,21 @@ app.post("/api/workspace/path", async (c) => {
   }
 });
 
-app.delete("/api/workspace/path", (c) => {
+app.delete("/api/workspace/path", async (c) => {
   const relPath = c.req.query("path");
   if (!relPath) return c.json({ error: "Missing ?path=" }, 400);
+  const nodeCtx = getNodeContext(c);
+  if (nodeCtx) {
+    const pe = nodePathError(relPath, false);
+    if (pe) return c.json({ error: pe }, 400);
+    try {
+      const r = await nodeRpc(nodeCtx, { op: "delete", path: relPath, cwd: "", body: null });
+      if (!r.ok) return c.json({ error: r.body.toString("utf8") || "delete failed" }, 400);
+      return c.json({ ok: true });
+    } catch (err) {
+      return nodeRouteError(c, err);
+    }
+  }
   try {
     const workDir = getWorkDirFromContext(c);
     fsService.deletePath(workDir, relPath);
@@ -1479,6 +1698,7 @@ app.delete("/api/workspace/path", (c) => {
 });
 
 app.get("/api/workspace/git-status", async (c) => {
+  if (getNodeContext(c)) return c.json({ isGitRepo: false, entries: [] });
   try {
     const workDir = getWorkDirFromContext(c);
     const status = await getGitStatus(workDir);
@@ -1492,6 +1712,7 @@ app.get("/api/workspace/git-status", async (c) => {
 });
 
 app.get("/api/workspace/git-log", async (c) => {
+  if (getNodeContext(c)) return c.json({ isGitRepo: false, commits: [] });
   const limitRaw = Number(c.req.query("limit") ?? 60);
   const limit = Number.isFinite(limitRaw)
     ? Math.min(200, Math.max(1, Math.floor(limitRaw)))
@@ -1511,6 +1732,7 @@ app.get("/api/workspace/git-log", async (c) => {
 app.get("/api/workspace/git-diff", async (c) => {
   const relPath = c.req.query("path");
   if (!relPath) return c.json({ error: "Missing ?path=" }, 400);
+  if (getNodeContext(c)) return c.json({ original: "", diff: "" });
   try {
     const workDir = getWorkDirFromContext(c);
     const result = await getGitFileOriginal(workDir, relPath);
@@ -1533,13 +1755,6 @@ const NODE_FS_TIMEOUT_MS = 30_000;
 const NODE_EXEC_TIMEOUT_MS = 120_000;
 const NODE_ASSETS_DIR = path.resolve(__dirname, "../assets");
 const NODE_MAX_RESULT_BYTES = 8 * 1024 * 1024;
-
-function nodePathError(p: string, allowEmpty: boolean): string | null {
-  if (!p) return allowEmpty ? null : "Missing path";
-  if (/^[\\/]/.test(p) || /^[A-Za-z]:/.test(p)) return "Absolute paths are not allowed on a node";
-  if (p.split(/[\\/]/).includes("..")) return "Path must stay inside the node root";
-  return null;
-}
 
 function getRequestBaseUrl(c: Context): string {
   const proto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim() || "http";
@@ -1858,6 +2073,7 @@ app.delete("/api/logs", (c) => {
 // ---- Local Transparent LLM Wire Proxy (MUST be registered BEFORE static fallback `*`) ----
 app.all("/llm-proxy/*", (c) => llmProxy.handleProxyRequest(c));
 app.all("/internal/mcp", (c) => taskMcpServer.handleRequest(c));
+app.all("/internal/node-mcp", (c) => nodeMcpServer.handleRequest(c));
 
 
 // ---- Node tunnel (outbound long-poll; node-token auth, outside /api/* studio auth) ----

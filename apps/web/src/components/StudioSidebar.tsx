@@ -568,8 +568,11 @@ export function StudioSidebar({
           </div>
           {options.showOriginBadge && (
             <div className="flex items-center gap-1.5 mt-0.5 min-w-0 text-[10.5px] md:text-[11px] text-zinc-500 leading-tight">
-              <span className="min-w-0 truncate">
-                {s.kind === "project" ? (s.projectName ?? "Project") : "Conversation"}
+              <span className="min-w-0 truncate flex items-center gap-1">
+                {s.nodeId && (
+                  <Laptop className="w-3 h-3 text-emerald-400/80 shrink-0" aria-label="Remote node session" />
+                )}
+                {s.nodeId ? "Node" : s.kind === "project" ? (s.projectName ?? "Project") : "Conversation"}
               </span>
               <span className="shrink-0">·</span>
               <span className="shrink-0">{formatRelativeTime(s.lastMessageAt)}</span>

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 9;
+const CURRENT_SCHEMA_VERSION = 10;
 
 function ensureSessionCompactionColumns(db: DatabaseSync): void {
   const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
@@ -102,6 +102,13 @@ function ensureScheduledJobsTable(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_session
       ON scheduled_jobs(session_id, status, fire_at ASC);
   `);
+}
+
+function ensureSessionNodeColumn(db: DatabaseSync): void {
+  const cols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
+  if (!new Set(cols.map((c) => String(c.name ?? ""))).has("node_id")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN node_id TEXT REFERENCES remote_nodes(id) ON DELETE SET NULL;");
+  }
 }
 
 function ensureRemoteNodesTable(db: DatabaseSync): void {
@@ -280,6 +287,10 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         ensureRemoteNodesTable(db);
       }
 
+      if (currentVersion < 10) {
+        ensureSessionNodeColumn(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -297,6 +308,7 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureBackgroundTasksTable(db);
   ensureScheduledJobsTable(db);
   ensureRemoteNodesTable(db);
+  ensureSessionNodeColumn(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;
   if (!new Set(projCols.map((c) => String(c.name ?? ""))).has("append_to_global")) {

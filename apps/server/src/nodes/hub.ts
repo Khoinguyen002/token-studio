@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
+import type { RemoteDirEntry } from "@studio/protocol";
 
-export type NodeOp = "list" | "read" | "write" | "mkdir" | "delete" | "exec";
+export type NodeOp = "list" | "read" | "write" | "mkdir" | "delete" | "exec" | "tree";
 
 export interface NodeCommand {
   id: string;
@@ -152,4 +153,37 @@ export class NodeHub {
     }
     this.states.delete(nodeId);
   }
+}
+
+/** Relative-path jail shared by the web API and the node MCP bridge. */
+export function nodePathError(p: string, allowEmpty: boolean): string | null {
+  if (!p) return allowEmpty ? null : "Missing path";
+  if (/^[\\/]/.test(p) || /^[A-Za-z]:/.test(p)) return "Absolute paths are not allowed on a node";
+  if (p.split(/[\\/]/).includes("..")) return "Path must stay inside the node root";
+  return null;
+}
+
+/** Parse the tab-separated listing produced by the node scripts. */
+export function parseDirList(body: Buffer, basePath: string): RemoteDirEntry[] {
+  const entries: RemoteDirEntry[] = [];
+  for (const line of body.toString("utf8").split("\n")) {
+    if (!line) continue;
+    const t1 = line.indexOf("\t");
+    const t2 = line.indexOf("\t", t1 + 1);
+    const t3 = line.indexOf("\t", t2 + 1);
+    if (t1 < 1 || t2 < 0 || t3 < 0) continue;
+    const name = line.slice(t3 + 1);
+    if (!name) continue;
+    entries.push({
+      name,
+      path: basePath ? `${basePath}/${name}` : name,
+      type: line.slice(0, t1) === "d" ? "directory" : "file",
+      size: Number(line.slice(t1 + 1, t2)) || 0,
+      mtimeMs: (Number(line.slice(t2 + 1, t3)) || 0) * 1000,
+    });
+  }
+  entries.sort((a, b) =>
+    a.type === b.type ? a.name.localeCompare(b.name) : a.type === "directory" ? -1 : 1,
+  );
+  return entries;
 }

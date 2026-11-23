@@ -100,6 +100,27 @@ while ($true) {
           if (-not $rel) { throw 'nothing to delete' }
           if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force } else { throw "nothing to delete: $p" }
         }
+        'tree' {
+          if (-not (Test-Path -LiteralPath $target -PathType Container)) { throw "not a directory: $p" }
+          $ignore = @('node_modules','.git','dist','.pnpm-store','.next','.turbo','coverage')
+          $lines = New-Object System.Collections.Generic.List[string]
+          function Walk-Node([string]$dir, [string]$rel, [int]$depth, $lines, $ignore) {
+            if ($depth -gt 4) { return }
+            Get-ChildItem -LiteralPath $dir -Force | ForEach-Object {
+              $name = $_.Name
+              if ($name -match "[`t`n]") { return }
+              $childRel = if ($rel) { "$rel/$name" } else { $name }
+              if ($_.PSIsContainer) {
+                $lines.Add("d`t0`t$childRel")
+                if ($ignore -notcontains $name) { Walk-Node $_.FullName $childRel ($depth + 1) $lines $ignore }
+              } else {
+                $lines.Add("f`t$($_.Length)`t$childRel")
+              }
+            }
+          }
+          Walk-Node $target '' 1 $lines $ignore
+          $out = [Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
+        }
         'exec' {
           $wd = if ($relCwd) { Join-Path $Root $relCwd } else { $Root }
           if (-not (Test-Path -LiteralPath $wd -PathType Container)) { throw "cwd not a directory: $cwdRel" }

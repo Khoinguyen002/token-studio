@@ -1080,6 +1080,7 @@ export function useStudioSessions(onToast: NotifyFn) {
         permissionMode?: PermissionMode;
         workDir?: string;
         projectId?: string | null;
+        nodeId?: string | null;
       },
     ) => {
       if (sessionId === DRAFT_SESSION_ID) {

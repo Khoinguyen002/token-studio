@@ -144,6 +144,7 @@ export interface SessionSummary {
   workDir: string;
   workDirExists: boolean;
   isScratch: boolean;
+  nodeId?: string | null;
   title: string;
   adapterId: z.infer<typeof AdapterIdSchema>;
   model: string;
@@ -232,6 +233,7 @@ export const CreateSessionSchema = z.object({
   adapterId: AdapterIdSchema.default("codex"),
   model: z.string().min(1).optional(),
   permissionMode: PermissionModeSchema.default("acceptEdits"),
+  nodeId: z.string().min(1).nullable().optional(),
 });
 
 export const UpdateSessionSchema = z.object({
@@ -243,6 +245,7 @@ export const UpdateSessionSchema = z.object({
   permissionMode: PermissionModeSchema.optional(),
   workDir: z.string().min(1).optional(),
   projectId: z.string().min(1).nullable().optional(),
+  nodeId: z.string().min(1).nullable().optional(),
 });
 
 export const EnqueueMessageSchema = z.object({

@@ -27,6 +27,7 @@ export type DrawerTab = "editor" | "terminal" | "git";
 interface AuxiliaryDrawerProps {
   sessionId: string;
   workDir: string;
+  nodeId?: string | null;
   width?: number;
   visible?: boolean;
   fullScreen?: boolean;
@@ -46,6 +47,7 @@ interface WorkDirTabCache {
 export function AuxiliaryDrawer({
   sessionId,
   workDir,
+  nodeId = null,
   visible = true,
   fullScreen = false,
   title,
@@ -539,11 +541,21 @@ export function AuxiliaryDrawer({
 
       {/* Body: Terminal (stays mounted with hidden so PTY survives tab switching) */}
       <div className={`flex-1 min-h-0 ${activeTab === "terminal" ? "" : "hidden"}`}>
-        <TerminalDrawer
-          sessionId={sessionId}
-          workspaceRoot={workDir}
-          visible={visible && activeTab === "terminal"}
-        />
+        {nodeId ? (
+          <div className="h-full flex items-center justify-center p-6 text-center">
+            <p className="text-xs text-zinc-500 max-w-sm leading-relaxed">
+              Terminal interactive chưa hỗ trợ node remote. Dùng lệnh{" "}
+              <code className="text-zinc-300">node_exec</code> trong chat (agent chạy lệnh trên node),
+              hoặc ô Terminal trong panel Remote Nodes.
+            </p>
+          </div>
+        ) : (
+          <TerminalDrawer
+            sessionId={sessionId}
+            workspaceRoot={workDir}
+            visible={visible && activeTab === "terminal"}
+          />
+        )}
       </div>
 
       {/* Body: Git (working-tree changes + commit history merged) */}
@@ -554,7 +566,11 @@ export function AuxiliaryDrawer({
         <div className="shrink-0 max-h-[45%] overflow-y-auto p-3 space-y-2 border-b border-white/[0.06]">
           <div className="flex items-center justify-between text-xs text-zinc-400">
             <span className="font-mono">
-              {gitBranch ? `Branch: ${gitBranch}` : "Not a git repository"}
+              {nodeId
+                ? "Git UI chưa hỗ trợ node — dùng node_exec (git status/log/diff) trong chat"
+                : gitBranch
+                  ? `Branch: ${gitBranch}`
+                  : "Not a git repository"}
             </span>
             <Button variant="secondary" size="sm" onClick={() => void refreshWorkspace()}>
               Refresh

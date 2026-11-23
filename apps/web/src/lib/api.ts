@@ -281,6 +281,7 @@ export const api = {
       permissionMode?: PermissionMode;
       workDir?: string;
       projectId?: string | null;
+      nodeId?: string | null;
     },
   ) =>
     requestJson<{ session: SessionSummary }>(`/api/sessions/${encodeURIComponent(id)}`, {
