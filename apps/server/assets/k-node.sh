@@ -1,20 +1,155 @@
 #!/usr/bin/env bash
 # K Studio — remote node connector (Linux/macOS).
 # Outbound HTTPS long-poll only: no inbound ports, no extra packages (bash + curl + coreutils).
-# Usage: k-node.sh --url https://HOST --token knode_... [--root DIR]
+# Usage: k-node.sh --url https://HOST [--token knode_...] [--root DIR]
+#        k-node.sh --url https://HOST --root DIR --install-service [--token knode_...]
+#        k-node.sh --uninstall-service
+# First connect bootstraps with a one-time --token; the long-lived credential
+# is then persisted to ~/.k-node/credential (0600) and reused on later runs,
+# so the OS service can restart without a fresh token from the UI.
 set -u
 
-URL=""; TOKEN=""; ROOT="$(pwd)"
+URL=""; TOKEN=""; ROOT="$(pwd)"; INSTALL_SERVICE=0; UNINSTALL_SERVICE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --url)   URL="${2:-}"; shift 2;;
     --token) TOKEN="${2:-}"; shift 2;;
     --root)  ROOT="${2:-}"; shift 2;;
+    --install-service) INSTALL_SERVICE=1; shift;;
+    --uninstall-service) UNINSTALL_SERVICE=1; shift;;
     *) echo "[k-node] unknown arg: $1" >&2; exit 2;;
   esac
 done
-if [ -z "$URL" ] || [ -z "$TOKEN" ]; then
-  echo "usage: k-node.sh --url https://HOST --token knode_... [--root DIR]" >&2
+URL="${URL%/}"
+
+K_HOME="$HOME/.k-node"
+CRED_FILE="$K_HOME/credential"
+SCRIPT_COPY="$K_HOME/k-node.sh"
+SERVICE_NAME="k-node"
+
+save_credential() {
+  mkdir -p "$K_HOME" 2>/dev/null || return 1
+  printf '%s\n%s\n' "$1" "$2" > "$CRED_FILE" && chmod 600 "$CRED_FILE" 2>/dev/null
+}
+
+uninstall_service() {
+  case "$(uname -s)" in
+    Linux)
+      systemctl --user disable --now "$SERVICE_NAME.service" 2>/dev/null
+      rm -f "$HOME/.config/systemd/user/$SERVICE_NAME.service"
+      systemctl --user daemon-reload 2>/dev/null
+      ;;
+    Darwin)
+      launchctl unload "$HOME/Library/LaunchAgents/id.vn.dounus.k-node.plist" 2>/dev/null
+      rm -f "$HOME/Library/LaunchAgents/id.vn.dounus.k-node.plist"
+      ;;
+    *) echo "[k-node] unsupported OS for services" >&2; exit 2;;
+  esac
+  echo "[k-node] service removed (credential kept at $CRED_FILE)"
+}
+
+install_service() {
+  [ -n "$URL" ] || { echo "[k-node] --url required" >&2; exit 2; }
+  ROOT="$(cd "$ROOT" 2>/dev/null && pwd -P)" || { echo "[k-node] root dir not found" >&2; exit 2; }
+  command -v curl >/dev/null 2>&1 || { echo "[k-node] curl is required" >&2; exit 2; }
+  mkdir -p "$K_HOME" || exit 2
+  # The service runs a local copy of this script (refreshed on each install).
+  curl -fsSL "$URL/tunnel/k-node.sh" -o "$SCRIPT_COPY" || { echo "[k-node] cannot download script copy" >&2; exit 2; }
+  chmod 700 "$SCRIPT_COPY" 2>/dev/null
+
+  # Need a persisted credential; bootstrap once with --token if missing.
+  local have_cred=0
+  if [ -f "$CRED_FILE" ] && [ "$(sed -n 1p "$CRED_FILE")" = "$URL" ] && [ -n "$(sed -n 2p "$CRED_FILE")" ]; then
+    have_cred=1
+  fi
+  if [ "$have_cred" = 0 ]; then
+    [ -n "$TOKEN" ] || { echo "[k-node] no credential yet: run the connect command once, or pass --token" >&2; exit 2; }
+    local hdr newtoken code
+    hdr="$(curl -sS -m 40 -D - -o /dev/null -H "Authorization: Bearer $TOKEN" "$URL/tunnel/poll" 2>/dev/null)"
+    code="$(printf '%s' "$hdr" | head -1 | awk '{print $2}')"
+    newtoken="$(printf '%s' "$hdr" | grep -i '^X-K-Token:' | head -1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r')"
+    if [ -n "$newtoken" ]; then
+      save_credential "$URL" "$newtoken" || { echo "[k-node] cannot write credential" >&2; exit 2; }
+      echo "[k-node] credential persisted"
+    else
+      echo "[k-node] bootstrap failed (HTTP ${code:-?}) — token expired/consumed? Copy a fresh command." >&2
+      exit 1
+    fi
+  fi
+
+  case "$(uname -s)" in
+    Linux)
+      command -v systemctl >/dev/null 2>&1 || { echo "[k-node] systemctl not found" >&2; exit 2; }
+      mkdir -p "$HOME/.config/systemd/user"
+      cat > "$HOME/.config/systemd/user/$SERVICE_NAME.service" <<UNIT
+[Unit]
+Description=K Studio remote node tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/bin/bash "%h/.k-node/k-node.sh" --url "$URL" --root "$ROOT"
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+UNIT
+      systemctl --user daemon-reload || exit 2
+      systemctl --user enable --now "$SERVICE_NAME.service" || { echo "[k-node] cannot start user service (no user systemd bus?)" >&2; exit 2; }
+      loginctl enable-linger "$USER" 2>/dev/null || echo "[k-node] note: enable-linger failed — service starts at login, not boot"
+      echo "[k-node] systemd user service installed + running: $SERVICE_NAME.service"
+      echo "[k-node] logs: journalctl --user -u $SERVICE_NAME -f"
+      ;;
+    Darwin)
+      local plist="$HOME/Library/LaunchAgents/id.vn.dounus.k-node.plist"
+      mkdir -p "$HOME/Library/LaunchAgents"
+      cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>id.vn.dounus.k-node</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$SCRIPT_COPY</string>
+    <string>--url</string><string>$URL</string>
+    <string>--root</string><string>$ROOT</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$K_HOME/k-node.log</string>
+  <key>StandardErrorPath</key><string>$K_HOME/k-node.log</string>
+</dict>
+</plist>
+PLIST
+      launchctl unload "$plist" 2>/dev/null
+      launchctl load "$plist" || { echo "[k-node] launchctl load failed" >&2; exit 2; }
+      echo "[k-node] launchd agent installed + running: id.vn.dounus.k-node"
+      echo "[k-node] logs: tail -f $K_HOME/k-node.log"
+      ;;
+    *) echo "[k-node] unsupported OS" >&2; exit 2;;
+  esac
+  echo "[k-node] uninstall: bash $SCRIPT_COPY --uninstall-service"
+  echo "[k-node] note: one credential per machine/URL — a second node on this machine overwrites it"
+}
+
+if [ "$UNINSTALL_SERVICE" = 1 ]; then uninstall_service; exit 0; fi
+if [ "$INSTALL_SERVICE" = 1 ]; then install_service; exit 0; fi
+
+if [ -z "$URL" ]; then
+  echo "usage: k-node.sh --url https://HOST [--token knode_...] [--root DIR]" >&2
+  exit 2
+fi
+# No explicit token: reuse the persisted credential for this URL.
+USED_SAVED=0
+if [ -z "$TOKEN" ] && [ -f "$CRED_FILE" ] && [ "$(sed -n 1p "$CRED_FILE")" = "$URL" ]; then
+  TOKEN="$(sed -n 2p "$CRED_FILE")"
+  [ -n "$TOKEN" ] && USED_SAVED=1
+fi
+if [ -z "$TOKEN" ]; then
+  echo "[k-node] no token: Copy a connect command in the studio (or run once with --token)" >&2
   exit 2
 fi
 command -v curl >/dev/null 2>&1 || { echo "[k-node] curl is required" >&2; exit 2; }
@@ -40,7 +175,9 @@ safe_rel() {
 }
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/k-node.XXXXXX")" || exit 2
-trap 'rm -rf "$TMP"' EXIT INT TERM
+trap 'rm -rf "$TMP"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 hdr() { grep -i "^$1:" "$TMP/hdr" 2>/dev/null | head -1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r'; }
 
@@ -70,12 +207,23 @@ while :; do
       NEWTOKEN="$(hdr X-K-Token)"
       if [ -n "$NEWTOKEN" ]; then
         TOKEN="$NEWTOKEN"
-        echo "[k-node] one-time token consumed — switched to node credential"
+        USED_SAVED=0
+        if save_credential "$URL" "$NEWTOKEN"; then
+          echo "[k-node] one-time token consumed — credential persisted to $CRED_FILE"
+        else
+          echo "[k-node] one-time token consumed — warning: cannot persist credential"
+        fi
       fi
       [ "$CODE" = 204 ] && continue
       ;;
     401|403)
-      echo "[k-node] auth rejected (HTTP $CODE) — check the token" >&2; exit 1;;
+      if [ "$USED_SAVED" = 1 ]; then
+        rm -f "$CRED_FILE"
+        echo "[k-node] saved credential rejected (HTTP $CODE) — removed. Copy a fresh connect command and run again." >&2
+      else
+        echo "[k-node] auth rejected (HTTP $CODE) — token expired/consumed? Copy a fresh command." >&2
+      fi
+      exit 1;;
     301|302|307|308)
       echo "[k-node] HTTP $CODE redirect — /tunnel is still behind Cloudflare Access." >&2
       echo "[k-node] Add a Bypass application for path 'tunnel' on this domain, then retry." >&2

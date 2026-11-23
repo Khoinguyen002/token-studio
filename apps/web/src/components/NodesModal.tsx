@@ -142,6 +142,11 @@ function ConnectPanel({ nodeId, onToast }: { nodeId: string; onToast: NotifyFn }
         {expired ? " Token cũ đã hết hạn: bấm Copy để tạo token mới." : ""}
       </p>
       <p className="text-[11px] text-zinc-500 leading-relaxed">
+        Muốn node chạy nền + tự khởi động theo OS: sau lần connect đầu, chạy lại lệnh với{" "}
+        <code className="text-amber-200/90">--install-service</code> (Linux/macOS) hoặc đặt{" "}
+        <code className="text-amber-200/90">$env:K_INSTALL_SERVICE='1'</code> (Windows).
+      </p>
+      <p className="text-[11px] text-zinc-500 leading-relaxed">
         Script báo redirect 302? Vào Cloudflare Zero Trust → Access → Applications, thêm app self-hosted cho path{" "}
         <code className="text-zinc-300">tunnel</code> của domain này với policy <span className="text-zinc-300">Bypass (Everyone)</span>.
         Tunnel được bảo vệ bằng token riêng của node.
