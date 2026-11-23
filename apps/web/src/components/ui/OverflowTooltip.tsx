@@ -73,7 +73,7 @@ export function OverflowTooltip({ text, className, ariaLabel }: OverflowTooltipP
           <div
             role="tooltip"
             style={{ top: pos.top, left: pos.left, maxWidth: pos.maxWidth }}
-            className="agy-pop-in fixed z-[80] rounded-lg border border-white/[0.12] bg-[#1b1b22] px-2.5 py-1.5 text-[12px] leading-snug text-zinc-100 shadow-[0_12px_32px_rgba(0,0,0,0.6)] break-words"
+            className="agy-pop-in fixed z-[80] rounded-lg border border-white/[0.12] bg-agy-elevated px-2.5 py-1.5 text-[12px] leading-snug text-zinc-100 shadow-[0_12px_32px_rgba(0,0,0,0.6)] break-words"
           >
             {text}
           </div>,

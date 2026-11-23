@@ -539,7 +539,7 @@ export function StudioSidebar({
             size="icon-sm"
             onClick={() => void commitRename(s.id)}
             aria-label="Save title"
-            className="text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/10"
+            className="text-amber-300 hover:text-amber-200 hover:bg-amber-500/15"
           >
             <Check className="w-4 h-4 md:w-3.5 md:h-3.5" />
           </Button>
@@ -602,7 +602,7 @@ export function StudioSidebar({
             <div className="flex items-center gap-1.5 mt-0.5 min-w-0 text-[10.5px] md:text-[11px] text-zinc-500 leading-tight">
               <span className="min-w-0 truncate flex items-center gap-1">
                 {s.nodeId && (
-                  <Laptop className="w-3 h-3 text-emerald-400/80 shrink-0" aria-label="Remote node session" />
+                  <Laptop className="w-3 h-3 text-amber-400/85 shrink-0" aria-label="Remote node session" />
                 )}
                 {s.nodeId ? "Node" : s.kind === "project" ? (s.projectName ?? "Project") : "Conversation"}
               </span>
@@ -614,10 +614,10 @@ export function StudioSidebar({
 
         {((s.runningTaskCount ?? 0) > 0 || (s.activeScheduleCount ?? 0) > 0) && (
           <span
-            className="shrink-0 inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-px rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-400/25"
+            className="shrink-0 inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-px rounded-full bg-amber-500/15 text-amber-300 border border-amber-400/25"
             title={`${s.runningTaskCount ?? 0} background task(s), ${s.activeScheduleCount ?? 0} schedule(s)`}
           >
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+            <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
             {(s.runningTaskCount ?? 0) + (s.activeScheduleCount ?? 0)}
           </span>
         )}
@@ -709,7 +709,7 @@ export function StudioSidebar({
           aria-label={`Workspace: ${workspaceLabel}`}
         >
           {workspaceNodeId ? (
-            <Laptop className="w-4 h-4 text-emerald-300" />
+            <Laptop className="w-4 h-4 text-amber-300" />
           ) : (
             <Server className="w-4 h-4 text-amber-300" />
           )}
@@ -811,7 +811,7 @@ export function StudioSidebar({
             className={cn("gap-1.5 min-w-0 px-1.5", workspaceMenuOpen && "bg-white/[0.09] text-zinc-100")}
           >
             {workspaceNodeId ? (
-              <Laptop className="w-4 h-4 text-emerald-300 shrink-0" />
+              <Laptop className="w-4 h-4 text-amber-300 shrink-0" />
             ) : (
               <Server className="w-4 h-4 text-amber-300 shrink-0" />
             )}
@@ -841,7 +841,7 @@ export function StudioSidebar({
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-white/[0.07] bg-agy-surface text-[10px] font-mono text-zinc-400 shrink-0"
           >
             <span
-              className={`w-1 h-1 rounded-full ${concurrency.active > 0 ? "bg-emerald-400" : "bg-zinc-600"}`}
+              className={`w-1 h-1 rounded-full ${concurrency.active > 0 ? "bg-amber-400" : "bg-zinc-600"}`}
             />
             {concurrency.active}/{concurrency.max}
           </span>
@@ -1109,7 +1109,7 @@ export function StudioSidebar({
                         size="icon-sm"
                         onClick={() => void commitProjectRename(proj.id)}
                         aria-label="Save project name"
-                        className="text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/10"
+                        className="text-amber-300 hover:text-amber-200 hover:bg-amber-500/15"
                       >
                         <Check className="w-4 h-4 md:w-3.5 md:h-3.5" />
                       </Button>

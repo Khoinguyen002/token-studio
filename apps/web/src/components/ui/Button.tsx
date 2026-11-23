@@ -52,7 +52,7 @@ const VARIANTS: Record<ButtonVariant, string> = {
     "bg-agy-surface text-zinc-100 border border-white/[0.09] hover:bg-agy-elevated hover:border-white/[0.14]",
   ghost: "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]",
   subtle: "bg-white/[0.05] text-zinc-300 hover:bg-white/[0.09] hover:text-zinc-100",
-  danger: "text-red-300 hover:text-red-200 hover:bg-red-500/12",
+  danger: "text-rose-300 hover:text-rose-200 hover:bg-rose-500/12",
   destructive: "bg-rose-500 text-white hover:bg-rose-400 shadow-sm",
   /** No colour/hover classes at all — caller supplies the full palette. */
   bare: "",

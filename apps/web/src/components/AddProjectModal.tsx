@@ -194,7 +194,7 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       {entry.isGitRepo && (
-                        <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-md bg-emerald-500/12 text-emerald-300 border border-emerald-400/20">
+                        <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-md bg-amber-500/12 text-amber-300 border border-amber-400/20">
                           <GitBranch className="w-2.5 h-2.5" />
                           git
                         </span>

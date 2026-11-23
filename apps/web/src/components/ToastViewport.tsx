@@ -231,7 +231,7 @@ function ToastCard({
               } as React.CSSProperties)
             : undefined
         }
-        className={`group relative overflow-hidden rounded-2xl bg-[#16161c]/95 backdrop-blur-xl border border-white/[0.095] ring-1 ring-inset ring-white/[0.04] shadow-[0_20px_50px_-12px_rgba(0,0,0,0.82),0_4px_16px_rgba(0,0,0,0.45)] ${
+        className={`group relative overflow-hidden rounded-2xl bg-agy-surface/95 backdrop-blur-xl border border-white/[0.095] ring-1 ring-inset ring-white/[0.04] shadow-[0_20px_50px_-12px_rgba(0,0,0,0.82),0_4px_16px_rgba(0,0,0,0.45)] ${
           dragging ? "select-none cursor-grabbing" : "cursor-grab"
         } ${toast.closing ? "agy-toast-out" : "agy-toast-in"}`}
       >

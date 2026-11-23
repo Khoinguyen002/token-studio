@@ -61,8 +61,8 @@ export function TerminalDrawer({
       theme: {
         background: "#131316",
         foreground: "#f4f4f6",
-        cursor: "#f5b942",
-        selectionBackground: "#3d3017",
+        cursor: "#cabca5",
+        selectionBackground: "#3a352c",
       },
     });
     const fitAddon = new FitAddon();

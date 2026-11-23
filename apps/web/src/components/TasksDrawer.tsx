@@ -73,7 +73,7 @@ function taskStatusBadge(status: BackgroundTaskSummary["status"]): string {
 function scheduleStatusBadge(status: ScheduledJobSummary["status"]): string {
   switch (status) {
     case "active":
-      return "bg-sky-500/15 text-sky-300 border-sky-400/30";
+      return "bg-emerald-500/15 text-emerald-300 border-emerald-400/30";
     case "fired":
     case "completed":
       return "bg-zinc-500/15 text-zinc-300 border-white/10";
@@ -247,7 +247,7 @@ export function TasksDrawer({
       {/* Header */}
       <div className="shrink-0 px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <Activity className="w-4 h-4 text-emerald-400 shrink-0" />
+          <Activity className="w-4 h-4 text-amber-400 shrink-0" />
           <h2 className="text-sm font-semibold text-zinc-100 truncate">
             Background Tasks &amp; Schedules
           </h2>

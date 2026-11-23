@@ -859,7 +859,7 @@ export function SettingsModal({
                 }}
                 className={`rounded-xl border flex flex-col bg-agy-sidebar/70 transition-colors ${
                   overZone === "right"
-                    ? "border-amber-400/50 bg-amber-950/20"
+                    ? "border-amber-400/50 bg-amber-500/10"
                     : "border-white/[0.07]"
                 }`}
               >

@@ -107,7 +107,7 @@ function ConnectPanel({ nodeId, onToast }: { nodeId: string; onToast: NotifyFn }
           <span>{issuing === kind ? "Issuing…" : copied === kind ? "Copied" : "Copy"}</span>
         </Button>
       </div>
-      <code className="block w-full overflow-x-auto whitespace-nowrap rounded-lg border border-white/[0.08] bg-agy-canvas px-3 py-2 text-[11.5px] font-mono text-emerald-200/90 select-all">
+      <code className="block w-full overflow-x-auto whitespace-nowrap rounded-lg border border-white/[0.08] bg-agy-canvas px-3 py-2 text-[11.5px] font-mono text-amber-200/90 select-all">
         {command ?? "Bấm Copy để sinh lệnh — token chỉ được tạo lúc copy."}
       </code>
     </div>
@@ -405,7 +405,7 @@ export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
     >
       <div className="h-12 px-4 flex items-center justify-between border-b border-white/[0.06] shrink-0">
         <div className="flex items-center gap-2">
-          <Laptop className="w-4 h-4 text-zinc-400" />
+          <Laptop className="w-4 h-4 text-amber-400" />
           <span className="text-sm font-semibold text-zinc-100">Remote Nodes</span>
           <span className="text-[11px] text-zinc-500 hidden sm:inline">
             connect máy local bằng 1 lệnh — đọc/ghi file như SSH
@@ -630,7 +630,7 @@ export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
               {execOpen && (
                 <div className="border-t border-white/[0.06] bg-agy-surface/50 px-2.5 py-2 space-y-1.5 shrink-0">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[11px] font-mono text-emerald-300/80 shrink-0">
+                    <span className="text-[11px] font-mono text-amber-300/80 shrink-0">
                       {selectedNode.platform === "Windows" ? ">" : "$"}
                     </span>
                     <input

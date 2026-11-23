@@ -1086,7 +1086,7 @@ function ImagePreviewModal({
         onClick={(e) => e.stopPropagation()}
         className="agy-pop-in relative max-w-[92vw] max-h-[90vh] flex flex-col items-center gap-2.5"
       >
-        <div className="w-full max-w-[90vw] flex items-center justify-between gap-3 px-3 py-1.5 rounded-xl bg-[#16161c]/95 border border-white/[0.1] shadow-lg">
+        <div className="w-full max-w-[90vw] flex items-center justify-between gap-3 px-3 py-1.5 rounded-xl bg-agy-surface/95 border border-white/[0.1] shadow-lg">
           <div className="flex items-center gap-2 min-w-0 text-xs text-zinc-200">
             <span className="truncate font-medium">{current.name}</span>
             {current.size ? (
@@ -1219,9 +1219,9 @@ const TurnItem = memo(function TurnItem({
                 <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
               )}
               {turn.trigger === "schedule" ? (
-                <Clock className="w-3.5 h-3.5 text-sky-400" />
+                <Clock className="w-3.5 h-3.5 text-amber-300" />
               ) : (
-                <Activity className="w-3.5 h-3.5 text-emerald-400" />
+                <Activity className="w-3.5 h-3.5 text-amber-400" />
               )}
               <span className="font-medium">
                 {turn.trigger === "schedule" ? "Scheduled wakeup" : "Background task wakeup"}
@@ -1886,7 +1886,7 @@ const ChatComposer = memo(function ChatComposer({
                         {item.kind === "skill" ? (
                           <Sparkles className="w-3.5 h-3.5 text-amber-300/90" />
                         ) : item.kind === "mcp" ? (
-                          <Plug className="w-3.5 h-3.5 text-sky-300/90" />
+                          <Plug className="w-3.5 h-3.5 text-amber-400/90" />
                         ) : (
                           <Wrench className="w-3.5 h-3.5 text-zinc-400" />
                         )}
@@ -2160,7 +2160,7 @@ const ChatComposer = memo(function ChatComposer({
                   {chip.kind === "skill" ? (
                     <Sparkles className="w-3 h-3 text-amber-300 shrink-0" />
                   ) : chip.kind === "mcp" ? (
-                    <Plug className="w-3 h-3 text-sky-300 shrink-0" />
+                    <Plug className="w-3 h-3 text-amber-400 shrink-0" />
                   ) : (
                     <Wrench className="w-3 h-3 text-zinc-300 shrink-0" />
                   )}
@@ -2432,7 +2432,7 @@ const ChatComposer = memo(function ChatComposer({
                       }}
                       className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
                     >
-                      <ImageIcon className="w-4 h-4 shrink-0 text-emerald-300" />
+                      <ImageIcon className="w-4 h-4 shrink-0 text-amber-200/90" />
                       <div className="flex-1 min-w-0 whitespace-normal">
                         <div className="text-xs font-medium leading-tight">Upload ảnh</div>
                         <div className="text-[10px] text-zinc-500 mt-0.5">Bộ chọn chỉ hiện ảnh</div>
@@ -2635,7 +2635,7 @@ const ChatComposer = memo(function ChatComposer({
                   onClick={onAbort}
                   title="Stop generation"
                   aria-label="Stop generation"
-                  className="bg-white/[0.07] hover:bg-red-500/15 border border-white/[0.09] hover:border-red-400/30 text-red-400 hover:text-red-300"
+                  className="bg-white/[0.07] hover:bg-rose-500/15 border border-white/[0.09] hover:border-rose-400/30 text-rose-400 hover:text-rose-300"
                 >
                   <Square className="w-3 h-3 sm:w-2.5 sm:h-2.5 fill-current" />
                 </Button>
@@ -3306,7 +3306,7 @@ export function ChatCanvas({
                         onClick={() => setShowSummaryPreview((v) => !v)}
                         className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
                       >
-                        <FileText className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-emerald-300" />
+                        <FileText className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-amber-300" />
                         <div className="flex-1 min-w-0 whitespace-normal">
                           <div className="text-xs font-medium leading-tight">
                             {session.handoverKind === "revert"
@@ -3353,12 +3353,12 @@ export function ChatCanvas({
                 <Activity
                   className={cn(
                     "w-4.5 h-4.5 sm:w-3.5 sm:h-3.5",
-                    runningTaskCount > 0 ? "text-emerald-400" : "",
+                    runningTaskCount > 0 ? "text-amber-300" : "",
                   )}
                 />
                 <span className="hidden sm:inline">Tasks</span>
                 {runningTaskCount + activeScheduleCount > 0 && (
-                  <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 leading-none">
+                  <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-amber-500/20 text-amber-300 border border-amber-400/30 leading-none">
                     {runningTaskCount + activeScheduleCount}
                   </span>
                 )}

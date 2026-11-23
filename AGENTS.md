@@ -190,3 +190,45 @@ Hiện tại `admin` chỉ được NOPASSWD đúng 2 lệnh:
     admin ALL=(root) NOPASSWD: /usr/local/sbin/release-token-studio
     ```
   - Đổi path/tên script → phải grant lại, nếu không `sudo -n` sẽ fail và deploy dừng giữa đường.
+
+---
+
+## 8. Design Tokens & UI Contract
+
+Source of truth: `apps/web/src/index.css` (`@theme`) và `apps/web/src/components/ui/Button.tsx`.
+
+### Surfaces & Neutrals (Obsidian Dark)
+
+| Token / Class | Hex | Vai trò |
+|---|---|---|
+| `agy-canvas` | `#09090b` | App background, modal shell, Monaco editor canvas, PWA `theme-color` |
+| `agy-sidebar` | `#131316` | Sidebar, drawers, terminal canvas, tab rails |
+| `agy-surface` | `#16161b` | Cards, inputs, secondary buttons, toasts, lightbox bar |
+| `agy-elevated` | `#202128` | Popovers, dropdown menus, tooltips, active segmented tabs |
+| `agy-code` | `#0d0d10` | Code blocks, tool output blocks |
+
+- **Text**: `zinc-100` (`#f4f4f6`), `zinc-200` / `zinc-300` (body), `zinc-400` / `zinc-500` (secondary), `zinc-600` (muted / disabled).
+- **Borders**: `white/[0.06]` (divider), `white/[0.08–0.10]` (surface / popover), `white/[0.12–0.14]` (hover).
+
+### Primary / Brand Accent (Muted Champagne-Stone — vàng sậm)
+
+- `--color-agy-accent`: `#cabca5` — dùng cho `Button variant="primary"`, focus ring (`ring-agy-accent/40`), Monaco/xterm cursor, `GitGraph` main lane.
+- Scale `amber-*` đã được remap toàn bộ trong `@theme` (`50..950`):
+  - `50: #f8f6f2` · `100: #f2ede4` · `200: #e0d7c7` · `300: #cabca5` (`= agy-accent`) · `400: #b3a286` · `500: #98866b` · `600: #7c6d56` · `700: #615542` · `800: #473e30` · `900: #2e281f` · `950: #1c1812`.
+- Editor / Terminal selection background: `#3a352c`.
+- **Không dùng** vàng tươi Tailwind mặc định (`#fbbf24`, `#f5b942`, `#3d3017`).
+
+### Semantic Status Colors
+
+Chỉ dùng cho **trạng thái**, KHÔNG dùng làm màu brand, feature icon, hay CTA:
+
+- **Success / Online / Running / Git Added**: `emerald-*` (`300`/`400`/`500`) — online dot, terminal connected, API key configured, copied checkmark, valid token, toast success, cache hit ≥70%, HTTP 2xx, git `A`/`?`, task/schedule status `running`/`active` trong bảng status.
+- **Error / Destructive / Offline / Git Deleted**: `rose-*` (`200`/`300`/`400`/`500`/`950`) — thống nhất dùng `rose`, **cấm dùng `red-*`**.
+- **Warning / Attention**: `amber-*`.
+
+### Quy tắc bắt buộc khi thêm/sửa UI
+
+- Brand/feature icons (VPS, Remote Node, modal headers, attach menu, slash commands, active badges/dots trên sidebar & header, primary Save/confirm actions) phải dùng `agy-accent` / `amber-*` hoặc `zinc-*`. Không tự ý chọn `emerald`, `sky`, `blue`, `indigo`, `violet`, `red`.
+- Không hardcode `bg-[#...]` cho surface — dùng token `bg-agy-*`. Chỉ dùng hex trực tiếp trong config JS của Monaco/xterm/SVG canvas và phải khớp đúng hex trong bảng token.
+- Ngoại lệ duy nhất cho multi-hue: data-viz / observability cần phân biệt nhiều series (`GitGraph.tsx` lanes 1..7 & ref tags; `LogInspectorModal.tsx` correlation IDs & wire role/level badges).
+- **Typography & Controls**: `--font-sans`, `--font-mono`; nút bấm ưu tiên `<Button>` (`apps/web/src/components/ui/Button.tsx`, `rounded-full`, mobile touch targets lớn hơn desktop).

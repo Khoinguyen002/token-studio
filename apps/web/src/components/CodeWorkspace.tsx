@@ -50,8 +50,8 @@ const defineAgyTheme: BeforeMount = (monaco) => {
       "editor.background": "#09090b",
       "editorGutter.background": "#09090b",
       "editor.lineHighlightBackground": "#16161b",
-      "editor.selectionBackground": "#3d3017",
-      "editorCursor.foreground": "#f5b942",
+      "editor.selectionBackground": "#3a352c",
+      "editorCursor.foreground": "#cabca5",
       "editorLineNumber.foreground": "#52525b",
       "editorLineNumber.activeForeground": "#f4f4f5",
     },
@@ -241,7 +241,7 @@ export function CodeWorkspace({
               className={cn(
                 "gap-1 border transition-colors",
                 isDirty
-                  ? "border-emerald-400/30 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                  ? "border-amber-400/35 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
                   : "border-white/[0.06] bg-agy-surface text-zinc-600",
               )}
             >

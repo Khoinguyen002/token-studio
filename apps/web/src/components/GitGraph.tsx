@@ -9,7 +9,7 @@ const LANE_W = 14;
 const NODE_R = 3.5;
 const MID_Y = ROW_H / 2;
 const LANE_COLORS = [
-  "#fbbf24", // amber
+  "#cabca5", // agy-accent (primary lane)
   "#38bdf8", // sky
   "#34d399", // emerald
   "#a78bfa", // violet
@@ -19,7 +19,7 @@ const LANE_COLORS = [
   "#f472b6", // pink
 ];
 
-const laneColor = (lane: number): string => LANE_COLORS[lane % LANE_COLORS.length] ?? "#fbbf24";
+const laneColor = (lane: number): string => LANE_COLORS[lane % LANE_COLORS.length] ?? "#cabca5";
 const laneX = (lane: number) => lane * LANE_W + LANE_W / 2;
 
 interface RowLayout {
