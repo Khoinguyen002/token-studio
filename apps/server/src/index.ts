@@ -2265,7 +2265,11 @@ function serveNodeScript(c: Context, file: string): Response {
   }
   const target = path.join(NODE_ASSETS_DIR, file);
   if (!fs.existsSync(target)) return c.text("Node script missing on server", 500);
-  return new Response(fs.readFileSync(target), {
+  let content = fs.readFileSync(target);
+  if (content.length >= 3 && content[0] === 0xef && content[1] === 0xbb && content[2] === 0xbf) {
+    content = content.subarray(3);
+  }
+  return new Response(content, {
     headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
   });
 }

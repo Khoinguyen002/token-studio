@@ -1405,3 +1405,14 @@ test("k-node.sh over /tunnel/ws multiplexed WebSocket: rpc ops, async exec+list+
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("k-node.ps1 has no UTF-8 BOM and stays pure ASCII for PowerShell 5.1 irm | iex", () => {
+  const scriptPath = path.join(REPO_ROOT, "apps/server/assets/k-node.ps1");
+  const bytes = fs.readFileSync(scriptPath);
+  const hasBom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+  assert.equal(hasBom, false, "k-node.ps1 must not start with a UTF-8 BOM");
+  const text = bytes.toString("utf8");
+  assert.ok(text.startsWith("# K Studio - "), "k-node.ps1 must start with '# K Studio - '");
+  const nonAscii = bytes.filter((b) => b > 0x7f);
+  assert.equal(nonAscii.length, 0, "k-node.ps1 must contain only ASCII bytes");
+});

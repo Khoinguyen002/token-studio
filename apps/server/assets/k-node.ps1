@@ -1,4 +1,4 @@
-﻿# K Studio — remote node connector (Windows, PowerShell 5.1+ / PowerShell 7).
+# K Studio - remote node connector (Windows, PowerShell 5.1+ / PowerShell 7).
 # Outbound WebSocket (/tunnel/ws) with automatic HTTP long-poll fallback (/tunnel/poll).
 # Run from cmd.exe or PowerShell:
 #   powershell -NoProfile -Command "$env:K_URL='https://HOST'; $env:K_TOKEN='knc_...'; $env:K_INSTALL_SERVICE='1'; irm https://HOST/tunnel/k-node.ps1 | iex"
