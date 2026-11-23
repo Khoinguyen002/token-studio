@@ -796,13 +796,40 @@ export function StudioSidebar({
             : "opacity-100 pointer-events-auto delay-75"
         }`}
       >
-      {/* Brand Header */}
-      <div className="h-12 px-3 md:px-3.5 flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
+      {/* Brand Header — workspace switcher (VPS default / remote node) lives here */}
+      <div
+        ref={workspaceMenuRef}
+        className="relative h-12 px-3 md:px-3.5 flex items-center justify-between shrink-0"
+      >
+        <div className="flex items-center gap-1.5 min-w-0">
           <StudioMark className="w-4.5 h-4.5 shrink-0" />
-          <span className="font-semibold text-[14px] md:text-[14.5px] tracking-tight text-zinc-100 truncate">
-            K Studio
-          </span>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setWorkspaceMenuOpen((v) => !v)}
+            aria-haspopup="menu"
+            aria-expanded={workspaceMenuOpen}
+            title={workspaceNodeId ? `Remote node: ${workspaceLabel}` : "VPS (server local)"}
+            className={cn("gap-1.5 min-w-0 px-1.5", workspaceMenuOpen && "bg-white/[0.09] text-zinc-100")}
+          >
+            {workspaceNodeId ? (
+              <Laptop className="w-4 h-4 text-emerald-300 shrink-0" />
+            ) : (
+              <Server className="w-4 h-4 text-amber-300 shrink-0" />
+            )}
+            <span className="truncate font-semibold text-[13px] md:text-[13.5px] text-zinc-100">
+              {workspaceLabel}
+            </span>
+            {workspaceNodeId && workspaceNode && !workspaceNode.online && (
+              <span className="text-[10px] text-rose-300 shrink-0">offline</span>
+            )}
+            <ChevronDown
+              className={cn(
+                "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-150",
+                workspaceMenuOpen && "rotate-180",
+              )}
+            />
+          </Button>
           {!wsConnected && (
             <span
               title="Reconnecting..."
@@ -830,39 +857,6 @@ export function StudioSidebar({
             <PanelLeftClose className="w-4 h-4" />
           </Button>
         </div>
-      </div>
-
-      {/* Workspace switcher — VPS (default) or a remote node route */}
-      <div ref={workspaceMenuRef} className="relative px-2.5 md:px-3 pb-2 shrink-0">
-        <Button
-          align="between"
-          variant="secondary"
-          size="md"
-          fullWidth
-          onClick={() => setWorkspaceMenuOpen((v) => !v)}
-          aria-haspopup="menu"
-          aria-expanded={workspaceMenuOpen}
-          title={workspaceNodeId ? `Remote node: ${workspaceLabel}` : "VPS (server local)"}
-          className={cn("gap-2", workspaceMenuOpen && "bg-white/[0.09]")}
-        >
-          <span className="flex items-center gap-2 min-w-0">
-            {workspaceNodeId ? (
-              <Laptop className="w-4 h-4 text-emerald-300 shrink-0" />
-            ) : (
-              <Server className="w-4 h-4 text-amber-300 shrink-0" />
-            )}
-            <span className="truncate font-medium text-zinc-100">{workspaceLabel}</span>
-            {workspaceNodeId && workspaceNode && !workspaceNode.online && (
-              <span className="text-[10px] text-rose-300 shrink-0">offline</span>
-            )}
-          </span>
-          <ChevronDown
-            className={cn(
-              "w-3.5 h-3.5 text-zinc-500 shrink-0 transition-transform duration-150",
-              workspaceMenuOpen && "rotate-180",
-            )}
-          />
-        </Button>
 
         {workspaceMenuOpen && (
           <div className="agy-pop-in absolute left-2.5 right-2.5 md:left-3 md:right-3 top-full mt-1 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-50 space-y-px">
@@ -922,7 +916,7 @@ export function StudioSidebar({
             ))}
             {nodes.length === 0 && (
               <p className="px-2.5 py-2 text-[11px] text-zinc-500 leading-relaxed">
-                Chưa có node. Mở Remote Nodes để tạo + lấy lệnh connect.
+                Chưa có node. Bấm Manage nodes bên dưới để tạo + lấy lệnh connect.
               </p>
             )}
             <div className="mt-1 pt-1 border-t border-white/[0.07]">
