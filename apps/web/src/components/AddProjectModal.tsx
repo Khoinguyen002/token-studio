@@ -1,22 +1,32 @@
-import type { BrowseDirEntry, BrowseDirResponse } from "@studio/protocol";
-import { ArrowUp, Folder, FolderPlus, GitBranch, Home, X } from "lucide-react";
+import { ArrowUp, Folder, FolderPlus, Home, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
 
+interface NodeFolderEntry {
+  name: string;
+  path: string;
+}
+
+interface NodeFolderBrowse {
+  currentPath: string;
+  parentPath: string | null;
+  entries: NodeFolderEntry[];
+}
+
 interface AddProjectModalProps {
   open: boolean;
-  /** null/undefined = browse the VPS disk; otherwise browse this node's root. */
-  nodeId?: string | null;
+  /** Remote node whose filesystem is browsed relative to its root. */
+  nodeId: string;
   onClose: () => void;
   onConfirm: (path: string, name?: string) => Promise<void>;
   onToast: NotifyFn;
 }
 
 export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: AddProjectModalProps) {
-  const [browse, setBrowse] = useState<BrowseDirResponse | null>(null);
+  const [browse, setBrowse] = useState<NodeFolderBrowse | null>(null);
   const [selectedPath, setSelectedPath] = useState("");
   const [customName, setCustomName] = useState("");
   const [loading, setLoading] = useState(false);
@@ -26,30 +36,20 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
     async (targetPath?: string) => {
       setLoading(true);
       try {
-        if (nodeId) {
-          // Node mode: paths are relative to the node root; "" = root itself.
-          const rel = targetPath ?? "";
-          const res = await api.nodeList(nodeId, rel);
-          const dirs: BrowseDirEntry[] = res.entries
-            .filter((e) => e.type === "directory")
-            .map((e) => ({ name: e.name, path: e.path, isGitRepo: false }));
-          setBrowse({
-            currentPath: res.path,
-            parentPath: rel ? rel.split("/").slice(0, -1).join("/") : null,
-            homePath: "",
-            entries: dirs,
-            truncated: false,
-          });
-          setSelectedPath(res.path);
-        } else {
-          const res = await api.browseDir(targetPath);
-          setBrowse(res);
-          if (targetPath) {
-            setSelectedPath(res.currentPath);
-          }
-        }
+        // Paths are relative to the node root; "" = root itself.
+        const rel = targetPath ?? "";
+        const res = await api.nodeList(nodeId, rel);
+        const dirs: NodeFolderEntry[] = res.entries
+          .filter((e) => e.type === "directory")
+          .map((e) => ({ name: e.name, path: e.path }));
+        setBrowse({
+          currentPath: res.path,
+          parentPath: rel ? rel.split("/").slice(0, -1).join("/") : null,
+          entries: dirs,
+        });
+        setSelectedPath(res.path);
       } catch (err) {
-        onToast(err instanceof Error ? err.message : "Failed to browse directory", "error");
+        onToast(err instanceof Error ? err.message : "Failed to browse node directory", "error");
       } finally {
         setLoading(false);
       }
@@ -66,10 +66,6 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
 
   const handleSubmit = async () => {
     const target = selectedPath.trim();
-    if (!target && !nodeId) {
-      onToast("Hãy chọn một thư mục hoặc nhập đường dẫn tuyệt đối.", "warning");
-      return;
-    }
     setSubmitting(true);
     try {
       await onConfirm(target, customName.trim() || undefined);
@@ -105,7 +101,7 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
       <div className="p-4 sm:p-5 space-y-3.5 overflow-y-auto flex-1">
         <div className="space-y-1">
           <label className="text-xs font-medium text-zinc-300">
-            {nodeId ? "Project Directory (relative to node root — empty = root)" : "Project Directory Path"}
+            Project Directory (relative to node root — empty = root)
           </label>
           <input
             value={selectedPath}
@@ -113,7 +109,7 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
             onKeyDown={(e) => {
               if (e.key === "Enter") void handleSubmit();
             }}
-            placeholder={nodeId ? "vd: apps/web — để trống = root node" : "/Users/admin/Documents/my-project"}
+            placeholder="vd: apps/web — để trống = root node"
             className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 transition-colors"
           />
         </div>
@@ -130,14 +126,14 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
           />
         </div>
 
-        {/* Local Folder Browser */}
+        {/* Remote Node Folder Browser */}
         <div className="border border-white/[0.08] rounded-xl overflow-hidden bg-agy-sidebar/70">
           <div className="px-2.5 py-2 border-b border-white/[0.06] flex items-center justify-between gap-2 bg-agy-surface/70">
             <div className="flex items-center gap-1 min-w-0">
               <Button
                 size="icon-sm"
                 onClick={() => void loadDir()}
-                title="Home"
+                title="Node root"
                 className="shrink-0"
               >
                 <Home className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
@@ -152,10 +148,10 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
                 <ArrowUp className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               </Button>
               <span className="text-[11px] font-mono text-zinc-400 truncate">
-                {browse?.currentPath ?? "..."}
+                {browse ? (browse.currentPath || "/") : "..."}
               </span>
             </div>
-            {browse && browse.currentPath !== browse.homePath && (
+            {browse && browse.currentPath !== "" && (
               <Button
                 variant="bare"
                 size="sm"
@@ -193,12 +189,6 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
                       <span className="truncate font-mono">{entry.name}</span>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      {entry.isGitRepo && (
-                        <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-md bg-amber-500/12 text-amber-300 border border-amber-400/20">
-                          <GitBranch className="w-2.5 h-2.5" />
-                          git
-                        </span>
-                      )}
                       <Button
                         size="sm"
                         variant="subtle"
@@ -215,11 +205,6 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
               })
             )}
           </div>
-          {browse?.truncated && (
-            <div className="px-3 py-1.5 bg-agy-surface/70 border-t border-white/[0.06] text-[10.5px] text-zinc-500">
-              Showing first 200 folders. Type full path above if not listed.
-            </div>
-          )}
         </div>
       </div>
 
@@ -230,7 +215,7 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
         <Button
           variant="primary"
           size="md"
-          disabled={submitting || !selectedPath.trim()}
+          disabled={submitting}
           onClick={() => void handleSubmit()}
           className="gap-1.5 font-semibold"
         >

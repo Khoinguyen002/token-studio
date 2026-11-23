@@ -1,11 +1,13 @@
 import {
   isNightDiscountActive,
   type AdapterStatus,
+  type FleetHubInfo,
   type SessionContextStats,
   type RemoteNodeSummary,
   type SlashCommandItem,
   type TokenPlanModel,
 } from "@studio/protocol";
+import { Laptop, RefreshCw, Server } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Navigate, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import { AddProjectModal } from "./components/AddProjectModal";
@@ -23,9 +25,56 @@ import {
   type ToastItem,
   type ToastVariant,
 } from "./components/ToastViewport";
+import { Button } from "./components/ui/Button";
 import { DRAFT_SESSION_ID, useStudioSessions } from "./hooks/useStudioSessions";
 import { useVisualViewport } from "./hooks/useVisualViewport";
 import { api, initClientToken, type HealthResponse } from "./lib/api";
+
+const LAST_NODE_STORAGE_KEY = "token_studio_last_node";
+
+function useToastQueue() {
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const dismissTimersRef = useRef<Map<string, number>>(new Map());
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => {
+      const target = prev.find((t) => t.id === id);
+      if (!target || target.closing) return prev;
+      return prev.map((t) => (t.id === id ? { ...t, closing: true } : t));
+    });
+    if (dismissTimersRef.current.has(id)) return;
+    const timer = window.setTimeout(() => {
+      dismissTimersRef.current.delete(id);
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 180);
+    dismissTimersRef.current.set(id, timer);
+  }, []);
+
+  const showToast: NotifyFn = useCallback((message: string, variant: ToastVariant = "info") => {
+    const trimmed = message.trim();
+    if (!trimmed) return;
+
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const ttl = variant === "error" ? 6500 : variant === "warning" ? 5200 : 3800;
+    setToasts((prev) => {
+      if (prev.some((t) => !t.closing && t.message === trimmed && t.variant === variant)) {
+        return prev;
+      }
+      const next = [...prev, { id, message: trimmed, variant, durationMs: ttl }];
+      return next.length > 5 ? next.slice(next.length - 5) : next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const timers = dismissTimersRef.current;
+    return () => {
+      for (const t of timers.values()) window.clearTimeout(t);
+      timers.clear();
+    };
+  }, []);
+
+  return { toasts, showToast, dismissToast };
+}
 
 const DEFAULT_LEFT_WIDTH = 264;
 const MIN_LEFT_WIDTH = 200;
@@ -78,48 +127,11 @@ function StandaloneWorkspaceView({
   const [nodeId, setNodeId] = useState<string | null>(null);
   const [title, setTitle] = useState<string>("Workspace");
   const [error, setError] = useState<string | null>(null);
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const dismissTimersRef = useRef<Map<string, number>>(new Map());
+  const { toasts, showToast, dismissToast } = useToastQueue();
   const requestedFile = useMemo(
     () => (initialFile ? { path: initialFile, nonce: 1, sessionId } : null),
     [initialFile, sessionId],
   );
-
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => {
-      const target = prev.find((t) => t.id === id);
-      if (!target || target.closing) return prev;
-      return prev.map((t) => (t.id === id ? { ...t, closing: true } : t));
-    });
-    if (dismissTimersRef.current.has(id)) return;
-    const timer = window.setTimeout(() => {
-      dismissTimersRef.current.delete(id);
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 180);
-    dismissTimersRef.current.set(id, timer);
-  }, []);
-
-  const showToast: NotifyFn = useCallback((message: string, variant: ToastVariant = "info") => {
-    const trimmed = message.trim();
-    if (!trimmed) return;
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const ttl = variant === "error" ? 6500 : variant === "warning" ? 5200 : 3800;
-    setToasts((prev) => {
-      if (prev.some((t) => !t.closing && t.message === trimmed && t.variant === variant)) {
-        return prev;
-      }
-      const next = [...prev, { id, message: trimmed, variant, durationMs: ttl }];
-      return next.length > 5 ? next.slice(next.length - 5) : next;
-    });
-  }, []);
-
-  useEffect(() => {
-    const timers = dismissTimersRef.current;
-    return () => {
-      for (const t of timers.values()) window.clearTimeout(t);
-      timers.clear();
-    };
-  }, []);
 
   useEffect(() => {
     initClientToken();
@@ -205,22 +217,145 @@ export function App() {
 
   return (
     <Routes>
-      <Route path="/" element={<StudioApp key="vps" workspaceNodeId={null} />} />
+      <Route path="/" element={<HubIndexRoute />} />
       <Route path="/node/:nodeId" element={<NodeWorkspaceRoute />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );
 }
 
+function HubIndexRoute() {
+  useVisualViewport();
+  const navigate = useNavigate();
+  const { toasts, showToast, dismissToast } = useToastQueue();
+  const [loading, setLoading] = useState(true);
+  const [nodes, setNodes] = useState<RemoteNodeSummary[]>([]);
+  const [hub, setHub] = useState<FleetHubInfo | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [nodesOpen, setNodesOpen] = useState(false);
+
+  const loadNodes = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await api.listNodes();
+      setNodes(res.nodes);
+      setHub(res.hub);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load nodes from sf hub");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadNodes();
+  }, [loadNodes]);
+
+  if (loading && nodes.length === 0) {
+    return (
+      <div className="app-viewport-fixed flex items-center justify-center bg-agy-canvas">
+        <span className="agy-shimmer-text text-[13.5px] font-medium">
+          Connecting to K Studio Hub
+        </span>
+      </div>
+    );
+  }
+
+  if (nodes.length > 0) {
+    let lastNodeId: string | null = null;
+    try {
+      lastNodeId = localStorage.getItem(LAST_NODE_STORAGE_KEY);
+    } catch {
+      // ignore storage failure
+    }
+    const target =
+      (lastNodeId ? nodes.find((n) => n.id === lastNodeId) : undefined) ??
+      nodes.find((n) => n.online && n.isVps) ??
+      nodes.find((n) => n.online) ??
+      nodes[0]!;
+    return <Navigate to={`/node/${encodeURIComponent(target.id)}`} replace />;
+  }
+
+  return (
+    <div className="app-viewport-fixed flex items-center justify-center bg-agy-canvas text-zinc-100 p-6">
+      <div className="max-w-md w-full rounded-2xl border border-white/[0.08] bg-agy-surface p-6 shadow-[0_24px_64px_rgba(0,0,0,0.55)] space-y-5">
+        <div className="flex items-start gap-3.5">
+          <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/25 flex items-center justify-center shrink-0">
+            <Server className="w-5 h-5 text-amber-300" />
+          </div>
+          <div className="space-y-1">
+            <h1 className="text-base font-semibold text-zinc-100">
+              K Studio Hub — Chưa có node nào kết nối
+            </h1>
+            <p className="text-xs text-zinc-400 leading-relaxed">
+              Mọi workspace đều chạy qua <code className="text-amber-200 font-mono">sf agent</code>{" "}
+              trên máy từ xa (VPS, PC, laptop hoặc Mac). Kết nối thiết bị đầu tiên để bắt đầu.
+            </p>
+          </div>
+        </div>
+
+        {(error || (hub && !hub.reachable && hub.error)) && (
+          <div className="rounded-xl border border-rose-500/25 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+            {error || hub?.error}
+          </div>
+        )}
+
+        <div className="flex items-center justify-end gap-2.5 pt-1">
+          <Button
+            variant="secondary"
+            size="md"
+            onClick={() => void loadNodes()}
+            disabled={loading}
+            className="gap-1.5"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+            <span>Tải lại</span>
+          </Button>
+          <Button
+            variant="primary"
+            size="md"
+            onClick={() => setNodesOpen(true)}
+            className="gap-1.5 font-semibold"
+          >
+            <Laptop className="w-3.5 h-3.5" />
+            <span>Kết nối thiết bị / Quản lý Nodes</span>
+          </Button>
+        </div>
+      </div>
+
+      <NodesModal
+        open={nodesOpen}
+        onClose={() => {
+          setNodesOpen(false);
+          void loadNodes();
+        }}
+        onToast={showToast}
+        onSelectWorkspace={(nid) => navigate(`/node/${encodeURIComponent(nid)}`)}
+        onNodesChanged={() => void loadNodes()}
+      />
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}
+
 function NodeWorkspaceRoute() {
   const { nodeId } = useParams<{ nodeId: string }>();
+  useEffect(() => {
+    if (!nodeId) return;
+    try {
+      localStorage.setItem(LAST_NODE_STORAGE_KEY, nodeId);
+    } catch {
+      // ignore
+    }
+  }, [nodeId]);
   if (!nodeId) return <Navigate to="/" replace />;
   // key: switching workspace remounts the studio — sessions, drafts and UI
-  // state of VPS and remote nodes never bleed into each other.
+  // state of each remote node never bleed into each other.
   return <StudioApp key={`node:${nodeId}`} workspaceNodeId={nodeId} />;
 }
 
-function StudioApp({ workspaceNodeId }: { workspaceNodeId: string | null }) {
+function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   useVisualViewport();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [adapters, setAdapters] = useState<AdapterStatus[]>([]);
@@ -261,47 +396,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string | null }) {
   const [sessionContextStats, setSessionContextStats] = useState<SessionContextStats | null>(null);
   const [slashCommands, setSlashCommands] = useState<SlashCommandItem[]>([]);
   const [extensionsRevision, setExtensionsRevision] = useState(0);
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
-
-  const dismissTimersRef = useRef<Map<string, number>>(new Map());
+  const { toasts, showToast, dismissToast } = useToastQueue();
   const warnedMissingKeyRef = useRef(false);
-
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => {
-      const target = prev.find((t) => t.id === id);
-      if (!target || target.closing) return prev;
-      return prev.map((t) => (t.id === id ? { ...t, closing: true } : t));
-    });
-    if (dismissTimersRef.current.has(id)) return;
-    const timer = window.setTimeout(() => {
-      dismissTimersRef.current.delete(id);
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 180);
-    dismissTimersRef.current.set(id, timer);
-  }, []);
-
-  const showToast: NotifyFn = useCallback((message: string, variant: ToastVariant = "info") => {
-    const trimmed = message.trim();
-    if (!trimmed) return;
-
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const ttl = variant === "error" ? 6500 : variant === "warning" ? 5200 : 3800;
-    setToasts((prev) => {
-      if (prev.some((t) => !t.closing && t.message === trimmed && t.variant === variant)) {
-        return prev;
-      }
-      const next = [...prev, { id, message: trimmed, variant, durationMs: ttl }];
-      return next.length > 5 ? next.slice(next.length - 5) : next;
-    });
-  }, []);
-
-  useEffect(() => {
-    const timers = dismissTimersRef.current;
-    return () => {
-      for (const t of timers.values()) window.clearTimeout(t);
-      timers.clear();
-    };
-  }, []);
 
   const refreshMeta = useCallback(async (refreshModels = false) => {
     const [h, a, m] = await Promise.all([
@@ -382,8 +478,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string | null }) {
   }, [nodesOpen, refreshNodes]);
 
   const handleSelectWorkspace = useCallback(
-    (nodeId: string | null) => {
-      navigate(nodeId ? `/node/${encodeURIComponent(nodeId)}` : "/");
+    (nodeId: string) => {
+      navigate(`/node/${encodeURIComponent(nodeId)}`);
     },
     [navigate],
   );
@@ -883,6 +979,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string | null }) {
                 nodeId={activeSession.nodeId ?? null}
                 width={rightWidth}
                 visible={drawerOpenVisual}
+                refreshNonce={studio.workspaceRefreshNonce}
                 requestedFile={requestedFile}
                 onAttachContext={(ctx) => studio.addAttachedContext(activeSession.id, ctx)}
                 onClose={() => setShowDrawer(false)}

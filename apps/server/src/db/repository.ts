@@ -134,15 +134,16 @@ function mapProjectRow(row: RawProjectRow, activeCounts?: Map<string, number>): 
 
 function mapSessionRow(row: RawSessionRow): SessionSummary {
   const workDir = String(row.work_dir);
+  const nodeId = row.node_id ? String(row.node_id) : null;
   return {
     id: String(row.id),
     kind: row.kind as SessionKind,
     projectId: row.project_id ? String(row.project_id) : null,
     projectName: row.project_name ? String(row.project_name) : undefined,
     workDir,
-    workDirExists: fs.existsSync(workDir),
+    workDirExists: nodeId ? true : fs.existsSync(workDir),
     isScratch: Boolean(row.is_scratch),
-    nodeId: row.node_id ? String(row.node_id) : null,
+    nodeId,
     title: String(row.title),
     adapterId: row.adapter_id as AdapterId,
     model: String(row.model),

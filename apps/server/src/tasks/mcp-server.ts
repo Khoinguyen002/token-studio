@@ -4,6 +4,7 @@ import path from "node:path";
 import type { PermissionMode, TaskMcpConfig } from "@studio/protocol";
 import type { Context } from "hono";
 import { z } from "zod";
+import { resolveNodeScopedPath } from "../nodes/paths.js";
 import { PathSecurityError } from "../workspace/fs.js";
 import { isInsideRoot } from "../workspace/security.js";
 import type { ScheduleManager } from "./schedule-manager.js";
@@ -18,6 +19,8 @@ export interface TaskMcpTurnContext {
   turnId: string;
   workDir: string;
   permissionMode: PermissionMode;
+  nodeId?: string;
+  nodeProjectPath?: string;
   graceTimer?: NodeJS.Timeout;
 }
 
@@ -120,6 +123,8 @@ export class TaskMcpServer {
     turnId: string;
     workDir: string;
     permissionMode: PermissionMode;
+    nodeId?: string | null;
+    nodeProjectPath?: string;
   }): TaskMcpConfig {
     const token = `ts-mcp-${crypto.randomBytes(24).toString("hex")}`;
     this.tokens.set(token, {
@@ -128,6 +133,8 @@ export class TaskMcpServer {
       turnId: params.turnId,
       workDir: params.workDir,
       permissionMode: params.permissionMode,
+      nodeId: params.nodeId ?? undefined,
+      nodeProjectPath: params.nodeProjectPath,
     });
     return {
       url: `http://127.0.0.1:${this.portProvider()}/internal/mcp`,
@@ -203,10 +210,21 @@ export class TaskMcpServer {
       inputSchema: {
         type: "object",
         properties: {
-          command: { type: "string", description: "Shell command executed via /bin/bash -lc" },
+          command: {
+            type: "string",
+            description:
+              "Shell command executed on the workspace machine (bash on Linux/macOS, powershell.exe on Windows)",
+          },
           summary: { type: "string", description: "Short 2-6 word label shown in UI" },
-          cwd: { type: "string", description: "Working directory (defaults to session workspace)" },
-          tty: { type: "boolean", description: "Allocate a real PTY (recommended for interactive logins/prompts like gh auth login)" },
+          cwd: {
+            type: "string",
+            description: "Working directory relative to the project/node workspace (defaults to session workspace)",
+          },
+          tty: {
+            type: "boolean",
+            description:
+              "Request interactive stream mode (supported locally; on remote nodes commands run with piped stdin/stdout so manage_task send_input works)",
+          },
           isDaemon: { type: "boolean", description: "Set true for long-running servers/watchers; disables normal exit wakeup (still wakes on crash)" },
           waitMsBeforeAsync: { type: "integer", minimum: 500, maximum: 15000, description: "Wait window before moving to background (default 5000, or 1000 for daemons)" },
           wakeOnExit: { type: "boolean", description: "Override whether exiting triggers an automatic wakeup turn" },
@@ -256,12 +274,26 @@ export class TaskMcpServer {
         return mcpToolErr(`Invalid arguments: ${parsed.error.issues.map((i) => i.message).join("; ")}`);
       }
       try {
-        const cwd = resolveTaskCwd(ctx.workDir, parsed.data.cwd, ctx.permissionMode);
+        let cwd: string;
+        if (ctx.nodeId) {
+          const scoped = resolveNodeScopedPath(
+            ctx.nodeProjectPath ?? "",
+            parsed.data.cwd ?? "",
+            true,
+          );
+          if (!scoped.ok) {
+            return mcpToolErr(scoped.error);
+          }
+          cwd = scoped.nodePath;
+        } else {
+          cwd = resolveTaskCwd(ctx.workDir, parsed.data.cwd, ctx.permissionMode);
+        }
         const res = await this.taskManager.startCommand({
           sessionId: ctx.sessionId,
           originTurnId: ctx.turnId,
           command: parsed.data.command,
           cwd,
+          nodeId: ctx.nodeId,
           summary: parsed.data.summary ?? parsed.data.command.slice(0, 80),
           tty: parsed.data.tty,
           isDaemon: parsed.data.isDaemon,

@@ -716,6 +716,7 @@ test("ScheduleManager: rejects impossible calendar cron and fires real one-shot 
 
 test("AgentSessionManager integration: taskMcp token injection, static prompt, wakeup merge, and deleteSessionSafe cleanup", async () => {
   const env = createTestEnv();
+  env.repo.updateSession(env.session.id, { nodeId: "test-node-1" });
   const capturedInputs = [];
   const semaphore = new ConcurrencySemaphore(2);
   const fakeRegistry = {

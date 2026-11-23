@@ -13,6 +13,7 @@ import {
 } from "../db/repository.js";
 import type { LoggerBus } from "../logging/bus.js";
 import { redactString, type RedactContext } from "../logging/redact.js";
+import type { SfClient, SfExecStream } from "../nodes/sf-client.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PTY_TASK_BRIDGE_PATH = path.resolve(__dirname, "../../scripts/pty_task_bridge.py");
@@ -38,6 +39,7 @@ export interface StartTaskParams {
   originTurnId?: string;
   command: string;
   cwd: string;
+  nodeId?: string;
   summary: string;
   tty?: boolean;
   isDaemon?: boolean;
@@ -63,7 +65,8 @@ export interface ReadTaskLogResult {
 
 interface RunningTaskHandle {
   record: BackgroundTaskRecord;
-  child: ChildProcess;
+  child?: ChildProcess;
+  remoteStream?: SfExecStream;
   logFd: number | null;
   logBytes: number;
   logTruncated: boolean;
@@ -102,6 +105,7 @@ export class BackgroundTaskManager {
   private readonly tasksRoot: string;
   private readonly redactContext?: RedactContext;
   private readonly bus?: LoggerBus;
+  private readonly sfClient?: SfClient;
   private readonly callbacks: TaskManagerCallbacks;
   private readonly running = new Map<string, RunningTaskHandle>();
   private shuttingDown = false;
@@ -111,12 +115,14 @@ export class BackgroundTaskManager {
     tasksRoot?: string;
     redactContext?: RedactContext;
     bus?: LoggerBus;
+    sfClient?: SfClient;
     callbacks?: TaskManagerCallbacks;
   }) {
     this.repo = opts.repo;
     this.tasksRoot = opts.tasksRoot ?? TASKS_ROOT;
     this.redactContext = opts.redactContext;
     this.bus = opts.bus;
+    this.sfClient = opts.sfClient;
     this.callbacks = opts.callbacks ?? {};
     fs.mkdirSync(this.tasksRoot, { recursive: true, mode: 0o700 });
   }
@@ -238,7 +244,15 @@ export class BackgroundTaskManager {
       }
     }
 
-    const tty = Boolean(params.tty);
+    const nodeId = params.nodeId?.trim() || undefined;
+    if (nodeId && !this.sfClient) {
+      throw new BackgroundTaskError(
+        "SF_NOT_CONFIGURED",
+        "sf hub client is not configured for remote background tasks.",
+      );
+    }
+
+    const tty = nodeId ? false : Boolean(params.tty);
     const isDaemon = Boolean(params.isDaemon);
     const kind: BackgroundTaskKind = isDaemon ? "daemon" : "command";
     const wakeOnExit = params.wakeOnExit ?? !isDaemon;
@@ -259,22 +273,102 @@ export class BackgroundTaskManager {
 
     const logFd = fs.openSync(logPath, "a", 0o600);
 
-    const childEnv: NodeJS.ProcessEnv = { ...process.env };
-    for (const key of STRIPPED_ENV_KEYS) {
-      delete childEnv[key];
+    let child: ChildProcess | undefined;
+    let remoteStream: SfExecStream | undefined;
+    let pid: number | null = null;
+    const displayCwd = nodeId
+      ? params.cwd
+        ? `node:${nodeId}/${params.cwd}`
+        : `node:${nodeId}`
+      : params.cwd;
+
+    let handleRef: RunningTaskHandle | null = null;
+    let earlyChunks: Buffer[] = [];
+    const earlyState: {
+      exit: { code: number | null; sig: string | null; err?: Error } | null;
+      finalized: boolean;
+    } = { exit: null, finalized: false };
+    let finalizeExitFn: ((exitCode: number | null, signal: string | null, spawnErr?: Error) => void) | null = null;
+
+    const triggerFinalize = (exitCode: number | null, signal: string | null, spawnErr?: Error) => {
+      if (earlyState.finalized) return;
+      earlyState.finalized = true;
+      if (finalizeExitFn) {
+        finalizeExitFn(exitCode, signal, spawnErr);
+      } else {
+        earlyState.exit = { code: exitCode, sig: signal, err: spawnErr };
+      }
+    };
+
+    if (nodeId) {
+      const pushRemoteChunk = (chunk: Buffer) => {
+        if (handleRef) {
+          this.writeLogChunk(handleRef, chunk);
+        } else {
+          earlyChunks.push(Buffer.from(chunk));
+        }
+      };
+
+      try {
+        remoteStream = await this.sfClient!.openExecStream(nodeId, {
+          command,
+          dir: params.cwd,
+          onStdout: pushRemoteChunk,
+          onStderr: pushRemoteChunk,
+          onExit: (code, error) => {
+            triggerFinalize(code, null, error ? new Error(error) : undefined);
+          },
+          onError: (err) => {
+            triggerFinalize(1, null, err);
+          },
+        });
+      } catch (err) {
+        try {
+          fs.closeSync(logFd);
+        } catch {
+          // ignore
+        }
+        try {
+          fs.rmSync(logPath, { force: true });
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+
+      if (this.shuttingDown) {
+        remoteStream.cancel();
+        try {
+          fs.closeSync(logFd);
+        } catch {
+          // ignore
+        }
+        try {
+          fs.rmSync(logPath, { force: true });
+        } catch {
+          // ignore
+        }
+        throw new BackgroundTaskError("SERVER_SHUTTING_DOWN", "Server is shutting down.");
+      }
+    } else {
+      const childEnv: NodeJS.ProcessEnv = { ...process.env };
+      for (const key of STRIPPED_ENV_KEYS) {
+        delete childEnv[key];
+      }
+
+      const spawnCmd = tty ? "python3" : "/bin/bash";
+      const spawnArgs = tty
+        ? [PTY_TASK_BRIDGE_PATH, params.cwd, "120", "32", "--", "/bin/bash", "-lc", command]
+        : ["-lc", command];
+
+      child = spawn(spawnCmd, spawnArgs, {
+        cwd: params.cwd,
+        env: childEnv,
+        detached: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      pid = child.pid ?? null;
     }
-
-    const spawnCmd = tty ? "python3" : "/bin/bash";
-    const spawnArgs = tty
-      ? [PTY_TASK_BRIDGE_PATH, params.cwd, "120", "32", "--", "/bin/bash", "-lc", command]
-      : ["-lc", command];
-
-    const child = spawn(spawnCmd, spawnArgs, {
-      cwd: params.cwd,
-      env: childEnv,
-      detached: true,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
 
     const startedAt = Date.now();
     const record = this.repo.insertBackgroundTask({
@@ -284,9 +378,9 @@ export class BackgroundTaskManager {
       kind,
       summary: params.summary.trim() || command.slice(0, 120),
       command,
-      cwd: params.cwd,
+      cwd: displayCwd,
       tty,
-      pid: child.pid ?? null,
+      pid,
       status: "running",
       wakeOnExit,
       wakeOnPattern: rawPattern ?? null,
@@ -302,6 +396,7 @@ export class BackgroundTaskManager {
     const handle: RunningTaskHandle = {
       record,
       child,
+      remoteStream,
       logFd,
       logBytes: 0,
       logTruncated: false,
@@ -321,14 +416,15 @@ export class BackgroundTaskManager {
     this.bus?.info("agent", "task.start", `Started ${kind} task ${id}: ${record.summary}`, {
       sessionId: params.sessionId,
       turnId: params.originTurnId,
-      data: { taskId: id, pid: child.pid, tty, isDaemon, wakeOnExit, wakeOnPattern: rawPattern },
-    });
-
-    child.stdout?.on("data", (chunk: Buffer) => {
-      this.writeLogChunk(handle, chunk);
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      this.writeLogChunk(handle, chunk);
+      data: {
+        taskId: id,
+        pid,
+        nodeId,
+        tty,
+        isDaemon,
+        wakeOnExit,
+        wakeOnPattern: rawPattern,
+      },
     });
 
     let settledInitial = false;
@@ -363,7 +459,7 @@ export class BackgroundTaskManager {
     const finalizeExit = (exitCode: number | null, signal: string | null, spawnErr?: Error) => {
       clearTimeout(waitTimer);
       if (spawnErr) {
-        this.writeLogChunk(handle, Buffer.from(`\n[spawn error: ${spawnErr.message}]\n`, "utf8"));
+        this.writeLogChunk(handle, Buffer.from(`\n[exec error: ${spawnErr.message}]\n`, "utf8"));
       }
       if (handle.logFd !== null) {
         const fd = handle.logFd;
@@ -428,17 +524,33 @@ export class BackgroundTaskManager {
       }
     };
 
-    let finalized = false;
-    child.on("error", (err) => {
-      if (finalized) return;
-      finalized = true;
-      finalizeExit(1, null, err);
-    });
-    child.on("close", (code, sig) => {
-      if (finalized) return;
-      finalized = true;
-      finalizeExit(code, sig);
-    });
+    finalizeExitFn = finalizeExit;
+    handleRef = handle;
+
+    if (earlyChunks.length > 0) {
+      const pending = earlyChunks;
+      earlyChunks = [];
+      for (const chunk of pending) {
+        this.writeLogChunk(handle, chunk);
+      }
+    }
+
+    if (child) {
+      child.stdout?.on("data", (chunk: Buffer) => {
+        this.writeLogChunk(handle, chunk);
+      });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        this.writeLogChunk(handle, chunk);
+      });
+      child.on("error", (err) => {
+        triggerFinalize(1, null, err);
+      });
+      child.on("close", (code, sig) => {
+        triggerFinalize(code, sig);
+      });
+    } else if (earlyState.exit) {
+      finalizeExit(earlyState.exit.code, earlyState.exit.sig, earlyState.exit.err);
+    }
 
     return initialPromise;
   }
@@ -523,7 +635,17 @@ export class BackgroundTaskManager {
     if (!rec || (sessionId && rec.sessionId !== sessionId)) {
       throw new BackgroundTaskError("TASK_NOT_FOUND", `Task not found: ${taskId}`);
     }
-    if (!handle || handle.record.status !== "running" || handle.child.exitCode !== null) {
+    if (!handle || handle.record.status !== "running") {
+      throw new BackgroundTaskError("TASK_NOT_RUNNING", `Task ${taskId} is not running.`);
+    }
+    if (handle.remoteStream) {
+      if (handle.remoteStream.closed) {
+        throw new BackgroundTaskError("STDIN_CLOSED", `Task ${taskId} stdin is closed.`);
+      }
+      handle.remoteStream.writeStdin(input);
+      return { ok: true };
+    }
+    if (!handle.child || handle.child.exitCode !== null) {
       throw new BackgroundTaskError("TASK_NOT_RUNNING", `Task ${taskId} is not running.`);
     }
     if (!handle.child.stdin || handle.child.stdin.destroyed) {
@@ -544,7 +666,11 @@ export class BackgroundTaskManager {
     }
 
     handle.killedIntentionally = true;
-    killProcessTree(handle.child, 1500);
+    if (handle.remoteStream) {
+      handle.remoteStream.cancel();
+    } else if (handle.child) {
+      killProcessTree(handle.child, 1500);
+    }
     await Promise.race([
       handle.exitPromise,
       new Promise<void>((resolve) => setTimeout(resolve, 2000)),
@@ -582,7 +708,11 @@ export class BackgroundTaskManager {
 
     for (const handle of handles) {
       handle.killedIntentionally = true;
-      killProcessTree(handle.child, Math.max(500, graceMs - 300));
+      if (handle.remoteStream) {
+        handle.remoteStream.cancel();
+      } else if (handle.child) {
+        killProcessTree(handle.child, Math.max(500, graceMs - 300));
+      }
     }
 
     await Promise.race([

@@ -45,6 +45,7 @@ import {
 } from "./agent/sessions.js";
 import { CloudflareAccessVerifier } from "./auth/cf-access.js";
 import {
+  CONVERSATIONS_ROOT,
   initRuntimeConfig,
   loadStoredConfig,
   saveStoredConfig,
@@ -53,6 +54,7 @@ import {
 } from "./config.js";
 import {
   closeStudioDatabase,
+  migrateLocalWorkspaceToNode,
   openStudioDatabase,
   recoverInterruptedTurns,
   recoverOrphanedBackgroundTasks,
@@ -77,6 +79,7 @@ import { maskSecretValue, type RedactContext } from "./logging/redact.js";
 import { LogStore } from "./logging/store.js";
 import { ModelCatalogService } from "./models/catalog.js";
 import { NodeMcpServer } from "./nodes/mcp-server.js";
+import { getNodeGitFileOriginal, getNodeGitLog, getNodeGitStatus } from "./nodes/git.js";
 import {
   NodeOfflineError,
   NodeTimeoutError,
@@ -87,24 +90,33 @@ import {
   resolveNodeScopedPath,
 } from "./nodes/paths.js";
 import { SfClient, type SfFsEntry } from "./nodes/sf-client.js";
-import { ConflictError, PathSecurityError, WorkspaceFsService, inferLanguage, sha256 } from "./workspace/fs.js";
-import { getGitFileOriginal, getGitLog, getGitStatus } from "./workspace/git.js";
+import { PathSecurityError, inferLanguage, sha256 } from "./workspace/fs.js";
 import {
-  assertSafeProjectPath,
-  browseDirectoriesInHome,
   ensureAttachmentsDir,
   ensureScratchDir,
   resolveAttachmentPath,
-  safeRemoveScratchDir,
 } from "./workspace/security.js";
-import { TerminalManager } from "./workspace/terminal.js";
-import { WorkspaceWatcherManager } from "./workspace/watcher.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const config = initRuntimeConfig();
 
 // Open SQLite database & recover any turns interrupted by a previous server crash/restart
 const db = openStudioDatabase(STUDIO_DB_PATH);
+const migrateTargetNodeId = process.env.SF_MIGRATE_LOCAL_TO_NODE_ID?.trim();
+if (migrateTargetNodeId) {
+  const migrateFsRoot = process.env.SF_MIGRATE_LOCAL_FS_ROOT?.trim() || "/home/admin";
+  const migRes = migrateLocalWorkspaceToNode(db, {
+    targetNodeId: migrateTargetNodeId,
+    localFsRoot: migrateFsRoot,
+    conversationsRoot: CONVERSATIONS_ROOT,
+  });
+  console.log(
+    `[token-studio] Migrated local workspace -> node=${migrateTargetNodeId} (root=${migrateFsRoot}): projectsMigrated=${migRes.projectsMigrated}, projectsMerged=${migRes.projectsMerged}, sessionsMigrated=${migRes.sessionsMigrated}, skipped=${migRes.skippedProjects.length}`,
+  );
+  if (migRes.skippedProjects.length > 0) {
+    console.warn("[token-studio] Skipped projects during local->node migration:", migRes.skippedProjects);
+  }
+}
 const recoveredCount = recoverInterruptedTurns(db);
 if (recoveredCount > 0) {
   console.log(`[token-studio] Recovered ${recoveredCount} interrupted turn(s) on boot.`);
@@ -115,20 +127,6 @@ if (recoveredTasks > 0) {
 }
 const repo = new StudioRepository(db);
 const sfClient = new SfClient(config.sfHub);
-
-// Seed default project on first boot if database has no projects yet
-if (repo.listProjects().length === 0) {
-  try {
-    const safeInitial = assertSafeProjectPath(config.workspaceRoot);
-    repo.createProject({ path: safeInitial });
-  } catch {
-    // Ignore if initial cwd is $HOME or a restricted directory
-  }
-}
-
-const fsService = new WorkspaceFsService();
-const terminalManager = new TerminalManager();
-const watcherManager = new WorkspaceWatcherManager(fsService);
 
 const registry = new AdapterRegistry({
   maxConcurrentAgents: config.maxConcurrentAgents,
@@ -250,6 +248,7 @@ const taskManager = new BackgroundTaskManager({
   repo,
   redactContext,
   bus: loggerBus,
+  sfClient,
   callbacks: {
     onTaskUpdated: (task) => {
       sessionManager.broadcastEvent({
@@ -364,55 +363,6 @@ function extractToken(req: http.IncomingMessage): string | null {
     }
   }
   return null;
-}
-
-class AuthorizedWorkDirError extends Error {
-  readonly status: 400 | 404;
-  constructor(status: 400 | 404, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
-
-function resolveAuthorizedWorkDir(params: {
-  sessionId?: string | null;
-  projectId?: string | null;
-}): string {
-  const sessionId = params.sessionId?.trim();
-  const projectId = params.projectId?.trim();
-
-  if (sessionId) {
-    const session = repo.getSession(sessionId);
-    if (!session) {
-      throw new AuthorizedWorkDirError(404, `Session not found: ${sessionId}`);
-    }
-    if (session.isScratch && !fs.existsSync(session.workDir)) {
-      return ensureScratchDir(session.id);
-    }
-    if (!fs.existsSync(session.workDir) || !fs.statSync(session.workDir).isDirectory()) {
-      throw new AuthorizedWorkDirError(
-        400,
-        `Session working directory does not exist on disk: ${session.workDir}`,
-      );
-    }
-    return fs.realpathSync(session.workDir);
-  }
-
-  if (projectId) {
-    const project = repo.getProject(projectId);
-    if (!project) {
-      throw new AuthorizedWorkDirError(404, `Project not found: ${projectId}`);
-    }
-    if (!fs.existsSync(project.path) || !fs.statSync(project.path).isDirectory()) {
-      throw new AuthorizedWorkDirError(
-        400,
-        `Project directory does not exist on disk: ${project.path}`,
-      );
-    }
-    return fs.realpathSync(project.path);
-  }
-
-  throw new AuthorizedWorkDirError(400, "Missing required ?sessionId= or ?projectId= parameter.");
 }
 
 const app = new Hono();
@@ -731,18 +681,16 @@ app.post("/api/extensions/mcp/:name/test", async (c) => {
   });
 });
 
-// ---- Safe Local Directory Browser (for Add Project / Bind Folder) ----
+// ---- Local Host Directory Browser Disabled (Pure Hub Mode) ----
 
-app.get("/api/fs/browse", async (c) => {
-  try {
-    const res = await browseDirectoriesInHome(c.req.query("path"));
-    return c.json(res);
-  } catch (err) {
-    if (err instanceof PathSecurityError) {
-      return c.json({ error: err.message }, 403);
-    }
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
-  }
+app.get("/api/fs/browse", (c) => {
+  return c.json(
+    {
+      error:
+        "Local host filesystem browsing is disabled (Pure Hub mode). Browse files through a connected remote node.",
+    },
+    410,
+  );
 });
 
 // ---- Projects CRUD ----
@@ -760,40 +708,34 @@ app.post("/api/projects", async (c) => {
   }
   try {
     const d = parsed.data;
-    if (d.nodeId) {
-      if (!assertSafeNodeId(d.nodeId)) return c.json({ error: "Invalid nodeId" }, 400);
-      let node;
-      try {
-        node = await sfClient.getNode(d.nodeId);
-      } catch (err) {
-        return nodeRouteError(c, err);
-      }
-      if (!node) return c.json({ error: `Node not found: ${d.nodeId}` }, 404);
-      const rel = assertSafeNodeRelPath(d.path);
-      // Verify the folder exists on the node before registering the project.
-      try {
-        const res = await sfClient.fsRequest(node.id, { op: "list", path: rel }, 15_000);
-        if (!res.ok) {
-          return c.json({ error: res.error || `Not a directory on node: ${rel || "/"}` }, 400);
-        }
-      } catch (err) {
-        if (err instanceof NodeOfflineError) {
-          return c.json({ error: "Node đang offline — bật sf agent hoặc wake máy trước khi thêm project." }, 409);
-        }
-        if (err instanceof NodeTimeoutError) {
-          return c.json({ error: "Node không phản hồi (timeout)." }, 504);
-        }
-        return nodeRouteError(c, err);
-      }
-      const project = repo.createProject({ path: rel, name: d.name, nodeId: d.nodeId });
-      return c.json({ project }, 201);
+    if (!d.nodeId) {
+      return c.json({ error: "nodeId is required (Pure Hub mode)." }, 400);
     }
-    if (!d.path.trim()) return c.json({ error: "Path is required." }, 400);
-    const canonicalPath = assertSafeProjectPath(d.path);
-    const project = repo.createProject({
-      path: canonicalPath,
-      name: d.name,
-    });
+    if (!assertSafeNodeId(d.nodeId)) return c.json({ error: "Invalid nodeId" }, 400);
+    let node;
+    try {
+      node = await sfClient.getNode(d.nodeId);
+    } catch (err) {
+      return nodeRouteError(c, err);
+    }
+    if (!node) return c.json({ error: `Node not found: ${d.nodeId}` }, 404);
+    const rel = assertSafeNodeRelPath(d.path);
+    // Verify the folder exists on the node before registering the project.
+    try {
+      const res = await sfClient.fsRequest(node.id, { op: "list", path: rel }, 15_000);
+      if (!res.ok) {
+        return c.json({ error: res.error || `Not a directory on node: ${rel || "/"}` }, 400);
+      }
+    } catch (err) {
+      if (err instanceof NodeOfflineError) {
+        return c.json({ error: "Node đang offline — bật sf agent hoặc wake máy trước khi thêm project." }, 409);
+      }
+      if (err instanceof NodeTimeoutError) {
+        return c.json({ error: "Node không phản hồi (timeout)." }, 504);
+      }
+      return nodeRouteError(c, err);
+    }
+    const project = repo.createProject({ path: rel, name: d.name, nodeId: d.nodeId });
     return c.json({ project }, 201);
   } catch (err) {
     if (err instanceof PathSecurityError) {
@@ -881,24 +823,23 @@ app.post("/api/sessions", async (c) => {
       if (!project) {
         return c.json({ error: `Project not found: ${d.projectId}` }, 404);
       }
-      if (
-        !project.nodeId &&
-        (!fs.existsSync(project.path) || !fs.statSync(project.path).isDirectory())
-      ) {
-        return c.json({ error: `Project directory does not exist: ${project.path}` }, 400);
+      if (!project.nodeId) {
+        return c.json(
+          { error: "Local host projects are disabled (Pure Hub mode). Migrate project to a remote node." },
+          410,
+        );
       }
-      if (d.nodeId !== undefined && (d.nodeId ?? null) !== (project.nodeId ?? null)) {
+      if (d.nodeId !== undefined && d.nodeId !== project.nodeId) {
         return c.json({ error: "nodeId does not match the project's node." }, 400);
       }
-      const effectiveNodeId = project.nodeId ?? null;
 
       const session = repo.createSession({
         id,
         kind: "project",
         projectId: project.id,
-        workDir: effectiveNodeId ? ensureScratchDir(id) : project.path,
-        isScratch: Boolean(effectiveNodeId),
-        nodeId: effectiveNodeId,
+        workDir: ensureScratchDir(id),
+        isScratch: true,
+        nodeId: project.nodeId,
         title: d.title ?? "New Project Chat",
         adapterId: d.adapterId,
         model: d.model ?? project.defaultModel ?? config.defaultModel,
@@ -907,27 +848,24 @@ app.post("/api/sessions", async (c) => {
       return c.json({ session }, 201);
     }
 
-    // Conversation (chat outside project)
-    let workDir: string;
-    let isScratch = false;
-    if (d.nodeId) {
-      workDir = ensureScratchDir(id);
-      isScratch = true;
-    } else if (d.workDir) {
-      workDir = assertSafeProjectPath(d.workDir);
-    } else {
-      // Create scratch directory eagerly so Auxiliary Drawer / Terminal works immediately
-      workDir = ensureScratchDir(id);
-      isScratch = true;
+    // Conversation (chat outside project) — Pure Hub requires a remote node
+    if (d.workDir) {
+      return c.json(
+        { error: "Binding sessions to local host directories is disabled (Pure Hub mode)." },
+        410,
+      );
+    }
+    if (!d.nodeId) {
+      return c.json({ error: "nodeId is required (Pure Hub mode)." }, 400);
     }
 
     const session = repo.createSession({
       id,
       kind: "conversation",
       projectId: null,
-      workDir,
-      isScratch,
-      nodeId: d.nodeId ?? null,
+      workDir: ensureScratchDir(id),
+      isScratch: true,
+      nodeId: d.nodeId,
       title: d.title ?? "New Conversation",
       adapterId: d.adapterId,
       model: d.model ?? config.defaultModel,
@@ -986,6 +924,15 @@ app.patch("/api/sessions/:id", async (c) => {
   }
 
   const d = parsed.data;
+  if (d.workDir !== undefined) {
+    return c.json(
+      { error: "Binding sessions to local host directories is disabled (Pure Hub mode)." },
+      410,
+    );
+  }
+  if (d.nodeId === null) {
+    return c.json({ error: "nodeId cannot be cleared in Pure Hub mode." }, 400);
+  }
   if (d.nodeId) {
     if (!assertSafeNodeId(d.nodeId)) return c.json({ error: "Invalid nodeId" }, 400);
     try {
@@ -998,7 +945,7 @@ app.patch("/api/sessions/:id", async (c) => {
   if (d.nodeId !== undefined && sessionManager.isSessionActive(sessionId)) {
     return c.json({ error: "Cannot change the remote node while a turn is running." }, 409);
   }
-  const changingWorkScope = d.workDir !== undefined || d.projectId !== undefined;
+  const changingWorkScope = d.projectId !== undefined;
 
   if (changingWorkScope) {
     if (sessionManager.isSessionActive(sessionId)) {
@@ -1021,58 +968,44 @@ app.patch("/api/sessions/:id", async (c) => {
   try {
     let nextKind = current.kind;
     let nextProjectId = current.projectId;
-    let nextWorkDir = current.workDir;
-    let nextIsScratch = current.isScratch;
     let nextNodeId = current.nodeId ?? null;
-    const oldScratchDir = current.isScratch ? current.workDir : null;
 
     if (d.projectId !== undefined) {
       if (d.projectId === null) {
         nextKind = "conversation";
         nextProjectId = null;
-        if (d.workDir) {
-          nextWorkDir = assertSafeProjectPath(d.workDir);
-          nextIsScratch = false;
-        } else if (!current.isScratch) {
-          nextWorkDir = ensureScratchDir(current.id);
-          nextIsScratch = true;
-        }
       } else {
         const project = repo.getProject(d.projectId);
         if (!project) {
           return c.json({ error: `Project not found: ${d.projectId}` }, 404);
         }
+        if (!project.nodeId) {
+          return c.json(
+            { error: "Local host projects are disabled (Pure Hub mode). Migrate project to a remote node." },
+            410,
+          );
+        }
         nextKind = "project";
         nextProjectId = project.id;
-        nextNodeId = project.nodeId ?? null;
-        nextWorkDir = project.path;
-        nextIsScratch = false;
+        nextNodeId = project.nodeId;
       }
-    } else if (d.workDir !== undefined) {
-      nextWorkDir = assertSafeProjectPath(d.workDir);
-      nextKind = "conversation";
-      nextProjectId = null;
-      nextNodeId = null;
-      nextIsScratch = false;
     }
     // Explicit nodeId wins; switching to "Conversation" keeps the current node
     // so a remote chat stays on its machine.
-    if (d.nodeId !== undefined) nextNodeId = d.nodeId ?? null;
+    if (d.nodeId !== undefined) nextNodeId = d.nodeId;
+
+    if (!nextNodeId) {
+      return c.json({ error: "Sessions require a nodeId (Pure Hub mode)." }, 400);
+    }
 
     if (nextKind === "project" && nextProjectId) {
       const proj = repo.getProject(nextProjectId);
       if (d.nodeId !== undefined && proj && nextNodeId !== (proj.nodeId ?? null)) {
         return c.json({ error: "nodeId does not match the project's node." }, 400);
       }
-      if (!nextNodeId && proj && !proj.nodeId) {
-        nextWorkDir = proj.path;
-        nextIsScratch = false;
-      }
     }
-    if (nextNodeId) {
-      nextWorkDir = ensureScratchDir(current.id);
-      nextIsScratch = true;
-    }
+    const nextWorkDir = ensureScratchDir(current.id);
+    const nextIsScratch = true;
 
     const updated = repo.updateSession(sessionId, {
       title: d.title,
@@ -1087,10 +1020,6 @@ app.patch("/api/sessions/:id", async (c) => {
       isScratch: nextIsScratch,
       nodeId: nextNodeId,
     });
-
-    if (oldScratchDir && !nextIsScratch) {
-      safeRemoveScratchDir(oldScratchDir, current.id, true);
-    }
 
     return c.json({
       session: updated ? sessionManager.enrichSessionSummary(updated) : null,
@@ -1495,39 +1424,56 @@ app.get("/api/sessions/:id/attachments/:file", (c) => {
   }
 });
 
-// ---- Session / Project Scoped Workspace APIs (Secondary Editor Drawer) ----
-
-function getWorkDirFromContext(c: { req: { query: (k: string) => string | undefined } }): string {
-  return resolveAuthorizedWorkDir({
-    sessionId: c.req.query("sessionId"),
-    projectId: c.req.query("projectId"),
-  });
-}
-
-
-// ---- Node-backed workspace (sessions bound to a remote node via ssh-fleet) ----
+// ---- Node-backed workspace (Pure Hub: sessions/projects bound to remote nodes via ssh-fleet) ----
 
 interface NodeWorkspaceScope {
   nodeId: string;
   basePath: string;
 }
 
-function getNodeScope(c: Context): NodeWorkspaceScope | null {
+function requireNodeScope(
+  c: Context,
+): { ok: true; scope: NodeWorkspaceScope } | { ok: false; res: Response } {
   const sessionId = c.req.query("sessionId")?.trim();
   if (sessionId) {
     const session = repo.getSession(sessionId);
-    if (!session?.nodeId) return null;
+    if (!session) {
+      return { ok: false, res: c.json({ error: `Session not found: ${sessionId}` }, 404) };
+    }
+    if (!session.nodeId) {
+      return {
+        ok: false,
+        res: c.json(
+          { error: "Local host workspace access is disabled (Pure Hub mode)." },
+          410,
+        ),
+      };
+    }
     const project = session.projectId ? repo.getProject(session.projectId) : null;
     const basePath = project && project.nodeId === session.nodeId ? project.path : "";
-    return { nodeId: session.nodeId, basePath };
+    return { ok: true, scope: { nodeId: session.nodeId, basePath } };
   }
   const projectId = c.req.query("projectId")?.trim();
   if (projectId) {
     const project = repo.getProject(projectId);
-    if (!project?.nodeId) return null;
-    return { nodeId: project.nodeId, basePath: project.path };
+    if (!project) {
+      return { ok: false, res: c.json({ error: `Project not found: ${projectId}` }, 404) };
+    }
+    if (!project.nodeId) {
+      return {
+        ok: false,
+        res: c.json(
+          { error: "Local host workspace access is disabled (Pure Hub mode)." },
+          410,
+        ),
+      };
+    }
+    return { ok: true, scope: { nodeId: project.nodeId, basePath: project.path } };
   }
-  return null;
+  return {
+    ok: false,
+    res: c.json({ error: "Missing required ?sessionId= or ?projectId= parameter." }, 400),
+  };
 }
 
 function nodeRouteError(c: Context, err: unknown): Response {
@@ -1595,62 +1541,40 @@ async function nodeWorkspaceTree(c: Context, scope: NodeWorkspaceScope): Promise
 }
 
 app.get("/api/workspace/tree", async (c) => {
-  const nodeScope = getNodeScope(c);
-  if (nodeScope) return nodeWorkspaceTree(c, nodeScope);
-  try {
-    const workDir = getWorkDirFromContext(c);
-    const tree = fsService.listTree(workDir);
-    return c.json({ workspaceRoot: workDir, tree });
-  } catch (err) {
-    if (err instanceof AuthorizedWorkDirError) {
-      return c.json({ error: err.message }, err.status);
-    }
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
-  }
+  const scopeRes = requireNodeScope(c);
+  if (!scopeRes.ok) return scopeRes.res;
+  return nodeWorkspaceTree(c, scopeRes.scope);
 });
 
 app.get("/api/workspace/file", async (c) => {
   const relPath = c.req.query("path");
   if (!relPath) return c.json({ error: "Missing ?path=" }, 400);
-  const nodeScope = getNodeScope(c);
-  if (nodeScope) {
-    const scoped = resolveNodeScopedPath(nodeScope.basePath, relPath, false);
-    if (!scoped.ok) return c.json({ error: scoped.error }, 400);
-    try {
-      const r = await sfClient.fsRequest(
-        nodeScope.nodeId,
-        { op: "read", path: scoped.nodePath },
-        NODE_FS_TIMEOUT_MS,
-      );
-      if (!r.ok) return c.json({ error: r.error || "read failed" }, 400);
-      const buf = Buffer.from(r.content_b64 ?? "", "base64");
-      if (isLikelyBinaryBuffer(buf)) {
-        return c.json({ error: `Refusing to read binary file: ${scoped.displayPath}` }, 400);
-      }
-      return c.json({
-        path: scoped.displayPath,
-        content: buf.toString("utf8"),
-        hash: sha256(buf),
-        size: buf.length,
-        mtimeMs: r.mtime_ms ?? 0,
-        language: inferLanguage(scoped.displayPath),
-      });
-    } catch (err) {
-      return nodeRouteError(c, err);
-    }
-  }
+  const scopeRes = requireNodeScope(c);
+  if (!scopeRes.ok) return scopeRes.res;
+  const nodeScope = scopeRes.scope;
+  const scoped = resolveNodeScopedPath(nodeScope.basePath, relPath, false);
+  if (!scoped.ok) return c.json({ error: scoped.error }, 400);
   try {
-    const workDir = getWorkDirFromContext(c);
-    const file = fsService.readFile(workDir, relPath);
-    return c.json(file);
+    const r = await sfClient.fsRequest(
+      nodeScope.nodeId,
+      { op: "read", path: scoped.nodePath },
+      NODE_FS_TIMEOUT_MS,
+    );
+    if (!r.ok) return c.json({ error: r.error || "read failed" }, 400);
+    const buf = Buffer.from(r.content_b64 ?? "", "base64");
+    if (isLikelyBinaryBuffer(buf)) {
+      return c.json({ error: `Refusing to read binary file: ${scoped.displayPath}` }, 400);
+    }
+    return c.json({
+      path: scoped.displayPath,
+      content: buf.toString("utf8"),
+      hash: sha256(buf),
+      size: buf.length,
+      mtimeMs: r.mtime_ms ?? 0,
+      language: inferLanguage(scoped.displayPath),
+    });
   } catch (err) {
-    if (err instanceof AuthorizedWorkDirError) {
-      return c.json({ error: err.message }, err.status);
-    }
-    if (err instanceof PathSecurityError) {
-      return c.json({ error: err.message }, 403);
-    }
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    return nodeRouteError(c, err);
   }
 });
 
@@ -1658,72 +1582,46 @@ app.put("/api/workspace/file", async (c) => {
   const body = SaveFileBodySchema.safeParse(await c.req.json());
   if (!body.success) return c.json({ error: body.error.flatten() }, 400);
 
-  const nodeScope = getNodeScope(c);
-  if (nodeScope) {
-    const scoped = resolveNodeScopedPath(nodeScope.basePath, body.data.path, false);
-    if (!scoped.ok) return c.json({ error: scoped.error }, 400);
-    try {
-      if (body.data.expectedHash && !body.data.force) {
-        const cur = await sfClient.fsRequest(
-          nodeScope.nodeId,
-          { op: "read", path: scoped.nodePath },
-          NODE_FS_TIMEOUT_MS,
-        );
-        const curBuf = cur.ok ? Buffer.from(cur.content_b64 ?? "", "base64") : null;
-        const currentHash = curBuf ? sha256(curBuf) : "";
-        if (currentHash && currentHash !== body.data.expectedHash) {
-          return c.json(
-            {
-              error: "File changed on the node since it was opened.",
-              code: "CONFLICT",
-              currentHash,
-            },
-            409,
-          );
-        }
-      }
-      const bytes = Buffer.from(body.data.content, "utf8");
-      const r = await sfClient.fsRequest(
+  const scopeRes = requireNodeScope(c);
+  if (!scopeRes.ok) return scopeRes.res;
+  const nodeScope = scopeRes.scope;
+  const scoped = resolveNodeScopedPath(nodeScope.basePath, body.data.path, false);
+  if (!scoped.ok) return c.json({ error: scoped.error }, 400);
+  try {
+    if (body.data.expectedHash && !body.data.force) {
+      const cur = await sfClient.fsRequest(
         nodeScope.nodeId,
-        { op: "write", path: scoped.nodePath, content_b64: bytes.toString("base64") },
+        { op: "read", path: scoped.nodePath },
         NODE_FS_TIMEOUT_MS,
       );
-      if (!r.ok) return c.json({ error: r.error || "write failed" }, 400);
-      return c.json({
-        ok: true,
-        hash: sha256(bytes),
-        size: bytes.length,
-        mtimeMs: r.mtime_ms ?? Date.now(),
-      });
-    } catch (err) {
-      return nodeRouteError(c, err);
+      const curBuf = cur.ok ? Buffer.from(cur.content_b64 ?? "", "base64") : null;
+      const currentHash = curBuf ? sha256(curBuf) : "";
+      if (currentHash && currentHash !== body.data.expectedHash) {
+        return c.json(
+          {
+            error: "File changed on the node since it was opened.",
+            code: "CONFLICT",
+            currentHash,
+          },
+          409,
+        );
+      }
     }
-  }
-
-  try {
-    const workDir = getWorkDirFromContext(c);
-    const result = fsService.writeFile(
-      workDir,
-      body.data.path,
-      body.data.content,
-      body.data.expectedHash,
-      body.data.force,
+    const bytes = Buffer.from(body.data.content, "utf8");
+    const r = await sfClient.fsRequest(
+      nodeScope.nodeId,
+      { op: "write", path: scoped.nodePath, content_b64: bytes.toString("base64") },
+      NODE_FS_TIMEOUT_MS,
     );
-    return c.json({ ok: true, ...result });
+    if (!r.ok) return c.json({ error: r.error || "write failed" }, 400);
+    return c.json({
+      ok: true,
+      hash: sha256(bytes),
+      size: bytes.length,
+      mtimeMs: r.mtime_ms ?? Date.now(),
+    });
   } catch (err) {
-    if (err instanceof AuthorizedWorkDirError) {
-      return c.json({ error: err.message }, err.status);
-    }
-    if (err instanceof PathSecurityError) {
-      return c.json({ error: err.message }, 403);
-    }
-    if (err instanceof ConflictError) {
-      return c.json(
-        { error: err.message, code: "CONFLICT", currentHash: err.currentHash },
-        409,
-      );
-    }
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    return nodeRouteError(c, err);
   }
 });
 
@@ -1731,130 +1629,96 @@ app.post("/api/workspace/path", async (c) => {
   const body = CreatePathBodySchema.safeParse(await c.req.json());
   if (!body.success) return c.json({ error: body.error.flatten() }, 400);
 
-  const nodeScope = getNodeScope(c);
-  if (nodeScope) {
-    const scoped = resolveNodeScopedPath(nodeScope.basePath, body.data.path, false);
-    if (!scoped.ok) return c.json({ error: scoped.error }, 400);
-    try {
-      const r =
-        body.data.type === "directory"
-          ? await sfClient.fsRequest(
-              nodeScope.nodeId,
-              { op: "mkdir", path: scoped.nodePath },
-              NODE_FS_TIMEOUT_MS,
-            )
-          : await sfClient.fsRequest(
-              nodeScope.nodeId,
-              {
-                op: "write",
-                path: scoped.nodePath,
-                content_b64: Buffer.from(body.data.content ?? "", "utf8").toString("base64"),
-              },
-              NODE_FS_TIMEOUT_MS,
-            );
-      if (!r.ok) return c.json({ error: r.error || "create failed" }, 400);
-      return c.json({ ok: true, path: scoped.displayPath });
-    } catch (err) {
-      return nodeRouteError(c, err);
-    }
-  }
-
+  const scopeRes = requireNodeScope(c);
+  if (!scopeRes.ok) return scopeRes.res;
+  const nodeScope = scopeRes.scope;
+  const scoped = resolveNodeScopedPath(nodeScope.basePath, body.data.path, false);
+  if (!scoped.ok) return c.json({ error: scoped.error }, 400);
   try {
-    const workDir = getWorkDirFromContext(c);
-    const res = fsService.createPath(
-      workDir,
-      body.data.path,
-      body.data.type,
-      body.data.content,
-    );
-    return c.json({ ok: true, ...res });
+    const r =
+      body.data.type === "directory"
+        ? await sfClient.fsRequest(
+            nodeScope.nodeId,
+            { op: "mkdir", path: scoped.nodePath },
+            NODE_FS_TIMEOUT_MS,
+          )
+        : await sfClient.fsRequest(
+            nodeScope.nodeId,
+            {
+              op: "write",
+              path: scoped.nodePath,
+              content_b64: Buffer.from(body.data.content ?? "", "utf8").toString("base64"),
+            },
+            NODE_FS_TIMEOUT_MS,
+          );
+    if (!r.ok) return c.json({ error: r.error || "create failed" }, 400);
+    return c.json({ ok: true, path: scoped.displayPath });
   } catch (err) {
-    if (err instanceof AuthorizedWorkDirError) {
-      return c.json({ error: err.message }, err.status);
-    }
-    if (err instanceof PathSecurityError) return c.json({ error: err.message }, 403);
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    return nodeRouteError(c, err);
   }
 });
 
 app.delete("/api/workspace/path", async (c) => {
   const relPath = c.req.query("path");
   if (!relPath) return c.json({ error: "Missing ?path=" }, 400);
-  const nodeScope = getNodeScope(c);
-  if (nodeScope) {
-    const scoped = resolveNodeScopedPath(nodeScope.basePath, relPath, false);
-    if (!scoped.ok) return c.json({ error: scoped.error }, 400);
-    try {
-      const r = await sfClient.fsRequest(
-        nodeScope.nodeId,
-        { op: "delete", path: scoped.nodePath },
-        NODE_FS_TIMEOUT_MS,
-      );
-      if (!r.ok) return c.json({ error: r.error || "delete failed" }, 400);
-      return c.json({ ok: true });
-    } catch (err) {
-      return nodeRouteError(c, err);
-    }
-  }
+  const scopeRes = requireNodeScope(c);
+  if (!scopeRes.ok) return scopeRes.res;
+  const nodeScope = scopeRes.scope;
+  const scoped = resolveNodeScopedPath(nodeScope.basePath, relPath, false);
+  if (!scoped.ok) return c.json({ error: scoped.error }, 400);
   try {
-    const workDir = getWorkDirFromContext(c);
-    fsService.deletePath(workDir, relPath);
+    const r = await sfClient.fsRequest(
+      nodeScope.nodeId,
+      { op: "delete", path: scoped.nodePath },
+      NODE_FS_TIMEOUT_MS,
+    );
+    if (!r.ok) return c.json({ error: r.error || "delete failed" }, 400);
     return c.json({ ok: true });
   } catch (err) {
-    if (err instanceof AuthorizedWorkDirError) {
-      return c.json({ error: err.message }, err.status);
-    }
-    if (err instanceof PathSecurityError) return c.json({ error: err.message }, 403);
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    return nodeRouteError(c, err);
   }
 });
 
 app.get("/api/workspace/git-status", async (c) => {
-  if (getNodeScope(c)) return c.json({ isGitRepo: false, entries: [] });
+  const scopeRes = requireNodeScope(c);
+  if (!scopeRes.ok) return scopeRes.res;
+  const { nodeId, basePath } = scopeRes.scope;
   try {
-    const workDir = getWorkDirFromContext(c);
-    const status = await getGitStatus(workDir);
+    const status = await getNodeGitStatus(sfClient, nodeId, basePath);
     return c.json(status);
   } catch (err) {
-    if (err instanceof AuthorizedWorkDirError) {
-      return c.json({ error: err.message }, err.status);
-    }
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    return nodeRouteError(c, err);
   }
 });
 
 app.get("/api/workspace/git-log", async (c) => {
-  if (getNodeScope(c)) return c.json({ isGitRepo: false, commits: [] });
+  const scopeRes = requireNodeScope(c);
+  if (!scopeRes.ok) return scopeRes.res;
+  const { nodeId, basePath } = scopeRes.scope;
   const limitRaw = Number(c.req.query("limit") ?? 60);
   const limit = Number.isFinite(limitRaw)
     ? Math.min(200, Math.max(1, Math.floor(limitRaw)))
     : 60;
   try {
-    const workDir = getWorkDirFromContext(c);
-    const result = await getGitLog(workDir, limit);
+    const result = await getNodeGitLog(sfClient, nodeId, basePath, limit);
     return c.json(result);
   } catch (err) {
-    if (err instanceof AuthorizedWorkDirError) {
-      return c.json({ error: err.message }, err.status);
-    }
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    return nodeRouteError(c, err);
   }
 });
 
 app.get("/api/workspace/git-diff", async (c) => {
   const relPath = c.req.query("path");
   if (!relPath) return c.json({ error: "Missing ?path=" }, 400);
-  if (getNodeScope(c)) return c.json({ original: "", diff: "" });
+  const scopeRes = requireNodeScope(c);
+  if (!scopeRes.ok) return scopeRes.res;
+  const { nodeId, basePath } = scopeRes.scope;
   try {
-    const workDir = getWorkDirFromContext(c);
-    const result = await getGitFileOriginal(workDir, relPath);
+    const result = await getNodeGitFileOriginal(sfClient, nodeId, basePath, relPath);
     return c.json(result);
   } catch (err) {
-    if (err instanceof AuthorizedWorkDirError) {
-      return c.json({ error: err.message }, err.status);
-    }
     if (err instanceof PathSecurityError) return c.json({ error: err.message }, 403);
-    return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    return nodeRouteError(c, err);
   }
 });
 
@@ -2569,33 +2433,23 @@ server.on("upgrade", (req, socket, head) => {
     }
 
   if (
-    pathname !== "/ws/workspace" &&
     pathname !== "/ws/terminal" &&
     pathname !== "/ws/agent" &&
     pathname !== "/ws/logs"
   ) {
+    if (pathname === "/ws/workspace") {
+      socket.write("HTTP/1.1 410 Gone\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
     socket.destroy();
     return;
   }
 
-  // Validate scoped workDir (or remote node target for /ws/terminal) BEFORE upgrading
-  let scopedWorkDir: string | null = null;
+  // Require a remote node target for /ws/terminal (Pure Hub disables local host PTYs)
   let remoteTerminalTarget: { nodeId: string; dir: string } | null = null;
-  if (pathname === "/ws/workspace") {
-    try {
-      scopedWorkDir = resolveAuthorizedWorkDir({
-        sessionId: url.searchParams.get("sessionId"),
-        projectId: url.searchParams.get("projectId"),
-      });
-    } catch (err) {
-      const code = err instanceof AuthorizedWorkDirError ? err.status : 400;
-      const reason = code === 404 ? "Not Found" : "Bad Request";
-      socket.write(`HTTP/1.1 ${code} ${reason}\r\n\r\n`);
-      socket.destroy();
-      return;
-    }
-  } else if (pathname === "/ws/terminal") {
+  if (pathname === "/ws/terminal") {
     const directNodeId = url.searchParams.get("nodeId")?.trim() || "";
     const directDir = url.searchParams.get("dir")?.trim() || "";
     const termSessionId = url.searchParams.get("sessionId")?.trim() || "";
@@ -2615,11 +2469,14 @@ server.on("upgrade", (req, socket, head) => {
         socket.destroy();
         return;
       }
-      if (sess.nodeId) {
-        const proj = sess.projectId ? repo.getProject(sess.projectId) : null;
-        const dir = proj && proj.nodeId === sess.nodeId ? proj.path : "";
-        remoteTerminalTarget = { nodeId: sess.nodeId, dir };
+      if (!sess.nodeId) {
+        socket.write("HTTP/1.1 410 Gone\r\n\r\n");
+        socket.destroy();
+        return;
       }
+      const proj = sess.projectId ? repo.getProject(sess.projectId) : null;
+      const dir = proj && proj.nodeId === sess.nodeId ? proj.path : "";
+      remoteTerminalTarget = { nodeId: sess.nodeId, dir };
     } else if (termProjectId) {
       const proj = repo.getProject(termProjectId);
       if (!proj) {
@@ -2627,24 +2484,16 @@ server.on("upgrade", (req, socket, head) => {
         socket.destroy();
         return;
       }
-      if (proj.nodeId) {
-        remoteTerminalTarget = { nodeId: proj.nodeId, dir: proj.path };
-      }
-    }
-
-    if (!remoteTerminalTarget) {
-      try {
-        scopedWorkDir = resolveAuthorizedWorkDir({
-          sessionId: url.searchParams.get("sessionId"),
-          projectId: url.searchParams.get("projectId"),
-        });
-      } catch (err) {
-        const code = err instanceof AuthorizedWorkDirError ? err.status : 400;
-        const reason = code === 404 ? "Not Found" : "Bad Request";
-        socket.write(`HTTP/1.1 ${code} ${reason}\r\n\r\n`);
+      if (!proj.nodeId) {
+        socket.write("HTTP/1.1 410 Gone\r\n\r\n");
         socket.destroy();
         return;
       }
+      remoteTerminalTarget = { nodeId: proj.nodeId, dir: proj.path };
+    } else {
+      socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+      socket.destroy();
+      return;
     }
   }
 
@@ -2654,35 +2503,15 @@ server.on("upgrade", (req, socket, head) => {
       return;
     }
 
-    if (pathname === "/ws/workspace" && scopedWorkDir) {
-      watcherManager.attach(scopedWorkDir, ws);
-      return;
-    }
-
-    if (pathname === "/ws/terminal") {
+    if (pathname === "/ws/terminal" && remoteTerminalTarget) {
       const cols = Number(url.searchParams.get("cols") ?? 100);
       const rows = Number(url.searchParams.get("rows") ?? 28);
       const termSessionId = url.searchParams.get("sessionId") || undefined;
-      if (remoteTerminalTarget) {
-        attachRemoteTerminalBridge(ws, remoteTerminalTarget, {
-          cols,
-          rows,
-          sessionId: termSessionId,
-        });
-        return;
-      }
-      if (scopedWorkDir) {
-        loggerBus.info(
-          "terminal",
-          "terminal.spawn",
-          `PTY attached (${cols}x${rows}) at ${scopedWorkDir}`,
-          {
-            traceId: `term-${crypto.randomUUID().slice(0, 8)}`,
-            sessionId: termSessionId,
-          },
-        );
-        terminalManager.attach(ws, scopedWorkDir, cols, rows);
-      }
+      attachRemoteTerminalBridge(ws, remoteTerminalTarget, {
+        cols,
+        rows,
+        sessionId: termSessionId,
+      });
       return;
     }
 
@@ -2852,8 +2681,6 @@ const shutdown = async () => {
   llmProxy.disposeAll();
   await sessionManager.abortAllAndShutdown(3000);
   await taskManager.shutdownAll(1500);
-  terminalManager.killAll();
-  await watcherManager.stopAll();
   for (const client of wss.clients) {
     try {
       client.close();

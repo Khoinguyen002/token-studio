@@ -10,9 +10,15 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
-import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
+import {
+  closeStudioDatabase,
+  migrateLocalWorkspaceToNode,
+  openStudioDatabase,
+} from "../../dist/db/database.js";
+import { StudioRepository } from "../../dist/db/repository.js";
 import { redactString, redactValue } from "../../dist/logging/redact.js";
 import { LogStore } from "../../dist/logging/store.js";
+import { getNodeGitFileOriginal, getNodeGitLog, getNodeGitStatus } from "../../dist/nodes/git.js";
 import { NodeMcpServer } from "../../dist/nodes/mcp-server.js";
 import {
   assertSafeNodeId,
@@ -22,6 +28,10 @@ import {
   resolveNodeScopedPath,
 } from "../../dist/nodes/paths.js";
 import { SfClient } from "../../dist/nodes/sf-client.js";
+import { TaskMcpServer } from "../../dist/tasks/mcp-server.js";
+import { ScheduleManager } from "../../dist/tasks/schedule-manager.js";
+import { BackgroundTaskManager } from "../../dist/tasks/task-manager.js";
+import { PathSecurityError } from "../../dist/workspace/fs.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../../..");
 const SF_REPO_DIR =
@@ -341,6 +351,9 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
   let hubProc = null;
   let agentProc = null;
   let mcpHttpServer = null;
+  let taskMcpHttpServer = null;
+  let taskManager = null;
+  let taskDb = null;
 
   try {
     hubProc = spawn(
@@ -701,16 +714,185 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     assert.match(shellOutput, /apps/);
     assert.match(shellOutput, /__SHELL_OK__/);
 
+    // Remote Git UI E2E (git-status, git-log, git-diff, non-git dir, traversal guard)
+    const gitRepoDir = path.join(agentRoot, "git-repo");
+    fs.mkdirSync(gitRepoDir, { recursive: true });
+    execFileSync("git", ["init"], { cwd: gitRepoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: gitRepoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: gitRepoDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(gitRepoDir, "hello.txt"), "hello v1\n", "utf8");
+    execFileSync("git", ["add", "hello.txt"], { cwd: gitRepoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "feat: initial commit"], { cwd: gitRepoDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(gitRepoDir, "hello.txt"), "hello v2\n", "utf8");
+    fs.writeFileSync(path.join(gitRepoDir, "new.txt"), "untracked\n", "utf8");
+
+    const nonGitStatus = await getNodeGitStatus(sf, "e2e-pc", "apps");
+    assert.equal(nonGitStatus.isGitRepo, false);
+    assert.deepEqual(nonGitStatus.entries, []);
+
+    const gitStatus = await getNodeGitStatus(sf, "e2e-pc", "git-repo");
+    assert.equal(gitStatus.isGitRepo, true);
+    assert.ok(gitStatus.branch && gitStatus.branch.length > 0);
+    assert.ok(gitStatus.entries.some((e) => e.path === "hello.txt" && e.status.includes("M")));
+    assert.ok(gitStatus.entries.some((e) => e.path === "new.txt" && e.status === "??"));
+
+    const gitLog = await getNodeGitLog(sf, "e2e-pc", "git-repo", 20);
+    assert.equal(gitLog.isGitRepo, true);
+    assert.equal(gitLog.commits.length, 1);
+    assert.equal(gitLog.commits[0].subject, "feat: initial commit");
+    assert.equal(gitLog.commits[0].authorName, "Test User");
+
+    const gitDiff = await getNodeGitFileOriginal(sf, "e2e-pc", "git-repo", "hello.txt");
+    assert.equal(gitDiff.original, "hello v1\n");
+    assert.match(gitDiff.diff, /-hello v1/);
+    assert.match(gitDiff.diff, /\+hello v2/);
+
+    await assert.rejects(
+      getNodeGitFileOriginal(sf, "e2e-pc", "git-repo", "../secret.txt"),
+      (err) => err instanceof PathSecurityError,
+    );
+
+    // Remote Background Task + TaskMcpServer over SfClient.openExecStream
+    const taskStateDir = path.join(tmp, "tasks-state");
+    fs.mkdirSync(taskStateDir, { recursive: true });
+    taskDb = openStudioDatabase(path.join(tmp, "tasks.db"));
+    const taskRepo = new StudioRepository(taskDb);
+    const taskProj = taskRepo.createProject({ path: "git-repo", name: "GitRepo", nodeId: "e2e-pc" });
+    const scratchDir = path.join(tmp, "scratch-sess");
+    fs.mkdirSync(scratchDir, { recursive: true });
+    const taskSess = taskRepo.createSession({
+      id: "sess-remote-task",
+      kind: "project",
+      projectId: taskProj.id,
+      workDir: scratchDir,
+      isScratch: true,
+      nodeId: "e2e-pc",
+      title: "Remote Task E2E",
+      adapterId: "codex",
+      model: "qwen4-max-preview",
+      permissionMode: "acceptEdits",
+    });
+
+    const finishedEvents = [];
+    taskManager = new BackgroundTaskManager({
+      repo: taskRepo,
+      tasksRoot: taskStateDir,
+      sfClient: sf,
+      callbacks: {
+        onTaskFinished: (summary, tail) => finishedEvents.push({ summary, tail }),
+      },
+    });
+    const scheduleManager = new ScheduleManager({ repo: taskRepo });
+    let taskMcpPort = 0;
+    const taskMcp = new TaskMcpServer({
+      portProvider: () => taskMcpPort,
+      taskManager,
+      scheduleManager,
+    });
+    const taskMcpApp = new Hono();
+    taskMcpApp.all("/internal/mcp", (c) => taskMcp.handleRequest(c));
+    taskMcpHttpServer = http.createServer(getRequestListener(taskMcpApp.fetch));
+    await new Promise((resolve) => taskMcpHttpServer.listen(0, "127.0.0.1", resolve));
+    taskMcpPort = taskMcpHttpServer.address().port;
+
+    const taskToken = taskMcp.registerTurnToken({
+      sessionId: taskSess.id,
+      turnId: "turn-task-1",
+      workDir: scratchDir,
+      permissionMode: "acceptEdits",
+      nodeId: "e2e-pc",
+      nodeProjectPath: "git-repo",
+    });
+
+    const callTaskTool = async (name, args) => {
+      const res = await fetch(taskToken.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${taskToken.bearerToken}`,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      assert.equal(res.status, 200);
+      const rpc = await res.json();
+      const text = rpc.result?.content?.[0]?.text ?? "";
+      return {
+        isError: Boolean(rpc.result?.isError),
+        text,
+        data: rpc.result?.isError ? null : JSON.parse(text),
+      };
+    };
+
+    const bgStart = await callTaskTool("run_background_command", {
+      command: "pwd && echo READY && read line && echo GOT:$line",
+      summary: "Remote interactive echo",
+      wakeOnPattern: "READY",
+      waitMsBeforeAsync: 5000,
+    });
+    assert.equal(bgStart.isError, false);
+    assert.equal(bgStart.data.backgrounded, true);
+    assert.equal(bgStart.data.patternMatched, true);
+
+    const stdinRes = await callTaskTool("manage_task", {
+      action: "send_input",
+      taskId: bgStart.data.taskId,
+      input: "pure-hub-ok\n",
+    });
+    assert.equal(stdinRes.isError, false);
+
+    await waitUntilAsync(() => finishedEvents.length === 1, 8000);
+    assert.equal(finishedEvents[0].summary.status, "completed");
+    assert.equal(finishedEvents[0].summary.exitCode, 0);
+
+    const statusRes = await callTaskTool("manage_task", {
+      action: "status",
+      taskId: bgStart.data.taskId,
+    });
+    assert.equal(statusRes.isError, false);
+    assert.match(statusRes.data.output, /git-repo/);
+    assert.match(statusRes.data.output, /GOT:pure-hub-ok/);
+
+    // Remote task kill (ExecFrameCancel)
+    const sleepTask = await callTaskTool("run_background_command", {
+      command: "sleep 30",
+      summary: "Sleep daemon",
+      isDaemon: true,
+      waitMsBeforeAsync: 500,
+    });
+    assert.equal(sleepTask.isError, false);
+    assert.equal(sleepTask.data.backgrounded, true);
+
+    const killRes = await callTaskTool("manage_task", {
+      action: "kill",
+      taskId: sleepTask.data.taskId,
+    });
+    assert.equal(killRes.isError, false);
+    assert.equal(killRes.data.task.status, "killed");
+
+    scheduleManager.shutdownAll();
+    taskMcp.disposeAll();
+
     // Delete node
     await sf.deleteNode("e2e-pc");
     const afterDelete = await sf.listNodes();
     assert.equal(afterDelete.nodes.some((n) => n.id === "e2e-pc"), false);
   } finally {
+    await taskManager?.shutdownAll(500);
+    if (taskDb) closeStudioDatabase(taskDb);
     await stopChild(agentProc);
     await stopChild(hubProc);
     if (mcpHttpServer) {
       mcpHttpServer.closeAllConnections?.();
       await new Promise((resolve) => mcpHttpServer.close(() => resolve()));
+    }
+    if (taskMcpHttpServer) {
+      taskMcpHttpServer.closeAllConnections?.();
+      await new Promise((resolve) => taskMcpHttpServer.close(() => resolve()));
     }
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -801,5 +983,127 @@ test("LogStore.recordToolResult scopes reused toolCallId (item_0) by turnId with
   } finally {
     await store.close();
     fs.rmSync(logsDir, { recursive: true, force: true });
+  }
+});
+
+test("migrateLocalWorkspaceToNode migrates local projects/sessions to nodeId idempotently", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ts-purehub-mig-"));
+  const convRoot = path.join(tmp, "conversations");
+  fs.mkdirSync(convRoot, { recursive: true });
+  const db = openStudioDatabase(path.join(tmp, "studio.db"));
+  try {
+    const repo = new StudioRepository(db);
+    const p1 = repo.createProject({ path: "/home/admin/token-studio", name: "token-studio" });
+    const p2 = repo.createProject({ path: "/home/admin/realx/prod/BDS", name: "BDS" });
+    const pDupLocal = repo.createProject({ path: "/home/admin/thali-auto", name: "thali-local" });
+    const pDupRemote = repo.createProject({
+      path: "thali-auto",
+      name: "thali-auto",
+      nodeId: "vps-1",
+    });
+    const pOutside = repo.createProject({ path: "/opt/outside", name: "outside" });
+
+    repo.createSession({
+      id: "s-proj-1",
+      kind: "project",
+      projectId: p1.id,
+      workDir: p1.path,
+      isScratch: false,
+      title: "P1 chat",
+      adapterId: "codex",
+      model: "qwen4-max-preview",
+      permissionMode: "acceptEdits",
+    });
+    repo.createSession({
+      id: "s-proj-2",
+      kind: "project",
+      projectId: p2.id,
+      workDir: p2.path,
+      isScratch: false,
+      title: "P2 chat",
+      adapterId: "codex",
+      model: "qwen4-max-preview",
+      permissionMode: "acceptEdits",
+    });
+    repo.createSession({
+      id: "s-dup",
+      kind: "project",
+      projectId: pDupLocal.id,
+      workDir: pDupLocal.path,
+      isScratch: false,
+      title: "Dup chat",
+      adapterId: "codex",
+      model: "qwen4-max-preview",
+      permissionMode: "acceptEdits",
+    });
+    repo.createSession({
+      id: "s-outside",
+      kind: "project",
+      projectId: pOutside.id,
+      workDir: pOutside.path,
+      isScratch: false,
+      title: "Outside chat",
+      adapterId: "codex",
+      model: "qwen4-max-preview",
+      permissionMode: "acceptEdits",
+    });
+    repo.createSession({
+      id: "s-conv",
+      kind: "conversation",
+      projectId: null,
+      workDir: "/tmp/local-conv",
+      isScratch: false,
+      title: "Local conv",
+      adapterId: "codex",
+      model: "qwen4-max-preview",
+      permissionMode: "acceptEdits",
+    });
+
+    const res1 = migrateLocalWorkspaceToNode(db, {
+      targetNodeId: "vps-1",
+      localFsRoot: "/home/admin",
+      conversationsRoot: convRoot,
+    });
+    assert.equal(res1.projectsMigrated, 2);
+    assert.equal(res1.projectsMerged, 1);
+    assert.equal(res1.sessionsMigrated, 4);
+    assert.equal(res1.skippedProjects.length, 1);
+    assert.equal(res1.skippedProjects[0].id, pOutside.id);
+
+    const migP1 = repo.getProject(p1.id);
+    assert.equal(migP1?.nodeId, "vps-1");
+    assert.equal(migP1?.path, "token-studio");
+    const migP2 = repo.getProject(p2.id);
+    assert.equal(migP2?.nodeId, "vps-1");
+    assert.equal(migP2?.path, "realx/prod/BDS");
+    assert.equal(repo.getProject(pDupLocal.id), null);
+
+    const sDup = repo.getSession("s-dup");
+    assert.equal(sDup?.projectId, pDupRemote.id);
+    assert.equal(sDup?.nodeId, "vps-1");
+    assert.equal(sDup?.isScratch, true);
+    assert.equal(sDup?.workDir, path.join(convRoot, "s-dup"));
+    assert.equal(sDup?.workDirExists, true);
+
+    const sConv = repo.getSession("s-conv");
+    assert.equal(sConv?.nodeId, "vps-1");
+    assert.equal(sConv?.workDir, path.join(convRoot, "s-conv"));
+
+    const sOut = repo.getSession("s-outside");
+    assert.equal(sOut?.nodeId, null);
+
+    // Second run is idempotent for everything already migrated
+    const res2 = migrateLocalWorkspaceToNode(db, {
+      targetNodeId: "vps-1",
+      localFsRoot: "/home/admin",
+      conversationsRoot: convRoot,
+    });
+    assert.equal(res2.projectsMigrated, 0);
+    assert.equal(res2.projectsMerged, 0);
+    assert.equal(res2.sessionsMigrated, 0);
+    assert.equal(res2.skippedProjects.length, 1);
+  } finally {
+    closeStudioDatabase(db);
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

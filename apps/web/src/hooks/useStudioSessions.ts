@@ -197,18 +197,13 @@ function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTurn {
   }
 }
 
-export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | null = null) {
-  // Each workspace (VPS or a remote node) remembers its own last active session.
-  const storageKey = workspaceNodeId
-    ? `${ACTIVE_SESSION_STORAGE_KEY}:node:${workspaceNodeId}`
-    : ACTIVE_SESSION_STORAGE_KEY;
+export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
+  // Each remote node workspace remembers its own last active session.
+  const storageKey = `${ACTIVE_SESSION_STORAGE_KEY}:node:${workspaceNodeId}`;
   const [allProjects, setAllProjects] = useState<ProjectRecord[]>([]);
-  // Workspace scoping for projects (VPS disk vs a remote node's disk).
+  // Workspace scoping for projects (strictly bound to workspaceNodeId in Pure Hub mode).
   const projects = useMemo(
-    () =>
-      allProjects.filter((p) =>
-        workspaceNodeId ? p.nodeId === workspaceNodeId : !p.nodeId,
-      ),
+    () => allProjects.filter((p) => p.nodeId === workspaceNodeId),
     [allProjects, workspaceNodeId],
   );
   const [allSessions, setAllSessions] = useState<SessionSummary[]>([]);
@@ -253,8 +248,26 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
   const [wakeupPausedBySession, setWakeupPausedBySession] = useState<
     Record<string, WakeupPausedState | null>
   >({});
+  const [workspaceRefreshNonce, setWorkspaceRefreshNonce] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const workspaceRefreshTimerRef = useRef<number | null>(null);
+  const mutatingToolCallIdsRef = useRef<Set<string>>(new Set());
+  const scheduleWorkspaceRefresh = useCallback(() => {
+    if (workspaceRefreshTimerRef.current !== null) return;
+    workspaceRefreshTimerRef.current = window.setTimeout(() => {
+      workspaceRefreshTimerRef.current = null;
+      setWorkspaceRefreshNonce((n) => n + 1);
+    }, 400);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (workspaceRefreshTimerRef.current !== null) {
+        window.clearTimeout(workspaceRefreshTimerRef.current);
+        workspaceRefreshTimerRef.current = null;
+      }
+    };
+  }, []);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   const activeSessionRef = useRef<SessionDetail | null>(activeSession);
   const projectsRef = useRef<ProjectRecord[]>(projects);
@@ -272,14 +285,11 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
   projectsRef.current = allProjects;
   pendingFilesRef.current = pendingFilesBySession;
 
-  // Workspace scoping: VPS shows local sessions; a node route shows only that
-  // node's sessions. The raw list stays intact so WS events belonging to other
-  // workspaces never leak into this view.
+  // Workspace scoping: Pure Hub shows only the active remote node's sessions.
+  // The raw list stays intact so WS events belonging to other workspaces never
+  // leak into this view.
   const sessions = useMemo(
-    () =>
-      allSessions.filter((s) =>
-        workspaceNodeId ? s.nodeId === workspaceNodeId : !s.nodeId,
-      ),
+    () => allSessions.filter((s) => s.nodeId === workspaceNodeId),
     [allSessions, workspaceNodeId],
   );
 
@@ -352,12 +362,8 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
     }
     setRunningMap(nextRunning);
     return {
-      projects: projRes.projects.filter((p) =>
-        workspaceNodeId ? p.nodeId === workspaceNodeId : !p.nodeId,
-      ),
-      sessions: sessRes.sessions.filter((s) =>
-        workspaceNodeId ? s.nodeId === workspaceNodeId : !s.nodeId,
-      ),
+      projects: projRes.projects.filter((p) => p.nodeId === workspaceNodeId),
+      sessions: sessRes.sessions.filter((s) => s.nodeId === workspaceNodeId),
     };
   }, [workspaceNodeId]);
 
@@ -844,6 +850,25 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
           return;
         }
 
+        if (event.type === "tool_call") {
+          if (/(node_write|node_edit|node_mkdir|node_delete|node_exec)/i.test(event.toolName)) {
+            if (mutatingToolCallIdsRef.current.size > 200) {
+              mutatingToolCallIdsRef.current.clear();
+            }
+            mutatingToolCallIdsRef.current.add(event.toolCallId);
+          }
+        } else if (event.type === "tool_result") {
+          const tracked = mutatingToolCallIdsRef.current.delete(event.toolCallId);
+          if (
+            tracked ||
+            /(node_write|node_edit|node_mkdir|node_delete|node_exec)/i.test(event.toolName ?? "")
+          ) {
+            scheduleWorkspaceRefresh();
+          }
+        } else if (event.type === "turn_done") {
+          scheduleWorkspaceRefresh();
+        }
+
         // Batch high-frequency text/thinking deltas via requestAnimationFrame while preserving block order
         if (event.type === "text_delta" || event.type === "thinking_delta") {
           const seq = event.eventSeq ?? 0;
@@ -985,7 +1010,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [flushPendingDeltas, scheduleDeltaFlush, refreshLists, loadSessionDetail]);
+  }, [flushPendingDeltas, scheduleDeltaFlush, refreshLists, loadSessionDetail, scheduleWorkspaceRefresh]);
 
   // ---- Actions ----
 
@@ -1074,11 +1099,12 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
 
   const addProject = useCallback(
     async (targetPath: string, name?: string, nodeId?: string | null) => {
-      const { project } = await api.createProject({ path: targetPath, name, nodeId: nodeId ?? undefined });
+      const targetNodeId = nodeId ?? workspaceNodeId;
+      const { project } = await api.createProject({ path: targetPath, name, nodeId: targetNodeId });
       await refreshLists();
       return project;
     },
-    [refreshLists],
+    [refreshLists, workspaceNodeId],
   );
 
   const removeProject = useCallback(
@@ -1379,7 +1405,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
           const { session } = await api.createSession({
             kind: draftMeta?.kind ?? "conversation",
             projectId: draftMeta?.projectId ?? undefined,
-            nodeId: draftMeta?.nodeId ?? undefined,
+            nodeId: draftMeta?.nodeId ?? workspaceNodeId,
             title: customTitle,
             adapterId: opts.adapterId,
             model: opts.model,
@@ -1396,7 +1422,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
               ),
             );
           }
-          sessionStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, session.id);
+          sessionStorage.setItem(storageKey, session.id);
           activeSessionIdRef.current = session.id;
           setActiveSessionId(session.id);
         }
@@ -1760,6 +1786,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
     tasksBySession,
     schedulesBySession,
     wakeupPausedBySession,
+    workspaceRefreshNonce,
     refreshLists,
     refreshSessionTasks,
     killBackgroundTask,

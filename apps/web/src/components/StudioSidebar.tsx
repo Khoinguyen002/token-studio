@@ -70,9 +70,9 @@ interface StudioSidebarProps {
   onOpenSettings: () => void;
   onOpenNodes: () => void;
   onOpenLogs: () => void;
-  workspaceNodeId: string | null;
+  workspaceNodeId: string;
   nodes: RemoteNodeSummary[];
-  onSelectWorkspace: (nodeId: string | null) => void;
+  onSelectWorkspace: (nodeId: string) => void;
   onWakeNode?: (node: RemoteNodeSummary) => void;
   onToast?: NotifyFn;
 }
@@ -247,7 +247,7 @@ export function StudioSidebar({
   const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
   const workspaceMenuRef = useRef<HTMLDivElement | null>(null);
   const workspaceNode = nodes.find((n) => n.id === workspaceNodeId) ?? null;
-  const workspaceLabel = workspaceNodeId ? (workspaceNode?.name ?? "Remote node") : "VPS";
+  const workspaceLabel = workspaceNode?.name ?? workspaceNodeId;
 
   // Close the workspace menu on outside click / Escape.
   useEffect(() => {
@@ -604,11 +604,8 @@ export function StudioSidebar({
           </div>
           {options.showOriginBadge && (
             <div className="flex items-center gap-1.5 mt-0.5 min-w-0 text-[10.5px] md:text-[11px] text-zinc-500 leading-tight">
-              <span className="min-w-0 truncate flex items-center gap-1">
-                {s.nodeId && (
-                  <Laptop className="w-3 h-3 text-amber-400/85 shrink-0" aria-label="Remote node session" />
-                )}
-                {s.nodeId ? "Node" : s.kind === "project" ? (s.projectName ?? "Project") : "Conversation"}
+              <span className="min-w-0 truncate">
+                {s.kind === "project" ? (s.projectName ?? "Project") : "Conversation"}
               </span>
               <span className="shrink-0">·</span>
               <span className="shrink-0">{formatRelativeTime(s.lastMessageAt)}</span>
@@ -709,13 +706,13 @@ export function StudioSidebar({
           size="icon-md"
           tabIndex={collapsed ? 0 : -1}
           onClick={onToggleCollapsed}
-          title={`Workspace: ${workspaceLabel}`}
-          aria-label={`Workspace: ${workspaceLabel}`}
+          title={`Node: ${workspaceLabel}`}
+          aria-label={`Node: ${workspaceLabel}`}
         >
-          {workspaceNodeId ? (
-            <Laptop className="w-4 h-4 text-amber-300" />
-          ) : (
+          {workspaceNode?.isVps ? (
             <Server className="w-4 h-4 text-amber-300" />
+          ) : (
+            <Laptop className="w-4 h-4 text-amber-300" />
           )}
         </Button>
 
@@ -798,7 +795,7 @@ export function StudioSidebar({
             : "opacity-100 pointer-events-auto delay-75"
         }`}
       >
-      {/* Brand Header — workspace switcher (VPS default / remote node) lives here */}
+      {/* Brand Header — Pure Hub node switcher lives here */}
       <div
         ref={workspaceMenuRef}
         className="relative h-12 px-3 md:px-3.5 flex items-center justify-between shrink-0"
@@ -811,18 +808,18 @@ export function StudioSidebar({
             onClick={() => setWorkspaceMenuOpen((v) => !v)}
             aria-haspopup="menu"
             aria-expanded={workspaceMenuOpen}
-            title={workspaceNodeId ? `Remote node: ${workspaceLabel}` : "VPS (server local)"}
+            title={`Node: ${workspaceLabel}`}
             className={cn("gap-1.5 min-w-0 px-1.5", workspaceMenuOpen && "bg-white/[0.09] text-zinc-100")}
           >
-            {workspaceNodeId ? (
-              <Laptop className="w-4 h-4 text-amber-300 shrink-0" />
-            ) : (
+            {workspaceNode?.isVps ? (
               <Server className="w-4 h-4 text-amber-300 shrink-0" />
+            ) : (
+              <Laptop className="w-4 h-4 text-amber-300 shrink-0" />
             )}
             <span className="truncate font-semibold text-[13px] md:text-[13.5px] text-zinc-100">
               {workspaceLabel}
             </span>
-            {workspaceNodeId && workspaceNode && !workspaceNode.online && (
+            {workspaceNode && !workspaceNode.online && (
               <span className="text-[10px] text-rose-300 shrink-0">offline</span>
             )}
             <ChevronDown
@@ -862,28 +859,6 @@ export function StudioSidebar({
 
         {workspaceMenuOpen && (
           <div className="agy-pop-in absolute left-2.5 right-2.5 md:left-3 md:right-3 top-full mt-1 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-50 space-y-px">
-            <Button
-              align="start"
-              variant="bare"
-              size="auto"
-              fullWidth
-              onClick={() => {
-                setWorkspaceMenuOpen(false);
-                onSelectWorkspace(null);
-              }}
-              className={cn(
-                "px-2.5 py-2 text-left gap-2.5",
-                !workspaceNodeId
-                  ? "bg-white/[0.08] text-zinc-100"
-                  : "text-zinc-300 hover:bg-white/[0.05]",
-              )}
-            >
-              <Server className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-              <span className="flex-1 min-w-0">
-                <span className="block text-xs font-medium truncate">VPS (server local)</span>
-              </span>
-              {!workspaceNodeId && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
-            </Button>
             {nodes.map((n) => {
               const pm = getPowerStateMeta(n);
               const wakeable = canWakeNode(n);
@@ -914,6 +889,11 @@ export function StudioSidebar({
                   <span className="flex-1 min-w-0">
                     <span className="flex items-center gap-1.5 min-w-0">
                       <span className="text-xs font-medium truncate">{n.name}</span>
+                      {n.isVps && (
+                        <span className="text-[9.5px] font-mono px-1.5 py-px rounded-full bg-amber-500/15 text-amber-300 border border-amber-400/25 shrink-0">
+                          VPS
+                        </span>
+                      )}
                       {n.powerState && n.powerState !== "active" && (
                         <span
                           className={cn(

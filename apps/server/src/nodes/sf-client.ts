@@ -15,8 +15,10 @@ import type {
 } from "@studio/protocol";
 import WebSocket from "ws";
 import {
+  assertSafeNodeId,
   NodeAbortedError,
   NodeOfflineError,
+  nodePathError,
   NodeTimeoutError,
   SfHubError,
 } from "./paths.js";
@@ -26,6 +28,7 @@ const FS_FRAME_RESPONSE = 0x11;
 const MAX_FS_FRAME_BYTES = 8 * 1024 * 1024;
 
 const EXEC_FRAME_START = 0x00;
+const EXEC_FRAME_STDIN = 0x01;
 const EXEC_FRAME_EOF = 0x02;
 const EXEC_FRAME_STDOUT = 0x03;
 const EXEC_FRAME_STDERR = 0x04;
@@ -33,6 +36,21 @@ const EXEC_FRAME_EXIT = 0x05;
 const EXEC_FRAME_CANCEL = 0x06;
 const MAX_EXEC_FRAME_BYTES = 1024 * 1024;
 const MAX_EXEC_OUTPUT_BYTES = 1024 * 1024;
+const EXEC_STREAM_KEEPALIVE_MS = 25_000;
+
+export interface SfExecStream {
+  readonly closed: boolean;
+  writeStdin(data: string | Buffer): void;
+  closeStdin(): void;
+  cancel(): void;
+}
+
+export interface SfExecStreamCallbacks {
+  onStdout?: (chunk: Buffer) => void;
+  onStderr?: (chunk: Buffer) => void;
+  onExit?: (exitCode: number, error?: string) => void;
+  onError?: (err: Error) => void;
+}
 
 const DEFAULT_REST_TIMEOUT_MS = 10_000;
 const WS_CONNECT_TIMEOUT_MS = 12_000;
@@ -1005,6 +1023,214 @@ export class SfClient {
 
       ws.on("close", () => {
         finishReject(new SfHubError("Exec stream closed before command exited", 502), false);
+      });
+    });
+  }
+
+  openExecStream(
+    nodeId: string,
+    opts: { command: string; dir?: string } & SfExecStreamCallbacks,
+  ): Promise<SfExecStream> {
+    if (!this.isConfigured()) {
+      return Promise.reject(
+        new SfHubError(
+          "SF_HUB_TOKEN is not configured on Token Studio server.",
+          503,
+          "SF_HUB_UNCONFIGURED",
+        ),
+      );
+    }
+    if (!assertSafeNodeId(nodeId)) {
+      return Promise.reject(new SfHubError(`Invalid nodeId: ${nodeId}`, 400));
+    }
+    const dir = opts.dir ?? "";
+    const pathErr = nodePathError(dir, true);
+    if (pathErr) {
+      return Promise.reject(new SfHubError(pathErr, 400));
+    }
+
+    const startPayload = Buffer.from(
+      JSON.stringify(dir ? { command: opts.command, dir } : { command: opts.command }),
+      "utf8",
+    );
+    const startFrame = encodeFrame(EXEC_FRAME_START, startPayload);
+    const url = this.wsUrl("/tunnel/client-exec", { node_id: nodeId });
+
+    return new Promise<SfExecStream>((resolve, reject) => {
+      const ws = new WebSocket(url, { headers: this.authHeaders() });
+      const fb = new FrameBuffer();
+      let opened = false;
+      let finished = false;
+      let pingTimer: NodeJS.Timeout | null = null;
+      let cancelTimer: NodeJS.Timeout | null = null;
+
+      const cleanupTimers = () => {
+        clearTimeout(connectTimer);
+        if (pingTimer) {
+          clearInterval(pingTimer);
+          pingTimer = null;
+        }
+        if (cancelTimer) {
+          clearTimeout(cancelTimer);
+          cancelTimer = null;
+        }
+      };
+
+      const rejectBeforeOpen = (err: Error) => {
+        if (opened || finished) return;
+        finished = true;
+        cleanupTimers();
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+        reject(err);
+      };
+
+      const finishExit = (exitCode: number, error?: string) => {
+        if (finished) return;
+        finished = true;
+        cleanupTimers();
+        try {
+          if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+            ws.close();
+          }
+        } catch {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
+        opts.onExit?.(exitCode, error);
+      };
+
+      const finishError = (err: Error) => {
+        if (finished) return;
+        finished = true;
+        cleanupTimers();
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+        if (opts.onError) {
+          opts.onError(err);
+        } else {
+          opts.onExit?.(1, err.message);
+        }
+      };
+
+      const streamHandle: SfExecStream = {
+        get closed() {
+          return finished || ws.readyState !== WebSocket.OPEN;
+        },
+        writeStdin(data: string | Buffer) {
+          if (finished || ws.readyState !== WebSocket.OPEN) return;
+          const raw = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
+          if (raw.length === 0) return;
+          // Chunk stdin writes to stay comfortably within MaxExecFrameBytes.
+          const maxChunk = Math.min(OUTBOUND_CHUNK_BYTES, MAX_EXEC_FRAME_BYTES - 1024);
+          for (let offset = 0; offset < raw.length; offset += maxChunk) {
+            const slice = raw.subarray(offset, Math.min(offset + maxChunk, raw.length));
+            ws.send(encodeFrame(EXEC_FRAME_STDIN, slice), { binary: true });
+          }
+        },
+        closeStdin() {
+          if (finished || ws.readyState !== WebSocket.OPEN) return;
+          ws.send(encodeFrame(EXEC_FRAME_EOF, Buffer.alloc(0)), { binary: true });
+        },
+        cancel() {
+          if (finished) return;
+          if (ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(encodeFrame(EXEC_FRAME_CANCEL, Buffer.alloc(0)), { binary: true });
+            } catch {
+              // fall through to timer
+            }
+          }
+          if (!cancelTimer) {
+            cancelTimer = setTimeout(() => {
+              finishExit(-1, "Remote exec cancel timed out");
+            }, 2000);
+            cancelTimer.unref?.();
+          }
+        },
+      };
+
+      const connectTimer = setTimeout(() => {
+        rejectBeforeOpen(new NodeTimeoutError("exec", WS_CONNECT_TIMEOUT_MS));
+      }, WS_CONNECT_TIMEOUT_MS);
+      connectTimer.unref?.();
+
+      ws.on("unexpected-response", (_reqMsg, resMsg) => {
+        void readUnexpectedResponse(resMsg, "exec", WS_CONNECT_TIMEOUT_MS).then(rejectBeforeOpen);
+      });
+
+      ws.on("open", () => {
+        if (finished) return;
+        try {
+          sendBinaryChunks(ws, startFrame);
+          opened = true;
+          clearTimeout(connectTimer);
+          pingTimer = setInterval(() => {
+            if (ws.readyState === WebSocket.OPEN) {
+              try {
+                ws.ping();
+              } catch {
+                // ignore
+              }
+            }
+          }, EXEC_STREAM_KEEPALIVE_MS);
+          pingTimer.unref?.();
+          resolve(streamHandle);
+        } catch (err) {
+          rejectBeforeOpen(err instanceof Error ? err : new SfHubError(String(err), 502));
+        }
+      });
+
+      ws.on("message", (rawData) => {
+        if (finished) return;
+        try {
+          fb.push(toBuffer(rawData));
+          for (const frame of fb.drain(MAX_EXEC_FRAME_BYTES)) {
+            if (frame.type === EXEC_FRAME_STDOUT) {
+              if (frame.payload.length > 0) opts.onStdout?.(frame.payload);
+            } else if (frame.type === EXEC_FRAME_STDERR) {
+              if (frame.payload.length > 0) opts.onStderr?.(frame.payload);
+            } else if (frame.type === EXEC_FRAME_EXIT) {
+              const parsed = JSON.parse(frame.payload.toString("utf8")) as {
+                code?: number;
+                error?: string;
+              };
+              finishExit(typeof parsed.code === "number" ? parsed.code : -1, parsed.error);
+              return;
+            }
+          }
+        } catch (err) {
+          finishError(err instanceof Error ? err : new SfHubError(String(err), 502));
+        }
+      });
+
+      ws.on("error", (err) => {
+        const wrapped = new SfHubError(
+          `Exec stream error: ${err instanceof Error ? err.message : String(err)}`,
+          502,
+        );
+        if (!opened) {
+          rejectBeforeOpen(wrapped);
+        } else {
+          finishError(wrapped);
+        }
+      });
+
+      ws.on("close", () => {
+        if (!opened) {
+          rejectBeforeOpen(new SfHubError("Exec stream closed before opening", 502));
+        } else if (!finished) {
+          finishExit(1, "Remote exec stream disconnected unexpectedly");
+        }
       });
     });
   }

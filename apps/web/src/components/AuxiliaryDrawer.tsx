@@ -1,7 +1,6 @@
 import type {
   AttachedContext,
   FileNode,
-  FsChangedMessage,
   GitStatusEntry,
 } from "@studio/protocol";
 import {
@@ -13,7 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, buildWsUrl, getClientToken } from "../lib/api";
+import { api, getClientToken } from "../lib/api";
 import { CodeWorkspace, type OpenTab } from "./CodeWorkspace";
 import { FileExplorer } from "./FileExplorer";
 import { GitGraph as GitGraphView } from "./GitGraph";
@@ -33,6 +32,7 @@ interface AuxiliaryDrawerProps {
   fullScreen?: boolean;
   title?: string;
   initialTab?: DrawerTab;
+  refreshNonce?: number;
   requestedFile: { path: string; nonce: number; sessionId: string } | null;
   onAttachContext?: (ctx: AttachedContext) => void;
   onClose?: () => void;
@@ -52,6 +52,7 @@ export function AuxiliaryDrawer({
   fullScreen = false,
   title,
   initialTab = "editor",
+  refreshNonce = 0,
   requestedFile,
   onAttachContext,
   onClose,
@@ -72,6 +73,8 @@ export function AuxiliaryDrawer({
   const currentCache = tabsByWorkDir[workDir] ?? { tabs: [], activePath: null };
   const tabs = currentCache.tabs;
   const activePath = currentCache.activePath;
+  const tabsRef = useRef<OpenTab[]>([]);
+  tabsRef.current = tabs;
 
   const updateWorkDirCache = useCallback(
     (updater: (prev: WorkDirTabCache) => WorkDirTabCache) => {
@@ -109,56 +112,65 @@ export function AuxiliaryDrawer({
     }
   }, [onToast]);
 
-  // Refresh tree/git & attach file watcher keyed by workDir
-  useEffect(() => {
-    void refreshWorkspace();
-    if (nodeId) return;
-
-    const ws = new WebSocket(buildWsUrl("/ws/workspace", { sessionId: sessionIdRef.current }));
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(String(ev.data)) as FsChangedMessage;
-        if (msg.type !== "fs_changed") return;
-        void refreshWorkspace();
-
-        for (const change of msg.events) {
-          if (change.kind !== "change" && change.kind !== "add") continue;
-          updateWorkDirCache((cache) => ({
-            ...cache,
-            tabs: cache.tabs.map((tab) => {
-              if (tab.path !== change.path) return tab;
-              if (change.hash && change.hash === tab.hash) return tab;
-              const isDirty = tab.content !== tab.savedContent;
+  const refreshOpenTabs = useCallback(async () => {
+    const open = tabsRef.current;
+    if (open.length === 0) return;
+    const targetSessionId = sessionIdRef.current;
+    await Promise.all(
+      open.map(async (tab) => {
+        try {
+          const fresh = await api.readFile(targetSessionId, tab.path);
+          if (fresh.hash === tab.hash) return;
+          updateWorkDirCache((latest) => ({
+            ...latest,
+            tabs: latest.tabs.map((t) => {
+              if (t.path !== tab.path || t.hash === fresh.hash) return t;
+              const isDirty = t.content !== t.savedContent;
               if (isDirty) {
-                return { ...tab, externalChanged: true };
+                return { ...t, externalChanged: true };
               }
-              void api.readFile(sessionIdRef.current, tab.path).then((fresh) => {
-                updateWorkDirCache((latest) => ({
-                  ...latest,
-                  tabs: latest.tabs.map((t) =>
-                    t.path === fresh.path && t.content === t.savedContent
-                      ? {
-                          ...t,
-                          content: fresh.content,
-                          savedContent: fresh.content,
-                          hash: fresh.hash,
-                          externalChanged: false,
-                        }
-                      : t,
-                  ),
-                }));
-              });
-              return tab;
+              return {
+                ...t,
+                content: fresh.content,
+                savedContent: fresh.content,
+                hash: fresh.hash,
+                externalChanged: false,
+              };
             }),
           }));
+        } catch {
+          // ignore files deleted or temporarily unavailable during refresh
         }
-      } catch {
-        // ignore
-      }
-    };
+      }),
+    );
+  }, [updateWorkDirCache]);
 
-    return () => ws.close();
-  }, [workDir, nodeId, refreshWorkspace, updateWorkDirCache]);
+  const pendingRefreshNonceRef = useRef(0);
+  const lastAppliedRefreshNonceRef = useRef(0);
+
+  // Refresh tree/git when workDir changes
+  useEffect(() => {
+    void refreshWorkspace();
+  }, [workDir, refreshWorkspace]);
+
+  // Refresh remote workspace when agent file/command tools finish (deferred until visible)
+  useEffect(() => {
+    if (!refreshNonce || refreshNonce === lastAppliedRefreshNonceRef.current) return;
+    pendingRefreshNonceRef.current = refreshNonce;
+    if (!visible) return;
+    lastAppliedRefreshNonceRef.current = refreshNonce;
+    void refreshWorkspace();
+    void refreshOpenTabs();
+  }, [refreshNonce, visible, refreshWorkspace, refreshOpenTabs]);
+
+  useEffect(() => {
+    if (!visible) return;
+    if (pendingRefreshNonceRef.current > lastAppliedRefreshNonceRef.current) {
+      lastAppliedRefreshNonceRef.current = pendingRefreshNonceRef.current;
+      void refreshWorkspace();
+      void refreshOpenTabs();
+    }
+  }, [visible, refreshWorkspace, refreshOpenTabs]);
 
   // Chat links and the file tree can hand us the same file as "apps/x.ts",
   // "./apps/x.ts" or "/home/.../apps/x.ts"; canonicalise to one relative path so
@@ -559,11 +571,7 @@ export function AuxiliaryDrawer({
         <div className="shrink-0 max-h-[45%] overflow-y-auto p-3 space-y-2 border-b border-white/[0.06]">
           <div className="flex items-center justify-between text-xs text-zinc-400">
             <span className="font-mono">
-              {nodeId
-                ? "Git UI chưa hỗ trợ node — dùng node_exec (git status/log/diff) trong chat"
-                : gitBranch
-                  ? `Branch: ${gitBranch}`
-                  : "Not a git repository"}
+              {gitBranch ? `Branch: ${gitBranch}` : "Not a git repository"}
             </span>
             <Button variant="secondary" size="sm" onClick={() => void refreshWorkspace()}>
               Refresh
@@ -598,7 +606,7 @@ export function AuxiliaryDrawer({
 
         {/* Commit history (graph) */}
         <div className="flex-1 min-h-0">
-          <GitGraphView sessionId={sessionId} workDir={workDir} />
+          <GitGraphView sessionId={sessionId} workDir={workDir} refreshNonce={refreshNonce} />
         </div>
       </div>
     </aside>

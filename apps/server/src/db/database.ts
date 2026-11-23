@@ -567,6 +567,115 @@ export function recoverInterruptedTurns(db: DatabaseSync): number {
   return Number(info.changes ?? 0);
 }
 
+export interface LocalToNodeMigrationResult {
+  projectsMigrated: number;
+  projectsMerged: number;
+  sessionsMigrated: number;
+  skippedProjects: Array<{ id: string; path: string; reason: string }>;
+}
+
+/**
+ * Migrate legacy local VPS workspace projects & sessions (`node_id IS NULL`)
+ * onto a target sf node (`targetNodeId`), stripping `localFsRoot` so project
+ * paths become relative to the node root and sessions become scratch-backed.
+ * Idempotent: running again when no `node_id IS NULL` rows remain is a no-op.
+ */
+export function migrateLocalWorkspaceToNode(
+  db: DatabaseSync,
+  opts: { targetNodeId: string; localFsRoot: string; conversationsRoot: string },
+): LocalToNodeMigrationResult {
+  const targetNodeId = opts.targetNodeId.trim();
+  if (!targetNodeId) {
+    throw new Error("targetNodeId is required for local-to-node migration");
+  }
+  const localFsRoot = opts.localFsRoot.trim().replace(/\/+$/, "");
+  if (!localFsRoot) {
+    throw new Error("localFsRoot is required for local-to-node migration");
+  }
+
+  return withTransaction(db, () => {
+    const now = Date.now();
+    let projectsMigrated = 0;
+    let projectsMerged = 0;
+    let sessionsMigrated = 0;
+    const skippedProjects: Array<{ id: string; path: string; reason: string }> = [];
+
+    const localProjects = db
+      .prepare("SELECT id, name, path FROM projects WHERE node_id IS NULL")
+      .all() as unknown as Array<{ id: string; name: string; path: string }>;
+
+    const findDupStmt = db.prepare(
+      "SELECT id FROM projects WHERE node_id = ? AND path = ?",
+    );
+    const repointSessionsStmt = db.prepare(
+      "UPDATE sessions SET project_id = ?, updated_at = ? WHERE project_id = ?",
+    );
+    const deleteProjectStmt = db.prepare("DELETE FROM projects WHERE id = ?");
+    const updateProjectStmt = db.prepare(
+      "UPDATE projects SET node_id = ?, path = ?, updated_at = ? WHERE id = ?",
+    );
+
+    for (const row of localProjects) {
+      const id = String(row.id);
+      const rawPath = String(row.path).replace(/\/+$/, "");
+      let relPath: string | null = null;
+      if (rawPath === localFsRoot) {
+        relPath = "";
+      } else if (rawPath.startsWith(`${localFsRoot}/`)) {
+        relPath = rawPath.slice(localFsRoot.length + 1);
+      }
+
+      if (relPath === null) {
+        skippedProjects.push({ id, path: rawPath, reason: "outside localFsRoot" });
+        continue;
+      }
+
+      const existing = findDupStmt.get(targetNodeId, relPath) as
+        | { id: string }
+        | undefined;
+      if (existing && existing.id !== id) {
+        repointSessionsStmt.run(existing.id, now, id);
+        deleteProjectStmt.run(id);
+        projectsMerged += 1;
+      } else {
+        updateProjectStmt.run(targetNodeId, relPath, now, id);
+        projectsMigrated += 1;
+      }
+    }
+
+    const localSessions = db
+      .prepare(
+        `
+        SELECT s.id, s.project_id, p.node_id AS project_node_id
+        FROM sessions s
+        LEFT JOIN projects p ON p.id = s.project_id
+        WHERE s.node_id IS NULL
+      `,
+      )
+      .all() as unknown as Array<{
+        id: string;
+        project_id: string | null;
+        project_node_id: string | null;
+      }>;
+
+    const updateSessionStmt = db.prepare(
+      "UPDATE sessions SET node_id = ?, work_dir = ?, is_scratch = 1, updated_at = ? WHERE id = ?",
+    );
+
+    for (const s of localSessions) {
+      const sid = String(s.id);
+      if (s.project_id && s.project_node_id !== targetNodeId) {
+        continue;
+      }
+      const scratchDir = path.join(opts.conversationsRoot, sid);
+      updateSessionStmt.run(targetNodeId, scratchDir, now, sid);
+      sessionsMigrated += 1;
+    }
+
+    return { projectsMigrated, projectsMerged, sessionsMigrated, skippedProjects };
+  });
+}
+
 export function closeStudioDatabase(db: DatabaseSync): void {
   try {
     db.exec("PRAGMA wal_checkpoint(TRUNCATE);");

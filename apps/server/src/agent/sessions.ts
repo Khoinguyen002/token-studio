@@ -62,14 +62,22 @@ export interface SessionTaskServices {
   sfClient?: import("../nodes/sf-client.js").SfClient;
 }
 
-const BACKGROUND_TASKS_PROMPT_BLOCK = [
-  "[BACKGROUND TASKS & SCHEDULING (studio_tasks MCP)]",
-  "You have MCP tools under `studio_tasks`: `run_background_command`, `manage_task`, and `schedule`.",
-  "- Use your normal shell tool for quick commands (<5s).",
-  "- For long-running commands, builds, or interactive prompts/logins (e.g. `gh auth login`, dev servers, test suites), use `studio_tasks:run_background_command` (`tty: true` for interactive prompts, `isDaemon: true` for servers/watchers).",
-  "- Never run blocking `sleep` loops or background `&` jobs in Bash expecting them to notify you later; start a background task or `studio_tasks:schedule` and finish your turn. You will wake up automatically when it exits, matches `wakeOnPattern`, or a timer/cron fires.",
-  "- Use `studio_tasks:manage_task` to list tasks/schedules, read incremental logs (`fromOffset`), send stdin/Ctrl-C (`\x03`), or kill/cancel.",
-].join("\n");
+function backgroundTasksPromptBlock(isRemoteNode: boolean): string {
+  return [
+    "[BACKGROUND TASKS & SCHEDULING (studio_tasks MCP)]",
+    "You have MCP tools under `studio_tasks`: `run_background_command`, `manage_task`, and `schedule`.",
+    isRemoteNode
+      ? "- Commands started with `studio_tasks:run_background_command` execute on the remote node (inside your project/node scope), just like `studio_node:node_exec`."
+      : "- Use your normal shell tool for quick commands (<5s).",
+    isRemoteNode
+      ? "- Use `studio_node:node_exec` for quick commands (<5s). For long-running commands, builds, dev servers, or interactive prompts on the node, use `studio_tasks:run_background_command` (`isDaemon: true` for servers/watchers)."
+      : "- For long-running commands, builds, or interactive prompts/logins (e.g. `gh auth login`, dev servers, test suites), use `studio_tasks:run_background_command` (`tty: true` for interactive prompts, `isDaemon: true` for servers/watchers).",
+    isRemoteNode
+      ? "- Never run blocking `sleep` loops or background `&` jobs in `node_exec` expecting them to notify you later; start a background task or `studio_tasks:schedule` and finish your turn. You will wake up automatically when it exits, matches `wakeOnPattern`, or a timer/cron fires."
+      : "- Never run blocking `sleep` loops or background `&` jobs in Bash expecting them to notify you later; start a background task or `studio_tasks:schedule` and finish your turn. You will wake up automatically when it exits, matches `wakeOnPattern`, or a timer/cron fires.",
+    "- Use `studio_tasks:manage_task` to list tasks/schedules, read incremental logs (`fromOffset`), send stdin/Ctrl-C (`\x03`), or kill/cancel.",
+  ].join("\n");
+}
 
 function nodeWorkPromptBlock(
   nodeName: string,
@@ -77,17 +85,17 @@ function nodeWorkPromptBlock(
   platform?: string | null,
 ): string {
   const scopeDesc = projectPath
-    ? `project directory "${projectPath}" on the node (paths passed to node_* tools and default node_exec cwd are relative to that project directory)`
-    : `the node root (paths passed to node_* tools are relative to the node root)`;
+    ? `project directory "${projectPath}" on the node (paths passed to node_* tools and default node_exec / run_background_command cwd are relative to that project directory)`
+    : `the node root (paths passed to node_* tools and default cwd are relative to the node root)`;
   return [
     `[REMOTE NODE WORKSPACE (studio_node MCP)]`,
     `This session works on the user's remote machine "${nodeName}"${platform ? ` (${platform})` : ""} (connected via tunnel).`,
     `You have MCP tools: node_list, node_tree, node_glob, node_grep, node_read, node_edit, node_write, node_mkdir, node_delete, node_exec.`,
     `- Working scope: ${scopeDesc}.`,
     `- Use node_tree / node_glob / node_grep to explore and search code quickly, node_read (supports startLine/endLine and returns hash) to read files, and node_edit (with expectedHash) for targeted edits.`,
-    `- ALL file browsing/reading/editing and ALL shell commands for the user's real work MUST go through these node_* tools.`,
-    `- Your local workspace is an empty scratch dir on the server: native file/shell tools only affect that scratch, NOT the user's machine. Never use native tools for the user's project files.`,
-    `- node_exec runs bash on Linux/macOS nodes and powershell.exe (-NoProfile -NonInteractive -Command) on Windows nodes; pick command syntax accordingly.`,
+    `- ALL file browsing/reading/editing goes through studio_node (node_*), and ALL shell work goes through studio_node (node_exec) or studio_tasks (run_background_command/manage_task/schedule), which execute on this remote node.`,
+    `- Your local workspace is an empty scratch dir on the hub server: native file/shell tools only affect that scratch, NOT the user's machine. Never use native tools for the user's project files.`,
+    `- node_exec and remote run_background_command run bash on Linux/macOS nodes and powershell.exe (-NoProfile -NonInteractive -Command) on Windows nodes; pick command syntax accordingly.`,
     `- If a node tool reports the node is offline, stop and tell the user to run the connect command on that machine.`,
   ].join("\n");
 }
@@ -852,6 +860,17 @@ export class AgentSessionManager {
       return;
     }
 
+    if (!session.nodeId) {
+      this.broadcast({
+        type: "error",
+        sessionId: params.sessionId,
+        turnId: "local-disabled",
+        code: "LOCAL_WORKSPACE_DISABLED",
+        message: "Local VPS sessions are disabled in Pure Hub mode. Migrate this session to a remote node.",
+      });
+      return;
+    }
+
     if (session.nodeId && params.adapterId !== "codex") {
       this.broadcast({
         type: "error",
@@ -1358,18 +1377,21 @@ export class AgentSessionManager {
           ? projectSystemPrompt
           : [globalSystemPrompt, projectSystemPrompt].filter(Boolean).join("\n\n");
 
+      const nodeProjectPath =
+        session.nodeId && project && project.nodeId === session.nodeId ? project.path : "";
+
       taskMcp =
-        !session.nodeId && params.adapterId === "codex" && this.taskServices?.mcpServer
+        params.adapterId === "codex" && this.taskServices?.mcpServer
           ? this.taskServices.mcpServer.registerTurnToken({
               sessionId: session.id,
               turnId,
               workDir,
               permissionMode: params.permissionMode,
+              nodeId: session.nodeId,
+              nodeProjectPath,
             })
           : undefined;
 
-      const nodeProjectPath =
-        session.nodeId && project && project.nodeId === session.nodeId ? project.path : "";
       const nodeRecord =
         session.nodeId && this.taskServices?.sfClient
           ? await this.taskServices.sfClient.getNode(session.nodeId).catch(() => null)
@@ -1395,7 +1417,7 @@ export class AgentSessionManager {
 
       const effectiveSystemPrompt = [
         baseSystemPrompt,
-        taskMcp ? BACKGROUND_TASKS_PROMPT_BLOCK : "",
+        taskMcp ? backgroundTasksPromptBlock(Boolean(session.nodeId)) : "",
         nodeMcp ? nodeWorkPromptBlock(nodeMcp.nodeName, nodeProjectPath, nodeRecord?.platform) : "",
         resolvedExt.extensionsPromptAddition.trim(),
       ]

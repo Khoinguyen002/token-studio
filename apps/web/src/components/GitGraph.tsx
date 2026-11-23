@@ -204,9 +204,10 @@ function RefBadge({ label }: { label: string }) {
 interface GitGraphProps {
   sessionId: string;
   workDir: string;
+  refreshNonce?: number;
 }
 
-export function GitGraph({ sessionId, workDir }: GitGraphProps) {
+export function GitGraph({ sessionId, workDir, refreshNonce = 0 }: GitGraphProps) {
   const [commits, setCommits] = useState<GitLogEntry[]>([]);
   const [isGitRepo, setIsGitRepo] = useState(true);
   const [loading, setLoading] = useState(true);
@@ -228,7 +229,7 @@ export function GitGraph({ sessionId, workDir }: GitGraphProps) {
 
   useEffect(() => {
     void load();
-  }, [load, workDir]);
+  }, [load, workDir, refreshNonce]);
 
   const { rows, maxCols } = layoutGraph(commits);
   const graphWidth = maxCols * LANE_W;

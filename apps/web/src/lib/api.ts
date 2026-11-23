@@ -4,7 +4,6 @@ import type {
   AdapterStatus,
   AttachedContext,
   BackgroundTaskSummary,
-  BrowseDirResponse,
   CompactSessionResult,
   CreateWakeRelayResult,
   DiscoveredSkill,
@@ -197,17 +196,9 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  // Directory browser
-  browseDir: (targetPath?: string) =>
-    requestJson<BrowseDirResponse>(
-      targetPath
-        ? `/api/fs/browse?path=${encodeURIComponent(targetPath)}`
-        : "/api/fs/browse",
-    ),
-
   // Projects
   listProjects: () => requestJson<{ projects: ProjectRecord[] }>("/api/projects"),
-  createProject: (payload: { path: string; name?: string; nodeId?: string | null }) =>
+  createProject: (payload: { path: string; name?: string; nodeId: string }) =>
     requestJson<{ project: ProjectRecord }>("/api/projects", {
       method: "POST",
       body: JSON.stringify(payload),
