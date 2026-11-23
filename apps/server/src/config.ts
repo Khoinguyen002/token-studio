@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { McpServerConfig, SkillPreference } from "@studio/protocol";
 
 export interface StoredConfig {
   tokenPlanApiKey?: string;
@@ -12,15 +13,25 @@ export interface StoredConfig {
   acpCommand?: string;
   acpArgs?: string;
   enabledModels?: string[] | null;
+  skillPrefs?: Record<string, SkillPreference>;
+  mcpServers?: Record<string, McpServerConfig>;
 }
 
 export type StudioAuthMode = "token" | "cf-access";
 export type ApiKeySource = "env" | "config" | "none";
 
+export interface StudioCfAccessConfig {
+  teamDomain: string;
+  audTags: string[];
+  allowedEmails: string[];
+  allowHeaderOnlyFallback: boolean;
+}
+
 export interface StudioRuntimeConfig {
   port: number;
   authToken: string;
   authMode: StudioAuthMode;
+  cfAccess: StudioCfAccessConfig;
   allowedHosts: string[];
   workspaceRoot: string;
   tokenPlanApiKey: string;
@@ -126,6 +137,22 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
       ? "cf-access"
       : "token";
 
+  const cfTeamDomain = (process.env.STUDIO_CF_ACCESS_TEAM_DOMAIN ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/\/.*$/, "");
+  const cfAudTags = (process.env.STUDIO_CF_ACCESS_AUD ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const cfAllowedEmails = (process.env.STUDIO_CF_ACCESS_ALLOWED_EMAILS ?? "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const cfAllowHeaderOnlyFallback =
+    process.env.STUDIO_CF_ALLOW_HEADER_ONLY?.trim().toLowerCase() === "true";
+
   const extraHosts = (process.env.STUDIO_ALLOWED_HOSTS ?? "")
     .split(",")
     .map((h) => h.trim().toLowerCase().replace(/^https?:\/\//, "").split(":")[0] ?? "")
@@ -136,6 +163,12 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     port,
     authToken,
     authMode,
+    cfAccess: {
+      teamDomain: cfTeamDomain,
+      audTags: cfAudTags,
+      allowedEmails: cfAllowedEmails,
+      allowHeaderOnlyFallback: cfAllowHeaderOnlyFallback,
+    },
     allowedHosts,
     workspaceRoot: fs.realpathSync(initialWorkspace),
     tokenPlanApiKey,

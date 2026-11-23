@@ -34,18 +34,14 @@ interface CodeWorkspaceProps {
   onSaveTab: (path: string, force?: boolean) => Promise<void>;
   onReloadTab: (path: string) => Promise<void>;
   onToggleDiff: (path: string) => Promise<void>;
-  onAttachContext: (ctx: AttachedContext) => void;
+  onAttachContext?: (ctx: AttachedContext) => void;
 }
 
 type MonacoEditorInstance = Parameters<OnMount>[0];
 
+let monacoDefaultsConfigured = false;
+
 const defineAgyTheme: BeforeMount = (monaco) => {
-  // Monaco's in-browser TS worker has no node_modules/tsconfig resolution, so
-  // every workspace import (`@studio/protocol`) and JSX prop gets a bogus red
-  // squiggle. Keep syntax errors, drop semantic noise.
-  const diagnostics = { noSemanticValidation: true, noSyntaxValidation: false };
-  monaco.languages.typescript.typescriptDefaults.setDiagnosticsOptions(diagnostics);
-  monaco.languages.typescript.javascriptDefaults.setDiagnosticsOptions(diagnostics);
   monaco.editor.defineTheme("agy-dark", {
     base: "vs-dark",
     inherit: true,
@@ -60,6 +56,26 @@ const defineAgyTheme: BeforeMount = (monaco) => {
       "editorLineNumber.activeForeground": "#f4f4f5",
     },
   });
+
+  if (!monacoDefaultsConfigured) {
+    monacoDefaultsConfigured = true;
+    // Disable Monaco's in-browser validation squigglies (no disk node_modules/@types LSP here;
+    // the coding agent owns real tsc/build/lint verification).
+    const disableTsDiag = {
+      noSemanticValidation: true,
+      noSyntaxValidation: true,
+      noSuggestionDiagnostics: true,
+    };
+    monaco.languages.typescript.typescriptDefaults.setDiagnosticsOptions(disableTsDiag);
+    monaco.languages.typescript.javascriptDefaults.setDiagnosticsOptions(disableTsDiag);
+    monaco.languages.json?.jsonDefaults?.setDiagnosticsOptions({
+      validate: false,
+      allowComments: true,
+    });
+    monaco.languages.css?.cssDefaults?.setOptions({ validate: false });
+    monaco.languages.css?.scssDefaults?.setOptions({ validate: false });
+    monaco.languages.css?.lessDefaults?.setOptions({ validate: false });
+  }
 };
 
 export function CodeWorkspace({
@@ -114,7 +130,7 @@ export function CodeWorkspace({
   }, [activeTab, onSaveTab]);
 
   const handleAttach = () => {
-    if (!activeTab) return;
+    if (!activeTab || !onAttachContext) return;
     const editor = editorRef.current;
     const selection = editor?.getSelection();
     const model = editor?.getModel();
@@ -184,16 +200,18 @@ export function CodeWorkspace({
 
         {activeTab && (
           <div className="flex items-center gap-1 px-2 shrink-0">
-            <Button
-              variant="bare"
-              size="sm"
-              onClick={handleAttach}
-              title="Attach current file or selection to Agent prompt"
-              className="gap-1 border border-amber-400/25 bg-amber-500/12 text-amber-300 hover:bg-amber-500/20"
-            >
-              <Paperclip className="w-4 h-4 sm:w-3 sm:h-3" />
-              <span className="hidden sm:inline">Attach</span>
-            </Button>
+            {onAttachContext && (
+              <Button
+                variant="bare"
+                size="sm"
+                onClick={handleAttach}
+                title="Attach current file or selection to Agent prompt"
+                className="gap-1 border border-amber-400/25 bg-amber-500/12 text-amber-300 hover:bg-amber-500/20"
+              >
+                <Paperclip className="w-4 h-4 sm:w-3 sm:h-3" />
+                <span className="hidden sm:inline">Attach</span>
+              </Button>
+            )}
             <Button
               variant="bare"
               size="sm"
@@ -276,6 +294,7 @@ export function CodeWorkspace({
                 fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
                 renderSideBySide,
                 scrollBeyondLastLine: false,
+                renderValidationDecorations: "off",
               }}
             />
           ) : (
@@ -304,6 +323,7 @@ export function CodeWorkspace({
                 smoothScrolling: true,
                 scrollBeyondLastLine: false,
                 automaticLayout: true,
+                renderValidationDecorations: "off",
               }}
             />
           ))}

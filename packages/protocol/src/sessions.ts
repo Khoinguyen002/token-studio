@@ -44,6 +44,8 @@ export interface StoredToolTrace {
   input: unknown;
   output?: string;
   isError?: boolean;
+  startedAt?: number;
+  finishedAt?: number;
 }
 
 export interface StoredPermissionEvent {
@@ -54,26 +56,41 @@ export interface StoredPermissionEvent {
 }
 
 export type StoredTurnBlock =
-  | { id: string; type: "thinking"; text: string }
-  | { id: string; type: "text"; text: string }
-  | { id: string; type: "tool"; toolCallId: string };
+  | { id: string; type: "thinking"; text: string; startedAt?: number; finishedAt?: number }
+  | { id: string; type: "text"; text: string; startedAt?: number; finishedAt?: number }
+  | { id: string; type: "tool"; toolCallId: string; startedAt?: number };
 
 export function appendTurnBlockDelta(
   blocks: StoredTurnBlock[],
   kind: "thinking" | "text",
   delta: string,
   blockId?: string,
+  now = Date.now(),
 ): { blocks: StoredTurnBlock[]; startedNewBlock: boolean } {
   if (!delta) return { blocks, startedNewBlock: false };
   const last = blocks[blocks.length - 1];
   if (last && last.type === kind && (!blockId || last.id === blockId)) {
     const next = blocks.slice(0, -1);
-    next.push({ ...last, text: last.text + delta });
+    next.push({
+      ...last,
+      text: last.text + delta,
+      startedAt: last.startedAt ?? now,
+      finishedAt: kind === "thinking" ? last.finishedAt : now,
+    });
     return { blocks: next, startedNewBlock: false };
   }
   const id = blockId ?? `${kind}-${blocks.length + 1}`;
+  const prefix =
+    last && last.type === "thinking" && last.finishedAt === undefined
+      ? [...blocks.slice(0, -1), { ...last, finishedAt: now }]
+      : blocks;
   return {
-    blocks: [...blocks, { id, type: kind, text: delta }],
+    blocks: [
+      ...prefix,
+      kind === "thinking"
+        ? { id, type: kind, text: delta, startedAt: now }
+        : { id, type: kind, text: delta, startedAt: now, finishedAt: now },
+    ],
     startedNewBlock: true,
   };
 }
@@ -81,11 +98,17 @@ export function appendTurnBlockDelta(
 export function appendTurnToolBlock(
   blocks: StoredTurnBlock[],
   toolCallId: string,
+  now = Date.now(),
 ): StoredTurnBlock[] {
   if (blocks.some((b) => b.type === "tool" && b.toolCallId === toolCallId)) {
     return blocks;
   }
-  return [...blocks, { id: `tool:${toolCallId}`, type: "tool", toolCallId }];
+  const last = blocks[blocks.length - 1];
+  const prefix =
+    last && last.type === "thinking" && last.finishedAt === undefined
+      ? [...blocks.slice(0, -1), { ...last, finishedAt: now }]
+      : blocks;
+  return [...prefix, { id: `tool:${toolCallId}`, type: "tool", toolCallId, startedAt: now }];
 }
 
 export interface StoredTurn {
@@ -145,8 +168,16 @@ export interface SessionSummary {
 
 export interface SessionDetail extends SessionSummary {
   turns: StoredTurn[];
+  hasMoreTurns?: boolean;
+  totalTurns?: number;
   compactedSummary?: string;
   compactedArchivePath?: string;
+}
+
+export interface SessionTurnsPage {
+  turns: StoredTurn[];
+  hasMore: boolean;
+  totalTurns: number;
 }
 
 export interface CompactSessionResult {

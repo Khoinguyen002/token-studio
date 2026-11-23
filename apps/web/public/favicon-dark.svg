@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="fd-top" x1="8" y1="6" x2="56" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="55%" stop-color="#d4dae4" />
+      <stop offset="100%" stop-color="#8c94a3" />
+    </linearGradient>
+    <linearGradient id="fd-bot" x1="8" y1="40" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9ca4b3" />
+      <stop offset="100%" stop-color="#4e5563" />
+    </linearGradient>
+    <linearGradient id="fd-core" x1="14" y1="38" x2="50" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2a2f3a" />
+      <stop offset="100%" stop-color="#111318" />
+    </linearGradient>
+  </defs>
+  <!-- Upper platinum piece -->
+  <polygon points="10,6 22,6 22,25 41,6 54,6 30,29 10,39" fill="url(#fd-top)" />
+  <polygon points="54,6 49,10 28,27 13,35 10,39 30,29" fill="#59606e" />
+  <!-- Lower obsidian + steel rim piece -->
+  <polygon points="10,43 34,31 55,58 41,58 26,39 22,41 22,58 10,58" fill="url(#fd-bot)" />
+  <polygon points="13,45 19,42 19,55 13,55" fill="url(#fd-core)" />
+  <polygon points="27,40 33,35 50,55 43,55" fill="url(#fd-core)" />
+  <polyline points="10,43 34,31 55,58" stroke="#f3f6fb" stroke-opacity="0.85" stroke-width="1.4" />
+</svg>

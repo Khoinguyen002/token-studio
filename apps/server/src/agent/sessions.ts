@@ -27,7 +27,9 @@ import {
   type UsageMetrics,
 } from "@studio/protocol";
 import { requestSessionTitle } from "./title.js";
+import { loadStoredConfig } from "../config.js";
 import type { StudioRepository } from "../db/repository.js";
+import { resolveTurnExtensions } from "../extensions/manager.js";
 import type { LoggerBus } from "../logging/bus.js";
 import type { LlmProxyLiveEvent, LlmProxyManager } from "../logging/llm-proxy.js";
 import type { LogStore } from "../logging/store.js";
@@ -375,8 +377,11 @@ export class AgentSessionManager {
     };
   }
 
-  getSessionWithLiveState(sessionId: string): SessionDetail | null {
-    const detail = this.repo.getSessionWithTurns(sessionId);
+  getSessionWithLiveState(
+    sessionId: string,
+    options?: { turnLimit?: number },
+  ): SessionDetail | null {
+    const detail = this.repo.getSessionWithTurns(sessionId, options);
     if (!detail) return null;
     const rt = this.activeTurns.get(sessionId);
     if (!rt) return detail;
@@ -957,7 +962,7 @@ export class AgentSessionManager {
           const now = Date.now();
           if (rt.firstThinkingDeltaAt === undefined) rt.firstThinkingDeltaAt = now;
           rt.thinkingDeltaCount += 1;
-          const res = appendTurnBlockDelta(rt.blocks, "thinking", stamped.delta, stamped.blockId);
+          const res = appendTurnBlockDelta(rt.blocks, "thinking", stamped.delta, stamped.blockId, now);
           rt.blocks = res.blocks;
           const sep =
             res.startedNewBlock &&
@@ -982,7 +987,7 @@ export class AgentSessionManager {
           if (stamped.delta.length > rt.maxTextDeltaChars) {
             rt.maxTextDeltaChars = stamped.delta.length;
           }
-          const res = appendTurnBlockDelta(rt.blocks, "text", stamped.delta, stamped.blockId);
+          const res = appendTurnBlockDelta(rt.blocks, "text", stamped.delta, stamped.blockId, now);
           rt.blocks = res.blocks;
           const sep =
             res.startedNewBlock &&
@@ -996,6 +1001,7 @@ export class AgentSessionManager {
           break;
         }
         case "tool_call": {
+          const now = Date.now();
           const existingTool = rt.tools.find((t) => t.id === stamped.toolCallId);
           if (existingTool) {
             existingTool.input = stamped.input;
@@ -1013,8 +1019,9 @@ export class AgentSessionManager {
             id: stamped.toolCallId,
             name: stamped.toolName,
             input: stamped.input,
+            startedAt: now,
           });
-          rt.blocks = appendTurnToolBlock(rt.blocks, stamped.toolCallId);
+          rt.blocks = appendTurnToolBlock(rt.blocks, stamped.toolCallId, now);
           this.obs?.store.recordToolCall({
             sessionId: session.id,
             turnId,
@@ -1037,6 +1044,7 @@ export class AgentSessionManager {
           if (existing) {
             existing.output = stamped.output;
             existing.isError = stamped.isError;
+            existing.finishedAt = Date.now();
           }
           this.obs?.store.recordToolResult({
             toolCallId: stamped.toolCallId,
@@ -1318,9 +1326,41 @@ export class AgentSessionManager {
             })
           : undefined;
 
-      const effectiveSystemPrompt = taskMcp
-        ? [baseSystemPrompt, BACKGROUND_TASKS_PROMPT_BLOCK].filter(Boolean).join("\n\n")
-        : baseSystemPrompt;
+      const resolvedExt = resolveTurnExtensions({
+        prompt: params.prompt,
+        workDir,
+        stored: loadStoredConfig(),
+      });
+
+      const effectiveSystemPrompt = [
+        baseSystemPrompt,
+        taskMcp ? BACKGROUND_TASKS_PROMPT_BLOCK : "",
+        resolvedExt.extensionsPromptAddition.trim(),
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      if (
+        resolvedExt.activatedSkills.length > 0 ||
+        resolvedExt.activatedMcpServers.length > 0
+      ) {
+        this.obs?.bus.info(
+          "agent",
+          "extensions.resolved",
+          `Activated skills=[${resolvedExt.activatedSkills.join(",") || "none"}] mcp=[${resolvedExt.activatedMcpServers.join(",") || "none"}]`,
+          {
+            traceId,
+            sessionId: session.id,
+            turnId,
+            adapterId: params.adapterId,
+            data: {
+              activatedSkills: resolvedExt.activatedSkills,
+              activatedMcpServers: resolvedExt.activatedMcpServers,
+              requestedMcpTools: resolvedExt.requestedMcpTools,
+            },
+          },
+        );
+      }
 
       const absorbedWakeup =
         trigger === "user" && this.taskServices?.wakeupDispatcher
@@ -1360,9 +1400,21 @@ export class AgentSessionManager {
           permissionMode: params.permissionMode,
           systemPrompt: effectiveSystemPrompt || undefined,
           externalSessionId: adapter.supportsResume ? externalSessionId : undefined,
+          onExternalSessionId: (extId) => {
+            if (!adapter.supportsResume || !extId || extId === nextExternalSessionId) return;
+            nextExternalSessionId = extId;
+            if (!this.deletingSessions.has(session.id)) {
+              try {
+                this.repo.updateSession(session.id, { externalSessionId: extId });
+              } catch {
+                // ignore if session removed concurrently
+              }
+            }
+          },
           attachedContext: params.attachedContext,
           proxyConfig,
           taskMcp,
+          mcpServers: resolvedExt.mcpServers,
         },
         adapterEmit,
         abortController.signal,
@@ -1404,6 +1456,9 @@ export class AgentSessionManager {
 
       const finishedAt = Date.now();
       const durationMs = Math.max(0, finishedAt - startedAt);
+      rt.blocks = rt.blocks.map((b) =>
+        b.type === "thinking" && b.finishedAt === undefined ? { ...b, finishedAt } : b,
+      );
       const finalStatus: TurnStatus = aborted
         ? "aborted"
         : rt.error

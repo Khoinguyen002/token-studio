@@ -30,7 +30,12 @@ echo ""
 
 # ---------- 1. Interactive configuration ----------
 DEFAULT_DOMAIN="agent.dounus.id.vn"
-DEFAULT_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_PARENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -f "${SCRIPT_PARENT_DIR}/package.json" ]]; then
+  DEFAULT_APP_DIR="${SCRIPT_PARENT_DIR}"
+else
+  DEFAULT_APP_DIR="/home/admin/token-studio"
+fi
 DEFAULT_USER="${SUDO_USER:-$(id -un)}"
 [[ "$DEFAULT_USER" == "root" ]] && DEFAULT_USER="studio"
 DEFAULT_PORT="4310"
@@ -41,8 +46,24 @@ DOMAIN="${DOMAIN:-$DEFAULT_DOMAIN}"
 read -rp "App directory [${DEFAULT_APP_DIR}]: " APP_DIR
 APP_DIR="${APP_DIR:-$DEFAULT_APP_DIR}"
 
+# Guard against choosing a different user when APP_DIR lives inside a 0700 home directory
+PARENT_HOME_OWNER=""
+if [[ "$APP_DIR" =~ ^/home/([^/]+)/ ]]; then
+  PARENT_HOME_OWNER="${BASH_REMATCH[1]}"
+  DEFAULT_USER="$PARENT_HOME_OWNER"
+fi
+
 read -rp "Linux user to run Token Studio [${DEFAULT_USER}]: " APP_USER
 APP_USER="${APP_USER:-$DEFAULT_USER}"
+
+if [[ -n "$PARENT_HOME_OWNER" && "$APP_USER" != "$PARENT_HOME_OWNER" ]]; then
+  HOME_PERMS="$(stat -c '%a' "/home/${PARENT_HOME_OWNER}" 2>/dev/null || echo '700')"
+  if [[ "$HOME_PERMS" == "700" ]]; then
+    warn "/home/${PARENT_HOME_OWNER} has mode 700, so user '${APP_USER}' cannot enter '${APP_DIR}'."
+    warn "Switching service user to '${PARENT_HOME_OWNER}' (or move app to /opt/token-studio if you want a separate user)."
+    APP_USER="$PARENT_HOME_OWNER"
+  fi
+fi
 
 read -rp "Local server port (bound to 127.0.0.1) [${DEFAULT_PORT}]: " STUDIO_PORT
 STUDIO_PORT="${STUDIO_PORT:-$DEFAULT_PORT}"
@@ -204,15 +225,27 @@ if [[ "$HTTPS_MODE" == "1" ]]; then
   fi
 
   if [[ "${OVERWRITE_CERT,,}" == "y" ]]; then
+    read_pem_block() {
+      local out_file="$1"
+      : > "$out_file"
+      while IFS= read -r line; do
+        printf '%s\n' "$line" >> "$out_file"
+        if [[ "$line" == *"-----END "* ]]; then
+          break
+        fi
+      done
+    }
     echo ""
-    echo "${BOLD}Paste Cloudflare Origin Certificate PEM${NC} (finish with Ctrl-D on a new line):"
-    cat > "$SSL_CERT"
+    echo "${BOLD}Paste Cloudflare Origin Certificate PEM${NC} (tự kết thúc khi thấy -----END CERTIFICATE-----):"
+    read_pem_block "$SSL_CERT"
     echo ""
-    echo "${BOLD}Paste Cloudflare Origin Private Key PEM${NC} (finish with Ctrl-D on a new line):"
-    cat > "$SSL_KEY"
+    echo "${BOLD}Paste Cloudflare Origin Private Key PEM${NC} (tự kết thúc khi thấy -----END PRIVATE KEY-----):"
+    read_pem_block "$SSL_KEY"
     chmod 644 "$SSL_CERT"
     chmod 600 "$SSL_KEY"
-    ok "Saved Cloudflare Origin Certificate to ${SSL_CERT} & ${SSL_KEY}."
+    openssl x509 -in "$SSL_CERT" -noout >/dev/null 2>&1 || fail "Invalid certificate PEM in ${SSL_CERT} (must contain -----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----)."
+    openssl pkey -in "$SSL_KEY" -noout >/dev/null 2>&1 || fail "Invalid private key PEM in ${SSL_KEY} (must contain -----BEGIN PRIVATE KEY----- ... -----END PRIVATE KEY-----)."
+    ok "Saved & validated Cloudflare Origin Certificate (${SSL_CERT} & ${SSL_KEY})."
   fi
 elif [[ "$HTTPS_MODE" == "2" ]]; then
   apt-get install -y -qq certbot python3-certbot-nginx
@@ -306,7 +339,8 @@ EOF
 if [[ "$HTTPS_MODE" == "1" || "$HTTPS_MODE" == "3" ]]; then
   write_nginx_https_config "$SSL_CERT" "$SSL_KEY"
   ln -sf "$NGINX_SITE" "$NGINX_LINK"
-  nginx -t && systemctl reload nginx
+  nginx -t || fail "Nginx config test failed — check ${SSL_CERT} and ${SSL_KEY}."
+  systemctl reload nginx
   ok "Nginx HTTPS reverse proxy active for https://${DOMAIN}"
 elif [[ "$HTTPS_MODE" == "2" ]]; then
   # Bootstrap minimal HTTP site for Certbot HTTP-01 challenge first

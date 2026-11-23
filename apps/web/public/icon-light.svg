@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <!-- Crisp alabaster / studio light backdrop -->
+    <radialGradient id="bg-light" cx="50%" cy="44%" r="60%">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="70%" stop-color="#f1f3f6" />
+      <stop offset="100%" stop-color="#e4e7ed" />
+    </radialGradient>
+
+    <!-- Upper piece: machined dark titanium / brushed graphite -->
+    <linearGradient id="light-upper-face" x1="115" y1="86" x2="395" y2="275" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4b5262" />
+      <stop offset="42%" stop-color="#272b34" />
+      <stop offset="100%" stop-color="#111318" />
+    </linearGradient>
+    <linearGradient id="light-upper-highlight" x1="118" y1="86" x2="380" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7c8598" />
+      <stop offset="100%" stop-color="#353b47" />
+    </linearGradient>
+
+    <!-- Lower piece: bright brushed steel rim + deep graphite bevel core -->
+    <linearGradient id="light-lower-rim" x1="118" y1="324" x2="410" y2="426" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8b93a4" />
+      <stop offset="50%" stop-color="#525968" />
+      <stop offset="100%" stop-color="#2d323c" />
+    </linearGradient>
+    <linearGradient id="light-lower-core" x1="136" y1="295" x2="384" y2="418" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#232730" />
+      <stop offset="100%" stop-color="#0d0f13" />
+    </linearGradient>
+
+    <filter id="drop-k-light" x="-12%" y="-12%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#0f172a" flood-opacity="0.18" />
+    </filter>
+  </defs>
+
+  <rect width="512" height="512" fill="url(#bg-light)" />
+
+  <g filter="url(#drop-k-light)">
+    <!-- Upper Graphite Piece -->
+    <polygon
+      points="118,86 200,86 200,206 324,86 408,86 254,234 118,302"
+      fill="url(#light-upper-face)"
+    />
+    <polygon
+      points="118,86 136,104 136,280 118,302"
+      fill="url(#light-upper-highlight)"
+    />
+    <polygon
+      points="118,86 200,86 184,104 136,104"
+      fill="#8b94a7"
+      fill-opacity="0.7"
+    />
+    <polygon
+      points="324,86 408,86 382,104 332,104 200,230 200,206"
+      fill="#5c6475"
+      fill-opacity="0.65"
+    />
+    <polygon
+      points="408,86 382,104 242,226 136,280 118,302 254,234"
+      fill="#0b0d11"
+    />
+
+    <!-- Lower Steel-Rimmed Obsidian Piece -->
+    <polygon
+      points="118,324 274,246 410,426 322,426 226,298 200,312 200,426 118,426"
+      fill="url(#light-lower-rim)"
+    />
+    <polygon
+      points="118,324 274,246 266,268 136,334"
+      fill="#b4bccb"
+    />
+    <polygon
+      points="136,334 184,310 184,410 136,410"
+      fill="url(#light-lower-core)"
+    />
+    <polygon
+      points="226,298 266,268 384,410 330,410"
+      fill="url(#light-lower-core)"
+    />
+    <polygon
+      points="184,310 226,298 200,312 200,426 184,410"
+      fill="#090a0e"
+    />
+    <polyline
+      points="118,324 274,246 410,426"
+      stroke="#ffffff"
+      stroke-opacity="0.6"
+      stroke-width="2"
+      stroke-linejoin="miter"
+    />
+  </g>
+</svg>

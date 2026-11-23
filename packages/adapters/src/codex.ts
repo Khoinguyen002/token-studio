@@ -8,6 +8,7 @@ import {
   TOKEN_PLAN_MODELS,
   type AdapterStatus,
   type AgentEngine,
+  type McpServerRuntimeConfig,
   type PermissionMode,
   type RunTurnInput,
   type RunTurnResult,
@@ -63,7 +64,44 @@ function getIsolatedCodexHome(): string {
   return path.join(cfgBase, "codex-home");
 }
 
-function ensureCodexHomeConfig(activeModel?: string): string {
+function tomlKey(key: string): string {
+  return /^[A-Za-z0-9_]+$/.test(key) ? key : JSON.stringify(key);
+}
+
+function buildMcpTomlBlocks(mcpServers?: McpServerRuntimeConfig[]): string[] {
+  if (!mcpServers || mcpServers.length === 0) return [];
+  const lines: string[] = [];
+  for (const srv of mcpServers) {
+    // Reserve studio_tasks for the built-in background task MCP bridge
+    if (srv.name === "studio_tasks") continue;
+    const key = tomlKey(srv.name);
+    lines.push(`[mcp_servers.${key}]`);
+    // Default disabled in shared config.toml; each turn selectively activates via -c mcp_servers.<name>.enabled=true
+    lines.push(`enabled = false`);
+    if (srv.transport === "stdio" && srv.command) {
+      lines.push(`command = ${JSON.stringify(srv.command)}`);
+      if (srv.args && srv.args.length > 0) {
+        lines.push(`args = [${srv.args.map((a) => JSON.stringify(a)).join(", ")}]`);
+      }
+      if (srv.env && Object.keys(srv.env).length > 0) {
+        lines.push(``);
+        lines.push(`[mcp_servers.${key}.env]`);
+        for (const [k, v] of Object.entries(srv.env)) {
+          lines.push(`${tomlKey(k)} = ${JSON.stringify(v)}`);
+        }
+      }
+    } else if (srv.transport === "http" && srv.url) {
+      lines.push(`url = ${JSON.stringify(srv.url)}`);
+      if (srv.bearerTokenEnvVar) {
+        lines.push(`bearer_token_env_var = ${JSON.stringify(srv.bearerTokenEnvVar)}`);
+      }
+    }
+    lines.push(``);
+  }
+  return lines;
+}
+
+function ensureCodexHomeConfig(activeModel?: string, mcpServers?: McpServerRuntimeConfig[]): string {
   const codexHome = getIsolatedCodexHome();
   fs.mkdirSync(codexHome, { recursive: true, mode: 0o700 });
 
@@ -134,6 +172,7 @@ function ensureCodexHomeConfig(activeModel?: string): string {
     `[agents]`,
     `max_threads = 2`,
     ``,
+    ...buildMcpTomlBlocks(mcpServers),
   ].join("\n");
 
   fs.writeFileSync(configPath, configToml, { encoding: "utf8", mode: 0o600 });
@@ -206,7 +245,7 @@ export class CodexAdapter implements AgentEngine {
       );
     }
 
-    const codexHome = ensureCodexHomeConfig(input.model);
+    const codexHome = ensureCodexHomeConfig(input.model, input.mcpServers);
     // Attach image uploads natively via `codex exec -i <path>` so the model
     // actually sees the pixels instead of a text path placeholder it cannot
     // open (codex exec has no Read/file tool). Only for vision-capable models;
@@ -236,6 +275,13 @@ export class CodexAdapter implements AgentEngine {
     args.push("-c", `model_providers.Token_Plan.base_url="${escapedBaseUrl}"`);
     args.push("-c", `sandbox_mode="${sandbox}"`);
     args.push("-c", `approval_policy="never"`);
+    if (input.mcpServers && input.mcpServers.length > 0) {
+      for (const srv of input.mcpServers) {
+        if (srv.enabledForTurn && srv.name !== "studio_tasks") {
+          args.push("-c", `mcp_servers.${tomlKey(srv.name)}.enabled=true`);
+        }
+      }
+    }
     if (input.taskMcp) {
       const escapedMcpUrl = input.taskMcp.url.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
       const envVar = input.taskMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
@@ -359,6 +405,7 @@ export class CodexAdapter implements AgentEngine {
 
       if (data.type === "thread.started" && data.thread_id) {
         externalSessionId = data.thread_id;
+        input.onExternalSessionId?.(data.thread_id);
         return;
       }
 

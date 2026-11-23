@@ -6,6 +6,8 @@ import type {
   BackgroundTaskSummary,
   BrowseDirResponse,
   CompactSessionResult,
+  DiscoveredSkill,
+  ExtensionLoadMode,
   FileNode,
   FileReadResult,
   GitLogEntry,
@@ -13,8 +15,10 @@ import type {
   LlmRequestDetail,
   LlmRequestSummary,
   LogsStatsResponse,
+  McpToolSummary,
   PermissionMode,
   ProjectRecord,
+  PublicMcpServerConfig,
   QueuedMessage,
   RevertSessionResult,
   ScheduledJobSummary,
@@ -22,6 +26,8 @@ import type {
   SessionDetail,
   SessionKind,
   SessionSummary,
+  SessionTurnsPage,
+  SlashCommandItem,
   SystemLogEntry,
   TokenPlanModel,
   TurnTraceResponse,
@@ -31,6 +37,10 @@ import type {
 import { reportClientLog } from "./telemetry";
 
 const TOKEN_STORAGE_KEY = "token_studio_auth_token";
+
+export function getClientToken(): string | null {
+  return sessionStorage.getItem(TOKEN_STORAGE_KEY);
+}
 
 export function initClientToken(): string | null {
   const params = new URLSearchParams(window.location.search);
@@ -240,10 +250,22 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  getSession: (id: string, signal?: AbortSignal) =>
-    requestJson<{ session: SessionDetail }>(`/api/sessions/${encodeURIComponent(id)}`, {
-      signal,
-    }),
+  getSession: (id: string, signal?: AbortSignal, options?: { turnLimit?: number }) => {
+    const qs = new URLSearchParams();
+    if (options?.turnLimit && options.turnLimit > 0) {
+      qs.set("turnLimit", String(options.turnLimit));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ session: SessionDetail }>(
+      `/api/sessions/${encodeURIComponent(id)}${suffix}`,
+      { signal },
+    );
+  },
+  listOlderTurns: (id: string, beforeSeq: number, limit = 15, signal?: AbortSignal) =>
+    requestJson<SessionTurnsPage>(
+      `/api/sessions/${encodeURIComponent(id)}/turns?beforeSeq=${encodeURIComponent(String(beforeSeq))}&limit=${encodeURIComponent(String(limit))}`,
+      { signal },
+    ),
   updateSession: (
     id: string,
     payload: {
@@ -493,6 +515,62 @@ export const api = {
     ),
   resumeWakeups: (sessionId: string) =>
     requestJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/wakeup/resume`, {
+      method: "POST",
+    }),
+
+  // Extensions: Skills (.agents/skills) & MCP Servers
+  getExtensions: (projectId?: string | null) => {
+    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : "";
+    return requestJson<{
+      globalSkillsDir: string;
+      projectSkillsDir?: string;
+      skills: DiscoveredSkill[];
+      mcpServers: PublicMcpServerConfig[];
+    }>(`/api/extensions${qs}`);
+  },
+  getSlashCommands: (projectId?: string | null) => {
+    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : "";
+    return requestJson<{ commands: SlashCommandItem[] }>(`/api/extensions/slash-commands${qs}`);
+  },
+  updateSkillPref: (
+    name: string,
+    payload: { enabled?: boolean; loadMode?: ExtensionLoadMode },
+  ) =>
+    requestJson<{
+      ok: boolean;
+      name: string;
+      preference: { enabled: boolean; loadMode: ExtensionLoadMode };
+    }>(`/api/extensions/skills/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  upsertMcpServer: (payload: {
+    name: string;
+    transport: "stdio" | "http";
+    enabled: boolean;
+    loadMode: ExtensionLoadMode;
+    command?: string;
+    args?: string[];
+    envEntries?: Array<{ key: string; value: string }>;
+    url?: string;
+    bearerTokenEnvVar?: string;
+  }) =>
+    requestJson<{ ok: boolean; server: PublicMcpServerConfig }>("/api/extensions/mcp", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteMcpServer: (name: string) =>
+    requestJson<{ ok: boolean }>(`/api/extensions/mcp/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
+  testMcpServer: (name: string) =>
+    requestJson<{
+      ok: boolean;
+      tools: McpToolSummary[];
+      error?: string;
+      durationMs: number;
+      server: PublicMcpServerConfig;
+    }>(`/api/extensions/mcp/${encodeURIComponent(name)}/test`, {
       method: "POST",
     }),
 };

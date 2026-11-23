@@ -18,7 +18,10 @@ import {
   UpdateProjectSchema,
   UpdateSessionSchema,
   UpdateSettingsSchema,
+  UpdateSkillPrefBodySchema,
+  UpsertMcpServerBodySchema,
   type AttachedContext,
+  type McpServerConfig,
 } from "@studio/protocol";
 import { Hono } from "hono";
 import { WebSocketServer } from "ws";
@@ -28,8 +31,10 @@ import {
   SessionQueueError,
   SessionRevertError,
 } from "./agent/sessions.js";
+import { CloudflareAccessVerifier } from "./auth/cf-access.js";
 import {
   initRuntimeConfig,
+  loadStoredConfig,
   saveStoredConfig,
   STUDIO_DB_PATH,
   STUDIO_LOGS_DIR,
@@ -40,6 +45,15 @@ import {
   recoverInterruptedTurns,
   recoverOrphanedBackgroundTasks,
 } from "./db/database.js";
+import {
+  discoverSkills,
+  getGlobalSkillsDir,
+  getProjectSkillsDir,
+  listSlashCommands,
+  mergeMcpEnvEntries,
+  testMcpServer,
+  toPublicMcpServer,
+} from "./extensions/manager.js";
 import { TaskMcpServer } from "./tasks/mcp-server.js";
 import { ScheduleManager } from "./tasks/schedule-manager.js";
 import { BackgroundTaskError, BackgroundTaskManager } from "./tasks/task-manager.js";
@@ -123,6 +137,14 @@ const redactContext: RedactContext = {
     }
     if (taskMcpRef) {
       out.push(...taskMcpRef.getActiveEphemeralSecrets());
+    }
+    const storedForRedact = loadStoredConfig();
+    for (const srv of Object.values(storedForRedact.mcpServers ?? {})) {
+      for (const [k, v] of Object.entries(srv.env ?? {})) {
+        if (v && v.length >= 6 && /(key|token|secret|pass|pwd|auth|cred|private)/i.test(k)) {
+          out.push({ value: v, mask: maskSecretValue(v) });
+        }
+      }
     }
     return out;
   },
@@ -239,6 +261,13 @@ sessionManager.setTaskServices({
 });
 
 const ALLOWED_HOST_SET = new Set(config.allowedHosts);
+const cfAccessVerifier = new CloudflareAccessVerifier(config.cfAccess);
+
+if (config.authMode === "cf-access" && cfAccessVerifier.mode === "unconfigured") {
+  console.warn(
+    "[token-studio] WARNING: STUDIO_AUTH_MODE=cf-access is enabled without STUDIO_CF_ACCESS_TEAM_DOMAIN / STUDIO_CF_ACCESS_AUD. All CF Access requests will be rejected (fail-closed) until configured.",
+  );
+}
 
 function isAllowedHost(hostHeader: string | undefined): boolean {
   if (!hostHeader) return false;
@@ -259,23 +288,12 @@ function isAllowedOrigin(originHeader: string | undefined): boolean {
   }
 }
 
-function hasCloudflareAccessIdentity(headers: {
+async function verifyCloudflareAccessIdentity(headers: {
   get?: (name: string) => string | undefined;
   raw?: http.IncomingHttpHeaders;
-}): boolean {
-  if (config.authMode !== "cf-access") return false;
-  if (headers.get) {
-    const jwt = headers.get("cf-access-jwt-assertion")?.trim();
-    const email = headers.get("cf-access-authenticated-user-email")?.trim();
-    return Boolean(jwt || email);
-  }
-  const raw = headers.raw ?? {};
-  const jwt = typeof raw["cf-access-jwt-assertion"] === "string" ? raw["cf-access-jwt-assertion"].trim() : "";
-  const email =
-    typeof raw["cf-access-authenticated-user-email"] === "string"
-      ? raw["cf-access-authenticated-user-email"].trim()
-      : "";
-  return Boolean(jwt || email);
+}): Promise<{ ok: boolean; email?: string; reason?: string }> {
+  if (config.authMode !== "cf-access") return { ok: false };
+  return cfAccessVerifier.verifyHeaders(headers);
 }
 
 function extractToken(req: http.IncomingMessage): string | null {
@@ -371,12 +389,19 @@ app.use("/api/*", async (c, next) => {
   const origin = c.req.header("origin");
   const isMutating = !["GET", "HEAD", "OPTIONS"].includes(method);
 
-  const cfAuthorized = hasCloudflareAccessIdentity({
-    get: (name) => c.req.header(name),
-  });
+  const tokenOk = token === config.authToken;
+  const cfResult = tokenOk
+    ? { ok: false }
+    : await verifyCloudflareAccessIdentity({
+        get: (name) => c.req.header(name),
+      });
 
-  if (token !== config.authToken && !cfAuthorized) {
-    loggerBus.warn("http", "http.unauthorized", `Unauthorized ${method} ${reqPath}`);
+  if (!tokenOk && !cfResult.ok) {
+    loggerBus.warn(
+      "http",
+      "http.unauthorized",
+      `Unauthorized ${method} ${reqPath}${cfResult.reason ? ` (${cfResult.reason})` : ""}`,
+    );
     return c.json({ error: "Unauthorized: invalid or missing Studio token" }, 401);
   }
 
@@ -526,6 +551,132 @@ app.put("/api/settings", async (c) => {
     acpCommand: config.acpCommand,
     acpArgs: config.acpArgs,
     enabledModels: config.enabledModels,
+  });
+});
+
+// ---- Extensions: Skills (.agents/skills/*/SKILL.md) & MCP Servers ----
+
+function resolveOptionalProjectWorkDir(projectId?: string | null): string | undefined {
+  const pid = projectId?.trim();
+  if (!pid) return undefined;
+  const proj = repo.getProject(pid);
+  if (!proj || !fs.existsSync(proj.path)) return undefined;
+  return proj.path;
+}
+
+app.get("/api/extensions", (c) => {
+  const workDir = resolveOptionalProjectWorkDir(c.req.query("projectId"));
+  const stored = loadStoredConfig();
+  const skills = discoverSkills(workDir, stored.skillPrefs);
+  const mcpServers = Object.values(stored.mcpServers ?? {})
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(toPublicMcpServer);
+
+  return c.json({
+    globalSkillsDir: getGlobalSkillsDir(),
+    projectSkillsDir: workDir ? getProjectSkillsDir(workDir) : undefined,
+    skills,
+    mcpServers,
+  });
+});
+
+app.get("/api/extensions/slash-commands", (c) => {
+  const workDir = resolveOptionalProjectWorkDir(c.req.query("projectId"));
+  const stored = loadStoredConfig();
+  const commands = listSlashCommands(workDir, stored);
+  return c.json({ commands });
+});
+
+app.put("/api/extensions/skills/:name", async (c) => {
+  const skillName = decodeURIComponent(c.req.param("name")).trim();
+  if (!skillName) return c.json({ error: "Missing skill name" }, 400);
+
+  const parsed = UpdateSkillPrefBodySchema.safeParse(await c.req.json());
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+
+  const stored = loadStoredConfig();
+  const nextPrefs = { ...(stored.skillPrefs ?? {}) };
+  const prev = nextPrefs[skillName] ?? { enabled: true, loadMode: "on-demand" as const };
+  nextPrefs[skillName] = {
+    enabled: parsed.data.enabled ?? prev.enabled,
+    loadMode: parsed.data.loadMode ?? prev.loadMode,
+  };
+  saveStoredConfig({ skillPrefs: nextPrefs });
+  return c.json({ ok: true, name: skillName, preference: nextPrefs[skillName] });
+});
+
+app.post("/api/extensions/mcp", async (c) => {
+  const parsed = UpsertMcpServerBodySchema.safeParse(await c.req.json());
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.flatten() }, 400);
+  }
+
+  const d = parsed.data;
+  if (d.name === "studio_tasks") {
+    return c.json({ error: 'Name "studio_tasks" is reserved for built-in background tasks.' }, 400);
+  }
+  const stored = loadStoredConfig();
+  const existing = stored.mcpServers?.[d.name];
+  const nextServer: McpServerConfig = {
+    name: d.name,
+    transport: d.transport,
+    enabled: d.enabled,
+    loadMode: d.loadMode,
+    command: d.transport === "stdio" ? d.command : undefined,
+    args: d.transport === "stdio" ? (d.args ?? []).filter((a) => a.length > 0) : undefined,
+    env: d.transport === "stdio" ? mergeMcpEnvEntries(d.envEntries, existing?.env) : undefined,
+    url: d.transport === "http" ? d.url : undefined,
+    bearerTokenEnvVar:
+      d.transport === "http" && d.bearerTokenEnvVar ? d.bearerTokenEnvVar : undefined,
+    cachedTools: existing?.cachedTools,
+    lastTestedAt: existing?.lastTestedAt,
+    lastTestError: existing?.lastTestError,
+  };
+
+  const nextServers = { ...(stored.mcpServers ?? {}), [d.name]: nextServer };
+  saveStoredConfig({ mcpServers: nextServers });
+  return c.json({ ok: true, server: toPublicMcpServer(nextServer) });
+});
+
+app.delete("/api/extensions/mcp/:name", (c) => {
+  const name = decodeURIComponent(c.req.param("name")).trim();
+  const stored = loadStoredConfig();
+  const nextServers = { ...(stored.mcpServers ?? {}) };
+  if (!(name in nextServers)) {
+    return c.json({ error: `MCP server not found: ${name}` }, 404);
+  }
+  delete nextServers[name];
+  saveStoredConfig({ mcpServers: nextServers });
+  return c.json({ ok: true });
+});
+
+app.post("/api/extensions/mcp/:name/test", async (c) => {
+  const name = decodeURIComponent(c.req.param("name")).trim();
+  const stored = loadStoredConfig();
+  const srv = stored.mcpServers?.[name];
+  if (!srv) {
+    return c.json({ error: `MCP server not found: ${name}` }, 404);
+  }
+
+  const res = await testMcpServer(srv);
+  const updated: McpServerConfig = {
+    ...srv,
+    cachedTools: res.ok ? res.tools : srv.cachedTools,
+    lastTestedAt: Date.now(),
+    lastTestError: res.ok ? undefined : res.error,
+  };
+  saveStoredConfig({
+    mcpServers: { ...(stored.mcpServers ?? {}), [name]: updated },
+  });
+
+  return c.json({
+    ok: res.ok,
+    tools: res.tools,
+    error: res.error,
+    durationMs: res.durationMs,
+    server: toPublicMcpServer(updated),
   });
 });
 
@@ -690,11 +841,34 @@ app.post("/api/sessions", async (c) => {
 });
 
 app.get("/api/sessions/:id", (c) => {
-  const detail = sessionManager.getSessionWithLiveState(c.req.param("id"));
+  const turnLimitRaw = c.req.query("turnLimit");
+  const turnLimitNum = turnLimitRaw ? Number(turnLimitRaw) : undefined;
+  const turnLimit =
+    turnLimitNum !== undefined && Number.isFinite(turnLimitNum) && turnLimitNum > 0
+      ? Math.min(Math.max(Math.floor(turnLimitNum), 1), 200)
+      : undefined;
+  const detail = sessionManager.getSessionWithLiveState(c.req.param("id"), { turnLimit });
   if (!detail) {
     return c.json({ error: "Session not found" }, 404);
   }
   return c.json({ session: detail });
+});
+
+app.get("/api/sessions/:id/turns", (c) => {
+  const sessionId = c.req.param("id");
+  const session = repo.getSession(sessionId);
+  if (!session) {
+    return c.json({ error: "Session not found" }, 404);
+  }
+  const beforeSeqRaw = Number(c.req.query("beforeSeq"));
+  if (!Number.isFinite(beforeSeqRaw)) {
+    return c.json({ error: "beforeSeq query parameter is required" }, 400);
+  }
+  const limitRaw = c.req.query("limit");
+  const limitNum = limitRaw ? Number(limitRaw) : 15;
+  const limit = Number.isFinite(limitNum) && limitNum > 0 ? limitNum : 15;
+  const page = repo.listTurnsBefore(sessionId, beforeSeqRaw, limit);
+  return c.json(page);
 });
 
 app.patch("/api/sessions/:id", async (c) => {
@@ -1528,28 +1702,37 @@ const wss = new WebSocketServer({
 });
 
 server.on("upgrade", (req, socket, head) => {
-  if (!isAllowedHost(req.headers.host)) {
-    socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-    socket.destroy();
-    return;
-  }
+  void (async () => {
+    if (!isAllowedHost(req.headers.host)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
 
-  const origin = req.headers.origin;
-  if (origin && !isAllowedOrigin(origin)) {
-    socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-    socket.destroy();
-    return;
-  }
+    const origin = req.headers.origin;
+    if (origin && !isAllowedOrigin(origin)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
 
-  const token = extractToken(req);
-  const cfAuthorized = hasCloudflareAccessIdentity({ raw: req.headers });
-  if (token !== config.authToken && !cfAuthorized) {
-    socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
-    socket.destroy();
-    return;
-  }
+    const token = extractToken(req);
+    const tokenOk = token === config.authToken;
+    const cfResult = tokenOk
+      ? { ok: false }
+      : await verifyCloudflareAccessIdentity({ raw: req.headers });
+    if (!tokenOk && !cfResult.ok) {
+      loggerBus.warn(
+        "ws",
+        "ws.unauthorized",
+        `Unauthorized WS upgrade on ${req.url ?? "/"}${cfResult.reason ? ` (${cfResult.reason})` : ""}`,
+      );
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
+    }
 
-  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
   const pathname = url.pathname;
 
   if (
@@ -1726,6 +1909,19 @@ server.on("upgrade", (req, socket, head) => {
       });
     }
   });
+  })().catch((err) => {
+    loggerBus.error(
+      "ws",
+      "ws.upgrade_error",
+      `WS upgrade error: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    try {
+      socket.write("HTTP/1.1 500 Internal Server Error\r\n\r\n");
+      socket.destroy();
+    } catch {
+      // ignore
+    }
+  });
 });
 
 server.listen(config.port, "127.0.0.1", () => {
@@ -1742,7 +1938,7 @@ server.listen(config.port, "127.0.0.1", () => {
     `[token-studio] Alibaba Token Plan key: ${config.tokenPlanApiKey ? `configured (${config.apiKeySource})` : "not configured yet"}`,
   );
   console.log(
-    `[token-studio] Auth mode: ${config.authMode} (allowed hosts: ${config.allowedHosts.join(", ")})`,
+    `[token-studio] Auth mode: ${config.authMode}${config.authMode === "cf-access" ? ` (cf-verify=${cfAccessVerifier.mode})` : ""} (allowed hosts: ${config.allowedHosts.join(", ")})`,
   );
   loggerBus.info("system", "server.boot", `Token Studio Server listening on 127.0.0.1:${config.port}`, {
     data: { port: config.port, apiKeyConfigured: Boolean(config.tokenPlanApiKey) },

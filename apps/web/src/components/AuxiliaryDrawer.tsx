@@ -5,6 +5,7 @@ import type {
   GitStatusEntry,
 } from "@studio/protocol";
 import {
+  ExternalLink,
   FileCode2,
   FolderTree,
   GitBranch,
@@ -12,7 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, buildWsUrl } from "../lib/api";
+import { api, buildWsUrl, getClientToken } from "../lib/api";
 import { CodeWorkspace, type OpenTab } from "./CodeWorkspace";
 import { FileExplorer } from "./FileExplorer";
 import { GitGraph as GitGraphView } from "./GitGraph";
@@ -26,11 +27,14 @@ export type DrawerTab = "editor" | "terminal" | "git";
 interface AuxiliaryDrawerProps {
   sessionId: string;
   workDir: string;
-  width: number;
+  width?: number;
   visible?: boolean;
+  fullScreen?: boolean;
+  title?: string;
+  initialTab?: DrawerTab;
   requestedFile: { path: string; nonce: number; sessionId: string } | null;
-  onAttachContext: (ctx: AttachedContext) => void;
-  onClose: () => void;
+  onAttachContext?: (ctx: AttachedContext) => void;
+  onClose?: () => void;
   onToast: NotifyFn;
 }
 
@@ -42,14 +46,16 @@ interface WorkDirTabCache {
 export function AuxiliaryDrawer({
   sessionId,
   workDir,
-  width,
   visible = true,
+  fullScreen = false,
+  title,
+  initialTab = "editor",
   requestedFile,
   onAttachContext,
   onClose,
   onToast,
 }: AuxiliaryDrawerProps) {
-  const [activeTab, setActiveTab] = useState<DrawerTab>("editor");
+  const [activeTab, setActiveTab] = useState<DrawerTab>(initialTab);
   const [showTree, setShowTree] = useState(true);
   const [tree, setTree] = useState<FileNode[]>([]);
   const [gitBranch, setGitBranch] = useState<string | undefined>(undefined);
@@ -344,6 +350,18 @@ export function AuxiliaryDrawer({
     [refreshWorkspace, handleOpenFile, onToast],
   );
 
+  const handleOpenInNewTab = () => {
+    const params = new URLSearchParams();
+    params.set("view", "workspace");
+    params.set("sessionId", sessionId);
+    if (activeTab !== "editor") params.set("tab", activeTab);
+    if (activePath) params.set("file", activePath);
+    const token = getClientToken();
+    if (token) params.set("token", token);
+    const url = `${window.location.origin}${window.location.pathname}?${params.toString()}`;
+    window.open(url, "_blank");
+  };
+
   return (
     <aside
       ref={containerRef}
@@ -352,7 +370,27 @@ export function AuxiliaryDrawer({
       {/* Auxiliary Tabs Header */}
       <div className="shrink-0 border-b border-white/[0.06] select-none bg-agy-sidebar pt-[env(safe-area-inset-top,0px)]">
         <div className="min-h-14 sm:min-h-0 sm:h-12 px-2.5 sm:px-3 py-1.5 sm:py-0 flex items-center justify-between gap-2">
-          <div role="tablist" aria-label="Workspace panels" className="flex items-center gap-0.5 p-0.5 rounded-full bg-black/25 border border-white/[0.05] overflow-x-auto scrollbar-none min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {fullScreen && (
+              <div className="flex items-center gap-2 pr-2.5 mr-0.5 border-r border-white/[0.08] min-w-0">
+                <img
+                  src="/favicon-dark.svg"
+                  alt=""
+                  aria-hidden="true"
+                  className="w-4 h-4 shrink-0 select-none object-contain"
+                />
+                <span className="text-xs font-medium text-zinc-200 truncate max-w-44 sm:max-w-60" title={workDir}>
+                  {title || "Workspace"}
+                </span>
+                {gitBranch && (
+                  <span className="hidden md:inline-flex items-center gap-1 text-[11px] font-mono text-zinc-500 shrink-0">
+                    <GitBranch className="w-3 h-3" />
+                    {gitBranch}
+                  </span>
+                )}
+              </div>
+            )}
+            <div role="tablist" aria-label="Workspace panels" className="flex items-center gap-0.5 p-0.5 rounded-full bg-black/25 border border-white/[0.05] overflow-x-auto scrollbar-none min-w-0">
             <Button
               variant="bare"
               size="auto"
@@ -406,6 +444,7 @@ export function AuxiliaryDrawer({
               )}
             </Button>
           </div>
+          </div>
 
           <div className="flex items-center gap-1 shrink-0">
             {activeTab === "editor" && (
@@ -423,14 +462,27 @@ export function AuxiliaryDrawer({
                 <FolderTree className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
               </Button>
             )}
-            <Button
-              size="icon-md"
-              onClick={onClose}
-              title="Close Workspace Drawer"
-              className={TOOLBAR_BTN}
-            >
-              <X className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
-            </Button>
+            {!fullScreen && (
+              <Button
+                size="icon-md"
+                onClick={handleOpenInNewTab}
+                title="Mở Workspace ở tab mới"
+                aria-label="Open Workspace in new tab"
+                className={TOOLBAR_BTN}
+              >
+                <ExternalLink className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
+              </Button>
+            )}
+            {!fullScreen && onClose && (
+              <Button
+                size="icon-md"
+                onClick={onClose}
+                title="Close Workspace Drawer"
+                className={TOOLBAR_BTN}
+              >
+                <X className="w-4.5 h-4.5 sm:w-3.5 sm:h-3.5" />
+              </Button>
+            )}
           </div>
         </div>
       </div>
@@ -438,7 +490,12 @@ export function AuxiliaryDrawer({
       {/* Body: Editor */}
       <div className={`flex-1 min-h-0 flex ${activeTab === "editor" ? "" : "hidden"}`}>
         {showTree && (
-          <div className="w-full md:w-48 shrink-0 min-h-0 border-r border-white/[0.06]">
+          <div
+            className={cn(
+              "w-full shrink-0 min-h-0 border-r border-white/[0.06]",
+              fullScreen ? "md:w-60" : "md:w-48",
+            )}
+          >
             <FileExplorer
               tree={tree}
               activePath={activePath}
@@ -452,7 +509,9 @@ export function AuxiliaryDrawer({
         <div className={`flex-1 min-w-0 min-h-0 ${showTree ? "hidden md:block" : "block"}`}>
           <CodeWorkspace
             workDir={workDir}
-            renderSideBySide={drawerWidth >= 720 && !showTree}
+            renderSideBySide={
+              fullScreen ? drawerWidth >= 820 : drawerWidth >= 720 && !showTree
+            }
             tabs={tabs}
             activePath={activePath}
             onSelectTab={(p) => updateWorkDirCache((c) => ({ ...c, activePath: p }))}

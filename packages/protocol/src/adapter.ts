@@ -1,4 +1,5 @@
 import type { AdapterId, PermissionMode, StudioEvent } from "./events.js";
+import type { McpServerRuntimeConfig } from "./extensions.js";
 
 export interface AdapterStatus {
   id: AdapterId;
@@ -47,9 +48,11 @@ export interface RunTurnInput {
   permissionMode: PermissionMode;
   systemPrompt?: string;
   externalSessionId?: string;
+  onExternalSessionId?: (externalSessionId: string) => void;
   attachedContext?: AttachedContext[];
   proxyConfig?: ProxyConfig;
   taskMcp?: TaskMcpConfig;
+  mcpServers?: McpServerRuntimeConfig[];
 }
 
 export interface AdapterTurnDiagnostics {

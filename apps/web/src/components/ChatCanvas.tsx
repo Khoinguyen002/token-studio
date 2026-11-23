@@ -11,6 +11,7 @@ import {
   type SessionContextStats,
   type SessionDetail,
   type SessionSummary,
+  type SlashCommandItem,
   type StoredToolTrace,
   type StoredTurn,
   type TokenPlanModel,
@@ -21,18 +22,16 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Clock,
   Copy,
   FileCode2,
-  FilePenLine,
-  FilePlus2,
   FileText,
   Folder,
   FolderGit2,
   Gauge,
   GitBranch,
-  Globe,
   Hash,
   Image as ImageIcon,
   ListPlus,
@@ -44,21 +43,22 @@ import {
   PanelLeft,
   PanelRight,
   Paperclip,
+  Plug,
   Plus,
-  Search,
+  RotateCw,
   Shield,
   ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Square,
   SquarePen,
-  Terminal,
   Undo2,
   Wrench,
   X,
   Zap,
 } from "lucide-react";
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useSmoothStream } from "../hooks/useSmoothStream";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../hooks/useStudioSessions";
 import { api, buildApiAssetUrl } from "../lib/api";
@@ -76,6 +76,8 @@ interface ChatCanvasProps {
   isMobile?: boolean;
   initialLoading?: boolean;
   loading: boolean;
+  loadingOlderTurns?: boolean;
+  onLoadOlderTurns?: () => void;
   projects: ProjectRecord[];
   adapters: AdapterStatus[];
   models: TokenPlanModel[];
@@ -111,6 +113,8 @@ interface ChatCanvasProps {
   onCreateConversation: () => Promise<void>;
   onOpenAddProject: () => void;
   onOpenSettings: () => void;
+  onOpenExtensionsSettings?: () => void;
+  slashCommands?: SlashCommandItem[];
   turnLlmCounts: Record<string, number>;
   contextStats?: SessionContextStats | null;
   isCompacting?: boolean;
@@ -201,57 +205,109 @@ function summarizeToolHint(toolName: string, input: unknown): string | null {
   return null;
 }
 
-function getToolPresentation(
-  toolName: string,
-  finished: boolean,
-): { label: string; Icon: typeof Wrench; accent: string } {
+function formatElapsed(ms?: number): string | null {
+  if (ms === undefined || !Number.isFinite(ms) || ms < 0) return null;
+  const totalSec = Math.floor(ms / 1000);
+  if (totalSec < 1) return "<1s";
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+function getToolCategory(toolName: string): "read" | "edit" | "command" | "search" | "other" {
   const lower = toolName.toLowerCase();
-  if (lower === "bash" || lower === "exec_command" || lower === "shell") {
-    return {
-      label: finished ? "Ran command" : "Running command",
-      Icon: Terminal,
-      accent: "text-zinc-400",
-    };
+  if (lower === "read" || lower === "read_file") return "read";
+  if (
+    lower === "edit" ||
+    lower === "multiedit" ||
+    lower === "edit_file" ||
+    lower === "write" ||
+    lower === "write_file" ||
+    lower === "filechange"
+  ) {
+    return "edit";
   }
-  if (lower === "read" || lower === "read_file") {
-    return { label: finished ? "Read" : "Reading", Icon: FileText, accent: "text-zinc-400" };
+  if (lower === "bash" || lower === "exec_command" || lower === "shell") return "command";
+  if (
+    lower === "grep" ||
+    lower === "glob" ||
+    lower === "search" ||
+    lower === "websearch" ||
+    lower === "webfetch"
+  ) {
+    return "search";
   }
-  if (lower === "edit" || lower === "multiedit" || lower === "edit_file") {
-    return { label: finished ? "Edited" : "Editing", Icon: FilePenLine, accent: "text-amber-400/90" };
-  }
-  if (lower === "write" || lower === "write_file") {
-    return { label: finished ? "Created" : "Creating", Icon: FilePlus2, accent: "text-amber-400/90" };
-  }
-  if (lower === "grep" || lower === "glob" || lower === "search") {
-    return { label: finished ? "Searched" : "Searching", Icon: Search, accent: "text-zinc-400" };
-  }
-  if (lower === "websearch" || lower === "webfetch") {
-    return {
-      label: lower === "websearch" ? (finished ? "Searched web" : "Searching web") : finished ? "Fetched" : "Fetching",
-      Icon: Globe,
-      accent: "text-sky-400/90",
-    };
-  }
-  if (lower === "agent") {
-    return { label: finished ? "Subagent" : "Running subagent", Icon: Sparkles, accent: "text-violet-400/90" };
-  }
-  return { label: toolName, Icon: Wrench, accent: "text-zinc-400" };
+  return "other";
+}
+
+function baseFileName(relPath: string): string {
+  const parts = relPath.split("/");
+  return parts[parts.length - 1] || relPath;
+}
+
+function compactText(text: string, max = 56): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+function formatFileList(files: string[], verb: string): string {
+  const unique = Array.from(new Set(files));
+  if (unique.length === 0) return verb;
+  if (unique.length === 1) return `${verb} ${unique[0]}`;
+  if (unique.length === 2) return `${verb} ${unique[0]} and ${unique[1]}`;
+  return `${verb} ${unique[0]} and ${unique.length - 1} other files`;
+}
+
+interface ActivityThinkingPart {
+  id: string;
+  text: string;
+  startedAt?: number;
+  finishedAt?: number;
+}
+
+interface ActivityBatchSegment {
+  kind: "activity";
+  id: string;
+  thinking?: ActivityThinkingPart;
+  tools: StoredToolTrace[];
+  startedAt?: number;
+  finishedAt?: number;
 }
 
 type TurnTimelineSegment =
-  | { kind: "thinking"; id: string; text: string }
-  | { kind: "text"; id: string; text: string }
-  | { kind: "tools"; id: string; tools: StoredToolTrace[] };
+  | ActivityBatchSegment
+  | { kind: "text"; id: string; text: string };
+
+function mergeActivityTiming(
+  seg: ActivityBatchSegment,
+  startedAt?: number,
+  finishedAt?: number,
+): void {
+  if (startedAt !== undefined) {
+    seg.startedAt = seg.startedAt !== undefined ? Math.min(seg.startedAt, startedAt) : startedAt;
+  }
+  if (finishedAt !== undefined) {
+    seg.finishedAt =
+      seg.finishedAt !== undefined ? Math.max(seg.finishedAt, finishedAt) : finishedAt;
+  }
+}
 
 function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment[] {
   const blocks = turn.blocks;
   if (!blocks || blocks.length === 0) {
     const legacy: TurnTimelineSegment[] = [];
-    if (turn.thinking) {
-      legacy.push({ kind: "thinking", id: `${turn.id}:legacy-think`, text: turn.thinking });
-    }
-    if (turn.tools.length > 0) {
-      legacy.push({ kind: "tools", id: `${turn.id}:legacy-tools`, tools: turn.tools });
+    if (turn.thinking || turn.tools.length > 0) {
+      const seg: ActivityBatchSegment = {
+        kind: "activity",
+        id: `${turn.id}:legacy-activity`,
+        thinking: turn.thinking
+          ? { id: `${turn.id}:legacy-think`, text: turn.thinking }
+          : undefined,
+        tools: turn.tools,
+      };
+      for (const t of turn.tools) mergeActivityTiming(seg, t.startedAt, t.finishedAt);
+      legacy.push(seg);
     }
     if (turn.text) {
       legacy.push({ kind: "text", id: `${turn.id}:legacy-text`, text: turn.text });
@@ -265,42 +321,214 @@ function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment[] {
 
   for (const block of blocks) {
     if (block.type === "thinking") {
-      if (block.text) {
-        segments.push({ kind: "thinking", id: block.id, text: block.text });
-      }
+      if (!block.text) continue;
+      // Every thinking block starts a fresh activity batch (thinking + subsequent tools)
+      segments.push({
+        kind: "activity",
+        id: `batch:${block.id}`,
+        thinking: {
+          id: block.id,
+          text: block.text,
+          startedAt: block.startedAt,
+          finishedAt: block.finishedAt,
+        },
+        tools: [],
+        startedAt: block.startedAt,
+        finishedAt: block.finishedAt,
+      });
       continue;
     }
+
     if (block.type === "text") {
       if (block.text) {
         segments.push({ kind: "text", id: block.id, text: block.text });
       }
       continue;
     }
+
     if (block.type === "tool") {
       const trace = toolMap.get(block.toolCallId);
       if (!trace || seenToolIds.has(trace.id)) continue;
       seenToolIds.add(trace.id);
       const last = segments[segments.length - 1];
-      if (last && last.kind === "tools") {
+      if (last && last.kind === "activity") {
         last.tools.push(trace);
+        mergeActivityTiming(last, trace.startedAt ?? block.startedAt, trace.finishedAt);
       } else {
-        segments.push({ kind: "tools", id: `tools:${trace.id}`, tools: [trace] });
+        const seg: ActivityBatchSegment = {
+          kind: "activity",
+          id: `batch:${trace.id}`,
+          tools: [trace],
+          startedAt: trace.startedAt ?? block.startedAt,
+          finishedAt: trace.finishedAt,
+        };
+        segments.push(seg);
       }
     }
   }
 
-  // Append any tool traces missing from blocks (defensive)
+  // Defensive: append any tool traces missing from blocks
   for (const trace of turn.tools) {
     if (seenToolIds.has(trace.id)) continue;
     const last = segments[segments.length - 1];
-    if (last && last.kind === "tools") {
+    if (last && last.kind === "activity") {
       last.tools.push(trace);
+      mergeActivityTiming(last, trace.startedAt, trace.finishedAt);
     } else {
-      segments.push({ kind: "tools", id: `tools:${trace.id}`, tools: [trace] });
+      segments.push({
+        kind: "activity",
+        id: `batch:${trace.id}`,
+        tools: [trace],
+        startedAt: trace.startedAt,
+        finishedAt: trace.finishedAt,
+      });
     }
   }
 
   return segments;
+}
+
+function describeSingleToolRow(tool: StoredToolTrace, workDir: string, isLive: boolean): string {
+  const finished = tool.output !== undefined;
+  const isRunningTool = isLive && !finished;
+  const cat = getToolCategory(tool.name);
+  const relFile = extractRelativeToolFile(tool.input, workDir);
+  const hint = summarizeToolHint(tool.name, tool.input);
+
+  if (cat === "read") {
+    return `${isRunningTool ? "Reading" : "Read"} ${relFile ? baseFileName(relFile) : hint || "file"}`;
+  }
+  if (cat === "edit") {
+    const isWrite = tool.name.toLowerCase().includes("write");
+    const verb = isWrite ? (isRunningTool ? "Creating" : "Created") : isRunningTool ? "Editing" : "Edited";
+    return `${verb} ${relFile ? baseFileName(relFile) : hint || "file"}`;
+  }
+  if (cat === "command") {
+    const cmd = hint ? compactText(hint, 64) : "command";
+    return `${isRunningTool ? "Running" : "Ran"} ${cmd}`;
+  }
+  if (cat === "search") {
+    const isWeb = tool.name.toLowerCase().includes("web");
+    const verb = isWeb ? (isRunningTool ? "Searching web" : "Searched web") : isRunningTool ? "Searching" : "Searched";
+    return hint ? `${verb} ${compactText(hint, 52)}` : verb;
+  }
+  return hint ? `${tool.name} ${compactText(hint, 52)}` : tool.name;
+}
+
+function summarizeActivityBatch(
+  batch: ActivityBatchSegment,
+  workDir: string,
+  isRunningBatch: boolean,
+): string {
+  if (batch.tools.length === 0) {
+    return isRunningBatch ? "Thinking" : "Thought";
+  }
+
+  if (batch.tools.length === 1 && !batch.thinking) {
+    return describeSingleToolRow(batch.tools[0]!, workDir, isRunningBatch);
+  }
+
+  const readFiles: string[] = [];
+  const editFiles: string[] = [];
+  const commands: string[] = [];
+  const searches: string[] = [];
+  const others: string[] = [];
+
+  for (const t of batch.tools) {
+    const cat = getToolCategory(t.name);
+    const rel = extractRelativeToolFile(t.input, workDir);
+    const hint = summarizeToolHint(t.name, t.input);
+    if (cat === "read") {
+      readFiles.push(rel ? baseFileName(rel) : hint ? compactText(hint, 28) : "file");
+    } else if (cat === "edit") {
+      editFiles.push(rel ? baseFileName(rel) : hint ? compactText(hint, 28) : "file");
+    } else if (cat === "command") {
+      commands.push(hint ? compactText(hint, 44) : "command");
+    } else if (cat === "search") {
+      searches.push(hint ? compactText(hint, 36) : t.name);
+    } else {
+      others.push(t.name);
+    }
+  }
+
+  const clauses: string[] = [];
+  if (readFiles.length > 0) {
+    clauses.push(
+      formatFileList(
+        readFiles,
+        readFiles.length === 1 && editFiles.length === 0 && commands.length === 0
+          ? isRunningBatch
+            ? "Reading"
+            : "Read"
+          : isRunningBatch
+            ? "Inspecting"
+            : "Inspected",
+      ),
+    );
+  }
+  if (editFiles.length > 0) {
+    clauses.push(formatFileList(editFiles, isRunningBatch ? "Editing" : "Edited"));
+  }
+  if (commands.length > 0) {
+    const verb = isRunningBatch ? "running" : "ran";
+    const capVerb = isRunningBatch ? "Running" : "Ran";
+    const prefix = clauses.length === 0 ? capVerb : verb;
+    if (commands.length === 1) {
+      clauses.push(`${prefix} ${commands[0]}`);
+    } else {
+      clauses.push(
+        `${prefix} ${commands[0]} and ${commands.length - 1} other ${commands.length === 2 ? "command" : "commands"}`,
+      );
+    }
+  }
+  if (searches.length > 0) {
+    const verb =
+      clauses.length === 0
+        ? isRunningBatch
+          ? "Searching"
+          : "Searched"
+        : isRunningBatch
+          ? "searching"
+          : "searched";
+    clauses.push(
+      searches.length === 1 ? `${verb} ${searches[0]}` : `${verb} ${searches.length} queries`,
+    );
+  }
+  if (others.length > 0) {
+    clauses.push(others.length === 1 ? others[0]! : `${others.length} actions`);
+  }
+
+  if (clauses.length === 0) {
+    return `${batch.tools.length} steps`;
+  }
+  return clauses.join(" and ");
+}
+
+type ToolDisplayItem =
+  | { kind: "single"; tool: StoredToolTrace }
+  | { kind: "read_group"; id: string; tools: StoredToolTrace[] };
+
+function groupBatchToolsForDisplay(tools: StoredToolTrace[]): ToolDisplayItem[] {
+  const out: ToolDisplayItem[] = [];
+  let i = 0;
+  while (i < tools.length) {
+    const curr = tools[i]!;
+    if (getToolCategory(curr.name) === "read") {
+      let j = i + 1;
+      while (j < tools.length && getToolCategory(tools[j]!.name) === "read") {
+        j += 1;
+      }
+      if (j - i >= 2) {
+        const group = tools.slice(i, j);
+        out.push({ kind: "read_group", id: `reads:${group[0]!.id}`, tools: group });
+        i = j;
+        continue;
+      }
+    }
+    out.push({ kind: "single", tool: curr });
+    i += 1;
+  }
+  return out;
 }
 
 const SmoothTextBlock = memo(function SmoothTextBlock({
@@ -331,84 +559,630 @@ const SmoothTextBlock = memo(function SmoothTextBlock({
 const ThinkingBlockView = memo(function ThinkingBlockView({
   blockKey,
   text,
+  elapsedLabel,
   isActiveThinking,
+  autoExpand,
   onStreamProgress,
 }: {
   blockKey: string;
   text: string;
+  elapsedLabel?: string | null;
   isActiveThinking: boolean;
+  autoExpand: boolean;
   onStreamProgress?: () => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const isOpen = userOpen ?? autoExpand;
+  const [keepMounted, setKeepMounted] = useState(() => isOpen);
+  const [visualOpen, setVisualOpen] = useState(false);
+  const [showTopFade, setShowTopFade] = useState(false);
+
+  const thinkScrollRef = useRef<HTMLDivElement | null>(null);
+  const isStickyRef = useRef(true);
+
+  // Smooth 0fr <-> 1fr glide for both auto handoff and manual toggle
+  useEffect(() => {
+    if (isOpen) {
+      setKeepMounted(true);
+      isStickyRef.current = true;
+      const raf = window.requestAnimationFrame(() => setVisualOpen(true));
+      return () => window.cancelAnimationFrame(raf);
+    }
+    setVisualOpen(false);
+    const timer = window.setTimeout(() => setKeepMounted(false), 260);
+    return () => window.clearTimeout(timer);
+  }, [isOpen, blockKey]);
+
   const { text: smoothThinking, isStreamingVisual } = useSmoothStream(
     text,
-    isActiveThinking && open,
+    isActiveThinking && isOpen,
     blockKey,
   );
 
+  // Keep thinking viewport pinned to latest streamed line + notify outer chat scroll
   useEffect(() => {
-    if (open && isStreamingVisual && onStreamProgress) {
+    if (!isOpen) return;
+    const el = thinkScrollRef.current;
+    if (el) {
+      if (isStickyRef.current) {
+        el.scrollTop = el.scrollHeight;
+      }
+      const nextFade = el.scrollHeight > el.clientHeight + 4 && el.scrollTop > 6;
+      setShowTopFade((prev) => (prev === nextFade ? prev : nextFade));
+    }
+    if (isActiveThinking && onStreamProgress) {
       onStreamProgress();
     }
-  }, [open, smoothThinking.length, isStreamingVisual, onStreamProgress]);
+  }, [isOpen, visualOpen, smoothThinking.length, isStreamingVisual, isActiveThinking, onStreamProgress]);
+
+  const handleThinkScroll = () => {
+    const el = thinkScrollRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isStickyRef.current = distFromBottom < 32;
+    const nextFade = el.scrollTop > 6;
+    setShowTopFade((prev) => (prev === nextFade ? prev : nextFade));
+  };
+
+  const title = isActiveThinking
+    ? elapsedLabel
+      ? `Thinking · ${elapsedLabel}`
+      : "Thinking"
+    : elapsedLabel
+      ? `Thought for ${elapsedLabel}`
+      : "Thought";
 
   return (
-    <div className="space-y-1.5">
-      <Button
-        variant="ghost"
-        size="auto"
-        align="start"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-        className="gap-1.5 min-h-10 sm:min-h-0 py-2 sm:py-0.5 px-2 -ml-2 sm:px-1 sm:-ml-1 text-[13px] sm:text-[12.5px]"
+    <div className="space-y-1">
+      <button
+        type="button"
+        aria-expanded={isOpen}
+        onClick={() => setUserOpen(!isOpen)}
+        className="group/think inline-flex items-center gap-1.5 min-h-10 sm:min-h-0 py-1.5 sm:py-0.5 text-[13px] sm:text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
       >
-        {open ? (
-          <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
-        ) : (
-          <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
-        )}
-        <span
-          className={`font-medium ${isActiveThinking ? "agy-shimmer-text" : ""}`}
-        >
-          {isActiveThinking ? "Thinking" : "Thought"}
+        <span className={isActiveThinking ? "agy-shimmer-text font-medium" : ""}>
+          {title}
         </span>
-      </Button>
-      {open && (
-        <div className="ml-1.5 pl-3.5 border-l border-white/[0.09]">
-          <pre className="text-[12px] font-mono text-zinc-400/90 whitespace-pre-wrap break-words max-h-72 overflow-y-auto leading-relaxed">
-            {smoothThinking}
-          </pre>
+        {isOpen ? (
+          <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/think:text-zinc-300 shrink-0 transition-colors" />
+        )}
+      </button>
+
+      <div
+        className={`grid transition-[grid-template-rows,opacity] duration-250 ease-out ${
+          visualOpen ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+        }`}
+      >
+        <div className="overflow-hidden min-h-0">
+          {(isOpen || keepMounted) && (
+            <div className="ml-1 pl-3 border-l border-white/[0.09] py-0.5">
+              <div
+                ref={thinkScrollRef}
+                onScroll={handleThinkScroll}
+                className={`overflow-y-auto overscroll-contain transition-[max-height] duration-250 ease-out pr-1 ${
+                  autoExpand ? "max-h-28" : "max-h-48"
+                } ${showTopFade ? "agy-think-fade-top" : ""}`}
+              >
+                <pre className="text-[12px] font-mono text-zinc-400/90 whitespace-pre-wrap break-words leading-relaxed">
+                  {smoothThinking}
+                  {isActiveThinking && isStreamingVisual && (
+                    <span className="agy-stream-caret" aria-hidden="true" />
+                  )}
+                </pre>
+              </div>
+            </div>
+          )}
         </div>
+      </div>
+    </div>
+  );
+});
+
+const ToolTraceDetail = memo(function ToolTraceDetail({
+  tool,
+  relFile,
+  onOpenFile,
+}: {
+  tool: StoredToolTrace;
+  relFile: string | null;
+  onOpenFile: (relPath: string) => void;
+}) {
+  return (
+    <div className="mt-1 mb-2 rounded-xl border border-white/[0.07] bg-agy-code/80 p-3 space-y-2">
+      {relFile && (
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => onOpenFile(relFile)}
+            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/[0.05] hover:bg-amber-500/15 font-mono text-[11px] text-zinc-300 hover:text-amber-200 transition-colors"
+          >
+            <FileCode2 className="w-3 h-3 shrink-0" />
+            <span className="truncate">{relFile}</span>
+          </button>
+        </div>
+      )}
+      <pre className="text-[11px] font-mono text-zinc-400 whitespace-pre-wrap break-all max-h-40 overflow-y-auto leading-relaxed">
+        {typeof tool.input === "string"
+          ? tool.input
+          : JSON.stringify(tool.input, null, 2)}
+      </pre>
+      {tool.output !== undefined && (
+        <pre
+          className={`p-2.5 rounded-lg text-[11px] font-mono whitespace-pre-wrap break-words max-h-56 overflow-y-auto leading-relaxed ${
+            tool.isError
+              ? "bg-rose-950/35 text-rose-300 border border-rose-500/20"
+              : "bg-agy-sidebar/90 text-zinc-300 border border-white/[0.06]"
+          }`}
+        >
+          {tool.output}
+        </pre>
       )}
     </div>
   );
 });
 
+const ActivityBatchView = memo(function ActivityBatchView({
+  turnId,
+  batch,
+  workDir,
+  isLive,
+  isActiveBatch,
+  onOpenFile,
+  onStreamProgress,
+}: {
+  turnId: string;
+  batch: ActivityBatchSegment;
+  workDir: string;
+  isLive: boolean;
+  isActiveBatch: boolean;
+  onOpenFile: (relPath: string) => void;
+  onStreamProgress?: () => void;
+}) {
+  const [userToggled, setUserToggled] = useState<boolean | null>(null);
+  const [expandedItems, setExpandedItems] = useState<Record<string, boolean>>({});
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  const hasRunningTool = batch.tools.some((t) => t.output === undefined);
+  const isRunning = isActiveBatch && (hasRunningTool || batch.tools.length === 0);
+
+  useEffect(() => {
+    if (!isRunning) return;
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isRunning]);
+
+  const isExpanded = userToggled ?? isActiveBatch;
+  const toggleItem = (id: string) =>
+    setExpandedItems((prev) => ({ ...prev, [id]: !prev[id] }));
+
+  // Compute durations
+  const thinkingEnd =
+    batch.thinking?.finishedAt ??
+    batch.tools[0]?.startedAt ??
+    (isRunning && batch.tools.length === 0 ? nowTick : undefined);
+  const thinkingDurationMs =
+    batch.thinking?.startedAt !== undefined && thinkingEnd !== undefined
+      ? Math.max(0, thinkingEnd - batch.thinking.startedAt)
+      : undefined;
+  const thinkingElapsed = formatElapsed(thinkingDurationMs);
+
+  const batchEnd = isRunning ? nowTick : batch.finishedAt;
+  const batchDurationMs =
+    batch.startedAt !== undefined && batchEnd !== undefined
+      ? Math.max(0, batchEnd - batch.startedAt)
+      : undefined;
+  const batchElapsed = formatElapsed(batchDurationMs);
+
+  // Case 1: Single standalone tool without thinking -> direct 1-line row
+  if (!batch.thinking && batch.tools.length === 1) {
+    const tool = batch.tools[0]!;
+    const finished = tool.output !== undefined;
+    const isRunningTool = isActiveBatch && !finished;
+    const isInterruptedTool = !isLive && !finished;
+    const relFile = extractRelativeToolFile(tool.input, workDir);
+    const open = expandedItems[tool.id] ?? false;
+    const toolMs =
+      tool.startedAt !== undefined
+        ? Math.max(0, (tool.finishedAt ?? (isActiveBatch ? nowTick : tool.startedAt)) - tool.startedAt)
+        : undefined;
+    const toolElapsed = formatElapsed(toolMs);
+
+    return (
+      <div className="space-y-1">
+        <button
+          type="button"
+          onClick={() => toggleItem(tool.id)}
+          className="group/row inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
+        >
+          <span
+            className={`truncate ${
+              isRunningTool
+                ? "agy-shimmer-text font-medium"
+                : isInterruptedTool
+                  ? "text-zinc-400"
+                  : "text-zinc-300/90"
+            }`}
+          >
+            {describeSingleToolRow(tool, workDir, isActiveBatch)}
+          </span>
+          {toolElapsed && (
+            <>
+              <span className="text-zinc-600 shrink-0">·</span>
+              <span className="text-[12px] text-zinc-500 tabular-nums shrink-0">{toolElapsed}</span>
+            </>
+          )}
+          {finished && tool.isError && (
+            <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+          )}
+          {isInterruptedTool && (
+            <span title="Interrupted" className="inline-flex items-center gap-1 shrink-0 text-[10px] text-zinc-500">
+              <X className="w-3 h-3" />
+              <span>interrupted</span>
+            </span>
+          )}
+          {open ? (
+            <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/row:text-zinc-300 shrink-0 transition-colors" />
+          )}
+        </button>
+        {open && <ToolTraceDetail tool={tool} relFile={relFile} onOpenFile={onOpenFile} />}
+      </div>
+    );
+  }
+
+  // Case 2: Unified Batch Layout (keeps ThinkingBlockView mounted across thinking -> tools handoff)
+  const showParentHeader = batch.tools.length > 0;
+  const summaryTitle = summarizeActivityBatch(batch, workDir, isRunning);
+  const hasAnyError = batch.tools.some((t) => t.isError);
+  const hasAnyInterrupted = !isLive && batch.tools.some((t) => t.output === undefined);
+  const displayItems = groupBatchToolsForDisplay(batch.tools);
+  const showBody = !showParentHeader || isExpanded;
+
+  return (
+    <div className="space-y-1">
+      {showParentHeader && (
+        <button
+          type="button"
+          onClick={() => setUserToggled(!isExpanded)}
+          className="group/batch inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-100 transition-colors text-left"
+        >
+          <span
+            className={`truncate ${
+              isRunning
+                ? "agy-shimmer-text font-medium"
+                : hasAnyInterrupted
+                  ? "text-zinc-400"
+                  : "text-zinc-300/90"
+            }`}
+          >
+            {summaryTitle}
+          </span>
+          {batchElapsed && (
+            <>
+              <span className="text-zinc-600 shrink-0">·</span>
+              <span className="text-[12px] text-zinc-500 tabular-nums shrink-0">{batchElapsed}</span>
+            </>
+          )}
+          {hasAnyError && <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />}
+          {hasAnyInterrupted && (
+            <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
+              (interrupted)
+            </span>
+          )}
+          {isExpanded ? (
+            <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/batch:text-zinc-300 shrink-0 transition-colors" />
+          )}
+        </button>
+      )}
+
+      <div
+        className={`grid transition-[grid-template-rows,opacity] duration-250 ease-out ${
+          showBody ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+        }`}
+      >
+        <div className="overflow-hidden min-h-0">
+          <div
+            className={`space-y-1 transition-[padding] duration-200 ease-out ${
+              showParentHeader ? "pl-4" : ""
+            }`}
+          >
+            {batch.thinking && (
+              <ThinkingBlockView
+                key={batch.thinking.id}
+                blockKey={`${turnId}:t:${batch.thinking.id}`}
+                text={batch.thinking.text}
+                elapsedLabel={thinkingElapsed}
+                isActiveThinking={isActiveBatch && batch.tools.length === 0}
+                autoExpand={isActiveBatch}
+                onStreamProgress={onStreamProgress}
+              />
+            )}
+
+            {displayItems.map((item) => {
+              if (item.kind === "read_group") {
+                const open = expandedItems[item.id] ?? false;
+                const anyPending = isActiveBatch && item.tools.some((t) => t.output === undefined);
+                const anyInterrupted = !isLive && item.tools.some((t) => t.output === undefined);
+                const anyErr = item.tools.some((t) => t.isError);
+                return (
+                  <div key={item.id} className="space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => toggleItem(item.id)}
+                      className="group/sub inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
+                    >
+                      <span className={anyPending ? "agy-shimmer-text font-medium" : ""}>
+                        {anyPending ? `Reading ${item.tools.length} files` : `Read ${item.tools.length} files`}
+                      </span>
+                      {anyErr && <AlertCircle className="w-3 h-3 text-rose-400 shrink-0" />}
+                      {anyInterrupted && (
+                        <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
+                          (interrupted)
+                        </span>
+                      )}
+                      {open ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/sub:text-zinc-300 shrink-0 transition-colors" />
+                      )}
+                    </button>
+
+                    {open && (
+                      <div className="pl-3.5 border-l border-white/[0.08] space-y-1">
+                        {item.tools.map((t) => {
+                          const rel = extractRelativeToolFile(t.input, workDir);
+                          const subOpen = expandedItems[t.id] ?? false;
+                          const subInterrupted = !isLive && t.output === undefined;
+                          return (
+                            <div key={t.id}>
+                              <div className="flex items-center gap-2 py-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => toggleItem(t.id)}
+                                  className="inline-flex items-center gap-1.5 text-[12px] text-zinc-400 hover:text-zinc-200 transition-colors text-left min-w-0"
+                                >
+                                  <span className="truncate font-mono">
+                                    {rel ?? describeSingleToolRow(t, workDir, isActiveBatch)}
+                                  </span>
+                                  {t.isError && <AlertCircle className="w-3 h-3 text-rose-400 shrink-0" />}
+                                  {subInterrupted && (
+                                    <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
+                                      (interrupted)
+                                    </span>
+                                  )}
+                                  {subOpen ? (
+                                    <ChevronDown className="w-3 h-3 text-zinc-500 shrink-0" />
+                                  ) : (
+                                    <ChevronRight className="w-3 h-3 text-zinc-500/70 shrink-0" />
+                                  )}
+                                </button>
+                                {rel && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenFile(rel)}
+                                    title="Open file in Workspace Drawer"
+                                    className="text-[10.5px] text-zinc-500 hover:text-amber-300 transition-colors shrink-0"
+                                  >
+                                    Open
+                                  </button>
+                                )}
+                              </div>
+                              {subOpen && <ToolTraceDetail tool={t} relFile={rel} onOpenFile={onOpenFile} />}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              const tool = item.tool;
+              const finished = tool.output !== undefined;
+              const isRunningTool = isActiveBatch && !finished;
+              const isInterruptedTool = !isLive && !finished;
+              const relFile = extractRelativeToolFile(tool.input, workDir);
+              const open = expandedItems[tool.id] ?? false;
+              return (
+                <div key={tool.id} className="space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => toggleItem(tool.id)}
+                    className="group/sub inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
+                  >
+                    <span
+                      className={`truncate ${
+                        isRunningTool
+                          ? "agy-shimmer-text font-medium"
+                          : isInterruptedTool
+                            ? "text-zinc-400"
+                            : ""
+                      }`}
+                    >
+                      {describeSingleToolRow(tool, workDir, isActiveBatch)}
+                    </span>
+                    {finished && tool.isError && (
+                      <AlertCircle className="w-3 h-3 text-rose-400 shrink-0" />
+                    )}
+                    {isInterruptedTool && (
+                      <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
+                        (interrupted)
+                      </span>
+                    )}
+                    {open ? (
+                      <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/sub:text-zinc-300 shrink-0 transition-colors" />
+                    )}
+                  </button>
+                  {open && <ToolTraceDetail tool={tool} relFile={relFile} onOpenFile={onOpenFile} />}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+interface PreviewImageItem {
+  src: string;
+  name: string;
+  size?: number;
+}
+
+interface ImagePreviewState {
+  images: PreviewImageItem[];
+  index: number;
+}
+
+function ImagePreviewModal({
+  preview,
+  onChangeIndex,
+  onClose,
+}: {
+  preview: ImagePreviewState;
+  onChangeIndex: (nextIndex: number) => void;
+  onClose: () => void;
+}) {
+  const count = preview.images.length;
+  const safeIndex = Math.min(Math.max(0, preview.index), Math.max(0, count - 1));
+  const current = preview.images[safeIndex];
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      } else if (e.key === "ArrowLeft" && count > 1) {
+        e.preventDefault();
+        onChangeIndex((safeIndex - 1 + count) % count);
+      } else if (e.key === "ArrowRight" && count > 1) {
+        e.preventDefault();
+        onChangeIndex((safeIndex + 1) % count);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [count, safeIndex, onChangeIndex, onClose]);
+
+  if (!current || typeof document === "undefined") return null;
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Image preview: ${current.name}`}
+      onClick={() => {
+        guardClickAfterDismiss();
+        onClose();
+      }}
+      className="fixed inset-0 z-[80] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 sm:p-8"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="agy-pop-in relative max-w-[92vw] max-h-[90vh] flex flex-col items-center gap-2.5"
+      >
+        <div className="w-full max-w-[90vw] flex items-center justify-between gap-3 px-3 py-1.5 rounded-xl bg-[#16161c]/95 border border-white/[0.1] shadow-lg">
+          <div className="flex items-center gap-2 min-w-0 text-xs text-zinc-200">
+            <span className="truncate font-medium">{current.name}</span>
+            {current.size ? (
+              <span className="text-[11px] font-mono text-zinc-500 shrink-0">
+                {formatBytes(current.size)}
+              </span>
+            ) : null}
+            {count > 1 && (
+              <span className="text-[11px] font-mono text-zinc-400 shrink-0">
+                {safeIndex + 1} / {count}
+              </span>
+            )}
+          </div>
+          <Button
+            size="icon-sm"
+            onClick={onClose}
+            aria-label="Close preview"
+            className="text-zinc-400 hover:text-zinc-100 shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </Button>
+        </div>
+
+        <div className="relative flex items-center justify-center">
+          {count > 1 && (
+            <Button
+              variant="bare"
+              size="icon-md"
+              onClick={() => onChangeIndex((safeIndex - 1 + count) % count)}
+              aria-label="Previous image"
+              className="absolute left-2 z-10 bg-black/65 hover:bg-black/85 border border-white/[0.14] text-zinc-200 hover:text-white"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </Button>
+          )}
+
+          <img
+            src={current.src}
+            alt={current.name}
+            className="max-w-[90vw] max-h-[80vh] w-auto h-auto object-contain rounded-xl border border-white/[0.12] bg-agy-code shadow-[0_24px_80px_rgba(0,0,0,0.85)] select-none"
+          />
+
+          {count > 1 && (
+            <Button
+              variant="bare"
+              size="icon-md"
+              onClick={() => onChangeIndex((safeIndex + 1) % count)}
+              aria-label="Next image"
+              className="absolute right-2 z-10 bg-black/65 hover:bg-black/85 border border-white/[0.14] text-zinc-200 hover:text-white"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </Button>
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 const TurnItem = memo(function TurnItem({
   turn,
   workDir,
   llmCount,
+  canResume = false,
+  hasExternalSession = false,
   onOpenFile,
   onOpenFileRef,
   onInspectTurn,
+  onResumeTurn,
+  onPreviewImages,
   onStreamProgress,
   onNotify,
   onRevertTurn,
   revertDisabled = false,
+  isHistorical = false,
 }: {
   turn: StoredTurn;
   workDir: string;
   llmCount?: number;
+  canResume?: boolean;
+  hasExternalSession?: boolean;
   onOpenFile: (relPath: string) => void;
   onOpenFileRef?: (ref: string) => void;
   onInspectTurn: (turnId: string) => void;
+  onResumeTurn?: (turn: StoredTurn) => void;
+  onPreviewImages: (images: PreviewImageItem[], index: number) => void;
   onStreamProgress?: () => void;
   onNotify: NotifyFn;
   onRevertTurn?: (turn: StoredTurn) => void;
   revertDisabled?: boolean;
+  isHistorical?: boolean;
 }) {
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [copiedAnswer, setCopiedAnswer] = useState(false);
 
   const isLive = turn.status === "running" || turn.status === "queued";
@@ -433,7 +1207,7 @@ const TurnItem = memo(function TurnItem({
   );
 
   return (
-    <div className="space-y-3">
+    <div className={isHistorical ? "space-y-3 agy-turn-virtual" : "space-y-3"}>
       {isSystemTrigger ? (
         <div className="group/prompt rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-2 text-xs text-zinc-400">
           <div className="flex items-center justify-between gap-2">
@@ -494,24 +1268,32 @@ const TurnItem = memo(function TurnItem({
         )}
         <div className="max-w-[92%] sm:max-w-[82%] rounded-[18px] rounded-br-md bg-agy-surface border border-white/[0.075] px-3.5 py-2 text-[13.5px] md:text-[14px] text-zinc-100 space-y-2 shadow-[0_2px_12px_rgba(0,0,0,0.18)]">
           {uploadedImages.length > 0 && (
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-1.5">
               {uploadedImages.map((img, idx) => {
                 const src = buildApiAssetUrl(img.previewUrl!);
                 return (
-                  <a
+                  <button
                     key={`${img.path}-${idx}`}
-                    href={src}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                    type="button"
+                    onClick={() =>
+                      onPreviewImages(
+                        uploadedImages.map((item) => ({
+                          src: buildApiAssetUrl(item.previewUrl!),
+                          name: item.name ?? "Uploaded image",
+                          size: item.size,
+                        })),
+                        idx,
+                      )
+                    }
                     title={img.name ?? "Uploaded image"}
-                    className="block rounded-xl overflow-hidden border border-white/[0.1] hover:border-amber-400/50 transition-colors bg-agy-code"
+                    className="block rounded-lg overflow-hidden border border-white/[0.12] hover:border-amber-400/50 transition-colors bg-agy-code"
                   >
                     <img
                       src={src}
                       alt={img.name ?? "attachment"}
-                      className="w-24 h-24 object-cover"
+                      className="w-14 h-14 object-cover"
                     />
-                  </a>
+                  </button>
                 );
               })}
             </div>
@@ -554,22 +1336,10 @@ const TurnItem = memo(function TurnItem({
       </div>
       )}
 
-      {/* Assistant Turn — Interleaved AGY Studio Timeline (Thought -> Commentary -> Tools -> Final Answer) */}
+      {/* Assistant Turn — Batched AGY Studio Activity Timeline */}
       <div className="group/turn space-y-2">
         {segments.map((seg, segIdx) => {
           const isLastSegment = segIdx === segments.length - 1;
-
-          if (seg.kind === "thinking") {
-            return (
-              <ThinkingBlockView
-                key={`${turn.id}:t:${seg.id}`}
-                blockKey={`${turn.id}:t:${seg.id}`}
-                text={seg.text}
-                isActiveThinking={isLive && isLastSegment}
-                onStreamProgress={onStreamProgress}
-              />
-            );
-          }
 
           if (seg.kind === "text") {
             return (
@@ -584,143 +1354,17 @@ const TurnItem = memo(function TurnItem({
             );
           }
 
-          // Consecutive Tool Group Segment
-          const hasMultiple = seg.tools.length >= 2;
-          const isGroupCollapsed = collapsedGroups[seg.id] ?? false;
-          const completedInGroup = seg.tools.filter((t) => t.output !== undefined).length;
-
           return (
-            <div key={`${turn.id}:g:${seg.id}`} className="space-y-1">
-              {hasMultiple && (
-                <Button
-                  variant="ghost"
-                  size="auto"
-                  align="start"
-                  aria-expanded={!isGroupCollapsed}
-                  onClick={() =>
-                    setCollapsedGroups((prev) => ({ ...prev, [seg.id]: !isGroupCollapsed }))
-                  }
-                  className="gap-1.5 min-h-10 sm:min-h-0 py-2 sm:py-0.5 px-2 -ml-2 sm:px-1 sm:-ml-1 text-[13px] sm:text-[12px]"
-                >
-                  {isGroupCollapsed ? (
-                    <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
-                  ) : (
-                    <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
-                  )}
-                  <span
-                    className={`font-medium ${
-                      isLive && completedInGroup < seg.tools.length ? "agy-shimmer-text" : ""
-                    }`}
-                  >
-                    {isLive && completedInGroup < seg.tools.length
-                      ? `Working · ${completedInGroup}/${seg.tools.length} steps`
-                      : `${seg.tools.length} steps`}
-                  </span>
-                </Button>
-              )}
-
-              {!isGroupCollapsed && (
-                <div
-                  className={
-                    hasMultiple
-                      ? "ml-1.5 pl-3 border-l border-white/[0.075] space-y-0.5"
-                      : "space-y-0.5"
-                  }
-                >
-                  {seg.tools.map((tool) => {
-                    const relFile = extractRelativeToolFile(tool.input, workDir);
-                    const hint = !relFile ? summarizeToolHint(tool.name, tool.input) : null;
-                    const isExpanded = expandedTools[tool.id] ?? false;
-                    const finished = tool.output !== undefined;
-                    const { label, Icon, accent } = getToolPresentation(tool.name, finished);
-
-                    return (
-                      <div key={tool.id} className="text-xs">
-                        <div
-                          role="button"
-                          tabIndex={0}
-                          onClick={() =>
-                            setExpandedTools((prev) => ({ ...prev, [tool.id]: !isExpanded }))
-                          }
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              setExpandedTools((prev) => ({ ...prev, [tool.id]: !isExpanded }));
-                            }
-                          }}
-                          className="group/step -mx-2 px-2 min-h-10 sm:min-h-0 py-2 sm:py-1 rounded-lg flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
-                        >
-                          <div className="flex-1 flex items-center gap-2 min-w-0">
-                            <Icon className={`w-3.5 h-3.5 shrink-0 ${accent}`} />
-                            <span
-                              className={`text-[12.5px] font-medium shrink-0 ${
-                                !finished ? "agy-shimmer-text" : "text-zinc-300"
-                              }`}
-                            >
-                              {label}
-                            </span>
-                            {relFile && (
-                              <Button
-                                variant="bare"
-                                size="auto"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onOpenFile(relFile);
-                                }}
-                                title="Open file in Workspace Drawer"
-                                className="gap-1 min-w-0 max-w-full px-2 py-1 sm:px-1.5 sm:py-0.5 bg-white/[0.05] hover:bg-amber-500/15 font-mono text-[11px] text-zinc-300 hover:text-amber-200 truncate"
-                              >
-                                <FileCode2 className="w-3 h-3 shrink-0" />
-                                <span className="truncate">{relFile}</span>
-                              </Button>
-                            )}
-                            {hint && (
-                              <span className="font-mono text-[11.5px] text-zinc-500 min-w-0 flex-1 truncate">
-                                {hint}
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {isExpanded ? (
-                              <ChevronDown className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-zinc-500" />
-                            ) : (
-                              <ChevronRight className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-zinc-600 opacity-60 sm:opacity-0 sm:group-hover/step:opacity-100 transition-opacity" />
-                            )}
-                            {finished &&
-                              (tool.isError ? (
-                                <AlertCircle className="w-3.5 h-3.5 text-rose-400" />
-                              ) : (
-                                <Check className="w-3.5 h-3.5 text-emerald-400/80" />
-                              ))}
-                          </div>
-                        </div>
-
-                        {isExpanded && (
-                          <div className="mt-1 mb-2 rounded-xl border border-white/[0.07] bg-agy-code/80 p-3 space-y-2">
-                            <pre className="text-[11px] font-mono text-zinc-400 whitespace-pre-wrap break-all max-h-40 overflow-y-auto leading-relaxed">
-                              {typeof tool.input === "string"
-                                ? tool.input
-                                : JSON.stringify(tool.input, null, 2)}
-                            </pre>
-                            {tool.output !== undefined && (
-                              <pre
-                                className={`p-2.5 rounded-lg text-[11px] font-mono whitespace-pre-wrap break-words max-h-56 overflow-y-auto leading-relaxed ${
-                                  tool.isError
-                                    ? "bg-rose-950/35 text-rose-300 border border-rose-500/20"
-                                    : "bg-agy-sidebar/90 text-zinc-300 border border-white/[0.06]"
-                                }`}
-                              >
-                                {tool.output}
-                              </pre>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+            <ActivityBatchView
+              key={`${turn.id}:a:${seg.id}`}
+              turnId={turn.id}
+              batch={seg}
+              workDir={workDir}
+              isLive={isLive}
+              isActiveBatch={isLive && isLastSegment}
+              onOpenFile={onOpenFile}
+              onStreamProgress={onStreamProgress}
+            />
           );
         })}
 
@@ -799,6 +1443,26 @@ const TurnItem = memo(function TurnItem({
               <span>Error</span>
             </Button>
           )}
+          {canResume && onResumeTurn && (turn.status === "aborted" || turn.status === "error") && (
+            <Button
+              variant="bare"
+              size="sm"
+              onClick={() => onResumeTurn(turn)}
+              title={
+                hasExternalSession
+                  ? "Tiếp tục phiên đang dở từ chỗ bị dừng"
+                  : "Gửi lại yêu cầu vừa bị gián đoạn"
+              }
+              className="gap-1 border border-amber-200/[0.22] bg-amber-300/[0.1] text-amber-200/95 hover:bg-amber-300/[0.18] transition-colors font-medium"
+            >
+              <RotateCw className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+              <span>
+                {hasExternalSession || turn.tools.length > 0 || turn.text.length > 0
+                  ? "Resume"
+                  : "Retry"}
+              </span>
+            </Button>
+          )}
 
           {!turn.id.startsWith("opt-") && (
             <Button
@@ -856,6 +1520,9 @@ interface ChatComposerProps {
   onAbort: () => void;
   onOpenAddProject: () => void;
   onOpenSettings: () => void;
+  onOpenExtensionsSettings?: () => void;
+  slashCommands?: SlashCommandItem[];
+  onPreviewImages: (images: PreviewImageItem[], index: number) => void;
   onNotify: NotifyFn;
 }
 
@@ -915,6 +1582,9 @@ const ChatComposer = memo(function ChatComposer({
   onAbort,
   onOpenAddProject,
   onOpenSettings,
+  onOpenExtensionsSettings,
+  slashCommands = [],
+  onPreviewImages,
   onNotify,
 }: ChatComposerProps) {
   const [adapterId, setAdapterId] = useState<AdapterId>(session.adapterId);
@@ -922,6 +1592,9 @@ const ChatComposer = memo(function ChatComposer({
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
   const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | null>(null);
   const [dragActive, setDragActive] = useState(false);
+  const [cursorPos, setCursorPos] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashHighlightIdx, setSlashHighlightIdx] = useState(0);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -930,6 +1603,7 @@ const ChatComposer = memo(function ChatComposer({
   const projectMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
+  const slashMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setAdapterId(session.adapterId);
@@ -1047,9 +1721,212 @@ const ChatComposer = memo(function ChatComposer({
 
   const canSwitchProject = session.turnCount === 0 && !isRunning;
 
+  // Detect active `/command` trigger right before caret
+  const slashTrigger = useMemo(() => {
+    if (slashDismissed) return null;
+    const clampedPos = Math.min(cursorPos, draft.length);
+    const before = draft.slice(0, clampedPos);
+    const match = /(?:^|\s)(\/[a-zA-Z0-9_.:-]*)$/.exec(before);
+    if (!match) return null;
+    const token = match[1]!;
+    const start = clampedPos - token.length;
+    return { token, query: token.slice(1).toLowerCase(), start, end: clampedPos };
+  }, [draft, cursorPos, slashDismissed]);
+
+  const filteredSlashCommands = useMemo(() => {
+    if (!slashTrigger) return [];
+    const q = slashTrigger.query;
+    if (!q) return slashCommands.slice(0, 18);
+    const scored = slashCommands
+      .map((item) => {
+        const cmd = item.command.slice(1).toLowerCase();
+        const label = item.label.toLowerCase();
+        const desc = (item.description ?? "").toLowerCase();
+        let score = 0;
+        if (cmd === q) score = 100;
+        else if (cmd.startsWith(q)) score = 80;
+        else if (label.startsWith(q)) score = 60;
+        else if (cmd.includes(q)) score = 40;
+        else if (label.includes(q) || desc.includes(q)) score = 20;
+        return { item, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score || a.item.command.localeCompare(b.item.command));
+    return scored.slice(0, 18).map((x) => x.item);
+  }, [slashCommands, slashTrigger]);
+
+  const slashMenuOpen = Boolean(slashTrigger);
+
+  useEffect(() => {
+    setSlashHighlightIdx(0);
+  }, [slashTrigger?.query, slashMenuOpen]);
+
+  // Close slash menu on outside click
+  useEffect(() => {
+    if (!slashMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        !slashMenuRef.current?.contains(target) &&
+        !textareaRef.current?.contains(target)
+      ) {
+        setSlashDismissed(true);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => window.removeEventListener("pointerdown", onPointerDown, true);
+  }, [slashMenuOpen]);
+
+  const applySlashCommand = (item: SlashCommandItem) => {
+    if (!slashTrigger) return;
+    const before = draft.slice(0, slashTrigger.start);
+    const after = draft.slice(slashTrigger.end);
+    const spacer = after.startsWith(" ") ? "" : " ";
+    const inserted = `${item.command}${spacer}`;
+    const nextDraft = `${before}${inserted}${after}`;
+    const nextPos = before.length + inserted.length;
+    onDraftChange(nextDraft);
+    setSlashDismissed(false);
+    setCursorPos(nextPos);
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextPos, nextPos);
+      }
+    });
+  };
+
+  // Detect already-inserted valid slash commands in the draft so user sees active Skill / MCP pills
+  const activeSlashChips = useMemo(() => {
+    if (!draft || slashCommands.length === 0) return [];
+    const byCmd = new Map(slashCommands.map((c) => [c.command.toLowerCase(), c]));
+    const found: SlashCommandItem[] = [];
+    const seen = new Set<string>();
+    const re = /(?:^|\s)(\/[a-zA-Z0-9_.:-]+)(?=\s|$|[.,!?;:])/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(draft)) !== null) {
+      const item = byCmd.get(m[1]!.toLowerCase());
+      if (item && !seen.has(item.id)) {
+        seen.add(item.id);
+        found.push(item);
+      }
+    }
+    return found;
+  }, [draft, slashCommands]);
+
+  const removeSlashCommandFromDraft = (cmd: string) => {
+    const escaped = cmd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const next = draft
+      .replace(new RegExp(`(^|\\s)${escaped}(?=\\s|$|[.,!?;:])`, "gi"), "$1")
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/^\s+/, "");
+    onDraftChange(next);
+  };
+
   return (
     <div className="px-2 sm:px-4 pb-[max(0.375rem,env(safe-area-inset-bottom,0px))] sm:pb-4 pt-1 sm:pt-2 shrink-0 bg-gradient-to-t from-agy-canvas via-agy-canvas/95 to-transparent">
-      <div className="max-w-3xl mx-auto">
+      <div className="max-w-3xl mx-auto relative">
+        {/* Slash Command Autocomplete Palette (`/skill`, `/mcp:server`, `/mcp:server:tool`) */}
+        {slashMenuOpen && (
+          <div
+            ref={slashMenuRef}
+            className="agy-pop-in absolute left-0 right-0 bottom-full mb-2 rounded-2xl bg-agy-elevated/[0.98] backdrop-blur-xl border border-white/[0.11] shadow-[0_20px_56px_rgba(0,0,0,0.68)] overflow-hidden z-50"
+          >
+            <div className="px-3 py-1.5 border-b border-white/[0.06] flex items-center justify-between text-[10.5px] text-zinc-500">
+              <span className="font-medium text-zinc-400">
+                Skills &amp; MCP Commands
+                {slashTrigger?.query ? ` · /${slashTrigger.query}` : ""}
+              </span>
+              <span className="hidden sm:inline font-mono">
+                ↑↓ · Enter/Tab · Esc
+              </span>
+            </div>
+
+            {filteredSlashCommands.length === 0 ? (
+              <div className="px-3.5 py-3 text-xs text-zinc-500 flex items-center justify-between gap-2">
+                <span>
+                  {slashCommands.length === 0
+                    ? "Chưa có skill (.agents/skills) hoặc MCP server nào được bật."
+                    : `Không khớp lệnh nào với "/${slashTrigger?.query ?? ""}".`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSlashDismissed(true);
+                    if (onOpenExtensionsSettings) {
+                      onOpenExtensionsSettings();
+                    } else {
+                      onOpenSettings();
+                    }
+                  }}
+                  className="text-[11px] text-amber-200/90 hover:text-amber-100 shrink-0"
+                >
+                  Settings
+                </button>
+              </div>
+            ) : (
+              <div className="max-h-64 overflow-y-auto p-1.5 space-y-0.5">
+                {filteredSlashCommands.map((item, idx) => {
+                  const highlighted = idx === slashHighlightIdx;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onMouseEnter={() => setSlashHighlightIdx(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applySlashCommand(item);
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded-xl text-left flex items-start gap-2.5 transition-colors ${
+                        highlighted
+                          ? "bg-white/[0.08] text-zinc-50"
+                          : "text-zinc-300 hover:bg-white/[0.05]"
+                      }`}
+                    >
+                      <span className="mt-0.5 shrink-0">
+                        {item.kind === "skill" ? (
+                          <Sparkles className="w-3.5 h-3.5 text-amber-300/90" />
+                        ) : item.kind === "mcp" ? (
+                          <Plug className="w-3.5 h-3.5 text-sky-300/90" />
+                        ) : (
+                          <Wrench className="w-3.5 h-3.5 text-zinc-400" />
+                        )}
+                      </span>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-xs font-medium text-zinc-100 truncate">
+                            {item.command}
+                          </span>
+                          <span className="flex items-center gap-1.5 shrink-0 text-[10px] font-mono">
+                            {item.source === "project" && (
+                              <span className="text-zinc-400">project</span>
+                            )}
+                            <span
+                              className={
+                                item.loadMode === "on-demand"
+                                  ? "text-amber-200/80"
+                                  : "text-zinc-500"
+                              }
+                            >
+                              {item.loadMode}
+                            </span>
+                          </span>
+                        </div>
+                        {item.description && (
+                          <div className="text-[11px] text-zinc-500 truncate mt-0.5">
+                            {item.description}
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
         {/* AGY Studio Floating Composer — outer shell with project picker + inner composer card */}
         <div
           className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border transition-all ${
@@ -1253,33 +2130,96 @@ const ChatComposer = memo(function ChatComposer({
           }}
           className="rounded-[18px] sm:rounded-[20px] border border-white/[0.09] bg-agy-surface shadow-[0_8px_32px_rgba(0,0,0,0.45)] transition-colors"
         >
-          {(attachedContext.length > 0 || pendingFiles.length > 0) && (
-            <div className="px-3.5 pt-3 pb-2.5 border-b border-white/[0.09] bg-white/[0.02] rounded-t-[19px] flex flex-wrap items-center gap-2.5">
-              {pendingFiles.map((item) =>
-                item.previewUrl ? (
-                  <div
-                    key={item.id}
-                    title={`${item.name} (${formatBytes(item.size)})`}
-                    className="relative group w-14 h-14 shrink-0"
+          {(attachedContext.length > 0 || pendingFiles.length > 0 || activeSlashChips.length > 0) && (() => {
+            const composerPreviewImages: PreviewImageItem[] = [
+              ...pendingFiles
+                .filter((f): f is PendingUploadFile & { previewUrl: string } =>
+                  Boolean(f.previewUrl),
+                )
+                .map((f) => ({ src: f.previewUrl, name: f.name, size: f.size })),
+              ...attachedContext
+                .filter(
+                  (c): c is AttachedContext & { previewUrl: string } =>
+                    c.kind === "upload" &&
+                    Boolean(c.mimeType?.startsWith("image/")) &&
+                    Boolean(c.previewUrl),
+                )
+                .map((c) => ({
+                  src: buildApiAssetUrl(c.previewUrl),
+                  name: c.name ?? "attachment",
+                  size: c.size,
+                })),
+            ];
+            let previewCursor = 0;
+
+            return (
+            <div className="px-3 pt-2 pb-2 border-b border-white/[0.09] bg-white/[0.02] rounded-t-[19px] flex flex-wrap items-center gap-2">
+              {activeSlashChips.map((chip) => (
+                <span
+                  key={chip.id}
+                  title={chip.description || chip.command}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg bg-amber-300/[0.08] border border-amber-200/[0.18] text-amber-200/95"
+                >
+                  {chip.kind === "skill" ? (
+                    <Sparkles className="w-3 h-3 text-amber-300 shrink-0" />
+                  ) : chip.kind === "mcp" ? (
+                    <Plug className="w-3 h-3 text-sky-300 shrink-0" />
+                  ) : (
+                    <Wrench className="w-3 h-3 text-zinc-300 shrink-0" />
+                  )}
+                  <span>{chip.command}</span>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    onClick={() => removeSlashCommandFromDraft(chip.command)}
+                    aria-label={`Remove ${chip.command}`}
+                    className="-mr-1 text-amber-200/70 hover:text-white"
                   >
-                    <div className="w-full h-full rounded-lg overflow-hidden border border-white/10 bg-agy-code">
-                      <img
-                        src={item.previewUrl}
-                        alt={item.name}
-                        className="w-full h-full object-cover"
-                      />
-                    </div>
-                    <Button
-                      variant="bare"
-                      size="icon-xs"
-                      onClick={() => onRemovePendingFile(item.id)}
-                      aria-label={`Remove ${item.name}`}
-                      className="absolute -top-1.5 -right-1.5 bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                    <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                  </Button>
+                </span>
+              ))}
+              {pendingFiles.map((item) => {
+                if (item.previewUrl) {
+                  const previewIdx = previewCursor++;
+                  return (
+                    <div
+                      key={item.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => onPreviewImages(composerPreviewImages, previewIdx)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onPreviewImages(composerPreviewImages, previewIdx);
+                        }
+                      }}
+                      title={`${item.name} (${formatBytes(item.size)})`}
+                      className="relative group w-10 h-10 shrink-0"
                     >
-                      <X className="w-2.5 h-2.5" strokeWidth={2.5} />
-                    </Button>
-                  </div>
-                ) : (
+                      <div className="w-full h-full rounded-lg overflow-hidden border border-white/15 group-hover:border-amber-400/50 transition-colors bg-agy-code">
+                        <img
+                          src={item.previewUrl}
+                          alt={item.name}
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                      <Button
+                        variant="bare"
+                        size="icon-xs"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRemovePendingFile(item.id);
+                        }}
+                        aria-label={`Remove ${item.name}`}
+                        className="absolute -top-1.5 -right-1.5 bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                      >
+                        <X className="w-2.5 h-2.5" strokeWidth={2.5} />
+                      </Button>
+                    </div>
+                  );
+                }
+                return (
                   <span
                     key={item.id}
                     className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.11] text-zinc-200"
@@ -1297,8 +2237,8 @@ const ChatComposer = memo(function ChatComposer({
                       <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                     </Button>
                   </span>
-                ),
-              )}
+                );
+              })}
 
               {attachedContext.map((ctx, idx) => {
                 const isImageUpload =
@@ -1309,13 +2249,23 @@ const ChatComposer = memo(function ChatComposer({
                   // Image uploads restored into the composer (e.g. after a revert)
                   // must render as thumbnails like fresh pending uploads, not as a
                   // text chip showing the server path.
+                  const previewIdx = previewCursor++;
                   return (
                     <div
                       key={`${ctx.path}-${idx}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => onPreviewImages(composerPreviewImages, previewIdx)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onPreviewImages(composerPreviewImages, previewIdx);
+                        }
+                      }}
                       title={`${ctx.name ?? "attachment"}${ctx.size ? ` (${formatBytes(ctx.size)})` : ""}`}
-                      className="relative group w-14 h-14 shrink-0"
+                      className="relative group w-10 h-10 shrink-0"
                     >
-                      <div className="w-full h-full rounded-lg overflow-hidden border border-white/10 bg-agy-code">
+                      <div className="w-full h-full rounded-lg overflow-hidden border border-white/15 group-hover:border-amber-400/50 transition-colors bg-agy-code">
                         <img
                           src={buildApiAssetUrl(ctx.previewUrl!)}
                           alt={ctx.name ?? "attachment"}
@@ -1325,7 +2275,10 @@ const ChatComposer = memo(function ChatComposer({
                       <Button
                         variant="bare"
                         size="icon-xs"
-                        onClick={() => onRemoveContext(idx)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRemoveContext(idx);
+                        }}
                         aria-label={`Remove ${ctx.name ?? ctx.path}`}
                         className="absolute -top-1.5 -right-1.5 bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
                       >
@@ -1357,7 +2310,8 @@ const ChatComposer = memo(function ChatComposer({
                 );
               })}
             </div>
-          )}
+            );
+          })()}
 
           <input
             ref={fileInputRef}
@@ -1387,10 +2341,44 @@ const ChatComposer = memo(function ChatComposer({
             ref={textareaRef}
             rows={1}
             value={draft}
-            onChange={(e) => onDraftChange(e.target.value)}
+            onChange={(e) => {
+              setCursorPos(e.target.selectionStart ?? e.target.value.length);
+              setSlashDismissed(false);
+              onDraftChange(e.target.value);
+            }}
+            onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
+            onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
+            onSelect={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
             onPaste={handlePaste}
             enterKeyHint={isMobile ? "enter" : "send"}
             onKeyDown={(e) => {
+              if (slashMenuOpen && !e.nativeEvent.isComposing) {
+                if (e.key === "ArrowDown" && filteredSlashCommands.length > 0) {
+                  e.preventDefault();
+                  setSlashHighlightIdx((i) => (i + 1) % filteredSlashCommands.length);
+                  return;
+                }
+                if (e.key === "ArrowUp" && filteredSlashCommands.length > 0) {
+                  e.preventDefault();
+                  setSlashHighlightIdx(
+                    (i) => (i - 1 + filteredSlashCommands.length) % filteredSlashCommands.length,
+                  );
+                  return;
+                }
+                if ((e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) && filteredSlashCommands.length > 0) {
+                  const chosen = filteredSlashCommands[slashHighlightIdx];
+                  if (chosen) {
+                    e.preventDefault();
+                    applySlashCommand(chosen);
+                    return;
+                  }
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setSlashDismissed(true);
+                  return;
+                }
+              }
               // On mobile the keyboard's return key must insert a newline; sending is button-only.
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !isMobile) {
                 e.preventDefault();
@@ -1403,10 +2391,10 @@ const ChatComposer = memo(function ChatComposer({
                 : session.kind === "project"
                   ? isMobile
                     ? `Ask anything in ${session.projectName ?? "project"}...`
-                    : `Ask anything in ${session.projectName ?? "project"}... (Cmd+V dán ảnh/file)`
+                    : `Ask anything in ${session.projectName ?? "project"}... (/ skills & MCP · Cmd+V dán ảnh)`
                   : isMobile
                     ? "Ask anything..."
-                    : "Ask anything... (Cmd+V dán ảnh/file)"
+                    : "Ask anything... (/ skills & MCP · Cmd+V dán ảnh)"
             }
             className="block w-full resize-none bg-transparent px-3 pt-3.5 pb-3 sm:px-4 sm:pt-3.5 sm:pb-1.5 text-[14px] md:text-[15px] text-zinc-100 placeholder:text-zinc-500 outline-none focus:outline-none leading-snug sm:leading-relaxed min-h-[34px] sm:min-h-[44px] max-h-[120px] md:max-h-[200px] overflow-y-auto"
           />
@@ -1645,13 +2633,14 @@ const ChatComposer = memo(function ChatComposer({
               )}
               {isRunning ? (
                 <Button
-                  variant="destructive"
+                  variant="bare"
                   size="icon-md"
                   onClick={onAbort}
                   title="Stop generation"
                   aria-label="Stop generation"
+                  className="bg-white/[0.07] hover:bg-red-500/15 border border-white/[0.09] hover:border-red-400/30 text-red-400 hover:text-red-300"
                 >
-                  <Square className="w-3.5 h-3.5 sm:w-3 sm:h-3 fill-current" />
+                  <Square className="w-3 h-3 sm:w-2.5 sm:h-2.5 fill-current" />
                 </Button>
               ) : (
                 <Button
@@ -1716,6 +2705,8 @@ export function ChatCanvas({
   isMobile = false,
   initialLoading = false,
   loading,
+  loadingOlderTurns = false,
+  onLoadOlderTurns,
   projects,
   adapters,
   models,
@@ -1739,6 +2730,8 @@ export function ChatCanvas({
   onCreateConversation,
   onOpenAddProject,
   onOpenSettings,
+  onOpenExtensionsSettings,
+  slashCommands = [],
   turnLlmCounts = {},
   contextStats,
   isCompacting = false,
@@ -1762,6 +2755,16 @@ export function ChatCanvas({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [showSummaryPreview, setShowSummaryPreview] = useState(false);
+  const [imagePreview, setImagePreview] = useState<ImagePreviewState | null>(null);
+
+  const openImagePreview = useCallback((images: PreviewImageItem[], index: number) => {
+    if (images.length === 0) return;
+    setImagePreview({ images, index });
+  }, []);
+
+  useEffect(() => {
+    setImagePreview(null);
+  }, [session?.id]);
 
   useEffect(() => {
     setShowSummaryPreview(false);
@@ -1855,13 +2858,58 @@ export function ChatCanvas({
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
+  const prependAnchorRef = useRef<{
+    sessionId: string;
+    prevScrollHeight: number;
+    prevScrollTop: number;
+    prevFirstTurnId: string | undefined;
+  } | null>(null);
+
+  const triggerLoadOlderTurns = useCallback(() => {
+    if (!session?.hasMoreTurns || loadingOlderTurns || !onLoadOlderTurns) return;
+    isNearBottomRef.current = false;
+    const el = scrollRef.current;
+    if (el) {
+      prependAnchorRef.current = {
+        sessionId: session.id,
+        prevScrollHeight: el.scrollHeight,
+        prevScrollTop: el.scrollTop,
+        prevFirstTurnId: session.turns[0]?.id,
+      };
+    }
+    onLoadOlderTurns();
+  }, [session?.id, session?.hasMoreTurns, session?.turns, loadingOlderTurns, onLoadOlderTurns]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     isNearBottomRef.current = distanceFromBottom < 96;
+
+    // Auto-load older turns when scrolling near top
+    if (el.scrollTop < 120 && session?.hasMoreTurns && !loadingOlderTurns && !loading) {
+      triggerLoadOlderTurns();
+    }
   };
+
+  // Preserve exact visual scroll position after older turns are prepended at top
+  const firstTurnId = session?.turns[0]?.id;
+  useLayoutEffect(() => {
+    const anchor = prependAnchorRef.current;
+    const el = scrollRef.current;
+    if (!anchor || !el || !session) return;
+    if (anchor.sessionId !== session.id) {
+      prependAnchorRef.current = null;
+      return;
+    }
+    if (firstTurnId && firstTurnId !== anchor.prevFirstTurnId) {
+      const delta = el.scrollHeight - anchor.prevScrollHeight;
+      if (delta > 0) {
+        el.scrollTop = anchor.prevScrollTop + delta;
+      }
+      prependAnchorRef.current = null;
+    }
+  }, [session?.id, firstTurnId, session?.turns.length]);
 
   const scrollToBottomIfNear = useRef(() => {
     const el = scrollRef.current;
@@ -1870,7 +2918,7 @@ export function ChatCanvas({
   }).current;
 
   const lastTurn = session?.turns[session.turns.length - 1];
-  const scrollSignal = `${session?.id ?? ""}:${session?.turns.length ?? 0}:${lastTurn?.blocks?.length ?? 0}:${lastTurn?.thinking.length ?? 0}:${lastTurn?.text.length ?? 0}:${lastTurn?.tools.length ?? 0}`;
+  const scrollSignal = `${session?.id ?? ""}:${lastTurn?.id ?? ""}:${lastTurn?.blocks?.length ?? 0}:${lastTurn?.thinking.length ?? 0}:${lastTurn?.text.length ?? 0}:${lastTurn?.tools.length ?? 0}`;
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -1965,27 +3013,11 @@ export function ChatCanvas({
         )}
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute w-[520px] h-[520px] rounded-full bg-amber-500/[0.05] blur-3xl"
+          className="pointer-events-none absolute w-[520px] h-[520px] rounded-full bg-white/[0.025] blur-3xl"
         />
         <div className="max-w-md space-y-5 relative z-10">
-          <div className="w-12 h-12 rounded-2xl bg-agy-surface border border-white/[0.09] flex items-center justify-center mx-auto shadow-[0_8px_24px_rgba(0,0,0,0.3)]">
-            <svg viewBox="0 0 24 24" fill="none" className="w-6 h-6" aria-hidden="true">
-              <defs>
-                <linearGradient id="agy-hero-grad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
-                  <stop offset="0%" stopColor="#fde68a" />
-                  <stop offset="50%" stopColor="#f59e0b" />
-                  <stop offset="100%" stopColor="#d97706" />
-                </linearGradient>
-              </defs>
-              <path
-                d="M12 3.2L19.6 18.8C19.9 19.4 19.3 20 18.7 19.7L13.2 16.9C12.4 16.5 11.6 16.5 10.8 16.9L5.3 19.7C4.7 20 4.1 19.4 4.4 18.8L12 3.2Z"
-                stroke="url(#agy-hero-grad)"
-                strokeWidth="1.75"
-                strokeLinejoin="round"
-                fill="url(#agy-hero-grad)"
-                fillOpacity="0.16"
-              />
-            </svg>
+          <div className="w-12 h-12 rounded-2xl bg-agy-surface border border-white/[0.09] flex items-center justify-center mx-auto shadow-[0_8px_24px_rgba(0,0,0,0.35)] overflow-hidden">
+            <img src="/icon-dark.svg" alt="" aria-hidden="true" className="w-12 h-12 object-cover" />
           </div>
           <div className="space-y-2">
             <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Token Studio</h1>
@@ -2419,55 +3451,86 @@ export function ChatCanvas({
             <ChatTurnsSkeleton />
           ) : session.turns.length === 0 ? (
             <div className="flex flex-col items-center justify-center text-center select-none pb-8">
-              <svg
-                viewBox="0 0 24 24"
-                fill="none"
+              <img
+                src="/favicon-dark.svg"
+                alt=""
                 aria-hidden="true"
-                className="w-12 h-12 mb-5 opacity-90"
-              >
-                <defs>
-                  <linearGradient
-                    id="agy-empty-mark"
-                    x1="3"
-                    y1="3"
-                    x2="21"
-                    y2="21"
-                    gradientUnits="userSpaceOnUse"
-                  >
-                    <stop offset="0%" stopColor="#fde68a" />
-                    <stop offset="50%" stopColor="#f59e0b" />
-                    <stop offset="100%" stopColor="#d97706" />
-                  </linearGradient>
-                </defs>
-                <path
-                  d="M12 3.2L19.6 18.8C19.9 19.4 19.3 20 18.7 19.7L13.2 16.9C12.4 16.5 11.6 16.5 10.8 16.9L5.3 19.7C4.7 20 4.1 19.4 4.4 18.8L12 3.2Z"
-                  stroke="url(#agy-empty-mark)"
-                  strokeWidth="1.6"
-                  strokeLinejoin="round"
-                  fill="url(#agy-empty-mark)"
-                  fillOpacity="0.14"
-                />
-              </svg>
+                className="w-12 h-12 mb-5 opacity-95 drop-shadow-[0_8px_20px_rgba(0,0,0,0.45)]"
+              />
               <h2 className="text-[22px] md:text-[26px] font-normal tracking-tight text-zinc-200/90">
                 Good to see you. What&apos;s next?
               </h2>
             </div>
           ) : (
-            session.turns.map((turn) => (
-              <TurnItem
-                key={turn.id}
-                turn={turn}
-                workDir={session.workDir}
-                llmCount={turnLlmCounts[turn.id]}
-                onOpenFile={onOpenFileInDrawer}
-                onOpenFileRef={session ? handleOpenFileRef : undefined}
-                onInspectTurn={onInspectTurn}
-                onStreamProgress={scrollToBottomIfNear}
-                onNotify={onNotify}
-                onRevertTurn={onRevertTurn ? handleRevertTurn : undefined}
-                revertDisabled={isRunning || isCompacting}
-              />
-            ))
+            <>
+              {session.hasMoreTurns && (
+                <div className="flex items-center justify-center pb-1">
+                  <Button
+                    variant="bare"
+                    size="auto"
+                    disabled={loadingOlderTurns}
+                    onClick={triggerLoadOlderTurns}
+                    className="gap-2 px-3 py-1 rounded-full text-[11.5px] text-zinc-400 hover:text-zinc-100 bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.07] transition-colors disabled:opacity-60"
+                  >
+                    {loadingOlderTurns ? (
+                      <>
+                        <Loader2 className="w-3 h-3 animate-spin text-amber-400" />
+                        <span className="agy-shimmer-text">Loading earlier turns...</span>
+                      </>
+                    ) : (
+                      <span>
+                        Load earlier turns
+                        {session.totalTurns && session.totalTurns > session.turns.length
+                          ? ` (${session.totalTurns - session.turns.length} more)`
+                          : ""}
+                      </span>
+                    )}
+                  </Button>
+                </div>
+              )}
+              {session.turns.map((turn, idx) => {
+                const isLastTurn = idx === session.turns.length - 1;
+                const isHistorical =
+                  !isLastTurn && turn.status !== "running" && turn.status !== "queued";
+                const canResume =
+                  isLastTurn &&
+                  !isRunning &&
+                  !isSubmitting &&
+                  !isCompacting &&
+                  session.workDirExists &&
+                  (turn.status === "aborted" || turn.status === "error");
+
+                return (
+                  <TurnItem
+                    key={turn.id}
+                    turn={turn}
+                    workDir={session.workDir}
+                    llmCount={turnLlmCounts[turn.id]}
+                    canResume={canResume}
+                    hasExternalSession={Boolean(session.externalSessionId)}
+                    isHistorical={isHistorical}
+                    onOpenFile={onOpenFileInDrawer}
+                    onOpenFileRef={session ? handleOpenFileRef : undefined}
+                    onInspectTurn={onInspectTurn}
+                    onResumeTurn={(stoppedTurn) => {
+                      const resumePrompt = session.externalSessionId
+                        ? "Continue from where you stopped and finish answering my previous request."
+                        : stoppedTurn.prompt;
+                      onSendPrompt(resumePrompt, {
+                        adapterId: session.adapterId ?? stoppedTurn.adapterId,
+                        model: session.model || stoppedTurn.model,
+                        permissionMode: session.permissionMode ?? stoppedTurn.permissionMode,
+                      });
+                    }}
+                    onPreviewImages={openImagePreview}
+                    onStreamProgress={scrollToBottomIfNear}
+                    onNotify={onNotify}
+                    onRevertTurn={onRevertTurn ? handleRevertTurn : undefined}
+                    revertDisabled={isRunning || isCompacting}
+                  />
+                );
+              })}
+            </>
           )}
         </div>
       </div>
@@ -2499,8 +3562,21 @@ export function ChatCanvas({
         onAbort={onAbort}
         onOpenAddProject={onOpenAddProject}
         onOpenSettings={onOpenSettings}
+        onOpenExtensionsSettings={onOpenExtensionsSettings}
+        slashCommands={slashCommands}
+        onPreviewImages={openImagePreview}
         onNotify={onNotify}
       />
+
+      {imagePreview && (
+        <ImagePreviewModal
+          preview={imagePreview}
+          onChangeIndex={(nextIndex) =>
+            setImagePreview((prev) => (prev ? { ...prev, index: nextIndex } : null))
+          }
+          onClose={() => setImagePreview(null)}
+        />
+      )}
 
       <ModalShell
         open={Boolean(revertTarget)}

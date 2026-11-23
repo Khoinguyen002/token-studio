@@ -178,28 +178,12 @@ function ShowMoreButton({
 
 function StudioMark({ className = "w-5 h-5" }: { className?: string }) {
   return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
+    <img
+      src="/favicon-dark.svg"
+      alt=""
       aria-hidden="true"
-      className={className}
-    >
-      <defs>
-        <linearGradient id="agy-mark-grad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#fde68a" />
-          <stop offset="50%" stopColor="#f59e0b" />
-          <stop offset="100%" stopColor="#d97706" />
-        </linearGradient>
-      </defs>
-      <path
-        d="M12 3.2L19.6 18.8C19.9 19.4 19.3 20 18.7 19.7L13.2 16.9C12.4 16.5 11.6 16.5 10.8 16.9L5.3 19.7C4.7 20 4.1 19.4 4.4 18.8L12 3.2Z"
-        stroke="url(#agy-mark-grad)"
-        strokeWidth="1.8"
-        strokeLinejoin="round"
-        fill="url(#agy-mark-grad)"
-        fillOpacity="0.16"
-      />
-    </svg>
+      className={`${className} select-none object-contain`}
+    />
   );
 }
 
@@ -548,7 +532,7 @@ export function StudioSidebar({
             onCloseMobile?.();
           }
         }}
-        className={`group relative pl-2.5 pr-10 md:pr-2.5 rounded-lg cursor-pointer flex items-center gap-2 transition-colors duration-150 ${
+        className={`group relative pl-2 pr-10 md:pr-2 rounded-lg cursor-pointer flex items-center gap-1.5 transition-colors duration-150 ${
           options.showOriginBadge ? "py-1.5 min-h-[42px] md:min-h-[46px]" : "min-h-9 py-1.5 md:py-0"
         } ${
           isActive
@@ -558,11 +542,9 @@ export function StudioSidebar({
               : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.045]"
         }`}
       >
-        {(rt || unread) && (
+        {unread && !rt && (
           <div className="shrink-0 flex items-center justify-center w-3.5 h-3.5">
-            {rt ? (
-              <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin" />
-            ) : unread === "error" ? (
+            {unread === "error" ? (
               <span className="w-2 h-2 rounded-full bg-rose-400" title="Finished with error" />
             ) : (
               <span className="w-2 h-2 rounded-full bg-amber-400" title="Completed" />
@@ -571,7 +553,11 @@ export function StudioSidebar({
         )}
 
         <div className="flex-1 min-w-0">
-          <div className="text-[13px] md:text-[13.5px] truncate leading-snug">{s.title}</div>
+          <div className="text-[13px] md:text-[13.5px] leading-snug flex items-center min-w-0">
+            <span className={`truncate ${rt ? "agy-shimmer-text max-w-full" : ""}`}>
+              {s.title}
+            </span>
+          </div>
           {options.showOriginBadge && (
             <div className="flex items-center gap-1.5 mt-0.5 min-w-0 text-[10.5px] md:text-[11px] text-zinc-500 leading-tight">
               <span className="min-w-0 truncate">
@@ -807,7 +793,7 @@ export function StudioSidebar({
         onScroll={() => {
           if (openMenu) positionMenu();
         }}
-        className="flex-1 min-h-0 overflow-y-auto px-2 md:px-2.5 pb-2 md:pb-3 space-y-2.5 md:space-y-4"
+        className="flex-1 min-h-0 overflow-y-auto px-1.5 pb-2 md:pb-3 space-y-2.5 md:space-y-3.5 [&>section+section]:pt-2.5 md:[&>section+section]:pt-3.5 [&>section+section]:border-t [&>section+section]:border-white/[0.08]"
       >
         {initialLoading && sessions.length === 0 && projects.length === 0 ? (
           <div className="space-y-3 pt-1 animate-pulse" aria-label="Loading sessions">
@@ -859,7 +845,7 @@ export function StudioSidebar({
 
         {/* Conversations */}
         <section className="space-y-0.5">
-          <div className="px-2 min-h-8 md:min-h-0 flex items-center justify-between">
+          <div className="px-1.5 min-h-8 md:min-h-0 flex items-center justify-between">
             <span className="text-[11px] font-medium text-zinc-500">
               Conversations {conversationSessions.length > 0 ? `(${conversationSessions.length})` : ""}
             </span>
@@ -874,7 +860,7 @@ export function StudioSidebar({
             </Button>
           </div>
           {conversationSessions.length === 0 ? (
-            <p className="px-2 py-0.5 text-[11.5px] text-zinc-600">
+            <p className="px-1.5 py-0.5 text-[11.5px] text-zinc-600">
               Chưa có cuộc hội thoại độc lập.
             </p>
           ) : (
@@ -904,7 +890,7 @@ export function StudioSidebar({
 
         {/* Projects */}
         <section className="space-y-1">
-          <div className="px-2 min-h-8 md:min-h-0 flex items-center justify-between">
+          <div className="px-1.5 min-h-8 md:min-h-0 flex items-center justify-between">
             <span className="text-[11px] font-medium text-zinc-500">
               Projects {projects.length > 0 ? `(${projects.length})` : ""}
             </span>
@@ -992,7 +978,7 @@ export function StudioSidebar({
                         }
                       }}
                       className={cn(
-                        "group px-2 min-h-9 md:min-h-0 py-1 md:py-1.5 rounded-lg cursor-pointer flex items-center gap-1.5 text-[13px] md:text-[13.5px] text-zinc-200 transition-colors",
+                        "group px-1.5 min-h-9 md:min-h-0 py-1 md:py-1.5 rounded-lg cursor-pointer flex items-center gap-1.5 text-[13px] md:text-[13.5px] text-zinc-200 transition-colors",
                         isMenuOpen ? "bg-white/[0.06]" : "hover:bg-white/[0.045]",
                       )}
                     >
@@ -1062,7 +1048,7 @@ export function StudioSidebar({
                     </div>
 
                     <Collapse open={isExpanded}>
-                      <div className="ml-3.5 pl-2 border-l border-white/[0.06] space-y-0.5">
+                      <div className="ml-2.5 pl-1.5 border-l border-white/[0.06] space-y-0.5">
                         {projSessions.length === 0 ? (
                           <Button
                             align="start"

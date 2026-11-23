@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <style>
+    .k-top { fill: url(#ad-top-dark); }
+    .k-shadow { fill: #59606e; }
+    .k-bot { fill: url(#ad-bot-dark); }
+    .k-core { fill: url(#ad-core-dark); }
+    .k-rim { stroke: #f3f6fb; stroke-opacity: 0.85; }
+    @media (prefers-color-scheme: light) {
+      .k-top { fill: url(#ad-top-light); }
+      .k-shadow { fill: #0b0d11; }
+      .k-bot { fill: url(#ad-bot-light); }
+      .k-core { fill: #111318; }
+      .k-rim { stroke: #ffffff; stroke-opacity: 0.55; }
+    }
+  </style>
+  <defs>
+    <linearGradient id="ad-top-dark" x1="8" y1="6" x2="56" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="55%" stop-color="#d4dae4" />
+      <stop offset="100%" stop-color="#8c94a3" />
+    </linearGradient>
+    <linearGradient id="ad-bot-dark" x1="8" y1="40" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9ca4b3" />
+      <stop offset="100%" stop-color="#4e5563" />
+    </linearGradient>
+    <linearGradient id="ad-core-dark" x1="14" y1="38" x2="50" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2a2f3a" />
+      <stop offset="100%" stop-color="#111318" />
+    </linearGradient>
+    <linearGradient id="ad-top-light" x1="8" y1="6" x2="54" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3c4352" />
+      <stop offset="100%" stop-color="#111318" />
+    </linearGradient>
+    <linearGradient id="ad-bot-light" x1="8" y1="40" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6b7280" />
+      <stop offset="100%" stop-color="#272b34" />
+    </linearGradient>
+  </defs>
+  <polygon class="k-top" points="10,6 22,6 22,25 41,6 54,6 30,29 10,39" />
+  <polygon class="k-shadow" points="54,6 49,10 28,27 13,35 10,39 30,29" />
+  <polygon class="k-bot" points="10,43 34,31 55,58 41,58 26,39 22,41 22,58 10,58" />
+  <polygon class="k-core" points="13,45 19,42 19,55 13,55" />
+  <polygon class="k-core" points="27,40 33,35 50,55 43,55" />
+  <polyline class="k-rim" points="10,43 34,31 55,58" stroke-width="1.4" />
+</svg>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="fl-top" x1="8" y1="6" x2="54" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3c4352" />
+      <stop offset="100%" stop-color="#111318" />
+    </linearGradient>
+    <linearGradient id="fl-bot" x1="8" y1="40" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6b7280" />
+      <stop offset="100%" stop-color="#272b34" />
+    </linearGradient>
+  </defs>
+  <!-- Upper dark graphite piece -->
+  <polygon points="10,6 22,6 22,25 41,6 54,6 30,29 10,39" fill="url(#fl-top)" />
+  <!-- Lower beveled graphite piece -->
+  <polygon points="10,43 34,31 55,58 41,58 26,39 22,41 22,58 10,58" fill="url(#fl-bot)" />
+  <polygon points="13,45 19,42 19,55 13,55" fill="#111318" />
+  <polygon points="27,40 33,35 50,55 43,55" fill="#111318" />
+</svg>

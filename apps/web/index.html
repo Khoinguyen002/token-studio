@@ -3,11 +3,19 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
-    <meta name="theme-color" content="#09090b" />
+    <meta name="theme-color" content="#0b0c0f" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <title>Token Studio — AI Agent Workspace</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/svg+xml" href="/favicon-dark.svg" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" type="image/svg+xml" href="/favicon-light.svg" media="(prefers-color-scheme: light)" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -20,26 +28,10 @@
       <div
         style="position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:#09090b;color:#a1a1aa;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;"
       >
-        <svg viewBox="0 0 24 24" fill="none" width="40" height="40" aria-hidden="true">
-          <defs>
-            <linearGradient id="boot-mark" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stop-color="#fde68a" />
-              <stop offset="50%" stop-color="#f59e0b" />
-              <stop offset="100%" stop-color="#d97706" />
-            </linearGradient>
-          </defs>
-          <path
-            d="M12 3.2L19.6 18.8C19.9 19.4 19.3 20 18.7 19.7L13.2 16.9C12.4 16.5 11.6 16.5 10.8 16.9L5.3 19.7C4.7 20 4.1 19.4 4.4 18.8L12 3.2Z"
-            stroke="url(#boot-mark)"
-            stroke-width="1.75"
-            stroke-linejoin="round"
-            fill="url(#boot-mark)"
-            fill-opacity="0.16"
-          />
-        </svg>
+        <img src="/favicon-dark.svg" width="40" height="40" alt="" aria-hidden="true" />
         <div style="width:96px;height:3px;border-radius:9999px;background:rgba(255,255,255,0.08);overflow:hidden;">
           <div
-            style="width:42%;height:100%;border-radius:9999px;background:linear-gradient(90deg,#f59e0b,#fde68a);animation:agyBootSlide 1.1s ease-in-out infinite alternate;"
+            style="width:42%;height:100%;border-radius:9999px;background:linear-gradient(90deg,#98866b,#e0d7c7);animation:agyBootSlide 1.1s ease-in-out infinite alternate;"
           ></div>
         </div>
         <style>

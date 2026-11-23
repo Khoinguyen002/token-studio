@@ -51,10 +51,18 @@ interface PendingDeltaBatch {
 }
 
 const ACTIVE_SESSION_STORAGE_KEY = "token_studio_active_session_id";
+const INITIAL_TURN_LIMIT = 12;
+const OLDER_TURN_PAGE_SIZE = 15;
 
 function applyDeltaChunkToTurn(turn: StoredTurn, chunk: PendingDeltaChunk): StoredTurn {
   const existingBlocks = turn.blocks ?? [];
-  const res = appendTurnBlockDelta(existingBlocks, chunk.kind, chunk.delta, chunk.blockId);
+  const res = appendTurnBlockDelta(
+    existingBlocks,
+    chunk.kind,
+    chunk.delta,
+    chunk.blockId,
+    Date.now(),
+  );
   if (chunk.kind === "thinking") {
     const sep =
       res.startedNewBlock &&
@@ -112,7 +120,8 @@ function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTurn {
         }),
         liveEventSeq: nextSeq,
       };
-    case "tool_call":
+    case "tool_call": {
+      const now = Date.now();
       if (turn.tools.some((t) => t.id === event.toolCallId)) {
         return {
           ...turn,
@@ -126,21 +135,24 @@ function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTurn {
         ...turn,
         tools: [
           ...turn.tools,
-          { id: event.toolCallId, name: event.toolName, input: event.input },
+          { id: event.toolCallId, name: event.toolName, input: event.input, startedAt: now },
         ],
-        blocks: appendTurnToolBlock(turn.blocks ?? [], event.toolCallId),
+        blocks: appendTurnToolBlock(turn.blocks ?? [], event.toolCallId, now),
         liveEventSeq: nextSeq,
       };
-    case "tool_result":
+    }
+    case "tool_result": {
+      const now = Date.now();
       return {
         ...turn,
         tools: turn.tools.map((t) =>
           t.id === event.toolCallId
-            ? { ...t, output: event.output, isError: event.isError }
+            ? { ...t, output: event.output, isError: event.isError, finishedAt: now }
             : t,
         ),
         liveEventSeq: nextSeq,
       };
+    }
     case "permission_request":
       if (turn.permissions.some((p) => p.requestId === event.requestId)) {
         return { ...turn, liveEventSeq: nextSeq };
@@ -162,17 +174,23 @@ function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTurn {
       return { ...turn, usage: event.usage, liveEventSeq: nextSeq };
     case "error":
       return { ...turn, error: event.message, liveEventSeq: nextSeq };
-    case "turn_done":
+    case "turn_done": {
+      const finishedAt = Date.now();
+      const blocks = turn.blocks?.map((b) =>
+        b.type === "thinking" && b.finishedAt === undefined ? { ...b, finishedAt } : b,
+      );
       return {
         ...turn,
+        blocks,
         status:
           event.status ??
           (event.aborted ? "aborted" : turn.error ? "error" : "completed"),
         durationMs: event.durationMs,
         statusNote: undefined,
-        finishedAt: Date.now(),
+        finishedAt,
         liveEventSeq: nextSeq,
       };
+    }
     default:
       return turn;
   }
@@ -187,6 +205,7 @@ export function useStudioSessions(onToast: NotifyFn) {
   const [activeSession, setActiveSession] = useState<SessionDetail | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [loadingSession, setLoadingSession] = useState(false);
+  const [loadingOlderTurns, setLoadingOlderTurns] = useState(false);
 
   const [runningMap, setRunningMap] = useState<Record<string, ActiveSessionRuntimeSummary>>({});
   const [unreadMap, setUnreadMap] = useState<Record<string, UnreadStatus>>({});
@@ -218,6 +237,7 @@ export function useStudioSessions(onToast: NotifyFn) {
   const projectsRef = useRef<ProjectRecord[]>(projects);
   const pendingFilesRef = useRef<Record<string, PendingUploadFile[]>>(pendingFilesBySession);
   const creatingDraftRef = useRef(false);
+  const loadingOlderRef = useRef(false);
   const fetchAbortRef = useRef<AbortController | null>(null);
   const hydratingSessionIdRef = useRef<string | null>(null);
   const hydrationBufferRef = useRef<StudioEvent[]>([]);
@@ -308,10 +328,12 @@ export function useStudioSessions(onToast: NotifyFn) {
 
       hydratingSessionIdRef.current = sessionId;
       hydrationBufferRef.current = [];
+      loadingOlderRef.current = false;
+      setLoadingOlderTurns(false);
       setLoadingSession(true);
 
       try {
-        const res = await api.getSession(sessionId, ac.signal);
+        const res = await api.getSession(sessionId, ac.signal, { turnLimit: INITIAL_TURN_LIMIT });
         if (ac.signal.aborted || activeSessionIdRef.current !== sessionId) return;
 
         // Replay any buffered WS events with eventSeq strictly > liveEventSeq
@@ -324,29 +346,34 @@ export function useStudioSessions(onToast: NotifyFn) {
           if ("sessionId" in ev && ev.sessionId !== hydrated.id) continue;
           if (ev.type === "turn_start") {
             if (!hydrated.turns.some((t) => t.id === ev.turnId)) {
+              const nextTurns = [
+                ...hydrated.turns,
+                {
+                  id: ev.turnId,
+                  sessionId: hydrated.id,
+                  seq: ev.seq ?? hydrated.turns.length + 1,
+                  prompt: ev.prompt ?? "",
+                  adapterId: ev.adapterId,
+                  model: ev.model,
+                  permissionMode: ev.permissionMode ?? hydrated.permissionMode,
+                  thinking: "",
+                  text: "",
+                  tools: [],
+                  permissions: [],
+                  status: ev.status ?? "running",
+                  startedAt: ev.timestamp,
+                  liveEventSeq: ev.eventSeq,
+                },
+              ];
               hydrated = {
                 ...hydrated,
                 activeStatus: ev.status ?? "running",
                 activeTurnId: ev.turnId,
-                turns: [
-                  ...hydrated.turns,
-                  {
-                    id: ev.turnId,
-                    sessionId: hydrated.id,
-                    seq: ev.seq ?? hydrated.turns.length + 1,
-                    prompt: ev.prompt ?? "",
-                    adapterId: ev.adapterId,
-                    model: ev.model,
-                    permissionMode: ev.permissionMode ?? hydrated.permissionMode,
-                    thinking: "",
-                    text: "",
-                    tools: [],
-                    permissions: [],
-                    status: ev.status ?? "running",
-                    startedAt: ev.timestamp,
-                    liveEventSeq: ev.eventSeq,
-                  },
-                ],
+                totalTurns:
+                  hydrated.totalTurns !== undefined
+                    ? Math.max(hydrated.totalTurns + 1, nextTurns.length)
+                    : undefined,
+                turns: nextTurns,
               };
             }
           } else if ("turnId" in ev) {
@@ -392,8 +419,42 @@ export function useStudioSessions(onToast: NotifyFn) {
     [onToast],
   );
 
+  const loadOlderTurns = useCallback(async () => {
+    const current = activeSessionRef.current;
+    if (!current || current.id === DRAFT_SESSION_ID || !current.hasMoreTurns) return;
+    if (loadingOlderRef.current) return;
+    const earliestSeq = current.turns[0]?.seq;
+    if (earliestSeq === undefined || earliestSeq <= 1) return;
+
+    const targetSessionId = current.id;
+    loadingOlderRef.current = true;
+    setLoadingOlderTurns(true);
+    try {
+      const page = await api.listOlderTurns(targetSessionId, earliestSeq, OLDER_TURN_PAGE_SIZE);
+      setActiveSession((prev) => {
+        if (!prev || prev.id !== targetSessionId) return prev;
+        const existingIds = new Set(prev.turns.map((t) => t.id));
+        const uniqueOlder = page.turns.filter((t) => !existingIds.has(t.id));
+        return {
+          ...prev,
+          turns: [...uniqueOlder, ...prev.turns],
+          hasMoreTurns: page.hasMore,
+          totalTurns: Math.max(prev.totalTurns ?? 0, page.totalTurns),
+        };
+      });
+    } catch (err) {
+      if ((err as Error).name === "AbortError") return;
+      onToast(err instanceof Error ? err.message : "Failed to load earlier turns", "error");
+    } finally {
+      loadingOlderRef.current = false;
+      setLoadingOlderTurns(false);
+    }
+  }, [onToast]);
+
   const selectSession = useCallback(
     (sessionId: string | null) => {
+      loadingOlderRef.current = false;
+      setLoadingOlderTurns(false);
       setActiveSessionId(sessionId);
       if (sessionId) {
         sessionStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, sessionId);
@@ -817,6 +878,10 @@ export function useStudioSessions(onToast: NotifyFn) {
               activeStatus: event.status ?? "running",
               activeTurnId: event.turnId,
               turnCount: Math.max(prev.turnCount, appended.seq),
+              totalTurns:
+                prev.totalTurns !== undefined
+                  ? Math.max(prev.totalTurns + 1, prev.turns.length + 1)
+                  : undefined,
               turns: [...prev.turns, appended],
             };
           }
@@ -1621,6 +1686,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     activeSession,
     initialLoading,
     loadingSession,
+    loadingOlderTurns,
     runningMap,
     unreadMap,
     activityMap,
@@ -1642,6 +1708,7 @@ export function useStudioSessions(onToast: NotifyFn) {
     cancelScheduledJob,
     resumeSessionWakeups,
     selectSession,
+    loadOlderTurns,
     createConversation,
     createProjectChat,
     addProject,

@@ -2,11 +2,12 @@ import {
   isNightDiscountActive,
   type AdapterStatus,
   type SessionContextStats,
+  type SlashCommandItem,
   type TokenPlanModel,
 } from "@studio/protocol";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AddProjectModal } from "./components/AddProjectModal";
-import { AuxiliaryDrawer } from "./components/AuxiliaryDrawer";
+import { AuxiliaryDrawer, type DrawerTab } from "./components/AuxiliaryDrawer";
 import { ChatCanvas } from "./components/ChatCanvas";
 import { LogInspectorModal, type LogInspectorTarget } from "./components/LogInspectorModal";
 import { TasksDrawer } from "./components/TasksDrawer";
@@ -40,7 +41,166 @@ function readStoredWidth(key: string, fallback: number, min: number, max: number
   return fallback;
 }
 
+function readWorkspaceTabParams(): {
+  sessionId: string;
+  initialTab: DrawerTab;
+  initialFile: string | null;
+} | null {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("view") !== "workspace") return null;
+  const sessionId = params.get("sessionId")?.trim();
+  if (!sessionId) return null;
+  const rawTab = params.get("tab");
+  const initialTab: DrawerTab =
+    rawTab === "terminal"
+      ? "terminal"
+      : rawTab === "git" || rawTab === "changes"
+        ? "git"
+        : "editor";
+  const initialFile = params.get("file")?.trim() || null;
+  return { sessionId, initialTab, initialFile };
+}
+
+function StandaloneWorkspaceView({
+  sessionId,
+  initialTab,
+  initialFile,
+}: {
+  sessionId: string;
+  initialTab: DrawerTab;
+  initialFile: string | null;
+}) {
+  useVisualViewport();
+  const [workDir, setWorkDir] = useState<string | null>(null);
+  const [title, setTitle] = useState<string>("Workspace");
+  const [error, setError] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const dismissTimersRef = useRef<Map<string, number>>(new Map());
+  const requestedFile = useMemo(
+    () => (initialFile ? { path: initialFile, nonce: 1, sessionId } : null),
+    [initialFile, sessionId],
+  );
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => {
+      const target = prev.find((t) => t.id === id);
+      if (!target || target.closing) return prev;
+      return prev.map((t) => (t.id === id ? { ...t, closing: true } : t));
+    });
+    if (dismissTimersRef.current.has(id)) return;
+    const timer = window.setTimeout(() => {
+      dismissTimersRef.current.delete(id);
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 180);
+    dismissTimersRef.current.set(id, timer);
+  }, []);
+
+  const showToast: NotifyFn = useCallback((message: string, variant: ToastVariant = "info") => {
+    const trimmed = message.trim();
+    if (!trimmed) return;
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const ttl = variant === "error" ? 6500 : variant === "warning" ? 5200 : 3800;
+    setToasts((prev) => {
+      if (prev.some((t) => !t.closing && t.message === trimmed && t.variant === variant)) {
+        return prev;
+      }
+      const next = [...prev, { id, message: trimmed, variant, durationMs: ttl }];
+      return next.length > 5 ? next.slice(next.length - 5) : next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const timers = dismissTimersRef.current;
+    return () => {
+      for (const t of timers.values()) window.clearTimeout(t);
+      timers.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    initClientToken();
+    let cancelled = false;
+    void api
+      .getSession(sessionId)
+      .then((res) => {
+        if (cancelled) return;
+        const s = res.session;
+        if (!s.workDirExists) {
+          setError(`Thư mục làm việc không còn tồn tại trên đĩa: ${s.workDir}`);
+          return;
+        }
+        const label = s.projectName || s.title || "Workspace";
+        setTitle(label);
+        setWorkDir(s.workDir);
+        document.title = `${label} — Workspace · Token Studio`;
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Không tải được phiên Workspace");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId]);
+
+  if (error) {
+    return (
+      <div className="app-viewport-fixed flex flex-col items-center justify-center bg-agy-canvas text-zinc-200 p-6 text-center gap-3">
+        <p className="text-sm font-medium text-rose-300">{error}</p>
+        <a
+          href="/"
+          className="px-3.5 py-1.5 rounded-xl bg-agy-surface border border-white/[0.09] hover:bg-agy-elevated text-xs text-zinc-200 transition-colors"
+        >
+          Về Token Studio
+        </a>
+      </div>
+    );
+  }
+
+  if (!workDir) {
+    return (
+      <div className="app-viewport-fixed flex items-center justify-center bg-agy-canvas">
+        <span className="agy-shimmer-text text-[13.5px] font-medium">Loading workspace</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="app-viewport-fixed flex bg-agy-canvas text-zinc-100 overflow-hidden">
+      <AuxiliaryDrawer
+        sessionId={sessionId}
+        workDir={workDir}
+        fullScreen
+        title={title}
+        initialTab={initialTab}
+        requestedFile={requestedFile}
+        onToast={showToast}
+      />
+      <ToastViewport toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}
+
 export function App() {
+  const [workspaceRoute] = useState(() => {
+    initClientToken();
+    return readWorkspaceTabParams();
+  });
+
+  if (workspaceRoute) {
+    return (
+      <StandaloneWorkspaceView
+        sessionId={workspaceRoute.sessionId}
+        initialTab={workspaceRoute.initialTab}
+        initialFile={workspaceRoute.initialFile}
+      />
+    );
+  }
+
+  return <StudioApp />;
+}
+
+function StudioApp() {
   useVisualViewport();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [adapters, setAdapters] = useState<AdapterStatus[]>([]);
@@ -78,6 +238,8 @@ export function App() {
   const [logsTarget, setLogsTarget] = useState<LogInspectorTarget | null>(null);
   const [turnLlmCounts, setTurnLlmCounts] = useState<Record<string, number>>({});
   const [sessionContextStats, setSessionContextStats] = useState<SessionContextStats | null>(null);
+  const [slashCommands, setSlashCommands] = useState<SlashCommandItem[]>([]);
+  const [extensionsRevision, setExtensionsRevision] = useState(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const dismissTimersRef = useRef<Map<string, number>>(new Map());
@@ -292,6 +454,21 @@ export function App() {
     };
   }, [activeSession?.id, completedTurnKey, activeSession?.compactedAt]);
 
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getSlashCommands(activeSession?.projectId ?? null)
+      .then((res) => {
+        if (!cancelled) setSlashCommands(res.commands);
+      })
+      .catch(() => {
+        // ignore transient slash-command lookup errors
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSession?.projectId, extensionsRevision]);
+
   const canShowDrawer = Boolean(
     showDrawer &&
       activeSession &&
@@ -449,6 +626,8 @@ export function App() {
         isMobile={isMobile}
         initialLoading={studio.initialLoading}
         loading={studio.loadingSession}
+        loadingOlderTurns={studio.loadingOlderTurns}
+        onLoadOlderTurns={studio.loadOlderTurns}
         projects={studio.projects}
         adapters={adapters}
         models={visibleModels}
@@ -515,6 +694,12 @@ export function App() {
           setSettingsInitialProjectId(null);
           setSettingsOpen(true);
         }}
+        onOpenExtensionsSettings={() => {
+          setSettingsInitialTab("skills");
+          setSettingsInitialProjectId(null);
+          setSettingsOpen(true);
+        }}
+        slashCommands={slashCommands}
         turnLlmCounts={turnLlmCounts}
         contextStats={sessionContextStats}
         isCompacting={Boolean(activeSession && studio.compactingSessionId === activeSession.id)}
@@ -657,9 +842,11 @@ export function App() {
         onRefreshModels={() => refreshMeta(true)}
         onClose={() => setSettingsOpen(false)}
         onToast={showToast}
+        onExtensionsChanged={() => setExtensionsRevision((v) => v + 1)}
         onSaved={async () => {
           await refreshMeta();
           await studio.refreshLists();
+          setExtensionsRevision((v) => v + 1);
         }}
       />
 

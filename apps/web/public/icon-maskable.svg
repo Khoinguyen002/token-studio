@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <radialGradient id="bgm-dark" cx="50%" cy="46%" r="60%">
+      <stop offset="0%" stop-color="#17191f" />
+      <stop offset="65%" stop-color="#0b0c0f" />
+      <stop offset="100%" stop-color="#050608" />
+    </radialGradient>
+    <linearGradient id="mp-face" x1="115" y1="88" x2="388" y2="270" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="35%" stop-color="#dfe4ec" />
+      <stop offset="100%" stop-color="#7c8391" />
+    </linearGradient>
+    <linearGradient id="mp-shadow" x1="150" y1="160" x2="290" y2="285" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6b7280" />
+      <stop offset="100%" stop-color="#303540" />
+    </linearGradient>
+    <linearGradient id="mo-rim-top" x1="118" y1="300" x2="395" y2="225" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#c9d0dc" />
+      <stop offset="45%" stop-color="#f3f6fb" />
+      <stop offset="100%" stop-color="#8b92a0" />
+    </linearGradient>
+    <linearGradient id="mo-rim-side" x1="250" y1="265" x2="405" y2="428" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9aa2b1" />
+      <stop offset="52%" stop-color="#4e5461" />
+      <stop offset="100%" stop-color="#8e95a3" />
+    </linearGradient>
+    <linearGradient id="mo-core" x1="130" y1="295" x2="375" y2="422" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2c303a" />
+      <stop offset="50%" stop-color="#14161c" />
+      <stop offset="100%" stop-color="#090a0d" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#bgm-dark)" />
+  <!-- Centered inside 72% maskable safe zone -->
+  <g transform="translate(72, 72) scale(0.72)">
+    <polygon points="118,86 200,86 200,206 324,86 408,86 254,234 118,302" fill="url(#mp-face)" />
+    <polygon points="408,86 382,104 242,226 136,280 118,302 254,234" fill="url(#mp-shadow)" />
+    <polygon points="118,86 136,104 136,280 118,302" fill="#ffffff" fill-opacity="0.7" />
+    <polygon points="118,324 274,246 410,426 322,426 226,298 200,312 200,426 118,426" fill="url(#mo-rim-side)" />
+    <polygon points="118,324 274,246 266,268 136,334" fill="url(#mo-rim-top)" />
+    <polygon points="136,334 184,310 184,410 136,410" fill="url(#mo-core)" />
+    <polygon points="226,298 266,268 384,410 330,410" fill="url(#mo-core)" />
+    <polyline points="118,324 274,246 410,426" stroke="#eef2f8" stroke-opacity="0.75" stroke-width="2.4" />
+  </g>
+</svg>

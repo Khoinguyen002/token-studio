@@ -187,6 +187,7 @@ export class ClaudeCodeAdapter implements AgentEngine {
 
       if (data.session_id) {
         externalSessionId = data.session_id;
+        input.onExternalSessionId?.(data.session_id);
       }
 
       if (data.type === "stream_event" && data.event) {

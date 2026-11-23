@@ -1,13 +1,21 @@
-import type { AdapterStatus, ProjectRecord, TokenPlanModel } from "@studio/protocol";
+import type {
+  AdapterStatus,
+  DiscoveredSkill,
+  ProjectRecord,
+  PublicMcpServerConfig,
+  TokenPlanModel,
+} from "@studio/protocol";
 import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  BookOpen,
   CheckCircle2,
   Cpu,
   FolderGit2,
   Globe,
   GripVertical,
+  Plug,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -21,13 +29,14 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type SettingsResponse } from "../lib/api";
+import { McpSettingsTab, SkillsSettingsTab } from "./ExtensionsSettingsTabs";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
 
-export type SettingsTab = "global" | "projects" | "models" | "runtime";
+export type SettingsTab = "global" | "projects" | "models" | "skills" | "mcp" | "runtime";
 
 interface SettingsModalProps {
   open: boolean;
@@ -39,6 +48,7 @@ interface SettingsModalProps {
   models: TokenPlanModel[];
   nightDiscountActive: boolean;
   onRefreshModels?: () => Promise<void>;
+  onExtensionsChanged?: () => void;
   onClose: () => void;
   onSaved: () => Promise<void>;
   onToast: NotifyFn;
@@ -64,12 +74,18 @@ export function SettingsModal({
   models,
   nightDiscountActive,
   onRefreshModels,
+  onExtensionsChanged,
   onClose,
   onSaved,
   onToast,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
+  const [skills, setSkills] = useState<DiscoveredSkill[]>([]);
+  const [globalSkillsDir, setGlobalSkillsDir] = useState("~/.agents/skills");
+  const [projectSkillsDir, setProjectSkillsDir] = useState<string | undefined>(undefined);
+  const [mcpServers, setMcpServers] = useState<PublicMcpServerConfig[]>([]);
+  const [loadingExtensions, setLoadingExtensions] = useState(false);
 
   // Global draft state
   const [defaultModel, setDefaultModel] = useState("glm-5.3");
@@ -99,11 +115,27 @@ export function SettingsModal({
 
   const modelById = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
 
+  const loadExtensions = useCallback(async () => {
+    setLoadingExtensions(true);
+    try {
+      const ext = await api.getExtensions(activeProjectId ?? initialProjectId ?? null);
+      setSkills(ext.skills);
+      setGlobalSkillsDir(ext.globalSkillsDir);
+      setProjectSkillsDir(ext.projectSkillsDir);
+      setMcpServers(ext.mcpServers);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to load skills & MCP", "error");
+    } finally {
+      setLoadingExtensions(false);
+    }
+  }, [activeProjectId, initialProjectId, onToast]);
+
   // Load global settings & initialize active tab/project on open
   useEffect(() => {
     if (!open) return;
     setActiveTab(initialTab);
     setLeftSearch("");
+    void loadExtensions();
     const preferredProjId =
       initialProjectId ?? activeProjectId ?? projects[0]?.id ?? "";
     setSelectedProjectId((prev) => {
@@ -316,6 +348,18 @@ export function SettingsModal({
       label: "Models",
       icon: Sparkles,
       badge: `${selectedModels.length}/${models.length}`,
+    },
+    {
+      id: "skills",
+      label: "Skills",
+      icon: BookOpen,
+      badge: skills.length > 0 ? String(skills.length) : undefined,
+    },
+    {
+      id: "mcp",
+      label: "MCP",
+      icon: Plug,
+      badge: mcpServers.length > 0 ? String(mcpServers.length) : undefined,
     },
     { id: "runtime", label: "Runtime", icon: Cpu },
   ];
@@ -929,6 +973,34 @@ export function SettingsModal({
           </div>
         )}
 
+        {/* TAB: SKILLS */}
+        {activeTab === "skills" && (
+          <SkillsSettingsTab
+            skills={skills}
+            globalSkillsDir={globalSkillsDir}
+            projectSkillsDir={projectSkillsDir}
+            loading={loadingExtensions}
+            onRefresh={loadExtensions}
+            onUpdated={async () => {
+              await loadExtensions();
+              onExtensionsChanged?.();
+            }}
+            onToast={onToast}
+          />
+        )}
+
+        {/* TAB: MCP */}
+        {activeTab === "mcp" && (
+          <McpSettingsTab
+            mcpServers={mcpServers}
+            onUpdated={async () => {
+              await loadExtensions();
+              onExtensionsChanged?.();
+            }}
+            onToast={onToast}
+          />
+        )}
+
         {/* TAB 4: RUNTIME & ADAPTERS */}
         {activeTab === "runtime" && (
           <div className="space-y-5">
@@ -1036,7 +1108,9 @@ export function SettingsModal({
         <span className="text-[11px] text-zinc-500 truncate">
           {activeTab === "projects" && selectedProject
             ? `Đang chỉnh sửa cấp Project: ${selectedProject.name}`
-            : "Đang chỉnh sửa cấp Global"}
+            : activeTab === "skills" || activeTab === "mcp"
+              ? "Thay đổi ở Skills & MCP được lưu ngay lập tức"
+              : "Đang chỉnh sửa cấp Global"}
         </span>
         <div className="flex items-center gap-2 shrink-0 ml-auto">
           <Button variant="secondary" size="md" onClick={onClose}>
@@ -1053,7 +1127,7 @@ export function SettingsModal({
               <Save className="w-3.5 h-3.5" />
               <span>{saving ? "Saving..." : "Save Project Settings"}</span>
             </Button>
-          ) : (
+          ) : activeTab === "skills" || activeTab === "mcp" ? null : (
             <Button
               variant="primary"
               size="md"

@@ -11,6 +11,7 @@ import type {
   SessionDetail,
   SessionKind,
   SessionSummary,
+  SessionTurnsPage,
   StoredPermissionEvent,
   StoredToolTrace,
   StoredTurn,
@@ -575,10 +576,32 @@ export class StudioRepository {
     };
   }
 
-  getSessionWithTurns(id: string): SessionDetail | null {
+  getSessionWithTurns(
+    id: string,
+    options?: { turnLimit?: number },
+  ): SessionDetail | null {
     const session = this.getSession(id);
     if (!session) return null;
     const compaction = this.getSessionCompactionState(id);
+    const limit = options?.turnLimit;
+    if (limit && Number.isFinite(limit) && limit > 0) {
+      const clamped = Math.min(Math.max(Math.floor(limit), 1), 200);
+      const rows = this.db
+        .prepare(`SELECT * FROM turns WHERE session_id = ? ORDER BY seq DESC LIMIT ?`)
+        .all(id, clamped + 1) as unknown as RawTurnRow[];
+      const hasMoreTurns = rows.length > clamped;
+      const sliced = hasMoreTurns ? rows.slice(0, clamped) : rows;
+      sliced.reverse();
+      return {
+        ...session,
+        compactedSummary: compaction?.summary ?? undefined,
+        compactedArchivePath: compaction?.archivePath ?? undefined,
+        turns: sliced.map(mapTurnRow),
+        hasMoreTurns,
+        totalTurns: session.turnCount,
+      };
+    }
+
     const turnRows = this.db
       .prepare(`SELECT * FROM turns WHERE session_id = ? ORDER BY seq ASC`)
       .all(id) as unknown as RawTurnRow[];
@@ -587,6 +610,30 @@ export class StudioRepository {
       compactedSummary: compaction?.summary ?? undefined,
       compactedArchivePath: compaction?.archivePath ?? undefined,
       turns: turnRows.map(mapTurnRow),
+      hasMoreTurns: false,
+      totalTurns: turnRows.length,
+    };
+  }
+
+  listTurnsBefore(
+    sessionId: string,
+    beforeSeq: number,
+    limit = 15,
+  ): SessionTurnsPage {
+    const clamped = Math.min(Math.max(Math.floor(limit), 1), 100);
+    const rows = this.db
+      .prepare(`SELECT * FROM turns WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?`)
+      .all(sessionId, beforeSeq, clamped + 1) as unknown as RawTurnRow[];
+    const hasMore = rows.length > clamped;
+    const sliced = hasMore ? rows.slice(0, clamped) : rows;
+    sliced.reverse();
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM turns WHERE session_id = ?`)
+      .get(sessionId) as { c?: number } | undefined;
+    return {
+      turns: sliced.map(mapTurnRow),
+      hasMore,
+      totalTurns: Number(countRow?.c ?? sliced.length),
     };
   }
 
