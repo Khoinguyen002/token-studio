@@ -448,7 +448,11 @@ function joinUpstreamUrl(base: string, subpath: string, search: string): string 
  * Extracts untruncated tool_result payloads from incoming messages[] (step 2+)
  * and updates tool_executions in LogStore (overcoming adapters' 12KB StudioEvent truncation).
  */
-function captureFullToolResultsFromMessages(store: LogStore, messages: unknown[] | undefined): void {
+function captureFullToolResultsFromMessages(
+  store: LogStore,
+  messages: unknown[] | undefined,
+  scope?: { sessionId?: string; turnId?: string },
+): void {
   if (!Array.isArray(messages)) return;
   for (const rawMsg of messages) {
     if (!rawMsg || typeof rawMsg !== "object") continue;
@@ -458,6 +462,8 @@ function captureFullToolResultsFromMessages(store: LogStore, messages: unknown[]
       for (const block of msg.content as Array<Record<string, unknown>>) {
         if (block?.type === "tool_result" && typeof block.tool_use_id === "string") {
           store.recordToolResult({
+            sessionId: scope?.sessionId,
+            turnId: scope?.turnId,
             toolCallId: block.tool_use_id,
             output: block.content,
             isError: Boolean(block.is_error),
@@ -469,6 +475,8 @@ function captureFullToolResultsFromMessages(store: LogStore, messages: unknown[]
     // OpenAI Chat format: role=tool, tool_call_id, content
     if (msg.role === "tool" && typeof msg.tool_call_id === "string") {
       store.recordToolResult({
+        sessionId: scope?.sessionId,
+        turnId: scope?.turnId,
         toolCallId: msg.tool_call_id,
         output: msg.content,
         preferFullOverride: true,
@@ -480,6 +488,8 @@ function captureFullToolResultsFromMessages(store: LogStore, messages: unknown[]
       typeof msg.call_id === "string"
     ) {
       store.recordToolResult({
+        sessionId: scope?.sessionId,
+        turnId: scope?.turnId,
         toolCallId: msg.call_id,
         output: msg.output,
         preferFullOverride: true,
@@ -720,7 +730,10 @@ export class LlmProxyManager {
       }
 
       // Update tool_executions with untruncated tool_result content from next step's messages[]
-      captureFullToolResultsFromMessages(this.store, messages);
+      captureFullToolResultsFromMessages(this.store, messages, {
+        sessionId: entry.sessionId,
+        turnId: entry.turnId,
+      });
 
       this.store.createLlmRequest({
         id: llmRequestId,

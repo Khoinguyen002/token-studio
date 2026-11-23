@@ -305,7 +305,7 @@ export class NodeMcpServer {
       {
         name: "node_exec",
         description:
-          "Run a shell command ON THE REMOTE NODE (bash on Linux/macOS, cmd.exe on Windows). Returns combined output + exit code. Use for ALL shell work on the node (builds, git, tests...). Output capped at 1MB; server timeout 120s.",
+          "Run a shell command ON THE REMOTE NODE (bash on Linux/macOS, powershell.exe on Windows). Returns combined output + exit code. Use for ALL shell work on the node (builds, git, tests...). Output capped at 1MB; server timeout 120s.",
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",

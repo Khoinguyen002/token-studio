@@ -814,6 +814,8 @@ export class LogStore {
   }
 
   recordToolResult(input: {
+    sessionId?: string;
+    turnId?: string;
     toolCallId: string;
     output: unknown;
     isError?: boolean;
@@ -829,6 +831,21 @@ export class LogStore {
         : JSON.stringify(safeOutput ?? "").slice(0, 500);
     const outputBlobHash = this.putBlob("tool_output", safeOutput);
 
+    const scopeClauses = ["tool_call_id = ?"];
+    const scopeArgs: string[] = [input.toolCallId];
+    if (input.turnId) {
+      scopeClauses.push("turn_id = ?");
+      scopeArgs.push(input.turnId);
+    }
+    if (input.sessionId) {
+      scopeClauses.push("session_id = ?");
+      scopeArgs.push(input.sessionId);
+    }
+    // Always scope updates to the turn (or latest matching execution) so reused Codex item_N IDs cannot clobber prior turns.
+    const whereSql = input.turnId
+      ? scopeClauses.join(" AND ")
+      : `id = (SELECT id FROM tool_executions WHERE ${scopeClauses.join(" AND ")} ORDER BY started_at DESC LIMIT 1)`;
+
     if (input.preferFullOverride) {
       // Called by wire proxy with untruncated tool_result content from next step's messages[]
       this.db
@@ -837,9 +854,9 @@ export class LogStore {
            SET output_preview = COALESCE(?, output_preview),
                output_blob_hash = ?,
                finished_at = COALESCE(finished_at, ?)
-           WHERE tool_call_id = ?`,
+           WHERE ${whereSql}`,
         )
-        .run(previewStr, outputBlobHash, finishedAt, input.toolCallId);
+        .run(previewStr, outputBlobHash, finishedAt, ...scopeArgs);
       return;
     }
 
@@ -851,7 +868,7 @@ export class LogStore {
              is_error = ?,
              output_preview = ?,
              output_blob_hash = COALESCE(output_blob_hash, ?)
-         WHERE tool_call_id = ?`,
+         WHERE ${whereSql}`,
       )
       .run(
         finishedAt,
@@ -859,7 +876,7 @@ export class LogStore {
         input.isError ? 1 : 0,
         previewStr,
         outputBlobHash,
-        input.toolCallId,
+        ...scopeArgs,
       );
   }
 

@@ -12,6 +12,7 @@ import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
 import { redactString, redactValue } from "../../dist/logging/redact.js";
+import { LogStore } from "../../dist/logging/store.js";
 import { NodeMcpServer } from "../../dist/nodes/mcp-server.js";
 import {
   assertSafeNodeId,
@@ -712,5 +713,93 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
       await new Promise((resolve) => mcpHttpServer.close(() => resolve()));
     }
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("LogStore.recordToolResult scopes reused toolCallId (item_0) by turnId without clobbering prior turns", async () => {
+  const logsDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-logstore-"));
+  const store = new LogStore({ logsDir, redactContext: { getExactSecrets: () => [] } });
+  try {
+    store.recordToolCall({
+      sessionId: "sess-1",
+      turnId: "turn-1",
+      toolCallId: "item_0",
+      toolName: "studio_node:node_exec",
+      input: { command: "echo one" },
+      startedAt: 1000,
+    });
+    store.recordToolResult({
+      sessionId: "sess-1",
+      turnId: "turn-1",
+      toolCallId: "item_0",
+      output: "turn1-ok",
+      finishedAt: 1500,
+    });
+
+    store.recordToolCall({
+      sessionId: "sess-1",
+      turnId: "turn-2",
+      toolCallId: "item_0",
+      toolName: "studio_node:node_exec",
+      input: { command: "echo two" },
+      startedAt: 50_000,
+    });
+    store.recordToolResult({
+      sessionId: "sess-1",
+      turnId: "turn-2",
+      toolCallId: "item_0",
+      output: "turn2-ok",
+      finishedAt: 50_250,
+    });
+    store.recordToolResult({
+      sessionId: "sess-1",
+      turnId: "turn-2",
+      toolCallId: "item_0",
+      output: "turn2-full",
+      preferFullOverride: true,
+    });
+
+    // Fallback without turnId must only touch the latest matching row
+    store.recordToolCall({
+      sessionId: "sess-1",
+      turnId: "turn-3",
+      toolCallId: "item_0",
+      toolName: "studio_node:node_exec",
+      input: { command: "echo three" },
+      startedAt: 60_000,
+    });
+    store.recordToolResult({
+      toolCallId: "item_0",
+      output: "turn3-latest",
+      finishedAt: 60_100,
+    });
+
+    await store.drainPendingWrites();
+    await store.close();
+
+    const ro = new DatabaseSync(store.dbPath, { readOnly: true });
+    const rows = ro
+      .prepare(
+        "SELECT turn_id, duration_ms, output_preview FROM tool_executions WHERE session_id = ? ORDER BY started_at ASC",
+      )
+      .all("sess-1");
+    ro.close();
+
+    assert.equal(rows.length, 3);
+    assert.deepEqual(
+      rows.map((r) => ({
+        turn_id: r.turn_id,
+        duration_ms: Number(r.duration_ms),
+        output_preview: r.output_preview,
+      })),
+      [
+        { turn_id: "turn-1", duration_ms: 500, output_preview: "turn1-ok" },
+        { turn_id: "turn-2", duration_ms: 250, output_preview: "turn2-full" },
+        { turn_id: "turn-3", duration_ms: 100, output_preview: "turn3-latest" },
+      ],
+    );
+  } finally {
+    await store.close();
+    fs.rmSync(logsDir, { recursive: true, force: true });
   }
 });

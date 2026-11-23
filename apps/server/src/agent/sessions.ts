@@ -87,7 +87,7 @@ function nodeWorkPromptBlock(
     `- Use node_tree / node_glob / node_grep to explore and search code quickly, node_read (supports startLine/endLine and returns hash) to read files, and node_edit (with expectedHash) for targeted edits.`,
     `- ALL file browsing/reading/editing and ALL shell commands for the user's real work MUST go through these node_* tools.`,
     `- Your local workspace is an empty scratch dir on the server: native file/shell tools only affect that scratch, NOT the user's machine. Never use native tools for the user's project files.`,
-    `- node_exec runs bash on Linux/macOS nodes and cmd.exe on Windows nodes; pick command syntax accordingly.`,
+    `- node_exec runs bash on Linux/macOS nodes and powershell.exe (-NoProfile -NonInteractive -Command) on Windows nodes; pick command syntax accordingly.`,
     `- If a node tool reports the node is offline, stop and tell the user to run the connect command on that machine.`,
   ].join("\n");
 }
@@ -1086,6 +1086,8 @@ export class AgentSessionManager {
             existing.finishedAt = Date.now();
           }
           this.obs?.store.recordToolResult({
+            sessionId: session.id,
+            turnId,
             toolCallId: stamped.toolCallId,
             output: stamped.output,
             isError: stamped.isError,

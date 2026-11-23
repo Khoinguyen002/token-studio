@@ -685,10 +685,12 @@ func buildInteractiveShellCmd(cols, rows int, baseRoot, dir string) *exec.Cmd {
 	return cmd
 }
 
+const windowsPowerShellUTF8Preamble = "try { $__sfUtf8 = New-Object System.Text.UTF8Encoding($false); $OutputEncoding = $__sfUtf8; [Console]::OutputEncoding = $__sfUtf8; [Console]::InputEncoding = $__sfUtf8 } catch {}\n"
+
 func buildExecCmd(command string) *exec.Cmd {
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
-		cmd = exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
+		cmd = exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", windowsPowerShellUTF8Preamble+command)
 	} else if bash, err := exec.LookPath("bash"); err == nil {
 		cmd = exec.Command(bash, "-c", command)
 	} else {
