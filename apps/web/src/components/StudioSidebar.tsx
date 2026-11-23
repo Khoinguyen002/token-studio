@@ -9,6 +9,7 @@ import {
   Clock,
   Copy,
   FolderPlus,
+  Laptop,
   Loader2,
   MoreVertical,
   PanelLeftClose,
@@ -63,6 +64,7 @@ interface StudioSidebarProps {
   onAbortSession: (id: string) => void;
   onOpenProjectSettings: (projectId: string) => void;
   onOpenSettings: () => void;
+  onOpenNodes: () => void;
   onOpenLogs: () => void;
   onToast?: NotifyFn;
 }
@@ -217,6 +219,7 @@ export function StudioSidebar({
   onAbortSession,
   onOpenProjectSettings,
   onOpenSettings,
+  onOpenNodes,
   onOpenLogs,
   onToast,
 }: StudioSidebarProps) {
@@ -258,6 +261,11 @@ export function StudioSidebar({
   const handleOpenLogs = () => {
     onCloseMobile?.();
     onOpenLogs();
+  };
+
+  const handleOpenNodes = () => {
+    onCloseMobile?.();
+    onOpenNodes();
   };
 
   const menuSession = useMemo(
@@ -705,6 +713,15 @@ export function StudioSidebar({
           <Button
             size="icon-md"
             tabIndex={collapsed ? 0 : -1}
+            onClick={handleOpenNodes}
+            title="Remote Nodes"
+            aria-label="Remote Nodes"
+          >
+            <Laptop className="w-4 h-4" />
+          </Button>
+          <Button
+            size="icon-md"
+            tabIndex={collapsed ? 0 : -1}
             onClick={handleOpenLogs}
             title="Logs & LLM Wire Inspector"
             aria-label="Logs & LLM Wire Inspector"
@@ -742,7 +759,7 @@ export function StudioSidebar({
         <div className="flex items-center gap-2 min-w-0">
           <StudioMark className="w-4.5 h-4.5 shrink-0" />
           <span className="font-semibold text-[14px] md:text-[14.5px] tracking-tight text-zinc-100 truncate">
-            Token Studio
+            K Studio
           </span>
           {!wsConnected && (
             <span
@@ -1106,6 +1123,19 @@ export function StudioSidebar({
 
       {/* Bottom Utility Dock (AGY Studio style) */}
       <div className="px-2 py-1.5 md:p-2.5 border-t border-white/[0.06] space-y-0.5 md:space-y-1 shrink-0 bg-agy-sidebar">
+
+        <Button
+          align="start"
+          variant="ghost"
+          size="md"
+          fullWidth
+          onClick={handleOpenNodes}
+          title="Connect a machine and browse its files"
+          className="gap-2"
+        >
+          <Laptop className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+          <span className="min-w-0 truncate">Remote Nodes</span>
+        </Button>
 
         <Button
           align="start"

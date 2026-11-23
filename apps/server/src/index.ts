@@ -7,11 +7,15 @@ import { getRequestListener } from "@hono/node-server";
 import { AdapterRegistry } from "@studio/adapters";
 import {
   AgentClientMessageSchema,
+  CreateNodeBodySchema,
   CreatePathBodySchema,
   CreateProjectSchema,
   CreateSessionSchema,
   EnqueueMessageSchema,
   isNightDiscountActive,
+  NodeExecBodySchema,
+  NodePathBodySchema,
+  NodeWriteBodySchema,
   RevertSessionSchema,
   SaveFileBodySchema,
   TOKEN_PLAN_ENDPOINTS,
@@ -22,8 +26,10 @@ import {
   UpsertMcpServerBodySchema,
   type AttachedContext,
   type McpServerConfig,
+  type RemoteDirEntry,
+  type RemoteNodeConnectInfo,
 } from "@studio/protocol";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { WebSocketServer } from "ws";
 import {
   AgentSessionManager,
@@ -64,7 +70,9 @@ import { LlmProxyManager } from "./logging/llm-proxy.js";
 import { maskSecretValue, type RedactContext } from "./logging/redact.js";
 import { LogStore } from "./logging/store.js";
 import { ModelCatalogService } from "./models/catalog.js";
-import { ConflictError, PathSecurityError, WorkspaceFsService } from "./workspace/fs.js";
+import { NodeHub, NodeOfflineError, NodeTimeoutError, type NodeCommand, type NodeCommandResult } from "./nodes/hub.js";
+import { NodeStore, type RemoteNodeRecord } from "./nodes/store.js";
+import { ConflictError, PathSecurityError, WorkspaceFsService, inferLanguage, sha256 } from "./workspace/fs.js";
 import { getGitFileOriginal, getGitLog, getGitStatus } from "./workspace/git.js";
 import {
   assertSafeProjectPath,
@@ -91,6 +99,8 @@ if (recoveredTasks > 0) {
   console.log(`[token-studio] Marked ${recoveredTasks} orphaned background task(s) on boot.`);
 }
 const repo = new StudioRepository(db);
+const nodeStore = new NodeStore(db);
+const nodeHub = new NodeHub();
 
 // Seed default project on first boot if database has no projects yet
 if (repo.listProjects().length === 0) {
@@ -1516,6 +1526,193 @@ app.get("/api/workspace/git-diff", async (c) => {
 
 // ---- Observability: Logs, LLM Request Inspector & AGY JSONL Export ----
 
+
+// ---- Remote Nodes (outbound tunnel registry + file/exec RPC) ----
+
+const NODE_FS_TIMEOUT_MS = 30_000;
+const NODE_EXEC_TIMEOUT_MS = 120_000;
+const NODE_ASSETS_DIR = path.resolve(__dirname, "../assets");
+const NODE_MAX_RESULT_BYTES = 8 * 1024 * 1024;
+
+function nodePathError(p: string, allowEmpty: boolean): string | null {
+  if (!p) return allowEmpty ? null : "Missing path";
+  if (/^[\\/]/.test(p) || /^[A-Za-z]:/.test(p)) return "Absolute paths are not allowed on a node";
+  if (p.split(/[\\/]/).includes("..")) return "Path must stay inside the node root";
+  return null;
+}
+
+function getRequestBaseUrl(c: Context): string {
+  const proto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim() || "http";
+  const host = c.req.header("host") ?? "127.0.0.1";
+  return `${proto}://${host}`;
+}
+
+function buildNodeConnectInfo(node: RemoteNodeRecord, baseUrl: string): RemoteNodeConnectInfo {
+  return {
+    nodeId: node.id,
+    token: node.token,
+    baseUrl,
+    bashCommand: `curl -fsSL ${baseUrl}/tunnel/k-node.sh | bash -s -- --url ${baseUrl} --token ${node.token}`,
+    windowsCommand: `powershell -NoProfile -Command "$env:K_URL='${baseUrl}'; $env:K_TOKEN='${node.token}'; irm ${baseUrl}/tunnel/k-node.ps1 | iex"`,
+  };
+}
+
+type NodeCommandOutcome =
+  | { ok: true; result: NodeCommandResult }
+  | { ok: false; response: Response };
+
+async function nodeCommand(
+  c: Context,
+  input: Omit<NodeCommand, "id">,
+  timeoutMs: number,
+): Promise<NodeCommandOutcome> {
+  const node = nodeStore.getById(c.req.param("id") ?? "");
+  if (!node) return { ok: false, response: c.json({ error: "Node not found" }, 404) };
+  try {
+    const result = await nodeHub.enqueue(node.id, node.lastSeenAt, input, timeoutMs);
+    return { ok: true, result };
+  } catch (err) {
+    if (err instanceof NodeOfflineError) return { ok: false, response: c.json({ error: err.message }, 409) };
+    if (err instanceof NodeTimeoutError) return { ok: false, response: c.json({ error: err.message }, 504) };
+    return {
+      ok: false,
+      response: c.json({ error: err instanceof Error ? err.message : String(err) }, 400),
+    };
+  }
+}
+
+app.get("/api/nodes", (c) => {
+  const nodes = nodeStore
+    .list()
+    .map((n) => nodeStore.toSummary(n, nodeHub.isOnline(n.id, n.lastSeenAt)));
+  return c.json({ nodes });
+});
+
+app.post("/api/nodes", async (c) => {
+  const body = CreateNodeBodySchema.safeParse(await c.req.json().catch(() => null));
+  if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+  const node = nodeStore.create(body.data.name);
+  return c.json({
+    node: nodeStore.toSummary(node, false),
+    connect: buildNodeConnectInfo(node, getRequestBaseUrl(c)),
+  });
+});
+
+app.delete("/api/nodes/:id", (c) => {
+  const id = c.req.param("id");
+  nodeHub.drop(id);
+  if (!nodeStore.delete(id)) return c.json({ error: "Node not found" }, 404);
+  return c.json({ ok: true });
+});
+
+app.get("/api/nodes/:id/connect", (c) => {
+  const node = nodeStore.getById(c.req.param("id"));
+  if (!node) return c.json({ error: "Node not found" }, 404);
+  return c.json({ connect: buildNodeConnectInfo(node, getRequestBaseUrl(c)) });
+});
+
+app.post("/api/nodes/:id/list", async (c) => {
+  const body = NodePathBodySchema.safeParse(await c.req.json().catch(() => null));
+  if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+  const pathError = nodePathError(body.data.path, true);
+  if (pathError) return c.json({ error: pathError }, 400);
+  const outcome = await nodeCommand(c, { op: "list", path: body.data.path, cwd: "", body: null }, NODE_FS_TIMEOUT_MS);
+  if (!outcome.ok) return outcome.response;
+  const result = outcome.result;
+  if (!result.ok) return c.json({ error: result.body.toString("utf8") || "list failed" }, 400);
+  const entries: RemoteDirEntry[] = [];
+  for (const line of result.body.toString("utf8").split("\n")) {
+    if (!line) continue;
+    const t1 = line.indexOf("\t");
+    const t2 = line.indexOf("\t", t1 + 1);
+    const t3 = line.indexOf("\t", t2 + 1);
+    if (t1 < 1 || t2 < 0 || t3 < 0) continue;
+    const name = line.slice(t3 + 1);
+    if (!name) continue;
+    entries.push({
+      name,
+      path: body.data.path ? `${body.data.path}/${name}` : name,
+      type: line.slice(0, t1) === "d" ? "directory" : "file",
+      size: Number(line.slice(t1 + 1, t2)) || 0,
+      mtimeMs: (Number(line.slice(t2 + 1, t3)) || 0) * 1000,
+    });
+  }
+  entries.sort((a, b) =>
+    a.type === b.type ? a.name.localeCompare(b.name) : a.type === "directory" ? -1 : 1,
+  );
+  return c.json({ path: body.data.path, entries });
+});
+
+app.post("/api/nodes/:id/read", async (c) => {
+  const body = NodePathBodySchema.safeParse(await c.req.json().catch(() => null));
+  if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+  const pathError = nodePathError(body.data.path, false);
+  if (pathError) return c.json({ error: pathError }, 400);
+  const outcome = await nodeCommand(c, { op: "read", path: body.data.path, cwd: "", body: null }, NODE_FS_TIMEOUT_MS);
+  if (!outcome.ok) return outcome.response;
+  const result = outcome.result;
+  if (!result.ok) return c.json({ error: result.body.toString("utf8") || "read failed" }, 400);
+  return c.json({
+    path: body.data.path,
+    content: result.body.toString("utf8"),
+    hash: sha256(result.body),
+    size: result.body.length,
+    mtimeMs: result.mtimeMs ?? 0,
+    language: inferLanguage(body.data.path),
+  });
+});
+
+app.post("/api/nodes/:id/write", async (c) => {
+  const body = NodeWriteBodySchema.safeParse(await c.req.json().catch(() => null));
+  if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+  const pathError = nodePathError(body.data.path, false);
+  if (pathError) return c.json({ error: pathError }, 400);
+  const bytes = Buffer.from(body.data.content, "utf8");
+  const outcome = await nodeCommand(c, { op: "write", path: body.data.path, cwd: "", body: bytes }, NODE_FS_TIMEOUT_MS);
+  if (!outcome.ok) return outcome.response;
+  const result = outcome.result;
+  if (!result.ok) return c.json({ error: result.body.toString("utf8") || "write failed" }, 400);
+  return c.json({ ok: true, hash: sha256(bytes), size: bytes.length, mtimeMs: Date.now() });
+});
+
+app.post("/api/nodes/:id/mkdir", async (c) => {
+  const body = NodePathBodySchema.safeParse(await c.req.json().catch(() => null));
+  if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+  const pathError = nodePathError(body.data.path, false);
+  if (pathError) return c.json({ error: pathError }, 400);
+  const outcome = await nodeCommand(c, { op: "mkdir", path: body.data.path, cwd: "", body: null }, NODE_FS_TIMEOUT_MS);
+  if (!outcome.ok) return outcome.response;
+  if (!outcome.result.ok) return c.json({ error: outcome.result.body.toString("utf8") || "mkdir failed" }, 400);
+  return c.json({ ok: true });
+});
+
+app.post("/api/nodes/:id/delete", async (c) => {
+  const body = NodePathBodySchema.safeParse(await c.req.json().catch(() => null));
+  if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+  const pathError = nodePathError(body.data.path, false);
+  if (pathError) return c.json({ error: pathError }, 400);
+  const outcome = await nodeCommand(c, { op: "delete", path: body.data.path, cwd: "", body: null }, NODE_FS_TIMEOUT_MS);
+  if (!outcome.ok) return outcome.response;
+  if (!outcome.result.ok) return c.json({ error: outcome.result.body.toString("utf8") || "delete failed" }, 400);
+  return c.json({ ok: true });
+});
+
+app.post("/api/nodes/:id/exec", async (c) => {
+  const body = NodeExecBodySchema.safeParse(await c.req.json().catch(() => null));
+  if (!body.success) return c.json({ error: body.error.flatten() }, 400);
+  const cwdError = nodePathError(body.data.cwd ?? "", true);
+  if (cwdError) return c.json({ error: cwdError }, 400);
+  const outcome = await nodeCommand(
+    c,
+    { op: "exec", path: "", cwd: body.data.cwd ?? "", body: Buffer.from(body.data.command, "utf8") },
+    NODE_EXEC_TIMEOUT_MS,
+  );
+  if (!outcome.ok) return outcome.response;
+  const result = outcome.result;
+  if (!result.ok) return c.json({ error: result.body.toString("utf8") || "exec failed" }, 400);
+  return c.json({ exitCode: result.exitCode ?? -1, output: result.body.toString("utf8") });
+});
+
 app.get("/api/logs/stats", (c) => {
   return c.json({ stats: logStore.getStats() });
 });
@@ -1662,12 +1859,91 @@ app.delete("/api/logs", (c) => {
 app.all("/llm-proxy/*", (c) => llmProxy.handleProxyRequest(c));
 app.all("/internal/mcp", (c) => taskMcpServer.handleRequest(c));
 
+
+// ---- Node tunnel (outbound long-poll; node-token auth, outside /api/* studio auth) ----
+// These paths must be excluded from Cloudflare Access (Bypass app for path "tunnel"),
+// otherwise the node script receives a 302 to the Access login page.
+
+function tunnelAuthNode(c: Context): RemoteNodeRecord | null {
+  if (!isAllowedHost(c.req.header("host"))) return null;
+  const auth = c.req.header("authorization");
+  const token = auth?.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  return nodeStore.getByToken(token);
+}
+
+function serveNodeScript(c: Context, file: string): Response {
+  if (!isAllowedHost(c.req.header("host"))) return c.json({ error: "Forbidden host" }, 403);
+  const target = path.join(NODE_ASSETS_DIR, file);
+  if (!fs.existsSync(target)) return c.text("Node script missing on server", 500);
+  return new Response(fs.readFileSync(target), {
+    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+  });
+}
+
+app.get("/tunnel/k-node.sh", (c) => serveNodeScript(c, "k-node.sh"));
+app.get("/tunnel/k-node.ps1", (c) => serveNodeScript(c, "k-node.ps1"));
+
+app.get("/tunnel/poll", async (c) => {
+  const node = tunnelAuthNode(c);
+  if (!node) {
+    loggerBus.warn("http", "tunnel.unauthorized", `Unauthorized tunnel poll from host ${c.req.header("host") || "unknown"}`);
+    return c.json({ error: "Unauthorized node token" }, 401);
+  }
+  let hostname: string | null = null;
+  const hostHeader = c.req.header("x-k-host");
+  if (hostHeader) {
+    try {
+      hostname = Buffer.from(hostHeader, "base64").toString("utf8").slice(0, 120) || null;
+    } catch {
+      hostname = null;
+    }
+  }
+  const platform = c.req.header("x-k-platform")?.slice(0, 40) ?? null;
+  const metaChanged =
+    (hostname !== null && hostname !== node.hostname) ||
+    (platform !== null && platform !== node.platform);
+  if (nodeHub.consumeDbTouch(node.id) || metaChanged) {
+    nodeStore.touch(node.id, hostname, platform);
+  }
+  const cmd = await nodeHub.poll(node.id);
+  if (!cmd) return c.body(null, 204);
+  return new Response(cmd.body ?? null, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "Cache-Control": "no-store",
+      "X-K-Id": cmd.id,
+      "X-K-Op": cmd.op,
+      "X-K-Path": Buffer.from(cmd.path, "utf8").toString("base64"),
+      "X-K-Cwd": Buffer.from(cmd.cwd, "utf8").toString("base64"),
+    },
+  });
+});
+
+app.post("/tunnel/result", async (c) => {
+  const node = tunnelAuthNode(c);
+  if (!node) return c.json({ error: "Unauthorized node token" }, 401);
+  const commandId = c.req.header("x-k-id") ?? "";
+  const ok = (c.req.header("x-k-status") ?? "ok") === "ok";
+  const exitRaw = c.req.header("x-k-exit");
+  const mtimeRaw = c.req.header("x-k-mtime");
+  const raw = await c.req.arrayBuffer();
+  if (raw.byteLength > NODE_MAX_RESULT_BYTES) return c.json({ error: "Result too large" }, 413);
+  const accepted = nodeHub.complete(node.id, commandId, {
+    ok,
+    exitCode: exitRaw ? Number(exitRaw) : null,
+    mtimeMs: mtimeRaw ? Number(mtimeRaw) * 1000 : null,
+    body: Buffer.from(raw),
+  });
+  return c.json({ ok: true, accepted });
+});
+
 // Static fallback for production build (apps/web/dist)
 const webDistDir = path.resolve(__dirname, "../../web/dist");
 app.get("*", (c) => {
   if (!fs.existsSync(webDistDir)) {
     return c.text(
-      "Token Studio Server running. Start the Vite dev UI with `pnpm dev` or build `apps/web`.",
+      "K Studio Server running. Start the Vite dev UI with `pnpm dev` or build `apps/web`.",
       200,
     );
   }
@@ -1940,7 +2216,7 @@ server.listen(config.port, "127.0.0.1", () => {
   console.log(
     `[token-studio] Auth mode: ${config.authMode}${config.authMode === "cf-access" ? ` (cf-verify=${cfAccessVerifier.mode})` : ""} (allowed hosts: ${config.allowedHosts.join(", ")})`,
   );
-  loggerBus.info("system", "server.boot", `Token Studio Server listening on 127.0.0.1:${config.port}`, {
+  loggerBus.info("system", "server.boot", `K Studio Server listening on 127.0.0.1:${config.port}`, {
     data: { port: config.port, apiKeyConfigured: Boolean(config.tokenPlanApiKey) },
   });
 });

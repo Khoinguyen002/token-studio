@@ -368,7 +368,7 @@ export function SettingsModal({
     <ModalShell
       open={open}
       onClose={onClose}
-      ariaLabel="Token Studio Settings"
+      ariaLabel="K Studio Settings"
       panelClassName="w-full max-w-3xl h-[min(660px,94dvh)] sm:h-[min(660px,86vh)] bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
     >
       {/* Header + Tabs */}

@@ -79,7 +79,7 @@ export function assertSafeProjectPath(rawPath: string): string {
   }
   if (isInsideRoot(realConfigDir, realTarget) || isInsideRoot(realTarget, realConfigDir)) {
     throw new PathSecurityError(
-      "Refusing to access Token Studio config directory (protects local API keys and database).",
+      "Refusing to access K Studio config directory (protects local API keys and database).",
     );
   }
 
@@ -252,7 +252,7 @@ export async function browseDirectoriesInHome(requestedPath?: string): Promise<B
     throw new PathSecurityError("Directory browsing is restricted to inside your home folder.");
   }
   if (isInsideRoot(realConfigDir, realTarget)) {
-    throw new PathSecurityError("Refusing to browse Token Studio internal config directory.");
+    throw new PathSecurityError("Refusing to browse K Studio internal config directory.");
   }
 
   const stat = await fs.promises.stat(realTarget);

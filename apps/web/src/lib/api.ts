@@ -20,6 +20,10 @@ import type {
   ProjectRecord,
   PublicMcpServerConfig,
   QueuedMessage,
+  RemoteDirEntry,
+  RemoteNodeConnectInfo,
+  RemoteNodeExecResult,
+  RemoteNodeSummary,
   RevertSessionResult,
   ScheduledJobSummary,
   SessionContextStats,
@@ -472,7 +476,7 @@ export const api = {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `token-studio-${sessionId}.jsonl`;
+    a.download = `k-studio-${sessionId}.jsonl`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -572,5 +576,47 @@ export const api = {
       server: PublicMcpServerConfig;
     }>(`/api/extensions/mcp/${encodeURIComponent(name)}/test`, {
       method: "POST",
+    }),
+
+  // Remote nodes (tunnel)
+  listNodes: () => requestJson<{ nodes: RemoteNodeSummary[] }>("/api/nodes"),
+  createNode: (name: string) =>
+    requestJson<{ node: RemoteNodeSummary; connect: RemoteNodeConnectInfo }>("/api/nodes", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+  deleteNode: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/nodes/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  nodeConnect: (id: string) =>
+    requestJson<{ connect: RemoteNodeConnectInfo }>(`/api/nodes/${encodeURIComponent(id)}/connect`),
+  nodeList: (id: string, path: string) =>
+    requestJson<{ path: string; entries: RemoteDirEntry[] }>(
+      `/api/nodes/${encodeURIComponent(id)}/list`,
+      { method: "POST", body: JSON.stringify({ path }) },
+    ),
+  nodeRead: (id: string, path: string) =>
+    requestJson<FileReadResult>(`/api/nodes/${encodeURIComponent(id)}/read`, {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  nodeWrite: (id: string, path: string, content: string) =>
+    requestJson<{ ok: boolean; hash: string; size: number; mtimeMs: number }>(
+      `/api/nodes/${encodeURIComponent(id)}/write`,
+      { method: "POST", body: JSON.stringify({ path, content }) },
+    ),
+  nodeMkdir: (id: string, path: string) =>
+    requestJson<{ ok: boolean }>(`/api/nodes/${encodeURIComponent(id)}/mkdir`, {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  nodeDelete: (id: string, path: string) =>
+    requestJson<{ ok: boolean }>(`/api/nodes/${encodeURIComponent(id)}/delete`, {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  nodeExec: (id: string, command: string, cwd?: string) =>
+    requestJson<RemoteNodeExecResult>(`/api/nodes/${encodeURIComponent(id)}/exec`, {
+      method: "POST",
+      body: JSON.stringify({ command, cwd }),
     }),
 };

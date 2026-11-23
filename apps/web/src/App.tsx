@@ -10,6 +10,7 @@ import { AddProjectModal } from "./components/AddProjectModal";
 import { AuxiliaryDrawer, type DrawerTab } from "./components/AuxiliaryDrawer";
 import { ChatCanvas } from "./components/ChatCanvas";
 import { LogInspectorModal, type LogInspectorTarget } from "./components/LogInspectorModal";
+import { NodesModal } from "./components/NodesModal";
 import { TasksDrawer } from "./components/TasksDrawer";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
@@ -132,7 +133,7 @@ function StandaloneWorkspaceView({
         const label = s.projectName || s.title || "Workspace";
         setTitle(label);
         setWorkDir(s.workDir);
-        document.title = `${label} — Workspace · Token Studio`;
+        document.title = `${label} — Workspace · K Studio`;
       })
       .catch((err) => {
         if (cancelled) return;
@@ -151,7 +152,7 @@ function StandaloneWorkspaceView({
           href="/"
           className="px-3.5 py-1.5 rounded-xl bg-agy-surface border border-white/[0.09] hover:bg-agy-elevated text-xs text-zinc-200 transition-colors"
         >
-          Về Token Studio
+          Về K Studio
         </a>
       </div>
     );
@@ -230,6 +231,7 @@ function StudioApp() {
     sessionId: string;
   } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [nodesOpen, setNodesOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("global");
   const [settingsInitialProjectId, setSettingsInitialProjectId] = useState<string | null>(null);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
@@ -332,7 +334,7 @@ function StudioApp() {
     initClientToken();
     void refreshMeta().catch((err) => {
       showToast(
-        err instanceof Error ? err.message : "Failed to initialize Token Studio",
+        err instanceof Error ? err.message : "Failed to initialize K Studio",
         "error",
       );
     });
@@ -546,6 +548,7 @@ function StudioApp() {
           }
         }}
         onOpenAddProject={() => setAddProjectOpen(true)}
+        onOpenNodes={() => setNodesOpen(true)}
         onRemoveProject={async (projectId) => {
           try {
             await studio.removeProject(projectId, false);
@@ -828,6 +831,12 @@ function StudioApp() {
           await studio.createProjectChat(project.id, { model: defaultNewModel });
           showToast(`Đã thêm project "${project.name}".`, "success");
         }}
+      />
+
+      <NodesModal
+        open={nodesOpen}
+        onClose={() => setNodesOpen(false)}
+        onToast={showToast}
       />
 
       <SettingsModal

@@ -33,7 +33,7 @@ interface CodeWorkspaceProps {
   onChangeContent: (path: string, content: string) => void;
   onSaveTab: (path: string, force?: boolean) => Promise<void>;
   onReloadTab: (path: string) => Promise<void>;
-  onToggleDiff: (path: string) => Promise<void>;
+  onToggleDiff?: (path: string) => Promise<void>;
   onAttachContext?: (ctx: AttachedContext) => void;
 }
 
@@ -121,6 +121,9 @@ export function CodeWorkspace({
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         if (!activeTab) return;
+        // Multiple CodeWorkspace instances can be mounted (local drawer + remote
+        // nodes modal); only the focused editor should capture the save hotkey.
+        if (!editorRef.current?.hasTextFocus()) return;
         e.preventDefault();
         void onSaveTab(activeTab.path);
       }
@@ -212,6 +215,7 @@ export function CodeWorkspace({
                 <span className="hidden sm:inline">Attach</span>
               </Button>
             )}
+            {onToggleDiff && (
             <Button
               variant="bare"
               size="sm"
@@ -227,6 +231,7 @@ export function CodeWorkspace({
               <Columns2 className="w-4 h-4 sm:w-3 sm:h-3" />
               <span className="hidden sm:inline">Diff</span>
             </Button>
+            )}
             <Button
               variant="bare"
               size="sm"

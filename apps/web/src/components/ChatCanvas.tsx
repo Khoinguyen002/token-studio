@@ -3017,7 +3017,7 @@ export function ChatCanvas({
             <img src="/icon-dark.svg" alt="" aria-hidden="true" className="w-12 h-12 object-cover" />
           </div>
           <div className="space-y-2">
-            <h1 className="text-xl font-semibold tracking-tight text-zinc-100">Token Studio</h1>
+            <h1 className="text-xl font-semibold tracking-tight text-zinc-100">K Studio</h1>
             <p className="text-[13px] text-zinc-400 leading-relaxed">
               Không gian làm việc đa phiên song song cho Alibaba Cloud Token Plan — lịch sử bền vững trong SQLite, tách biệt workspace theo từng project.
             </p>
