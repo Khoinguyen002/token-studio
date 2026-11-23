@@ -1379,6 +1379,12 @@ export class AgentSessionManager {
 
       const nodeProjectPath =
         session.nodeId && project && project.nodeId === session.nodeId ? project.path : "";
+      const nodeRecord =
+        session.nodeId && this.taskServices?.sfClient
+          ? await this.taskServices.sfClient.getNode(session.nodeId).catch(() => null)
+          : null;
+      const resolvedNodeName = nodeRecord?.name ?? session.nodeId ?? undefined;
+      const resolvedNodePlatform = nodeRecord?.platform ?? nodeRecord?.os ?? null;
 
       taskMcp =
         params.adapterId === "codex" && this.taskServices?.mcpServer
@@ -1388,21 +1394,19 @@ export class AgentSessionManager {
               workDir,
               permissionMode: params.permissionMode,
               nodeId: session.nodeId,
+              nodeName: resolvedNodeName,
+              nodePlatform: resolvedNodePlatform,
               nodeProjectPath,
             })
           : undefined;
-
-      const nodeRecord =
-        session.nodeId && this.taskServices?.sfClient
-          ? await this.taskServices.sfClient.getNode(session.nodeId).catch(() => null)
-          : null;
 
       if (session.nodeId && params.adapterId === "codex" && this.taskServices?.nodeMcpServer) {
         nodeMcp = this.taskServices.nodeMcpServer.registerTurnToken({
           sessionId: session.id,
           turnId,
           nodeId: session.nodeId,
-          nodeName: nodeRecord?.name ?? session.nodeId,
+          nodeName: resolvedNodeName ?? session.nodeId,
+          nodePlatform: resolvedNodePlatform,
           projectPath: nodeProjectPath,
           permissionMode: params.permissionMode,
           abortSignal: rt.abortController.signal,

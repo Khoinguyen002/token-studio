@@ -24,6 +24,7 @@ interface NodeMcpTurnContext {
   turnId: string;
   nodeId: string;
   nodeName: string;
+  nodePlatform?: string | null;
   projectPath: string;
   permissionMode: PermissionMode;
   abortSignal?: AbortSignal;
@@ -107,13 +108,19 @@ export class NodeMcpServer {
     turnId: string;
     nodeId: string;
     nodeName: string;
+    nodePlatform?: string | null;
     projectPath?: string;
     permissionMode: PermissionMode;
     abortSignal?: AbortSignal;
   }): NodeMcpConfig {
     const projectPath = params.projectPath ?? "";
     const token = `node-mcp-${crypto.randomBytes(24).toString("hex")}`;
-    this.tokens.set(token, { token, ...params, projectPath });
+    this.tokens.set(token, {
+      token,
+      ...params,
+      nodePlatform: params.nodePlatform ?? null,
+      projectPath,
+    });
     return {
       url: `http://127.0.0.1:${this.portProvider()}/internal/node-mcp`,
       bearerToken: token,
@@ -149,8 +156,22 @@ export class NodeMcpServer {
     this.tokens.clear();
   }
 
-  private toolDefinitions(permissionMode: PermissionMode) {
-    const readOnly = permissionMode === "plan";
+  private toolDefinitions(ctx: NodeMcpTurnContext) {
+    const readOnly = ctx.permissionMode === "plan";
+    const platform = ctx.nodePlatform?.trim() || "";
+    const isWindows = /^win/i.test(platform);
+    const hasKnownPosix = Boolean(platform && !isWindows);
+    const targetLabel = `"${ctx.nodeName}"${platform ? ` (${platform})` : ""}`;
+    const execShellDesc = isWindows
+      ? "powershell.exe -NoProfile -NonInteractive -Command"
+      : hasKnownPosix
+        ? "bash"
+        : "bash on Linux/macOS, powershell.exe (-NoProfile -NonInteractive -Command) on Windows";
+    const execCmdDesc = isWindows
+      ? `PowerShell command text for ${targetLabel} (powershell.exe; use PowerShell syntax, not bash/POSIX)`
+      : hasKnownPosix
+        ? `Bash command text for ${targetLabel}`
+        : `Shell command text for ${targetLabel}`;
     const tools: Array<Record<string, unknown>> = [
       {
         name: "node_list",
@@ -305,12 +326,12 @@ export class NodeMcpServer {
       {
         name: "node_exec",
         description:
-          "Run a shell command ON THE REMOTE NODE (bash on Linux/macOS, powershell.exe on Windows). Returns combined output + exit code. Use for ALL shell work on the node (builds, git, tests...). Output capped at 1MB; server timeout 120s.",
+          `Run a shell command ON REMOTE NODE ${targetLabel} via ${execShellDesc}. Returns combined output + exit code. Use for quick shell work (<5s) on the node (use studio_tasks:run_background_command for longer jobs). Output capped at 1MB; server timeout 120s.`,
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
           properties: {
-            command: { type: "string", description: "Shell command text" },
+            command: { type: "string", description: execCmdDesc },
             cwd: {
               type: "string",
               description: "Relative working directory inside scope (default scope root)",
@@ -671,7 +692,7 @@ export class NodeMcpServer {
     }
     if (rpcMethod === "ping") return c.json(jsonRpcResult(id, {}));
     if (rpcMethod === "tools/list") {
-      return c.json(jsonRpcResult(id, { tools: this.toolDefinitions(ctx.permissionMode) }));
+      return c.json(jsonRpcResult(id, { tools: this.toolDefinitions(ctx) }));
     }
     if (rpcMethod === "tools/call") {
       const toolName = typeof body.params?.name === "string" ? body.params.name : "";

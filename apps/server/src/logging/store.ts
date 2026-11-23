@@ -793,6 +793,28 @@ export class LogStore {
     const inputPreview = JSON.stringify(safeInput ?? {}).slice(0, 500);
     const inputBlobHash = this.putBlob("tool_input", safeInput);
 
+    if (input.turnId) {
+      const clauses = ["tool_call_id = ?", "turn_id = ?"];
+      const args: string[] = [input.toolCallId, input.turnId];
+      if (input.sessionId) {
+        clauses.push("session_id = ?");
+        args.push(input.sessionId);
+      }
+      const existing = this.db
+        .prepare(
+          `SELECT id FROM tool_executions WHERE ${clauses.join(" AND ")} ORDER BY started_at DESC LIMIT 1`,
+        )
+        .get(...args) as { id?: string } | undefined;
+      if (existing?.id) {
+        this.db
+          .prepare(
+            `UPDATE tool_executions SET input_preview = ?, input_blob_hash = ? WHERE id = ?`,
+          )
+          .run(inputPreview, inputBlobHash, existing.id);
+        return;
+      }
+    }
+
     this.db
       .prepare(
         `INSERT INTO tool_executions (

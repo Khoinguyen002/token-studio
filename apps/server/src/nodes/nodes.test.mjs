@@ -941,7 +941,6 @@ test("LogStore.recordToolResult scopes reused toolCallId (item_0) by turnId with
       preferFullOverride: true,
     });
 
-    // Fallback without turnId must only touch the latest matching row
     store.recordToolCall({
       sessionId: "sess-1",
       turnId: "turn-3",
@@ -949,6 +948,15 @@ test("LogStore.recordToolResult scopes reused toolCallId (item_0) by turnId with
       toolName: "studio_node:node_exec",
       input: { command: "echo three" },
       startedAt: 60_000,
+    });
+    // Repeated recordToolCall for the same (turnId, toolCallId) updates input without inserting a duplicate row
+    store.recordToolCall({
+      sessionId: "sess-1",
+      turnId: "turn-3",
+      toolCallId: "item_0",
+      toolName: "studio_node:node_exec",
+      input: { command: "echo three updated" },
+      startedAt: 60_050,
     });
     store.recordToolResult({
       toolCallId: "item_0",
@@ -962,7 +970,7 @@ test("LogStore.recordToolResult scopes reused toolCallId (item_0) by turnId with
     const ro = new DatabaseSync(store.dbPath, { readOnly: true });
     const rows = ro
       .prepare(
-        "SELECT turn_id, duration_ms, output_preview FROM tool_executions WHERE session_id = ? ORDER BY started_at ASC",
+        "SELECT turn_id, duration_ms, input_preview, output_preview FROM tool_executions WHERE session_id = ? ORDER BY started_at ASC",
       )
       .all("sess-1");
     ro.close();
@@ -980,9 +988,92 @@ test("LogStore.recordToolResult scopes reused toolCallId (item_0) by turnId with
         { turn_id: "turn-3", duration_ms: 100, output_preview: "turn3-latest" },
       ],
     );
+    assert.match(rows[2].input_preview, /echo three updated/);
   } finally {
     await store.close();
     fs.rmSync(logsDir, { recursive: true, force: true });
+  }
+});
+
+test("TaskMcpServer & NodeMcpServer tools/list advertise exact node OS & shell", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ts-mcp-schema-"));
+  const db = openStudioDatabase(path.join(tmp, "studio.db"));
+  const repo = new StudioRepository(db);
+  const sf = new SfClient({ url: "http://127.0.0.1:9", token: "dummy" });
+  const tm = new BackgroundTaskManager({ repo, tasksRoot: path.join(tmp, "tasks"), sfClient: sf });
+  const sm = new ScheduleManager({ repo });
+  const taskMcp = new TaskMcpServer({ portProvider: () => 4310, taskManager: tm, scheduleManager: sm });
+  const nodeMcp = new NodeMcpServer({ portProvider: () => 4310, sf });
+  const app = new Hono();
+  app.all("/internal/mcp", (c) => taskMcp.handleRequest(c));
+  app.all("/internal/node-mcp", (c) => nodeMcp.handleRequest(c));
+  const srv = http.createServer(getRequestListener(app.fetch));
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const port = srv.address().port;
+
+  try {
+    const fetchTools = async (pathname, bearer) => {
+      const res = await fetch(`http://127.0.0.1:${port}${pathname}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      return data.result.tools;
+    };
+
+    const winTask = taskMcp.registerTurnToken({
+      sessionId: "s-win",
+      turnId: "t-win",
+      workDir: tmp,
+      permissionMode: "acceptEdits",
+      nodeId: "desktop-1",
+      nodeName: "DESKTOP-WIN",
+      nodePlatform: "windows/amd64",
+      nodeProjectPath: "apps/demo",
+    });
+    const winTaskTools = await fetchTools("/internal/mcp", winTask.bearerToken);
+    const winRun = winTaskTools.find((t) => t.name === "run_background_command");
+    assert.match(winRun.description, /DESKTOP-WIN.*windows\/amd64/);
+    assert.match(winRun.description, /powershell\.exe/);
+    assert.match(winRun.inputSchema.properties.command.description, /PowerShell command.*DESKTOP-WIN/);
+    assert.match(winRun.inputSchema.properties.cwd.description, /apps\/demo/);
+
+    const winNode = nodeMcp.registerTurnToken({
+      sessionId: "s-win",
+      turnId: "t-win",
+      nodeId: "desktop-1",
+      nodeName: "DESKTOP-WIN",
+      nodePlatform: "windows/amd64",
+      permissionMode: "acceptEdits",
+    });
+    const winNodeTools = await fetchTools("/internal/node-mcp", winNode.bearerToken);
+    const winExec = winNodeTools.find((t) => t.name === "node_exec");
+    assert.match(winExec.description, /DESKTOP-WIN.*powershell\.exe/);
+
+    const linuxTask = taskMcp.registerTurnToken({
+      sessionId: "s-lin",
+      turnId: "t-lin",
+      workDir: tmp,
+      permissionMode: "acceptEdits",
+      nodeId: "vps-1",
+      nodeName: "VPS-Ubuntu",
+      nodePlatform: "linux/amd64",
+    });
+    const linuxTaskTools = await fetchTools("/internal/mcp", linuxTask.bearerToken);
+    const linuxRun = linuxTaskTools.find((t) => t.name === "run_background_command");
+    assert.match(linuxRun.description, /VPS-Ubuntu.*linux\/amd64.*via bash/);
+    assert.match(linuxRun.inputSchema.properties.command.description, /Bash command.*VPS-Ubuntu/);
+  } finally {
+    taskMcp.disposeAll();
+    nodeMcp.disposeAll();
+    sm.shutdownAll();
+    await tm.shutdownAll(500);
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(() => resolve()));
+    closeStudioDatabase(db);
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 

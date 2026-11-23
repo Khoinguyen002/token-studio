@@ -20,6 +20,8 @@ export interface TaskMcpTurnContext {
   workDir: string;
   permissionMode: PermissionMode;
   nodeId?: string;
+  nodeName?: string;
+  nodePlatform?: string | null;
   nodeProjectPath?: string;
   graceTimer?: NodeJS.Timeout;
 }
@@ -124,6 +126,8 @@ export class TaskMcpServer {
     workDir: string;
     permissionMode: PermissionMode;
     nodeId?: string | null;
+    nodeName?: string;
+    nodePlatform?: string | null;
     nodeProjectPath?: string;
   }): TaskMcpConfig {
     const token = `ts-mcp-${crypto.randomBytes(24).toString("hex")}`;
@@ -134,6 +138,8 @@ export class TaskMcpServer {
       workDir: params.workDir,
       permissionMode: params.permissionMode,
       nodeId: params.nodeId ?? undefined,
+      nodeName: params.nodeName,
+      nodePlatform: params.nodePlatform ?? null,
       nodeProjectPath: params.nodeProjectPath,
     });
     return {
@@ -171,7 +177,8 @@ export class TaskMcpServer {
     this.tokens.clear();
   }
 
-  private getToolDefinitions(permissionMode: PermissionMode) {
+  private getToolDefinitions(ctx: TaskMcpTurnContext) {
+    const { permissionMode } = ctx;
     const manageTool = {
       name: "manage_task",
       description:
@@ -198,10 +205,43 @@ export class TaskMcpServer {
       return [manageTool];
     }
 
+    let runDescription =
+      "Run a shell command in the background with optional PTY and automatic turn wakeup on exit or output pattern match. If it finishes within waitMsBeforeAsync, returns synchronously; otherwise moves to background and notifies this session automatically later.";
+    let commandDescription = "Shell command executed via /bin/bash -lc";
+    let cwdDescription = "Working directory (defaults to session workspace)";
+
+    if (ctx.nodeId) {
+      const platform = ctx.nodePlatform?.trim() || "";
+      const isWindows = /^win/i.test(platform);
+      const isKnownPosix = Boolean(platform && !isWindows);
+      const targetLabel = ctx.nodeName
+        ? `"${ctx.nodeName}"${platform ? ` (${platform})` : ""}`
+        : ctx.nodeId;
+      const scopeLabel = ctx.nodeProjectPath
+        ? `project "${ctx.nodeProjectPath}" on ${targetLabel}`
+        : `node root of ${targetLabel}`;
+      const shellDesc = isWindows
+        ? "powershell.exe -NoProfile -NonInteractive -Command"
+        : isKnownPosix
+          ? "bash"
+          : "bash on Linux/macOS or powershell.exe (-NoProfile -NonInteractive -Command) on Windows";
+
+      runDescription =
+        `Run a shell command in the background ON REMOTE NODE ${targetLabel} via ${shellDesc} ` +
+        `(NOT the hub server's local shell) with automatic turn wakeup on exit or output pattern match. ` +
+        `Default cwd is ${scopeLabel}. If it finishes within waitMsBeforeAsync, returns synchronously; ` +
+        `otherwise moves to background and notifies this session automatically later.`;
+      commandDescription = isWindows
+        ? `PowerShell command executed on remote node ${targetLabel} via powershell.exe -NoProfile -NonInteractive -Command (use PowerShell syntax such as Get-Date, Start-Sleep, $env:VAR; do NOT use bash/POSIX syntax)`
+        : isKnownPosix
+          ? `Bash command executed on remote node ${targetLabel} via bash`
+          : `Shell command executed on remote node ${targetLabel} (bash on Linux/macOS, powershell.exe on Windows)`;
+      cwdDescription = `Working directory relative to ${scopeLabel} (defaults to scope root)`;
+    }
+
     const runTool = {
       name: "run_background_command",
-      description:
-        "Run a shell command in the background with optional PTY and automatic turn wakeup on exit or output pattern match. If it finishes within waitMsBeforeAsync, returns synchronously; otherwise moves to background and notifies this session automatically later.",
+      description: runDescription,
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -210,16 +250,9 @@ export class TaskMcpServer {
       inputSchema: {
         type: "object",
         properties: {
-          command: {
-            type: "string",
-            description:
-              "Shell command executed on the workspace machine (bash on Linux/macOS, powershell.exe on Windows)",
-          },
+          command: { type: "string", description: commandDescription },
           summary: { type: "string", description: "Short 2-6 word label shown in UI" },
-          cwd: {
-            type: "string",
-            description: "Working directory relative to the project/node workspace (defaults to session workspace)",
-          },
+          cwd: { type: "string", description: cwdDescription },
           tty: {
             type: "boolean",
             description:
@@ -473,7 +506,7 @@ export class TaskMcpServer {
     if (rpcMethod === "tools/list") {
       return c.json(
         jsonRpcResult(id, {
-          tools: this.getToolDefinitions(ctx.permissionMode),
+          tools: this.getToolDefinitions(ctx),
         }),
       );
     }
