@@ -36,6 +36,7 @@ export interface PendingUploadFile {
 
 const MAX_UPLOAD_FILES = 8;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const ACTIVITY_SORT_THROTTLE_MS = 5_000;
 
 interface PendingDeltaChunk {
   kind: "thinking" | "text";
@@ -225,6 +226,16 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
   // text...). Drives the sidebar's running-first sort while a turn is still in flight.
   const [activityMap, setActivityMap] = useState<Record<string, number>>({});
   const activityRef = useRef<Record<string, number>>({});
+  const lastActivityFlushRef = useRef(0);
+  const activityFlushTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (activityFlushTimerRef.current !== null) {
+        window.clearTimeout(activityFlushTimerRef.current);
+        activityFlushTimerRef.current = null;
+      }
+    };
+  }, []);
   const [concurrency, setConcurrency] = useState({ active: 0, queued: 0, max: 2 });
   const [wsConnected, setWsConnected] = useState(false);
 
@@ -723,14 +734,29 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
 
         const sid = event.sessionId;
 
-        // Sidebar live-sort: bump activity for EVERY turn event (deltas, tool calls,
-        // status...), including background sessions. Throttled to 1s per session so
-        // token-rate deltas don't re-render the sidebar on every frame.
+        // Sidebar live-sort: record latest turn activity per session in a ref,
+        // and flush to React state globally at most once every 5s so parallel
+        // streaming sessions don't ping-pong their row positions every second.
+        // Flush immediately on turn_start / turn_done lifecycle boundaries.
         {
           const now = Date.now();
-          if (now - (activityRef.current[sid] ?? 0) >= 1000) {
-            activityRef.current = { ...activityRef.current, [sid]: now };
-            setActivityMap(activityRef.current);
+          const isLifecycle = event.type === "turn_start" || event.type === "turn_done";
+          activityRef.current[sid] = now;
+          const elapsed = now - lastActivityFlushRef.current;
+          if (isLifecycle || elapsed >= ACTIVITY_SORT_THROTTLE_MS) {
+            if (activityFlushTimerRef.current !== null) {
+              window.clearTimeout(activityFlushTimerRef.current);
+              activityFlushTimerRef.current = null;
+            }
+            lastActivityFlushRef.current = now;
+            setActivityMap({ ...activityRef.current });
+          } else if (activityFlushTimerRef.current === null) {
+            const delay = ACTIVITY_SORT_THROTTLE_MS - elapsed;
+            activityFlushTimerRef.current = window.setTimeout(() => {
+              activityFlushTimerRef.current = null;
+              lastActivityFlushRef.current = Date.now();
+              setActivityMap({ ...activityRef.current });
+            }, delay);
           }
         }
 
