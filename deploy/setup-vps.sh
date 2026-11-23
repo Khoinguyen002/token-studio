@@ -301,6 +301,29 @@ server {
     # Allow pasted screenshots & file uploads up to 25 MB
     client_max_body_size 25m;
 
+    # Block internal loopback-only bridges at the reverse-proxy layer
+    location ^~ /internal/ {
+        return 404;
+    }
+    location ^~ /llm-proxy/ {
+        return 404;
+    }
+
+    # Multiplexed remote-node tunnel WebSocket
+    location = /tunnel/ws {
+        proxy_pass http://127.0.0.1:${STUDIO_PORT};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$connection_upgrade;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+    }
+
     # WebSocket endpoints (/ws/agent, /ws/workspace, /ws/terminal, /ws/logs)
     location /ws/ {
         proxy_pass http://127.0.0.1:${STUDIO_PORT};

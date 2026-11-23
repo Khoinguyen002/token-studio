@@ -1,8 +1,9 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 12;
+const CURRENT_SCHEMA_VERSION = 13;
 
 function ensureSessionCompactionColumns(db: DatabaseSync): void {
   const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
@@ -174,6 +175,43 @@ function ensureRemoteNodesTable(db: DatabaseSync): void {
       created_at INTEGER NOT NULL,
       last_seen_at INTEGER
     );
+  `);
+}
+
+function migrateNodeTokensToSha256(db: DatabaseSync): void {
+  const rows = db
+    .prepare("SELECT id, token FROM remote_nodes WHERE token NOT LIKE 'sha256:%'")
+    .all() as unknown as Array<{ id: string; token: string }>;
+  const updateStmt = db.prepare("UPDATE remote_nodes SET token = ? WHERE id = ?");
+  for (const row of rows) {
+    const hashed = `sha256:${crypto.createHash("sha256").update(row.token).digest("hex")}`;
+    updateStmt.run(hashed, row.id);
+  }
+  db.exec(`
+    UPDATE remote_nodes
+    SET connect_token = NULL, connect_token_expires_at = NULL
+    WHERE connect_token IS NOT NULL AND connect_token NOT LIKE 'sha256:%';
+    CREATE INDEX IF NOT EXISTS idx_remote_nodes_connect_token
+      ON remote_nodes(connect_token) WHERE connect_token IS NOT NULL;
+  `);
+}
+
+function repairLocalProjectScratchWorkDirs(db: DatabaseSync): void {
+  db.exec(`
+    UPDATE sessions
+    SET work_dir = (SELECT path FROM projects WHERE projects.id = sessions.project_id),
+        is_scratch = 0
+    WHERE kind = 'project'
+      AND project_id IS NOT NULL
+      AND node_id IS NULL
+      AND is_scratch = 1
+      AND EXISTS (
+        SELECT 1 FROM projects p
+        WHERE p.id = sessions.project_id
+          AND p.node_id IS NULL
+          AND p.path IS NOT NULL
+          AND p.path != ''
+      );
   `);
 }
 
@@ -354,6 +392,11 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         rebuildProjectsTableWithNodeId(db);
       }
 
+      if (currentVersion < 13) {
+        migrateNodeTokensToSha256(db);
+        repairLocalProjectScratchWorkDirs(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -375,7 +418,9 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureRemoteNodesTable(db);
   ensureSessionNodeColumn(db);
   ensureNodeConnectTokenColumns(db);
+  migrateNodeTokensToSha256(db);
   ensureProjectNodeIdColumn(db);
+  repairLocalProjectScratchWorkDirs(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;
   if (!new Set(projCols.map((c) => String(c.name ?? ""))).has("append_to_global")) {

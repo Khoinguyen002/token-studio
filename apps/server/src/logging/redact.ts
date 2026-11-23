@@ -3,6 +3,7 @@ const SENSITIVE_KEYS = new Set([
   "proxy-authorization",
   "x-api-key",
   "x-studio-token",
+  "x-k-token",
   "cookie",
   "set-cookie",
   "tokenplanapikey",
@@ -25,6 +26,14 @@ const SECRET_PATTERNS: Array<{ regex: RegExp; replace: (m: string) => string }> 
   {
     regex: /(?<![A-Za-z0-9_-])(sk-sp-[A-Za-z0-9_-]{8,})/g,
     replace: (m) => `sk-sp-…${m.slice(-4)}`,
+  },
+  {
+    regex: /(?<![A-Za-z0-9_-])(knode_[A-Za-z0-9_-]{16,})/g,
+    replace: (m) => `knode_…${m.slice(-4)}`,
+  },
+  {
+    regex: /(?<![A-Za-z0-9_-])(knc_[A-Za-z0-9_-]{16,})/g,
+    replace: (m) => `knc_…${m.slice(-4)}`,
   },
   {
     regex: /(?<![A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{16,})/g,

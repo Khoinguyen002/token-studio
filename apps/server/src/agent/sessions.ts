@@ -33,6 +33,7 @@ import { resolveTurnExtensions } from "../extensions/manager.js";
 import type { LoggerBus } from "../logging/bus.js";
 import type { LlmProxyLiveEvent, LlmProxyManager } from "../logging/llm-proxy.js";
 import type { LogStore } from "../logging/store.js";
+import { resolveNodeScopedPath } from "../nodes/hub.js";
 import {
   ensureScratchDir,
   ensureSessionArchiveDir,
@@ -71,14 +72,23 @@ const BACKGROUND_TASKS_PROMPT_BLOCK = [
   "- Use `studio_tasks:manage_task` to list tasks/schedules, read incremental logs (`fromOffset`), send stdin/Ctrl-C (`\x03`), or kill/cancel.",
 ].join("\n");
 
-function nodeWorkPromptBlock(nodeName: string): string {
+function nodeWorkPromptBlock(
+  nodeName: string,
+  projectPath: string,
+  platform?: string | null,
+): string {
+  const scopeDesc = projectPath
+    ? `project directory "${projectPath}" on the node (paths passed to node_* tools and default node_exec cwd are relative to that project directory)`
+    : `the node root (paths passed to node_* tools are relative to the node root)`;
   return [
     `[REMOTE NODE WORKSPACE (studio_node MCP)]`,
-    `This session works on the user's remote machine "${nodeName}" (connected via tunnel).`,
-    `You have MCP tools: node_list, node_read, node_write, node_mkdir, node_delete, node_exec.`,
-    `- ALL file browsing/reading/editing and ALL shell commands for the user's real work MUST go through these node_* tools. Paths are relative to the node root.`,
+    `This session works on the user's remote machine "${nodeName}"${platform ? ` (${platform})` : ""} (connected via tunnel).`,
+    `You have MCP tools: node_list, node_tree, node_glob, node_grep, node_read, node_edit, node_write, node_mkdir, node_delete, node_exec.`,
+    `- Working scope: ${scopeDesc}.`,
+    `- Use node_tree / node_glob / node_grep to explore and search code quickly, node_read (supports startLine/endLine and returns hash) to read files, and node_edit (with expectedHash) for targeted edits.`,
+    `- ALL file browsing/reading/editing and ALL shell commands for the user's real work MUST go through these node_* tools.`,
     `- Your local workspace is an empty scratch dir on the server: native file/shell tools only affect that scratch, NOT the user's machine. Never use native tools for the user's project files.`,
-    `- node_exec runs bash on Linux/macOS nodes and cmd.exe on Windows nodes; pick command syntax accordingly (check node_list/platform hints or ask).`,
+    `- node_exec runs bash on Linux/macOS nodes and cmd.exe on Windows nodes; pick command syntax accordingly.`,
     `- If a node tool reports the node is offline, stop and tell the user to run the connect command on that machine.`,
   ].join("\n");
 }
@@ -843,6 +853,17 @@ export class AgentSessionManager {
       return;
     }
 
+    if (session.nodeId && params.adapterId !== "codex") {
+      this.broadcast({
+        type: "error",
+        sessionId: params.sessionId,
+        turnId: "unsupported-adapter",
+        code: "NODE_ADAPTER_UNSUPPORTED",
+        message: `Remote node workspaces currently require the Codex adapter (selected: ${params.adapterId}). Switch adapter to Codex to work on this node.`,
+      });
+      return;
+    }
+
     // Ensure working directory exists (auto-create scratch dir if needed; reject deleted project folder)
     // Node sessions: the agent's native tools run in a server-side scratch dir;
     // real work happens on the node through the studio_node MCP tools.
@@ -1337,7 +1358,7 @@ export class AgentSessionManager {
           : [globalSystemPrompt, projectSystemPrompt].filter(Boolean).join("\n\n");
 
       taskMcp =
-        params.adapterId === "codex" && this.taskServices?.mcpServer
+        !session.nodeId && params.adapterId === "codex" && this.taskServices?.mcpServer
           ? this.taskServices.mcpServer.registerTurnToken({
               sessionId: session.id,
               turnId,
@@ -1346,15 +1367,23 @@ export class AgentSessionManager {
             })
           : undefined;
 
+      const nodeProjectPath =
+        session.nodeId && project && project.nodeId === session.nodeId ? project.path : "";
+      const nodeRecord =
+        session.nodeId && this.taskServices?.nodeStore
+          ? this.taskServices.nodeStore.getById(session.nodeId)
+          : null;
+
       if (session.nodeId && params.adapterId === "codex" && this.taskServices?.nodeMcpServer) {
-        const nodeRecord = this.taskServices.nodeStore?.getById(session.nodeId);
         if (nodeRecord) {
           nodeMcp = this.taskServices.nodeMcpServer.registerTurnToken({
             sessionId: session.id,
             turnId,
             nodeId: session.nodeId,
             nodeName: nodeRecord.name,
+            projectPath: nodeProjectPath,
             permissionMode: params.permissionMode,
+            abortSignal: rt.abortController.signal,
           });
         }
       }
@@ -1368,7 +1397,7 @@ export class AgentSessionManager {
       const effectiveSystemPrompt = [
         baseSystemPrompt,
         taskMcp ? BACKGROUND_TASKS_PROMPT_BLOCK : "",
-        nodeMcp ? nodeWorkPromptBlock(nodeMcp.nodeName) : "",
+        nodeMcp ? nodeWorkPromptBlock(nodeMcp.nodeName, nodeProjectPath, nodeRecord?.platform) : "",
         resolvedExt.extensionsPromptAddition.trim(),
       ]
         .filter(Boolean)
@@ -1426,23 +1455,28 @@ export class AgentSessionManager {
       if (nodeMcp && turnAttachedContext && turnAttachedContext.length > 0 && this.taskServices?.nodeHub && this.taskServices?.nodeStore) {
         const hub = this.taskServices.nodeHub;
         const store = this.taskServices.nodeStore;
-        const nodeRecord = store.getById(session.nodeId!);
+        const attachedNode = store.getById(session.nodeId!);
         turnAttachedContext = await Promise.all(
           turnAttachedContext.map(async (ctx) => {
-            if (ctx.kind === "upload" || !nodeRecord) return ctx;
+            if (ctx.kind === "upload" || !attachedNode) return ctx;
+            const scoped = resolveNodeScopedPath(nodeProjectPath, ctx.path, false);
+            if (!scoped.ok) {
+              return { ...ctx, selection: `(node path rejected: ${scoped.error})` };
+            }
             try {
               const res = await hub.enqueue(
-                nodeRecord.id,
-                nodeRecord.lastSeenAt,
-                { op: "read", path: ctx.path, cwd: "", body: null },
+                attachedNode.id,
+                attachedNode.lastSeenAt,
+                { op: "read", path: scoped.nodePath, cwd: "", body: null },
                 15_000,
+                rt.abortController.signal,
               );
               let content = res.ok ? res.body.toString("utf8") : `(node read failed: ${res.body.toString("utf8")})`;
               if (res.ok && ctx.startLine && ctx.endLine) {
                 content = content.split("\n").slice(ctx.startLine - 1, ctx.endLine).join("\n");
               }
               if (content.length > 200_000) content = content.slice(0, 200_000) + "\n…(truncated)";
-              return { ...ctx, path: `node:${nodeRecord.name}/${ctx.path}`, selection: content };
+              return { ...ctx, path: `node:${attachedNode.name}/${scoped.nodePath}`, selection: content };
             } catch (err) {
               return { ...ctx, selection: `(node file unavailable: ${err instanceof Error ? err.message : String(err)})` };
             }

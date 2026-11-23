@@ -72,8 +72,8 @@ function buildMcpTomlBlocks(mcpServers?: McpServerRuntimeConfig[]): string[] {
   if (!mcpServers || mcpServers.length === 0) return [];
   const lines: string[] = [];
   for (const srv of mcpServers) {
-    // Reserve studio_tasks for the built-in background task MCP bridge
-    if (srv.name === "studio_tasks") continue;
+    // Reserve built-in MCP bridges so user extensions cannot shadow them
+    if (srv.name === "studio_tasks" || srv.name === "studio_node") continue;
     const key = tomlKey(srv.name);
     lines.push(`[mcp_servers.${key}]`);
     // Default disabled in shared config.toml; each turn selectively activates via -c mcp_servers.<name>.enabled=true
@@ -263,7 +263,11 @@ export class CodexAdapter implements AgentEngine {
     const promptText = formatPromptWithContext(input.prompt, input.attachedContext, {
       nativeImages: imageAttachments.length > 0,
     });
-    const { sandbox, bypass } = mapSandboxMode(input.permissionMode);
+    // Node sessions work on the remote machine via studio_node MCP; keep the
+    // VPS-side Codex process read-only so native tools never write/bypass on VPS.
+    const { sandbox, bypass } = input.nodeMcp
+      ? { sandbox: "read-only" as const, bypass: false }
+      : mapSandboxMode(input.permissionMode);
 
     const baseUrl = input.proxyConfig
       ? input.proxyConfig.openaiBaseUrl
@@ -277,7 +281,7 @@ export class CodexAdapter implements AgentEngine {
     args.push("-c", `approval_policy="never"`);
     if (input.mcpServers && input.mcpServers.length > 0) {
       for (const srv of input.mcpServers) {
-        if (srv.enabledForTurn && srv.name !== "studio_tasks") {
+        if (srv.enabledForTurn && srv.name !== "studio_tasks" && srv.name !== "studio_node") {
           args.push("-c", `mcp_servers.${tomlKey(srv.name)}.enabled=true`);
         }
       }
@@ -295,7 +299,7 @@ export class CodexAdapter implements AgentEngine {
       const nodeEnvVar = input.nodeMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
       args.push(
         "-c",
-        `mcp_servers.node={url="${escapedNodeMcpUrl}",bearer_token_env_var="${nodeEnvVar}",tools={node_list={approval_mode="approve"},node_read={approval_mode="approve"},node_write={approval_mode="approve"},node_mkdir={approval_mode="approve"},node_delete={approval_mode="approve"},node_exec={approval_mode="approve"}}}`,
+        `mcp_servers.studio_node={url="${escapedNodeMcpUrl}",bearer_token_env_var="${nodeEnvVar}",tools={node_list={approval_mode="approve"},node_tree={approval_mode="approve"},node_glob={approval_mode="approve"},node_grep={approval_mode="approve"},node_read={approval_mode="approve"},node_edit={approval_mode="approve"},node_write={approval_mode="approve"},node_mkdir={approval_mode="approve"},node_delete={approval_mode="approve"},node_exec={approval_mode="approve"}}}`,
       );
     }
     if (input.systemPrompt && input.systemPrompt.trim().length > 0) {

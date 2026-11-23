@@ -437,6 +437,13 @@ export class StudioRepository {
     return rows.map((r) => String(r.id));
   }
 
+  listNodeSessionIds(nodeId: string): string[] {
+    const rows = this.db
+      .prepare(`SELECT id FROM sessions WHERE node_id = ?`)
+      .all(nodeId) as unknown as Array<{ id: string }>;
+    return rows.map((r) => String(r.id));
+  }
+
   deleteProject(id: string, options: { deleteSessions?: boolean } = {}): boolean {
     return withTransaction(this.db, () => {
       const existing = this.db

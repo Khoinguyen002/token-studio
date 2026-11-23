@@ -588,6 +588,10 @@ export const api = {
     }),
   deleteNode: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/nodes/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  revokeNodeToken: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/nodes/${encodeURIComponent(id)}/revoke`, {
+      method: "POST",
+    }),
   // One-time connect token (5 min TTL) — issued only when the user copies the
   // connect command. Each call revokes the previous unused token.
   issueNodeConnectToken: (id: string) =>

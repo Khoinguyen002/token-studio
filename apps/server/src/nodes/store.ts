@@ -5,19 +5,18 @@ import type { RemoteNodeSummary } from "@studio/protocol";
 export interface RemoteNodeRecord {
   id: string;
   name: string;
-  /** Long-lived node credential. Never exposed via the web API. */
-  token: string;
-  /** One-time bootstrap token (5 min TTL), issued only when the user copies
-   *  the connect command. Consumed on the first successful tunnel poll. */
-  connectToken: string | null;
-  connectTokenExpiresAt: number | null;
   hostname: string | null;
   platform: string | null;
   createdAt: number;
   lastSeenAt: number | null;
+  connectTokenExpiresAt: number | null;
 }
 
 export const NODE_CONNECT_TOKEN_TTL_MS = 5 * 60_000;
+
+export function hashNodeToken(raw: string): string {
+  return `sha256:${crypto.createHash("sha256").update(raw).digest("hex")}`;
+}
 
 interface NodeRow {
   id: string;
@@ -35,45 +34,41 @@ function toRecord(row: NodeRow): RemoteNodeRecord {
   return {
     id: row.id,
     name: row.name,
-    token: row.token,
-    connectToken: row.connect_token ?? null,
-    connectTokenExpiresAt: row.connect_token_expires_at ?? null,
     hostname: row.hostname,
     platform: row.platform,
     createdAt: row.created_at,
     lastSeenAt: row.last_seen_at,
+    connectTokenExpiresAt: row.connect_token_expires_at ?? null,
   };
 }
 
 /**
- * Persistent registry of remote nodes. The long-lived node credential is
- * stored server-side (same trust boundary as config.json / session prompts in
- * this DB) and never leaves the server via the web API. The UI only ever sees
- * short-lived one-time connect tokens, issued on demand when the user copies
- * the connect command.
+ * Persistent registry of remote nodes. Both long-lived node credentials
+ * (`knode_...`) and one-time connect tokens (`knc_...`) are stored as SHA-256
+ * hashes only (`sha256:...`). Plaintext tokens are returned once at creation /
+ * bootstrap and never leave the server afterwards.
  */
 export class NodeStore {
   constructor(private readonly db: DatabaseSync) {}
 
   create(name: string): RemoteNodeRecord {
     const id = crypto.randomUUID();
-    const token = `knode_${crypto.randomBytes(24).toString("hex")}`;
+    // Unmatchable random placeholder hash until the user runs bootstrap.
+    const placeholderHash = `sha256:${crypto.randomBytes(32).toString("hex")}`;
     const now = Date.now();
     this.db
       .prepare(
         "INSERT INTO remote_nodes (id, name, token, created_at) VALUES (?, ?, ?, ?)",
       )
-      .run(id, name, token, now);
+      .run(id, name, placeholderHash, now);
     return {
       id,
       name,
-      token,
-      connectToken: null,
-      connectTokenExpiresAt: null,
       hostname: null,
       platform: null,
       createdAt: now,
       lastSeenAt: null,
+      connectTokenExpiresAt: null,
     };
   }
 
@@ -81,36 +76,65 @@ export class NodeStore {
   issueConnectToken(id: string): { token: string; expiresAt: number } | null {
     const node = this.getById(id);
     if (!node) return null;
-    const token = `knode_${crypto.randomBytes(24).toString("hex")}`;
+    const token = `knc_${crypto.randomBytes(24).toString("hex")}`;
+    const tokenHash = hashNodeToken(token);
     const expiresAt = Date.now() + NODE_CONNECT_TOKEN_TTL_MS;
     this.db
       .prepare(
         "UPDATE remote_nodes SET connect_token = ?, connect_token_expires_at = ? WHERE id = ?",
       )
-      .run(token, expiresAt, id);
+      .run(tokenHash, expiresAt, id);
     return { token, expiresAt };
   }
 
   /**
-   * Validate + atomically consume a one-time connect token. Returns the node
-   * (with its long-lived credential) exactly once; expired or already-consumed
-   * tokens return null.
+   * Validate + atomically consume a one-time connect token and rotate the
+   * node's long-lived credential to a brand-new `knode_...` token.
    */
-  consumeConnectToken(token: string): RemoteNodeRecord | null {
-    if (!token || token.length > 200) return null;
+  consumeConnectToken(
+    rawToken: string,
+  ): { node: RemoteNodeRecord; token: string } | null {
+    if (!rawToken || rawToken.length > 200) return null;
+    const connectHash = hashNodeToken(rawToken);
     const row = this.db
       .prepare("SELECT * FROM remote_nodes WHERE connect_token = ?")
-      .get(token) as unknown as NodeRow | undefined;
+      .get(connectHash) as unknown as NodeRow | undefined;
     if (!row) return null;
+    const now = Date.now();
     const expiresAt = row.connect_token_expires_at ?? 0;
-    if (expiresAt <= Date.now()) return null;
+    if (expiresAt <= now) return null;
+
+    const newToken = `knode_${crypto.randomBytes(24).toString("hex")}`;
+    const newTokenHash = hashNodeToken(newToken);
     const info = this.db
       .prepare(
-        "UPDATE remote_nodes SET connect_token = NULL, connect_token_expires_at = NULL WHERE id = ? AND connect_token = ?",
+        `UPDATE remote_nodes
+         SET token = ?, connect_token = NULL, connect_token_expires_at = NULL
+         WHERE id = ? AND connect_token = ? AND connect_token_expires_at > ?`,
       )
-      .run(row.id, token);
+      .run(newTokenHash, row.id, connectHash, now);
     if (Number(info.changes ?? 0) === 0) return null;
-    return toRecord({ ...row, connect_token: null, connect_token_expires_at: null });
+
+    return {
+      node: toRecord({
+        ...row,
+        token: newTokenHash,
+        connect_token: null,
+        connect_token_expires_at: null,
+      }),
+      token: newToken,
+    };
+  }
+
+  /** Invalidate the current node credential and any pending connect token. */
+  revokeToken(id: string): boolean {
+    const placeholderHash = `sha256:${crypto.randomBytes(32).toString("hex")}`;
+    const info = this.db
+      .prepare(
+        "UPDATE remote_nodes SET token = ?, connect_token = NULL, connect_token_expires_at = NULL WHERE id = ?",
+      )
+      .run(placeholderHash, id);
+    return Number(info.changes ?? 0) > 0;
   }
 
   list(): RemoteNodeRecord[] {
@@ -127,11 +151,12 @@ export class NodeStore {
     return row ? toRecord(row) : null;
   }
 
-  getByToken(token: string): RemoteNodeRecord | null {
-    if (!token || token.length > 200) return null;
+  getByToken(rawToken: string): RemoteNodeRecord | null {
+    if (!rawToken || rawToken.length > 200) return null;
+    const tokenHash = hashNodeToken(rawToken);
     const row = this.db
       .prepare("SELECT * FROM remote_nodes WHERE token = ?")
-      .get(token) as unknown as NodeRow | undefined;
+      .get(tokenHash) as unknown as NodeRow | undefined;
     return row ? toRecord(row) : null;
   }
 

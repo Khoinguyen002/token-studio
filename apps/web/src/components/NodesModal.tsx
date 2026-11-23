@@ -13,6 +13,7 @@ import {
   RefreshCw,
   Terminal,
   Trash2,
+  Unplug,
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -139,7 +140,7 @@ function ConnectPanel({ nodeId, onToast }: { nodeId: string; onToast: NotifyFn }
       {block("win", "Windows (cmd hoặc PowerShell)", connect?.windowsCommand ?? null)}
       <p className="text-[11px] text-zinc-500 leading-relaxed">
         Token dùng <span className="text-zinc-300">1 lần</span>, hết hạn sau{" "}
-        <span className="text-zinc-300">5 phút</span>, chỉ sinh khi bấm Copy — copy lại là token mới, token cũ thành vô hiệu.
+        <span className="text-zinc-300">5 phút</span>, chỉ sinh khi bấm Copy — copy lại là token mới, token cũ thành vô hiệu. Chạy lệnh mới tự động ghi đè credential cũ trên máy đó và thu hồi credential trước của node này.
         {expired ? " Token cũ đã hết hạn: bấm Copy để tạo token mới." : ""}
       </p>
       <p className="text-[11px] text-zinc-500 leading-relaxed">
@@ -257,13 +258,24 @@ export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
   };
 
   const removeNode = async (node: RemoteNodeSummary) => {
-    if (!window.confirm(`Xoá node "${node.name}"? Project + chat của node này sẽ bị xoá; máy đang connect mất quyền truy cập.`)) return;
+    if (!window.confirm(`Xoá node "${node.name}"? Toàn bộ project và chat của node này sẽ bị xoá; máy đang connect mất quyền truy cập.`)) return;
     try {
       await api.deleteNode(node.id);
       if (selectedIdRef.current === node.id) selectNode(null);
       await refreshNodes();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to delete node", "error");
+    }
+  };
+
+  const revokeNode = async (node: RemoteNodeSummary) => {
+    if (!window.confirm(`Thu hồi credential của node "${node.name}"? Máy đang connect sẽ bị ngắt ngay (project và chat vẫn giữ nguyên). Bấm Copy để cấp lệnh connect mới.`)) return;
+    try {
+      await api.revokeNodeToken(node.id);
+      await refreshNodes();
+      onToast(`Đã thu hồi credential của node "${node.name}".`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to revoke credential", "error");
     }
   };
 
@@ -458,6 +470,17 @@ export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
                     }}
                   >
                     <Cable className="w-3.5 h-3.5" />
+                  </Button>
+                  <Button
+                    size="icon-xs"
+                    className="opacity-60 group-hover:opacity-100 hover:text-amber-300"
+                    title="Revoke credential"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void revokeNode(node);
+                    }}
+                  >
+                    <Unplug className="w-3.5 h-3.5" />
                   </Button>
                   <Button
                     size="icon-xs"

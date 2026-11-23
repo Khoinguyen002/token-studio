@@ -112,6 +112,7 @@ export function AuxiliaryDrawer({
   // Refresh tree/git & attach file watcher keyed by workDir
   useEffect(() => {
     void refreshWorkspace();
+    if (nodeId) return;
 
     const ws = new WebSocket(buildWsUrl("/ws/workspace", { sessionId: sessionIdRef.current }));
     ws.onmessage = (ev) => {
@@ -157,7 +158,7 @@ export function AuxiliaryDrawer({
     };
 
     return () => ws.close();
-  }, [workDir, refreshWorkspace, updateWorkDirCache]);
+  }, [workDir, nodeId, refreshWorkspace, updateWorkDirCache]);
 
   // Chat links and the file tree can hand us the same file as "apps/x.ts",
   // "./apps/x.ts" or "/home/.../apps/x.ts"; canonicalise to one relative path so

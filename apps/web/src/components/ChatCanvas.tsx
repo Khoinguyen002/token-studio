@@ -2947,7 +2947,7 @@ export function ChatCanvas({
     if (initialLoading || loading) {
       return (
         <main className="flex-1 min-w-0 h-full flex flex-col bg-agy-canvas">
-          <header className="shrink-0 border-b border-white/[0.06] bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]">
+          <header className="relative z-30 shrink-0 border-b border-white/[0.06] bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]">
             <div className="h-11 px-2.5 sm:px-4 flex items-center justify-between gap-2 sm:gap-3 animate-pulse">
               <div className="flex items-center gap-2 min-w-0">
                 {onOpenMobileSidebar && (
@@ -3124,7 +3124,7 @@ export function ChatCanvas({
   return (
     <main className="flex-1 min-w-0 h-full flex flex-col bg-agy-canvas">
       {/* Minimal Frosted Header */}
-      <header className="shrink-0 border-b border-white/[0.06] bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]">
+      <header className="relative z-30 shrink-0 border-b border-white/[0.06] bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]">
         {/* Row 1: identity + primary actions */}
         <div className="h-11 px-2.5 sm:px-4 flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex-1 min-w-0 flex items-center gap-1.5 sm:gap-2 overflow-hidden">

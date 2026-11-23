@@ -13,7 +13,7 @@ export interface RemoteNodeSummary {
 
 export interface RemoteNodeConnectInfo {
   nodeId: string;
-  /** One-time bootstrap token: consumed on first successful tunnel poll. */
+  /** One-time bootstrap token (`knc_...`): consumed on POST /tunnel/bootstrap. */
   token: string;
   /** Unix ms — the token is rejected after this instant (5 min TTL). */
   expiresAt: number;

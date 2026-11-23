@@ -985,7 +985,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
         workDir: project ? project.path : "",
         workDirExists: project ? project.exists : true,
         isScratch: !project,
-        nodeId: project?.nodeId ?? workspaceNodeId,
+        nodeId: project ? (project.nodeId ?? null) : workspaceNodeId,
         title: opts.title ?? (project ? "New Project Chat" : "New Conversation"),
         adapterId: opts.adapterId ?? currentActive?.adapterId ?? "codex",
         model: opts.model ?? currentActive?.model ?? "glm-5.3",
@@ -1146,6 +1146,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string | n
                   workDir: proj.path,
                   workDirExists: proj.exists,
                   isScratch: false,
+                  nodeId: proj.nodeId ?? null,
                 };
               }
             }

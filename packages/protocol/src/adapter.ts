@@ -43,6 +43,8 @@ export interface NodeMcpConfig {
   bearerToken: string;
   envVarName: string;
   nodeName: string;
+  /** Project directory relative to node root ("" = node root). */
+  projectPath?: string;
 }
 
 export interface RunTurnInput {
