@@ -337,7 +337,7 @@ export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
       open={open}
       onClose={onClose}
       ariaLabel="K Studio Remote Nodes"
-      panelClassName="w-[min(1240px,96vw)] h-[min(780px,92vh)] flex flex-col"
+      panelClassName="w-[min(1240px,96vw)] h-[min(780px,92dvh)] sm:h-[min(780px,88vh)] bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
     >
       <div className="h-12 px-4 flex items-center justify-between border-b border-white/[0.06] shrink-0">
         <div className="flex items-center gap-2">
