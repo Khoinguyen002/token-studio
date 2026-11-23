@@ -47,6 +47,14 @@ while ($true) {
     Start-Sleep -Seconds 2
     continue
   }
+  # One-time connect token consumed server-side: switch to the long-lived
+  # node credential delivered in X-K-Token.
+  $newToken = $r.Headers['X-K-Token']
+  if ($newToken) {
+    $Token = $newToken
+    $pollHeaders['Authorization'] = "Bearer $Token"
+    Write-Host '[k-node] one-time token consumed - switched to node credential'
+  }
   if ($r.StatusCode -eq 204) { if (-not $connected) { Write-Host '[k-node] connected OK'; $connected = $true }; continue }
   if ($r.StatusCode -ne 200) { Start-Sleep -Seconds 3; continue }
   if (-not $connected) { Write-Host '[k-node] connected OK'; $connected = $true }

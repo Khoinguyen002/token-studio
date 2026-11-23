@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 10;
+const CURRENT_SCHEMA_VERSION = 11;
 
 function ensureSessionCompactionColumns(db: DatabaseSync): void {
   const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
@@ -108,6 +108,17 @@ function ensureSessionNodeColumn(db: DatabaseSync): void {
   const cols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
   if (!new Set(cols.map((c) => String(c.name ?? ""))).has("node_id")) {
     db.exec("ALTER TABLE sessions ADD COLUMN node_id TEXT REFERENCES remote_nodes(id) ON DELETE SET NULL;");
+  }
+}
+
+function ensureNodeConnectTokenColumns(db: DatabaseSync): void {
+  const cols = db.prepare("PRAGMA table_info(remote_nodes)").all() as Array<{ name?: string }>;
+  const names = new Set(cols.map((c) => String(c.name ?? "")));
+  if (!names.has("connect_token")) {
+    db.exec("ALTER TABLE remote_nodes ADD COLUMN connect_token TEXT;");
+  }
+  if (!names.has("connect_token_expires_at")) {
+    db.exec("ALTER TABLE remote_nodes ADD COLUMN connect_token_expires_at INTEGER;");
   }
 }
 
@@ -291,6 +302,10 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         ensureSessionNodeColumn(db);
       }
 
+      if (currentVersion < 11) {
+        ensureNodeConnectTokenColumns(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -309,6 +324,7 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureScheduledJobsTable(db);
   ensureRemoteNodesTable(db);
   ensureSessionNodeColumn(db);
+  ensureNodeConnectTokenColumns(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;
   if (!new Set(projCols.map((c) => String(c.name ?? ""))).has("append_to_global")) {

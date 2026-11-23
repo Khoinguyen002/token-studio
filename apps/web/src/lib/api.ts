@@ -582,14 +582,19 @@ export const api = {
   // Remote nodes (tunnel)
   listNodes: () => requestJson<{ nodes: RemoteNodeSummary[] }>("/api/nodes"),
   createNode: (name: string) =>
-    requestJson<{ node: RemoteNodeSummary; connect: RemoteNodeConnectInfo }>("/api/nodes", {
+    requestJson<{ node: RemoteNodeSummary }>("/api/nodes", {
       method: "POST",
       body: JSON.stringify({ name }),
     }),
   deleteNode: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/nodes/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  nodeConnect: (id: string) =>
-    requestJson<{ connect: RemoteNodeConnectInfo }>(`/api/nodes/${encodeURIComponent(id)}/connect`),
+  // One-time connect token (5 min TTL) — issued only when the user copies the
+  // connect command. Each call revokes the previous unused token.
+  issueNodeConnectToken: (id: string) =>
+    requestJson<{ connect: RemoteNodeConnectInfo }>(
+      `/api/nodes/${encodeURIComponent(id)}/connect-token`,
+      { method: "POST" },
+    ),
   nodeList: (id: string, path: string) =>
     requestJson<{ path: string; entries: RemoteDirEntry[] }>(
       `/api/nodes/${encodeURIComponent(id)}/list`,

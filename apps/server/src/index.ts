@@ -1762,13 +1762,19 @@ function getRequestBaseUrl(c: Context): string {
   return `${proto}://${host}`;
 }
 
-function buildNodeConnectInfo(node: RemoteNodeRecord, baseUrl: string): RemoteNodeConnectInfo {
+function buildNodeConnectInfo(
+  node: RemoteNodeRecord,
+  baseUrl: string,
+  connectToken: string,
+  expiresAt: number,
+): RemoteNodeConnectInfo {
   return {
     nodeId: node.id,
-    token: node.token,
+    token: connectToken,
+    expiresAt,
     baseUrl,
-    bashCommand: `curl -fsSL ${baseUrl}/tunnel/k-node.sh | bash -s -- --url ${baseUrl} --token ${node.token}`,
-    windowsCommand: `powershell -NoProfile -Command "$env:K_URL='${baseUrl}'; $env:K_TOKEN='${node.token}'; irm ${baseUrl}/tunnel/k-node.ps1 | iex"`,
+    bashCommand: `curl -fsSL ${baseUrl}/tunnel/k-node.sh | bash -s -- --url ${baseUrl} --token ${connectToken}`,
+    windowsCommand: `powershell -NoProfile -Command "$env:K_URL='${baseUrl}'; $env:K_TOKEN='${connectToken}'; irm ${baseUrl}/tunnel/k-node.ps1 | iex"`,
   };
 }
 
@@ -1807,10 +1813,9 @@ app.post("/api/nodes", async (c) => {
   const body = CreateNodeBodySchema.safeParse(await c.req.json().catch(() => null));
   if (!body.success) return c.json({ error: body.error.flatten() }, 400);
   const node = nodeStore.create(body.data.name);
-  return c.json({
-    node: nodeStore.toSummary(node, false),
-    connect: buildNodeConnectInfo(node, getRequestBaseUrl(c)),
-  });
+  // No token here: connect tokens are one-time + short-lived and are only
+  // issued when the user actually copies the connect command.
+  return c.json({ node: nodeStore.toSummary(node, false) });
 });
 
 app.delete("/api/nodes/:id", (c) => {
@@ -1820,10 +1825,17 @@ app.delete("/api/nodes/:id", (c) => {
   return c.json({ ok: true });
 });
 
-app.get("/api/nodes/:id/connect", (c) => {
+// Issue a fresh one-time connect token (5 min TTL). Issuing revokes any
+// previous unused token for this node. The long-lived node credential is
+// never returned by the web API.
+app.post("/api/nodes/:id/connect-token", (c) => {
   const node = nodeStore.getById(c.req.param("id"));
   if (!node) return c.json({ error: "Node not found" }, 404);
-  return c.json({ connect: buildNodeConnectInfo(node, getRequestBaseUrl(c)) });
+  const issued = nodeStore.issueConnectToken(node.id);
+  if (!issued) return c.json({ error: "Node not found" }, 404);
+  return c.json({
+    connect: buildNodeConnectInfo(node, getRequestBaseUrl(c), issued.token, issued.expiresAt),
+  });
 });
 
 app.post("/api/nodes/:id/list", async (c) => {
@@ -2100,7 +2112,22 @@ app.get("/tunnel/k-node.sh", (c) => serveNodeScript(c, "k-node.sh"));
 app.get("/tunnel/k-node.ps1", (c) => serveNodeScript(c, "k-node.ps1"));
 
 app.get("/tunnel/poll", async (c) => {
-  const node = tunnelAuthNode(c);
+  if (!isAllowedHost(c.req.header("host"))) {
+    return c.json({ error: "Unauthorized node token" }, 401);
+  }
+  const auth = c.req.header("authorization");
+  const bearer = auth?.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  let node = nodeStore.getByToken(bearer);
+  let rotatedToken: string | null = null;
+  if (!node) {
+    // One-time bootstrap: consume the connect token exactly once and hand the
+    // node its long-lived credential via X-K-Token (the script switches over).
+    const consumed = nodeStore.consumeConnectToken(bearer);
+    if (consumed) {
+      node = consumed;
+      rotatedToken = consumed.token;
+    }
+  }
   if (!node) {
     loggerBus.warn("http", "tunnel.unauthorized", `Unauthorized tunnel poll from host ${c.req.header("host") || "unknown"}`);
     return c.json({ error: "Unauthorized node token" }, 401);
@@ -2122,7 +2149,10 @@ app.get("/tunnel/poll", async (c) => {
     nodeStore.touch(node.id, hostname, platform);
   }
   const cmd = await nodeHub.poll(node.id);
-  if (!cmd) return c.body(null, 204);
+  const rotateHeaders: Record<string, string> = rotatedToken
+    ? { "X-K-Token": rotatedToken }
+    : {};
+  if (!cmd) return c.body(null, 204, rotateHeaders);
   return new Response(cmd.body ?? null, {
     status: 200,
     headers: {
@@ -2132,6 +2162,7 @@ app.get("/tunnel/poll", async (c) => {
       "X-K-Op": cmd.op,
       "X-K-Path": Buffer.from(cmd.path, "utf8").toString("base64"),
       "X-K-Cwd": Buffer.from(cmd.cwd, "utf8").toString("base64"),
+      ...rotateHeaders,
     },
   });
 });

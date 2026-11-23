@@ -50,15 +50,48 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
-function ConnectPanel({ connect }: { connect: RemoteNodeConnectInfo }) {
+function ConnectPanel({ nodeId, onToast }: { nodeId: string; onToast: NotifyFn }) {
+  // The connect command (and its token) only exists after the user presses
+  // Copy: the server issues a one-time token with a 5-minute TTL at that moment.
+  const [connect, setConnect] = useState<RemoteNodeConnectInfo | null>(null);
   const [copied, setCopied] = useState<"bash" | "win" | null>(null);
-  const doCopy = async (kind: "bash" | "win", text: string) => {
-    if (await copyText(text)) {
-      setCopied(kind);
-      window.setTimeout(() => setCopied((v) => (v === kind ? null : v)), 1500);
+  const [issuing, setIssuing] = useState<"bash" | "win" | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!connect) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [connect]);
+
+  const doCopy = async (kind: "bash" | "win") => {
+    if (issuing) return;
+    setIssuing(kind);
+    try {
+      const res = await api.issueNodeConnectToken(nodeId);
+      setConnect(res.connect);
+      setNow(Date.now());
+      const text = kind === "bash" ? res.connect.bashCommand : res.connect.windowsCommand;
+      if (await copyText(text)) {
+        setCopied(kind);
+        window.setTimeout(() => setCopied((v) => (v === kind ? null : v)), 1500);
+        onToast("Đã copy lệnh connect — token dùng 1 lần, hết hạn sau 5 phút.", "success");
+      } else {
+        onToast("Không copy được vào clipboard — lệnh đã hiện bên dưới, tự copy tay.", "warning");
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to issue connect token", "error");
+    } finally {
+      setIssuing(null);
     }
   };
-  const block = (kind: "bash" | "win", label: string, command: string) => (
+
+  const remainingMs = connect ? connect.expiresAt - now : 0;
+  const expired = connect !== null && remainingMs <= 0;
+  const mm = Math.floor(Math.max(0, remainingMs) / 60_000);
+  const ss = Math.floor((Math.max(0, remainingMs) % 60_000) / 1000);
+
+  const block = (kind: "bash" | "win", label: string, command: string | null) => (
     <div className="space-y-1">
       <div className="flex items-center justify-between">
         <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">{label}</span>
@@ -66,27 +99,48 @@ function ConnectPanel({ connect }: { connect: RemoteNodeConnectInfo }) {
           variant="subtle"
           size="sm"
           className="gap-1"
-          onClick={() => void doCopy(kind, command)}
+          disabled={issuing !== null}
+          onClick={() => void doCopy(kind)}
         >
           {copied === kind ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-          <span>{copied === kind ? "Copied" : "Copy"}</span>
+          <span>{issuing === kind ? "Issuing…" : copied === kind ? "Copied" : "Copy"}</span>
         </Button>
       </div>
       <code className="block w-full overflow-x-auto whitespace-nowrap rounded-lg border border-white/[0.08] bg-agy-canvas px-3 py-2 text-[11.5px] font-mono text-emerald-200/90 select-all">
-        {command}
+        {command ?? "Bấm Copy để sinh lệnh — token chỉ được tạo lúc copy."}
       </code>
     </div>
   );
+
   return (
     <div className="space-y-3 border-b border-white/[0.06] bg-agy-surface/50 px-3 py-3">
-      <p className="text-[12px] text-zinc-400 leading-relaxed">
-        Mở terminal trên máy cần connect, chạy <span className="text-zinc-200 font-medium">đúng 1 lệnh</span> dưới đây.
-        Root mặc định là thư mục chạy lệnh; muốn chia sẻ thư mục khác: thêm{" "}
-        <code className="text-amber-200/90">--root DIR</code> (bash) hoặc đặt{" "}
-        <code className="text-amber-200/90">$env:K_ROOT='DIR'</code> (Windows).
+      <div className="flex items-start justify-between gap-2">
+        <p className="text-[12px] text-zinc-400 leading-relaxed">
+          Mở terminal trên máy cần connect, chạy <span className="text-zinc-200 font-medium">đúng 1 lệnh</span> dưới đây.
+          Root mặc định là thư mục chạy lệnh; muốn chia sẻ thư mục khác: thêm{" "}
+          <code className="text-amber-200/90">--root DIR</code> (bash) hoặc đặt{" "}
+          <code className="text-amber-200/90">$env:K_ROOT='DIR'</code> (Windows).
+        </p>
+        {connect && (
+          <span
+            className={cn(
+              "shrink-0 px-2 py-0.5 rounded-md border text-[10.5px] font-mono",
+              expired
+                ? "bg-rose-500/10 border-rose-400/25 text-rose-300"
+                : "bg-emerald-500/10 border-emerald-400/25 text-emerald-300",
+            )}
+          >
+            {expired ? "token hết hạn" : `token còn ${mm}:${String(ss).padStart(2, "0")}`}
+          </span>
+        )}
+      </div>
+      {block("bash", "Linux / macOS", connect?.bashCommand ?? null)}
+      {block("win", "Windows (cmd hoặc PowerShell)", connect?.windowsCommand ?? null)}
+      <p className="text-[11px] text-zinc-500 leading-relaxed">
+        Token dùng <span className="text-zinc-300">1 lần</span>, hết hạn sau{" "}
+        <span className="text-zinc-300">5 phút</span>, chỉ sinh khi bấm Copy — copy lại là token mới, token cũ thành vô hiệu.
+        {expired ? " Token cũ đã hết hạn: bấm Copy để tạo token mới." : ""}
       </p>
-      {block("bash", "Linux / macOS", connect.bashCommand)}
-      {block("win", "Windows (cmd hoặc PowerShell)", connect.windowsCommand)}
       <p className="text-[11px] text-zinc-500 leading-relaxed">
         Script báo redirect 302? Vào Cloudflare Zero Trust → Access → Applications, thêm app self-hosted cho path{" "}
         <code className="text-zinc-300">tunnel</code> của domain này với policy <span className="text-zinc-300">Bypass (Everyone)</span>.
@@ -101,7 +155,6 @@ export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [newName, setNewName] = useState("");
   const [creatingNode, setCreatingNode] = useState(false);
-  const [connect, setConnect] = useState<RemoteNodeConnectInfo | null>(null);
   const [showConnect, setShowConnect] = useState(false);
 
   const [cwd, setCwd] = useState("");
@@ -166,7 +219,6 @@ export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
   const selectNode = useCallback(
     (id: string | null) => {
       setSelectedId(id);
-      setConnect(null);
       setShowConnect(false);
       setEntries([]);
       setDirError(null);
@@ -175,12 +227,6 @@ export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
       setActivePath(null);
       setExecResult(null);
       if (!id) return;
-      void api
-        .nodeConnect(id)
-        .then((res) => {
-          if (selectedIdRef.current === id) setConnect(res.connect);
-        })
-        .catch(() => undefined);
       void loadDir(id, "");
     },
     [loadDir],
@@ -196,7 +242,7 @@ export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
       await refreshNodes();
       selectNode(res.node.id);
       setShowConnect(true);
-      onToast(`Đã tạo node "${name}". Chạy lệnh connect trên máy đó.`, "success");
+      onToast(`Đã tạo node "${name}". Bấm Copy để lấy lệnh connect (token 1 lần, 5 phút).`, "success");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to create node", "error");
     } finally {
@@ -438,8 +484,8 @@ export function NodesModal({ open, onClose, onToast }: NodesModalProps) {
             </div>
           ) : (
             <>
-              {(showConnect || (!selectedNode.online && connect)) && connect && (
-                <ConnectPanel connect={connect} />
+              {(showConnect || !selectedNode.online) && (
+                <ConnectPanel key={selectedNode.id} nodeId={selectedNode.id} onToast={onToast} />
               )}
 
               {/* Browser toolbar */}

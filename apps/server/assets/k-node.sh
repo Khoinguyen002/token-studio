@@ -65,6 +65,13 @@ while :; do
   case "$CODE" in
     200|204)
       if [ "$CONNECTED" = 0 ]; then echo "[k-node] connected OK"; CONNECTED=1; fi
+      # One-time connect token consumed server-side: switch to the long-lived
+      # node credential delivered in X-K-Token.
+      NEWTOKEN="$(hdr X-K-Token)"
+      if [ -n "$NEWTOKEN" ]; then
+        TOKEN="$NEWTOKEN"
+        echo "[k-node] one-time token consumed — switched to node credential"
+      fi
       [ "$CODE" = 204 ] && continue
       ;;
     401|403)

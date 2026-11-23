@@ -13,7 +13,10 @@ export interface RemoteNodeSummary {
 
 export interface RemoteNodeConnectInfo {
   nodeId: string;
+  /** One-time bootstrap token: consumed on first successful tunnel poll. */
   token: string;
+  /** Unix ms — the token is rejected after this instant (5 min TTL). */
+  expiresAt: number;
   baseUrl: string;
   /** One-liner for Linux/macOS (bash + curl). */
   bashCommand: string;
