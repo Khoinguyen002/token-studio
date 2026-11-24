@@ -330,8 +330,17 @@ app.get("*", (c) => {
     ".woff2": "font/woff2",
     ".json": "application/json",
   };
+  const cacheControl =
+    ext === ".html"
+      ? "no-store"
+      : reqPath.startsWith("/assets/")
+        ? "public, max-age=31536000, immutable"
+        : "no-cache";
   return new Response(fs.readFileSync(safeTarget), {
-    headers: { "Content-Type": mime[ext] ?? "application/octet-stream" },
+    headers: {
+      "Content-Type": mime[ext] ?? "application/octet-stream",
+      "Cache-Control": cacheControl,
+    },
   });
 });
 
