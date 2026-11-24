@@ -630,7 +630,14 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const isSubmittingActive = Boolean(
     activeSession && studio.submittingSessionId === activeSession.id,
   );
-  const defaultNewModel = health?.defaultModel || visibleModels[0]?.id;
+  const defaultNewModel =
+    health?.nodeOverrides?.[workspaceNodeId]?.defaultModel ||
+    health?.defaultModel ||
+    visibleModels[0]?.id;
+
+  useEffect(() => {
+    document.documentElement.dataset.codeChip = health?.inlineCodeColor ?? "coastal";
+  }, [health?.inlineCodeColor]);
 
   const completedTurnKey = activeSession
     ? `${activeSession.id}:${activeSession.turns.map((t) => `${t.id}:${t.status}`).join(",")}`
@@ -1080,6 +1087,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             projects={studio.projects}
             activeProjectId={activeSession?.projectId ?? null}
             activeSessionId={studio.activeSessionId}
+            nodes={nodes}
             adapters={adapters}
             models={models}
             nightDiscountActive={nightDiscountActive}

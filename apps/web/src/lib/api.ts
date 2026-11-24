@@ -146,6 +146,11 @@ export interface HealthResponse {
   apiKeySource: "env" | "config" | "none";
   authMode: "token" | "cf-access";
   defaultModel?: string;
+  nodeOverrides?: Record<
+    string,
+    { defaultModel?: string | null; systemPrompt?: string | null; appendToGlobalPrompt?: boolean }
+  >;
+  inlineCodeColor?: "coastal" | "amber" | "zinc";
   region: string;
   nightDiscountActive: boolean;
   concurrency: { active: number; queued: number; max: number };
@@ -163,6 +168,11 @@ export interface SettingsResponse {
   acpCommand: string;
   acpArgs: string;
   enabledModels: string[] | null;
+  nodeOverrides: Record<
+    string,
+    { defaultModel?: string | null; systemPrompt?: string | null; appendToGlobalPrompt?: boolean }
+  >;
+  inlineCodeColor: "coastal" | "amber" | "zinc";
 }
 
 export const api = {
@@ -190,6 +200,11 @@ export const api = {
     acpCommand?: string;
     acpArgs?: string;
     enabledModels?: string[] | null;
+    nodeOverrides?: Record<
+      string,
+      { defaultModel?: string | null; systemPrompt?: string | null; appendToGlobalPrompt?: boolean }
+    >;
+    inlineCodeColor?: "coastal" | "amber" | "zinc";
   }) =>
     requestJson<{ ok: boolean }>("/api/settings", {
       method: "PUT",

@@ -1369,13 +1369,21 @@ export class AgentSessionManager {
 
       const project = session.projectId ? this.repo.getProject(session.projectId) : null;
       const globalSystemPrompt = (params.globalSystemPrompt ?? "").trim();
+      const nodeOverride = session.nodeId
+        ? loadStoredConfig().nodeOverrides?.[session.nodeId]
+        : undefined;
+      const nodeSystemPrompt = (nodeOverride?.systemPrompt ?? "").trim();
       const projectSystemPrompt = (project?.systemPrompt ?? "").trim();
-      // Per-project mode: append (default) = global first, project override after it;
-      // replace = project override only (checked off), empty project override = no prompt at all.
+      // Three-layer inheritance global > node > project. Each layer appends by
+      // default; appendToGlobalPrompt=false replaces everything inherited above it.
+      const nodeBase =
+        nodeOverride?.appendToGlobalPrompt === false
+          ? nodeSystemPrompt
+          : [globalSystemPrompt, nodeSystemPrompt].filter(Boolean).join("\n\n");
       const baseSystemPrompt =
         project?.appendToGlobalPrompt === false
           ? projectSystemPrompt
-          : [globalSystemPrompt, projectSystemPrompt].filter(Boolean).join("\n\n");
+          : [nodeBase, projectSystemPrompt].filter(Boolean).join("\n\n");
 
       const nodeProjectPath =
         session.nodeId && project && project.nodeId === session.nodeId ? project.path : "";

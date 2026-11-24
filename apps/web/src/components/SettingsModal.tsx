@@ -3,6 +3,7 @@ import type {
   DiscoveredSkill,
   ProjectRecord,
   PublicMcpServerConfig,
+  RemoteNodeSummary,
   TokenPlanModel,
 } from "@studio/protocol";
 import {
@@ -48,7 +49,8 @@ export type SettingsTab =
   | "skills"
   | "mcp"
   | "runtime"
-  | "observability";
+  | "observability"
+  | "nodes";
 
 interface SettingsModalProps {
   open: boolean;
@@ -57,6 +59,7 @@ interface SettingsModalProps {
   projects: ProjectRecord[];
   activeProjectId?: string | null;
   activeSessionId?: string | null;
+  nodes: RemoteNodeSummary[];
   adapters: AdapterStatus[];
   models: TokenPlanModel[];
   nightDiscountActive: boolean;
@@ -84,6 +87,7 @@ export function SettingsModal({
   projects,
   activeProjectId = null,
   activeSessionId = null,
+  nodes,
   adapters,
   models,
   nightDiscountActive,
@@ -126,6 +130,20 @@ export function SettingsModal({
 
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  // Node-level config layer (global > node > project)
+  const [nodeOverrides, setNodeOverrides] = useState<
+    Record<
+      string,
+      { defaultModel?: string | null; systemPrompt?: string | null; appendToGlobalPrompt?: boolean }
+    >
+  >({});
+  const [selectedNodeId, setSelectedNodeId] = useState("");
+  const [nodeInheritModel, setNodeInheritModel] = useState(true);
+  const [nodeModelOverride, setNodeModelOverride] = useState("");
+  const [nodeInheritPrompt, setNodeInheritPrompt] = useState(true);
+  const [nodePromptOverride, setNodePromptOverride] = useState("");
+  const [inlineCodeColor, setInlineCodeColor] = useState<"coastal" | "amber" | "zinc">("coastal");
 
   const modelById = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
 
@@ -170,6 +188,11 @@ export function SettingsModal({
         setOpenCodeUrl(s.openCodeServerUrl);
         setAcpCommand(s.acpCommand);
         setAcpArgs(s.acpArgs);
+        setNodeOverrides(s.nodeOverrides ?? {});
+        setInlineCodeColor(s.inlineCodeColor ?? "coastal");
+        setSelectedNodeId((prev) =>
+          prev && nodes.some((n) => n.id === prev) ? prev : (nodes[0]?.id ?? ""),
+        );
         if (s.enabledModels && s.enabledModels.length > 0) {
           const knownIds = new Set(models.map((m) => m.id));
           const valid = s.enabledModels.filter((id) => knownIds.has(id));
@@ -181,11 +204,16 @@ export function SettingsModal({
       .catch((err) => {
         onToast(err instanceof Error ? err.message : "Failed to load settings", "error");
       });
-  }, [open, initialTab, initialProjectId, activeProjectId, projects, models, onToast]);
+  }, [open, initialTab, initialProjectId, activeProjectId, projects, models, nodes, onToast]);
 
   const selectedProject = useMemo(
     () => projects.find((p) => p.id === selectedProjectId) ?? null,
     [projects, selectedProjectId],
+  );
+
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.id === selectedNodeId) ?? null,
+    [nodes, selectedNodeId],
   );
 
   // Hydrate project override fields whenever the selected project changes
@@ -204,14 +232,39 @@ export function SettingsModal({
     selectedProject?.appendToGlobalPrompt,
   ]);
 
-  // Exactly what the server composes for this project (kept in one place, mirrors sessions.ts)
+  // Hydrate node override fields whenever the selected node (or saved overrides) change
+  useEffect(() => {
+    if (!selectedNode) return;
+    const ov = nodeOverrides[selectedNode.id];
+    setNodeInheritModel(!ov?.defaultModel);
+    setNodeModelOverride(ov?.defaultModel ?? defaultModel);
+    setNodeInheritPrompt(ov?.appendToGlobalPrompt !== false);
+    setNodePromptOverride(ov?.systemPrompt ?? "");
+  }, [selectedNode?.id, nodeOverrides, defaultModel]);
+
+  // Exactly what the server composes for this project (kept in one place, mirrors sessions.ts):
+  // global > node > project, each layer appending unless it opts to replace.
   const projComposedPrompt = useMemo(() => {
     const globalText = systemPrompt.trim();
+    const nodeOv = selectedProject?.nodeId ? nodeOverrides[selectedProject.nodeId] : undefined;
+    const nodeText = (nodeOv?.systemPrompt ?? "").trim();
+    const nodeBase =
+      nodeOv?.appendToGlobalPrompt === false
+        ? nodeText
+        : [globalText, nodeText].filter(Boolean).join("\n\n");
     const projectText = projPromptOverride.trim();
     return projInheritPrompt
-      ? [globalText, projectText].filter(Boolean).join("\n\n")
+      ? [nodeBase, projectText].filter(Boolean).join("\n\n")
       : projectText;
-  }, [systemPrompt, projPromptOverride, projInheritPrompt]);
+  }, [systemPrompt, nodeOverrides, selectedProject?.nodeId, projPromptOverride, projInheritPrompt]);
+
+  const nodeComposedPrompt = useMemo(() => {
+    const globalText = systemPrompt.trim();
+    const nodeText = nodePromptOverride.trim();
+    return nodeInheritPrompt
+      ? [globalText, nodeText].filter(Boolean).join("\n\n")
+      : nodeText;
+  }, [systemPrompt, nodePromptOverride, nodeInheritPrompt]);
 
   // Transfer table derived lists
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
@@ -311,6 +364,7 @@ export function SettingsModal({
         acpCommand: acpCommand.trim(),
         acpArgs: acpArgs.trim(),
         enabledModels: isDefaultAllOrder ? null : selectedModels.map((m) => m.id),
+        inlineCodeColor,
       });
       await onSaved();
       onToast("Đã lưu cài đặt Global.", "success");
@@ -334,6 +388,29 @@ export function SettingsModal({
       onToast(`Đã lưu cấu hình cho project "${selectedProject.name}".`, "success");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to save project settings", "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveNode = async () => {
+    if (!selectedNode) return;
+    setSaving(true);
+    try {
+      const next = {
+        ...nodeOverrides,
+        [selectedNode.id]: {
+          defaultModel: nodeInheritModel ? null : nodeModelOverride,
+          systemPrompt: nodePromptOverride.trim() ? nodePromptOverride : null,
+          appendToGlobalPrompt: nodeInheritPrompt,
+        },
+      };
+      await api.updateSettings({ nodeOverrides: next });
+      setNodeOverrides(next);
+      await onSaved();
+      onToast(`Đã lưu cấu hình cho node "${selectedNode.name}".`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to save node settings", "error");
     } finally {
       setSaving(false);
     }
@@ -376,6 +453,7 @@ export function SettingsModal({
       badge: mcpServers.length > 0 ? String(mcpServers.length) : undefined,
     },
     { id: "runtime", label: "Runtime", icon: Cpu },
+    { id: "nodes", label: "Nodes", icon: Server },
     { id: "observability", label: "Observability", icon: ScrollText },
   ];
 
@@ -483,6 +561,32 @@ export function SettingsModal({
                 </select>
                 <p className="text-[11px] text-zinc-500">
                   Dùng mặc định cho mọi Conversation mới và mọi Project đang kế thừa Global.
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-200">
+                  Inline Code Color (chat)
+                </label>
+                <select
+                  value={inlineCodeColor}
+                  onChange={(e) =>
+                    setInlineCodeColor(e.target.value as "coastal" | "amber" | "zinc")
+                  }
+                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                >
+                  <option value="coastal" className="bg-agy-surface">
+                    Coastal teal (nổi bật)
+                  </option>
+                  <option value="amber" className="bg-agy-surface">
+                    Champagne amber
+                  </option>
+                  <option value="zinc" className="bg-agy-surface">
+                    Zinc bright (neutral)
+                  </option>
+                </select>
+                <p className="text-[11px] text-zinc-500">
+                  Màu chip inline code trong tin nhắn chat. Lưu cùng Global.
                 </p>
               </div>
 
@@ -1038,6 +1142,97 @@ export function SettingsModal({
           />
         )}
 
+        {/* TAB: NODES — middle layer of global > node > project */}
+        {activeTab === "nodes" && (
+          <div className="space-y-5">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-zinc-200">Remote Node</label>
+              <select
+                value={selectedNodeId}
+                onChange={(e) => setSelectedNodeId(e.target.value)}
+                className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
+              >
+                {nodes.map((n) => (
+                  <option key={n.id} value={n.id} className="bg-agy-surface">
+                    {n.name}
+                    {n.online ? "" : " (offline)"}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] text-zinc-500">
+                Kế thừa: Global &gt; Node &gt; Project. Lớp dưới để trống = kế thừa lớp trên.
+              </p>
+            </div>
+            {selectedNode && (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label className="flex items-center gap-2 text-xs font-medium text-zinc-200">
+                      <input
+                        type="checkbox"
+                        checked={nodeInheritModel}
+                        onChange={(e) => setNodeInheritModel(e.target.checked)}
+                        className="accent-amber-400 w-4 h-4 sm:w-3.5 sm:h-3.5"
+                      />
+                      <span>Inherit Global Default Model</span>
+                    </label>
+                    <select
+                      disabled={nodeInheritModel}
+                      value={nodeModelOverride}
+                      onChange={(e) => setNodeModelOverride(e.target.value)}
+                      className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50 disabled:opacity-50"
+                    >
+                      {!models.some((m) => m.id === nodeModelOverride) && nodeModelOverride && (
+                        <option value={nodeModelOverride} className="bg-agy-surface">
+                          {nodeModelOverride}
+                        </option>
+                      )}
+                      {models.map((m) => (
+                        <option key={m.id} value={m.id} className="bg-agy-surface">
+                          {m.label} ({m.tier})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="flex items-center gap-2 text-xs font-medium text-zinc-200">
+                      <input
+                        type="checkbox"
+                        checked={nodeInheritPrompt}
+                        onChange={(e) => setNodeInheritPrompt(e.target.checked)}
+                        className="accent-amber-400 w-4 h-4 sm:w-3.5 sm:h-3.5"
+                      />
+                      <span>Append to Global System Prompt</span>
+                    </label>
+                    <p className="text-[11px] text-zinc-500">
+                      Tắt = prompt node thay thế Global; project vẫn nối tiếp sau node trừ khi
+                      project tự thay thế.
+                    </p>
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-zinc-200">Node System Prompt</label>
+                  <textarea
+                    value={nodePromptOverride}
+                    onChange={(e) => setNodePromptOverride(e.target.value)}
+                    rows={5}
+                    placeholder="Để trống = kế thừa Global"
+                    className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-zinc-200">
+                    Effective prompt tại node này (preview)
+                  </label>
+                  <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-agy-code border border-white/[0.06] p-2.5 text-[11px] font-mono text-zinc-300">
+                    {nodeComposedPrompt || "(empty)"}
+                  </pre>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
         {/* TAB 4: RUNTIME & ADAPTERS */}
         {activeTab === "runtime" && (
           <div className="space-y-5">
@@ -1164,11 +1359,13 @@ export function SettingsModal({
         <span className="text-[11px] text-zinc-500 truncate">
           {activeTab === "projects" && selectedProject
             ? `Đang chỉnh sửa cấp Project: ${selectedProject.name}`
-            : activeTab === "skills" || activeTab === "mcp"
-              ? "Thay đổi ở Skills & MCP được lưu ngay lập tức"
-              : activeTab === "observability"
-                ? "Observability & LLM wire — chỉ đọc"
-                : "Đang chỉnh sửa cấp Global"}
+            : activeTab === "nodes" && selectedNode
+              ? `Đang chỉnh sửa cấp Node: ${selectedNode.name}`
+              : activeTab === "skills" || activeTab === "mcp"
+                ? "Thay đổi ở Skills & MCP được lưu ngay lập tức"
+                : activeTab === "observability"
+                  ? "Observability & LLM wire — chỉ đọc"
+                  : "Đang chỉnh sửa cấp Global"}
         </span>
         <div className="flex items-center gap-2 shrink-0 ml-auto">
           <Button variant="secondary" size="md" onClick={onClose}>
@@ -1184,6 +1381,17 @@ export function SettingsModal({
             >
               <Save className="w-3.5 h-3.5" />
               <span>{saving ? "Saving..." : "Save Project Settings"}</span>
+            </Button>
+          ) : activeTab === "nodes" ? (
+            <Button
+              variant="primary"
+              size="md"
+              disabled={saving || !selectedNode}
+              onClick={() => void handleSaveNode()}
+              className="gap-1.5 font-semibold"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{saving ? "Saving..." : "Save Node Settings"}</span>
             </Button>
           ) : activeTab === "skills" || activeTab === "mcp" || activeTab === "observability" ? null : (
             <Button

@@ -182,7 +182,11 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           nodeId: project.nodeId,
           title: d.title ?? "New Project Chat",
           adapterId: d.adapterId,
-          model: d.model ?? project.defaultModel ?? config.defaultModel,
+          model:
+            d.model ??
+            project.defaultModel ??
+            (project.nodeId ? config.nodeOverrides[project.nodeId]?.defaultModel : undefined) ??
+            config.defaultModel,
           permissionMode: d.permissionMode,
         });
         return c.json({ session }, 201);
@@ -208,7 +212,7 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         nodeId: d.nodeId,
         title: d.title ?? "New Conversation",
         adapterId: d.adapterId,
-        model: d.model ?? config.defaultModel,
+        model: d.model ?? config.nodeOverrides[d.nodeId]?.defaultModel ?? config.defaultModel,
         permissionMode: d.permissionMode,
       });
       return c.json({ session }, 201);

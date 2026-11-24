@@ -2,7 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { McpServerConfig, SkillPreference } from "@studio/protocol";
+import type {
+  InlineCodeColor,
+  McpServerConfig,
+  NodeConfigOverride,
+  SkillPreference,
+} from "@studio/protocol";
 
 export interface StoredConfig {
   tokenPlanApiKey?: string;
@@ -13,6 +18,8 @@ export interface StoredConfig {
   acpCommand?: string;
   acpArgs?: string;
   enabledModels?: string[] | null;
+  nodeOverrides?: Record<string, NodeConfigOverride>;
+  inlineCodeColor?: InlineCodeColor;
   skillPrefs?: Record<string, SkillPreference>;
   mcpServers?: Record<string, McpServerConfig>;
 }
@@ -51,6 +58,8 @@ export interface StudioRuntimeConfig {
   acpCommand: string;
   acpArgs: string;
   enabledModels: string[] | null;
+  nodeOverrides: Record<string, NodeConfigOverride>;
+  inlineCodeColor: InlineCodeColor;
   sfHub: StudioSfHubConfig;
 }
 
@@ -247,6 +256,8 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     acpCommand: stored.acpCommand ?? process.env.ACP_COMMAND ?? "qwen",
     acpArgs: stored.acpArgs ?? process.env.ACP_ARGS ?? "--acp",
     enabledModels: Array.isArray(stored.enabledModels) ? stored.enabledModels : null,
+    nodeOverrides: stored.nodeOverrides ?? {},
+    inlineCodeColor: stored.inlineCodeColor ?? "coastal",
     sfHub: {
       url: envSfUrl || fallbackSfUrl || "http://127.0.0.1:8090",
       token: envSfToken || fallbackSfToken,

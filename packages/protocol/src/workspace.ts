@@ -88,6 +88,17 @@ export const TerminalClientMessageSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
+export const NodeConfigOverrideSchema = z.object({
+  defaultModel: z.string().trim().min(1).max(120).nullable().optional(),
+  systemPrompt: z.string().max(32_000).nullable().optional(),
+  /** true (default) = append after inherited layers; false = replace them. */
+  appendToGlobalPrompt: z.boolean().optional(),
+});
+export type NodeConfigOverride = z.infer<typeof NodeConfigOverrideSchema>;
+
+export const InlineCodeColorSchema = z.enum(["coastal", "amber", "zinc"]);
+export type InlineCodeColor = z.infer<typeof InlineCodeColorSchema>;
+
 export const UpdateSettingsSchema = z.object({
   defaultModel: z.string().trim().min(1).max(120).optional(),
   systemPrompt: z.string().max(32_000).optional(),
@@ -96,6 +107,9 @@ export const UpdateSettingsSchema = z.object({
   acpCommand: z.string().min(1).optional(),
   acpArgs: z.string().optional(),
   enabledModels: z.array(z.string().min(1)).nullable().optional(),
+  /** Per-remote-node config layer: global > node > project inheritance. */
+  nodeOverrides: z.record(z.string().min(1), NodeConfigOverrideSchema).optional(),
+  inlineCodeColor: InlineCodeColorSchema.optional(),
 });
 
 export const ChangeWorkspaceSchema = z.object({
