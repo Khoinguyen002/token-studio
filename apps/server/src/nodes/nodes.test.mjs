@@ -18,7 +18,12 @@ import {
 import { StudioRepository } from "../../dist/db/repository.js";
 import { redactString, redactValue } from "../../dist/logging/redact.js";
 import { LogStore } from "../../dist/logging/store.js";
-import { getNodeGitFileOriginal, getNodeGitLog, getNodeGitStatus } from "../../dist/nodes/git.js";
+import {
+  getNodeGitFileOriginal,
+  getNodeGitLog,
+  getNodeGitStatus,
+  parsePorcelainStatusWithBranch,
+} from "../../dist/nodes/git.js";
 import { NodeMcpServer } from "../../dist/nodes/mcp-server.js";
 import {
   assertSafeNodeId,
@@ -509,17 +514,30 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     assert.ok(relayRotated.token.startsWith(`${relayCreated.relay.id}.`));
     assert.notEqual(relayRotated.token, relayCreated.token);
 
-    const boundNode = await sf.updateNodeWol("e2e-pc", {
-      mac: "aa:bb:cc:dd:ee:ff",
-      broadcastIp: "192.168.1.255",
-      port: 9,
-      wakeRelayId: relayCreated.relay.id,
-    });
-    assert.equal(boundNode.wol?.mac, "aa:bb:cc:dd:ee:ff");
-    assert.equal(boundNode.wol?.wakeRelayId, relayCreated.relay.id);
+    if (onlineNode.isVps) {
+      await assert.rejects(
+        () =>
+          sf.updateNodeWol("e2e-pc", {
+            mac: "aa:bb:cc:dd:ee:ff",
+            broadcastIp: "192.168.1.255",
+            port: 9,
+            wakeRelayId: relayCreated.relay.id,
+          }),
+        /Wake-on-LAN cannot be bound to a VPS/i,
+      );
+    } else {
+      const boundNode = await sf.updateNodeWol("e2e-pc", {
+        mac: "aa:bb:cc:dd:ee:ff",
+        broadcastIp: "192.168.1.255",
+        port: 9,
+        wakeRelayId: relayCreated.relay.id,
+      });
+      assert.equal(boundNode.wol?.mac, "aa:bb:cc:dd:ee:ff");
+      assert.equal(boundNode.wol?.wakeRelayId, relayCreated.relay.id);
 
-    const unboundNode = await sf.updateNodeWol("e2e-pc", null);
-    assert.equal(unboundNode.wol, null);
+      const unboundNode = await sf.updateNodeWol("e2e-pc", null);
+      assert.equal(unboundNode.wol, null);
+    }
     await sf.deleteWakeRelay(relayCreated.relay.id);
     assert.deepEqual(await sf.listWakeRelays(), []);
 
@@ -1197,4 +1215,46 @@ test("migrateLocalWorkspaceToNode migrates local projects/sessions to nodeId ide
     closeStudioDatabase(db);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("redactValue resolves getExactSecrets once per root call across nested structures", () => {
+  let calls = 0;
+  const ctx = {
+    getExactSecrets: () => {
+      calls += 1;
+      return [{ value: "my-ultra-secret-value", mask: "[MASKED_SECRET]" }];
+    },
+  };
+
+  const payload = {
+    a: "prefix my-ultra-secret-value suffix",
+    b: ["one", "two my-ultra-secret-value", { c: "three my-ultra-secret-value" }],
+    d: { e: { f: "clean string", g: "another my-ultra-secret-value" } },
+  };
+  const redacted = redactValue(payload, ctx);
+  assert.equal(calls, 1);
+  assert.equal(redacted.a, "prefix [MASKED_SECRET] suffix");
+  assert.equal(redacted.b[1], "two [MASKED_SECRET]");
+  assert.equal(redacted.b[2].c, "three [MASKED_SECRET]");
+  assert.equal(redacted.d.e.g, "another [MASKED_SECRET]");
+});
+
+test("parsePorcelainStatusWithBranch parses branch headers, CRLF, renames, and staged status", () => {
+  const normal = parsePorcelainStatusWithBranch(
+    "## main...origin/main [ahead 2]\r\nM  src/a.ts\r\n M src/b.ts\r\nR  old.ts -> new.ts\r\n?? untracked.txt\r\n",
+  );
+  assert.equal(normal.branch, "main");
+  assert.equal(normal.entries.length, 4);
+  assert.deepEqual(normal.entries[0], { path: "src/a.ts", status: "M", staged: true });
+  assert.deepEqual(normal.entries[1], { path: "src/b.ts", status: "M", staged: false });
+  assert.deepEqual(normal.entries[2], { path: "new.ts", status: "R", staged: true });
+  assert.deepEqual(normal.entries[3], { path: "untracked.txt", status: "??", staged: false });
+
+  const unborn = parsePorcelainStatusWithBranch("## No commits yet on feat/init\n?? README.md\n");
+  assert.equal(unborn.branch, "feat/init");
+  assert.equal(unborn.entries.length, 1);
+
+  const detached = parsePorcelainStatusWithBranch("## HEAD (no branch)\n");
+  assert.equal(detached.branch, "HEAD");
+  assert.equal(detached.entries.length, 0);
 });

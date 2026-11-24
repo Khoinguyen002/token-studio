@@ -91,6 +91,139 @@ export interface TaskManagerCallbacks {
   ) => void;
 }
 
+const MAX_WAKE_LINE_LEN = 2048;
+
+/**
+ * Validate a user/agent-supplied wakeOnPattern regex and reject patterns prone to
+ * catastrophic backtracking (ReDoS), such as nested unbounded quantifiers `(a+)+`
+ * or quantified backreferences.
+ */
+export function validateSafeWakePattern(raw: string): RegExp {
+  if (raw.length > MAX_WAKE_PATTERN_LEN) {
+    throw new BackgroundTaskError(
+      "INVALID_PATTERN",
+      `wakeOnPattern exceeds max length of ${MAX_WAKE_PATTERN_LEN} characters.`,
+    );
+  }
+
+  // Scan regex tokens outside character classes to detect:
+  // 1) backreferences (\1..\9)
+  // 2) parenthesized groups containing an unbounded quantifier (+, *, {m,}) or alternation
+  //    that are themselves quantified with an unbounded quantifier (+, *, {m,})
+  const stack: Array<{ hasUnbounded: boolean; hasAlternation: boolean }> = [];
+  let inCharClass = false;
+  let lastWasGroupEnd = false;
+  let lastGroupStats: { hasUnbounded: boolean; hasAlternation: boolean } | null = null;
+
+  const isUnboundedQuantifierAt = (idx: number): { matched: boolean; nextIdx: number } => {
+    const ch = raw[idx];
+    if (ch === "+" || ch === "*") {
+      return { matched: true, nextIdx: idx + (raw[idx + 1] === "?" ? 1 : 0) };
+    }
+    if (ch === "{") {
+      const m = /^\{(\d+),(\d*)\}(\??)/.exec(raw.slice(idx));
+      if (m) {
+        const min = Number(m[1]);
+        const maxStr = m[2] ?? "";
+        const isUnbounded = maxStr === "" || Number(maxStr) - min >= 20;
+        if (isUnbounded) {
+          return { matched: true, nextIdx: idx + m[0].length - 1 };
+        }
+      }
+    }
+    return { matched: false, nextIdx: idx };
+  };
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+
+    if (ch === "\\") {
+      const next = raw[i + 1];
+      if (!inCharClass && next && /[1-9]/.test(next)) {
+        throw new BackgroundTaskError(
+          "INVALID_PATTERN",
+          "wakeOnPattern cannot use numeric backreferences (potential ReDoS).",
+        );
+      }
+      lastWasGroupEnd = false;
+      lastGroupStats = null;
+      i += 1;
+      continue;
+    }
+
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+
+    if (ch === "[") {
+      inCharClass = true;
+      lastWasGroupEnd = false;
+      lastGroupStats = null;
+      continue;
+    }
+
+    if (ch === "(") {
+      stack.push({ hasUnbounded: false, hasAlternation: false });
+      lastWasGroupEnd = false;
+      lastGroupStats = null;
+      continue;
+    }
+
+    if (ch === ")") {
+      const popped = stack.pop();
+      if (popped) {
+        const parent = stack[stack.length - 1];
+        if (parent && popped.hasUnbounded) {
+          parent.hasUnbounded = true;
+        }
+        lastWasGroupEnd = true;
+        lastGroupStats = popped;
+      } else {
+        lastWasGroupEnd = false;
+        lastGroupStats = null;
+      }
+      continue;
+    }
+
+    if (ch === "|") {
+      const top = stack[stack.length - 1];
+      if (top) top.hasAlternation = true;
+      lastWasGroupEnd = false;
+      lastGroupStats = null;
+      continue;
+    }
+
+    const q = isUnboundedQuantifierAt(i);
+    if (q.matched) {
+      if (lastWasGroupEnd && lastGroupStats && (lastGroupStats.hasUnbounded || lastGroupStats.hasAlternation)) {
+        throw new BackgroundTaskError(
+          "INVALID_PATTERN",
+          "wakeOnPattern contains nested quantifiers or repeated alternations (potential ReDoS). Simplify the regex.",
+        );
+      }
+      const top = stack[stack.length - 1];
+      if (top) top.hasUnbounded = true;
+      i = q.nextIdx;
+      lastWasGroupEnd = false;
+      lastGroupStats = null;
+      continue;
+    }
+
+    lastWasGroupEnd = false;
+    lastGroupStats = null;
+  }
+
+  try {
+    return new RegExp(raw, "m");
+  } catch (err) {
+    throw new BackgroundTaskError(
+      "INVALID_PATTERN",
+      `Invalid wakeOnPattern regex: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
 export class BackgroundTaskError extends Error {
   readonly code: string;
   constructor(code: string, message: string) {
@@ -172,8 +305,12 @@ export class BackgroundTaskManager {
       handle.lineRemainder = lines.pop() ?? "";
 
       const candidates = handle.lineRemainder ? [...lines, handle.lineRemainder] : lines;
-      for (const candidate of candidates) {
-        if (!candidate) continue;
+      for (const rawCandidate of candidates) {
+        if (!rawCandidate) continue;
+        const candidate =
+          rawCandidate.length > MAX_WAKE_LINE_LEN
+            ? rawCandidate.slice(0, MAX_WAKE_LINE_LEN)
+            : rawCandidate;
         handle.patternRegex.lastIndex = 0;
         const m = handle.patternRegex.exec(candidate);
         if (m) {
@@ -228,20 +365,7 @@ export class BackgroundTaskManager {
     let patternRegex: RegExp | null = null;
     const rawPattern = params.wakeOnPattern?.trim();
     if (rawPattern) {
-      if (rawPattern.length > MAX_WAKE_PATTERN_LEN) {
-        throw new BackgroundTaskError(
-          "INVALID_PATTERN",
-          `wakeOnPattern exceeds max length of ${MAX_WAKE_PATTERN_LEN} characters.`,
-        );
-      }
-      try {
-        patternRegex = new RegExp(rawPattern, "m");
-      } catch (err) {
-        throw new BackgroundTaskError(
-          "INVALID_PATTERN",
-          `Invalid wakeOnPattern regex: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+      patternRegex = validateSafeWakePattern(rawPattern);
     }
 
     const nodeId = params.nodeId?.trim() || undefined;

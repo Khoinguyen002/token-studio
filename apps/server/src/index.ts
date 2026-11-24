@@ -365,6 +365,14 @@ function extractToken(req: http.IncomingMessage): string | null {
   return null;
 }
 
+function safeTokenEquals(provided: string | null | undefined, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 const app = new Hono();
 
 // Strict Host + Auth/Origin security + HTTP Audit Logging middleware for all /api/* routes
@@ -390,7 +398,7 @@ app.use("/api/*", async (c, next) => {
   const origin = c.req.header("origin");
   const isMutating = !["GET", "HEAD", "OPTIONS"].includes(method);
 
-  const tokenOk = token === config.authToken;
+  const tokenOk = safeTokenEquals(token, config.authToken);
   const cfResult = tokenOk
     ? { ok: false }
     : await verifyCloudflareAccessIdentity({
@@ -2417,7 +2425,7 @@ server.on("upgrade", (req, socket, head) => {
     }
 
     const token = extractToken(req);
-    const tokenOk = token === config.authToken;
+    const tokenOk = safeTokenEquals(token, config.authToken);
     const cfResult = tokenOk
       ? { ok: false }
       : await verifyCloudflareAccessIdentity({ raw: req.headers });

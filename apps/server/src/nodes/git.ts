@@ -28,10 +28,33 @@ async function resolveNodeIsWindows(sf: SfClient, nodeId: string): Promise<boole
   return os === "windows" || platform.startsWith("windows");
 }
 
-function parsePorcelainStatus(output: string): GitStatusEntry[] {
+function parseBranchHeader(headerLine: string): string | undefined {
+  const rest = headerLine.slice(3).trim();
+  if (!rest) return undefined;
+  const unbornMatch = /^(?:No commits yet|Initial commit) on (.+)$/.exec(rest);
+  if (unbornMatch?.[1]) {
+    return unbornMatch[1].trim();
+  }
+  if (rest.startsWith("HEAD (no branch)")) {
+    return "HEAD";
+  }
+  const dotsIdx = rest.indexOf("...");
+  const branchPart = dotsIdx !== -1 ? rest.slice(0, dotsIdx) : rest.split(/\s+/)[0] ?? "";
+  return branchPart.trim() || undefined;
+}
+
+export function parsePorcelainStatusWithBranch(output: string): {
+  branch?: string;
+  entries: GitStatusEntry[];
+} {
+  let branch: string | undefined;
   const entries: GitStatusEntry[] = [];
   for (const rawLine of output.split("\n")) {
     const line = rawLine.replace(/\r$/, "");
+    if (line.startsWith("## ")) {
+      branch = parseBranchHeader(line);
+      continue;
+    }
     if (line.length < 4) continue;
     const x = line[0] ?? " ";
     const y = line[1] ?? " ";
@@ -50,7 +73,7 @@ function parsePorcelainStatus(output: string): GitStatusEntry[] {
       staged: x !== " " && x !== "?",
     });
   }
-  return entries;
+  return { branch, entries };
 }
 
 export async function getNodeGitStatus(
@@ -62,30 +85,21 @@ export async function getNodeGitStatus(
   branch?: string;
   entries: GitStatusEntry[];
 }> {
-  const branchRes = await sf.exec(
-    nodeId,
-    "git rev-parse --abbrev-ref HEAD",
-    basePath,
-    GIT_PROBE_TIMEOUT_MS,
-  );
-  if (branchRes.exitCode !== 0) {
-    return { isGitRepo: false, entries: [] };
-  }
-
   const statusRes = await sf.exec(
     nodeId,
-    "git -c core.quotepath=false status --porcelain=v1 -uall",
+    "git -c core.quotepath=false status --porcelain=v1 -b -uall",
     basePath,
     GIT_STATUS_TIMEOUT_MS,
   );
   if (statusRes.exitCode !== 0) {
-    return { isGitRepo: true, branch: branchRes.output.trim(), entries: [] };
+    return { isGitRepo: false, entries: [] };
   }
 
+  const parsed = parsePorcelainStatusWithBranch(statusRes.output);
   return {
     isGitRepo: true,
-    branch: branchRes.output.trim(),
-    entries: parsePorcelainStatus(statusRes.output),
+    branch: parsed.branch,
+    entries: parsed.entries,
   };
 }
 
@@ -95,16 +109,6 @@ export async function getNodeGitLog(
   basePath: string,
   limit = 60,
 ): Promise<{ isGitRepo: boolean; commits: GitLogEntry[] }> {
-  const probeRes = await sf.exec(
-    nodeId,
-    "git rev-parse --abbrev-ref HEAD",
-    basePath,
-    GIT_PROBE_TIMEOUT_MS,
-  );
-  if (probeRes.exitCode !== 0) {
-    return { isGitRepo: false, commits: [] };
-  }
-
   const isWindows = await resolveNodeIsWindows(sf, nodeId);
   const safeLimit = Math.min(200, Math.max(1, Math.floor(limit)));
   const fmt = shellQuote(GIT_LOG_FORMAT, isWindows);
@@ -115,8 +119,32 @@ export async function getNodeGitLog(
     GIT_STATUS_TIMEOUT_MS,
   );
 
+  if (logRes.exitCode !== 0) {
+    const out = (logRes.output ?? "").toLowerCase();
+    if (
+      out.includes("does not have any commits yet") ||
+      out.includes("bad default revision")
+    ) {
+      return { isGitRepo: true, commits: [] };
+    }
+    if (out.includes("not a git repository")) {
+      return { isGitRepo: false, commits: [] };
+    }
+    // Fallback probe only when exit code != 0 with an unrecognized error
+    const probeRes = await sf.exec(
+      nodeId,
+      "git rev-parse --is-inside-work-tree",
+      basePath,
+      GIT_PROBE_TIMEOUT_MS,
+    );
+    return {
+      isGitRepo: probeRes.exitCode === 0 && probeRes.output.trim() === "true",
+      commits: [],
+    };
+  }
+
   const commits: GitLogEntry[] = [];
-  if (logRes.exitCode === 0 && logRes.output) {
+  if (logRes.output) {
     for (const rawLine of logRes.output.split("\n")) {
       const line = rawLine.replace(/\r$/, "");
       if (!line.trim()) continue;
@@ -154,13 +182,24 @@ export async function getNodeGitFileOriginal(
   const qHeadPath = shellQuote(`HEAD:${scoped.displayPath}`, isWindows);
   const qRelPath = shellQuote(scoped.displayPath, isWindows);
 
-  const [origRes, diffRes] = await Promise.all([
+  const [origRes, headDiffRes] = await Promise.all([
     sf.exec(nodeId, `git -c core.quotepath=false show ${qHeadPath}`, basePath, GIT_STATUS_TIMEOUT_MS),
-    sf.exec(nodeId, `git -c core.quotepath=false diff -- ${qRelPath}`, basePath, GIT_STATUS_TIMEOUT_MS),
+    sf.exec(nodeId, `git -c core.quotepath=false diff HEAD -- ${qRelPath}`, basePath, GIT_STATUS_TIMEOUT_MS),
   ]);
+
+  let diff = headDiffRes.exitCode === 0 ? headDiffRes.output : "";
+  if (headDiffRes.exitCode !== 0) {
+    const fallbackDiff = await sf.exec(
+      nodeId,
+      `git -c core.quotepath=false diff -- ${qRelPath}`,
+      basePath,
+      GIT_STATUS_TIMEOUT_MS,
+    );
+    diff = fallbackDiff.exitCode === 0 ? fallbackDiff.output : "";
+  }
 
   return {
     original: origRes.exitCode === 0 ? origRes.output : "",
-    diff: diffRes.exitCode === 0 ? diffRes.output : "",
+    diff,
   };
 }

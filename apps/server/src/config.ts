@@ -77,11 +77,25 @@ function ensureConfigDir(): void {
   fs.mkdirSync(STUDIO_LOGS_DIR, { recursive: true, mode: 0o700 });
 }
 
+let storedConfigCache: StoredConfig | null = null;
+
+export function invalidateStoredConfigCache(): void {
+  storedConfigCache = null;
+}
+
 export function loadStoredConfig(): StoredConfig {
+  if (storedConfigCache !== null) {
+    return storedConfigCache;
+  }
   try {
-    if (!fs.existsSync(CONFIG_FILE)) return {};
+    if (!fs.existsSync(CONFIG_FILE)) {
+      storedConfigCache = {};
+      return storedConfigCache;
+    }
     const raw = fs.readFileSync(CONFIG_FILE, "utf8");
-    return JSON.parse(raw) as StoredConfig;
+    const parsed = JSON.parse(raw) as StoredConfig;
+    storedConfigCache = parsed && typeof parsed === "object" ? parsed : {};
+    return storedConfigCache;
   } catch {
     return {};
   }
@@ -100,6 +114,7 @@ export function saveStoredConfig(update: StoredConfig): StoredConfig {
   } catch {
     // ignore on platforms without POSIX chmod
   }
+  storedConfigCache = merged;
   return merged;
 }
 

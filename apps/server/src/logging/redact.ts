@@ -87,8 +87,13 @@ const SECRET_PATTERNS: Array<{ regex: RegExp; replace: (m: string) => string }> 
   },
 ];
 
+export interface ExactSecretEntry {
+  value: string;
+  mask: string;
+}
+
 export interface RedactContext {
-  getExactSecrets: () => Array<{ value: string; mask: string }>;
+  getExactSecrets: () => ExactSecretEntry[];
 }
 
 export function maskSecretValue(raw: string): string {
@@ -108,14 +113,12 @@ export function maskSecretValue(raw: string): string {
   return `${trimmed.slice(0, 4)}…${trimmed.slice(-4)}`;
 }
 
-export function redactString(input: string, ctx?: RedactContext): string {
+function redactStringWithSecrets(input: string, exactSecrets: readonly ExactSecretEntry[]): string {
   let out = input;
 
-  if (ctx) {
-    for (const item of ctx.getExactSecrets()) {
-      if (item.value && item.value.length >= 6 && out.includes(item.value)) {
-        out = out.split(item.value).join(item.mask);
-      }
+  for (const item of exactSecrets) {
+    if (item.value && item.value.length >= 6 && out.includes(item.value)) {
+      out = out.split(item.value).join(item.mask);
     }
   }
 
@@ -125,15 +128,20 @@ export function redactString(input: string, ctx?: RedactContext): string {
   return out;
 }
 
-/**
- * Recursive object-aware redactor.
- * Always clones and redacts structured JS values BEFORE JSON.stringify so escaping never breaks.
- */
-export function redactValue<T>(value: T, ctx?: RedactContext, seen = new WeakSet<object>()): T {
+export function redactString(input: string, ctx?: RedactContext): string {
+  const exactSecrets = ctx ? ctx.getExactSecrets() : [];
+  return redactStringWithSecrets(input, exactSecrets);
+}
+
+function redactValueInner<T>(
+  value: T,
+  exactSecrets: readonly ExactSecretEntry[],
+  seen: WeakSet<object>,
+): T {
   if (value === null || value === undefined) return value;
 
   if (typeof value === "string") {
-    return redactString(value, ctx) as T;
+    return redactStringWithSecrets(value, exactSecrets) as T;
   }
 
   if (typeof value !== "object") {
@@ -146,7 +154,7 @@ export function redactValue<T>(value: T, ctx?: RedactContext, seen = new WeakSet
   seen.add(value as object);
 
   if (Array.isArray(value)) {
-    return value.map((item) => redactValue(item, ctx, seen)) as T;
+    return value.map((item) => redactValueInner(item, exactSecrets, seen)) as T;
   }
 
   const out: Record<string, unknown> = {};
@@ -155,8 +163,18 @@ export function redactValue<T>(value: T, ctx?: RedactContext, seen = new WeakSet
     if (SENSITIVE_KEYS.has(lowerKey)) {
       out[k] = typeof v === "string" ? maskSecretValue(v) : "[REDACTED]";
     } else {
-      out[k] = redactValue(v, ctx, seen);
+      out[k] = redactValueInner(v, exactSecrets, seen);
     }
   }
   return out as T;
+}
+
+/**
+ * Recursive object-aware redactor.
+ * Always clones and redacts structured JS values BEFORE JSON.stringify so escaping never breaks.
+ * Resolves exact secrets once per root call to avoid repeating work on every string leaf.
+ */
+export function redactValue<T>(value: T, ctx?: RedactContext, seen = new WeakSet<object>()): T {
+  const exactSecrets = ctx ? ctx.getExactSecrets() : [];
+  return redactValueInner(value, exactSecrets, seen);
 }

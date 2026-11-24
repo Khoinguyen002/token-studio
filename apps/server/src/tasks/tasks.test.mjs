@@ -16,7 +16,7 @@ import { StudioRepository } from "../../dist/db/repository.js";
 import { nextCronTimestamp, parseCronExpression } from "../../dist/tasks/cron.js";
 import { TaskMcpServer } from "../../dist/tasks/mcp-server.js";
 import { ScheduleManager } from "../../dist/tasks/schedule-manager.js";
-import { BackgroundTaskManager } from "../../dist/tasks/task-manager.js";
+import { BackgroundTaskManager, validateSafeWakePattern } from "../../dist/tasks/task-manager.js";
 import { WakeupDispatcher } from "../../dist/tasks/wakeup-dispatcher.js";
 import { AgentSessionManager } from "../../dist/agent/sessions.js";
 import { ConcurrencySemaphore } from "@studio/adapters";
@@ -840,5 +840,22 @@ test("AgentSessionManager integration: taskMcp token injection, static prompt, w
     sm.shutdownAll();
     await tm.shutdownAll(1000);
     env.cleanup();
+  }
+});
+
+test("validateSafeWakePattern allows normal patterns and rejects ReDoS constructs", () => {
+  const ok1 = validateSafeWakePattern("Server listening on :(\\d+)");
+  assert.ok(ok1.test("Server listening on :4310"));
+  const ok2 = validateSafeWakePattern("(ready|started|compiled)");
+  assert.ok(ok2.test("Vite ready in 120ms"));
+  const ok3 = validateSafeWakePattern("^ERROR:\\s+[A-Z0-9_]+$");
+  assert.ok(ok3.test("ERROR: ECONNREFUSED"));
+
+  for (const dangerous of ["(a+)+$", "(\\w*)*", "(a|aa)+", "([a-z]+){1,}", "(\\w+)\\1"]) {
+    assert.throws(
+      () => validateSafeWakePattern(dangerous),
+      (err) => err && err.code === "INVALID_PATTERN",
+      `Expected ${dangerous} to be rejected`,
+    );
   }
 });
