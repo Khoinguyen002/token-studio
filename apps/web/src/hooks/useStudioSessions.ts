@@ -269,6 +269,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     };
   }, []);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  const explicitSelectionRef = useRef(false);
   const activeSessionRef = useRef<SessionDetail | null>(activeSession);
   const projectsRef = useRef<ProjectRecord[]>(projects);
   const pendingFilesRef = useRef<Record<string, PendingUploadFile[]>>(pendingFilesBySession);
@@ -504,6 +505,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     (sessionId: string | null) => {
       loadingOlderRef.current = false;
       setLoadingOlderTurns(false);
+      explicitSelectionRef.current = true;
       activeSessionIdRef.current = sessionId;
       setActiveSessionId(sessionId);
       if (sessionId) {
@@ -536,7 +538,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     void refreshLists()
       .then(async ({ sessions: loaded }) => {
         if (!active) return;
-        if (activeSessionIdRef.current) return;
+        if (explicitSelectionRef.current) return;
         const stored = sessionStorage.getItem(storageKey);
         const target =
           (stored && loaded.some((s) => s.id === stored) ? stored : loaded[0]?.id) ?? null;
