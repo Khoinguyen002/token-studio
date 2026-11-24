@@ -14,7 +14,7 @@ class StudioMessagingService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
         getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
             .edit().putString(MainActivity.KEY_TOKEN, token).apply()
-        // The WebView registers the new token with the server on next load.
+        onTokenRefreshed?.invoke(token)
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
@@ -25,11 +25,7 @@ class StudioMessagingService : FirebaseMessagingService() {
         val tag = data["tag"] ?: "studio"
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            nm.createNotificationChannel(
-                NotificationChannel(CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_HIGH),
-            )
-        }
+        ensureChannel(this)
         val open = Intent(this, MainActivity::class.java).apply {
             putExtra(MainActivity.EXTRA_URL, url)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -52,5 +48,21 @@ class StudioMessagingService : FirebaseMessagingService() {
 
     companion object {
         private const val CHANNEL = "studio_events"
+
+        @Volatile
+        var onTokenRefreshed: ((String) -> Unit)? = null
+
+        fun ensureChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        CHANNEL,
+                        context.getString(R.string.channel_name),
+                        NotificationManager.IMPORTANCE_HIGH,
+                    ),
+                )
+            }
+        }
     }
 }

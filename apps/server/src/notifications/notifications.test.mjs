@@ -4,22 +4,38 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
+import { isFcmUnregisteredResponse } from "../../dist/notifications/fcm.js";
 import { NotificationService, extractClientIp } from "../../dist/notifications/service.js";
 
-function make() {
+function make(nodesList = []) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "notif-"));
   const db = new DatabaseSync(":memory:");
   const warns = [];
+  const infos = [];
+  let currentNodes = nodesList;
   const svc = new NotificationService(db, {
     configDir: dir,
     repo: { getSession: () => ({ title: "T" }) },
-    sfClient: { listNodes: async () => ({ nodes: [] }) },
-    loggerBus: { warn: (...a) => warns.push(a) },
+    sfClient: { listNodes: async () => ({ nodes: currentNodes }) },
+    loggerBus: {
+      warn: (...a) => warns.push(a),
+      info: (...a) => infos.push(a),
+    },
     hasQueuedMessages: () => false,
   });
   const sent = [];
+  const origNotify = svc.notify.bind(svc);
   svc.notify = async (p) => (sent.push(p), { sent: 0 });
-  return { svc, sent, warns };
+  return {
+    svc,
+    origNotify,
+    sent,
+    warns,
+    infos,
+    setNodes: (n) => {
+      currentNodes = n;
+    },
+  };
 }
 
 test("extractClientIp prefers cf-connecting-ip", () => {
@@ -27,17 +43,23 @@ test("extractClientIp prefers cf-connecting-ip", () => {
   assert.equal(extractClientIp((n) => h[n]), "1.2.3.4");
 });
 
-test("first IP is baseline, new IP alerts, repeat is silent", () => {
-  const { svc, sent } = make();
-  svc.recordAccess("a@x.com", "1.1.1.1", "ua", "VN");
+test("recordAccess logs IPs without sending push alerts and verifyIp is absent", () => {
+  const { svc, sent, infos } = make();
+  assert.equal(typeof svc.verifyIp, "undefined");
+
+  svc.recordAccess("a@x.com", "1.1.1.1", "ua1", "VN");
+  svc.recordAccess("a@x.com", "1.1.1.1", "ua1", "VN");
+  svc.recordAccess("a@x.com", "2.2.2.2", "ua2", "US");
+
   assert.equal(sent.length, 0);
-  svc.recordAccess("a@x.com", "1.1.1.1", "ua", "VN");
-  assert.equal(sent.length, 0);
-  svc.recordAccess("a@x.com", "2.2.2.2", "ua", "US");
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].kind, "ip");
-  assert.equal(sent[0].force, true);
-  assert.equal(svc.listAccessIps().length, 2);
+  assert.equal(infos.length, 2);
+  const rows = svc.listAccessIps();
+  assert.equal(rows.length, 2);
+  const us = rows.find((r) => r.ip === "2.2.2.2");
+  assert.equal(us.country, "US");
+  assert.equal(us.userAgent, "ua2");
+  assert.equal(us.hits, 1);
+  assert.equal("verified" in us, false);
 });
 
 test("turn_done notifies, aborted does not", () => {
@@ -58,20 +80,103 @@ test("device upsert/prefs/remove", () => {
   assert.equal(svc.listDevices().length, 0);
 });
 
-test("unverified IP re-alerts after cooldown, verify silences it", () => {
-  const { svc, sent } = make();
-  svc.recordAccess("a@x.com", "1.1.1.1", "ua", "VN");
-  svc.recordAccess("a@x.com", "2.2.2.2", "ua", "US");
+test("focus suppression skips turn/node notifications when client is focused unless forced", async () => {
+  const { svc, origNotify } = make();
+  svc.setPresence("c1", true);
+  const skipped = await origNotify({
+    kind: "turn",
+    title: "T",
+    body: "B",
+    url: "/",
+    tag: "t1",
+  });
+  assert.deepEqual(skipped, { sent: 0, skipped: "focused" });
+
+  const forced = await origNotify({
+    kind: "test",
+    title: "T",
+    body: "B",
+    url: "/",
+    tag: "t2",
+    force: true,
+  });
+  assert.equal(forced.skipped, undefined);
+
+  svc.setPresence("c1", false);
+  const afterBlur = await origNotify({
+    kind: "node",
+    title: "N",
+    body: "B",
+    url: "/",
+    tag: "n1",
+  });
+  assert.equal(afterBlur.skipped, undefined);
+});
+
+test("node watcher debounces flapping and notifies after two consecutive flips", async () => {
+  const { svc, sent, setNodes } = make([{ id: "n1", name: "PC", online: true }]);
+  await svc.pollNodesOnce(); // seed
+  assert.equal(sent.length, 0);
+
+  // Flip offline once: pending, no notification
+  setNodes([{ id: "n1", name: "PC", online: false }]);
+  await svc.pollNodesOnce();
+  assert.equal(sent.length, 0);
+
+  // Flaps back online: resets pending, no notification
+  setNodes([{ id: "n1", name: "PC", online: true }]);
+  await svc.pollNodesOnce();
+  assert.equal(sent.length, 0);
+
+  // Two consecutive offline polls -> fires notification once
+  setNodes([{ id: "n1", name: "PC", online: false }]);
+  await svc.pollNodesOnce();
+  assert.equal(sent.length, 0);
+  await svc.pollNodesOnce();
   assert.equal(sent.length, 1);
-  assert.equal(svc.listAccessIps().find((r) => r.ip === "1.1.1.1").verified, true);
-  assert.equal(svc.listAccessIps().find((r) => r.ip === "2.2.2.2").verified, false);
-  const realNow = Date.now;
-  Date.now = () => realNow() + 7 * 3600_000;
-  svc.recordAccess("a@x.com", "2.2.2.2", "ua", "US");
-  assert.equal(sent.length, 2);
-  assert.ok(svc.verifyIp("a@x.com", "2.2.2.2"));
-  Date.now = () => realNow() + 20 * 3600_000;
-  svc.recordAccess("a@x.com", "2.2.2.2", "ua", "US");
-  Date.now = realNow;
-  assert.equal(sent.length, 2);
+  assert.equal(sent[0].kind, "node");
+  assert.match(sent[0].title, /Node offline/);
+});
+
+test("isFcmUnregisteredResponse only flags invalid/unregistered tokens, not generic INVALID_ARGUMENT", () => {
+  assert.equal(
+    isFcmUnregisteredResponse(
+      404,
+      JSON.stringify({
+        error: {
+          code: 404,
+          status: "NOT_FOUND",
+          details: [{ "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError", errorCode: "UNREGISTERED" }],
+        },
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isFcmUnregisteredResponse(
+      400,
+      JSON.stringify({
+        error: {
+          code: 400,
+          message: "The registration token is not a valid FCM registration token",
+          status: "INVALID_ARGUMENT",
+        },
+      }),
+    ),
+    true,
+  );
+  assert.equal(
+    isFcmUnregisteredResponse(
+      400,
+      JSON.stringify({
+        error: {
+          code: 400,
+          message: "Invalid data payload value",
+          status: "INVALID_ARGUMENT",
+          details: [{ errorCode: "INVALID_ARGUMENT" }],
+        },
+      }),
+    ),
+    false,
+  );
 });

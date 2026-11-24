@@ -4,7 +4,10 @@ import { extractClientIp, requestEmail } from "../notifications/service.js";
 import type { ServerDeps } from "./deps.js";
 
 const SubscribeSchema = z.object({
-  endpoint: z.string().url(),
+  endpoint: z
+    .string()
+    .url()
+    .refine((u) => u.startsWith("https://"), "Endpoint must use HTTPS"),
   keys: z.object({ p256dh: z.string(), auth: z.string() }),
   label: z.string().max(120).optional(),
 });
@@ -102,17 +105,4 @@ export function registerNotificationRoutes(app: Hono, deps: ServerDeps): void {
       currentEmail: requestEmail.get(c.req.raw) ?? null,
     }),
   );
-
-  app.post("/api/notifications/access-ips/verify", async (c) => {
-    const parsed = z
-      .object({ email: z.string().min(1), ip: z.string().min(1), verified: z.boolean().optional() })
-      .safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return c.json({ error: "Invalid body" }, 400);
-    const ok = notifications.verifyIp(
-      parsed.data.email,
-      parsed.data.ip,
-      parsed.data.verified ?? true,
-    );
-    return ok ? c.json({ ok: true }) : c.json({ error: "IP not found" }, 404);
-  });
 }

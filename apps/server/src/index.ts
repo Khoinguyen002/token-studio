@@ -344,6 +344,7 @@ app.get("*", (c) => {
     ".ico": "image/x-icon",
     ".woff2": "font/woff2",
     ".json": "application/json",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
   };
   const cacheControl =
     ext === ".html"

@@ -1,11 +1,13 @@
-import { Bell, BellOff, Send, ShieldAlert, Smartphone, Monitor } from "lucide-react";
+import { Bell, BellOff, Monitor, ScrollText, Send, Smartphone } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../lib/api";
 import {
   disableWebPush,
   enableWebPush,
+  getAndroidFcmToken,
   getWebPushSubscription,
   isAndroidApp,
+  registerAndroidFcm,
   webPushSupported,
 } from "../lib/notifications";
 import { Button } from "./ui/Button";
@@ -43,20 +45,23 @@ export function NotificationsSettingsTab({ onToast }: Props) {
   const [cfg, setCfg] = useState<Config | null>(null);
   const [ips, setIps] = useState<Ips>([]);
   const [currentIp, setCurrentIp] = useState<string>("");
+  const [currentEmail, setCurrentEmail] = useState<string | null>(null);
   const [thisEndpoint, setThisEndpoint] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
     try {
+      const android = isAndroidApp();
       const [c, i, sub] = await Promise.all([
         api.notifConfig(),
         api.notifAccessIps(),
-        getWebPushSubscription().catch(() => null),
+        android ? Promise.resolve(null) : getWebPushSubscription().catch(() => null),
       ]);
       setCfg(c);
       setIps(i.items);
       setCurrentIp(i.currentIp);
-      setThisEndpoint(sub?.endpoint ?? null);
+      setCurrentEmail(i.currentEmail);
+      setThisEndpoint(android ? getAndroidFcmToken() : (sub?.endpoint ?? null));
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Không tải được cấu hình thông báo", "error");
     }
@@ -68,7 +73,7 @@ export function NotificationsSettingsTab({ onToast }: Props) {
 
   const android = isAndroidApp();
   const supported = webPushSupported();
-  const thisDevice = cfg?.devices.find((d) => d.endpoint === thisEndpoint);
+  const thisDevice = thisEndpoint ? cfg?.devices.find((d) => d.endpoint === thisEndpoint) : undefined;
 
   const run = async (fn: () => Promise<void>, okMsg?: string) => {
     setBusy(true);
@@ -91,12 +96,32 @@ export function NotificationsSettingsTab({ onToast }: Props) {
           <span>Thông báo đẩy</span>
         </div>
         <p className="text-[11.5px] text-zinc-500 leading-relaxed">
-          Chỉ gửi khi không có cửa sổ K Studio nào đang được focus. Cảnh báo IP lạ luôn được gửi.
+          Chỉ gửi khi không có cửa sổ K Studio nào đang được focus.
         </p>
         {android ? (
-          <p className="text-xs text-zinc-400">
-            Ứng dụng Android tự đăng ký FCM. Thiết bị này đã được tính vào danh sách bên dưới.
-          </p>
+          !thisEndpoint ? (
+            <p className="text-xs text-amber-300">
+              Ứng dụng Android chưa có FCM token (APK chưa kèm Firebase config hoặc đang khởi tạo).
+            </p>
+          ) : thisDevice ? (
+            <p className="text-xs text-zinc-400">
+              Ứng dụng Android đã đăng ký FCM cho thiết bị này.
+            </p>
+          ) : (
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  const ok = await registerAndroidFcm();
+                  if (!ok) throw new Error("Không lấy được FCM token");
+                }, "Đã đăng ký lại thiết bị Android")
+              }
+            >
+              <Smartphone className="w-3.5 h-3.5" /> Đăng ký lại trên thiết bị này
+            </Button>
+          )
         ) : !supported ? (
           <p className="text-xs text-zinc-500">
             Trình duyệt không hỗ trợ Web Push (iOS cần cài PWA lên Màn hình chính).
@@ -159,7 +184,7 @@ export function NotificationsSettingsTab({ onToast }: Props) {
                     <Monitor className="w-3.5 h-3.5 text-coastal-400 shrink-0" />
                   )}
                   <span className="truncate">{d.label || d.kind}</span>
-                  {d.endpoint === thisEndpoint && (
+                  {thisEndpoint && d.endpoint === thisEndpoint && (
                     <span className="text-[10px] text-amber-300">(thiết bị này)</span>
                   )}
                 </span>
@@ -191,49 +216,36 @@ export function NotificationsSettingsTab({ onToast }: Props) {
 
       <div className="space-y-2">
         <div className="flex items-center gap-2 text-xs font-medium text-zinc-300">
-          <ShieldAlert className="w-3.5 h-3.5 text-amber-400" /> Nhật ký IP truy cập
+          <ScrollText className="w-3.5 h-3.5 text-amber-400" /> Nhật ký IP truy cập
         </div>
         <div className="rounded-xl bg-agy-surface/75 border border-white/[0.07] divide-y divide-white/[0.06]">
           {ips.length === 0 && <p className="p-3 text-xs text-zinc-600">Chưa có dữ liệu.</p>}
-          {ips.map((r) => (
-            <div key={`${r.email}|${r.ip}`} className="p-3 text-[11.5px] space-y-0.5">
-              <div className="flex items-center justify-between gap-2 text-zinc-200">
-                <span className="font-mono flex flex-wrap items-center gap-1.5">
-                  {r.ip}
-                  {r.country ? ` · ${r.country}` : ""}
-                  {r.ip === currentIp && (
-                    <span className="text-[10px] font-sans text-emerald-300">(thiết bị này)</span>
-                  )}
-                  {r.verified ? (
-                    <span className="text-[10px] font-sans text-zinc-500">đã xác minh</span>
-                  ) : (
-                    <span className="text-[10px] font-sans text-amber-300">chưa xác minh</span>
-                  )}
-                </span>
-                <span className="flex items-center gap-2 shrink-0">
-                  <span className="text-zinc-500">{r.hits}×</span>
-                  <Button
-                    size="sm"
-                    variant={r.verified ? "ghost" : "secondary"}
-                    disabled={busy}
-                    onClick={() =>
-                      void run(
-                        () => api.notifVerifyIp(r.email, r.ip, !r.verified).then(() => undefined),
-                        r.verified ? "Đã bỏ xác minh IP" : "Đã xác minh IP",
-                      )
-                    }
-                  >
-                    {r.verified ? "Bỏ xác minh" : "Xác minh"}
-                  </Button>
-                </span>
+          {ips.map((r) => {
+            const isCurrent =
+              r.ip === currentIp && (!currentEmail || r.email === currentEmail);
+            return (
+              <div key={`${r.email}|${r.ip}`} className="p-3 text-[11.5px] space-y-0.5">
+                <div className="flex items-center justify-between gap-2 text-zinc-200">
+                  <span className="font-mono flex flex-wrap items-center gap-1.5">
+                    {r.ip}
+                    {r.country ? ` · ${r.country}` : ""}
+                    {isCurrent && (
+                      <span className="text-[10px] font-sans text-amber-300">(thiết bị này)</span>
+                    )}
+                  </span>
+                  <span className="text-zinc-500 shrink-0">{r.hits}×</span>
+                </div>
+                <div className="text-zinc-500 truncate">{r.email}</div>
+                {r.userAgent && (
+                  <div className="text-zinc-500 truncate">{r.userAgent}</div>
+                )}
+                <div className="text-zinc-600">
+                  Lần đầu {new Date(r.firstSeen).toLocaleString()} · gần nhất{" "}
+                  {new Date(r.lastSeen).toLocaleString()}
+                </div>
               </div>
-              <div className="text-zinc-500 truncate">{r.email}</div>
-              <div className="text-zinc-600">
-                Lần đầu {new Date(r.firstSeen).toLocaleString()} · gần nhất{" "}
-                {new Date(r.lastSeen).toLocaleString()}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     </div>

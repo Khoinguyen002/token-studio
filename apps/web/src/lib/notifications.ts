@@ -1,4 +1,4 @@
-import { api } from "./api";
+import { api, getClientToken } from "./api";
 
 declare global {
   interface Window {
@@ -24,6 +24,10 @@ export function isAndroidApp(): boolean {
   return typeof window !== "undefined" && Boolean(window.TokenStudioAndroid);
 }
 
+export function getAndroidFcmToken(): string | null {
+  return window.TokenStudioAndroid?.getFcmToken?.()?.trim() || null;
+}
+
 export function webPushSupported(): boolean {
   return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 }
@@ -34,6 +38,15 @@ function urlBase64ToUint8Array(b64: string): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(new ArrayBuffer(raw.length));
   for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
   return out;
+}
+
+function sameBytes(a: ArrayBuffer | null | undefined, b: Uint8Array): boolean {
+  if (!a || a.byteLength !== b.byteLength) return false;
+  const view = new Uint8Array(a);
+  for (let i = 0; i < view.length; i++) {
+    if (view[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 export async function getWebPushSubscription(): Promise<PushSubscription | null> {
@@ -49,11 +62,17 @@ export async function enableWebPush(): Promise<void> {
   const reg = await navigator.serviceWorker.register("/sw.js");
   await navigator.serviceWorker.ready;
   const cfg = await api.notifConfig();
+  const appKey = urlBase64ToUint8Array(cfg.vapidPublicKey);
+  let existing = await reg.pushManager.getSubscription();
+  if (existing && !sameBytes(existing.options?.applicationServerKey, appKey)) {
+    await existing.unsubscribe().catch(() => undefined);
+    existing = null;
+  }
   const sub =
-    (await reg.pushManager.getSubscription()) ??
+    existing ??
     (await reg.pushManager.subscribe({
       userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(cfg.vapidPublicKey),
+      applicationServerKey: appKey,
     }));
   const json = sub.toJSON();
   if (!json.endpoint || !json.keys?.p256dh || !json.keys.auth) {
@@ -74,9 +93,15 @@ export async function disableWebPush(): Promise<void> {
 }
 
 async function registerAndroidToken(token: string): Promise<void> {
-  if (!token) return;
   const label = window.TokenStudioAndroid?.getDeviceLabel?.() || "Android app";
-  await api.notifRegisterFcm(token, label).catch(() => undefined);
+  await api.notifRegisterFcm(token, label);
+}
+
+export async function registerAndroidFcm(): Promise<boolean> {
+  const token = getAndroidFcmToken();
+  if (!token) return false;
+  await registerAndroidToken(token);
+  return true;
 }
 
 /** Called once at app start: SW registration, focus heartbeat, Android FCM token bridge. */
@@ -107,15 +132,23 @@ export function initNotifications(): void {
   window.addEventListener("focus", sync);
   window.addEventListener("blur", sync);
   window.addEventListener("pagehide", () => {
-    const blob = new Blob([JSON.stringify({ clientId: id, focused: false })], {
-      type: "application/json",
-    });
-    navigator.sendBeacon?.("/api/notifications/presence", blob);
+    const token = getClientToken();
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (token) headers["x-studio-token"] = token;
+    void fetch("/api/notifications/presence", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ clientId: id, focused: false }),
+      keepalive: true,
+    }).catch(() => undefined);
   });
   sync();
 
   if (window.TokenStudioAndroid) {
-    window.__onFcmToken = (t) => void registerAndroidToken(t);
-    void registerAndroidToken(window.TokenStudioAndroid.getFcmToken?.() ?? "");
+    window.__onFcmToken = (t) => {
+      if (t) void registerAndroidToken(t).catch(() => undefined);
+    };
+    const initialToken = getAndroidFcmToken();
+    if (initialToken) void registerAndroidToken(initialToken).catch(() => undefined);
   }
 }

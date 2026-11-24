@@ -504,6 +504,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     (sessionId: string | null) => {
       loadingOlderRef.current = false;
       setLoadingOlderTurns(false);
+      activeSessionIdRef.current = sessionId;
       setActiveSessionId(sessionId);
       if (sessionId) {
         sessionStorage.setItem(storageKey, sessionId);
@@ -535,10 +536,12 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     void refreshLists()
       .then(async ({ sessions: loaded }) => {
         if (!active) return;
+        if (activeSessionIdRef.current) return;
         const stored = sessionStorage.getItem(storageKey);
         const target =
           (stored && loaded.some((s) => s.id === stored) ? stored : loaded[0]?.id) ?? null;
         if (target) {
+          activeSessionIdRef.current = target;
           setActiveSessionId(target);
           await loadSessionDetail(target);
         }

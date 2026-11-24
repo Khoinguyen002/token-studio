@@ -8,7 +8,7 @@ import type { LoggerBus } from "../logging/bus.js";
 import type { SfClient } from "../nodes/sf-client.js";
 import { FcmClient, FcmUnregisteredError } from "./fcm.js";
 
-export type NotifyKind = "turn" | "node" | "ip" | "test";
+export type NotifyKind = "turn" | "node" | "test";
 
 export interface NotifyPayload {
   kind: NotifyKind;
@@ -17,7 +17,7 @@ export interface NotifyPayload {
   /** In-app deep link, e.g. `/?session=<id>`. */
   url: string;
   tag: string;
-  /** Skip the "app is focused" suppression (security alerts, tests). */
+  /** Skip the "app is focused" suppression (tests). */
   force?: boolean;
 }
 
@@ -45,13 +45,11 @@ export interface AccessIpRow {
   firstSeen: number;
   lastSeen: number;
   hits: number;
-  verified: boolean;
 }
 
 /** Verified identity (CF Access email / "token") per request, set by the auth middleware. */
 export const requestEmail = new WeakMap<Request, string>();
 
-const UNVERIFIED_REALERT_MS = 6 * 60 * 60 * 1000;
 const FOCUS_TTL_MS = 45_000;
 const NODE_POLL_MS = 15_000;
 const IP_TOUCH_THROTTLE_MS = 60_000;
@@ -87,12 +85,6 @@ function ensureTables(db: DatabaseSync): void {
       PRIMARY KEY (email, ip)
     );
   `);
-  const cols = db.prepare("PRAGMA table_info(access_ips)").all() as Array<{ name?: string }>;
-  if (!cols.some((c) => c.name === "verified")) {
-    // Pre-existing rows were already seen and accepted: treat them as verified.
-    db.exec("ALTER TABLE access_ips ADD COLUMN verified INTEGER NOT NULL DEFAULT 0;");
-    db.exec("UPDATE access_ips SET verified = 1;");
-  }
 }
 
 export class NotificationService {
@@ -101,11 +93,11 @@ export class NotificationService {
   private readonly vapidPublicKey: string;
   private readonly presence = new Map<string, number>();
   private readonly ipTouched = new Map<string, number>();
-  private readonly knownIps = new Map<string, { verified: boolean; lastAlert: number }>();
-  private readonly seededEmails = new Set<string>();
+  private readonly knownIps = new Set<string>();
   private nodeState = new Map<string, { online: boolean; name: string; pending?: boolean }>();
   private nodeTimer: NodeJS.Timeout | null = null;
   private nodeSeeded = false;
+  private nodePollInFlight = false;
 
   constructor(
     db: DatabaseSync,
@@ -122,15 +114,14 @@ export class NotificationService {
     this.fcm = new FcmClient(path.join(deps.configDir, "fcm-service-account.json"));
     const vapid = this.loadOrCreateVapid();
     this.vapidPublicKey = vapid.publicKey;
-    webpush.setVapidDetails("mailto:admin@dounus.id.vn", vapid.publicKey, vapid.privateKey);
-    const rows = db.prepare("SELECT email, ip, verified FROM access_ips").all() as Array<{
+    const vapidSubject = process.env.STUDIO_VAPID_SUBJECT?.trim() || "mailto:admin@dounus.id.vn";
+    webpush.setVapidDetails(vapidSubject, vapid.publicKey, vapid.privateKey);
+    const rows = db.prepare("SELECT email, ip FROM access_ips").all() as Array<{
       email: string;
       ip: string;
-      verified: number;
     }>;
     for (const r of rows) {
-      this.knownIps.set(`${r.email}|${r.ip}`, { verified: r.verified === 1, lastAlert: Date.now() });
-      this.seededEmails.add(r.email);
+      this.knownIps.add(`${r.email}|${r.ip}`);
     }
   }
 
@@ -200,8 +191,9 @@ export class NotificationService {
     const id = existing?.id ?? crypto.randomUUID();
     if (existing) {
       this.db
-        .prepare("UPDATE push_devices SET keys_json=?, email=?, label=? WHERE id=?")
+        .prepare("UPDATE push_devices SET kind=?, keys_json=?, email=?, label=? WHERE id=?")
         .run(
+          input.kind,
           input.keys ? JSON.stringify(input.keys) : null,
           input.email ?? null,
           input.label ?? "",
@@ -247,7 +239,7 @@ export class NotificationService {
 
   // ---------- sending ----------
   async notify(payload: NotifyPayload): Promise<{ sent: number; skipped?: string }> {
-    if (!payload.force && payload.kind !== "ip" && this.isAnyClientFocused()) {
+    if (!payload.force && this.isAnyClientFocused()) {
       return { sent: 0, skipped: "focused" };
     }
     const devices = this.listDevices().filter((d) => {
@@ -319,44 +311,49 @@ export class NotificationService {
     });
   }
 
+  async pollNodesOnce(): Promise<void> {
+    if (this.nodePollInFlight) return;
+    this.nodePollInFlight = true;
+    try {
+      const { nodes } = await this.deps.sfClient.listNodes();
+      const next = new Map<string, { online: boolean; name: string; pending?: boolean }>();
+      for (const n of nodes) {
+        const prev = this.nodeState.get(n.id);
+        if (!this.nodeSeeded || !prev) {
+          next.set(n.id, { online: n.online, name: n.name });
+          continue;
+        }
+        if (prev.online === n.online) {
+          next.set(n.id, { online: n.online, name: n.name });
+          continue;
+        }
+        // Debounce flapping: require the new state to hold for two consecutive polls.
+        if (!prev.pending) {
+          next.set(n.id, { ...prev, name: n.name, pending: true });
+          continue;
+        }
+        next.set(n.id, { online: n.online, name: n.name });
+        this.fire({
+          kind: "node",
+          title: n.online ? `Node online · ${n.name}` : `Node offline · ${n.name}`,
+          body: n.online ? "Máy đã kết nối lại với Hub." : "Máy đã mất kết nối với Hub.",
+          url: "/",
+          tag: `node-${n.id}`,
+        });
+      }
+      this.nodeState = next;
+      this.nodeSeeded = true;
+    } catch {
+      // hub unreachable: keep the previous state
+    } finally {
+      this.nodePollInFlight = false;
+    }
+  }
+
   startNodeWatcher(): void {
     if (this.nodeTimer) return;
-    const tick = async () => {
-      try {
-        const { nodes } = await this.deps.sfClient.listNodes();
-        const next = new Map<string, { online: boolean; name: string; pending?: boolean }>();
-        for (const n of nodes) {
-          const prev = this.nodeState.get(n.id);
-          if (!this.nodeSeeded || !prev) {
-            next.set(n.id, { online: n.online, name: n.name });
-            continue;
-          }
-          if (prev.online === n.online) {
-            next.set(n.id, { online: n.online, name: n.name });
-            continue;
-          }
-          // Debounce flapping: require the new state to hold for two consecutive polls.
-          if (!prev.pending) {
-            next.set(n.id, { ...prev, name: n.name, pending: true });
-            continue;
-          }
-          next.set(n.id, { online: n.online, name: n.name });
-          this.fire({
-            kind: "node",
-            title: n.online ? `Node online · ${n.name}` : `Node offline · ${n.name}`,
-            body: n.online ? "Máy đã kết nối lại với Hub." : "Máy đã mất kết nối với Hub.",
-            url: "/",
-            tag: `node-${n.id}`,
-          });
-        }
-        this.nodeState = next;
-        this.nodeSeeded = true;
-      } catch {
-        // hub unreachable: keep the previous state
-      }
-    };
-    void tick();
-    this.nodeTimer = setInterval(() => void tick(), NODE_POLL_MS);
+    void this.pollNodesOnce();
+    this.nodeTimer = setInterval(() => void this.pollNodesOnce(), NODE_POLL_MS);
     this.nodeTimer.unref?.();
   }
 
@@ -365,64 +362,32 @@ export class NotificationService {
     this.nodeTimer = null;
   }
 
-  // ---------- IP audit ----------
+  // ---------- IP audit (log-only) ----------
   recordAccess(email: string, ip: string, ua: string | undefined, country: string | undefined): void {
     if (!ip || ip === "unknown") return;
     const key = `${email}|${ip}`;
     const now = Date.now();
-    const known = this.knownIps.get(key);
-    if (known) {
+    if (this.knownIps.has(key)) {
       const last = this.ipTouched.get(key) ?? 0;
-      if (!known.verified && now - known.lastAlert >= UNVERIFIED_REALERT_MS) {
-        known.lastAlert = now;
-        this.alertIp(email, ip, country);
-      }
       if (now - last < IP_TOUCH_THROTTLE_MS) return;
       this.ipTouched.set(key, now);
       this.db
         .prepare(
-          "UPDATE access_ips SET last_seen=?, hits=hits+1, user_agent=COALESCE(?, user_agent) WHERE email=? AND ip=?",
+          "UPDATE access_ips SET last_seen=?, hits=hits+1, user_agent=COALESCE(?, user_agent), country=COALESCE(?, country) WHERE email=? AND ip=?",
         )
-        .run(now, ua ?? null, email, ip);
+        .run(now, ua ?? null, country ?? null, email, ip);
       return;
     }
-    const firstForEmail = !this.seededEmails.has(email);
-    this.knownIps.set(key, { verified: firstForEmail, lastAlert: now });
-    this.seededEmails.add(email);
+    this.knownIps.add(key);
     this.ipTouched.set(key, now);
     this.db
       .prepare(
-        "INSERT OR IGNORE INTO access_ips (email, ip, country, user_agent, first_seen, last_seen, verified) VALUES (?,?,?,?,?,?,?)",
+        "INSERT OR IGNORE INTO access_ips (email, ip, country, user_agent, first_seen, last_seen) VALUES (?,?,?,?,?,?)",
       )
-      .run(email, ip, country ?? null, ua ?? null, now, now, firstForEmail ? 1 : 0);
-    if (firstForEmail) return; // baseline, nothing to compare against
-    this.alertIp(email, ip, country);
-  }
-
-  private alertIp(email: string, ip: string, country: string | undefined): void {
-    this.deps.loggerBus.warn("http", "security.new_ip", `Unverified IP ${ip} for ${email}`, {
+      .run(email, ip, country ?? null, ua ?? null, now, now);
+    this.deps.loggerBus.info("http", "access.new_ip", `New IP ${ip} for ${email}`, {
       data: { ip, country, email },
     });
-    this.fire({
-      kind: "ip",
-      title: "Cảnh báo: IP lạ truy cập",
-      body: `${email} · ${ip}${country ? ` (${country})` : ""}`,
-      url: "/",
-      tag: `ip-${ip}`,
-      force: true,
-    });
-  }
-
-  verifyIp(email: string, ip: string, verified = true): boolean {
-    const res = this.db
-      .prepare("UPDATE access_ips SET verified = ? WHERE email = ? AND ip = ?")
-      .run(verified ? 1 : 0, email, ip);
-    const known = this.knownIps.get(`${email}|${ip}`);
-    if (known) {
-      known.verified = verified;
-      known.lastAlert = Date.now();
-    }
-    return Number(res.changes) > 0;
   }
 
   listAccessIps(limit = 100): AccessIpRow[] {
@@ -437,7 +402,6 @@ export class NotificationService {
       firstSeen: Number(r.first_seen),
       lastSeen: Number(r.last_seen),
       hits: Number(r.hits),
-      verified: Number(r.verified) === 1,
     }));
   }
 }

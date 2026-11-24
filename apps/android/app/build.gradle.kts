@@ -17,7 +17,7 @@ android {
         applicationId = "vn.id.dounus.kstudio"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
         versionName = "1.0.0"
         buildConfigField("String", "STUDIO_URL", "\"$studioUrl\"")
         buildConfigField("boolean", "HAS_FIREBASE", hasFirebase.toString())
@@ -54,7 +54,6 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("androidx.webkit:webkit:1.11.0")
     implementation(platform("com.google.firebase:firebase-bom:33.1.2"))
     implementation("com.google.firebase:firebase-messaging")
 }

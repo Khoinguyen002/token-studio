@@ -514,6 +514,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       } catch {
         return;
       }
+      if (u.origin !== window.location.origin) return;
+      if (u.pathname === "/" && !u.search && window.location.pathname.startsWith("/node/")) return;
       const sid = u.searchParams.get("session");
       if (u.pathname === `/node/${encodeURIComponent(workspaceNodeId)}` && sid) {
         selectSessionRef.current(sid);
