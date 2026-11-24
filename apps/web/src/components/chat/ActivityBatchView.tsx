@@ -588,7 +588,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
             <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/row:text-zinc-300 shrink-0 transition-colors" />
           )}
         </button>
-        {/(^|__|:)schedule$/.test(tool.name) && <ScheduleToolDetail tool={tool} />}
+        {open && /(^|__|:)schedule$/.test(tool.name) && <ScheduleToolDetail tool={tool} />}
         {open && <ToolTraceDetail tool={tool} relFile={relFile} onOpenFile={onOpenFile} />}
       </div>
     );
@@ -654,13 +654,6 @@ export const ActivityBatchView = memo(function ActivityBatchView({
             )}
           </button>
         ))}
-
-      {/* Schedule purpose stays readable without expanding: when the batch is
-          collapsed the sub-row detail blocks are hidden, so surface them here. */}
-      {!isExpanded &&
-        batch.tools
-          .filter((t) => /(^|__|:)schedule$/.test(t.name))
-          .map((t) => <ScheduleToolDetail key={`sched:${t.id}`} tool={t} />)}
 
       <div
         className={`grid transition-[grid-template-rows,opacity] duration-250 ease-out ${
