@@ -1173,6 +1173,7 @@ export class AgentSessionManager {
       clientTurnId: params.clientTurnId,
       seq: storedTurn.seq,
       prompt: params.prompt,
+      attachedContext: params.attachedContext,
       adapterId: params.adapterId,
       model: params.model,
       permissionMode: params.permissionMode,

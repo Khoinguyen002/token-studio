@@ -43,7 +43,7 @@ import { api } from "../lib/api";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 import { cn } from "../lib/cn";
 import { ChatComposer, SANDBOX_MODES } from "./chat/ChatComposer";
-import { formatCompactTokens, formatIdleDuration } from "./chat/formatters";
+import { formatCompactTokens, formatIdleDuration, type OpenFileOptions } from "./chat/formatters";
 import {
   ImagePreviewModal,
   type ImagePreviewState,
@@ -74,7 +74,7 @@ interface ChatCanvasProps {
   isSubmitting: boolean;
   showDrawer: boolean;
   onToggleDrawer: () => void;
-  onOpenFileInDrawer: (relPath: string) => void;
+  onOpenFileInDrawer: (relPath: string, opts?: OpenFileOptions) => void;
   onDraftChange: (val: string) => void;
   onRemoveContext: (idx: number) => void;
   onAddFiles: (files: File[]) => void;
@@ -235,7 +235,14 @@ export function ChatCanvas({
       const sessionId = session?.id;
       const workDir = session?.workDir;
       if (!sessionId || !workDir) return;
-      let rel = ref.replace(/^\.\//, "");
+      const lineMatch = /^(.*?):(\d+)(?:-(\d+))?$/.exec(ref.trim());
+      const rawPath = lineMatch ? lineMatch[1]! : ref.trim();
+      const startLine = lineMatch ? Number(lineMatch[2]) : undefined;
+      const endLine = lineMatch?.[3] ? Number(lineMatch[3]) : startLine;
+      const lineOpts: OpenFileOptions | undefined =
+        startLine && Number.isFinite(startLine) ? { startLine, endLine } : undefined;
+
+      let rel = rawPath.replace(/^\.\//, "");
       const root = workDir.endsWith("/") ? workDir : `${workDir}/`;
       if (rel.startsWith(root)) rel = rel.slice(root.length);
       if (rel.includes("/")) {
@@ -243,7 +250,7 @@ export function ChatCanvas({
           onNotify(`File nằm ngoài workspace: ${ref}`, "info");
           return;
         }
-        onOpenFileInDrawer(rel);
+        onOpenFileInDrawer(rel, lineOpts);
         return;
       }
       try {
@@ -266,7 +273,7 @@ export function ChatCanvas({
         );
         const pick = candidates[0];
         if (pick) {
-          onOpenFileInDrawer(pick);
+          onOpenFileInDrawer(pick, lineOpts);
         } else {
           onNotify(`Không tìm thấy file khớp "${ref}" trong workspace`, "info");
         }

@@ -12,15 +12,18 @@ import {
 } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
 import { useSmoothStream } from "../../hooks/useSmoothStream";
+import { cn } from "../../lib/cn";
 import { MarkdownView } from "../MarkdownView";
 import {
   describeSingleToolRow,
   extractRelativeToolFile,
   formatElapsed,
   groupBatchToolsForDisplay,
+  parseToolEditInfo,
   summarizeActivityBatch,
-  summarizeToolHint,
   type ActivityBatchSegment,
+  type OpenFileOptions,
+  type ToolEditDiffInfo,
 } from "./formatters";
 
 export const SmoothTextBlock = memo(function SmoothTextBlock({
@@ -169,45 +172,284 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
   );
 });
 
+function FileTypeBadge({ fileName }: { fileName: string }) {
+  const ext = fileName.includes(".") ? fileName.split(".").pop()?.toLowerCase() ?? "" : "";
+  if (ext === "tsx" || ext === "jsx") {
+    return (
+      <span className="inline-flex items-center justify-center text-[10px] font-mono font-semibold text-coastal-300 shrink-0 leading-none">
+        ⚛
+      </span>
+    );
+  }
+  if (ext === "ts" || ext === "mts" || ext === "cts") {
+    return (
+      <span className="inline-flex items-center justify-center px-1 py-px rounded-[3px] bg-coastal-500/20 text-[9px] font-mono font-bold text-coastal-300 shrink-0 leading-none">
+        TS
+      </span>
+    );
+  }
+  if (ext === "js" || ext === "mjs" || ext === "cjs") {
+    return (
+      <span className="inline-flex items-center justify-center px-1 py-px rounded-[3px] bg-amber-500/20 text-[9px] font-mono font-bold text-amber-300 shrink-0 leading-none">
+        JS
+      </span>
+    );
+  }
+  if (ext === "css" || ext === "scss") {
+    return (
+      <span className="inline-flex items-center justify-center px-1 py-px rounded-[3px] bg-coastal-500/20 text-[9px] font-mono font-bold text-coastal-300 shrink-0 leading-none">
+        #
+      </span>
+    );
+  }
+  if (ext === "json" || ext === "toml" || ext === "yaml" || ext === "yml") {
+    return (
+      <span className="inline-flex items-center justify-center px-1 py-px rounded-[3px] bg-amber-500/20 text-[9px] font-mono font-bold text-amber-300 shrink-0 leading-none">
+        {"{}"}
+      </span>
+    );
+  }
+  if (ext === "go") {
+    return (
+      <span className="inline-flex items-center justify-center px-1 py-px rounded-[3px] bg-coastal-500/20 text-[9px] font-mono font-bold text-coastal-300 shrink-0 leading-none">
+        GO
+      </span>
+    );
+  }
+  return <FileCode2 className="w-3.5 h-3.5 text-zinc-400 shrink-0" />;
+}
+
 const ToolTraceDetail = memo(function ToolTraceDetail({
   tool,
   relFile,
+  editInfo,
   onOpenFile,
 }: {
   tool: StoredToolTrace;
   relFile: string | null;
-  onOpenFile: (relPath: string) => void;
+  editInfo?: ToolEditDiffInfo | null;
+  onOpenFile: (relPath: string, opts?: OpenFileOptions) => void;
 }) {
+  const showHunks = Boolean(editInfo && editInfo.hunksPreview.length > 0 && !tool.isError);
   return (
     <div className="mt-1 mb-2 rounded-xl border border-white/[0.07] bg-agy-code/80 p-3 space-y-2">
       {relFile && (
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
-            onClick={() => onOpenFile(relFile)}
+            onClick={() =>
+              onOpenFile(relFile, {
+                startLine: editInfo?.startLine,
+                endLine: editInfo?.endLine,
+              })
+            }
             className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/[0.05] hover:bg-amber-500/15 font-mono text-[11px] text-zinc-300 hover:text-amber-200 transition-colors"
           >
             <FileCode2 className="w-3 h-3 shrink-0" />
-            <span className="truncate">{relFile}</span>
+            <span className="truncate">
+              {relFile}
+              {editInfo?.startLine ? `:${editInfo.startLine}` : ""}
+            </span>
           </button>
+          {editInfo && (
+            <button
+              type="button"
+              onClick={() =>
+                onOpenFile(relFile, {
+                  diff: true,
+                  startLine: editInfo.startLine,
+                  endLine: editInfo.endLine,
+                })
+              }
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.05] hover:bg-white/[0.1] font-mono text-[11px] text-zinc-300 transition-colors shrink-0"
+            >
+              <span>Open Diff</span>
+            </button>
+          )}
         </div>
       )}
-      <pre className="text-[11px] font-mono text-zinc-400 whitespace-pre-wrap break-all max-h-40 overflow-y-auto leading-relaxed">
-        {typeof tool.input === "string"
-          ? tool.input
-          : JSON.stringify(tool.input, null, 2)}
-      </pre>
-      {tool.output !== undefined && (
-        <pre
-          className={`p-2.5 rounded-lg text-[11px] font-mono whitespace-pre-wrap break-words max-h-56 overflow-y-auto leading-relaxed ${
-            tool.isError
-              ? "bg-rose-950/35 text-rose-300 border border-rose-500/20"
-              : "bg-agy-sidebar/90 text-zinc-300 border border-white/[0.06]"
-          }`}
-        >
-          {tool.output}
-        </pre>
+
+      {showHunks && editInfo ? (
+        <div className="space-y-2 max-h-64 overflow-y-auto">
+          {editInfo.hunksPreview.map((hunk, idx) => {
+            const oldLines = hunk.oldText.replace(/\r\n/g, "\n").split("\n");
+            const newLines = hunk.newText.replace(/\r\n/g, "\n").split("\n");
+            return (
+              <div
+                key={idx}
+                className="rounded-lg border border-white/[0.06] bg-agy-sidebar/90 font-mono text-[11px] leading-relaxed overflow-x-auto"
+              >
+                {oldLines.map((line, i) => (
+                  <div
+                    key={`o-${i}`}
+                    className="px-2.5 py-px bg-rose-950/35 text-rose-300/95 whitespace-pre-wrap break-all"
+                  >
+                    <span className="select-none text-rose-400/70 mr-2">-</span>
+                    {line}
+                  </div>
+                ))}
+                {newLines.map((line, i) => (
+                  <div
+                    key={`n-${i}`}
+                    className="px-2.5 py-px bg-emerald-950/35 text-emerald-300/95 whitespace-pre-wrap break-all"
+                  >
+                    <span className="select-none text-emerald-400/70 mr-2">+</span>
+                    {line}
+                  </div>
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <>
+          <pre className="text-[11px] font-mono text-zinc-400 whitespace-pre-wrap break-all max-h-40 overflow-y-auto leading-relaxed">
+            {typeof tool.input === "string"
+              ? tool.input
+              : JSON.stringify(tool.input, null, 2)}
+          </pre>
+          {tool.output !== undefined && (
+            <pre
+              className={`p-2.5 rounded-lg text-[11px] font-mono whitespace-pre-wrap break-words max-h-56 overflow-y-auto leading-relaxed ${
+                tool.isError
+                  ? "bg-rose-950/35 text-rose-300 border border-rose-500/20"
+                  : "bg-agy-sidebar/90 text-zinc-300 border border-white/[0.06]"
+              }`}
+            >
+              {tool.output}
+            </pre>
+          )}
+        </>
       )}
+    </div>
+  );
+});
+
+const EditToolRow = memo(function EditToolRow({
+  tool,
+  editInfo,
+  isRunningTool,
+  isInterruptedTool,
+  elapsed,
+  open,
+  compact = false,
+  onToggle,
+  onOpenFile,
+}: {
+  tool: StoredToolTrace;
+  editInfo: ToolEditDiffInfo;
+  isRunningTool: boolean;
+  isInterruptedTool: boolean;
+  elapsed?: string | null;
+  open: boolean;
+  compact?: boolean;
+  onToggle: () => void;
+  onOpenFile: (relPath: string, opts?: OpenFileOptions) => void;
+}) {
+  const finished = tool.output !== undefined;
+  const verb = editInfo.isCreate
+    ? isRunningTool
+      ? "Creating"
+      : "Created"
+    : isRunningTool
+      ? "Editing"
+      : "Edited";
+
+  return (
+    <div
+      className={cn(
+        "group/row flex items-center gap-1.5 max-w-full flex-wrap",
+        compact ? "min-h-8 sm:min-h-0 py-0.5 text-[12.5px]" : "min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px]",
+      )}
+    >
+      <button
+        type="button"
+        onClick={onToggle}
+        className={`shrink-0 text-left transition-colors ${
+          isRunningTool
+            ? "agy-shimmer-text font-medium"
+            : isInterruptedTool
+              ? "text-zinc-500"
+              : "text-zinc-400 hover:text-zinc-200"
+        }`}
+      >
+        {verb}
+      </button>
+
+      {editInfo.relFile ? (
+        <button
+          type="button"
+          onClick={() =>
+            onOpenFile(editInfo.relFile!, {
+              diff: false,
+              startLine: editInfo.startLine,
+              endLine: editInfo.endLine,
+            })
+          }
+          title={`Mở ${editInfo.relFile}${editInfo.startLine ? `:${editInfo.startLine}` : ""} trong Editor`}
+          className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-md bg-white/[0.05] hover:bg-white/[0.11] text-zinc-100 font-mono text-[12px] transition-colors min-w-0 max-w-full"
+        >
+          <FileTypeBadge fileName={editInfo.fileName} />
+          <span className="truncate">{editInfo.fileName}</span>
+        </button>
+      ) : (
+        <span className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-md bg-white/[0.04] text-zinc-200 font-mono text-[12px] truncate">
+          <FileTypeBadge fileName={editInfo.fileName} />
+          <span className="truncate">{editInfo.fileName}</span>
+        </span>
+      )}
+
+      {!tool.isError && (finished || editInfo.added > 0 || editInfo.removed > 0) &&
+        (editInfo.relFile ? (
+          <button
+            type="button"
+            onClick={() =>
+              onOpenFile(editInfo.relFile!, {
+                diff: true,
+                startLine: editInfo.startLine,
+                endLine: editInfo.endLine,
+              })
+            }
+            title="Xem Diff trong Workspace Editor"
+            className="inline-flex items-center gap-1 px-1 py-0.5 rounded hover:bg-white/[0.07] font-mono text-[11.5px] tabular-nums shrink-0 transition-colors"
+          >
+            <span className="text-emerald-400">+{editInfo.added}</span>
+            <span className="text-rose-400">-{editInfo.removed}</span>
+          </button>
+        ) : (
+          <span className="inline-flex items-center gap-1 font-mono text-[11.5px] tabular-nums shrink-0">
+            <span className="text-emerald-400">+{editInfo.added}</span>
+            <span className="text-rose-400">-{editInfo.removed}</span>
+          </span>
+        ))}
+
+      {elapsed && (
+        <>
+          <span className="text-zinc-600 shrink-0">·</span>
+          <span className="text-[12px] text-zinc-500 tabular-nums shrink-0">{elapsed}</span>
+        </>
+      )}
+      {finished && tool.isError && (
+        <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+      )}
+      {isInterruptedTool && (
+        <span title="Interrupted" className="inline-flex items-center gap-1 shrink-0 text-[10px] text-zinc-500">
+          <X className="w-3 h-3" />
+          <span>interrupted</span>
+        </span>
+      )}
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-label={open ? "Hide edit details" : "Show edit details"}
+        className="inline-flex items-center justify-center text-zinc-500/80 hover:text-zinc-200 transition-colors shrink-0"
+      >
+        {open ? (
+          <ChevronDown className="w-3.5 h-3.5" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5" />
+        )}
+      </button>
     </div>
   );
 });
@@ -226,7 +468,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
   workDir: string;
   isLive: boolean;
   isActiveBatch: boolean;
-  onOpenFile: (relPath: string) => void;
+  onOpenFile: (relPath: string, opts?: OpenFileOptions) => void;
   onStreamProgress?: () => void;
 }) {
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
@@ -476,40 +718,61 @@ export const ActivityBatchView = memo(function ActivityBatchView({
               const isRunningTool = isActiveBatch && !finished;
               const isInterruptedTool = !isLive && !finished;
               const relFile = extractRelativeToolFile(tool.input, workDir);
+              const editInfo = parseToolEditInfo(tool, workDir);
               const open = expandedItems[tool.id] ?? false;
               return (
                 <div key={tool.id} className="space-y-1">
-                  <button
-                    type="button"
-                    onClick={() => toggleItem(tool.id)}
-                    className="group/sub inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
-                  >
-                    <span
-                      className={`truncate ${
-                        isRunningTool
-                          ? "agy-shimmer-text font-medium"
-                          : isInterruptedTool
-                            ? "text-zinc-400"
-                            : ""
-                      }`}
+                  {editInfo ? (
+                    <EditToolRow
+                      tool={tool}
+                      editInfo={editInfo}
+                      isRunningTool={isRunningTool}
+                      isInterruptedTool={isInterruptedTool}
+                      open={open}
+                      compact
+                      onToggle={() => toggleItem(tool.id)}
+                      onOpenFile={onOpenFile}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => toggleItem(tool.id)}
+                      className="group/sub inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
                     >
-                      {describeSingleToolRow(tool, workDir, isActiveBatch)}
-                    </span>
-                    {finished && tool.isError && (
-                      <AlertCircle className="w-3 h-3 text-rose-400 shrink-0" />
-                    )}
-                    {isInterruptedTool && (
-                      <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
-                        (interrupted)
+                      <span
+                        className={`truncate ${
+                          isRunningTool
+                            ? "agy-shimmer-text font-medium"
+                            : isInterruptedTool
+                              ? "text-zinc-400"
+                              : ""
+                        }`}
+                      >
+                        {describeSingleToolRow(tool, workDir, isActiveBatch)}
                       </span>
-                    )}
-                    {open ? (
-                      <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                    ) : (
-                      <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/sub:text-zinc-300 shrink-0 transition-colors" />
-                    )}
-                  </button>
-                  {open && <ToolTraceDetail tool={tool} relFile={relFile} onOpenFile={onOpenFile} />}
+                      {finished && tool.isError && (
+                        <AlertCircle className="w-3 h-3 text-rose-400 shrink-0" />
+                      )}
+                      {isInterruptedTool && (
+                        <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
+                          (interrupted)
+                        </span>
+                      )}
+                      {open ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/sub:text-zinc-300 shrink-0 transition-colors" />
+                      )}
+                    </button>
+                  )}
+                  {open && (
+                    <ToolTraceDetail
+                      tool={tool}
+                      relFile={editInfo?.relFile ?? relFile}
+                      editInfo={editInfo}
+                      onOpenFile={onOpenFile}
+                    />
+                  )}
                 </div>
               );
             })}

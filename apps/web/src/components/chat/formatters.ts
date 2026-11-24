@@ -284,6 +284,216 @@ export function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment
   return segments;
 }
 
+export interface OpenFileOptions {
+  diff?: boolean;
+  startLine?: number;
+  endLine?: number;
+}
+
+export interface ToolEditHunkPreview {
+  oldText: string;
+  newText: string;
+}
+
+export interface ToolEditDiffInfo {
+  relFile: string | null;
+  fileName: string;
+  isCreate: boolean;
+  added: number;
+  removed: number;
+  startLine?: number;
+  endLine?: number;
+  hunksPreview: ToolEditHunkPreview[];
+}
+
+function splitDiffLines(text: string): string[] {
+  if (!text) return [];
+  const norm = text.replace(/\r\n/g, "\n");
+  const lines = norm.split("\n");
+  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
+function computeTextLineCounts(before: string, after: string): { added: number; removed: number } {
+  const oldLines = splitDiffLines(before);
+  const newLines = splitDiffLines(after);
+  let prefix = 0;
+  const minLen = Math.min(oldLines.length, newLines.length);
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+  const a = oldLines.slice(prefix, oldLines.length - suffix);
+  const b = newLines.slice(prefix, newLines.length - suffix);
+  if (a.length === 0 && b.length === 0) return { added: 0, removed: 0 };
+  if (a.length * b.length > 120_000) {
+    return { added: b.length, removed: a.length };
+  }
+  const [rows, cols] = a.length >= b.length ? [a, b] : [b, a];
+  let prev = new Uint32Array(cols.length + 1);
+  let curr = new Uint32Array(cols.length + 1);
+  for (let i = 1; i <= rows.length; i++) {
+    const ri = rows[i - 1];
+    for (let j = 1; j <= cols.length; j++) {
+      curr[j] = ri === cols[j - 1] ? prev[j - 1]! + 1 : Math.max(prev[j]!, curr[j - 1]!);
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+    curr.fill(0);
+  }
+  const lcs = prev[cols.length] ?? 0;
+  return {
+    added: Math.max(0, b.length - lcs),
+    removed: Math.max(0, a.length - lcs),
+  };
+}
+
+function parseJsonObjectLoose(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    const rec = raw as Record<string, unknown>;
+    if (Array.isArray(rec.content)) {
+      for (const item of rec.content) {
+        if (item && typeof item === "object" && typeof (item as Record<string, unknown>).text === "string") {
+          const inner = parseJsonObjectLoose((item as Record<string, unknown>).text);
+          if (inner) return inner;
+        }
+      }
+    }
+    return rec;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{")) return null;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function parseToolEditInfo(tool: StoredToolTrace, workDir: string): ToolEditDiffInfo | null {
+  if (getToolCategory(tool.name) !== "edit") return null;
+
+  const inputObj =
+    tool.input && typeof tool.input === "object" && !Array.isArray(tool.input)
+      ? (tool.input as Record<string, unknown>)
+      : parseJsonObjectLoose(tool.input);
+
+  const outputObj = parseJsonObjectLoose(tool.output);
+  const relFile =
+    extractRelativeToolFile(inputObj ?? tool.input, workDir) ??
+    (typeof outputObj?.path === "string" ? extractRelativeToolFile({ path: outputObj.path }, workDir) : null);
+
+  const hint = summarizeToolHint(tool.name, tool.input);
+  const fileName = relFile ? baseFileName(relFile) : hint || "file";
+
+  const hunksPreview: ToolEditHunkPreview[] = [];
+  let fallbackAdded = 0;
+  let fallbackRemoved = 0;
+
+  if (inputObj) {
+    if (Array.isArray(inputObj.edits)) {
+      for (const item of inputObj.edits) {
+        if (!item || typeof item !== "object") continue;
+        const e = item as Record<string, unknown>;
+        const oldText =
+          typeof e.oldString === "string"
+            ? e.oldString
+            : typeof e.old_string === "string"
+              ? e.old_string
+              : null;
+        const newText =
+          typeof e.newString === "string"
+            ? e.newString
+            : typeof e.new_string === "string"
+              ? e.new_string
+              : null;
+        if (oldText !== null && newText !== null) {
+          hunksPreview.push({ oldText, newText });
+          const c = computeTextLineCounts(oldText, newText);
+          fallbackAdded += c.added;
+          fallbackRemoved += c.removed;
+        }
+      }
+    } else {
+      const oldText =
+        typeof inputObj.oldString === "string"
+          ? inputObj.oldString
+          : typeof inputObj.old_string === "string"
+            ? inputObj.old_string
+            : null;
+      const newText =
+        typeof inputObj.newString === "string"
+          ? inputObj.newString
+          : typeof inputObj.new_string === "string"
+            ? inputObj.new_string
+            : null;
+      if (oldText !== null && newText !== null) {
+        hunksPreview.push({ oldText, newText });
+        const c = computeTextLineCounts(oldText, newText);
+        fallbackAdded += c.added;
+        fallbackRemoved += c.removed;
+      } else if (typeof inputObj.content === "string") {
+        fallbackAdded = splitDiffLines(inputObj.content).length;
+      }
+    }
+  }
+
+  const diffObj =
+    outputObj?.diff && typeof outputObj.diff === "object" && !Array.isArray(outputObj.diff)
+      ? (outputObj.diff as Record<string, unknown>)
+      : null;
+
+  const added =
+    typeof diffObj?.added === "number" && Number.isFinite(diffObj.added)
+      ? diffObj.added
+      : fallbackAdded;
+  const removed =
+    typeof diffObj?.removed === "number" && Number.isFinite(diffObj.removed)
+      ? diffObj.removed
+      : fallbackRemoved;
+  const startLine =
+    typeof diffObj?.startLine === "number" && Number.isFinite(diffObj.startLine)
+      ? diffObj.startLine
+      : typeof inputObj?.startLine === "number" && Number.isFinite(inputObj.startLine)
+        ? inputObj.startLine
+        : undefined;
+  const endLine =
+    typeof diffObj?.endLine === "number" && Number.isFinite(diffObj.endLine)
+      ? diffObj.endLine
+      : typeof inputObj?.endLine === "number" && Number.isFinite(inputObj.endLine)
+        ? inputObj.endLine
+        : startLine;
+
+  const isWriteTool = tool.name.toLowerCase().includes("write");
+  const isCreate =
+    typeof outputObj?.created === "boolean"
+      ? outputObj.created
+      : isWriteTool && removed === 0;
+
+  return {
+    relFile,
+    fileName,
+    isCreate,
+    added,
+    removed,
+    startLine,
+    endLine,
+    hunksPreview,
+  };
+}
+
 export function describeSingleToolRow(tool: StoredToolTrace, workDir: string, isLive: boolean): string {
   const finished = tool.output !== undefined;
   const isRunningTool = isLive && !finished;
@@ -295,8 +505,9 @@ export function describeSingleToolRow(tool: StoredToolTrace, workDir: string, is
     return `${isRunningTool ? "Reading" : "Read"} ${relFile ? baseFileName(relFile) : hint || "file"}`;
   }
   if (cat === "edit") {
-    const isWrite = tool.name.toLowerCase().includes("write");
-    const verb = isWrite ? (isRunningTool ? "Creating" : "Created") : isRunningTool ? "Editing" : "Edited";
+    const info = parseToolEditInfo(tool, workDir);
+    const isCreate = info?.isCreate ?? tool.name.toLowerCase().includes("write");
+    const verb = isCreate ? (isRunningTool ? "Creating" : "Created") : isRunningTool ? "Editing" : "Edited";
     return `${verb} ${relFile ? baseFileName(relFile) : hint || "file"}`;
   }
   if (cat === "command") {

@@ -49,7 +49,14 @@ interface AuxiliaryDrawerProps {
   title?: string;
   initialTab?: DrawerTab;
   refreshNonce?: number;
-  requestedFile: { path: string; nonce: number; sessionId: string } | null;
+  requestedFile: {
+    path: string;
+    nonce: number;
+    sessionId: string;
+    diff?: boolean;
+    startLine?: number;
+    endLine?: number;
+  } | null;
   onAttachContext?: (ctx: AttachedContext) => void;
   onClose?: () => void;
   onToast: NotifyFn;
@@ -209,7 +216,21 @@ export function AuxiliaryDrawer({
   );
 
   const handleOpenFile = useCallback(
-    async (rawPath: string, withDiff = false) => {
+    async (
+      rawPath: string,
+      opts?: boolean | { diff?: boolean; startLine?: number; endLine?: number; nonce?: number },
+    ) => {
+      const options = typeof opts === "boolean" ? { diff: opts } : (opts ?? {});
+      const hasExplicitDiff = typeof opts === "boolean" || options.diff !== undefined;
+      const withDiff = Boolean(options.diff);
+      const revealTarget =
+        options.startLine !== undefined
+          ? {
+              startLine: options.startLine,
+              endLine: options.endLine,
+              nonce: options.nonce ?? Date.now(),
+            }
+          : undefined;
       const relPath = normalizeRelPath(rawPath);
       setActiveTab("editor");
       if (window.innerWidth < 768) {
@@ -217,22 +238,47 @@ export function AuxiliaryDrawer({
       }
       const existing = tabs.find((t) => t.path === relPath);
       if (existing) {
-        updateWorkDirCache((c) => ({ ...c, activePath: relPath }));
-        if (withDiff && !existing.showDiff) {
+        let diffOriginal = existing.diffOriginal;
+        let freshFile: { content: string; hash: string } | null = null;
+        if (existing.content === existing.savedContent) {
+          try {
+            const latest = await api.readFile(sessionIdRef.current, relPath);
+            if (latest.hash !== existing.hash) {
+              freshFile = { content: latest.content, hash: latest.hash };
+            }
+          } catch {
+            // ignore background refresh error
+          }
+        }
+        if (withDiff && (!existing.showDiff || freshFile || !diffOriginal)) {
           try {
             const diffRes = await api.gitDiff(sessionIdRef.current, relPath);
-            updateWorkDirCache((c) => ({
-              ...c,
-              tabs: c.tabs.map((t) =>
-                t.path === relPath
-                  ? { ...t, showDiff: true, diffOriginal: diffRes.original }
-                  : t,
-              ),
-            }));
+            diffOriginal = diffRes.original;
           } catch {
             // ignore diff load error
           }
         }
+        updateWorkDirCache((c) => ({
+          ...c,
+          activePath: relPath,
+          tabs: c.tabs.map((t) =>
+            t.path === relPath
+              ? {
+                  ...t,
+                  ...(freshFile
+                    ? {
+                        content: freshFile.content,
+                        savedContent: freshFile.content,
+                        hash: freshFile.hash,
+                        externalChanged: false,
+                      }
+                    : {}),
+                  ...(hasExplicitDiff ? { showDiff: withDiff, diffOriginal } : {}),
+                  ...(revealTarget ? { revealTarget } : {}),
+                }
+              : t,
+          ),
+        }));
         return;
       }
 
@@ -258,6 +304,7 @@ export function AuxiliaryDrawer({
               hash: file.hash,
               showDiff: withDiff,
               diffOriginal,
+              revealTarget,
             },
           ],
           activePath: normalizeRelPath(file.path),
@@ -282,7 +329,12 @@ export function AuxiliaryDrawer({
     if (requestedFile.sessionId !== sessionIdRef.current) return;
     if (requestedFile.nonce === handledRequestRef.current) return;
     handledRequestRef.current = requestedFile.nonce;
-    void handleOpenFileRef.current(requestedFile.path);
+    void handleOpenFileRef.current(requestedFile.path, {
+      diff: requestedFile.diff ?? false,
+      startLine: requestedFile.startLine,
+      endLine: requestedFile.endLine,
+      nonce: requestedFile.nonce,
+    });
   }, [requestedFile?.nonce, requestedFile?.sessionId]);
 
   const handleSaveTab = useCallback(

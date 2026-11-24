@@ -59,6 +59,7 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     clientTurnId: z.string().optional(),
     seq: z.number().int().positive().optional(),
     prompt: z.string().optional(),
+    attachedContext: z.array(AttachedContextSchema).optional(),
     adapterId: AdapterIdSchema,
     model: z.string(),
     permissionMode: PermissionModeSchema.optional(),

@@ -21,7 +21,7 @@ import { buildApiAssetUrl } from "../../lib/api";
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
 import { ActivityBatchView, SmoothTextBlock } from "./ActivityBatchView";
-import { buildTurnTimelineSegments, formatBytes } from "./formatters";
+import { buildTurnTimelineSegments, formatBytes, type OpenFileOptions } from "./formatters";
 import type { PreviewImageItem } from "./ImagePreviewModal";
 
 export const TurnItem = memo(function TurnItem({
@@ -46,7 +46,7 @@ export const TurnItem = memo(function TurnItem({
   llmCount?: number;
   canResume?: boolean;
   hasExternalSession?: boolean;
-  onOpenFile: (relPath: string) => void;
+  onOpenFile: (relPath: string, opts?: OpenFileOptions) => void;
   onOpenFileRef?: (ref: string) => void;
   onInspectTurn: (turnId: string) => void;
   onResumeTurn?: (turn: StoredTurn) => void;

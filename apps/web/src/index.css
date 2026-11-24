@@ -284,6 +284,11 @@ a:focus-visible,
   contain-intrinsic-size: auto 180px;
 }
 
+.agy-editor-edit-highlight {
+  background-color: rgba(182, 148, 95, 0.14);
+  border-left: 2px solid #cabca5;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -295,17 +300,7 @@ a:focus-visible,
   }
 
   .agy-shimmer-text {
-    animation: none;
-    background-image: linear-gradient(
-      105deg,
-      rgba(212, 212, 216, 0.92) 30%,
-      rgba(250, 250, 250, 1) 50%,
-      rgba(212, 212, 216, 0.92) 70%
-    );
-    background-size: 100% 100%;
-    background-clip: text;
-    -webkit-background-clip: text;
-    color: transparent;
-    -webkit-text-fill-color: transparent;
+    animation-duration: 2.8s !important;
+    animation-iteration-count: infinite !important;
   }
 }

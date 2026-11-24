@@ -21,6 +21,7 @@ export interface OpenTab {
   externalChanged?: boolean;
   diffOriginal?: string;
   showDiff?: boolean;
+  revealTarget?: { startLine: number; endLine?: number; nonce: number };
 }
 
 interface CodeWorkspaceProps {
@@ -38,6 +39,7 @@ interface CodeWorkspaceProps {
 }
 
 type MonacoEditorInstance = Parameters<OnMount>[0];
+type MonacoApi = Parameters<BeforeMount>[0];
 
 let monacoDefaultsConfigured = false;
 
@@ -92,8 +94,62 @@ export function CodeWorkspace({
   onAttachContext,
 }: CodeWorkspaceProps) {
   const editorRef = useRef<MonacoEditorInstance | null>(null);
+  const monacoRef = useRef<MonacoApi | null>(null);
+  const diffEditorRef = useRef<{ getModifiedEditor: () => MonacoEditorInstance } | null>(null);
+  const decorationsRef = useRef<{ clear: () => void } | null>(null);
+  const clearHighlightTimerRef = useRef<number | null>(null);
+  const lastRevealedNonceRef = useRef<number>(0);
   const activeTab = tabs.find((t) => t.path === activePath) ?? null;
   const lastExternalHashRef = useRef<string | null>(null);
+
+  const applyRevealToEditor = (
+    editor: MonacoEditorInstance,
+    target: { startLine: number; endLine?: number; nonce: number },
+  ) => {
+    const model = editor.getModel();
+    if (!model) return;
+    const maxLine = Math.max(1, model.getLineCount());
+    const start = Math.min(Math.max(1, target.startLine), maxLine);
+    const end = Math.min(Math.max(start, target.endLine ?? start), maxLine);
+    editor.revealRangeInCenter({
+      startLineNumber: start,
+      startColumn: 1,
+      endLineNumber: end,
+      endColumn: 1,
+    });
+    editor.setPosition({ lineNumber: start, column: 1 });
+    lastRevealedNonceRef.current = target.nonce;
+
+    const monaco = monacoRef.current;
+    if (monaco) {
+      decorationsRef.current?.clear();
+      if (clearHighlightTimerRef.current !== null) {
+        window.clearTimeout(clearHighlightTimerRef.current);
+      }
+      decorationsRef.current = editor.createDecorationsCollection([
+        {
+          range: new monaco.Range(start, 1, end, 1),
+          options: {
+            isWholeLine: true,
+            className: "agy-editor-edit-highlight",
+          },
+        },
+      ]);
+      clearHighlightTimerRef.current = window.setTimeout(() => {
+        decorationsRef.current?.clear();
+        decorationsRef.current = null;
+        clearHighlightTimerRef.current = null;
+      }, 2800);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (clearHighlightTimerRef.current !== null) {
+        window.clearTimeout(clearHighlightTimerRef.current);
+      }
+    };
+  }, []);
 
   // Sync clean reloads via executeEdits so Monaco preserves Cmd+Z Undo stack
   useEffect(() => {
@@ -116,6 +172,16 @@ export function CodeWorkspace({
     }
     lastExternalHashRef.current = activeTab.hash;
   }, [activeTab?.path, activeTab?.hash, activeTab?.content, activeTab?.showDiff]);
+
+  useEffect(() => {
+    const target = activeTab?.revealTarget;
+    if (!target || target.nonce === lastRevealedNonceRef.current) return;
+    const editor = activeTab.showDiff
+      ? diffEditorRef.current?.getModifiedEditor()
+      : editorRef.current;
+    if (!editor) return;
+    applyRevealToEditor(editor, target);
+  }, [activeTab?.path, activeTab?.showDiff, activeTab?.revealTarget?.nonce]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -287,11 +353,21 @@ export function CodeWorkspace({
         {activeTab &&
           (activeTab.showDiff ? (
             <DiffEditor
-              beforeMount={defineAgyTheme}
+              beforeMount={(monaco) => {
+                monacoRef.current = monaco;
+                defineAgyTheme(monaco);
+              }}
               theme="agy-dark"
               language={activeTab.language}
               original={activeTab.diffOriginal ?? ""}
               modified={activeTab.content}
+              onMount={(diffEditor, monaco) => {
+                monacoRef.current = monaco;
+                diffEditorRef.current = diffEditor;
+                if (activeTab.revealTarget) {
+                  applyRevealToEditor(diffEditor.getModifiedEditor(), activeTab.revealTarget);
+                }
+              }}
               options={{
                 readOnly: true,
                 minimap: { enabled: false },
@@ -305,13 +381,20 @@ export function CodeWorkspace({
           ) : (
             <Editor
               path={`${workDir}/${activeTab.path}`}
-              beforeMount={defineAgyTheme}
+              beforeMount={(monaco) => {
+                monacoRef.current = monaco;
+                defineAgyTheme(monaco);
+              }}
               theme="agy-dark"
               language={activeTab.language}
               value={activeTab.content}
-              onMount={(editor) => {
+              onMount={(editor, monaco) => {
+                monacoRef.current = monaco;
                 editorRef.current = editor;
                 lastExternalHashRef.current = activeTab.hash;
+                if (activeTab.revealTarget) {
+                  applyRevealToEditor(editor, activeTab.revealTarget);
+                }
               }}
               onChange={(val) => {
                 if (val !== undefined) {

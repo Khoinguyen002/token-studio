@@ -650,12 +650,15 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     });
     assert.equal(escapeRead.isError, true);
 
-    // node_write + node_edit (conflict then success)
+    // node_write + node_edit (conflict then success + diff stats + multi-edit + line scope)
     const writeRes = await callTool(editToken.bearerToken, "node_write", {
       path: "apps/new-file.ts",
       content: "const v = 1;\n",
     });
     assert.equal(writeRes.isError, false);
+    assert.equal(writeRes.data.created, true);
+    assert.equal(writeRes.data.diff.added, 1);
+    assert.equal(writeRes.data.diff.removed, 0);
 
     const readNew = await callTool(editToken.bearerToken, "node_read", { path: "apps/new-file.ts" });
     assert.equal(readNew.isError, false);
@@ -676,9 +679,49 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
       expectedHash: readNew.data.hash,
     });
     assert.equal(okEdit.isError, false);
+    assert.equal(okEdit.data.diff.added, 1);
+    assert.equal(okEdit.data.diff.removed, 1);
+    assert.equal(okEdit.data.diff.startLine, 1);
     assert.equal(
       fs.readFileSync(path.join(agentRoot, "apps", "new-file.ts"), "utf8"),
       "const v = 2;\n",
+    );
+
+    const noopEdit = await callTool(editToken.bearerToken, "node_edit", {
+      path: "apps/new-file.ts",
+      oldString: "v = 2",
+      newString: "v = 2",
+    });
+    assert.equal(noopEdit.isError, true);
+    assert.match(noopEdit.text, /identical/);
+
+    // Overwrite via node_write reports created=false and line diff
+    const overwriteRes = await callTool(editToken.bearerToken, "node_write", {
+      path: "apps/new-file.ts",
+      content: "const a = 1;\nconst x = 10;\nconst b = 2;\nconst x = 10;\n",
+    });
+    assert.equal(overwriteRes.isError, false);
+    assert.equal(overwriteRes.data.created, false);
+    assert.equal(overwriteRes.data.diff.added, 4);
+    assert.equal(overwriteRes.data.diff.removed, 1);
+
+    // Scoped startLine/endLine + atomic edits[]
+    const batchEdit = await callTool(editToken.bearerToken, "node_edit", {
+      path: "apps/new-file.ts",
+      edits: [
+        { oldString: "const x = 10;", newString: "const x = 20;\nconst y = 30;", startLine: 3, endLine: 4 },
+        { oldString: "const a = 1;", newString: "const a = 99;" },
+      ],
+    });
+    assert.equal(batchEdit.isError, false);
+    assert.equal(batchEdit.data.replacements, 2);
+    assert.equal(batchEdit.data.diff.added, 3);
+    assert.equal(batchEdit.data.diff.removed, 2);
+    assert.equal(batchEdit.data.diff.hunks.length, 2);
+    assert.equal(batchEdit.data.diff.hunks[0].startLine, 4);
+    assert.equal(
+      fs.readFileSync(path.join(agentRoot, "apps", "new-file.ts"), "utf8"),
+      "const a = 99;\nconst x = 10;\nconst b = 2;\nconst x = 20;\nconst y = 30;\n",
     );
 
     // node_mkdir & node_delete

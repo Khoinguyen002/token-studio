@@ -59,13 +59,28 @@ const ReadArgs = z.object({
   startLine: z.number().int().min(1).optional(),
   endLine: z.number().int().min(1).optional(),
 });
-const EditArgs = z.object({
-  path: z.string().min(1).max(4096),
+const EditOpSchema = z.object({
   oldString: z.string().min(1).max(1024 * 1024),
   newString: z.string().max(1024 * 1024),
   replaceAll: z.boolean().optional(),
-  expectedHash: z.string().max(128).optional(),
+  startLine: z.number().int().min(1).optional(),
+  endLine: z.number().int().min(1).optional(),
 });
+const EditArgs = z
+  .object({
+    path: z.string().min(1).max(4096),
+    oldString: z.string().min(1).max(1024 * 1024).optional(),
+    newString: z.string().max(1024 * 1024).optional(),
+    replaceAll: z.boolean().optional(),
+    startLine: z.number().int().min(1).optional(),
+    endLine: z.number().int().min(1).optional(),
+    edits: z.array(EditOpSchema).min(1).max(50).optional(),
+    expectedHash: z.string().max(128).optional(),
+  })
+  .refine(
+    (v) => (v.edits && v.edits.length > 0) || (v.oldString !== undefined && v.newString !== undefined),
+    { message: "Either oldString + newString or edits[] is required" },
+  );
 const WriteArgs = z.object({
   path: z.string().min(1).max(4096),
   content: z.string().max(4 * 1024 * 1024),
@@ -74,6 +89,207 @@ const ExecArgs = z.object({
   command: z.string().min(1).max(20_000),
   cwd: z.string().max(4096).optional(),
 });
+
+interface LineDiffHunk {
+  startLine: number;
+  endLine: number;
+  added: number;
+  removed: number;
+}
+
+interface LineDiffSummary {
+  added: number;
+  removed: number;
+  startLine: number;
+  endLine: number;
+  hunks?: LineDiffHunk[];
+}
+
+function splitNormalizedLines(text: string): string[] {
+  if (!text) return [];
+  const norm = text.replace(/\r\n/g, "\n");
+  const lines = norm.split("\n");
+  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
+function lcsLength1D(a: string[], b: string[]): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0 || n === 0) return 0;
+  if (m * n > 2_000_000) {
+    // Fallback for unusually huge diffs: multiset overlap estimate
+    const counts = new Map<string, number>();
+    for (const line of b) counts.set(line, (counts.get(line) ?? 0) + 1);
+    let shared = 0;
+    for (const line of a) {
+      const c = counts.get(line) ?? 0;
+      if (c > 0) {
+        shared += 1;
+        counts.set(line, c - 1);
+      }
+    }
+    return shared;
+  }
+  // Keep shorter side as column array
+  const [rows, cols] = m >= n ? [a, b] : [b, a];
+  let prev = new Uint32Array(cols.length + 1);
+  let curr = new Uint32Array(cols.length + 1);
+  for (let i = 1; i <= rows.length; i++) {
+    const ri = rows[i - 1];
+    for (let j = 1; j <= cols.length; j++) {
+      curr[j] = ri === cols[j - 1] ? prev[j - 1]! + 1 : Math.max(prev[j]!, curr[j - 1]!);
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+    curr.fill(0);
+  }
+  return prev[cols.length] ?? 0;
+}
+
+function computeLineDiffSummary(before: string, after: string): LineDiffSummary {
+  const oldLines = splitNormalizedLines(before);
+  const newLines = splitNormalizedLines(after);
+  let prefix = 0;
+  const minLen = Math.min(oldLines.length, newLines.length);
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+  const oldMid = oldLines.slice(prefix, oldLines.length - suffix);
+  const newMid = newLines.slice(prefix, newLines.length - suffix);
+  if (oldMid.length === 0 && newMid.length === 0) {
+    const line = Math.max(1, prefix);
+    return { added: 0, removed: 0, startLine: line, endLine: line };
+  }
+  const lcs = lcsLength1D(oldMid, newMid);
+  const added = Math.max(0, newMid.length - lcs);
+  const removed = Math.max(0, oldMid.length - lcs);
+  const startLine = prefix + 1;
+  const endLine = Math.max(startLine, newLines.length - suffix);
+  return { added, removed, startLine, endLine };
+}
+
+function lineNumberAtOffset(text: string, offset: number): number {
+  let line = 1;
+  for (let i = 0; i < offset && i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) line++;
+  }
+  return line;
+}
+
+function offsetForLineRange(text: string, startLine?: number, endLine?: number): { startIdx: number; endIdx: number } {
+  if (startLine === undefined && endLine === undefined) {
+    return { startIdx: 0, endIdx: text.length };
+  }
+  const sLine = startLine ?? 1;
+  const eLine = endLine ?? Number.MAX_SAFE_INTEGER;
+  let line = 1;
+  let startIdx = sLine <= 1 ? 0 : text.length;
+  let endIdx = text.length;
+  if (sLine > 1 || eLine < Number.MAX_SAFE_INTEGER) {
+    for (let i = 0; i < text.length; i++) {
+      if (line === sLine && startIdx === text.length && sLine > 1) {
+        startIdx = i;
+      }
+      if (text.charCodeAt(i) === 10) {
+        if (line === eLine) {
+          endIdx = i + 1;
+          break;
+        }
+        line++;
+        if (line === sLine) startIdx = i + 1;
+      }
+    }
+  }
+  if (startIdx > endIdx) return { startIdx: 0, endIdx: 0 };
+  return { startIdx, endIdx };
+}
+
+function findNearLineHint(content: string, needle: string): string {
+  const firstNonEmpty = needle
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length >= 6);
+  if (!firstNonEmpty) return "";
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i]!.trim().includes(firstNonEmpty)) {
+      return ` (similar line found near line ${i + 1} — check indentation/whitespace)`;
+    }
+  }
+  return "";
+}
+
+function applySingleTextEdit(
+  content: string,
+  op: z.infer<typeof EditOpSchema>,
+  displayPath: string,
+):
+  | { ok: true; nextContent: string; replacements: number; hunk: LineDiffHunk }
+  | { ok: false; error: string } {
+  if (op.oldString === op.newString) {
+    return { ok: false, error: `No changes in ${displayPath}: oldString and newString are identical` };
+  }
+  if (op.startLine !== undefined && op.endLine !== undefined && op.endLine < op.startLine) {
+    return { ok: false, error: `Invalid line range: endLine (${op.endLine}) < startLine (${op.startLine})` };
+  }
+  const { startIdx, endIdx } = offsetForLineRange(content, op.startLine, op.endLine);
+  const slice = content.slice(startIdx, endIdx);
+
+  let matchOld = op.oldString;
+  let matchNew = op.newString;
+  let parts = slice.split(matchOld);
+  if (parts.length === 1 && slice.includes("\r\n") && !matchOld.includes("\r\n")) {
+    const crlfOld = matchOld.replace(/\n/g, "\r\n");
+    const crlfParts = slice.split(crlfOld);
+    if (crlfParts.length > 1) {
+      matchOld = crlfOld;
+      matchNew = matchNew.replace(/\r?\n/g, "\r\n");
+      parts = crlfParts;
+    }
+  }
+  const count = parts.length - 1;
+  if (count === 0) {
+    const scopeNote =
+      op.startLine !== undefined || op.endLine !== undefined
+        ? ` within lines ${op.startLine ?? 1}..${op.endLine ?? "EOF"}`
+        : "";
+    const hint = findNearLineHint(content, op.oldString);
+    return { ok: false, error: `oldString not found in ${displayPath}${scopeNote}${hint}` };
+  }
+  if (count > 1 && !op.replaceAll) {
+    return {
+      ok: false,
+      error: `oldString matched ${count} places in ${displayPath}; provide more context, pass startLine/endLine, or set replaceAll=true`,
+    };
+  }
+  const replacedSlice = op.replaceAll
+    ? parts.join(matchNew)
+    : parts[0]! + matchNew + parts.slice(1).join(matchOld);
+  const nextContent = content.slice(0, startIdx) + replacedSlice + content.slice(endIdx);
+  const firstMatchOffset = startIdx + parts[0]!.length;
+  const opDiff = computeLineDiffSummary(matchOld, matchNew);
+  const baseLine = lineNumberAtOffset(content, firstMatchOffset);
+  const startLine = baseLine + opDiff.startLine - 1;
+  const endLine = Math.max(startLine, baseLine + opDiff.endLine - 1);
+  return {
+    ok: true,
+    nextContent,
+    replacements: op.replaceAll ? count : 1,
+    hunk: {
+      startLine,
+      endLine,
+      added: opDiff.added * (op.replaceAll ? count : 1),
+      removed: opDiff.removed * (op.replaceAll ? count : 1),
+    },
+  };
+}
 
 function jsonRpcResult(id: string | number | null, result: unknown) {
   return { jsonrpc: "2.0", id, result };
@@ -268,24 +484,47 @@ export class NodeMcpServer {
       {
         name: "node_edit",
         description:
-          "Targeted search-and-replace edit in a text file on the remote node. Prefer this over node_write for modifying existing files; pass expectedHash from node_read to avoid overwriting concurrent changes.",
+          "Targeted search-and-replace edit in a text file on the remote node. Supports single edit (oldString/newString) or atomic batch edits[] (up to 50); pass expectedHash from node_read to avoid overwriting concurrent changes.",
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
           properties: {
             path: { type: "string", description: "Relative file path" },
-            oldString: { type: "string", description: "Exact text to find and replace" },
-            newString: { type: "string", description: "Replacement text" },
+            oldString: { type: "string", description: "Exact text to find and replace (omit if using edits[])" },
+            newString: { type: "string", description: "Replacement text (omit if using edits[])" },
             replaceAll: {
               type: "boolean",
               description: "Replace all occurrences instead of requiring a unique match",
+            },
+            startLine: {
+              type: "integer",
+              description: "Optional 1-based inclusive start line to scope matching",
+            },
+            endLine: {
+              type: "integer",
+              description: "Optional 1-based inclusive end line to scope matching",
+            },
+            edits: {
+              type: "array",
+              description: "Atomic list of sequential { oldString, newString, replaceAll?, startLine?, endLine? } operations",
+              items: {
+                type: "object",
+                properties: {
+                  oldString: { type: "string" },
+                  newString: { type: "string" },
+                  replaceAll: { type: "boolean" },
+                  startLine: { type: "integer" },
+                  endLine: { type: "integer" },
+                },
+                required: ["oldString", "newString"],
+              },
             },
             expectedHash: {
               type: "string",
               description: "Optional sha256 hash from node_read for optimistic concurrency check",
             },
           },
-          required: ["path", "oldString", "newString"],
+          required: ["path"],
         },
       },
       {
@@ -531,7 +770,9 @@ export class NodeMcpServer {
       case "node_edit": {
         if (ctx.permissionMode === "plan") return mcpToolErr("plan mode: edits are disabled");
         const parsed = EditArgs.safeParse(a);
-        if (!parsed.success) return mcpToolErr("Invalid args: path, oldString, and newString required");
+        if (!parsed.success) {
+          return mcpToolErr("Invalid args: path + (oldString & newString, or edits[]) required");
+        }
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const cur = await this.runFs(ctx, { op: "read", path: scoped.nodePath }, reqSignal);
@@ -547,43 +788,55 @@ export class NodeMcpServer {
           );
         }
         const content = curBuf.toString("utf8");
-        let matchOld = parsed.data.oldString;
-        let matchNew = parsed.data.newString;
-        let parts = content.split(matchOld);
-        if (parts.length === 1 && content.includes("\r\n") && !matchOld.includes("\r\n")) {
-          const crlfOld = matchOld.replace(/\n/g, "\r\n");
-          const crlfParts = content.split(crlfOld);
-          if (crlfParts.length > 1) {
-            matchOld = crlfOld;
-            matchNew = matchNew.replace(/\r?\n/g, "\r\n");
-            parts = crlfParts;
+        const ops =
+          parsed.data.edits && parsed.data.edits.length > 0
+            ? parsed.data.edits
+            : [
+                {
+                  oldString: parsed.data.oldString!,
+                  newString: parsed.data.newString!,
+                  replaceAll: parsed.data.replaceAll,
+                  startLine: parsed.data.startLine,
+                  endLine: parsed.data.endLine,
+                },
+              ];
+
+        let working = content;
+        let totalReplacements = 0;
+        const hunks: LineDiffHunk[] = [];
+        for (let i = 0; i < ops.length; i++) {
+          const step = applySingleTextEdit(working, ops[i]!, scoped.displayPath);
+          if (!step.ok) {
+            return mcpToolErr(ops.length > 1 ? `edits[${i}]: ${step.error}` : step.error);
           }
+          working = step.nextContent;
+          totalReplacements += step.replacements;
+          if (hunks.length < 20) hunks.push(step.hunk);
         }
-        const count = parts.length - 1;
-        if (count === 0) {
-          return mcpToolErr(`oldString not found in ${scoped.displayPath}`);
-        }
-        if (count > 1 && !parsed.data.replaceAll) {
-          return mcpToolErr(
-            `oldString matched ${count} places in ${scoped.displayPath}; provide more context or set replaceAll=true`,
-          );
-        }
-        const nextContent = parsed.data.replaceAll
-          ? parts.join(matchNew)
-          : parts[0]! + matchNew + parts.slice(1).join(matchOld);
-        const nextBytes = Buffer.from(nextContent, "utf8");
+
+        const nextBytes = Buffer.from(working, "utf8");
         const wRes = await this.runFs(
           ctx,
           { op: "write", path: scoped.nodePath, content_b64: nextBytes.toString("base64") },
           reqSignal,
         );
         if ("isError" in wRes) return wRes;
+
+        const totalDiff = computeLineDiffSummary(content, working);
+        const firstHunk = hunks[0];
         return mcpToolOk({
           ok: true,
           path: scoped.displayPath,
-          replacements: parsed.data.replaceAll ? count : 1,
+          replacements: totalReplacements,
           hash: sha256(nextBytes),
           size: nextBytes.length,
+          diff: {
+            added: totalDiff.added,
+            removed: totalDiff.removed,
+            startLine: firstHunk ? firstHunk.startLine : totalDiff.startLine,
+            endLine: firstHunk ? firstHunk.endLine : totalDiff.endLine,
+            hunks,
+          },
         });
       }
       case "node_write": {
@@ -592,6 +845,16 @@ export class NodeMcpServer {
         if (!parsed.success) return mcpToolErr("Invalid args: path + content required");
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
         if (!scoped.ok) return mcpToolErr(scoped.error);
+
+        let beforeContent: string | null = null;
+        const prev = await this.runFs(ctx, { op: "read", path: scoped.nodePath }, reqSignal);
+        if (!("isError" in prev)) {
+          const prevBuf = Buffer.from(prev.content_b64 ?? "", "base64");
+          if (!isLikelyBinaryBuffer(prevBuf)) {
+            beforeContent = prevBuf.toString("utf8");
+          }
+        }
+
         const bytes = Buffer.from(parsed.data.content, "utf8");
         const r = await this.runFs(
           ctx,
@@ -599,7 +862,26 @@ export class NodeMcpServer {
           reqSignal,
         );
         if ("isError" in r) return r;
-        return mcpToolOk({ ok: true, path: scoped.displayPath, size: bytes.length });
+
+        const created = beforeContent === null;
+        const newLinesCount = splitNormalizedLines(parsed.data.content).length;
+        const diff: LineDiffSummary = created
+          ? {
+              added: newLinesCount,
+              removed: 0,
+              startLine: 1,
+              endLine: Math.max(1, newLinesCount),
+            }
+          : computeLineDiffSummary(beforeContent!, parsed.data.content);
+
+        return mcpToolOk({
+          ok: true,
+          path: scoped.displayPath,
+          created,
+          size: bytes.length,
+          hash: sha256(bytes),
+          diff,
+        });
       }
       case "node_mkdir": {
         if (ctx.permissionMode === "plan") return mcpToolErr("plan mode: writes are disabled");

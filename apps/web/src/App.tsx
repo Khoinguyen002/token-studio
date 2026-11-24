@@ -12,6 +12,7 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import { Navigate, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import type { DrawerTab } from "./components/AuxiliaryDrawer";
 import { ChatCanvas } from "./components/ChatCanvas";
+import type { OpenFileOptions } from "./components/chat/formatters";
 import type { LogInspectorTarget } from "./components/LogInspectorModal";
 import { ResizeHandle } from "./components/ResizeHandle";
 import type { SettingsTab } from "./components/SettingsModal";
@@ -419,6 +420,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     path: string;
     nonce: number;
     sessionId: string;
+    diff?: boolean;
+    startLine?: number;
+    endLine?: number;
   } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [nodesOpen, setNodesOpen] = useState(false);
@@ -558,14 +562,21 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   }, []);
 
   const openFileInDrawer = useCallback(
-    (relPath: string) => {
+    (relPath: string, opts?: OpenFileOptions) => {
       setShowDrawer(true);
       if (window.innerWidth < 1360) {
         setSidebarCollapsed(true);
       }
       const ownerId = studio.activeSession?.id;
       if (!ownerId) return;
-      setRequestedFile({ path: relPath, nonce: Date.now(), sessionId: ownerId });
+      setRequestedFile({
+        path: relPath,
+        nonce: Date.now(),
+        sessionId: ownerId,
+        diff: opts?.diff,
+        startLine: opts?.startLine,
+        endLine: opts?.endLine,
+      });
     },
     [studio.activeSession?.id],
   );
