@@ -355,6 +355,19 @@ function computeTextLineCounts(before: string, after: string): { added: number; 
 
 function parseJsonObjectLoose(raw: unknown): Record<string, unknown> | null {
   if (!raw) return null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{")) return null;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parseJsonObjectLoose(parsed);
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
   if (typeof raw === "object" && !Array.isArray(raw)) {
     const rec = raw as Record<string, unknown>;
     if (Array.isArray(rec.content)) {
@@ -366,18 +379,6 @@ function parseJsonObjectLoose(raw: unknown): Record<string, unknown> | null {
       }
     }
     return rec;
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!trimmed.startsWith("{")) return null;
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      return null;
-    }
   }
   return null;
 }
