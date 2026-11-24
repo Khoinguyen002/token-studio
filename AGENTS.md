@@ -58,8 +58,10 @@ Dấu hiệu: đang đứng tại `/home/admin/token-studio` (hoặc qua `sf` no
 **Thứ tự bắt buộc:**
 
 1. **Sửa code** trong scope được giao.
-2. **Build libs + Typecheck + Test** (chạy trước khi commit/push; `pnpm typecheck` ở root có lỗi TS6310 pre-existing, dùng per-package):
+2. **Build libs + Typecheck + Test** (chạy trước khi commit/push; `pnpm typecheck` ở root đã chạy `build:libs` + per-package `typecheck`):
    ```bash
+   pnpm typecheck
+   # Hoặc chạy riêng từng package:
    pnpm run build:libs
    pnpm --filter @studio/protocol typecheck
    pnpm --filter @studio/adapters typecheck
@@ -217,7 +219,7 @@ Bộ test chính: `node --test apps/server/src/nodes/nodes.test.mjs`, `node --te
 2. Hai agent cùng sửa một working tree → file bị ghi đè chéo, commit của nhau bị revert âm thầm.
 3. `rm .env.example` rồi commit → mất template env.
 4. Tưởng build web phải restart server. Không cần, nhưng nhớ FE mới **live ngay**.
-5. `pnpm typecheck` ở root báo TS6310 (pre-existing) — dùng typecheck per-package.
+5. Không chạy `tsc -b --noEmit` trực tiếp trên composite projects (gây TS6310) — dùng `pnpm typecheck` ở root (đã bọc `build:libs` + per-package `typecheck`).
 6. `packages/protocol` sửa type mà quên build → `apps/server/dist` vẫn dùng **d.ts + zod cũ** trong `packages/protocol/dist`; zod sẽ strip field mới và lỗi xảy ra **âm thầm** (API trả 200 nhưng field không lưu).
 7. Sửa Go code ở `services/sf/` nhưng quên `pnpm build:sf <releases_dir>`, quên cài `/home/admin/.local/bin/sf`, hoặc quên `systemctl --user restart ssh-fleet-hub ssh-fleet-agent` (`pnpm build` ở root chỉ build JS/TS).
 8. Reused `tool_call_id` (`item_0`, `proxy-...:ws:...`) giữa các turn hoặc gọi `recordToolCall` 2 lần (`web_search_start` rồi `web_search_done`) → phải luôn scope theo `turn_id` và dedup theo `(turn_id, tool_call_id)` trong `LogStore`.

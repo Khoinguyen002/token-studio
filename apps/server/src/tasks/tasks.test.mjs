@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -112,6 +112,7 @@ test("BackgroundTaskManager: sync completion, async backgrounding, 0600 logs, in
   const tm = new BackgroundTaskManager({
     repo: env.repo,
     tasksRoot: env.tasksRoot,
+    allowLocalExecution: true,
     redactContext: {
       getExactSecrets: () => [{ value: "super-secret-token-xyz", mask: "[MASKED]" }],
     },
@@ -181,6 +182,7 @@ test("BackgroundTaskManager PTY runner: sendInput, trailing output drain, and ex
   const tm = new BackgroundTaskManager({
     repo: env.repo,
     tasksRoot: env.tasksRoot,
+    allowLocalExecution: true,
     callbacks: {
       onTaskFinished: (t, tail) => finished.push({ t, tail }),
     },
@@ -222,6 +224,7 @@ test("BackgroundTaskManager: wakeOnPattern, isDaemon crash vs normal exit, and k
   const tm = new BackgroundTaskManager({
     repo: env.repo,
     tasksRoot: env.tasksRoot,
+    allowLocalExecution: true,
     callbacks: {
       onTaskFinished: (t, tail) => finished.push({ t, tail }),
       onPatternMatched: (t, snippet) => patterns.push({ t, snippet }),
@@ -464,10 +467,14 @@ test("ScheduleManager + WakeupDispatcher: coalescing, cancelOn atomic cancel, lo
   }
 });
 
-test("TaskMcpServer + REAL codex-cli 0.164.0 end-to-end round-trip and security boundaries", async () => {
+test("TaskMcpServer + REAL codex-cli 0.164.0 end-to-end round-trip and security boundaries", async (t) => {
   const env = createTestEnv();
   const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codex-e2e-"));
-  const tm = new BackgroundTaskManager({ repo: env.repo, tasksRoot: env.tasksRoot });
+  const tm = new BackgroundTaskManager({
+    repo: env.repo,
+    tasksRoot: env.tasksRoot,
+    allowLocalExecution: true,
+  });
   const sm = new ScheduleManager({ repo: env.repo });
 
   let port = 0;
@@ -611,6 +618,15 @@ test("TaskMcpServer + REAL codex-cli 0.164.0 end-to-end round-trip and security 
     assert.match(escapeJson.result.content[0].text, /escapes session workspace root/);
 
     // D) Real codex-cli 0.164.0 invocation under workspace-write!
+    const codexProbe = spawnSync("codex", ["--version"], { stdio: "ignore" });
+    if (codexProbe.error || codexProbe.status !== 0) {
+      if (process.env.CI_REQUIRE_CODEX === "1") {
+        assert.fail("codex CLI binary is required when CI_REQUIRE_CODEX=1");
+      }
+      t.diagnostic("codex CLI not installed; skipped real codex spawn sub-step (MCP HTTP & security checks passed)");
+      return;
+    }
+
     fs.writeFileSync(
       path.join(codexHome, "config.toml"),
       [
@@ -742,7 +758,11 @@ test("AgentSessionManager integration: taskMcp token injection, static prompt, w
   };
 
   const sm = new ScheduleManager({ repo: env.repo });
-  const tm = new BackgroundTaskManager({ repo: env.repo, tasksRoot: env.tasksRoot });
+  const tm = new BackgroundTaskManager({
+    repo: env.repo,
+    tasksRoot: env.tasksRoot,
+    allowLocalExecution: true,
+  });
   const mcpServer = new TaskMcpServer({ portProvider: () => 4310, taskManager: tm, scheduleManager: sm });
   const sessionManager = new AgentSessionManager(
     fakeRegistry,
@@ -857,5 +877,25 @@ test("validateSafeWakePattern allows normal patterns and rejects ReDoS construct
       (err) => err && err.code === "INVALID_PATTERN",
       `Expected ${dangerous} to be rejected`,
     );
+  }
+});
+
+test("BackgroundTaskManager rejects local host execution by default (Pure Hub boundary)", async () => {
+  const env = createTestEnv();
+  const tm = new BackgroundTaskManager({ repo: env.repo, tasksRoot: env.tasksRoot });
+  try {
+    await assert.rejects(
+      () =>
+        tm.startCommand({
+          sessionId: env.session.id,
+          command: "echo should-not-run",
+          cwd: env.workDir,
+          summary: "Blocked local task",
+        }),
+      (err) => err && err.code === "LOCAL_EXECUTION_DISABLED",
+    );
+  } finally {
+    await tm.shutdownAll(1000);
+    env.cleanup();
   }
 });

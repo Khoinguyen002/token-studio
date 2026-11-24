@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ts-build-and-test:
+    name: TypeScript Build, Typecheck & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: services/sf/go.mod
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build libs & typecheck all packages
+        run: pnpm typecheck
+
+      - name: Build web bundle
+        run: pnpm --filter @studio/web build
+
+      - name: Run nodes E2E & unit tests
+        run: node --test apps/server/src/nodes/nodes.test.mjs
+
+      - name: Run tasks & schedules tests
+        run: node --test apps/server/src/tasks/tasks.test.mjs
+
+  sf-go:
+    name: ssh-fleet (Go) Test & Vet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: services/sf/go.mod
+
+      - name: Run Go race tests & vet
+        run: |
+          cd services/sf
+          go test -race -count=1 ./...
+          go vet ./...

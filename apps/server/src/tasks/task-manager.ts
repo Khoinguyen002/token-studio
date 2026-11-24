@@ -239,6 +239,7 @@ export class BackgroundTaskManager {
   private readonly redactContext?: RedactContext;
   private readonly bus?: LoggerBus;
   private readonly sfClient?: SfClient;
+  private readonly allowLocalExecution: boolean;
   private readonly callbacks: TaskManagerCallbacks;
   private readonly running = new Map<string, RunningTaskHandle>();
   private shuttingDown = false;
@@ -249,6 +250,7 @@ export class BackgroundTaskManager {
     redactContext?: RedactContext;
     bus?: LoggerBus;
     sfClient?: SfClient;
+    allowLocalExecution?: boolean;
     callbacks?: TaskManagerCallbacks;
   }) {
     this.repo = opts.repo;
@@ -256,6 +258,7 @@ export class BackgroundTaskManager {
     this.redactContext = opts.redactContext;
     this.bus = opts.bus;
     this.sfClient = opts.sfClient;
+    this.allowLocalExecution = Boolean(opts.allowLocalExecution);
     this.callbacks = opts.callbacks ?? {};
     fs.mkdirSync(this.tasksRoot, { recursive: true, mode: 0o700 });
   }
@@ -369,6 +372,12 @@ export class BackgroundTaskManager {
     }
 
     const nodeId = params.nodeId?.trim() || undefined;
+    if (!nodeId && !this.allowLocalExecution) {
+      throw new BackgroundTaskError(
+        "LOCAL_EXECUTION_DISABLED",
+        "Local host background commands are disabled in Pure Hub mode. Bind the session to a remote node.",
+      );
+    }
     if (nodeId && !this.sfClient) {
       throw new BackgroundTaskError(
         "SF_NOT_CONFIGURED",

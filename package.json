@@ -10,7 +10,7 @@
     "test:sf": "cd services/sf && go test -race -count=1 ./... && go vet ./...",
     "prebuild": "node scripts/guard-prod-build.mjs",
     "build": "pnpm run build:libs && pnpm --filter @studio/web build",
-    "typecheck": "tsc -b --noEmit packages/protocol packages/adapters apps/server && pnpm --filter @studio/web typecheck",
+    "typecheck": "pnpm run build:libs && pnpm --filter @studio/protocol typecheck && pnpm --filter @studio/adapters typecheck && pnpm --filter @studio/server typecheck && pnpm --filter @studio/web typecheck",
     "dev": "pnpm run build:libs && node scripts/dev.mjs",
     "dev:server": "pnpm --filter @studio/server dev",
     "dev:web": "pnpm --filter @studio/web dev",
