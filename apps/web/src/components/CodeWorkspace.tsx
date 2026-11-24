@@ -3,7 +3,6 @@ import type { AttachedContext } from "@studio/protocol";
 import {
   AlertTriangle,
   Columns2,
-  Paperclip,
   RefreshCw,
   Save,
   X,
@@ -91,7 +90,6 @@ export function CodeWorkspace({
   onSaveTab,
   onReloadTab,
   onToggleDiff,
-  onAttachContext,
 }: CodeWorkspaceProps) {
   const editorRef = useRef<MonacoEditorInstance | null>(null);
   const monacoRef = useRef<MonacoApi | null>(null);
@@ -198,24 +196,6 @@ export function CodeWorkspace({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeTab, onSaveTab]);
 
-  const handleAttach = () => {
-    if (!activeTab || !onAttachContext) return;
-    const editor = editorRef.current;
-    const selection = editor?.getSelection();
-    const model = editor?.getModel();
-    if (selection && model && !selection.isEmpty()) {
-      const text = model.getValueInRange(selection);
-      onAttachContext({
-        path: activeTab.path,
-        selection: text,
-        startLine: selection.startLineNumber,
-        endLine: selection.endLineNumber,
-      });
-      return;
-    }
-    onAttachContext({ path: activeTab.path });
-  };
-
   if (tabs.length === 0) {
     return (
       <div className="h-full flex flex-col items-center justify-center bg-agy-canvas text-zinc-500 p-6 text-center select-none">
@@ -269,18 +249,6 @@ export function CodeWorkspace({
 
         {activeTab && (
           <div className="flex items-center gap-1 px-2 shrink-0">
-            {onAttachContext && (
-              <Button
-                variant="bare"
-                size="sm"
-                onClick={handleAttach}
-                title="Attach current file or selection to Agent prompt"
-                className="gap-1 border border-amber-400/25 bg-amber-500/12 text-amber-300 hover:bg-amber-500/20"
-              >
-                <Paperclip className="w-4 h-4 sm:w-3 sm:h-3" />
-                <span className="hidden sm:inline">Attach</span>
-              </Button>
-            )}
             {onToggleDiff && (
             <Button
               variant="bare"
