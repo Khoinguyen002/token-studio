@@ -655,6 +655,13 @@ export const ActivityBatchView = memo(function ActivityBatchView({
           </button>
         ))}
 
+      {/* Schedule purpose stays readable without expanding: when the batch is
+          collapsed the sub-row detail blocks are hidden, so surface them here. */}
+      {!isExpanded &&
+        batch.tools
+          .filter((t) => /(^|__|:)schedule$/.test(t.name))
+          .map((t) => <ScheduleToolDetail key={`sched:${t.id}`} tool={t} />)}
+
       <div
         className={`grid transition-[grid-template-rows,opacity] duration-250 ease-out ${
           showBody ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"

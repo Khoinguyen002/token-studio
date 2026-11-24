@@ -728,8 +728,37 @@ export function summarizeActivityBatch(
   const bgTasks: Array<{ kind: "triggering" | "triggered" | "ran"; label: string }> = [];
   const searches: string[] = [];
   const others: string[] = [];
+  const schedLabels: string[] = [];
 
   for (const t of batch.tools) {
+    // Schedule purpose must survive batch collapsing: keep fires/interval + prompt
+    // in the header instead of falling into the bare `others` bucket.
+    if (toolBaseName(t.name) === "schedule") {
+      const inObj =
+        t.input && typeof t.input === "object" ? (t.input as Record<string, unknown>) : null;
+      const outObj = parseJsonObjectLoose(t.output);
+      const sched =
+        outObj?.schedule && typeof outObj.schedule === "object"
+          ? (outObj.schedule as Record<string, unknown>)
+          : null;
+      const secs = typeof inObj?.durationSeconds === "number" ? inObj.durationSeconds : null;
+      const cron = typeof inObj?.cronExpression === "string" ? inObj.cronExpression : null;
+      const prompt = typeof inObj?.prompt === "string" ? compactText(inObj.prompt, 48) : null;
+      const fireAt = typeof sched?.fireAt === "number" ? sched.fireAt : null;
+      const when =
+        fireAt !== null
+          ? `fires ${new Date(fireAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`
+          : secs !== null
+            ? `in ${secs}s`
+            : cron
+              ? `cron ${cron}`
+              : null;
+      const kind = cron ? "cron" : "timer";
+      const head =
+        isRunningBatch && t.output === undefined ? `Scheduling ${kind}` : `Scheduled ${kind}`;
+      schedLabels.push([head, when, prompt].filter(Boolean).join(" · "));
+      continue;
+    }
     const cat = getToolCategory(t.name);
     const rel = extractRelativeToolFile(t.input, workDir);
     const hint = summarizeToolHint(t.name, t.input);
@@ -811,6 +840,13 @@ export function summarizeActivityBatch(
               : "triggered";
       clauses.push(`${verb} ${bgTasks.length} tasks`);
     }
+  }
+  if (schedLabels.length > 0) {
+    clauses.push(
+      schedLabels.length === 1
+        ? schedLabels[0]!
+        : `${schedLabels[0]!} (+${schedLabels.length - 1} more schedules)`,
+    );
   }
   if (commands.length > 0) {
     const verb = isRunningBatch ? "running" : "ran";
