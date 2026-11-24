@@ -52,7 +52,7 @@ export function ImagePreviewModal({
       ariaLabel={`Image preview: ${current.name}`}
       variant="fullscreen"
       zIndexClass="z-[80]"
-      backdropClassName="bg-black/80 backdrop-blur-sm"
+      backdropClassName="bg-black/80 sm:backdrop-blur-sm"
       panelClassName="relative flex flex-col items-center justify-center gap-2.5 sm:max-w-[92vw] sm:max-h-[90vh]"
     >
       <div className="w-full max-w-[90vw] flex items-center justify-between gap-3 px-3 py-1.5 rounded-xl bg-agy-surface/95 border border-white/[0.1] shadow-lg">

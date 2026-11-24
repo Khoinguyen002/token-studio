@@ -52,6 +52,13 @@ const HEADER_SPARE = "pt-[calc(45px+env(safe-area-inset-top,0px))]";
  * safe-area padding, drag the grabber down to dismiss, slide down on exit.
  * Desktop keeps the centered scale/fade card. Portaled to body so stacking
  * never depends on the caller's subtree.
+ *
+ * Perf notes: Tailwind v4 animates the individual `translate`/`scale`
+ * properties, so the transition list and will-change must name them
+ * (otherwise frames repaint instead of compositing). Dragging writes
+ * straight to the panel's inline style via ref — zero React re-renders
+ * per pointermove, so heavy modal bodies never re-render mid-gesture.
+ * Backdrop blur is desktop-only; full-screen blur is GPU-expensive on phones.
  */
 export function ModalShell({
   open,
@@ -62,12 +69,13 @@ export function ModalShell({
   variant = "dialog",
   mobileSize = "fit",
   zIndexClass = "z-50",
-  backdropClassName = "bg-black/60 backdrop-blur-sm",
+  backdropClassName = "bg-black/60 sm:backdrop-blur-sm",
 }: ModalShellProps) {
   const [rendered, setRendered] = useState(open);
   const [visible, setVisible] = useState(false);
-  const [dragY, setDragY] = useState(0);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const dragStartY = useRef<number | null>(null);
+  const dragDy = useRef(0);
 
   useEffect(() => {
     if (open) {
@@ -86,7 +94,12 @@ export function ModalShell({
 
     setVisible(false);
     dragStartY.current = null;
-    setDragY(0);
+    dragDy.current = 0;
+    const el = panelRef.current;
+    if (el) {
+      el.style.transition = "";
+      el.style.transform = "";
+    }
     const timer = window.setTimeout(() => {
       setRendered(false);
     }, EXIT_DURATION_MS);
@@ -112,19 +125,30 @@ export function ModalShell({
 
   const onHandleDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     dragStartY.current = e.clientY;
+    dragDy.current = 0;
     e.currentTarget.setPointerCapture(e.pointerId);
   };
   const onHandleMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (dragStartY.current === null) return;
-    setDragY(Math.max(0, e.clientY - dragStartY.current));
+    dragDy.current = Math.max(0, e.clientY - dragStartY.current);
+    const el = panelRef.current;
+    if (el) {
+      el.style.transition = "none";
+      el.style.transform = `translateY(${dragDy.current}px)`;
+    }
   };
-  const onHandleUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+  const onHandleUp = () => {
     if (dragStartY.current === null) return;
-    const dy = Math.max(0, e.clientY - dragStartY.current);
+    const dy = dragDy.current;
     dragStartY.current = null;
-    // Clearing the inline transform lets the CSS transition run from the
-    // dragged position to either rest (0) or the exit slide (translate-y-full).
-    setDragY(0);
+    dragDy.current = 0;
+    const el = panelRef.current;
+    if (el) {
+      // Clearing inline styles lets the CSS transition run from the dragged
+      // position to either rest (0) or the exit slide (translate-y-full).
+      el.style.transition = "";
+      el.style.transform = "";
+    }
     if (dy > DRAG_DISMISS_PX) onClose();
   };
 
@@ -143,16 +167,12 @@ export function ModalShell({
       }`}
     >
       <div
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-label={ariaLabel}
-        style={
-          dragY > 0
-            ? { transform: `translateY(${dragY}px)`, transition: "none" }
-            : undefined
-        }
         className={[
-          "transition-all duration-250 ease-[cubic-bezier(0.16,1,0.3,1)] sm:duration-200 will-change-transform",
+          "transition-[translate,scale,transform,opacity] duration-250 ease-[cubic-bezier(0.16,1,0.3,1)] sm:duration-200 will-change-[transform,translate,scale,opacity]",
           sheet
             ? `w-full rounded-t-2xl sm:rounded-2xl pb-[env(safe-area-inset-bottom,0px)] sm:pb-0 ${
                 full ? "h-full" : "max-h-full"
