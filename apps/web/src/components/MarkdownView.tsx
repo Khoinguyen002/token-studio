@@ -112,7 +112,7 @@ function renderInline(
     if (raw.startsWith("`")) {
       const inner = raw.slice(1, -1);
       const fileRef = onOpenFile ? fileRefFromCode(inner) : null;
-      const chipCls = `px-1.5 py-[0.5px] rounded-md bg-white/[0.045] border border-amber-200/[0.12] text-amber-100/85 font-mono text-[12px] md:text-[12.5px] [overflow-wrap:anywhere]${fadeCls}`;
+      const chipCls = `px-1.5 py-[0.5px] rounded-md border font-mono text-[12px] md:text-[12.5px] [overflow-wrap:anywhere] bg-[color:var(--code-chip-bg)] border-[color:var(--code-chip-border)] text-[color:var(--code-chip-fg)]${fadeCls}`;
       tokens.push(
         fileRef && onOpenFile ? (
           <button
@@ -120,7 +120,7 @@ function renderInline(
             key={`c-${tokenIdx}`}
             onClick={() => onOpenFile(fileRef)}
             title={`Mở ${fileRef} trong Workspace Editor`}
-            className={`${chipCls} inline text-left align-baseline cursor-pointer underline decoration-dotted decoration-amber-200/30 underline-offset-2 transition-colors hover:bg-amber-200/[0.10] hover:border-amber-200/35 hover:text-amber-50`}
+            className={`${chipCls} inline text-left align-baseline cursor-pointer underline decoration-dotted decoration-current underline-offset-2 transition-[filter] hover:brightness-125`}
           >
             {inner}
           </button>

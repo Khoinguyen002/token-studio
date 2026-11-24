@@ -853,7 +853,7 @@ export function StudioSidebar({
                 {workspaceLabel}
               </span>
               {workspaceNode && !workspaceNode.online && (
-                <span className="text-[10px] text-rose-300 shrink-0">offline</span>
+                <span title="Offline" className="w-1.5 h-1.5 rounded-full bg-zinc-600 shrink-0" />
               )}
               {!wsConnected && (
                 <span
@@ -908,7 +908,7 @@ export function StudioSidebar({
                           VPS
                         </span>
                       )}
-                      {n.powerState && n.powerState !== "active" && (
+                      {n.powerState && n.powerState !== "active" && n.powerState !== "offline" && (
                         <span
                           className={cn(
                             "text-[9.5px] font-mono px-1.5 py-px rounded-full border shrink-0",
