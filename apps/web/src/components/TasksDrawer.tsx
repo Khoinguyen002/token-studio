@@ -6,6 +6,7 @@ import type {
 import {
   Activity,
   AlertTriangle,
+  ChevronLeft,
   Clock,
   CornerDownLeft,
   Play,
@@ -116,6 +117,8 @@ export function TasksDrawer({
   // Auto-select first task when drawer opens or session changes
   useEffect(() => {
     if (!open) return;
+    // Mobile uses a two-page flow (list -> log); don't auto-jump into a log.
+    if (typeof window !== "undefined" && !window.matchMedia("(min-width: 768px)").matches) return;
     if (selectedTaskId && tasks.some((t) => t.id === selectedTaskId)) return;
     const first = tasks.find((t) => t.status === "running") ?? tasks[0] ?? null;
     setSelectedTaskId(first?.id ?? null);
@@ -252,7 +255,7 @@ export function TasksDrawer({
           <h2 className="text-sm font-semibold text-zinc-100 truncate">
             Background Tasks &amp; Schedules
           </h2>
-          <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-white/[0.06] text-zinc-300 border border-white/[0.08]">
+          <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-white/[0.06] text-zinc-300 border border-white/[0.08] whitespace-nowrap shrink-0">
             {runningCount} running · {activeSchedCount} scheduled
           </span>
         </div>
@@ -315,7 +318,12 @@ export function TasksDrawer({
       {/* Body: Left lists + Right live log */}
       <div className="flex-1 min-h-0 flex flex-col md:flex-row">
         {/* Lists column */}
-        <div className="md:w-[44%] shrink-0 border-b md:border-b-0 md:border-r border-white/[0.08] overflow-y-auto p-3 space-y-4 max-h-[42%] md:max-h-none">
+        <div
+          className={cn(
+            "shrink-0 border-b md:border-b-0 md:border-r border-white/[0.08] overflow-y-auto p-3 space-y-4 md:w-[44%] md:flex-none",
+            selectedTask ? "hidden md:block" : "flex-1 min-h-0 block",
+          )}
+        >
           {/* Tasks Section */}
           <section className="space-y-2">
             <div className="flex items-center justify-between px-1">
@@ -498,7 +506,12 @@ export function TasksDrawer({
         </div>
 
         {/* Log Viewer + Interactive Input Column */}
-        <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-agy-canvas">
+        <div
+          className={cn(
+            "flex-1 min-w-0 min-h-0 flex-col bg-agy-canvas",
+            selectedTask ? "flex" : "hidden md:flex",
+          )}
+        >
           {!selectedTask ? (
             <div className="flex-1 flex flex-col items-center justify-center text-zinc-500 text-xs gap-2 p-6">
               <Terminal className="w-6 h-6 text-zinc-600" />
@@ -507,12 +520,23 @@ export function TasksDrawer({
           ) : (
             <>
               <div className="shrink-0 px-3.5 py-2 border-b border-white/[0.07] flex items-center justify-between gap-2 bg-agy-surface/40">
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-zinc-100 truncate">
-                    {selectedTask.summary}
-                  </div>
-                  <div className="text-[11px] font-mono text-zinc-500 truncate">
-                    {selectedTask.cwd}
+                <div className="flex items-center gap-2 min-w-0">
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    onClick={() => setSelectedTaskId(null)}
+                    aria-label="Back to task list"
+                    className="md:hidden text-zinc-400 hover:text-zinc-100 shrink-0 -ml-1"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </Button>
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-zinc-100 truncate">
+                      {selectedTask.summary}
+                    </div>
+                    <div className="text-[11px] font-mono text-zinc-500 truncate">
+                      {selectedTask.cwd}
+                    </div>
                   </div>
                 </div>
                 <span className="text-[11px] font-mono text-zinc-400 shrink-0">
@@ -527,7 +551,7 @@ export function TasksDrawer({
                   stickBottomRef.current =
                     el.scrollHeight - el.scrollTop - el.clientHeight < 48;
                 }}
-                className="flex-1 min-h-0 overflow-auto p-3.5 text-[12px] leading-relaxed font-mono text-zinc-200 whitespace-pre-wrap break-all"
+                className="flex-1 min-h-0 overflow-auto p-3.5 text-[12px] leading-relaxed font-mono text-zinc-200 whitespace-pre-wrap break-words"
               >
                 {logLoading && !logText
                   ? "Loading output..."
