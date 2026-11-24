@@ -806,8 +806,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           setSettingsOpen(true);
         }}
         onOpenLogs={() => {
-          setLogsTarget({ tab: "llm" });
-          setLogsOpen(true);
+          setSettingsInitialTab("observability");
+          setSettingsInitialProjectId(null);
+          setSettingsOpen(true);
         }}
         workspaceNodeId={workspaceNodeId}
         nodes={nodes}
@@ -932,8 +933,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         }}
         onRevertTurn={studio.revertTurn}
         onOpenSessionLogs={() => {
-          setLogsTarget({ tab: "llm" });
-          setLogsOpen(true);
+          setSettingsInitialTab("observability");
+          setSettingsInitialProjectId(null);
+          setSettingsOpen(true);
         }}
         onInspectTurn={(turnId) => {
           setLogsTarget({ tab: "trace", turnId });
@@ -1077,6 +1079,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             initialProjectId={settingsInitialProjectId}
             projects={studio.projects}
             activeProjectId={activeSession?.projectId ?? null}
+            activeSessionId={studio.activeSessionId}
             adapters={adapters}
             models={models}
             nightDiscountActive={nightDiscountActive}

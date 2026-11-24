@@ -754,12 +754,15 @@ export function StudioSidebar({
         )}
 
         <div className="mt-auto flex flex-col items-center gap-2">
-          <div
-            title={`Concurrency: ${concurrency.active}/${concurrency.max}${concurrency.queued ? ` (${concurrency.queued} queued)` : ""}`}
-            className="text-[10px] font-mono text-zinc-400 px-1.5 py-0.5 rounded-md bg-agy-surface border border-white/[0.07]"
-          >
-            {concurrency.active}/{concurrency.max}
-          </div>
+          {concurrency.active >= concurrency.max && (
+            <div
+              title={`All ${concurrency.max} turn slots busy${concurrency.queued ? ` — ${concurrency.queued} queued` : ""}`}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/12 border border-amber-400/25 text-[10px] font-mono text-amber-300"
+            >
+              <Loader2 className="w-3 h-3 animate-spin" />
+              {concurrency.queued > 0 && <span>{concurrency.queued}</span>}
+            </div>
+          )}
           <Button
             size="icon-md"
             tabIndex={collapsed ? 0 : -1}
@@ -796,64 +799,76 @@ export function StudioSidebar({
         }`}
       >
       {/* Brand Header — Pure Hub node switcher lives here */}
-      <div
-        ref={workspaceMenuRef}
-        className="relative h-12 px-3 md:px-3.5 flex items-center justify-between shrink-0"
-      >
-        <div className="flex items-center gap-1.5 min-w-0">
+      <div ref={workspaceMenuRef} className="relative shrink-0">
+        <div className="h-11 px-3 md:px-3.5 flex items-center justify-between">
           <StudioMark className="w-4.5 h-4.5 shrink-0" />
+          <div className="flex items-center gap-1.5">
+            {concurrency.active >= concurrency.max && (
+              <span
+                title={`All ${concurrency.max} turn slots busy${concurrency.queued ? ` — ${concurrency.queued} queued` : ""}`}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-amber-400/25 bg-amber-500/12 text-[10px] font-mono text-amber-300 shrink-0"
+              >
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>Queue{concurrency.queued > 0 ? ` ${concurrency.queued}` : ""}</span>
+              </span>
+            )}
+            <Button
+              size="icon-md"
+              variant="secondary"
+              onClick={() => void handleCreateConversation()}
+              title="New Conversation"
+              aria-label="New Conversation"
+            >
+              <SquarePen className="w-4 h-4" />
+            </Button>
+            <Button
+              size="icon-md"
+              onClick={() => (isMobile && onCloseMobile ? onCloseMobile() : onToggleCollapsed())}
+              title={isMobile ? "Close Sidebar" : "Collapse Sidebar"}
+              aria-label={isMobile ? "Close Sidebar" : "Collapse Sidebar"}
+              className={cn(TOOLBAR_BTN, "text-zinc-400")}
+            >
+              <PanelLeftClose className="w-4 h-4" />
+            </Button>
+          </div>
+        </div>
+        <div className="px-2.5 md:px-3 pb-2 md:pb-3">
           <Button
-            variant="ghost"
-            size="sm"
+            variant="secondary"
+            size="md"
+            fullWidth
+            align="between"
             onClick={() => setWorkspaceMenuOpen((v) => !v)}
             aria-haspopup="menu"
             aria-expanded={workspaceMenuOpen}
             title={`Node: ${workspaceLabel}`}
-            className={cn("gap-1.5 min-w-0 px-1.5", workspaceMenuOpen && "bg-white/[0.09] text-zinc-100")}
+            className={cn("gap-2", workspaceMenuOpen && "bg-agy-elevated border-white/[0.14]")}
           >
-            {workspaceNode?.isVps ? (
-              <Server className="w-4 h-4 text-amber-300 shrink-0" />
-            ) : (
-              <Laptop className="w-4 h-4 text-amber-300 shrink-0" />
-            )}
-            <span className="truncate font-semibold text-[13px] md:text-[13.5px] text-zinc-100">
-              {workspaceLabel}
+            <span className="flex items-center gap-2 min-w-0">
+              {workspaceNode?.isVps ? (
+                <Server className="w-4 h-4 text-amber-300 shrink-0" />
+              ) : (
+                <Laptop className="w-4 h-4 text-amber-300 shrink-0" />
+              )}
+              <span className="truncate font-semibold text-[13px] text-zinc-100">
+                {workspaceLabel}
+              </span>
+              {workspaceNode && !workspaceNode.online && (
+                <span className="text-[10px] text-rose-300 shrink-0">offline</span>
+              )}
+              {!wsConnected && (
+                <span
+                  title="Reconnecting..."
+                  className="w-1.5 h-1.5 rounded-full shrink-0 bg-amber-400 animate-pulse"
+                />
+              )}
             </span>
-            {workspaceNode && !workspaceNode.online && (
-              <span className="text-[10px] text-rose-300 shrink-0">offline</span>
-            )}
             <ChevronDown
               className={cn(
-                "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-150",
+                "w-3.5 h-3.5 text-zinc-500 shrink-0 transition-transform duration-150",
                 workspaceMenuOpen && "rotate-180",
               )}
             />
-          </Button>
-          {!wsConnected && (
-            <span
-              title="Reconnecting..."
-              className="w-1.5 h-1.5 rounded-full shrink-0 bg-amber-400 animate-pulse"
-            />
-          )}
-        </div>
-        <div className="flex items-center gap-1">
-          <span
-            title={`Concurrency: ${concurrency.active}/${concurrency.max}${concurrency.queued ? ` (${concurrency.queued} queued)` : ""}`}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-white/[0.07] bg-agy-surface text-[10px] font-mono text-zinc-400 shrink-0"
-          >
-            <span
-              className={`w-1 h-1 rounded-full ${concurrency.active > 0 ? "bg-amber-400" : "bg-zinc-600"}`}
-            />
-            {concurrency.active}/{concurrency.max}
-          </span>
-          <Button
-            size="icon-md"
-            onClick={() => (isMobile && onCloseMobile ? onCloseMobile() : onToggleCollapsed())}
-            title={isMobile ? "Close Sidebar" : "Collapse Sidebar"}
-            aria-label={isMobile ? "Close Sidebar" : "Collapse Sidebar"}
-            className={cn(TOOLBAR_BTN, "text-zinc-400")}
-          >
-            <PanelLeftClose className="w-4 h-4" />
           </Button>
         </div>
 
@@ -953,21 +968,6 @@ export function StudioSidebar({
             </div>
           </div>
         )}
-      </div>
-
-      {/* Primary Action */}
-      <div className="px-2.5 md:px-3 pb-2 md:pb-3 shrink-0">
-        <Button
-          align="start"
-          variant="secondary"
-          size="lg"
-          fullWidth
-          onClick={() => void handleCreateConversation()}
-          className="gap-2"
-        >
-          <SquarePen className="w-3.5 h-3.5 text-zinc-300" />
-          <span>New conversation</span>
-        </Button>
       </div>
 
       {/* Scrollable Navigation */}
@@ -1288,20 +1288,6 @@ export function StudioSidebar({
 
       {/* Bottom Utility Dock (AGY Studio style) */}
       <div className="px-2 py-1.5 md:p-2.5 border-t border-white/[0.06] space-y-0.5 md:space-y-1 shrink-0 bg-agy-sidebar">
-
-        <Button
-          align="start"
-          variant="ghost"
-          size="md"
-          fullWidth
-          onClick={handleOpenLogs}
-          title="Open System Logs & LLM Wire Request Inspector"
-          className="gap-2"
-        >
-          <ScrollText className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-          <span className="min-w-0 truncate">Observability & Logs</span>
-        </Button>
-
         <Button
           align="between"
           variant="ghost"

@@ -20,6 +20,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  ScrollText,
   Search,
   Server,
   ShieldCheck,
@@ -29,14 +30,25 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type SettingsResponse } from "../lib/api";
 import { McpSettingsTab, SkillsSettingsTab } from "./ExtensionsSettingsTabs";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
 
-export type SettingsTab = "global" | "projects" | "models" | "skills" | "mcp" | "runtime";
+const LogInspectorModal = lazy(() =>
+  import("./LogInspectorModal").then((m) => ({ default: m.LogInspectorModal })),
+);
+
+export type SettingsTab =
+  | "global"
+  | "projects"
+  | "models"
+  | "skills"
+  | "mcp"
+  | "runtime"
+  | "observability";
 
 interface SettingsModalProps {
   open: boolean;
@@ -44,6 +56,7 @@ interface SettingsModalProps {
   initialProjectId?: string | null;
   projects: ProjectRecord[];
   activeProjectId?: string | null;
+  activeSessionId?: string | null;
   adapters: AdapterStatus[];
   models: TokenPlanModel[];
   nightDiscountActive: boolean;
@@ -70,6 +83,7 @@ export function SettingsModal({
   initialProjectId = null,
   projects,
   activeProjectId = null,
+  activeSessionId = null,
   adapters,
   models,
   nightDiscountActive,
@@ -362,6 +376,7 @@ export function SettingsModal({
       badge: mcpServers.length > 0 ? String(mcpServers.length) : undefined,
     },
     { id: "runtime", label: "Runtime", icon: Cpu },
+    { id: "observability", label: "Observability", icon: ScrollText },
   ];
 
   return (
@@ -369,7 +384,11 @@ export function SettingsModal({
       open={open}
       onClose={onClose}
       ariaLabel="K Studio Settings"
-      panelClassName="w-full max-w-3xl h-[min(660px,94dvh)] sm:h-[min(660px,86vh)] bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+      panelClassName={
+        activeTab === "observability"
+          ? "w-full max-w-6xl h-[94dvh] sm:h-[86vh] bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+          : "w-full max-w-3xl h-[min(660px,94dvh)] sm:h-[min(660px,86vh)] bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+      }
     >
       {/* Header + Tabs */}
       <div className="px-4 sm:px-5 pt-3.5 pb-3 border-b border-white/[0.06] space-y-3 shrink-0">
@@ -419,7 +438,25 @@ export function SettingsModal({
       </div>
 
       {/* Tab Body */}
-      <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5">
+      <div
+        className={
+          activeTab === "observability"
+            ? "flex-1 min-h-0 flex flex-col overflow-hidden"
+            : "flex-1 min-h-0 overflow-y-auto p-4 sm:p-5"
+        }
+      >
+        {activeTab === "observability" && (
+          <Suspense fallback={null}>
+            <LogInspectorModal
+              embedded
+              open={open}
+              activeSessionId={activeSessionId}
+              target={null}
+              onClose={onClose}
+              onToast={onToast}
+            />
+          </Suspense>
+        )}
         {/* TAB 1: GLOBAL */}
         {activeTab === "global" && (
           <div className="space-y-5">
@@ -1129,7 +1166,9 @@ export function SettingsModal({
             ? `Đang chỉnh sửa cấp Project: ${selectedProject.name}`
             : activeTab === "skills" || activeTab === "mcp"
               ? "Thay đổi ở Skills & MCP được lưu ngay lập tức"
-              : "Đang chỉnh sửa cấp Global"}
+              : activeTab === "observability"
+                ? "Observability & LLM wire — chỉ đọc"
+                : "Đang chỉnh sửa cấp Global"}
         </span>
         <div className="flex items-center gap-2 shrink-0 ml-auto">
           <Button variant="secondary" size="md" onClick={onClose}>
@@ -1146,7 +1185,7 @@ export function SettingsModal({
               <Save className="w-3.5 h-3.5" />
               <span>{saving ? "Saving..." : "Save Project Settings"}</span>
             </Button>
-          ) : activeTab === "skills" || activeTab === "mcp" ? null : (
+          ) : activeTab === "skills" || activeTab === "mcp" || activeTab === "observability" ? null : (
             <Button
               variant="primary"
               size="md"

@@ -80,26 +80,57 @@ export function formatElapsed(ms?: number): string | null {
   return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
+/** Strip MCP server prefixes (`studio_node:`, `mcp__studio_node__`) to the bare tool name. */
+function toolBaseName(toolName: string): string {
+  const lower = toolName.trim().toLowerCase();
+  if (lower.startsWith("mcp__")) {
+    const parts = lower.split("__");
+    return parts[parts.length - 1] || lower;
+  }
+  const colon = lower.lastIndexOf(":");
+  return colon >= 0 ? lower.slice(colon + 1) : lower;
+}
+
+/** Human-readable label for tools without a verb phrase: `node_exec` -> `Node Exec`. */
+export function friendlyToolName(toolName: string): string {
+  const words = toolBaseName(toolName).split(/[_\-.]+/).filter(Boolean);
+  if (words.length === 0) return toolName;
+  return words.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
+}
+
 export function getToolCategory(toolName: string): "read" | "edit" | "command" | "search" | "other" {
-  const lower = toolName.toLowerCase();
-  if (lower === "read" || lower === "read_file") return "read";
+  const lower = toolBaseName(toolName);
+  if (lower === "read" || lower === "read_file" || lower === "node_read") return "read";
   if (
     lower === "edit" ||
     lower === "multiedit" ||
     lower === "edit_file" ||
     lower === "write" ||
     lower === "write_file" ||
-    lower === "filechange"
+    lower === "filechange" ||
+    lower === "node_edit" ||
+    lower === "node_write"
   ) {
     return "edit";
   }
-  if (lower === "bash" || lower === "exec_command" || lower === "shell") return "command";
+  if (
+    lower === "bash" ||
+    lower === "exec_command" ||
+    lower === "shell" ||
+    lower === "node_exec" ||
+    lower === "run_background_command"
+  ) {
+    return "command";
+  }
   if (
     lower === "grep" ||
     lower === "glob" ||
     lower === "search" ||
     lower === "websearch" ||
-    lower === "webfetch"
+    lower === "web_search" ||
+    lower === "webfetch" ||
+    lower === "node_grep" ||
+    lower === "node_glob"
   ) {
     return "search";
   }
@@ -277,7 +308,9 @@ export function describeSingleToolRow(tool: StoredToolTrace, workDir: string, is
     const verb = isWeb ? (isRunningTool ? "Searching web" : "Searched web") : isRunningTool ? "Searching" : "Searched";
     return hint ? `${verb} ${compactText(hint, 52)}` : verb;
   }
-  return hint ? `${tool.name} ${compactText(hint, 52)}` : tool.name;
+  const label = friendlyToolName(tool.name);
+  if (relFile) return `${label} ${baseFileName(relFile)}`;
+  return hint ? `${label} ${compactText(hint, 52)}` : label;
 }
 
 export function summarizeActivityBatch(
@@ -312,7 +345,7 @@ export function summarizeActivityBatch(
     } else if (cat === "search") {
       searches.push(hint ? compactText(hint, 36) : t.name);
     } else {
-      others.push(t.name);
+      others.push(friendlyToolName(t.name));
     }
   }
 
@@ -360,7 +393,16 @@ export function summarizeActivityBatch(
     );
   }
   if (others.length > 0) {
-    clauses.push(others.length === 1 ? others[0]! : `${others.length} actions`);
+    const counts = new Map<string, number>();
+    for (const label of others) counts.set(label, (counts.get(label) ?? 0) + 1);
+    const parts = Array.from(counts, ([label, n]) => (n > 1 ? `${label} ×${n}` : label));
+    clauses.push(
+      parts.length === 1
+        ? parts[0]!
+        : parts.length === 2
+          ? parts.join(" and ")
+          : `${others.length} actions`,
+    );
   }
 
   if (clauses.length === 0) {

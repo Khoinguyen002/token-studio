@@ -83,12 +83,14 @@ export const TurnItem = memo(function TurnItem({
   return (
     <div className={isHistorical ? "space-y-3 agy-turn-virtual" : "space-y-3"}>
       {isSystemTrigger ? (
-        <div className="group/prompt rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-2 text-xs text-zinc-400">
-          <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
+        <div className="group/prompt space-y-1.5">
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="subtle"
+              size="sm"
+              aria-expanded={triggerExpanded}
               onClick={() => setTriggerExpanded((v) => !v)}
-              className="inline-flex items-center gap-1.5 text-left text-zinc-300 hover:text-zinc-100 transition-colors"
+              className="gap-1.5 text-zinc-300"
             >
               {triggerExpanded ? (
                 <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
@@ -100,10 +102,10 @@ export const TurnItem = memo(function TurnItem({
               ) : (
                 <Activity className="w-3.5 h-3.5 text-amber-400" />
               )}
-              <span className="font-medium">
+              <span>
                 {turn.trigger === "schedule" ? "Scheduled wakeup" : "Background task wakeup"}
               </span>
-            </button>
+            </Button>
             {!isLive && onRevertTurn && !turn.id.startsWith("opt-") && (
               <Button
                 variant="ghost"
@@ -119,7 +121,7 @@ export const TurnItem = memo(function TurnItem({
             )}
           </div>
           {triggerExpanded && (
-            <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-black/30 border border-white/[0.06] p-2.5 text-[11px] font-mono text-zinc-300 leading-relaxed">
+            <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-agy-code border border-white/[0.06] p-2.5 text-[11px] font-mono text-zinc-300 leading-relaxed">
               {turn.prompt}
             </pre>
           )}

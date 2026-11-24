@@ -40,6 +40,8 @@ interface LogInspectorModalProps {
   target: LogInspectorTarget | null;
   onClose: () => void;
   onToast: NotifyFn;
+  /** Render inline (e.g. inside a Settings tab) without the modal shell & title bar. */
+  embedded?: boolean;
 }
 
 type DetailSubTab = "summary" | "input" | "output" | "raw";
@@ -403,6 +405,7 @@ export function LogInspectorModal({
   target,
   onClose,
   onToast,
+  embedded = false,
 }: LogInspectorModalProps) {
   const [tab, setTab] = useState<"llm" | "events" | "trace">("llm");
   const [scopeCurrentSession, setScopeCurrentSession] = useState(false);
@@ -571,15 +574,17 @@ export function LogInspectorModal({
     });
   };
 
-  return (
-    <ModalShell
-      open={open}
-      onClose={onClose}
-      ariaLabel="Observability & LLM Wire Inspector"
-      panelClassName="w-full max-w-6xl h-[94dvh] sm:h-[86vh] bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
-    >
+  const content = (
+    <>
         {/* Header */}
-        <div className="px-3 sm:px-4 py-2.5 sm:py-0 sm:min-h-12 border-b border-white/[0.08] flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2 sm:gap-3 shrink-0">
+        <div
+          className={
+            embedded
+              ? "px-3 sm:px-4 py-2 border-b border-white/[0.08] shrink-0"
+              : "px-3 sm:px-4 py-2.5 sm:py-0 sm:min-h-12 border-b border-white/[0.08] flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2 sm:gap-3 shrink-0"
+          }
+        >
+          {!embedded && (
           <div className="flex items-center justify-between gap-2 min-w-0">
             <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100 min-w-0">
               <ScrollText className="w-4 h-4 text-amber-400 shrink-0" />
@@ -594,6 +599,7 @@ export function LogInspectorModal({
               <X className="w-5 h-5 sm:w-4 sm:h-4" />
             </Button>
           </div>
+          )}
 
           <div className="flex items-center justify-between gap-2 sm:gap-3 flex-1 min-w-0 overflow-x-auto scrollbar-none">
             <div role="tablist" aria-label="Log inspector views" className="flex items-center gap-1 bg-agy-surface p-0.5 rounded-full border border-white/[0.08] shrink-0">
@@ -734,14 +740,16 @@ export function LogInspectorModal({
                 <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               </Button>
 
-              <Button
-                size="icon-sm"
-                onClick={onClose}
-                aria-label="Close logs inspector"
-                className="hidden shrink-0 lg:inline-flex"
-              >
-                <X className="w-4 h-4" />
-              </Button>
+              {!embedded && (
+                <Button
+                  size="icon-sm"
+                  onClick={onClose}
+                  aria-label="Close logs inspector"
+                  className="hidden shrink-0 lg:inline-flex"
+                >
+                  <X className="w-4 h-4" />
+                </Button>
+              )}
             </div>
           </div>
         </div>
@@ -1405,6 +1413,21 @@ export function LogInspectorModal({
             )}
           </div>
         )}
+    </>
+  );
+
+  if (embedded) {
+    return <div className="flex flex-col flex-1 min-h-0 overflow-hidden">{content}</div>;
+  }
+
+  return (
+    <ModalShell
+      open={open}
+      onClose={onClose}
+      ariaLabel="Observability & LLM Wire Inspector"
+      panelClassName="w-full max-w-6xl h-[94dvh] sm:h-[86vh] bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+    >
+      {content}
     </ModalShell>
   );
 }
