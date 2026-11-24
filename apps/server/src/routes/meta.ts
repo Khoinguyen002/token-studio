@@ -1,0 +1,263 @@
+import fs from "node:fs";
+import {
+  isNightDiscountActive,
+  TOKEN_PLAN_ENDPOINTS,
+  UpdateSettingsSchema,
+  UpdateSkillPrefBodySchema,
+  UpsertMcpServerBodySchema,
+  type McpServerConfig,
+} from "@studio/protocol";
+import type { Hono } from "hono";
+import { loadStoredConfig, saveStoredConfig } from "../config.js";
+import {
+  discoverSkills,
+  getGlobalSkillsDir,
+  getProjectSkillsDir,
+  listSlashCommands,
+  mergeMcpEnvEntries,
+  testMcpServer,
+  toPublicMcpServer,
+} from "../extensions/manager.js";
+import type { ServerDeps } from "./deps.js";
+
+export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
+  const { config, repo, registry, modelCatalog, sessionManager } = deps;
+
+  app.get("/api/health", (c) => {
+    return c.json({
+      ok: true,
+      apiKeyConfigured: Boolean(config.tokenPlanApiKey),
+      apiKeySource: config.apiKeySource,
+      authMode: config.authMode,
+      defaultModel: config.defaultModel,
+      region: TOKEN_PLAN_ENDPOINTS.region,
+      nightDiscountActive: isNightDiscountActive(),
+      concurrency: registry.semaphore.stats(),
+      activeSessions: sessionManager.listActiveSummaries(),
+    });
+  });
+
+  app.get("/api/adapters", async (c) => {
+    const adapters = await registry.listStatus();
+    return c.json({ adapters });
+  });
+
+  app.get("/api/models", async (c) => {
+    const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const catalog = await modelCatalog.getModels(config.tokenPlanApiKey, { force });
+    return c.json({
+      region: TOKEN_PLAN_ENDPOINTS.region,
+      endpoints: TOKEN_PLAN_ENDPOINTS,
+      nightDiscountActive: isNightDiscountActive(),
+      source: catalog.source,
+      fetchedAt: catalog.fetchedAt,
+      totalLiveCount: catalog.totalLiveCount,
+      enabledModels: config.enabledModels,
+      models: catalog.models,
+      multimodalModels: catalog.multimodalModels,
+      error: catalog.error,
+    });
+  });
+
+  app.get("/api/settings", (c) => {
+    return c.json({
+      apiKeyConfigured: Boolean(config.tokenPlanApiKey),
+      apiKeySource: config.apiKeySource,
+      authMode: config.authMode,
+      defaultModel: config.defaultModel,
+      systemPrompt: config.systemPrompt,
+      maxConcurrentAgents: config.maxConcurrentAgents,
+      openCodeServerUrl: config.openCodeServerUrl,
+      acpCommand: config.acpCommand,
+      acpArgs: config.acpArgs,
+      enabledModels: config.enabledModels,
+    });
+  });
+
+  app.put("/api/settings", async (c) => {
+    const body = UpdateSettingsSchema.safeParse(await c.req.json());
+    if (!body.success) {
+      return c.json({ error: body.error.flatten() }, 400);
+    }
+
+    const d = body.data;
+    const toSave: Record<string, unknown> = {};
+    if (d.defaultModel !== undefined) {
+      config.defaultModel = d.defaultModel;
+      toSave.defaultModel = d.defaultModel;
+    }
+    if (d.systemPrompt !== undefined) {
+      config.systemPrompt = d.systemPrompt;
+      toSave.systemPrompt = d.systemPrompt;
+    }
+    if (d.maxConcurrentAgents !== undefined) {
+      config.maxConcurrentAgents = d.maxConcurrentAgents;
+      registry.semaphore.setMax(d.maxConcurrentAgents);
+      toSave.maxConcurrentAgents = d.maxConcurrentAgents;
+    }
+    if (d.openCodeServerUrl !== undefined) {
+      config.openCodeServerUrl = d.openCodeServerUrl;
+      toSave.openCodeServerUrl = d.openCodeServerUrl;
+    }
+    if (d.acpCommand !== undefined) {
+      config.acpCommand = d.acpCommand;
+      toSave.acpCommand = d.acpCommand;
+    }
+    if (d.acpArgs !== undefined) {
+      config.acpArgs = d.acpArgs;
+      toSave.acpArgs = d.acpArgs;
+    }
+    if (d.enabledModels !== undefined) {
+      const normalized =
+        d.enabledModels === null
+          ? null
+          : [...new Set(d.enabledModels.map((m) => m.trim()).filter(Boolean))];
+      if (normalized !== null && normalized.length === 0) {
+        return c.json({ error: "Select at least one model or pass null to show all." }, 400);
+      }
+      config.enabledModels = normalized;
+      toSave.enabledModels = normalized;
+    }
+
+    saveStoredConfig(toSave);
+    return c.json({
+      ok: true,
+      apiKeyConfigured: Boolean(config.tokenPlanApiKey),
+      apiKeySource: config.apiKeySource,
+      authMode: config.authMode,
+      defaultModel: config.defaultModel,
+      systemPrompt: config.systemPrompt,
+      maxConcurrentAgents: config.maxConcurrentAgents,
+      openCodeServerUrl: config.openCodeServerUrl,
+      acpCommand: config.acpCommand,
+      acpArgs: config.acpArgs,
+      enabledModels: config.enabledModels,
+    });
+  });
+
+  // ---- Extensions: Skills (.agents/skills/*/SKILL.md) & MCP Servers ----
+
+  function resolveOptionalProjectWorkDir(projectId?: string | null): string | undefined {
+    const pid = projectId?.trim();
+    if (!pid) return undefined;
+    const proj = repo.getProject(pid);
+    if (!proj || !fs.existsSync(proj.path)) return undefined;
+    return proj.path;
+  }
+
+  app.get("/api/extensions", (c) => {
+    const workDir = resolveOptionalProjectWorkDir(c.req.query("projectId"));
+    const stored = loadStoredConfig();
+    const skills = discoverSkills(workDir, stored.skillPrefs);
+    const mcpServers = Object.values(stored.mcpServers ?? {})
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map(toPublicMcpServer);
+
+    return c.json({
+      globalSkillsDir: getGlobalSkillsDir(),
+      projectSkillsDir: workDir ? getProjectSkillsDir(workDir) : undefined,
+      skills,
+      mcpServers,
+    });
+  });
+
+  app.get("/api/extensions/slash-commands", (c) => {
+    const workDir = resolveOptionalProjectWorkDir(c.req.query("projectId"));
+    const stored = loadStoredConfig();
+    const commands = listSlashCommands(workDir, stored);
+    return c.json({ commands });
+  });
+
+  app.put("/api/extensions/skills/:name", async (c) => {
+    const skillName = decodeURIComponent(c.req.param("name")).trim();
+    if (!skillName) return c.json({ error: "Missing skill name" }, 400);
+
+    const parsed = UpdateSkillPrefBodySchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+
+    const stored = loadStoredConfig();
+    const nextPrefs = { ...(stored.skillPrefs ?? {}) };
+    const prev = nextPrefs[skillName] ?? { enabled: true, loadMode: "on-demand" as const };
+    nextPrefs[skillName] = {
+      enabled: parsed.data.enabled ?? prev.enabled,
+      loadMode: parsed.data.loadMode ?? prev.loadMode,
+    };
+    saveStoredConfig({ skillPrefs: nextPrefs });
+    return c.json({ ok: true, name: skillName, preference: nextPrefs[skillName] });
+  });
+
+  app.post("/api/extensions/mcp", async (c) => {
+    const parsed = UpsertMcpServerBodySchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+
+    const d = parsed.data;
+    if (d.name === "studio_tasks") {
+      return c.json({ error: 'Name "studio_tasks" is reserved for built-in background tasks.' }, 400);
+    }
+    const stored = loadStoredConfig();
+    const existing = stored.mcpServers?.[d.name];
+    const nextServer: McpServerConfig = {
+      name: d.name,
+      transport: d.transport,
+      enabled: d.enabled,
+      loadMode: d.loadMode,
+      command: d.transport === "stdio" ? d.command : undefined,
+      args: d.transport === "stdio" ? (d.args ?? []).filter((a) => a.length > 0) : undefined,
+      env: d.transport === "stdio" ? mergeMcpEnvEntries(d.envEntries, existing?.env) : undefined,
+      url: d.transport === "http" ? d.url : undefined,
+      bearerTokenEnvVar:
+        d.transport === "http" && d.bearerTokenEnvVar ? d.bearerTokenEnvVar : undefined,
+      cachedTools: existing?.cachedTools,
+      lastTestedAt: existing?.lastTestedAt,
+      lastTestError: existing?.lastTestError,
+    };
+
+    const nextServers = { ...(stored.mcpServers ?? {}), [d.name]: nextServer };
+    saveStoredConfig({ mcpServers: nextServers });
+    return c.json({ ok: true, server: toPublicMcpServer(nextServer) });
+  });
+
+  app.delete("/api/extensions/mcp/:name", (c) => {
+    const name = decodeURIComponent(c.req.param("name")).trim();
+    const stored = loadStoredConfig();
+    const nextServers = { ...(stored.mcpServers ?? {}) };
+    if (!(name in nextServers)) {
+      return c.json({ error: `MCP server not found: ${name}` }, 404);
+    }
+    delete nextServers[name];
+    saveStoredConfig({ mcpServers: nextServers });
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/extensions/mcp/:name/test", async (c) => {
+    const name = decodeURIComponent(c.req.param("name")).trim();
+    const stored = loadStoredConfig();
+    const srv = stored.mcpServers?.[name];
+    if (!srv) {
+      return c.json({ error: `MCP server not found: ${name}` }, 404);
+    }
+
+    const res = await testMcpServer(srv);
+    const updated: McpServerConfig = {
+      ...srv,
+      cachedTools: res.ok ? res.tools : srv.cachedTools,
+      lastTestedAt: Date.now(),
+      lastTestError: res.ok ? undefined : res.error,
+    };
+    saveStoredConfig({
+      mcpServers: { ...(stored.mcpServers ?? {}), [name]: updated },
+    });
+
+    return c.json({
+      ok: res.ok,
+      tools: res.tools,
+      error: res.error,
+      durationMs: res.durationMs,
+      server: toPublicMcpServer(updated),
+    });
+  });
+}

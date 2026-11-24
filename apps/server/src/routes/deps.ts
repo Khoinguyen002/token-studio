@@ -1,0 +1,128 @@
+import crypto from "node:crypto";
+import type http from "node:http";
+import type { AdapterRegistry } from "@studio/adapters";
+import type { Context } from "hono";
+import type { AgentSessionManager } from "../agent/sessions.js";
+import type { CloudflareAccessVerifier } from "../auth/cf-access.js";
+import type { StudioRuntimeConfig } from "../config.js";
+import type { StudioRepository } from "../db/repository.js";
+import type { LoggerBus } from "../logging/bus.js";
+import type { LlmProxyManager } from "../logging/llm-proxy.js";
+import type { LogStore } from "../logging/store.js";
+import type { ModelCatalogService } from "../models/catalog.js";
+import type { NodeMcpServer } from "../nodes/mcp-server.js";
+import { NodeOfflineError, NodeTimeoutError, SfHubError } from "../nodes/paths.js";
+import type { SfClient } from "../nodes/sf-client.js";
+import type { TaskMcpServer } from "../tasks/mcp-server.js";
+import type { ScheduleManager } from "../tasks/schedule-manager.js";
+import type { BackgroundTaskManager } from "../tasks/task-manager.js";
+import type { WakeupDispatcher } from "../tasks/wakeup-dispatcher.js";
+import { PathSecurityError } from "../workspace/fs.js";
+
+export const NODE_FS_TIMEOUT_MS = 30_000;
+export const WEB_NODE_EXEC_TIMEOUT_MS = 90_000;
+
+export interface ServerDeps {
+  config: StudioRuntimeConfig;
+  repo: StudioRepository;
+  sfClient: SfClient;
+  registry: AdapterRegistry;
+  logStore: LogStore;
+  loggerBus: LoggerBus;
+  modelCatalog: ModelCatalogService;
+  llmProxy: LlmProxyManager;
+  sessionManager: AgentSessionManager;
+  scheduleManager: ScheduleManager;
+  taskManager: BackgroundTaskManager;
+  wakeupDispatcher: WakeupDispatcher;
+  taskMcpServer: TaskMcpServer;
+  nodeMcpServer: NodeMcpServer;
+  cfAccessVerifier: CloudflareAccessVerifier;
+  allowedHostSet: ReadonlySet<string>;
+}
+
+export function isAllowedHost(
+  hostHeader: string | undefined,
+  allowedHostSet: ReadonlySet<string>,
+): boolean {
+  if (!hostHeader) return false;
+  const host = hostHeader.split(":")[0]?.toLowerCase() ?? "";
+  return allowedHostSet.has(host);
+}
+
+export function isAllowedOrigin(
+  originHeader: string | undefined,
+  allowedHostSet: ReadonlySet<string>,
+): boolean {
+  if (!originHeader) return false;
+  try {
+    const u = new URL(originHeader);
+    return (
+      (u.protocol === "http:" || u.protocol === "https:") &&
+      allowedHostSet.has(u.hostname.toLowerCase())
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyCloudflareAccessIdentity(
+  deps: Pick<ServerDeps, "config" | "cfAccessVerifier">,
+  headers: {
+    get?: (name: string) => string | undefined;
+    raw?: http.IncomingHttpHeaders;
+  },
+): Promise<{ ok: boolean; email?: string; reason?: string }> {
+  if (deps.config.authMode !== "cf-access") return { ok: false };
+  return deps.cfAccessVerifier.verifyHeaders(headers);
+}
+
+export function extractToken(req: http.IncomingMessage): string | null {
+  const hdr = req.headers["x-studio-token"];
+  if (typeof hdr === "string" && hdr.length > 0) return hdr;
+  const auth = req.headers.authorization;
+  if (typeof auth === "string" && auth.startsWith("Bearer ")) {
+    return auth.slice(7).trim();
+  }
+  if (req.url) {
+    try {
+      const u = new URL(req.url, "http://127.0.0.1");
+      const q = u.searchParams.get("token");
+      if (q) return q;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+export function safeTokenEquals(provided: string | null | undefined, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+export function nodeRouteError(c: Context, err: unknown): Response {
+  if (err instanceof NodeOfflineError) return c.json({ error: err.message }, 409);
+  if (err instanceof NodeTimeoutError) return c.json({ error: err.message }, 504);
+  if (err instanceof SfHubError) {
+    const status = err.status >= 400 && err.status < 600 ? err.status : 502;
+    return c.json({ error: err.message, ...(err.code ? { code: err.code } : {}) }, status as 400);
+  }
+  return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+}
+
+/** Node project paths are relative to the node root; "" addresses the root. */
+export function assertSafeNodeRelPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("/") || trimmed.includes("\\") || /^[A-Za-z]:/.test(trimmed)) {
+    throw new PathSecurityError("Node project path must be relative to the node root.");
+  }
+  const segs = trimmed.split("/").filter((seg) => seg.length > 0 && seg !== ".");
+  if (segs.includes("..")) {
+    throw new PathSecurityError("Node project path must stay inside the node root.");
+  }
+  return segs.join("/");
+}
