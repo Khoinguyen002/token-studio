@@ -494,6 +494,149 @@ export function parseToolEditInfo(tool: StoredToolTrace, workDir: string): ToolE
   };
 }
 
+export interface WakeupEventItem {
+  kind: "task_finished" | "task_pattern" | "schedule";
+  id: string;
+  summary: string;
+  status?: string;
+  exitCode?: number | null;
+  signal?: string;
+  durationLabel?: string;
+  command?: string;
+  pattern?: string;
+  matchedLine?: string;
+  cronExpr?: string;
+  firedCount?: number;
+  instruction?: string;
+  outputTail?: string;
+}
+
+export interface ParsedWakeupPrompt {
+  title: string;
+  durationLabel?: string;
+  items: WakeupEventItem[];
+}
+
+function formatShortSeconds(raw: string): string {
+  const sec = Number.parseFloat(raw);
+  if (!Number.isFinite(sec) || sec < 0) return raw;
+  if (sec < 1) return "<1s";
+  if (sec < 60) return `${Math.round(sec)}s`;
+  const totalSec = Math.round(sec);
+  const mins = Math.floor(totalSec / 60);
+  const rem = totalSec % 60;
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
+export function parseSystemWakeupPrompt(
+  prompt: string,
+  trigger?: "wakeup" | "schedule",
+): ParsedWakeupPrompt {
+  const chunks = prompt.split(/\n###\s+/);
+  const items: WakeupEventItem[] = [];
+
+  for (let i = 1; i < chunks.length; i++) {
+    const block = chunks[i]!;
+    const nl = block.indexOf("\n");
+    const header = (nl >= 0 ? block.slice(0, nl) : block).trim();
+    const body = nl >= 0 ? block.slice(nl + 1) : "";
+
+    const finMatch = /^Task Finished:\s*(\S+)\s*\((.+)\)$/.exec(header);
+    const patMatch = /^Task Pattern Matched:\s*(\S+)\s*\((.+)\)$/.exec(header);
+    const schedMatch = /^Scheduled (Cron|Timer) Fired:\s*(\S+)$/.exec(header);
+
+    const statusLine = /^- Status:\s*(.+)$/m.exec(body)?.[1];
+    const taskStatusLine = /^- Task status:\s*(.+)$/m.exec(body)?.[1];
+    const cmdMatch = /^- Command:\s*`([\s\S]*?)`(?:\n|$)/m.exec(body)?.[1];
+    const regexMatch = /^- Matched regex:\s*`([\s\S]*?)`(?:\n|$)/m.exec(body)?.[1];
+    const matchedLineMatch = /^- Matched line:\s*`([\s\S]*?)`(?:\n|$)/m.exec(body)?.[1];
+    const cronLine = /^- Cron:\s*`([^`]+)`\s*\(fired #(\d+)\)/m.exec(body);
+    const instructionMatch = /^- Instruction:\s*([\s\S]*?)(?=\n(?:###|$))/m.exec(body)?.[1]?.trim();
+
+    const tailMatch = /^- (?:Output tail|Recent output):\s*\n```[^\n]*\n([\s\S]*?)\n```/m.exec(body);
+    const outputTail = tailMatch ? tailMatch[1] : undefined;
+
+    if (finMatch) {
+      let status: string | undefined;
+      let exitCode: number | null | undefined;
+      let signal: string | undefined;
+      let durationLabel: string | undefined;
+      if (statusLine) {
+        status = statusLine.split("|")[0]?.trim();
+        const codeStr = /Exit code:\s*([^\s|]+)/.exec(statusLine)?.[1];
+        if (codeStr === "null") exitCode = null;
+        else if (codeStr !== undefined && /^-?\d+$/.test(codeStr)) exitCode = Number(codeStr);
+        signal = /Signal:\s*([^\s|]+)/.exec(statusLine)?.[1];
+        const durStr = /Duration:\s*([^\s|]+)/.exec(statusLine)?.[1];
+        if (durStr && durStr !== "unknown") {
+          durationLabel = durStr.endsWith("s") ? formatShortSeconds(durStr.slice(0, -1)) : durStr;
+        }
+      }
+      items.push({
+        kind: "task_finished",
+        id: finMatch[1]!,
+        summary: finMatch[2]!.trim(),
+        status,
+        exitCode,
+        signal,
+        durationLabel,
+        command: cmdMatch,
+        outputTail,
+      });
+    } else if (patMatch) {
+      items.push({
+        kind: "task_pattern",
+        id: patMatch[1]!,
+        summary: patMatch[2]!.trim(),
+        status: taskStatusLine?.trim(),
+        pattern: regexMatch,
+        matchedLine: matchedLineMatch,
+        outputTail,
+      });
+    } else if (schedMatch) {
+      const firedCount = cronLine ? Number(cronLine[2]) : undefined;
+      items.push({
+        kind: "schedule",
+        id: schedMatch[2]!,
+        summary:
+          instructionMatch ||
+          (cronLine ? `Cron ${cronLine[1]}` : `${schedMatch[1]} ${schedMatch[2]}`),
+        cronExpr: cronLine?.[1],
+        firedCount,
+        instruction: instructionMatch,
+      });
+    }
+  }
+
+  let title: string;
+  if (items.length > 0) {
+    const first = items[0]!;
+    const base =
+      first.kind === "schedule"
+        ? compactText(first.instruction || first.summary, 68)
+        : compactText(first.summary, 68);
+    title = items.length > 1 ? `${base} (+${items.length - 1} more)` : base;
+  } else {
+    const firstMeaningful = prompt
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(
+        (l) =>
+          l.length > 0 &&
+          !l.startsWith("[BACKGROUND TASK") &&
+          !l.startsWith("The following asynchronous"),
+      );
+    title = firstMeaningful
+      ? compactText(firstMeaningful, 68)
+      : trigger === "schedule"
+        ? "Scheduled wakeup"
+        : "Background task wakeup";
+  }
+
+  const durationLabel = items.find((it) => it.durationLabel)?.durationLabel;
+  return { title, durationLabel, items };
+}
+
 export function describeSingleToolRow(tool: StoredToolTrace, workDir: string, isLive: boolean): string {
   const finished = tool.output !== undefined;
   const isRunningTool = isLive && !finished;
@@ -509,6 +652,17 @@ export function describeSingleToolRow(tool: StoredToolTrace, workDir: string, is
     const isCreate = info?.isCreate ?? tool.name.toLowerCase().includes("write");
     const verb = isCreate ? (isRunningTool ? "Creating" : "Created") : isRunningTool ? "Editing" : "Edited";
     return `${verb} ${relFile ? baseFileName(relFile) : hint || "file"}`;
+  }
+  if (toolBaseName(tool.name) === "run_background_command") {
+    const inObj =
+      tool.input && typeof tool.input === "object" ? (tool.input as Record<string, unknown>) : null;
+    const summary = typeof inObj?.summary === "string" && inObj.summary.trim() ? inObj.summary.trim() : null;
+    const label = summary ? compactText(summary, 60) : hint ? compactText(hint, 60) : "background task";
+    const outObj = parseJsonObjectLoose(tool.output);
+    if (!isRunningTool && outObj?.backgrounded === true) {
+      return `Background task: ${label}`;
+    }
+    return `${isRunningTool ? "Running" : "Ran"} ${label}`;
   }
   if (cat === "command") {
     const cmd = hint ? compactText(hint, 64) : "command";

@@ -21,7 +21,13 @@ import { buildApiAssetUrl } from "../../lib/api";
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
 import { ActivityBatchView, SmoothTextBlock } from "./ActivityBatchView";
-import { buildTurnTimelineSegments, formatBytes, type OpenFileOptions } from "./formatters";
+import {
+  buildTurnTimelineSegments,
+  formatBytes,
+  formatElapsed,
+  parseSystemWakeupPrompt,
+  type OpenFileOptions,
+} from "./formatters";
 import type { PreviewImageItem } from "./ImagePreviewModal";
 
 export const TurnItem = memo(function TurnItem({
@@ -80,32 +86,44 @@ export const TurnItem = memo(function TurnItem({
     (c) => !(c.kind === "upload" && c.mimeType?.startsWith("image/") && c.previewUrl),
   );
 
+  const wakeupInfo = isSystemTrigger
+    ? parseSystemWakeupPrompt(turn.prompt, turn.trigger === "schedule" ? "schedule" : "wakeup")
+    : null;
+  const wakeupDuration = wakeupInfo
+    ? (wakeupInfo.durationLabel ?? formatElapsed(turn.durationMs))
+    : null;
+
   return (
     <div className={isHistorical ? "space-y-3 agy-turn-virtual" : "space-y-3"}>
-      {isSystemTrigger ? (
-        <div className="group/prompt space-y-1.5">
-          <div className="flex items-center gap-1.5">
-            <Button
-              variant="subtle"
-              size="sm"
+      {isSystemTrigger && wakeupInfo ? (
+        <div className="group/prompt space-y-1">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <button
+              type="button"
               aria-expanded={triggerExpanded}
               onClick={() => setTriggerExpanded((v) => !v)}
-              className="gap-1.5 text-zinc-300"
+              className="group/row inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
             >
-              {triggerExpanded ? (
-                <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
-              ) : (
-                <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
-              )}
               {turn.trigger === "schedule" ? (
-                <Clock className="w-3.5 h-3.5 text-amber-300" />
+                <Clock className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
               ) : (
-                <Activity className="w-3.5 h-3.5 text-amber-400" />
+                <Activity className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               )}
-              <span>
-                {turn.trigger === "schedule" ? "Scheduled wakeup" : "Background task wakeup"}
-              </span>
-            </Button>
+              <span className="truncate text-zinc-300/95">{wakeupInfo.title}</span>
+              {wakeupDuration && (
+                <>
+                  <span className="text-zinc-600 shrink-0">·</span>
+                  <span className="text-[12px] text-zinc-500 tabular-nums shrink-0">
+                    {wakeupDuration}
+                  </span>
+                </>
+              )}
+              {triggerExpanded ? (
+                <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/row:text-zinc-300 shrink-0 transition-colors" />
+              )}
+            </button>
             {!isLive && onRevertTurn && !turn.id.startsWith("opt-") && (
               <Button
                 variant="ghost"
@@ -120,10 +138,118 @@ export const TurnItem = memo(function TurnItem({
               </Button>
             )}
           </div>
+
+          {wakeupInfo.items.length > 0 && (
+            <div className="pl-4 border-l border-white/[0.08] space-y-1">
+              {wakeupInfo.items.map((item) => {
+                const isTaskOk =
+                  item.kind === "task_finished" &&
+                  item.status === "completed" &&
+                  (item.exitCode === undefined || item.exitCode === null || item.exitCode === 0);
+                const isPatternRunning =
+                  item.kind === "task_pattern" && item.status === "running";
+                const isPatternDone =
+                  item.kind === "task_pattern" && item.status === "completed";
+
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setTriggerExpanded((v) => !v)}
+                    className="flex items-center gap-1.5 max-w-full py-0.5 text-[12px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
+                  >
+                    {item.kind === "schedule" ? (
+                      <>
+                        <Clock className="w-3 h-3 text-coastal-300 shrink-0" />
+                        <span className="truncate">
+                          {item.cronExpr
+                            ? `Cron fired #${item.firedCount ?? 1} · ${item.cronExpr}`
+                            : "One-shot timer completed"}
+                        </span>
+                      </>
+                    ) : isTaskOk || isPatternDone ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        <span className="text-emerald-300/95 shrink-0">
+                          {isPatternDone ? "Task completed (pattern matched)" : "Task completed"}
+                        </span>
+                        {item.exitCode !== undefined && item.exitCode !== null && (
+                          <span className="font-mono text-[11px] text-zinc-500 shrink-0">
+                            · exit {item.exitCode}
+                          </span>
+                        )}
+                      </>
+                    ) : isPatternRunning ? (
+                      <>
+                        <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0" />
+                        <span className="text-amber-300/95 shrink-0">
+                          Task running (matched output)
+                        </span>
+                        {item.matchedLine && (
+                          <span className="font-mono text-[11px] text-zinc-500 truncate">
+                            · {item.matchedLine}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                        <span className="text-rose-300/95 shrink-0">
+                          Task {item.status || "failed"}
+                        </span>
+                        {item.exitCode !== undefined && item.exitCode !== null && (
+                          <span className="font-mono text-[11px] text-zinc-500 shrink-0">
+                            · exit {item.exitCode}
+                          </span>
+                        )}
+                      </>
+                    )}
+                    {item.command && (
+                      <span className="font-mono text-[11px] text-zinc-500 truncate hidden sm:inline">
+                        · {item.command}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {triggerExpanded && (
-            <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-agy-code border border-white/[0.06] p-2.5 text-[11px] font-mono text-zinc-300 leading-relaxed">
-              {turn.prompt}
-            </pre>
+            wakeupInfo.items.length > 0 ? (
+              <div className="mt-1 space-y-2 rounded-xl bg-agy-code/85 border border-white/[0.07] p-3 text-[11.5px]">
+                {wakeupInfo.items.map((item) => (
+                  <div key={`detail-${item.id}`} className="space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-zinc-200">{item.summary}</span>
+                      <span className="font-mono text-[10.5px] text-zinc-500">
+                        {item.id}
+                        {item.durationLabel ? ` · ${item.durationLabel}` : ""}
+                      </span>
+                    </div>
+                    {item.command && (
+                      <div className="px-2 py-1 rounded bg-agy-sidebar border border-white/[0.06] font-mono text-[11px] text-zinc-300 break-all">
+                        $ {item.command}
+                      </div>
+                    )}
+                    {item.instruction && (
+                      <div className="px-2 py-1 rounded bg-agy-sidebar border border-white/[0.06] text-zinc-300 whitespace-pre-wrap">
+                        {item.instruction}
+                      </div>
+                    )}
+                    {item.outputTail && (
+                      <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-agy-sidebar border border-white/[0.06] p-2 text-[11px] font-mono text-zinc-300 leading-relaxed">
+                        {item.outputTail}
+                      </pre>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-xl bg-agy-code border border-white/[0.06] p-2.5 text-[11px] font-mono text-zinc-300 leading-relaxed">
+                {turn.prompt}
+              </pre>
+            )
           )}
         </div>
       ) : (
