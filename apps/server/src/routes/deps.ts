@@ -11,7 +11,13 @@ import type { LlmProxyManager } from "../logging/llm-proxy.js";
 import type { LogStore } from "../logging/store.js";
 import type { ModelCatalogService } from "../models/catalog.js";
 import type { NodeMcpServer } from "../nodes/mcp-server.js";
-import { NodeOfflineError, NodeTimeoutError, SfHubError } from "../nodes/paths.js";
+import {
+  NodeOfflineError,
+  NodeTimeoutError,
+  SfHubError,
+  nodePathError,
+  normalizeNodePath,
+} from "../nodes/paths.js";
 import type { SfClient } from "../nodes/sf-client.js";
 import type { TaskMcpServer } from "../tasks/mcp-server.js";
 import type { ScheduleManager } from "../tasks/schedule-manager.js";
@@ -114,15 +120,11 @@ export function nodeRouteError(c: Context, err: unknown): Response {
   return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
 }
 
-/** Node project paths are relative to the node root; "" addresses the root. */
+/** Node project paths are relative to the node root (or Windows drive-rooted like `D:/Projects/app`); "" addresses the root. */
 export function assertSafeNodeRelPath(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("/") || trimmed.includes("\\") || /^[A-Za-z]:/.test(trimmed)) {
-    throw new PathSecurityError("Node project path must be relative to the node root.");
+  const err = nodePathError(raw, true);
+  if (err) {
+    throw new PathSecurityError(err);
   }
-  const segs = trimmed.split("/").filter((seg) => seg.length > 0 && seg !== ".");
-  if (segs.includes("..")) {
-    throw new PathSecurityError("Node project path must stay inside the node root.");
-  }
-  return segs.join("/");
+  return normalizeNodePath(raw);
 }

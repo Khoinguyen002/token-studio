@@ -484,7 +484,7 @@ func (c *Client) handleOpenShellStream(ctx context.Context, sendFrame func(proto
 		}
 	}()
 
-	cmd := buildInteractiveShellCmd(cols, rows, c.fsRoot(), dir)
+	cmd := buildInteractiveShellCmd(cols, rows, c.fsConfig(), dir)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return
@@ -627,7 +627,7 @@ func clampTermSize(cols, rows int) (int, int) {
 	return cols, rows
 }
 
-func buildInteractiveShellCmd(cols, rows int, baseRoot, dir string) *exec.Cmd {
+func buildInteractiveShellCmd(cols, rows int, cfg fsConfig, dir string) *exec.Cmd {
 	cols, rows = clampTermSize(cols, rows)
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
@@ -667,15 +667,15 @@ func buildInteractiveShellCmd(cols, rows int, baseRoot, dir string) *exec.Cmd {
 		}
 	}
 	cmd.Env = shellEnv(os.Environ())
-	if resolved, err := resolveExecDir(baseRoot, dir); err == nil && resolved != "" {
+	if resolved, err := resolveExecDirWithConfig(cfg, dir); err == nil && resolved != "" {
 		if st, sErr := os.Stat(resolved); sErr == nil && st.IsDir() {
 			cmd.Dir = resolved
 			return cmd
 		}
 	}
-	if baseRoot != "" {
-		if st, sErr := os.Stat(baseRoot); sErr == nil && st.IsDir() {
-			cmd.Dir = baseRoot
+	if cfg.DefaultRoot != "" {
+		if st, sErr := os.Stat(cfg.DefaultRoot); sErr == nil && st.IsDir() {
+			cmd.Dir = cfg.DefaultRoot
 			return cmd
 		}
 	}
@@ -757,7 +757,7 @@ func (c *Client) handleOpenExecStream(ctx context.Context, sendFrame func(protoc
 		return
 	}
 
-	dir, dirErr := resolveExecDir(c.fsRoot(), req.Dir)
+	dir, dirErr := resolveExecDirWithConfig(c.fsConfig(), req.Dir)
 	if dirErr != nil {
 		sendExit(126, dirErr.Error())
 		return

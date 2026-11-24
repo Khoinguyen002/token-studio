@@ -11,7 +11,12 @@ import {
   type RemoteDirEntry,
 } from "@studio/protocol";
 import type { Hono } from "hono";
-import { assertSafeNodeId, isLikelyBinaryBuffer, nodePathError } from "../nodes/paths.js";
+import {
+  assertSafeNodeId,
+  isLikelyBinaryBuffer,
+  nodePathError,
+  normalizeNodePath,
+} from "../nodes/paths.js";
 import { inferLanguage, sha256 } from "../workspace/fs.js";
 import {
   NODE_FS_TIMEOUT_MS,
@@ -186,16 +191,17 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
     if (!body.success) return c.json({ error: body.error.flatten() }, 400);
     const pathError = nodePathError(body.data.path, true);
     if (pathError) return c.json({ error: pathError }, 400);
+    const normPath = normalizeNodePath(body.data.path);
     try {
       const res = await sfClient.fsRequest(
         id,
-        { op: "list", path: body.data.path },
+        { op: "list", path: normPath },
         NODE_FS_TIMEOUT_MS,
       );
       if (!res.ok) return c.json({ error: res.error || "list failed" }, 400);
       const entries: RemoteDirEntry[] = (res.entries ?? []).map((e) => ({
         name: e.name,
-        path: body.data.path ? `${body.data.path}/${e.name}` : e.name,
+        path: normPath ? `${normPath}/${e.name}` : e.name,
         type: e.type,
         size: Number(e.size) || 0,
         mtimeMs: Number(e.mtime_ms) || 0,
@@ -203,7 +209,7 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
       entries.sort((a, b) =>
         a.type === b.type ? a.name.localeCompare(b.name) : a.type === "directory" ? -1 : 1,
       );
-      return c.json({ path: body.data.path, entries });
+      return c.json({ path: normPath, entries });
     } catch (err) {
       return nodeRouteError(c, err);
     }
@@ -216,24 +222,25 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
     if (!body.success) return c.json({ error: body.error.flatten() }, 400);
     const pathError = nodePathError(body.data.path, false);
     if (pathError) return c.json({ error: pathError }, 400);
+    const normPath = normalizeNodePath(body.data.path);
     try {
       const res = await sfClient.fsRequest(
         id,
-        { op: "read", path: body.data.path },
+        { op: "read", path: normPath },
         NODE_FS_TIMEOUT_MS,
       );
       if (!res.ok) return c.json({ error: res.error || "read failed" }, 400);
       const buf = Buffer.from(res.content_b64 ?? "", "base64");
       if (isLikelyBinaryBuffer(buf)) {
-        return c.json({ error: `Refusing to read binary file: ${body.data.path}` }, 400);
+        return c.json({ error: `Refusing to read binary file: ${normPath}` }, 400);
       }
       return c.json({
-        path: body.data.path,
+        path: normPath,
         content: buf.toString("utf8"),
         hash: sha256(buf),
         size: buf.length,
         mtimeMs: res.mtime_ms ?? 0,
-        language: inferLanguage(body.data.path),
+        language: inferLanguage(normPath),
       });
     } catch (err) {
       return nodeRouteError(c, err);
@@ -247,11 +254,12 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
     if (!body.success) return c.json({ error: body.error.flatten() }, 400);
     const pathError = nodePathError(body.data.path, false);
     if (pathError) return c.json({ error: pathError }, 400);
+    const normPath = normalizeNodePath(body.data.path);
     const bytes = Buffer.from(body.data.content, "utf8");
     try {
       const res = await sfClient.fsRequest(
         id,
-        { op: "write", path: body.data.path, content_b64: bytes.toString("base64") },
+        { op: "write", path: normPath, content_b64: bytes.toString("base64") },
         NODE_FS_TIMEOUT_MS,
       );
       if (!res.ok) return c.json({ error: res.error || "write failed" }, 400);
@@ -273,10 +281,11 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
     if (!body.success) return c.json({ error: body.error.flatten() }, 400);
     const pathError = nodePathError(body.data.path, false);
     if (pathError) return c.json({ error: pathError }, 400);
+    const normPath = normalizeNodePath(body.data.path);
     try {
       const res = await sfClient.fsRequest(
         id,
-        { op: "mkdir", path: body.data.path },
+        { op: "mkdir", path: normPath },
         NODE_FS_TIMEOUT_MS,
       );
       if (!res.ok) return c.json({ error: res.error || "mkdir failed" }, 400);
@@ -293,10 +302,11 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
     if (!body.success) return c.json({ error: body.error.flatten() }, 400);
     const pathError = nodePathError(body.data.path, false);
     if (pathError) return c.json({ error: pathError }, 400);
+    const normPath = normalizeNodePath(body.data.path);
     try {
       const res = await sfClient.fsRequest(
         id,
-        { op: "delete", path: body.data.path },
+        { op: "delete", path: normPath },
         NODE_FS_TIMEOUT_MS,
       );
       if (!res.ok) return c.json({ error: res.error || "delete failed" }, 400);
@@ -313,11 +323,12 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
     if (!body.success) return c.json({ error: body.error.flatten() }, 400);
     const cwdError = nodePathError(body.data.cwd ?? "", true);
     if (cwdError) return c.json({ error: cwdError }, 400);
+    const normCwd = normalizeNodePath(body.data.cwd ?? "");
     try {
       const res = await sfClient.exec(
         id,
         body.data.command,
-        body.data.cwd ?? "",
+        normCwd,
         WEB_NODE_EXEC_TIMEOUT_MS,
         c.req.raw.signal,
       );

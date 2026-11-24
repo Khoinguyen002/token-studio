@@ -5,6 +5,7 @@ import {
   FileText,
   Folder,
   FolderPlus,
+  HardDrive,
   Home,
   Loader2,
   X,
@@ -212,7 +213,11 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
               <ChevronRight className="w-3 h-3" />
             )}
           </button>
-          <Folder className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
+          {/^[A-Za-z]:$/.test(entry.path) ? (
+            <HardDrive className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+          ) : (
+            <Folder className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
+          )}
           <span className="truncate text-xs font-mono">{entry.name}</span>
         </div>
         {expanded[entry.path] && renderTree(entry.path, depth + 1)}
@@ -304,7 +309,9 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
                     }`}
                   >
                     <div className="flex items-center gap-2 min-w-0">
-                      {entry.type === "directory" ? (
+                      {/^[A-Za-z]:$/.test(entry.path) ? (
+                        <HardDrive className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+                      ) : entry.type === "directory" ? (
                         <Folder className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
                       ) : (
                         <FileText className="w-3.5 h-3.5 text-zinc-500 shrink-0" />

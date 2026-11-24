@@ -388,16 +388,25 @@ export class NodeMcpServer {
       : hasKnownPosix
         ? `Bash command text for ${targetLabel}`
         : `Shell command text for ${targetLabel}`;
+    const winDriveHint =
+      isWindows && !ctx.projectPath
+        ? ' On Windows nodes without a project scope, "" lists mounted drives (C:, D:, ...) and drive-rooted paths like "D:/Projects" are supported.'
+        : "";
     const tools: Array<Record<string, unknown>> = [
       {
         name: "node_list",
         description:
-          'List a directory on the remote node. Paths are relative to the active project directory (or node root); "" = current scope root.',
+          `List a directory on the remote node. Paths are relative to the active project directory (or node root); "" = current scope root.${winDriveHint}`,
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
           properties: {
-            path: { type: "string", description: 'Relative directory path ("" for scope root)' },
+            path: {
+              type: "string",
+              description: isWindows && !ctx.projectPath
+                ? 'Relative path or Windows drive path ("" lists drives like C:, D:; e.g. "D:/Projects")'
+                : 'Relative directory path ("" for scope root)',
+            },
           },
           required: ["path"],
         },

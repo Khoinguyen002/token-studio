@@ -53,12 +53,58 @@ export function isLikelyBinaryBuffer(buf: Buffer): boolean {
   return len >= 16 && ctrlCount / len > 0.3;
 }
 
-/** Relative-path jail shared by the web API, WS terminal, and the node MCP bridge. */
-export function nodePathError(p: string, allowEmpty: boolean): string | null {
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:(?:$|[/\\])/;
+
+/**
+ * Normalize a validated node path to forward slashes, uppercased Windows drive letter
+ * (if present), no duplicate slashes, and no trailing slash (so `d:\Projects\` -> `D:/Projects`,
+ * `d:/` -> `D:`).
+ */
+export function normalizeNodePath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (WINDOWS_DRIVE_PREFIX_RE.test(trimmed)) {
+    const drive = `${trimmed[0]!.toUpperCase()}:`;
+    const rest = trimmed
+      .slice(2)
+      .split(/[\\/]/)
+      .filter((s) => s.length > 0 && s !== ".");
+    return rest.length > 0 ? `${drive}/${rest.join("/")}` : drive;
+  }
+  return trimmed
+    .split(/[\\/]/)
+    .filter((s) => s.length > 0 && s !== ".")
+    .join("/");
+}
+
+/** Relative-path (and optional Windows drive-rooted path) jail shared by web API, WS terminal, and node MCP bridge. */
+export function nodePathError(
+  p: string,
+  allowEmpty: boolean,
+  opts?: { allowDrive?: boolean },
+): string | null {
   if (p.includes("\0")) return "Invalid path";
-  if (!p) return allowEmpty ? null : "Missing path";
-  if (/^[\\/]/.test(p) || /^[A-Za-z]:/.test(p)) return "Absolute paths are not allowed on a node";
-  const segs = p.split(/[\\/]/);
+  const trimmed = p.trim();
+  if (!trimmed) return allowEmpty ? null : "Missing path";
+  if (/^[\\/]/.test(trimmed)) return "Absolute paths are not allowed on a node";
+
+  if (/^[A-Za-z]:/.test(trimmed)) {
+    if (opts?.allowDrive === false) {
+      return "Drive paths are not allowed inside a scoped project path";
+    }
+    if (!WINDOWS_DRIVE_PREFIX_RE.test(trimmed)) {
+      return "Invalid Windows drive path (expected e.g. D: or D:/folder)";
+    }
+    const segs = trimmed.slice(2).split(/[\\/]/);
+    if (segs.includes("..")) return "Path must stay inside the drive root";
+    const norm = segs.filter((s) => s.length > 0 && s !== ".");
+    if (norm.length === 0 && !allowEmpty) {
+      return "Missing or drive root path is not allowed";
+    }
+    return null;
+  }
+
+  const segs = trimmed.split(/[\\/]/);
   if (segs.includes("..")) return "Path must stay inside the node root";
   const norm = segs.filter((s) => s.length > 0 && s !== ".");
   if (norm.length === 0 && !allowEmpty) return "Missing or root path is not allowed";
@@ -75,21 +121,16 @@ export function resolveNodeScopedPath(
   subRel: string,
   allowEmpty: boolean,
 ): { ok: true; nodePath: string; displayPath: string } | { ok: false; error: string } {
-  if (baseRel) {
-    const baseErr = nodePathError(baseRel, true);
+  const baseTrimmed = baseRel.trim();
+  if (baseTrimmed) {
+    const baseErr = nodePathError(baseTrimmed, true);
     if (baseErr) return { ok: false, error: baseErr };
   }
-  const subErr = nodePathError(subRel, allowEmpty);
+  const subErr = nodePathError(subRel, allowEmpty, { allowDrive: !baseTrimmed });
   if (subErr) return { ok: false, error: subErr };
 
-  const baseNorm = baseRel
-    .split(/[\\/]/)
-    .filter((s) => s.length > 0 && s !== ".")
-    .join("/");
-  const subNorm = subRel
-    .split(/[\\/]/)
-    .filter((s) => s.length > 0 && s !== ".")
-    .join("/");
+  const baseNorm = normalizeNodePath(baseTrimmed);
+  const subNorm = normalizeNodePath(subRel);
 
   const nodePath = baseNorm && subNorm ? `${baseNorm}/${subNorm}` : baseNorm || subNorm;
   return { ok: true, nodePath, displayPath: subNorm };

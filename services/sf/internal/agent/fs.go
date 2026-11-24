@@ -45,6 +45,26 @@ var ignoredFSDirs = map[string]bool{
 	"coverage":     true,
 }
 
+var ignoredDriveSystemDirs = map[string]bool{
+	"$recycle.bin":              true,
+	"system volume information": true,
+	"config.msi":                true,
+	"recovery":                  true,
+}
+
+func isIgnoredWalkDir(name string) bool {
+	if ignoredFSDirs[name] {
+		return true
+	}
+	return ignoredDriveSystemDirs[strings.ToLower(name)]
+}
+
+type fsConfig struct {
+	DefaultRoot string
+	MultiDrive  bool
+	ListDrives  func() []driveRoot
+}
+
 func (c *Client) fsRoot() string {
 	if r := strings.TrimSpace(c.opts.FSRoot); r != "" {
 		if abs, err := filepath.Abs(r); err == nil {
@@ -61,11 +81,74 @@ func (c *Client) fsRoot() string {
 	return "."
 }
 
+func (c *Client) fsConfig() fsConfig {
+	return fsConfig{
+		DefaultRoot: c.fsRoot(),
+		MultiDrive:  defaultMultiDriveMode(c.opts.FSRoot),
+		ListDrives:  enumerateWindowsDrives,
+	}
+}
+
+func (cfg fsConfig) drives() []driveRoot {
+	if !cfg.MultiDrive || cfg.ListDrives == nil {
+		return nil
+	}
+	return cfg.ListDrives()
+}
+
+func canonicalRootPath(root string) (string, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("invalid fs root: %w", err)
+	}
+	if realRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
+		return realRoot, nil
+	}
+	if _, err := os.Stat(absRoot); err != nil {
+		return "", fmt.Errorf("fs root unavailable: %w", err)
+	}
+	return absRoot, nil
+}
+
+func parseDrivePath(rel string) (driveName string, subSegs []string, isDrive bool, err error) {
+	if !hasWindowsDrivePrefix(rel) {
+		return "", nil, false, nil
+	}
+	letter := rel[0]
+	if letter >= 'a' && letter <= 'z' {
+		letter = letter - 'a' + 'A'
+	}
+	driveName = string([]byte{letter, ':'})
+	rest := rel[2:]
+	if rest == "" {
+		return driveName, nil, true, nil
+	}
+	if rest[0] != '/' && rest[0] != '\\' {
+		return "", nil, true, errors.New("invalid drive path: expected X:/...")
+	}
+	rawSegs := strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == '\\' })
+	segs := make([]string, 0, len(rawSegs))
+	for _, s := range rawSegs {
+		if s == ".." {
+			return "", nil, true, errors.New("path must stay inside drive root")
+		}
+		if s == "" || s == "." {
+			continue
+		}
+		segs = append(segs, s)
+	}
+	return driveName, segs, true, nil
+}
+
 func resolveExecDir(baseRoot, dir string) (string, error) {
+	return resolveExecDirWithConfig(fsConfig{DefaultRoot: baseRoot}, dir)
+}
+
+func resolveExecDirWithConfig(cfg fsConfig, dir string) (string, error) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
-		if baseRoot != "" {
-			return baseRoot, nil
+		if cfg.DefaultRoot != "" {
+			return cfg.DefaultRoot, nil
 		}
 		if home, err := os.UserHomeDir(); err == nil {
 			return home, nil
@@ -81,13 +164,20 @@ func resolveExecDir(baseRoot, dir string) (string, error) {
 			return filepath.Join(home, filepath.FromSlash(dir[2:])), nil
 		}
 	}
+	if cfg.MultiDrive && hasWindowsDrivePrefix(dir) {
+		_, _, target, _, err := resolveFSPathWithConfig(cfg, dir, true)
+		if err != nil {
+			return "", err
+		}
+		return target, nil
+	}
 	if filepath.IsAbs(dir) {
 		return dir, nil
 	}
-	if baseRoot == "" {
+	if cfg.DefaultRoot == "" {
 		return "", errors.New("fs_root unavailable for relative cwd")
 	}
-	_, target, err := resolveFSPath(baseRoot, dir, true)
+	_, _, target, _, err := resolveFSPathWithConfig(cfg, dir, true)
 	if err != nil {
 		return "", err
 	}
@@ -108,6 +198,15 @@ func isInsideRoot(realRoot, target string) bool {
 	return true
 }
 
+func isInsideAnyRoot(realRoots []string, target string) bool {
+	for _, r := range realRoots {
+		if isInsideRoot(r, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasWindowsDrivePrefix(p string) bool {
 	if len(p) < 2 {
 		return false
@@ -119,58 +218,23 @@ func hasWindowsDrivePrefix(p string) bool {
 // resolveFSPath resolves a client-supplied relative path safely inside root,
 // rejecting absolute paths, `..` traversal, and symlinks pointing outside root.
 func resolveFSPath(root, rel string, allowRoot bool) (string, string, error) {
-	if strings.ContainsRune(rel, '\x00') {
-		return "", "", errors.New("invalid path")
-	}
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
-		return "", "", fmt.Errorf("invalid fs root: %w", err)
-	}
-	realRoot, err := filepath.EvalSymlinks(absRoot)
-	if err != nil {
-		return "", "", fmt.Errorf("fs root unavailable: %w", err)
-	}
+	_, realRoot, target, _, err := resolveFSPathWithConfig(fsConfig{DefaultRoot: root}, rel, allowRoot)
+	return realRoot, target, err
+}
 
-	if rel == "" {
-		if !allowRoot {
-			return "", "", errors.New("missing path")
-		}
-		return realRoot, realRoot, nil
-	}
-	if strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, `\`) || hasWindowsDrivePrefix(rel) {
-		return "", "", errors.New("absolute paths are not allowed on remote node")
-	}
-
-	rawSegs := strings.FieldsFunc(rel, func(r rune) bool { return r == '/' || r == '\\' })
-	segs := make([]string, 0, len(rawSegs))
-	for _, s := range rawSegs {
-		if s == ".." {
-			return "", "", errors.New("path must stay inside fs root")
-		}
-		if s == "" || s == "." {
-			continue
-		}
-		segs = append(segs, s)
-	}
-	if len(segs) == 0 {
-		if !allowRoot {
-			return "", "", errors.New("missing path")
-		}
-		return realRoot, realRoot, nil
-	}
-
-	candidate := filepath.Join(append([]string{realRoot}, segs...)...)
+func resolveCandidateInsideRoots(allowedRoots []string, baseRealRoot string, segs []string) (string, error) {
+	candidate := filepath.Join(append([]string{baseRealRoot}, segs...)...)
 	if _, lerr := os.Lstat(candidate); lerr == nil {
 		realTarget, evalErr := filepath.EvalSymlinks(candidate)
 		if evalErr != nil {
-			return "", "", errors.New("path target is an unreadable or broken symlink")
+			return "", errors.New("path target is an unreadable or broken symlink")
 		}
-		if !isInsideRoot(realRoot, realTarget) {
-			return "", "", errors.New("symlink escapes fs root")
+		if !isInsideAnyRoot(allowedRoots, realTarget) {
+			return "", errors.New("symlink escapes fs root")
 		}
-		return realRoot, realTarget, nil
+		return realTarget, nil
 	} else if !os.IsNotExist(lerr) {
-		return "", "", lerr
+		return "", lerr
 	}
 
 	cursor := filepath.Dir(candidate)
@@ -178,10 +242,10 @@ func resolveFSPath(root, rel string, allowRoot bool) (string, string, error) {
 		if _, lerr := os.Lstat(cursor); lerr == nil {
 			realParent, evalErr := filepath.EvalSymlinks(cursor)
 			if evalErr != nil {
-				return "", "", errors.New("ancestor symlink is invalid")
+				return "", errors.New("ancestor symlink is invalid")
 			}
-			if !isInsideRoot(realRoot, realParent) {
-				return "", "", errors.New("ancestor symlink escapes fs root")
+			if !isInsideAnyRoot(allowedRoots, realParent) {
+				return "", errors.New("ancestor symlink escapes fs root")
 			}
 			break
 		}
@@ -192,10 +256,108 @@ func resolveFSPath(root, rel string, allowRoot bool) (string, string, error) {
 		cursor = parent
 	}
 
-	if !isInsideRoot(realRoot, candidate) {
-		return "", "", errors.New("path escapes fs root")
+	if !isInsideAnyRoot(allowedRoots, candidate) {
+		return "", errors.New("path escapes fs root")
 	}
-	return realRoot, candidate, nil
+	return candidate, nil
+}
+
+func resolveFSPathWithConfig(cfg fsConfig, rel string, allowRoot bool) ([]string, string, string, bool, error) {
+	if strings.ContainsRune(rel, '\x00') {
+		return nil, "", "", false, errors.New("invalid path")
+	}
+
+	trimmed := strings.TrimSpace(rel)
+	if cfg.MultiDrive {
+		if trimmed == "" || trimmed == "." {
+			if !allowRoot {
+				return nil, "", "", false, errors.New("missing path")
+			}
+			return nil, "", "", true, nil
+		}
+		if hasWindowsDrivePrefix(trimmed) {
+			driveName, segs, _, err := parseDrivePath(trimmed)
+			if err != nil {
+				return nil, "", "", false, err
+			}
+			drives := cfg.drives()
+			var matchedRoot string
+			allowedRoots := make([]string, 0, len(drives))
+			for _, d := range drives {
+				realD, cErr := canonicalRootPath(d.Root)
+				if cErr == nil {
+					allowedRoots = append(allowedRoots, realD)
+				}
+				if strings.EqualFold(d.Name, driveName) {
+					if cErr != nil {
+						return nil, "", "", false, fmt.Errorf("drive %s unavailable: %w", driveName, cErr)
+					}
+					matchedRoot = realD
+				}
+			}
+			if matchedRoot == "" {
+				return nil, "", "", false, fmt.Errorf("drive not found: %s", driveName)
+			}
+			if len(segs) == 0 {
+				if !allowRoot {
+					return nil, "", "", false, errors.New("cannot operate directly on drive root")
+				}
+				return allowedRoots, matchedRoot, matchedRoot, false, nil
+			}
+			target, err := resolveCandidateInsideRoots(allowedRoots, matchedRoot, segs)
+			if err != nil {
+				return nil, "", "", false, err
+			}
+			return allowedRoots, matchedRoot, target, false, nil
+		}
+	}
+
+	realRoot, err := canonicalRootPath(cfg.DefaultRoot)
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	allowedRoots := []string{realRoot}
+	if cfg.MultiDrive {
+		for _, d := range cfg.drives() {
+			if realD, cErr := canonicalRootPath(d.Root); cErr == nil {
+				allowedRoots = append(allowedRoots, realD)
+			}
+		}
+	}
+
+	if trimmed == "" {
+		if !allowRoot {
+			return nil, "", "", false, errors.New("missing path")
+		}
+		return allowedRoots, realRoot, realRoot, false, nil
+	}
+	if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) || hasWindowsDrivePrefix(trimmed) {
+		return nil, "", "", false, errors.New("absolute paths are not allowed on remote node")
+	}
+
+	rawSegs := strings.FieldsFunc(trimmed, func(r rune) bool { return r == '/' || r == '\\' })
+	segs := make([]string, 0, len(rawSegs))
+	for _, s := range rawSegs {
+		if s == ".." {
+			return nil, "", "", false, errors.New("path must stay inside fs root")
+		}
+		if s == "" || s == "." {
+			continue
+		}
+		segs = append(segs, s)
+	}
+	if len(segs) == 0 {
+		if !allowRoot {
+			return nil, "", "", false, errors.New("missing path")
+		}
+		return allowedRoots, realRoot, realRoot, false, nil
+	}
+
+	target, err := resolveCandidateInsideRoots(allowedRoots, realRoot, segs)
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	return allowedRoots, realRoot, target, false, nil
 }
 
 func isLikelyBinaryBytes(buf []byte) bool {
@@ -232,10 +394,10 @@ func clampInt(val, def, minVal, maxVal int) int {
 	return val
 }
 
-func resolveSafeDirEntry(realRoot, fullPath string, d fs.DirEntry) (fs.FileInfo, bool) {
+func resolveSafeDirEntry(allowedRoots []string, fullPath string, d fs.DirEntry) (fs.FileInfo, bool) {
 	if d.Type()&os.ModeSymlink != 0 {
 		resolved, err := filepath.EvalSymlinks(fullPath)
-		if err != nil || !isInsideRoot(realRoot, resolved) {
+		if err != nil || !isInsideAnyRoot(allowedRoots, resolved) {
 			return nil, false
 		}
 		info, err := os.Stat(resolved)
@@ -349,6 +511,10 @@ func truncateRunes(s string, maxRunes int) string {
 }
 
 func executeFSRequest(root string, req protocol.FSRequest) protocol.FSResponse {
+	return executeFSRequestWithConfig(fsConfig{DefaultRoot: root}, req)
+}
+
+func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.FSResponse {
 	resp := protocol.FSResponse{ID: req.ID}
 	fail := func(msg string) protocol.FSResponse {
 		resp.OK = false
@@ -358,9 +524,32 @@ func executeFSRequest(root string, req protocol.FSRequest) protocol.FSResponse {
 
 	switch req.Op {
 	case "list":
-		realRoot, target, err := resolveFSPath(root, req.Path, true)
+		allowedRoots, _, target, isVirtualRoot, err := resolveFSPathWithConfig(cfg, req.Path, true)
 		if err != nil {
 			return fail(err.Error())
+		}
+		if isVirtualRoot {
+			drives := cfg.drives()
+			entries := make([]protocol.FSEntry, 0, len(drives))
+			for _, d := range drives {
+				mtime := int64(0)
+				if st, sErr := os.Stat(d.Root); sErr == nil {
+					mtime = st.ModTime().UnixMilli()
+				}
+				entries = append(entries, protocol.FSEntry{
+					Name:    d.Name,
+					Path:    d.Name,
+					Type:    "directory",
+					Size:    0,
+					MtimeMs: mtime,
+				})
+			}
+			sort.Slice(entries, func(i, j int) bool {
+				return entries[i].Name < entries[j].Name
+			})
+			resp.OK = true
+			resp.Entries = entries
+			return resp
 		}
 		st, err := os.Stat(target)
 		if err != nil {
@@ -375,7 +564,7 @@ func executeFSRequest(root string, req protocol.FSRequest) protocol.FSResponse {
 		}
 		entries := make([]protocol.FSEntry, 0, len(dirEntries))
 		for _, de := range dirEntries {
-			info, ok := resolveSafeDirEntry(realRoot, filepath.Join(target, de.Name()), de)
+			info, ok := resolveSafeDirEntry(allowedRoots, filepath.Join(target, de.Name()), de)
 			if !ok {
 				continue
 			}
@@ -404,9 +593,88 @@ func executeFSRequest(root string, req protocol.FSRequest) protocol.FSResponse {
 		return resp
 
 	case "tree":
-		realRoot, target, err := resolveFSPath(root, req.Path, true)
+		allowedRoots, _, target, isVirtualRoot, err := resolveFSPathWithConfig(cfg, req.Path, true)
 		if err != nil {
 			return fail(err.Error())
+		}
+		maxDepth := clampInt(req.MaxDepth, defaultTreeDepth, 1, maxTreeDepthCap)
+		maxResults := clampInt(req.MaxResults, defaultTreeResults, 1, maxTreeResultsCap)
+		if isVirtualRoot {
+			drives := cfg.drives()
+			entries := make([]protocol.FSEntry, 0, len(drives)*16)
+			truncated := false
+			perDriveLimit := maxResults
+			if len(drives) > 0 {
+				perDriveLimit = maxResults / len(drives)
+				if perDriveLimit < 32 {
+					perDriveLimit = 32
+				}
+				if perDriveLimit > 200 {
+					perDriveLimit = 200
+				}
+			}
+			driveRoots := make([]string, 0, len(drives))
+			for _, d := range drives {
+				if realD, cErr := canonicalRootPath(d.Root); cErr == nil {
+					driveRoots = append(driveRoots, realD)
+				}
+			}
+			for _, d := range drives {
+				if len(entries) >= maxResults {
+					truncated = true
+					break
+				}
+				mtime := int64(0)
+				if st, sErr := os.Stat(d.Root); sErr == nil {
+					mtime = st.ModTime().UnixMilli()
+				}
+				entries = append(entries, protocol.FSEntry{
+					Name:    d.Name,
+					Path:    d.Name,
+					Type:    "directory",
+					Size:    0,
+					MtimeMs: mtime,
+				})
+				if maxDepth < 2 {
+					continue
+				}
+				dirEntries, rErr := os.ReadDir(d.Root)
+				if rErr != nil {
+					continue
+				}
+				addedForDrive := 0
+				for _, de := range dirEntries {
+					if len(entries) >= maxResults || addedForDrive >= perDriveLimit {
+						truncated = true
+						break
+					}
+					if de.IsDir() && isIgnoredWalkDir(de.Name()) {
+						continue
+					}
+					info, ok := resolveSafeDirEntry(driveRoots, filepath.Join(d.Root, de.Name()), de)
+					if !ok {
+						continue
+					}
+					kind := "file"
+					size := info.Size()
+					if info.IsDir() {
+						kind = "directory"
+						size = 0
+					}
+					entries = append(entries, protocol.FSEntry{
+						Name:    de.Name(),
+						Path:    d.Name + "/" + de.Name(),
+						Type:    kind,
+						Size:    size,
+						MtimeMs: info.ModTime().UnixMilli(),
+					})
+					addedForDrive++
+				}
+			}
+			resp.OK = true
+			resp.Entries = entries
+			resp.Truncated = truncated
+			return resp
 		}
 		st, err := os.Stat(target)
 		if err != nil {
@@ -415,8 +683,6 @@ func executeFSRequest(root string, req protocol.FSRequest) protocol.FSResponse {
 		if !st.IsDir() {
 			return fail("not a directory")
 		}
-		maxDepth := clampInt(req.MaxDepth, defaultTreeDepth, 1, maxTreeDepthCap)
-		maxResults := clampInt(req.MaxResults, defaultTreeResults, 1, maxTreeResultsCap)
 		entries := make([]protocol.FSEntry, 0, 128)
 		truncated := false
 		stopWalk := errors.New("stop-walk")
@@ -435,13 +701,13 @@ func executeFSRequest(root string, req protocol.FSRequest) protocol.FSResponse {
 			relSlash := filepath.ToSlash(relOS)
 			depth := strings.Count(relSlash, "/") + 1
 			if d.IsDir() {
-				if ignoredFSDirs[d.Name()] || depth > maxDepth {
+				if isIgnoredWalkDir(d.Name()) || depth > maxDepth {
 					return filepath.SkipDir
 				}
 			} else if depth > maxDepth {
 				return nil
 			}
-			info, ok := resolveSafeDirEntry(realRoot, fullPath, d)
+			info, ok := resolveSafeDirEntry(allowedRoots, fullPath, d)
 			if !ok {
 				if d.IsDir() {
 					return filepath.SkipDir
@@ -482,9 +748,12 @@ func executeFSRequest(root string, req protocol.FSRequest) protocol.FSResponse {
 		if strings.TrimSpace(req.Pattern) == "" {
 			return fail("missing glob pattern")
 		}
-		realRoot, target, err := resolveFSPath(root, req.Path, true)
+		allowedRoots, _, target, isVirtualRoot, err := resolveFSPathWithConfig(cfg, req.Path, true)
 		if err != nil {
 			return fail(err.Error())
+		}
+		if isVirtualRoot {
+			return fail("specify a drive path (e.g. C:/... or D:/...) when searching on a multi-drive node")
 		}
 		st, err := os.Stat(target)
 		if err != nil {
@@ -506,12 +775,12 @@ func executeFSRequest(root string, req protocol.FSRequest) protocol.FSResponse {
 				return nil
 			}
 			if d.IsDir() {
-				if ignoredFSDirs[d.Name()] {
+				if isIgnoredWalkDir(d.Name()) {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			info, ok := resolveSafeDirEntry(realRoot, fullPath, d)
+			info, ok := resolveSafeDirEntry(allowedRoots, fullPath, d)
 			if !ok || info.IsDir() {
 				return nil
 			}
@@ -542,9 +811,12 @@ func executeFSRequest(root string, req protocol.FSRequest) protocol.FSResponse {
 		if req.Pattern == "" {
 			return fail("missing grep pattern")
 		}
-		realRoot, target, err := resolveFSPath(root, req.Path, true)
+		allowedRoots, _, target, isVirtualRoot, err := resolveFSPathWithConfig(cfg, req.Path, true)
 		if err != nil {
 			return fail(err.Error())
+		}
+		if isVirtualRoot {
+			return fail("specify a drive path (e.g. C:/... or D:/...) when searching on a multi-drive node")
 		}
 		st, err := os.Stat(target)
 		if err != nil {
@@ -629,12 +901,12 @@ func executeFSRequest(root string, req protocol.FSRequest) protocol.FSResponse {
 					return nil
 				}
 				if d.IsDir() {
-					if ignoredFSDirs[d.Name()] {
+					if isIgnoredWalkDir(d.Name()) {
 						return filepath.SkipDir
 					}
 					return nil
 				}
-				info, ok := resolveSafeDirEntry(realRoot, fullPath, d)
+				info, ok := resolveSafeDirEntry(allowedRoots, fullPath, d)
 				if !ok || info.IsDir() || info.Size() > maxGrepFileBytes {
 					return nil
 				}
@@ -662,7 +934,7 @@ func executeFSRequest(root string, req protocol.FSRequest) protocol.FSResponse {
 		return resp
 
 	case "read":
-		_, target, err := resolveFSPath(root, req.Path, false)
+		_, _, target, _, err := resolveFSPathWithConfig(cfg, req.Path, false)
 		if err != nil {
 			return fail(err.Error())
 		}
@@ -690,7 +962,7 @@ func executeFSRequest(root string, req protocol.FSRequest) protocol.FSResponse {
 		return resp
 
 	case "write":
-		_, target, err := resolveFSPath(root, req.Path, false)
+		_, _, target, _, err := resolveFSPathWithConfig(cfg, req.Path, false)
 		if err != nil {
 			return fail(err.Error())
 		}
@@ -750,7 +1022,7 @@ func executeFSRequest(root string, req protocol.FSRequest) protocol.FSResponse {
 		return resp
 
 	case "mkdir":
-		_, target, err := resolveFSPath(root, req.Path, false)
+		_, _, target, _, err := resolveFSPathWithConfig(cfg, req.Path, false)
 		if err != nil {
 			return fail(err.Error())
 		}
@@ -761,7 +1033,7 @@ func executeFSRequest(root string, req protocol.FSRequest) protocol.FSResponse {
 		return resp
 
 	case "delete":
-		_, target, err := resolveFSPath(root, req.Path, false)
+		_, _, target, _, err := resolveFSPathWithConfig(cfg, req.Path, false)
 		if err != nil {
 			return fail(err.Error())
 		}
@@ -815,7 +1087,7 @@ func (c *Client) handleOpenFSStream(ctx context.Context, sendFrame func(protocol
 		return protocol.WriteFSFrame(remoteConn, protocol.FSFrameResponse, payload)
 	}
 
-	root := c.fsRoot()
+	cfg := c.fsConfig()
 	for {
 		ft, payload, rErr := protocol.ReadFSFrame(br)
 		if rErr != nil {
@@ -836,7 +1108,7 @@ func (c *Client) handleOpenFSStream(ctx context.Context, sendFrame func(protocol
 			})
 			continue
 		}
-		resp := executeFSRequest(root, req)
+		resp := executeFSRequestWithConfig(cfg, req)
 		if err := writeResponse(resp); err != nil {
 			return
 		}

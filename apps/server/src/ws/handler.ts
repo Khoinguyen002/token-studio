@@ -3,7 +3,7 @@ import type http from "node:http";
 import { StringDecoder } from "node:string_decoder";
 import { AgentClientMessageSchema } from "@studio/protocol";
 import WebSocket, { WebSocketServer } from "ws";
-import { assertSafeNodeId, nodePathError } from "../nodes/paths.js";
+import { assertSafeNodeId, nodePathError, normalizeNodePath } from "../nodes/paths.js";
 import {
   extractToken,
   isAllowedHost,
@@ -256,7 +256,7 @@ export function attachWebSocketHandler(
             socket.destroy();
             return;
           }
-          remoteTerminalTarget = { nodeId: directNodeId, dir: directDir };
+          remoteTerminalTarget = { nodeId: directNodeId, dir: normalizeNodePath(directDir) };
         } else if (termSessionId) {
           const sess = repo.getSession(termSessionId);
           if (!sess) {

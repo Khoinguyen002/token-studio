@@ -20,6 +20,7 @@ import {
   FilePlus,
   Folder,
   FolderPlus,
+  HardDrive,
   KeyRound,
   Laptop,
   Loader2,
@@ -1150,7 +1151,11 @@ export function NodesModal({
               <ChevronRight className="w-3 h-3" />
             )}
           </button>
-          <Folder className="w-3.5 h-3.5 text-amber-400/75 shrink-0" />
+          {/^[A-Za-z]:$/.test(entry.path) ? (
+            <HardDrive className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+          ) : (
+            <Folder className="w-3.5 h-3.5 text-amber-400/75 shrink-0" />
+          )}
           <span className="truncate text-xs font-mono">{entry.name}</span>
         </div>
         {expanded[entry.path] && renderFolderTree(nodeId, entry.path, depth + 1)}
@@ -1158,6 +1163,8 @@ export function NodesModal({
     ));
 
   const crumbs = cwd ? cwd.split("/") : [];
+  const isDriveListRoot =
+    cwd === "" && entries.length > 0 && entries.every((e) => /^[A-Za-z]:$/.test(e.path));
   const onlineRelaysCount = wakeRelays.filter((r) => r.online).length;
   const selectedCanWake = selectedNode ? canWakeNode(selectedNode) : false;
   const selectedPowerMeta = selectedNode ? getPowerStateMeta(selectedNode) : null;
@@ -1977,14 +1984,16 @@ export function NodesModal({
                       </Button>
                       <Button
                         size="icon-sm"
-                        title="New file"
+                        disabled={isDriveListRoot}
+                        title={isDriveListRoot ? "Chọn ổ đĩa trước khi tạo file" : "New file"}
                         onClick={() => setCreating("file")}
                       >
                         <FilePlus className="w-4 h-4" />
                       </Button>
                       <Button
                         size="icon-sm"
-                        title="New folder"
+                        disabled={isDriveListRoot}
+                        title={isDriveListRoot ? "Chọn ổ đĩa trước khi tạo thư mục" : "New folder"}
                         onClick={() => setCreating("directory")}
                       >
                         <FolderPlus className="w-4 h-4" />
@@ -2046,43 +2055,50 @@ export function NodesModal({
                             ) : entries.length === 0 && !loadingDir ? (
                               <p className="px-3 py-4 text-xs text-zinc-500">Thư mục trống.</p>
                             ) : (
-                              entries.map((entry) => (
-                                <div
-                                  key={entry.path}
-                                  className="group flex items-center gap-2 px-2.5 py-1.5 hover:bg-white/[0.04] cursor-pointer border-b border-white/[0.03]"
-                                  onClick={() =>
-                                    entry.type === "directory"
-                                      ? void loadDir(selectedNode.id, entry.path)
-                                      : void openFile(entry.path)
-                                  }
-                                >
-                                  {entry.type === "directory" ? (
-                                    <Folder className="w-3.5 h-3.5 text-amber-400/70 shrink-0" />
-                                  ) : (
-                                    <FileCode2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                                  )}
-                                  <span className="flex-1 min-w-0 truncate text-xs font-mono text-zinc-200">
-                                    {entry.name}
-                                  </span>
-                                  <span className="text-[10px] text-zinc-600 font-mono shrink-0 hidden sm:inline">
-                                    {entry.type === "file" ? formatSize(entry.size) : ""}
-                                  </span>
-                                  <span className="text-[10px] text-zinc-600 font-mono shrink-0 hidden md:inline">
-                                    {formatTime(entry.mtimeMs)}
-                                  </span>
-                                  <Button
-                                    size="icon-xs"
-                                    className="opacity-0 group-hover:opacity-100 hover:text-rose-300 shrink-0"
-                                    title="Delete on remote"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      void removeEntry(entry);
-                                    }}
+                              entries.map((entry) => {
+                                const isDrive = /^[A-Za-z]:$/.test(entry.path);
+                                return (
+                                  <div
+                                    key={entry.path}
+                                    className="group flex items-center gap-2 px-2.5 py-1.5 hover:bg-white/[0.04] cursor-pointer border-b border-white/[0.03]"
+                                    onClick={() =>
+                                      entry.type === "directory"
+                                        ? void loadDir(selectedNode.id, entry.path)
+                                        : void openFile(entry.path)
+                                    }
                                   >
-                                    <Trash2 className="w-3 h-3" />
-                                  </Button>
-                                </div>
-                              ))
+                                    {isDrive ? (
+                                      <HardDrive className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+                                    ) : entry.type === "directory" ? (
+                                      <Folder className="w-3.5 h-3.5 text-amber-400/70 shrink-0" />
+                                    ) : (
+                                      <FileCode2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                                    )}
+                                    <span className="flex-1 min-w-0 truncate text-xs font-mono text-zinc-200">
+                                      {entry.name}
+                                    </span>
+                                    <span className="text-[10px] text-zinc-600 font-mono shrink-0 hidden sm:inline">
+                                      {entry.type === "file" ? formatSize(entry.size) : ""}
+                                    </span>
+                                    <span className="text-[10px] text-zinc-600 font-mono shrink-0 hidden md:inline">
+                                      {formatTime(entry.mtimeMs)}
+                                    </span>
+                                    {!isDrive && (
+                                      <Button
+                                        size="icon-xs"
+                                        className="opacity-0 group-hover:opacity-100 hover:text-rose-300 shrink-0"
+                                        title="Delete on remote"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void removeEntry(entry);
+                                        }}
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                      </Button>
+                                    )}
+                                  </div>
+                                );
+                              })
                             )}
                           </div>
                         </>

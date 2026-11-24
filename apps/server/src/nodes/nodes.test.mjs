@@ -287,8 +287,15 @@ test("node path jail, node ID checks, and binary heuristic", () => {
   assert.ok(nodePathError("a/../b", false));
   assert.ok(nodePathError("a\0b", false));
   assert.ok(nodePathError("/etc/passwd", false));
-  assert.ok(nodePathError("C:\\Windows", false));
+  assert.ok(nodePathError("\\Windows", false));
+  assert.ok(nodePathError("C:relative", false));
+  assert.ok(nodePathError("D:/../evil", false));
+  assert.ok(nodePathError("D:", false));
+  assert.ok(nodePathError("D:/", false));
   assert.equal(nodePathError(".", true), null);
+  assert.equal(nodePathError("D:", true), null);
+  assert.equal(nodePathError("d:/Projects/app.ts", false), null);
+  assert.equal(nodePathError("D:\\Projects\\app.ts", false), null);
 
   assert.deepEqual(resolveNodeScopedPath("apps/web", "src/App.tsx", false), {
     ok: true,
@@ -301,6 +308,25 @@ test("node path jail, node ID checks, and binary heuristic", () => {
     displayPath: "",
   });
   assert.equal(resolveNodeScopedPath("apps/web", ".", false).ok, false);
+  // Windows drive-rooted project and root-scoped paths
+  assert.deepEqual(resolveNodeScopedPath("d:\\Projects\\demo\\", "src/index.ts", false), {
+    ok: true,
+    nodePath: "D:/Projects/demo/src/index.ts",
+    displayPath: "src/index.ts",
+  });
+  assert.deepEqual(resolveNodeScopedPath("d:", "", true), {
+    ok: true,
+    nodePath: "D:",
+    displayPath: "",
+  });
+  assert.deepEqual(resolveNodeScopedPath("", "d:\\Projects\\app.ts", false), {
+    ok: true,
+    nodePath: "D:/Projects/app.ts",
+    displayPath: "D:/Projects/app.ts",
+  });
+  // Scoped project must reject drive-prefixed sub-paths to prevent escaping project scope
+  assert.equal(resolveNodeScopedPath("D:/Projects/demo", "C:/Windows/win.ini", false).ok, false);
+  assert.equal(resolveNodeScopedPath("apps/web", "D:/secret.txt", false).ok, false);
 
   assert.equal(isLikelyBinaryBuffer(Buffer.from("hello world\n")), false);
   assert.equal(isLikelyBinaryBuffer(Buffer.from([0x41, 0x00, 0x42])), true);

@@ -6,6 +6,7 @@ import {
   FilePlus,
   Folder,
   FolderOpen,
+  HardDrive,
   RefreshCw,
 } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -68,6 +69,7 @@ export function FileExplorer({
   const renderNodes = (nodes: FileNode[], depth = 0) =>
     nodes.map((node) => {
       const isDir = node.type === "directory";
+      const isDrive = depth === 0 && isDir && /^[A-Za-z]:$/.test(node.path);
       const isOpen = expanded.has(node.path);
       const isActive = activePath === node.path;
       const gitStatus = gitMap.get(node.path);
@@ -96,7 +98,9 @@ export function FileExplorer({
                   ) : (
                     <ChevronRight className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                   )}
-                  {isOpen ? (
+                  {isDrive ? (
+                    <HardDrive className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+                  ) : isOpen ? (
                     <FolderOpen className="w-3.5 h-3.5 text-amber-400/80 shrink-0" />
                   ) : (
                     <Folder className="w-3.5 h-3.5 text-amber-400/70 shrink-0" />
