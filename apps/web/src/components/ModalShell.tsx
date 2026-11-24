@@ -152,7 +152,7 @@ export function ModalShell({
             : undefined
         }
         className={[
-          "transition-[transform,opacity] duration-250 ease-[cubic-bezier(0.16,1,0.3,1)] sm:duration-200 will-change-transform",
+          "transition-all duration-250 ease-[cubic-bezier(0.16,1,0.3,1)] sm:duration-200 will-change-transform",
           sheet
             ? `w-full rounded-t-2xl sm:rounded-2xl pb-[env(safe-area-inset-bottom,0px)] sm:pb-0 ${
                 full ? "h-full" : "max-h-full"
