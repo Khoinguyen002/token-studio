@@ -770,7 +770,7 @@ export const ChatComposer = memo(function ChatComposer({
             let previewCursor = 0;
 
             return (
-            <div className="px-3 pt-2 pb-2 border-b border-white/[0.09] bg-white/[0.02] rounded-t-[19px] flex flex-wrap items-center gap-2">
+            <div className="px-3 pt-1.5 pb-1.5 border-b border-white/[0.09] bg-white/[0.02] rounded-t-[19px] flex flex-wrap items-center gap-1.5">
               {activeSlashChips.map((chip) => (
                 <span
                   key={chip.id}
@@ -812,7 +812,7 @@ export const ChatComposer = memo(function ChatComposer({
                         }
                       }}
                       title={`${item.name} (${formatBytes(item.size)})`}
-                      className="relative group w-10 h-10 shrink-0"
+                      className="relative group w-8 h-8 shrink-0"
                     >
                       <div className="w-full h-full rounded-lg overflow-hidden border border-white/15 group-hover:border-amber-400/50 transition-colors bg-agy-code">
                         <img
@@ -880,7 +880,7 @@ export const ChatComposer = memo(function ChatComposer({
                         }
                       }}
                       title={`${ctx.name ?? "attachment"}${ctx.size ? ` (${formatBytes(ctx.size)})` : ""}`}
-                      className="relative group w-10 h-10 shrink-0"
+                      className="relative group w-8 h-8 shrink-0"
                     >
                       <div className="w-full h-full rounded-lg overflow-hidden border border-white/15 group-hover:border-amber-400/50 transition-colors bg-agy-code">
                         <img

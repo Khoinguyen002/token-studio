@@ -645,7 +645,7 @@ export function ChatCanvas({
                 </Button>
 
                 {headerMenuOpen && (
-                  <div className="agy-pop-in absolute right-0 top-full mt-1.5 w-64 max-w-[calc(100vw-1.5rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
+                  <div className="agy-pop-in absolute right-0 top-full mt-1.5 w-64 max-w-[calc(100vw-1.5rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-0.5">
                     <Button
                       variant="bare"
                       size="auto"
@@ -656,7 +656,7 @@ export function ChatCanvas({
                         setTitleDraft(headerTitle);
                         setEditingTitle(true);
                       }}
-                      className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                      className="rounded-lg px-2.5 py-1.5 text-left gap-2 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
                     >
                       <SquarePen className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-zinc-400" />
                       <div className="flex-1 min-w-0 whitespace-normal">
@@ -674,7 +674,7 @@ export function ChatCanvas({
                         setHeaderMenuOpen(false);
                         onOpenSessionLogs?.();
                       }}
-                      className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                      className="rounded-lg px-2.5 py-1.5 text-left gap-2 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
                     >
                       <Gauge className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-zinc-400" />
                       <div className="flex-1 min-w-0 whitespace-normal">
@@ -704,7 +704,7 @@ export function ChatCanvas({
                           setHeaderMenuOpen(false);
                           void onCompactSession();
                         }}
-                        className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                        className="rounded-lg px-2.5 py-1.5 text-left gap-2 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
                       >
                         {isCompacting ? (
                           <Loader2 className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 animate-spin text-amber-300" />
@@ -741,7 +741,7 @@ export function ChatCanvas({
                             onNotify("Không copy được — trình duyệt chặn clipboard.", "error"),
                           );
                         }}
-                        className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                        className="rounded-lg px-2.5 py-1.5 text-left gap-2 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
                       >
                         <Hash className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-zinc-400" />
                         <div className="flex-1 min-w-0 whitespace-normal">
@@ -759,7 +759,7 @@ export function ChatCanvas({
                         align="start"
                         aria-expanded={showSummaryPreview}
                         onClick={() => setShowSummaryPreview((v) => !v)}
-                        className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                        className="rounded-lg px-2.5 py-1.5 text-left gap-2 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
                       >
                         <FileText className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-amber-300" />
                         <div className="flex-1 min-w-0 whitespace-normal">
