@@ -20,6 +20,7 @@ import {
   extractRelativeToolFile,
   formatElapsed,
   groupBatchToolsForDisplay,
+  parseJsonObjectLoose,
   parseToolEditInfo,
   summarizeActivityBatch,
   type ActivityBatchSegment,
@@ -178,6 +179,47 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
           )}
         </div>
       </div>
+    </div>
+  );
+});
+
+/** Schedule purpose/meta shown outside the row so no expand is needed. */
+const ScheduleToolDetail = memo(function ScheduleToolDetail({ tool }: { tool: StoredToolTrace }) {
+  const input =
+    tool.input && typeof tool.input === "object" ? (tool.input as Record<string, unknown>) : null;
+  const out = parseJsonObjectLoose(tool.output);
+  const sched =
+    out?.schedule && typeof out.schedule === "object"
+      ? (out.schedule as Record<string, unknown>)
+      : null;
+  const prompt = typeof input?.prompt === "string" ? input.prompt : null;
+  const cron = typeof input?.cronExpression === "string" ? input.cronExpression : null;
+  const secs = typeof input?.durationSeconds === "number" ? input.durationSeconds : null;
+  const fireAt = typeof sched?.fireAt === "number" ? sched.fireAt : null;
+  if (!prompt && !cron && secs === null && fireAt === null) return null;
+  return (
+    <div className="ml-1 pl-3 border-l border-white/[0.09] py-0.5 space-y-1">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] font-mono text-zinc-500">
+        {cron ? <span>cron: {cron}</span> : secs !== null ? <span>timer: {secs}s</span> : null}
+        {fireAt !== null && (
+          <span>
+            fires:{" "}
+            {new Date(fireAt).toLocaleString([], {
+              day: "2-digit",
+              month: "2-digit",
+              hour: "2-digit",
+              minute: "2-digit",
+              second: "2-digit",
+            })}
+          </span>
+        )}
+        {typeof sched?.status === "string" && <span>status: {sched.status}</span>}
+      </div>
+      {prompt && (
+        <div className="text-[11.5px] leading-snug text-zinc-400 whitespace-pre-wrap break-words">
+          {prompt}
+        </div>
+      )}
     </div>
   );
 });
@@ -546,6 +588,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
             <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/row:text-zinc-300 shrink-0 transition-colors" />
           )}
         </button>
+        {/(^|__|:)schedule$/.test(tool.name) && <ScheduleToolDetail tool={tool} />}
         {open && <ToolTraceDetail tool={tool} relFile={relFile} onOpenFile={onOpenFile} />}
       </div>
     );
@@ -776,6 +819,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                       )}
                     </button>
                   )}
+                  {/(^|__|:)schedule$/.test(tool.name) && <ScheduleToolDetail tool={tool} />}
                   {open && (
                     <ToolTraceDetail
                       tool={tool}

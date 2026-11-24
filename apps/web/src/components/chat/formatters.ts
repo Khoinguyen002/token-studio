@@ -353,7 +353,7 @@ function computeTextLineCounts(before: string, after: string): { added: number; 
   };
 }
 
-function parseJsonObjectLoose(raw: unknown): Record<string, unknown> | null {
+export function parseJsonObjectLoose(raw: unknown): Record<string, unknown> | null {
   if (!raw) return null;
   if (typeof raw === "string") {
     const trimmed = raw.trim();
