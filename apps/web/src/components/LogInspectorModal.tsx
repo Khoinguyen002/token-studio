@@ -54,8 +54,8 @@ const CORRELATION_PALETTE = [
   "bg-blue-500/15 text-blue-300 border-blue-400/30",
   "bg-emerald-500/15 text-emerald-300 border-emerald-400/30",
   "bg-amber-500/15 text-amber-300 border-amber-400/30",
-  "bg-cyan-500/15 text-cyan-300 border-cyan-400/30",
-  "bg-pink-500/15 text-pink-300 border-pink-400/30",
+  "bg-coastal-500/15 text-coastal-300 border-coastal-400/30",
+  "bg-rose-500/15 text-rose-300 border-rose-400/30",
   "bg-indigo-500/15 text-indigo-300 border-indigo-400/30",
 ];
 
@@ -162,7 +162,7 @@ function describeMessageItem(raw: unknown): {
   if (type === "function_call" || type === "custom_tool_call") {
     return {
       badge: `call: ${String(obj.name ?? "tool")}`,
-      badgeCls: "bg-sky-500/15 text-sky-300 border border-sky-500/30",
+      badgeCls: "bg-coastal-500/15 text-coastal-300 border border-coastal-500/30",
       isSystemLike: false,
       readable:
         typeof obj.arguments === "string"
@@ -199,7 +199,7 @@ function describeMessageItem(raw: unknown): {
   if (role === "assistant") {
     return {
       badge: "assistant",
-      badgeCls: "bg-sky-500/15 text-sky-200 border border-sky-500/30",
+      badgeCls: "bg-coastal-500/15 text-coastal-200 border border-coastal-500/30",
       isSystemLike: false,
       readable: extractReadableContent(obj.content),
     };
@@ -289,7 +289,7 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
           variant="bare"
           size="sm"
           onClick={() => setToolsListOpen((v) => !v)}
-          className="gap-1.5 font-semibold text-sky-300 hover:text-sky-200"
+          className="gap-1.5 font-semibold text-coastal-300 hover:text-coastal-200"
         >
           {toolsListOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
           <span>Tools Loaded ({tools.length})</span>
@@ -326,7 +326,7 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
                         ) : (
                           <ChevronRight className="w-3 h-3 text-zinc-500 shrink-0" />
                         )}
-                        <span className="text-sky-300 font-medium">{name}</span>
+                        <span className="text-coastal-300 font-medium">{name}</span>
                         <span className="text-[10px] px-1 py-px rounded bg-agy-elevated text-zinc-400">
                           {typeLabel}
                         </span>
@@ -1036,7 +1036,7 @@ export function LogInspectorModal({
 
                         {selectedDetail.response?.toolCalls && selectedDetail.response.toolCalls.length > 0 && (
                           <div>
-                            <div className="text-[11px] font-semibold text-sky-300 mb-1">
+                            <div className="text-[11px] font-semibold text-coastal-300 mb-1">
                               Tool Calls ({selectedDetail.response.toolCalls.length})
                             </div>
                             <pre className="p-3 rounded-lg bg-agy-surface border border-white/[0.08] font-mono text-[11px] text-zinc-300 whitespace-pre-wrap break-words">
@@ -1158,7 +1158,7 @@ export function LogInspectorModal({
                         ? "text-amber-300"
                         : ev.level === "debug"
                           ? "text-zinc-500"
-                          : "text-sky-300";
+                          : "text-coastal-300";
                   const primaryGroupId = ev.traceId ?? ev.turnId;
                   const primaryGroupKind: "trace" | "turn" = ev.traceId ? "trace" : "turn";
                   const isHighlighted =
@@ -1359,7 +1359,7 @@ export function LogInspectorModal({
 
                 <div className="space-y-2">
                   <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
-                    <Wrench className="w-4 h-4 text-sky-400" />
+                    <Wrench className="w-4 h-4 text-coastal-400" />
                     <span>Tool Executions ({traceData.toolExecutions.length})</span>
                   </div>
                   {traceData.toolExecutions.length === 0 ? (
@@ -1372,7 +1372,7 @@ export function LogInspectorModal({
                           className="p-3 rounded-lg bg-agy-surface/75 border border-white/[0.08] space-y-1.5 text-xs font-mono"
                         >
                           <div className="flex items-center justify-between">
-                            <span className="text-sky-300 font-medium">{t.toolName}</span>
+                            <span className="text-coastal-300 font-medium">{t.toolName}</span>
                             <span className="text-[11px] text-zinc-500">
                               {t.durationMs != null ? `${t.durationMs}ms` : ""} {t.isError ? "• ERROR" : ""}
                             </span>

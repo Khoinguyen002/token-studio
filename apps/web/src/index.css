@@ -11,6 +11,10 @@
   --color-agy-elevated: #202128;
   --color-agy-code: #0d0d10;
   --color-agy-accent: #cabca5;
+  --color-agy-bronze: #b6945f;
+  --color-agy-secondary: #6ca3b0;
+  --color-agy-secondary-deep: #3c8493;
+  --color-agy-secondary-surface: #172529;
   --color-amber-50: #f8f6f2;
   --color-amber-100: #f2ede4;
   --color-amber-200: #e0d7c7;
@@ -22,6 +26,17 @@
   --color-amber-800: #473e30;
   --color-amber-900: #2e281f;
   --color-amber-950: #1c1812;
+  --color-coastal-50: #f2f8f9;
+  --color-coastal-100: #dcecef;
+  --color-coastal-200: #b9d9e0;
+  --color-coastal-300: #8ec0cb;
+  --color-coastal-400: #6ca3b0;
+  --color-coastal-500: #3c8493;
+  --color-coastal-600: #326c79;
+  --color-coastal-700: #295762;
+  --color-coastal-800: #21434c;
+  --color-coastal-900: #172529;
+  --color-coastal-950: #0e181b;
   --font-sans: "Google Sans Flex Variable", "Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }

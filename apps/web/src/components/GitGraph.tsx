@@ -10,7 +10,7 @@ const NODE_R = 3.5;
 const MID_Y = ROW_H / 2;
 const LANE_COLORS = [
   "#cabca5", // agy-accent (primary lane)
-  "#38bdf8", // sky
+  "#6ca3b0", // agy-secondary (coastal teal)
   "#34d399", // emerald
   "#a78bfa", // violet
   "#fb7185", // rose
@@ -193,7 +193,7 @@ function RefBadge({ label }: { label: string }) {
           ? "border-amber-400/40 bg-amber-500/15 text-amber-300"
           : label.startsWith("tag:")
             ? "border-violet-400/40 bg-violet-500/15 text-violet-300"
-            : "border-sky-400/30 bg-sky-500/10 text-sky-300"
+            : "border-coastal-400/35 bg-coastal-500/12 text-coastal-300"
       }`}
     >
       {text}

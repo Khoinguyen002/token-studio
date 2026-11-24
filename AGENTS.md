@@ -271,10 +271,19 @@ Source of truth: `apps/web/src/index.css` (`@theme`) và `apps/web/src/component
 ### Primary / Brand Accent (Muted Champagne-Stone — vàng sậm)
 
 - `--color-agy-accent`: `#cabca5` — dùng cho `Button variant="primary"`, focus ring (`ring-agy-accent/40`), Monaco/xterm cursor, `GitGraph` main lane.
+- `--color-agy-bronze`: `#b6945f` — bronze ấm (tương ứng `lusBronze` của `epiisod`).
 - Scale `amber-*` đã được remap toàn bộ trong `@theme` (`50..950`):
   - `50: #f8f6f2` · `100: #f2ede4` · `200: #e0d7c7` · `300: #cabca5` (`= agy-accent`) · `400: #b3a286` · `500: #98866b` · `600: #7c6d56` · `700: #615542` · `800: #473e30` · `900: #2e281f` · `950: #1c1812`.
 - Editor / Terminal selection background: `#3a352c`.
 - **Không dùng** vàng tươi Tailwind mặc định (`#fbbf24`, `#f5b942`, `#3d3017`).
+
+### Secondary Accent (Muted Coastal Teal — tham khảo `epiisod` `-secondary`)
+
+- `--color-agy-secondary`: `#6ca3b0` (`= coastal-400`) — màu phụ bổ trợ ấm–lạnh cho `agy-accent`, dùng cho `GitGraph` lane 1 / branch ref tags, `LogInspectorModal` (`info` level, `tool_call`/`assistant` badges, `Tools Loaded`), và `Button variant="coastal"`.
+- `--color-agy-secondary-deep`: `#3c8493` (`= coastal-500`) — giữ nguyên hex `lusBronze-secondary` của `epiisod`.
+- `--color-agy-secondary-surface`: `#172529` (`= coastal-900`) — nền tint dịu cho secondary surface/button/badge.
+- Scale `coastal-*` (`50..950`):
+  - `50: #f2f8f9` · `100: #dcecef` · `200: #b9d9e0` · `300: #8ec0cb` · `400: #6ca3b0` (`= agy-secondary`) · `500: #3c8493` (`= agy-secondary-deep`) · `600: #326c79` · `700: #295762` · `800: #21434c` · `900: #172529` (`= agy-secondary-surface`) · `950: #0e181b`.
 
 ### Semantic Status Colors
 
@@ -283,10 +292,11 @@ Chỉ dùng cho **trạng thái**, KHÔNG dùng làm màu brand, feature icon, h
 - **Success / Online / Running / Git Added**: `emerald-*` (`300`/`400`/`500`) — online dot, terminal connected, API key configured, copied checkmark, valid token, toast success, cache hit ≥70%, HTTP 2xx, git `A`/`?`, task/schedule status `running`/`active` trong bảng status.
 - **Error / Destructive / Offline / Git Deleted**: `rose-*` (`200`/`300`/`400`/`500`/`950`) — thống nhất dùng `rose`, **cấm dùng `red-*`**.
 - **Warning / Attention**: `amber-*`.
+- **Info / Secondary**: `coastal-*` (`300`/`400`/`500`) — **không dùng `sky-*`**.
 
 ### Quy tắc bắt buộc khi thêm/sửa UI
 
-- Brand/feature icons (VPS, Remote Node, modal headers, attach menu, slash commands, active badges/dots trên sidebar & header, primary Save/confirm actions) phải dùng `agy-accent` / `amber-*` hoặc `zinc-*`. Không tự ý chọn `emerald`, `sky`, `blue`, `indigo`, `violet`, `red`.
+- Brand/feature icons (VPS, Remote Node, modal headers, attach menu, slash commands, active badges/dots trên sidebar & header, primary Save/confirm actions) phải dùng `agy-accent` / `amber-*`, `agy-secondary` / `coastal-*`, hoặc `zinc-*`. Không tự ý chọn `emerald`, `sky`, `blue`, `indigo`, `violet`, `red`.
 - Không hardcode `bg-[#...]` cho surface — dùng token `bg-agy-*`. Chỉ dùng hex trực tiếp trong config JS của Monaco/xterm/SVG canvas và phải khớp đúng hex trong bảng token.
-- Ngoại lệ duy nhất cho multi-hue: data-viz / observability cần phân biệt nhiều series (`GitGraph.tsx` lanes 1..7 & ref tags; `LogInspectorModal.tsx` correlation IDs & wire role/level badges).
+- Ngoại lệ duy nhất cho multi-hue: data-viz / observability cần phân biệt nhiều series (`GitGraph.tsx` lanes 2..7 & tag refs; `LogInspectorModal.tsx` correlation IDs).
 - **Typography & Controls**: `--font-sans`, `--font-mono`; nút bấm ưu tiên `<Button>` (`apps/web/src/components/ui/Button.tsx`, `rounded-full`, mobile touch targets lớn hơn desktop).
