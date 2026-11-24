@@ -172,53 +172,6 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
   );
 });
 
-function FileTypeBadge({ fileName }: { fileName: string }) {
-  const ext = fileName.includes(".") ? fileName.split(".").pop()?.toLowerCase() ?? "" : "";
-  if (ext === "tsx" || ext === "jsx") {
-    return (
-      <span className="inline-flex items-center justify-center text-[11px] font-semibold text-coastal-400 shrink-0 leading-none">
-        ⚛
-      </span>
-    );
-  }
-  if (ext === "ts" || ext === "mts" || ext === "cts") {
-    return (
-      <span className="inline-flex items-center justify-center text-[9.5px] font-sans font-bold tracking-tight text-coastal-400 shrink-0 leading-none">
-        TS
-      </span>
-    );
-  }
-  if (ext === "js" || ext === "mjs" || ext === "cjs") {
-    return (
-      <span className="inline-flex items-center justify-center text-[9.5px] font-sans font-bold tracking-tight text-amber-300/90 shrink-0 leading-none">
-        JS
-      </span>
-    );
-  }
-  if (ext === "css" || ext === "scss") {
-    return (
-      <span className="inline-flex items-center justify-center text-[10px] font-sans font-bold text-coastal-400 shrink-0 leading-none">
-        #
-      </span>
-    );
-  }
-  if (ext === "json" || ext === "toml" || ext === "yaml" || ext === "yml") {
-    return (
-      <span className="inline-flex items-center justify-center text-[9.5px] font-mono font-bold text-amber-300/90 shrink-0 leading-none">
-        {"{}"}
-      </span>
-    );
-  }
-  if (ext === "go") {
-    return (
-      <span className="inline-flex items-center justify-center text-[9.5px] font-sans font-bold tracking-tight text-coastal-400 shrink-0 leading-none">
-        GO
-      </span>
-    );
-  }
-  return <FileCode2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />;
-}
-
 const ToolTraceDetail = memo(function ToolTraceDetail({
   tool,
   relFile,
@@ -387,14 +340,12 @@ const EditToolRow = memo(function EditToolRow({
             })
           }
           title={`Mở ${editInfo.relFile}${editInfo.startLine ? `:${editInfo.startLine}` : ""} trong Editor`}
-          className="inline-flex items-center gap-1 rounded px-0.5 -mx-0.5 hover:bg-white/[0.06] text-zinc-300 hover:text-zinc-100 transition-colors min-w-0 max-w-full"
+          className="agy-code-chip inline-flex items-center px-1.5 py-[0.5px] rounded-[5px] font-mono text-[12px] md:text-[12.5px] leading-snug hover:brightness-110 transition-[filter] min-w-0 max-w-full cursor-pointer"
         >
-          <FileTypeBadge fileName={editInfo.fileName} />
           <span className="truncate">{editInfo.fileName}</span>
         </button>
       ) : (
-        <span className="inline-flex items-center gap-1 text-zinc-300 truncate">
-          <FileTypeBadge fileName={editInfo.fileName} />
+        <span className="agy-code-chip inline-flex items-center px-1.5 py-[0.5px] rounded-[5px] font-mono text-[12px] md:text-[12.5px] leading-snug truncate">
           <span className="truncate">{editInfo.fileName}</span>
         </span>
       )}
