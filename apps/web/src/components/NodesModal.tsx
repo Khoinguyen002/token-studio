@@ -149,6 +149,24 @@ function escapeDoubleQuotedPowerShell(val: string): string {
   return val.replace(/([`"$])/g, "`$1");
 }
 
+function replaceCommandEnvVar(
+  cmd: string,
+  osTab: "unix" | "win",
+  varName: string,
+  escapedValue: string,
+): string {
+  if (osTab === "win") {
+    const re = new RegExp(`(\\$env:${varName}=")(?:` + "`." + `|[^"` + "`" + `])*(")`);
+    return cmd.replace(re, (_m, p1: string, p2: string) => `${p1}${escapedValue}${p2}`);
+  }
+  const re = new RegExp(`(${varName}=")(?:\\\\.|[^"\\\\])*(")`);
+  return cmd.replace(re, (_m, p1: string, p2: string) => `${p1}${escapedValue}${p2}`);
+}
+
+function hasUnfilledCfPlaceholder(cmd: string): boolean {
+  return /(?:^|[\s;])(?:\$env:)?SF_CF_CLIENT_(?:ID|SECRET)="<CF_CLIENT_(?:ID|SECRET)>"/.test(cmd);
+}
+
 function formatJoinCommand(
   rawCmd: string,
   osTab: "unix" | "win",
@@ -162,10 +180,10 @@ function formatJoinCommand(
   const escapeFn = osTab === "win" ? escapeDoubleQuotedPowerShell : escapeDoubleQuotedShell;
   let out = rawCmd;
   if (omitCfHeaders || idVal) {
-    out = out.replace("<CF_CLIENT_ID>", () => escapeFn(idVal));
+    out = replaceCommandEnvVar(out, osTab, "SF_CF_CLIENT_ID", escapeFn(idVal));
   }
   if (omitCfHeaders || secretVal) {
-    out = out.replace("<CF_CLIENT_SECRET>", () => escapeFn(secretVal));
+    out = replaceCommandEnvVar(out, osTab, "SF_CF_CLIENT_SECRET", escapeFn(secretVal));
   }
   return out;
 }
@@ -214,6 +232,7 @@ function ConnectDevicePanel({
   const [osTab, setOsTab] = useState<ConnectOsTab>(() =>
     typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent) ? "win" : "unix",
   );
+  const [showManualCfOverride, setShowManualCfOverride] = useState(false);
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -227,6 +246,7 @@ function ConnectDevicePanel({
   const expired = joinInfo !== null && remainingMs <= 0;
   const mm = Math.floor(Math.max(0, remainingMs) / 60_000);
   const ss = Math.floor((Math.max(0, remainingMs) % 60_000) / 1000);
+  const cfEmbedded = Boolean(joinInfo?.cfCredentialsEmbedded);
   const rawCmd = joinInfo ? (osTab === "unix" ? joinInfo.bashCommand : joinInfo.windowsCommand) : "";
   const formattedCmd = formatJoinCommand(
     rawCmd,
@@ -235,8 +255,7 @@ function ConnectDevicePanel({
     cfClientSecret,
     omitCfHeaders,
   );
-  const missingCfInCmd =
-    !omitCfHeaders && (formattedCmd.includes("<CF_CLIENT_ID>") || formattedCmd.includes("<CF_CLIENT_SECRET>"));
+  const missingCfInCmd = !omitCfHeaders && hasUnfilledCfPlaceholder(formattedCmd);
   const activeCmd =
     osTab === "win-cmd" && formattedCmd && !missingCfInCmd
       ? toPowerShellEncodedCommand(formattedCmd)
@@ -312,41 +331,73 @@ function ConnectDevicePanel({
 
         <div className="rounded-lg border border-white/[0.06] bg-agy-surface/70 px-3 py-2.5 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] text-zinc-400">
-              CF Access Service Token (chỉ điền trên trình duyệt để nhúng vào lệnh copy, không gửi hay lưu trên server)
-            </span>
-            <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer select-none">
+            {cfEmbedded ? (
+              <span className="inline-flex items-center gap-1.5 text-[11px] text-emerald-300/90">
+                <Check className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  CF Access Service Token đã tự điền từ server env (<code>SF_CF_CLIENT_ID</code> /{" "}
+                  <code>SF_CF_CLIENT_SECRET</code>)
+                </span>
+              </span>
+            ) : (
+              <span className="text-[11px] text-zinc-400">
+                CF Access Service Token (điền tay trên trình duyệt hoặc set <code>SF_CF_CLIENT_ID</code> /{" "}
+                <code>SF_CF_CLIENT_SECRET</code> trong env server)
+              </span>
+            )}
+            <div className="flex items-center gap-3">
+              {cfEmbedded && (
+                <button
+                  type="button"
+                  onClick={() => setShowManualCfOverride((v) => !v)}
+                  className="text-[11px] text-zinc-400 hover:text-zinc-200 underline underline-offset-2 cursor-pointer"
+                >
+                  {showManualCfOverride ? "Ẩn ghi đè" : "Ghi đè thủ công"}
+                </button>
+              )}
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={omitCfHeaders}
+                  onChange={(e) => onOmitCfHeadersChange(e.target.checked)}
+                  className="accent-amber-400 rounded"
+                />
+                <span>Local/LAN (bỏ qua CF Access)</span>
+              </label>
+            </div>
+          </div>
+          {(!cfEmbedded || showManualCfOverride) && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <input
-                type="checkbox"
-                checked={omitCfHeaders}
-                onChange={(e) => onOmitCfHeadersChange(e.target.checked)}
-                className="accent-amber-400 rounded"
+                type="text"
+                value={cfClientId}
+                onChange={(e) => onCfClientIdChange(e.target.value)}
+                disabled={omitCfHeaders}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={
+                  cfEmbedded
+                    ? "Để trống để dùng SF_CF_CLIENT_ID từ server"
+                    : "CF-Access-Client-Id (vd: ...access)"
+                }
+                className="h-8 px-2.5 rounded-md bg-agy-canvas border border-white/[0.08] text-[11px] font-mono text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50 disabled:opacity-45"
               />
-              <span>Local/LAN (bỏ qua CF Access)</span>
-            </label>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            <input
-              type="text"
-              value={cfClientId}
-              onChange={(e) => onCfClientIdChange(e.target.value)}
-              disabled={omitCfHeaders}
-              autoComplete="off"
-              spellCheck={false}
-              placeholder="CF-Access-Client-Id (vd: ...access)"
-              className="h-8 px-2.5 rounded-md bg-agy-canvas border border-white/[0.08] text-[11px] font-mono text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50 disabled:opacity-45"
-            />
-            <input
-              type="password"
-              value={cfClientSecret}
-              onChange={(e) => onCfClientSecretChange(e.target.value)}
-              disabled={omitCfHeaders}
-              autoComplete="off"
-              spellCheck={false}
-              placeholder="CF-Access-Client-Secret"
-              className="h-8 px-2.5 rounded-md bg-agy-canvas border border-white/[0.08] text-[11px] font-mono text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50 disabled:opacity-45"
-            />
-          </div>
+              <input
+                type="password"
+                value={cfClientSecret}
+                onChange={(e) => onCfClientSecretChange(e.target.value)}
+                disabled={omitCfHeaders}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={
+                  cfEmbedded
+                    ? "Để trống để dùng SF_CF_CLIENT_SECRET từ server"
+                    : "CF-Access-Client-Secret"
+                }
+                className="h-8 px-2.5 rounded-md bg-agy-canvas border border-white/[0.08] text-[11px] font-mono text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50 disabled:opacity-45"
+              />
+            </div>
+          )}
         </div>
 
         {joinInfo ? (
@@ -631,9 +682,7 @@ export function NodesModal({
         omitCfHeaders,
       );
       if (osTab === "win-cmd") {
-        const missingCf =
-          !omitCfHeaders &&
-          (formatted.includes("<CF_CLIENT_ID>") || formatted.includes("<CF_CLIENT_SECRET>"));
+        const missingCf = !omitCfHeaders && hasUnfilledCfPlaceholder(formatted);
         if (missingCf) {
           onToast(
             "Đã tạo join token — điền CF-Access-Client-Id & Secret ở trên (hoặc bật Local/LAN) để mã hoá lệnh cho CMD.",

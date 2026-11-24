@@ -430,16 +430,35 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     assert.ok(jt.token.startsWith("sfj_"));
     assert.equal(jt.hubUrl, "https://sf.test.local");
     assert.equal(jt.hubUrlIsLoopback, false);
+    assert.equal(jt.cfCredentialsEmbedded, false);
     for (const cmd of [jt.bashCommand, jt.windowsCommand]) {
       assert.match(cmd, /https:\/\/sf\.test\.local/);
       assert.doesNotMatch(cmd, /github\.com|githubusercontent\.com/i);
       assert.match(cmd, /SF_CF_CLIENT_ID/);
       assert.match(cmd, /SF_CF_CLIENT_SECRET/);
+      assert.match(cmd, /<CF_CLIENT_ID>/);
+      assert.match(cmd, /<CF_CLIENT_SECRET>/);
       assert.match(cmd, /Authorization/);
       assert.match(cmd, /sfj_/);
     }
     assert.match(jt.bashCommand, /\/dl\/install\.sh/);
     assert.match(jt.windowsCommand, /\/dl\/install\.ps1/);
+
+    // When SfClient has SF_CF_CLIENT_ID & SF_CF_CLIENT_SECRET configured, embed them escaped.
+    const sfWithCf = new SfClient({
+      url: hubUrl,
+      token: hubToken,
+      cfClientId: "abc123.access",
+      cfClientSecret: "sec$ret\"val",
+    });
+    const jtEmbedded = await sfWithCf.createJoinToken();
+    assert.equal(jtEmbedded.cfCredentialsEmbedded, true);
+    assert.ok(jtEmbedded.bashCommand.includes('SF_CF_CLIENT_ID="abc123.access"'));
+    assert.ok(jtEmbedded.bashCommand.includes('SF_CF_CLIENT_SECRET="sec\\$ret\\"val"'));
+    assert.ok(jtEmbedded.windowsCommand.includes('$env:SF_CF_CLIENT_ID="abc123.access"'));
+    assert.ok(jtEmbedded.windowsCommand.includes('$env:SF_CF_CLIENT_SECRET="sec`$ret`"val"'));
+    assert.doesNotMatch(jtEmbedded.bashCommand, /<CF_CLIENT_ID>|<CF_CLIENT_SECRET>/);
+    assert.doesNotMatch(jtEmbedded.windowsCommand, /<CF_CLIENT_ID>|<CF_CLIENT_SECRET>/);
 
     // Authenticated /dl/* endpoints & non-consuming join token verification
     const unauthSh = await fetch(`${hubUrl}/dl/install.sh`);

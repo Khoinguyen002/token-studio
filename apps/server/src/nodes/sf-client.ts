@@ -331,6 +331,14 @@ function readUnexpectedResponse(
  * file operations (/tunnel/client-fs), one-shot commands (/tunnel/client-exec),
  * and interactive remote shells (/tunnel/client-shell).
  */
+function escapeDoubleQuotedShell(val: string): string {
+  return val.replace(/([\\"$`])/g, "\\$1");
+}
+
+function escapeDoubleQuotedPowerShell(val: string): string {
+  return val.replace(/([`"$])/g, "`$1");
+}
+
 export class SfClient {
   readonly url: string;
   private readonly token: string;
@@ -526,21 +534,40 @@ export class SfClient {
     const hubUrl = (this.publicUrl || hubInfo.publicUrl || this.url).replace(/\/+$/, "");
     const cfAccessEnabled = hubInfo.cfAccessEnabled;
     const expiresMs = parseIsoMs(jt.expires_at) ?? Date.now() + (jt.ttl_sec || 300) * 1000;
+    const cfCredentialsEmbedded = Boolean(this.cfClientId && this.cfClientSecret);
+    const bashCfId = cfCredentialsEmbedded
+      ? escapeDoubleQuotedShell(this.cfClientId)
+      : "<CF_CLIENT_ID>";
+    const bashCfSecret = cfCredentialsEmbedded
+      ? escapeDoubleQuotedShell(this.cfClientSecret)
+      : "<CF_CLIENT_SECRET>";
+    const winCfId = cfCredentialsEmbedded
+      ? escapeDoubleQuotedPowerShell(this.cfClientId)
+      : "<CF_CLIENT_ID>";
+    const winCfSecret = cfCredentialsEmbedded
+      ? escapeDoubleQuotedPowerShell(this.cfClientSecret)
+      : "<CF_CLIENT_SECRET>";
 
     // Zero public URLs: both Edge (CF Access Service Token) and Origin (Bearer join token)
     // credentials are supplied via environment variables before loading /dl/install.{sh,ps1}.
+    const bashPlaceholderGuard = cfCredentialsEmbedded
+      ? ""
+      : `case "$SF_CF_CLIENT_ID$SF_CF_CLIENT_SECRET" in *\\<*) echo "Replace <CF_CLIENT_ID> and <CF_CLIENT_SECRET> first" >&2; exit 1;; esac; `;
     const bashCommand =
       `SF_HUB="${hubUrl}" SF_TOKEN="${jt.join_token}" ` +
-      `SF_CF_CLIENT_ID="<CF_CLIENT_ID>" SF_CF_CLIENT_SECRET="<CF_CLIENT_SECRET>" ` +
+      `SF_CF_CLIENT_ID="${bashCfId}" SF_CF_CLIENT_SECRET="${bashCfSecret}" ` +
       `bash -c 'set -euo pipefail; ` +
-      `case "$SF_CF_CLIENT_ID$SF_CF_CLIENT_SECRET" in *\\<*) echo "Replace <CF_CLIENT_ID> and <CF_CLIENT_SECRET> first" >&2; exit 1;; esac; ` +
+      bashPlaceholderGuard +
       `cf=(); [ -n "$SF_CF_CLIENT_ID" ] && cf+=(-H "CF-Access-Client-Id: $SF_CF_CLIENT_ID" -H "CF-Access-Client-Secret: $SF_CF_CLIENT_SECRET"); ` +
       `curl -fsSL \${cf[@]+"\${cf[@]}"} -H "Authorization: Bearer $SF_TOKEN" "$SF_HUB/dl/install.sh" | bash -s -- join'`;
 
+    const winPlaceholderGuard = cfCredentialsEmbedded
+      ? ""
+      : `if($env:SF_CF_CLIENT_ID -like "<*" -or $env:SF_CF_CLIENT_SECRET -like "<*"){throw "Replace <CF_CLIENT_ID> and <CF_CLIENT_SECRET> first"}; `;
     const windowsCommand =
       `$env:SF_HUB="${hubUrl}"; $env:SF_TOKEN="${jt.join_token}"; ` +
-      `$env:SF_CF_CLIENT_ID="<CF_CLIENT_ID>"; $env:SF_CF_CLIENT_SECRET="<CF_CLIENT_SECRET>"; ` +
-      `if($env:SF_CF_CLIENT_ID -like "<*" -or $env:SF_CF_CLIENT_SECRET -like "<*"){throw "Replace <CF_CLIENT_ID> and <CF_CLIENT_SECRET> first"}; ` +
+      `$env:SF_CF_CLIENT_ID="${winCfId}"; $env:SF_CF_CLIENT_SECRET="${winCfSecret}"; ` +
+      winPlaceholderGuard +
       `[Net.ServicePointManager]::SecurityProtocol=3072; ` +
       `$h=@{"Authorization"="Bearer $env:SF_TOKEN"}; ` +
       `if($env:SF_CF_CLIENT_ID -and $env:SF_CF_CLIENT_SECRET){$h["CF-Access-Client-Id"]=$env:SF_CF_CLIENT_ID; $h["CF-Access-Client-Secret"]=$env:SF_CF_CLIENT_SECRET}; ` +
@@ -553,6 +580,7 @@ export class SfClient {
       hubUrl,
       hubUrlIsLoopback: isLoopbackUrl(hubUrl),
       cfAccessEnabled,
+      cfCredentialsEmbedded,
       bashCommand,
       windowsCommand,
     };

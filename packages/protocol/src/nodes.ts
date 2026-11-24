@@ -69,6 +69,8 @@ export interface FleetJoinTokenResult {
   hubUrl: string;
   hubUrlIsLoopback: boolean;
   cfAccessEnabled: boolean;
+  /** True when SF_CF_CLIENT_ID & SF_CF_CLIENT_SECRET were embedded into the commands from server env. */
+  cfCredentialsEmbedded?: boolean;
   bashCommand: string;
   windowsCommand: string;
 }
