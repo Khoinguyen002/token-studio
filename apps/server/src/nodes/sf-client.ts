@@ -451,6 +451,7 @@ export class SfClient {
   }
 
   async getHubInfo(): Promise<FleetHubInfo> {
+    const cfCredentialsConfigured = Boolean(this.cfClientId && this.cfClientSecret);
     if (!this.isConfigured()) {
       return {
         configured: false,
@@ -459,6 +460,7 @@ export class SfClient {
         publicUrl: this.publicUrl,
         version: null,
         cfAccessEnabled: false,
+        cfCredentialsConfigured,
         esp32RelaysOnline: 0,
         error: "SF_HUB_TOKEN is not configured on Token Studio server.",
       };
@@ -479,6 +481,7 @@ export class SfClient {
         publicUrl: this.publicUrl || data.public_url?.trim() || "",
         version: data.version?.trim() || null,
         cfAccessEnabled: Boolean(data.cf_access_enabled),
+        cfCredentialsConfigured,
         releasesAvailable:
           typeof data.releases_available === "boolean" ? data.releases_available : undefined,
         esp32RelaysOnline: Number(data.esp32_relays_online ?? 0),
@@ -491,6 +494,7 @@ export class SfClient {
         publicUrl: this.publicUrl,
         version: null,
         cfAccessEnabled: false,
+        cfCredentialsConfigured,
         esp32RelaysOnline: 0,
         error: err instanceof Error ? err.message : String(err),
       };

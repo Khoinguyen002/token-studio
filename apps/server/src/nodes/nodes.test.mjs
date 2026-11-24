@@ -445,12 +445,15 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     assert.match(jt.windowsCommand, /\/dl\/install\.ps1/);
 
     // When SfClient has SF_CF_CLIENT_ID & SF_CF_CLIENT_SECRET configured, embed them escaped.
+    assert.equal(hubInfo.cfCredentialsConfigured, false);
     const sfWithCf = new SfClient({
       url: hubUrl,
       token: hubToken,
       cfClientId: "abc123.access",
       cfClientSecret: "sec$ret\"val",
     });
+    const hubInfoWithCf = await sfWithCf.getHubInfo();
+    assert.equal(hubInfoWithCf.cfCredentialsConfigured, true);
     const jtEmbedded = await sfWithCf.createJoinToken();
     assert.equal(jtEmbedded.cfCredentialsEmbedded, true);
     assert.ok(jtEmbedded.bashCommand.includes('SF_CF_CLIENT_ID="abc123.access"'));

@@ -205,6 +205,7 @@ function toPowerShellEncodedCommand(psCmd: string): string {
 function ConnectDevicePanel({
   joinInfo,
   releasesAvailable,
+  cfCredentialsConfigured,
   cfClientId,
   cfClientSecret,
   omitCfHeaders,
@@ -218,6 +219,7 @@ function ConnectDevicePanel({
 }: {
   joinInfo: FleetJoinTokenResult | null;
   releasesAvailable?: boolean;
+  cfCredentialsConfigured?: boolean;
   cfClientId: string;
   cfClientSecret: string;
   omitCfHeaders: boolean;
@@ -246,7 +248,7 @@ function ConnectDevicePanel({
   const expired = joinInfo !== null && remainingMs <= 0;
   const mm = Math.floor(Math.max(0, remainingMs) / 60_000);
   const ss = Math.floor((Math.max(0, remainingMs) % 60_000) / 1000);
-  const cfEmbedded = Boolean(joinInfo?.cfCredentialsEmbedded);
+  const cfEmbedded = Boolean(joinInfo?.cfCredentialsEmbedded ?? cfCredentialsConfigured);
   const rawCmd = joinInfo ? (osTab === "unix" ? joinInfo.bashCommand : joinInfo.windowsCommand) : "";
   const formattedCmd = formatJoinCommand(
     rawCmd,
@@ -2080,6 +2082,7 @@ export function NodesModal({
       <ConnectDevicePanel
         joinInfo={joinInfo}
         releasesAvailable={hub?.releasesAvailable}
+        cfCredentialsConfigured={hub?.cfCredentialsConfigured}
         cfClientId={cfClientId}
         cfClientSecret={cfClientSecret}
         omitCfHeaders={omitCfHeaders}

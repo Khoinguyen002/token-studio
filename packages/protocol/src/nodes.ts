@@ -56,6 +56,8 @@ export interface FleetHubInfo {
   publicUrl: string;
   version: string | null;
   cfAccessEnabled: boolean;
+  /** True when SF_CF_CLIENT_ID & SF_CF_CLIENT_SECRET are configured in Token Studio server env. */
+  cfCredentialsConfigured?: boolean;
   releasesAvailable?: boolean;
   esp32RelaysOnline: number;
   error?: string;
