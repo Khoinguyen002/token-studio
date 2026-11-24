@@ -661,6 +661,12 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   );
 
   const activeSession = studio.activeSession;
+  // Warm the TasksDrawer chunk while idle so the first open never waits on network.
+  useEffect(() => {
+    if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+      void import("./components/TasksDrawer");
+    }
+  }, [activeSession?.id]);
   const activeSessionSummary = useMemo(
     () => studio.sessions.find((s) => s.id === studio.activeSessionId) ?? null,
     [studio.sessions, studio.activeSessionId],
@@ -1180,7 +1186,13 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       )}
 
       {tasksMounted && (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            <div className="app-viewport-fixed z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm">
+              <div className="w-6 h-6 mb-10 sm:mb-0 rounded-full border-2 border-zinc-500 border-t-transparent animate-spin" />
+            </div>
+          }
+        >
           <TasksDrawer
             open={tasksOpen}
             sessionId={activeSession && activeSession.id !== DRAFT_SESSION_ID ? activeSession.id : null}
