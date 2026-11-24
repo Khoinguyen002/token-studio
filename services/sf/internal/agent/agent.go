@@ -1285,7 +1285,8 @@ WantedBy=default.target
 			appData = filepath.Join(home, "AppData", "Roaming")
 		}
 		targetPath = filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "ssh-fleet-agent.vbs")
-		cmdLine := fmt.Sprintf(`\"%s\" agent`, binPath)
+		escapedBin := strings.ReplaceAll(binPath, `"`, `""`)
+		cmdLine := fmt.Sprintf(`""%s"" agent`, escapedBin)
 		content = fmt.Sprintf("Set WshShell = CreateObject(\"WScript.Shell\")\r\nWshShell.Run \"%s\", 0, False\r\n", cmdLine)
 		hint = "Double-click or reboot to start automatically via Windows Startup folder"
 		return targetPath, content, hint, nil

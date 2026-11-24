@@ -143,7 +143,7 @@ VAULT & INVENTORY (E2EE):
 
 RELAY HUB & DEVICE AGENT:
   sf hub [--listen :8090] [--token T] [--releases-dir DIR] [--install-service]
-  sf join <hub-url> <token> [--name NAME] [--fs-root DIR] [--no-agent]
+  sf join <hub-url> <token> [--name NAME] [--fs-root DIR] [--no-agent] [--sync-ssh]
   sf agent [--hub URL] [--token T] [--name NAME] [--ssh-port 22] [--install-service]
   sf update [--force]               Download latest release from Hub /dl/* and restart services
   sf version                        Print current sf build version
@@ -1758,6 +1758,7 @@ func cmdJoin(args []string) error {
 	sshPortFlag := fs.Int("ssh-port", cfg.SSHPort, "Local SSH daemon port")
 	fsRootFlag := fs.String("fs-root", defaultFSRoot, "Root directory exposed to remote FS RPC (defaults to user home)")
 	noAgent := fs.Bool("no-agent", os.Getenv("SF_NO_AGENT") == "1", "Only configure client access without starting background device agent")
+	syncSSH := fs.Bool("sync-ssh", os.Getenv("SF_SYNC_SSH") == "1", "Also write Hub devices into ~/.ssh/config for OpenSSH / Remote-SSH")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
@@ -1776,7 +1777,7 @@ func cmdJoin(args []string) error {
 	}
 
 	if strings.TrimSpace(hubURL) == "" || strings.TrimSpace(token) == "" {
-		return errors.New("usage: sf join <hub-url> <token> [--cf-client-id ID --cf-client-secret SECRET] [--name DEVICE_NAME] [--fs-root DIR] [--ssh-port 22] [--no-agent]")
+		return errors.New("usage: sf join <hub-url> <token> [--cf-client-id ID --cf-client-secret SECRET] [--name DEVICE_NAME] [--fs-root DIR] [--ssh-port 22] [--no-agent] [--sync-ssh]")
 	}
 
 	cfg.HubURL = strings.TrimRight(hubURL, "/")
@@ -1827,14 +1828,14 @@ func cmdJoin(args []string) error {
 		}
 		fmt.Printf("Agent started: %s\n", svcMsg)
 
-		// Give the agent up to 3s to register on the Hub before syncing ~/.ssh/config.
+		// Give the agent up to 3s to register on the Hub.
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
 			nodes, err := fetchHubNodes(cfg)
 			if err == nil {
 				for _, n := range nodes {
 					if n.NodeID == cfg.NodeID && n.Online {
-						goto SyncSSH
+						goto AfterRegister
 					}
 				}
 			}
@@ -1842,20 +1843,22 @@ func cmdJoin(args []string) error {
 		}
 	}
 
-SyncSSH:
-	nodes, err := fetchHubNodes(cfg)
-	if err == nil {
-		selfBin, _ := os.Executable()
-		block := vault.GenerateSSHConfigBlock(nil, nodes, cfg.KeysDir, selfBin)
-		if home, hErr := os.UserHomeDir(); hErr == nil {
-			sshCfg := filepath.Join(home, ".ssh", "config")
-			if sErr := vault.SyncSSHConfig(sshCfg, block); sErr == nil {
-				fmt.Printf("Synced %d Hub device(s) into %s\n", len(nodes), sshCfg)
+AfterRegister:
+	if *syncSSH {
+		nodes, err := fetchHubNodes(cfg)
+		if err == nil {
+			selfBin, _ := os.Executable()
+			block := vault.GenerateSSHConfigBlock(nil, nodes, cfg.KeysDir, selfBin)
+			if home, hErr := os.UserHomeDir(); hErr == nil {
+				sshCfg := filepath.Join(home, ".ssh", "config")
+				if sErr := vault.SyncSSHConfig(sshCfg, block); sErr == nil {
+					fmt.Printf("Synced %d Hub device(s) into %s\n", len(nodes), sshCfg)
+				}
 			}
 		}
 	}
 
-	fmt.Println("Done! Try `sf list` or `sf` to see and connect to your devices.")
+	fmt.Println("Done! Try `sf list` or `sf shell <node>` (run `sf ssh-config --write` if you want ~/.ssh/config entries).")
 	return nil
 }
 
@@ -1940,8 +1943,14 @@ func installAndStartAgent(selfBin string, cfg vault.LocalConfig) (string, error)
 		}
 		return "detached process (log: " + logPath + ")", nil
 	case "windows":
-		_ = exec.Command("wscript.exe", targetPath).Start()
-		return "Windows Startup script (" + targetPath + ")", nil
+		if err := exec.Command("wscript.exe", targetPath).Start(); err == nil {
+			return "Windows Startup script (" + targetPath + ")", nil
+		}
+		logPath, err := startDetachedProcess(selfBin, []string{"agent"}, "agent.log")
+		if err != nil {
+			return "", fmt.Errorf("wscript.exe failed and detached fallback failed (%v). Manual: %s", err, hint)
+		}
+		return "detached process (log: " + logPath + ", startup script: " + targetPath + ")", nil
 	default:
 		return targetPath, nil
 	}
