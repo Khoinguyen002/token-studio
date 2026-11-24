@@ -97,123 +97,91 @@ export const TurnItem = memo(function TurnItem({
     <div className={isHistorical ? "space-y-3 agy-turn-virtual" : "space-y-3"}>
       {isSystemTrigger && wakeupInfo ? (
         <div className="group/prompt space-y-1">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <button
-              type="button"
-              aria-expanded={triggerExpanded}
-              onClick={() => setTriggerExpanded((v) => !v)}
-              className="group/row inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
-            >
-              {turn.trigger === "schedule" ? (
+          {(() => {
+            const firstItem = wakeupInfo.items[0];
+            const extraCount = wakeupInfo.items.length > 1 ? wakeupInfo.items.length - 1 : 0;
+            const isTaskFinished = firstItem?.kind === "task_finished";
+            const isTaskPattern = firstItem?.kind === "task_pattern";
+            const isTaskOk =
+              isTaskFinished &&
+              firstItem.status === "completed" &&
+              (firstItem.exitCode === undefined ||
+                firstItem.exitCode === null ||
+                firstItem.exitCode === 0);
+            const isPatternRunning = isTaskPattern && firstItem.status === "running";
+            const isPatternDone = isTaskPattern && firstItem.status === "completed";
+            const hasFailed =
+              (isTaskFinished && !isTaskOk) ||
+              (isTaskPattern && !isPatternRunning && !isPatternDone);
+
+            let rowIcon =
+              turn.trigger === "schedule" ? (
                 <Clock className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
               ) : (
                 <Activity className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              )}
-              <span className="truncate text-zinc-300/95">{wakeupInfo.title}</span>
-              {wakeupDuration && (
-                <>
-                  <span className="text-zinc-600 shrink-0">·</span>
-                  <span className="text-[12px] text-zinc-500 tabular-nums shrink-0">
-                    {wakeupDuration}
-                  </span>
-                </>
-              )}
-              {triggerExpanded ? (
-                <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-              ) : (
-                <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/row:text-zinc-300 shrink-0 transition-colors" />
-              )}
-            </button>
-            {!isLive && onRevertTurn && !turn.id.startsWith("opt-") && (
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                disabled={revertDisabled}
-                onClick={() => onRevertTurn(turn)}
-                title="Revert to here"
-                aria-label="Revert to here"
-                className="shrink-0 text-zinc-600 hover:text-amber-300 transition-opacity opacity-100 sm:opacity-0 sm:group-hover/prompt:opacity-100 disabled:opacity-30"
-              >
-                <Undo2 className="w-3.5 h-3.5" />
-              </Button>
-            )}
-          </div>
+              );
+            let rowLabel = wakeupInfo.title;
 
-          {wakeupInfo.items.length > 0 && (
-            <div className="pl-4 border-l border-white/[0.08] space-y-1">
-              {wakeupInfo.items.map((item) => {
-                const isTaskOk =
-                  item.kind === "task_finished" &&
-                  item.status === "completed" &&
-                  (item.exitCode === undefined || item.exitCode === null || item.exitCode === 0);
-                const isPatternRunning =
-                  item.kind === "task_pattern" && item.status === "running";
-                const isPatternDone =
-                  item.kind === "task_pattern" && item.status === "completed";
+            if (isTaskOk || isPatternDone) {
+              rowIcon = <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
+              rowLabel =
+                extraCount > 0 ? `${wakeupInfo.title} finished` : `Task ${wakeupInfo.title} finished`;
+            } else if (isPatternRunning) {
+              rowIcon = <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0" />;
+              rowLabel = `Task ${wakeupInfo.title} running`;
+            } else if (hasFailed) {
+              rowIcon = <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />;
+              const exitSuffix =
+                firstItem?.exitCode !== undefined &&
+                firstItem.exitCode !== null &&
+                firstItem.exitCode !== 0
+                  ? ` (exit ${firstItem.exitCode})`
+                  : "";
+              rowLabel = `Task ${wakeupInfo.title} ${
+                firstItem?.status === "killed" ? "stopped" : "failed"
+              }${exitSuffix}`;
+            }
 
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setTriggerExpanded((v) => !v)}
-                    className="flex items-center gap-1.5 max-w-full py-0.5 text-[12px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
-                  >
-                    {item.kind === "schedule" ? (
-                      <>
-                        <Clock className="w-3 h-3 text-coastal-300 shrink-0" />
-                        <span className="truncate">
-                          {item.cronExpr
-                            ? `Cron fired #${item.firedCount ?? 1} · ${item.cronExpr}`
-                            : "One-shot timer completed"}
-                        </span>
-                      </>
-                    ) : isTaskOk || isPatternDone ? (
-                      <>
-                        <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                        <span className="text-emerald-300/95 shrink-0">
-                          {isPatternDone ? "Task completed (pattern matched)" : "Task completed"}
-                        </span>
-                        {item.exitCode !== undefined && item.exitCode !== null && (
-                          <span className="font-mono text-[11px] text-zinc-500 shrink-0">
-                            · exit {item.exitCode}
-                          </span>
-                        )}
-                      </>
-                    ) : isPatternRunning ? (
-                      <>
-                        <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0" />
-                        <span className="text-amber-300/95 shrink-0">
-                          Task running (matched output)
-                        </span>
-                        {item.matchedLine && (
-                          <span className="font-mono text-[11px] text-zinc-500 truncate">
-                            · {item.matchedLine}
-                          </span>
-                        )}
-                      </>
-                    ) : (
-                      <>
-                        <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                        <span className="text-rose-300/95 shrink-0">
-                          Task {item.status || "failed"}
-                        </span>
-                        {item.exitCode !== undefined && item.exitCode !== null && (
-                          <span className="font-mono text-[11px] text-zinc-500 shrink-0">
-                            · exit {item.exitCode}
-                          </span>
-                        )}
-                      </>
-                    )}
-                    {item.command && (
-                      <span className="font-mono text-[11px] text-zinc-500 truncate hidden sm:inline">
-                        · {item.command}
+            return (
+              <div className="flex items-center gap-1.5 min-w-0">
+                <button
+                  type="button"
+                  aria-expanded={triggerExpanded}
+                  onClick={() => setTriggerExpanded((v) => !v)}
+                  className="group/row inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
+                >
+                  {rowIcon}
+                  <span className="truncate text-zinc-300/95">{rowLabel}</span>
+                  {wakeupDuration && (
+                    <>
+                      <span className="text-zinc-600 shrink-0">·</span>
+                      <span className="text-[12px] text-zinc-500 tabular-nums shrink-0">
+                        {wakeupDuration}
                       </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+                    </>
+                  )}
+                  {triggerExpanded ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/row:text-zinc-300 shrink-0 transition-colors" />
+                  )}
+                </button>
+                {!isLive && onRevertTurn && !turn.id.startsWith("opt-") && (
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    disabled={revertDisabled}
+                    onClick={() => onRevertTurn(turn)}
+                    title="Revert to here"
+                    aria-label="Revert to here"
+                    className="shrink-0 text-zinc-600 hover:text-amber-300 transition-opacity opacity-100 sm:opacity-0 sm:group-hover/prompt:opacity-100 disabled:opacity-30"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                  </Button>
+                )}
+              </div>
+            );
+          })()}
 
           {triggerExpanded && (
             wakeupInfo.items.length > 0 ? (
@@ -223,7 +191,11 @@ export const TurnItem = memo(function TurnItem({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-medium text-zinc-200">{item.summary}</span>
                       <span className="font-mono text-[10.5px] text-zinc-500">
-                        {item.id}
+                        {item.status ?? item.kind}
+                        {item.exitCode !== undefined && item.exitCode !== null
+                          ? ` · exit ${item.exitCode}`
+                          : ""}
+                        {` · ${item.id}`}
                         {item.durationLabel ? ` · ${item.durationLabel}` : ""}
                       </span>
                     </div>

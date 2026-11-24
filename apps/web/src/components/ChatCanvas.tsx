@@ -861,7 +861,11 @@ export function ChatCanvas({
                     runningTaskCount > 0 ? "text-amber-300" : "",
                   )}
                 />
-                <span className="hidden sm:inline">Tasks</span>
+                <span className="hidden sm:inline">
+                  <span className={runningTaskCount > 0 ? "agy-shimmer-text font-medium" : undefined}>
+                    Tasks
+                  </span>
+                </span>
                 {runningTaskCount + activeScheduleCount > 0 && (
                   <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-amber-500/20 text-amber-300 border border-amber-400/30 leading-none">
                     {runningTaskCount + activeScheduleCount}

@@ -657,12 +657,18 @@ export function describeSingleToolRow(tool: StoredToolTrace, workDir: string, is
     const inObj =
       tool.input && typeof tool.input === "object" ? (tool.input as Record<string, unknown>) : null;
     const summary = typeof inObj?.summary === "string" && inObj.summary.trim() ? inObj.summary.trim() : null;
-    const label = summary ? compactText(summary, 60) : hint ? compactText(hint, 60) : "background task";
+    const label = summary ? compactText(summary, 60) : hint ? compactText(hint, 60) : "task";
     const outObj = parseJsonObjectLoose(tool.output);
-    if (!isRunningTool && outObj?.backgrounded === true) {
-      return `Background task: ${label}`;
+    if (isRunningTool) {
+      return `Triggering task ${label}`;
     }
-    return `${isRunningTool ? "Running" : "Ran"} ${label}`;
+    if (outObj?.backgrounded === true) {
+      return `Triggered task ${label}`;
+    }
+    if (outObj?.status === "error" || tool.isError) {
+      return `Task ${label} failed`;
+    }
+    return `Ran task ${label}`;
   }
   if (cat === "command") {
     const cmd = hint ? compactText(hint, 64) : "command";
@@ -694,6 +700,7 @@ export function summarizeActivityBatch(
   const readFiles: string[] = [];
   const editFiles: string[] = [];
   const commands: string[] = [];
+  const bgTasks: Array<{ kind: "triggering" | "triggered" | "ran"; label: string }> = [];
   const searches: string[] = [];
   const others: string[] = [];
 
@@ -706,6 +713,20 @@ export function summarizeActivityBatch(
     } else if (cat === "edit") {
       editFiles.push(rel ? baseFileName(rel) : hint ? compactText(hint, 28) : "file");
     } else if (cat === "command") {
+      if (toolBaseName(t.name) === "run_background_command") {
+        const inObj =
+          t.input && typeof t.input === "object" ? (t.input as Record<string, unknown>) : null;
+        const summary =
+          typeof inObj?.summary === "string" && inObj.summary.trim() ? inObj.summary.trim() : null;
+        const outObj = parseJsonObjectLoose(t.output);
+        const taskLabel = summary ? compactText(summary, 48) : hint ? compactText(hint, 48) : "task";
+        const isPending = isRunningBatch && t.output === undefined;
+        bgTasks.push({
+          kind: isPending ? "triggering" : outObj?.backgrounded === true ? "triggered" : "ran",
+          label: taskLabel,
+        });
+        continue;
+      }
       commands.push(hint ? compactText(hint, 44) : "command");
     } else if (cat === "search") {
       searches.push(hint ? compactText(hint, 36) : t.name);
@@ -719,7 +740,7 @@ export function summarizeActivityBatch(
     clauses.push(
       formatFileList(
         readFiles,
-        readFiles.length === 1 && editFiles.length === 0 && commands.length === 0
+        readFiles.length === 1 && editFiles.length === 0 && commands.length === 0 && bgTasks.length === 0
           ? isRunningBatch
             ? "Reading"
             : "Read"
@@ -731,6 +752,40 @@ export function summarizeActivityBatch(
   }
   if (editFiles.length > 0) {
     clauses.push(formatFileList(editFiles, isRunningBatch ? "Editing" : "Edited"));
+  }
+  if (bgTasks.length > 0) {
+    if (bgTasks.length === 1) {
+      const task = bgTasks[0]!;
+      const verb =
+        clauses.length === 0
+          ? task.kind === "triggering"
+            ? "Triggering task"
+            : task.kind === "triggered"
+              ? "Triggered task"
+              : "Ran task"
+          : task.kind === "triggering"
+            ? "triggering task"
+            : task.kind === "triggered"
+              ? "triggered task"
+              : "ran task";
+      clauses.push(`${verb} ${task.label}`);
+    } else {
+      const anyTriggering = bgTasks.some((t) => t.kind === "triggering");
+      const allRan = bgTasks.every((t) => t.kind === "ran");
+      const verb =
+        clauses.length === 0
+          ? anyTriggering
+            ? "Triggering"
+            : allRan
+              ? "Ran"
+              : "Triggered"
+          : anyTriggering
+            ? "triggering"
+            : allRan
+              ? "ran"
+              : "triggered";
+      clauses.push(`${verb} ${bgTasks.length} tasks`);
+    }
   }
   if (commands.length > 0) {
     const verb = isRunningBatch ? "running" : "ran";
