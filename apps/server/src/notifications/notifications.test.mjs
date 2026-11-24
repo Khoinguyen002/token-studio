@@ -57,3 +57,21 @@ test("device upsert/prefs/remove", () => {
   svc.removeDeviceByEndpoint("tok".repeat(10));
   assert.equal(svc.listDevices().length, 0);
 });
+
+test("unverified IP re-alerts after cooldown, verify silences it", () => {
+  const { svc, sent } = make();
+  svc.recordAccess("a@x.com", "1.1.1.1", "ua", "VN");
+  svc.recordAccess("a@x.com", "2.2.2.2", "ua", "US");
+  assert.equal(sent.length, 1);
+  assert.equal(svc.listAccessIps().find((r) => r.ip === "1.1.1.1").verified, true);
+  assert.equal(svc.listAccessIps().find((r) => r.ip === "2.2.2.2").verified, false);
+  const realNow = Date.now;
+  Date.now = () => realNow() + 7 * 3600_000;
+  svc.recordAccess("a@x.com", "2.2.2.2", "ua", "US");
+  assert.equal(sent.length, 2);
+  assert.ok(svc.verifyIp("a@x.com", "2.2.2.2"));
+  Date.now = () => realNow() + 20 * 3600_000;
+  svc.recordAccess("a@x.com", "2.2.2.2", "ua", "US");
+  Date.now = realNow;
+  assert.equal(sent.length, 2);
+});

@@ -1,6 +1,6 @@
 import type { Hono } from "hono";
 import { z } from "zod";
-import { requestEmail } from "../notifications/service.js";
+import { extractClientIp, requestEmail } from "../notifications/service.js";
 import type { ServerDeps } from "./deps.js";
 
 const SubscribeSchema = z.object({
@@ -95,5 +95,20 @@ export function registerNotificationRoutes(app: Hono, deps: ServerDeps): void {
     return c.json({ ok: true, ...res });
   });
 
-  app.get("/api/notifications/access-ips", (c) => c.json({ items: notifications.listAccessIps() }));
+  app.get("/api/notifications/access-ips", (c) =>
+    c.json({
+      items: notifications.listAccessIps(),
+      currentIp: extractClientIp((n) => c.req.header(n)),
+      currentEmail: requestEmail.get(c.req.raw) ?? null,
+    }),
+  );
+
+  app.post("/api/notifications/access-ips/verify", async (c) => {
+    const parsed = z
+      .object({ email: z.string().min(1), ip: z.string().min(1) })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "Invalid body" }, 400);
+    const ok = notifications.verifyIp(parsed.data.email, parsed.data.ip);
+    return ok ? c.json({ ok: true }) : c.json({ error: "IP not found" }, 404);
+  });
 }

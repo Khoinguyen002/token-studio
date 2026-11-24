@@ -42,6 +42,7 @@ function Toggle({
 export function NotificationsSettingsTab({ onToast }: Props) {
   const [cfg, setCfg] = useState<Config | null>(null);
   const [ips, setIps] = useState<Ips>([]);
+  const [currentIp, setCurrentIp] = useState<string>("");
   const [thisEndpoint, setThisEndpoint] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -54,6 +55,7 @@ export function NotificationsSettingsTab({ onToast }: Props) {
       ]);
       setCfg(c);
       setIps(i.items);
+      setCurrentIp(i.currentIp);
       setThisEndpoint(sub?.endpoint ?? null);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Không tải được cấu hình thông báo", "error");
@@ -195,12 +197,37 @@ export function NotificationsSettingsTab({ onToast }: Props) {
           {ips.length === 0 && <p className="p-3 text-xs text-zinc-600">Chưa có dữ liệu.</p>}
           {ips.map((r) => (
             <div key={`${r.email}|${r.ip}`} className="p-3 text-[11.5px] space-y-0.5">
-              <div className="flex justify-between gap-2 text-zinc-200">
-                <span className="font-mono">
+              <div className="flex items-center justify-between gap-2 text-zinc-200">
+                <span className="font-mono flex flex-wrap items-center gap-1.5">
                   {r.ip}
                   {r.country ? ` · ${r.country}` : ""}
+                  {r.ip === currentIp && (
+                    <span className="text-[10px] font-sans text-emerald-300">(thiết bị này)</span>
+                  )}
+                  {r.verified ? (
+                    <span className="text-[10px] font-sans text-zinc-500">đã xác minh</span>
+                  ) : (
+                    <span className="text-[10px] font-sans text-amber-300">chưa xác minh</span>
+                  )}
                 </span>
-                <span className="text-zinc-500">{r.hits}×</span>
+                <span className="flex items-center gap-2 shrink-0">
+                  <span className="text-zinc-500">{r.hits}×</span>
+                  {!r.verified && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() =>
+                        void run(
+                          () => api.notifVerifyIp(r.email, r.ip).then(() => undefined),
+                          "Đã xác minh IP",
+                        )
+                      }
+                    >
+                      Xác minh
+                    </Button>
+                  )}
+                </span>
               </div>
               <div className="text-zinc-500 truncate">{r.email}</div>
               <div className="text-zinc-600">

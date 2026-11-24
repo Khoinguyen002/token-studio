@@ -45,11 +45,13 @@ export interface AccessIpRow {
   firstSeen: number;
   lastSeen: number;
   hits: number;
+  verified: boolean;
 }
 
 /** Verified identity (CF Access email / "token") per request, set by the auth middleware. */
 export const requestEmail = new WeakMap<Request, string>();
 
+const UNVERIFIED_REALERT_MS = 6 * 60 * 60 * 1000;
 const FOCUS_TTL_MS = 45_000;
 const NODE_POLL_MS = 15_000;
 const IP_TOUCH_THROTTLE_MS = 60_000;
@@ -85,6 +87,12 @@ function ensureTables(db: DatabaseSync): void {
       PRIMARY KEY (email, ip)
     );
   `);
+  const cols = db.prepare("PRAGMA table_info(access_ips)").all() as Array<{ name?: string }>;
+  if (!cols.some((c) => c.name === "verified")) {
+    // Pre-existing rows were already seen and accepted: treat them as verified.
+    db.exec("ALTER TABLE access_ips ADD COLUMN verified INTEGER NOT NULL DEFAULT 0;");
+    db.exec("UPDATE access_ips SET verified = 1;");
+  }
 }
 
 export class NotificationService {
@@ -93,7 +101,7 @@ export class NotificationService {
   private readonly vapidPublicKey: string;
   private readonly presence = new Map<string, number>();
   private readonly ipTouched = new Map<string, number>();
-  private readonly knownIps = new Set<string>();
+  private readonly knownIps = new Map<string, { verified: boolean; lastAlert: number }>();
   private readonly seededEmails = new Set<string>();
   private nodeState = new Map<string, { online: boolean; name: string; pending?: boolean }>();
   private nodeTimer: NodeJS.Timeout | null = null;
@@ -115,12 +123,13 @@ export class NotificationService {
     const vapid = this.loadOrCreateVapid();
     this.vapidPublicKey = vapid.publicKey;
     webpush.setVapidDetails("mailto:admin@dounus.id.vn", vapid.publicKey, vapid.privateKey);
-    const rows = db.prepare("SELECT email, ip FROM access_ips").all() as Array<{
+    const rows = db.prepare("SELECT email, ip, verified FROM access_ips").all() as Array<{
       email: string;
       ip: string;
+      verified: number;
     }>;
     for (const r of rows) {
-      this.knownIps.add(`${r.email}|${r.ip}`);
+      this.knownIps.set(`${r.email}|${r.ip}`, { verified: r.verified === 1, lastAlert: Date.now() });
       this.seededEmails.add(r.email);
     }
   }
@@ -361,9 +370,13 @@ export class NotificationService {
     if (!ip || ip === "unknown") return;
     const key = `${email}|${ip}`;
     const now = Date.now();
-    const isKnown = this.knownIps.has(key);
-    if (isKnown) {
+    const known = this.knownIps.get(key);
+    if (known) {
       const last = this.ipTouched.get(key) ?? 0;
+      if (!known.verified && now - known.lastAlert >= UNVERIFIED_REALERT_MS) {
+        known.lastAlert = now;
+        this.alertIp(email, ip, country);
+      }
       if (now - last < IP_TOUCH_THROTTLE_MS) return;
       this.ipTouched.set(key, now);
       this.db
@@ -374,16 +387,20 @@ export class NotificationService {
       return;
     }
     const firstForEmail = !this.seededEmails.has(email);
-    this.knownIps.add(key);
+    this.knownIps.set(key, { verified: firstForEmail, lastAlert: now });
     this.seededEmails.add(email);
     this.ipTouched.set(key, now);
     this.db
       .prepare(
-        "INSERT OR IGNORE INTO access_ips (email, ip, country, user_agent, first_seen, last_seen) VALUES (?,?,?,?,?,?)",
+        "INSERT OR IGNORE INTO access_ips (email, ip, country, user_agent, first_seen, last_seen, verified) VALUES (?,?,?,?,?,?,?)",
       )
-      .run(email, ip, country ?? null, ua ?? null, now, now);
+      .run(email, ip, country ?? null, ua ?? null, now, now, firstForEmail ? 1 : 0);
     if (firstForEmail) return; // baseline, nothing to compare against
-    this.deps.loggerBus.warn("http", "security.new_ip", `New IP ${ip} for ${email}`, {
+    this.alertIp(email, ip, country);
+  }
+
+  private alertIp(email: string, ip: string, country: string | undefined): void {
+    this.deps.loggerBus.warn("http", "security.new_ip", `Unverified IP ${ip} for ${email}`, {
       data: { ip, country, email },
     });
     this.fire({
@@ -394,6 +411,15 @@ export class NotificationService {
       tag: `ip-${ip}`,
       force: true,
     });
+  }
+
+  verifyIp(email: string, ip: string): boolean {
+    const res = this.db
+      .prepare("UPDATE access_ips SET verified = 1 WHERE email = ? AND ip = ?")
+      .run(email, ip);
+    const known = this.knownIps.get(`${email}|${ip}`);
+    if (known) known.verified = true;
+    return Number(res.changes) > 0;
   }
 
   listAccessIps(limit = 100): AccessIpRow[] {
@@ -408,6 +434,7 @@ export class NotificationService {
       firstSeen: Number(r.first_seen),
       lastSeen: Number(r.last_seen),
       hits: Number(r.hits),
+      verified: Number(r.verified) === 1,
     }));
   }
 }

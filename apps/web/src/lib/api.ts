@@ -742,6 +742,14 @@ export const api = {
         firstSeen: number;
         lastSeen: number;
         hits: number;
+        verified: boolean;
       }>;
+      currentIp: string;
+      currentEmail: string | null;
     }>("/api/notifications/access-ips"),
+  notifVerifyIp: (email: string, ip: string) =>
+    requestJson<{ ok: boolean }>("/api/notifications/access-ips/verify", {
+      method: "POST",
+      body: JSON.stringify({ email, ip }),
+    }),
 };
