@@ -1425,7 +1425,8 @@ export function LogInspectorModal({
       open={open}
       onClose={onClose}
       ariaLabel="Observability & LLM Wire Inspector"
-      panelClassName="sm:max-w-6xl h-[92dvh] sm:h-[86vh] bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+      mobileSize="full"
+      panelClassName="sm:max-w-6xl sm:h-[86vh] bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
     >
       {content}
     </ModalShell>

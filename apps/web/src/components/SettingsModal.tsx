@@ -516,10 +516,11 @@ export function SettingsModal({
       open={open}
       onClose={onClose}
       ariaLabel="K Studio Settings"
+      mobileSize="full"
       panelClassName={
         activeTab === "observability"
-          ? "sm:max-w-6xl h-[92dvh] sm:h-[86vh] bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
-          : "sm:max-w-4xl h-[min(660px,92dvh)] sm:h-[min(660px,86vh)] bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+          ? "sm:max-w-6xl sm:h-[86vh] bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+          : "sm:max-w-4xl sm:h-[min(660px,86vh)] bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
       }
     >
       {/* Header + Tabs */}

@@ -1,4 +1,10 @@
-import { useEffect, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { createPortal } from "react-dom";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 
@@ -20,19 +26,32 @@ interface ModalShellProps {
    *              slide-up on mobile (image preview).
    */
   variant?: "dialog" | "fullscreen";
+  /**
+   * Mobile sheet height: "fit" hugs content up to the available space,
+   * "full" fills everything below the app header (big modals).
+   */
+  mobileSize?: "fit" | "full";
   /** Stacking class, e.g. "z-[80]" for previews stacked over other modals. */
   zIndexClass?: string;
   backdropClassName?: string;
 }
 
 const EXIT_DURATION_MS = 250;
+/** Drag-down distance (px) past which releasing dismisses the sheet. */
+const DRAG_DISMISS_PX = 80;
+/**
+ * Mobile sheets stop below the chat header (h-11 + 1px border) plus the
+ * device safe-area top, so the header stays visible above the sheet.
+ */
+const HEADER_SPARE = "pt-[calc(45px+env(safe-area-inset-top,0px))]";
 
 /**
  * Single modal core for the whole app (same idea as ui/Button): one
  * enter/exit animation, one backdrop, one escape/backdrop-dismiss path.
- * Mobile (< sm) panels rise from the bottom like iOS sheets (grabber +
- * safe-area padding); desktop keeps the centered scale/fade card.
- * Portaled to body so stacking never depends on the caller's subtree.
+ * Mobile (< sm) panels rise from the bottom like iOS sheets: grabber +
+ * safe-area padding, drag the grabber down to dismiss, slide down on exit.
+ * Desktop keeps the centered scale/fade card. Portaled to body so stacking
+ * never depends on the caller's subtree.
  */
 export function ModalShell({
   open,
@@ -41,11 +60,14 @@ export function ModalShell({
   panelClassName,
   children,
   variant = "dialog",
+  mobileSize = "fit",
   zIndexClass = "z-50",
   backdropClassName = "bg-black/60 backdrop-blur-sm",
 }: ModalShellProps) {
   const [rendered, setRendered] = useState(open);
   const [visible, setVisible] = useState(false);
+  const [dragY, setDragY] = useState(0);
+  const dragStartY = useRef<number | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -63,6 +85,8 @@ export function ModalShell({
     }
 
     setVisible(false);
+    dragStartY.current = null;
+    setDragY(0);
     const timer = window.setTimeout(() => {
       setRendered(false);
     }, EXIT_DURATION_MS);
@@ -84,6 +108,25 @@ export function ModalShell({
   if (!rendered || typeof document === "undefined") return null;
 
   const sheet = variant === "dialog";
+  const full = sheet && mobileSize === "full";
+
+  const onHandleDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    dragStartY.current = e.clientY;
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+  const onHandleMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (dragStartY.current === null) return;
+    setDragY(Math.max(0, e.clientY - dragStartY.current));
+  };
+  const onHandleUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (dragStartY.current === null) return;
+    const dy = Math.max(0, e.clientY - dragStartY.current);
+    dragStartY.current = null;
+    // Clearing the inline transform lets the CSS transition run from the
+    // dragged position to either rest (0) or the exit slide (translate-y-full).
+    setDragY(0);
+    if (dy > DRAG_DISMISS_PX) onClose();
+  };
 
   return createPortal(
     <div
@@ -94,7 +137,7 @@ export function ModalShell({
         }
       }}
       className={`app-viewport-fixed ${zIndexClass} flex items-end justify-center p-0 sm:items-center ${
-        sheet ? "sm:p-4" : "sm:p-8"
+        sheet ? `${HEADER_SPARE} sm:p-4` : "sm:p-8"
       } ${backdropClassName} transition-opacity duration-200 ease-out ${
         visible ? "opacity-100" : "opacity-0 pointer-events-none"
       }`}
@@ -103,10 +146,17 @@ export function ModalShell({
         role="dialog"
         aria-modal="true"
         aria-label={ariaLabel}
+        style={
+          dragY > 0
+            ? { transform: `translateY(${dragY}px)`, transition: "none" }
+            : undefined
+        }
         className={[
           "transition-[transform,opacity] duration-250 ease-[cubic-bezier(0.16,1,0.3,1)] sm:duration-200 will-change-transform",
           sheet
-            ? "w-full max-h-[92dvh] rounded-t-2xl sm:rounded-2xl pb-[env(safe-area-inset-bottom,0px)] sm:pb-0"
+            ? `w-full rounded-t-2xl sm:rounded-2xl pb-[env(safe-area-inset-bottom,0px)] sm:pb-0 ${
+                full ? "h-full" : "max-h-full"
+              }`
             : "w-full h-full rounded-none bg-black/85 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:w-auto sm:h-auto sm:bg-transparent sm:p-0",
           visible
             ? "opacity-100 translate-y-0 sm:scale-100"
@@ -114,11 +164,16 @@ export function ModalShell({
           panelClassName,
         ].join(" ")}
       >
-        {sheet && (
-          <div className="sm:hidden shrink-0 flex justify-center pt-2 pb-1">
-            <div className="h-1 w-9 rounded-full bg-white/20" />
-          </div>
-        )}
+        <div
+          className="sm:hidden shrink-0 flex justify-center pt-2.5 pb-2.5 cursor-grab active:cursor-grabbing touch-none select-none"
+          onPointerDown={onHandleDown}
+          onPointerMove={onHandleMove}
+          onPointerUp={onHandleUp}
+          onPointerCancel={onHandleUp}
+          aria-label="Drag down to close"
+        >
+          <div className="h-1 w-9 rounded-full bg-white/20" />
+        </div>
         {children}
       </div>
     </div>,

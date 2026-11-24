@@ -1184,7 +1184,8 @@ export function NodesModal({
       open={open}
       onClose={handleMainClose}
       ariaLabel="Fleet & Remote Nodes"
-      panelClassName="sm:w-[min(1260px,96vw)] h-[92dvh] sm:h-[min(820px,88vh)] bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+      mobileSize="full"
+      panelClassName="sm:w-[min(1260px,96vw)] sm:h-[min(820px,88vh)] bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
     >
       {/* Header */}
       <div className="min-h-12 px-3 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] shrink-0">
