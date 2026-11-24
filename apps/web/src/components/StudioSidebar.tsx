@@ -598,9 +598,6 @@ export function StudioSidebar({
 
         <div className="flex-1 min-w-0">
           <div className="text-[13px] md:text-[13.5px] leading-snug flex items-center min-w-0">
-            {rt && (
-              <Loader2 className="w-3 h-3 mr-1 shrink-0 text-amber-300 animate-spin" />
-            )}
             <span className={`truncate ${rt ? "agy-shimmer-text max-w-full" : ""}`}>
               {s.title}
             </span>

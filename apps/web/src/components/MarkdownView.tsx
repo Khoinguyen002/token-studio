@@ -388,7 +388,7 @@ function renderTextBlocks(
           className={`my-1.5 pl-5 space-y-1 ${block.ordered ? "list-decimal" : "list-disc"} marker:text-zinc-500`}
         >
           {block.items.map((item, idx) => (
-            <li key={idx} className="leading-[1.54]">
+            <li key={idx} className="leading-[1.7]">
               {renderInline(
                 item,
                 fadePrefix && idx >= lastItemIdx - 1 ? `${fadePrefix}-li${idx}` : undefined,
@@ -404,7 +404,7 @@ function renderTextBlocks(
       return (
         <blockquote
           key={key}
-          className="my-1.5 pl-3 py-0.5 border-l-2 border-amber-200/35 text-zinc-200/95 bg-amber-200/[0.025] rounded-r-lg leading-[1.55]"
+          className="my-1.5 pl-3 py-0.5 border-l-2 border-amber-200/35 text-zinc-200/95 bg-amber-200/[0.025] rounded-r-lg leading-[1.7]"
         >
           {renderInline(block.text, fadePrefix, onOpenFile)}
         </blockquote>
@@ -412,7 +412,7 @@ function renderTextBlocks(
     }
 
     return (
-      <p key={key} className="my-1.5 whitespace-pre-wrap leading-[1.56]">
+      <p key={key} className="my-1.5 whitespace-pre-wrap leading-[1.75]">
         {renderInline(block.text, fadePrefix, onOpenFile)}
       </p>
     );
