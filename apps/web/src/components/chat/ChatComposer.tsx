@@ -812,7 +812,7 @@ export const ChatComposer = memo(function ChatComposer({
                         }
                       }}
                       title={`${item.name} (${formatBytes(item.size)})`}
-                      className="relative group w-8 h-8 shrink-0"
+                      className="relative group w-12 h-12 md:w-8 md:h-8 shrink-0"
                     >
                       <div className="w-full h-full rounded-lg overflow-hidden border border-white/15 group-hover:border-amber-400/50 transition-colors bg-agy-code">
                         <img
@@ -823,13 +823,13 @@ export const ChatComposer = memo(function ChatComposer({
                       </div>
                       <Button
                         variant="bare"
-                        size="icon-xs"
+                        size="auto"
                         onClick={(e) => {
                           e.stopPropagation();
                           onRemovePendingFile(item.id);
                         }}
                         aria-label={`Remove ${item.name}`}
-                        className="absolute -top-1.5 -right-1.5 bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                        className="absolute -top-1 -right-1 h-[18px] w-[18px] bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
                       >
                         <X className="w-2.5 h-2.5" strokeWidth={2.5} />
                       </Button>
@@ -880,7 +880,7 @@ export const ChatComposer = memo(function ChatComposer({
                         }
                       }}
                       title={`${ctx.name ?? "attachment"}${ctx.size ? ` (${formatBytes(ctx.size)})` : ""}`}
-                      className="relative group w-8 h-8 shrink-0"
+                      className="relative group w-12 h-12 md:w-8 md:h-8 shrink-0"
                     >
                       <div className="w-full h-full rounded-lg overflow-hidden border border-white/15 group-hover:border-amber-400/50 transition-colors bg-agy-code">
                         <img
@@ -891,13 +891,13 @@ export const ChatComposer = memo(function ChatComposer({
                       </div>
                       <Button
                         variant="bare"
-                        size="icon-xs"
+                        size="auto"
                         onClick={(e) => {
                           e.stopPropagation();
                           onRemoveContext(idx);
                         }}
                         aria-label={`Remove ${ctx.name ?? ctx.path}`}
-                        className="absolute -top-1.5 -right-1.5 bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                        className="absolute -top-1 -right-1 h-[18px] w-[18px] bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
                       >
                         <X className="w-2.5 h-2.5" strokeWidth={2.5} />
                       </Button>

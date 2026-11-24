@@ -830,7 +830,7 @@ export function StudioSidebar({
             </Button>
           </div>
         </div>
-        <div className="px-2.5 md:px-3 pb-2 md:pb-3">
+        <div className="px-2.5 md:px-3 pt-1.5 pb-2 md:pb-3">
           <Button
             variant="secondary"
             size="md"
