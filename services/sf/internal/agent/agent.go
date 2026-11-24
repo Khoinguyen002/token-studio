@@ -735,31 +735,43 @@ func (c *Client) handleOpenExecStream(ctx context.Context, sendFrame func(protoc
 		b, _ := json.Marshal(protocol.ExecExitPayload{Code: code, Error: errMsg})
 		_ = writeFrame(protocol.ExecFrameExit, b)
 	}
+	gracefulHalfClose := func() {
+		if cw, ok := remoteConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+			_ = remoteConn.SetReadDeadline(time.Now().Add(1 * time.Second))
+			_, _ = io.Copy(io.Discard, br)
+		}
+	}
 
 	_ = remoteConn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	firstType, firstPayload, fErr := protocol.ReadExecFrame(br)
 	_ = remoteConn.SetReadDeadline(time.Time{})
 	if fErr != nil {
 		sendExit(2, fmt.Sprintf("failed to read exec request: %v", fErr))
+		gracefulHalfClose()
 		return
 	}
 	if firstType != protocol.ExecFrameStart {
 		sendExit(2, fmt.Sprintf("expected start frame, got 0x%02x", firstType))
+		gracefulHalfClose()
 		return
 	}
 	var req protocol.ExecStartRequest
 	if err := json.Unmarshal(firstPayload, &req); err != nil {
 		sendExit(2, fmt.Sprintf("invalid exec request: %v", err))
+		gracefulHalfClose()
 		return
 	}
 	if strings.TrimSpace(req.Command) == "" {
 		sendExit(2, "empty command")
+		gracefulHalfClose()
 		return
 	}
 
 	dir, dirErr := resolveExecDirWithConfig(c.fsConfig(), req.Dir)
 	if dirErr != nil {
 		sendExit(126, dirErr.Error())
+		gracefulHalfClose()
 		return
 	}
 	cmd := buildExecCmd(req.Command)
@@ -771,20 +783,24 @@ func (c *Client) handleOpenExecStream(ctx context.Context, sendFrame func(protoc
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		sendExit(126, err.Error())
+		gracefulHalfClose()
 		return
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		sendExit(126, err.Error())
+		gracefulHalfClose()
 		return
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		sendExit(126, err.Error())
+		gracefulHalfClose()
 		return
 	}
 	if err := cmd.Start(); err != nil {
 		sendExit(126, err.Error())
+		gracefulHalfClose()
 		return
 	}
 
@@ -857,8 +873,14 @@ func (c *Client) handleOpenExecStream(ctx context.Context, sendFrame func(protoc
 		}
 	}
 	sendExit(exitCode, "")
-	_ = remoteConn.Close()
+	if cw, ok := remoteConn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+	// Wait for the client to receive ExecFrameExit and close cleanly (or hit the 2s deadline)
+	// before calling remoteConn.Close(), preventing TCP RST when ExecFrameEOF is in flight.
+	_ = remoteConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	<-stdinDone
+	_ = remoteConn.Close()
 }
 
 func (c *Client) handlePowerCmd(sendFrame func(protocol.ControlFrame) error, closeConn func(), frame protocol.ControlFrame) {

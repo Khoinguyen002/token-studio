@@ -634,7 +634,7 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     };
 
     const listedTools = await callMcp(editToken.bearerToken, "tools/list");
-    assert.equal(listedTools.result.tools.length, 10);
+    assert.equal(listedTools.result.tools.length, 11);
 
     // node_list & node_tree
     const listRes = await callTool(editToken.bearerToken, "node_list", { path: "apps" });
@@ -778,7 +778,7 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
       permissionMode: "plan",
     });
     const planTools = await callMcp(planToken.bearerToken, "tools/list");
-    assert.equal(planTools.result.tools.length, 5);
+    assert.equal(planTools.result.tools.length, 6);
     const planWrite = await callTool(planToken.bearerToken, "node_write", {
       path: "apps/blocked.txt",
       content: "nope",
@@ -1160,6 +1160,15 @@ test("TaskMcpServer & NodeMcpServer tools/list advertise exact node OS & shell",
     const winNodeTools = await fetchTools("/internal/node-mcp", winNode.bearerToken);
     const winExec = winNodeTools.find((t) => t.name === "node_exec");
     assert.match(winExec.description, /DESKTOP-WIN.*powershell\.exe/);
+    assert.match(winExec.description, /UTF-8/);
+    const winRead = winNodeTools.find((t) => t.name === "node_read");
+    const winGrep = winNodeTools.find((t) => t.name === "node_grep");
+    const winEdit = winNodeTools.find((t) => t.name === "node_edit");
+    const winReadImg = winNodeTools.find((t) => t.name === "node_read_image");
+    assert.match(winRead.description, /D:\/Projects/);
+    assert.match(winGrep.description, /D:\/Projects/);
+    assert.match(winEdit.description, /edits\[\]/);
+    assert.ok(winReadImg);
 
     const linuxTask = taskMcp.registerTurnToken({
       sessionId: "s-lin",
@@ -1348,4 +1357,130 @@ test("parsePorcelainStatusWithBranch parses branch headers, CRLF, renames, and s
   const detached = parsePorcelainStatusWithBranch("## HEAD (no branch)\n");
   assert.equal(detached.branch, "HEAD");
   assert.equal(detached.entries.length, 0);
+});
+
+
+test("NodeMcpServer node_read_image persists attachment, checks magic bytes, and respects vision flags", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ts-node-img-"));
+  const attachmentsRoot = path.join(tmp, "attachments");
+  const validPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const validJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+  const svgFake = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>", "utf8");
+
+  const files = new Map([
+    ["screens/shot.png", validPng],
+    ["screens/photo.bin", validJpg],
+    ["screens/evil.png", svgFake],
+  ]);
+
+  const fakeSf = {
+    async fsRequest(_nodeId, req) {
+      if (req.op === "read") {
+        const b = files.get(req.path);
+        if (!b) return { id: "1", ok: false, error: `ENOENT: ${req.path}` };
+        return { id: "1", ok: true, content_b64: b.toString("base64"), size: b.length, mtime_ms: 1 };
+      }
+      return { id: "1", ok: false, error: "unsupported" };
+    },
+  };
+
+  let mcpPort = 0;
+  const nodeMcp = new NodeMcpServer({
+    portProvider: () => mcpPort,
+    sf: fakeSf,
+    attachmentsDirResolver: (sessionId) => {
+      const dir = path.join(attachmentsRoot, sessionId);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      return dir;
+    },
+  });
+  const app = new Hono();
+  app.all("/internal/node-mcp", (c) => nodeMcp.handleRequest(c));
+  const srv = http.createServer(getRequestListener(app.fetch));
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  mcpPort = srv.address().port;
+
+  try {
+    const callTool = async (bearer, name, args) => {
+      const res = await fetch(`http://127.0.0.1:${mcpPort}/internal/node-mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      });
+      assert.equal(res.status, 200);
+      return (await res.json()).result;
+    };
+
+    const tokVision = nodeMcp.registerTurnToken({
+      sessionId: "sess-img",
+      turnId: "t1",
+      nodeId: "n1",
+      nodeName: "PC",
+      permissionMode: "acceptEdits",
+      modelSupportsVision: true,
+    });
+
+    // 1. Valid PNG returns text metadata + MCP image block and writes attachment
+    const pngRes = await callTool(tokVision.bearerToken, "node_read_image", {
+      path: "screens/shot.png",
+      caption: "Login [v2]\nScreen",
+    });
+    assert.equal(pngRes.isError, false);
+    assert.equal(pngRes.content.length, 2);
+    assert.equal(pngRes.content[0].type, "text");
+    assert.equal(pngRes.content[1].type, "image");
+    assert.equal(pngRes.content[1].mimeType, "image/png");
+    assert.equal(pngRes.content[1].data, validPng.toString("base64"));
+    const meta = JSON.parse(pngRes.content[0].text);
+    assert.equal(meta.mimeType, "image/png");
+    assert.equal(meta.visionIncluded, true);
+    assert.match(meta.url, /^\/api\/sessions\/sess-img\/attachments\/[0-9a-f]{8}-shot\.png$/);
+    assert.equal(meta.markdown, `![Login v2 Screen](${meta.url})`);
+    const storedFile = path.join(attachmentsRoot, "sess-img", meta.url.split("/").pop());
+    assert.equal(Buffer.compare(fs.readFileSync(storedFile), validPng), 0);
+
+    // 2. JPEG magic bytes with misleading .bin extension appends .jpg for safe MIME serving
+    const jpgRes = await callTool(tokVision.bearerToken, "node_read_image", {
+      path: "screens/photo.bin",
+      includeImage: false,
+    });
+    assert.equal(jpgRes.isError, false);
+    assert.equal(jpgRes.content.length, 1);
+    const jpgMeta = JSON.parse(jpgRes.content[0].text);
+    assert.equal(jpgMeta.mimeType, "image/jpeg");
+    assert.equal(jpgMeta.visionIncluded, false);
+    assert.match(jpgMeta.url, /\.jpg$/);
+
+    // 3. Rejects non-image / SVG disguised as PNG
+    const svgRes = await callTool(tokVision.bearerToken, "node_read_image", { path: "screens/evil.png" });
+    assert.equal(svgRes.isError, true);
+    assert.match(svgRes.content[0].text, /Unsupported or invalid image file/);
+
+    // 4. node_read on .png hints node_read_image
+    const readPngErr = await callTool(tokVision.bearerToken, "node_read", { path: "screens/shot.png" });
+    assert.equal(readPngErr.isError, true);
+    assert.match(readPngErr.content[0].text, /Use node_read_image/);
+
+    // 5. Non-vision model suppresses inline MCP image block even when includeImage not set
+    const tokNoVision = nodeMcp.registerTurnToken({
+      sessionId: "sess-img",
+      turnId: "t2",
+      nodeId: "n1",
+      nodeName: "PC",
+      permissionMode: "plan",
+      modelSupportsVision: false,
+    });
+    const noVisRes = await callTool(tokNoVision.bearerToken, "node_read_image", { path: "screens/shot.png" });
+    assert.equal(noVisRes.isError, false);
+    assert.equal(noVisRes.content.length, 1);
+    assert.equal(JSON.parse(noVisRes.content[0].text).visionIncluded, false);
+  } finally {
+    nodeMcp.disposeAll();
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

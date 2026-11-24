@@ -14,6 +14,7 @@ import { memo, useEffect, useRef, useState } from "react";
 import { useSmoothStream } from "../../hooks/useSmoothStream";
 import { cn } from "../../lib/cn";
 import { MarkdownView } from "../MarkdownView";
+import type { PreviewImageItem } from "./ImagePreviewModal";
 import {
   describeSingleToolRow,
   extractRelativeToolFile,
@@ -32,12 +33,14 @@ export const SmoothTextBlock = memo(function SmoothTextBlock({
   active,
   onStreamProgress,
   onOpenFileRef,
+  onPreviewImages,
 }: {
   blockKey: string;
   text: string;
   active: boolean;
   onStreamProgress?: () => void;
   onOpenFileRef?: (ref: string) => void;
+  onPreviewImages?: (images: PreviewImageItem[], index: number) => void;
 }) {
   const { text: smoothText, isStreamingVisual } = useSmoothStream(text, active, blockKey);
 
@@ -48,7 +51,14 @@ export const SmoothTextBlock = memo(function SmoothTextBlock({
   }, [smoothText.length, isStreamingVisual, onStreamProgress]);
 
   if (!smoothText) return null;
-  return <MarkdownView content={smoothText} streaming={isStreamingVisual} onOpenFile={onOpenFileRef} />;
+  return (
+    <MarkdownView
+      content={smoothText}
+      streaming={isStreamingVisual}
+      onOpenFile={onOpenFileRef}
+      onPreviewImages={onPreviewImages}
+    />
+  );
 });
 
 const ThinkingBlockView = memo(function ThinkingBlockView({

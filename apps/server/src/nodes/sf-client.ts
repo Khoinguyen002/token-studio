@@ -1053,8 +1053,36 @@ export class SfClient {
         );
       });
 
-      ws.on("close", () => {
-        finishReject(new SfHubError("Exec stream closed before command exited", 502), false);
+      ws.on("close", (code, reason) => {
+        if (!settled) {
+          try {
+            for (const frame of fb.drain(MAX_EXEC_FRAME_BYTES)) {
+              if (frame.type === EXEC_FRAME_STDOUT || frame.type === EXEC_FRAME_STDERR) {
+                appendChunk(frame.payload);
+              } else if (frame.type === EXEC_FRAME_EXIT) {
+                const parsed = JSON.parse(frame.payload.toString("utf8")) as {
+                  code?: number;
+                  error?: string;
+                };
+                finishResolve(typeof parsed.code === "number" ? parsed.code : -1, parsed.error);
+                return;
+              }
+            }
+          } catch {
+            // fall through to premature close rejection
+          }
+        }
+        const reasonStr = reason && reason.length > 0 ? reason.toString("utf8") : "";
+        const partial = Buffer.concat(chunks).toString("utf8").trim();
+        const detail = [
+          `wsCode=${code}`,
+          reasonStr ? `reason=${reasonStr}` : "",
+          totalBytes > 0 ? `capturedBytes=${totalBytes}` : "",
+          partial ? `tail=${JSON.stringify(partial.slice(-240))}` : "",
+        ]
+          .filter(Boolean)
+          .join(", ");
+        finishReject(new SfHubError(`Exec stream closed before command exited (${detail})`, 502), false);
       });
     });
   }

@@ -32,7 +32,11 @@ const RunBackgroundCommandArgsSchema = z.object({
   cwd: z.string().optional(),
   tty: z.boolean().optional(),
   isDaemon: z.boolean().optional(),
-  waitMsBeforeAsync: z.number().min(200).max(30000).optional(),
+  waitMsBeforeAsync: z
+    .number()
+    .finite()
+    .transform((v) => Math.min(15000, Math.max(500, Math.round(v))))
+    .optional(),
   wakeOnExit: z.boolean().optional(),
   wakeOnPattern: z.string().optional(),
 });
@@ -259,7 +263,7 @@ export class TaskMcpServer {
               "Request interactive stream mode (supported locally; on remote nodes commands run with piped stdin/stdout so manage_task send_input works)",
           },
           isDaemon: { type: "boolean", description: "Set true for long-running servers/watchers; disables normal exit wakeup (still wakes on crash)" },
-          waitMsBeforeAsync: { type: "integer", minimum: 500, maximum: 15000, description: "Wait window before moving to background (default 5000, or 1000 for daemons)" },
+          waitMsBeforeAsync: { type: "integer", minimum: 500, maximum: 15000, description: "Wait window in ms before moving to background (500..15000, default 5000, or 1000 for daemons; out-of-range values are clamped)" },
           wakeOnExit: { type: "boolean", description: "Override whether exiting triggers an automatic wakeup turn" },
           wakeOnPattern: { type: "string", description: "Regex matched against live output lines to wake the session early while still running" },
         },

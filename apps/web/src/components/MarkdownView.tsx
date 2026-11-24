@@ -1,11 +1,14 @@
 import { Check, Copy } from "lucide-react";
 import { memo, useState, type ReactNode } from "react";
+import { buildApiAssetUrl } from "../lib/api";
+import type { PreviewImageItem } from "./chat/ImagePreviewModal";
 import { Button } from "./ui/Button";
 
 interface MarkdownViewProps {
   content: string;
   streaming?: boolean;
   onOpenFile?: (ref: string) => void;
+  onPreviewImages?: (images: PreviewImageItem[], index: number) => void;
 }
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
@@ -81,13 +84,44 @@ function fileRefFromCode(raw: string): string | null {
   return null;
 }
 
+const INTERNAL_ATTACHMENT_IMG_RE =
+  /^\/api\/sessions\/[A-Za-z0-9_-]+\/attachments\/[A-Za-z0-9._%-]+$/;
+
+function isInternalAttachmentImageUrl(raw: string): boolean {
+  return !raw.includes("..") && INTERNAL_ATTACHMENT_IMG_RE.test(raw);
+}
+
+function extractMarkdownImages(content: string): PreviewImageItem[] {
+  const out: PreviewImageItem[] = [];
+  const seen = new Set<string>();
+  const stripped = content
+    .replace(/```[a-zA-Z0-9_-]*\n[\s\S]*?```/g, "")
+    .replace(/```[a-zA-Z0-9_-]*\n[\s\S]*$/g, "");
+  const re = /!\[([^\]]*)\]\(([^\s)]+)\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(stripped)) !== null) {
+    const rawUrl = m[2] ?? "";
+    if (!isInternalAttachmentImageUrl(rawUrl)) continue;
+    const src = buildApiAssetUrl(rawUrl);
+    if (seen.has(src)) continue;
+    seen.add(src);
+    out.push({
+      src,
+      name: (m[1] ?? "").trim() || rawUrl.split("/").pop() || "Image",
+    });
+  }
+  return out;
+}
+
 function renderInline(
   text: string,
   fadeKeyPrefix?: string,
   onOpenFile?: (ref: string) => void,
+  onOpenImage?: (url: string, alt: string) => void,
 ): ReactNode[] {
   const tokens: ReactNode[] = [];
-  const regex = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+  const regex =
+    /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|!\[([^\]]*)\]\(([^\s)]+)\)|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -137,6 +171,7 @@ function renderInline(
             raw.slice(2, -2),
             fadeKeyPrefix ? `${fadeKeyPrefix}-b${tokenIdx}` : undefined,
             onOpenFile,
+            onOpenImage,
           )}
         </strong>,
       );
@@ -147,19 +182,66 @@ function renderInline(
             raw.slice(1, -1),
             fadeKeyPrefix ? `${fadeKeyPrefix}-e${tokenIdx}` : undefined,
             onOpenFile,
+            onOpenImage,
           )}
         </em>,
       );
-    } else if (match[2] && match[3]) {
+    } else if (raw.startsWith("![")) {
+      const imgAlt = (match[2] ?? "").trim();
+      const imgUrl = match[3] ?? "";
+      if (isInternalAttachmentImageUrl(imgUrl)) {
+        const resolved = buildApiAssetUrl(imgUrl);
+        tokens.push(
+          onOpenImage ? (
+            <button
+              key={`img-${tokenIdx}`}
+              type="button"
+              onClick={() => onOpenImage(imgUrl, imgAlt)}
+              title="Phóng to ảnh"
+              className="my-1.5 inline-block max-w-full rounded-xl border border-white/[0.1] bg-agy-code/60 overflow-hidden align-middle transition hover:border-amber-200/45 cursor-zoom-in"
+            >
+              <img
+                src={resolved}
+                alt={imgAlt || "Image"}
+                loading="lazy"
+                className="block max-h-[320px] max-w-full w-auto h-auto object-contain"
+              />
+            </button>
+          ) : (
+            <img
+              key={`img-${tokenIdx}`}
+              src={resolved}
+              alt={imgAlt || "Image"}
+              loading="lazy"
+              className="my-1.5 inline-block max-h-[320px] max-w-full w-auto h-auto rounded-xl border border-white/[0.1] bg-agy-code/60 object-contain align-middle"
+            />
+          ),
+        );
+      } else if (/^https?:\/\//i.test(imgUrl)) {
+        tokens.push(
+          <a
+            key={`img-a-${tokenIdx}`}
+            href={imgUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={`text-amber-200/90 hover:text-amber-100 underline decoration-amber-200/35 underline-offset-2 transition-colors${fadeCls}`}
+          >
+            {imgAlt || imgUrl}
+          </a>,
+        );
+      } else {
+        tokens.push(raw);
+      }
+    } else if (match[4] && match[5]) {
       tokens.push(
         <a
           key={`a-${tokenIdx}`}
-          href={match[3]}
+          href={match[5]}
           target="_blank"
           rel="noopener noreferrer"
           className={`text-amber-200/90 hover:text-amber-100 underline decoration-amber-200/35 underline-offset-2 transition-colors${fadeCls}`}
         >
-          {match[2]}
+          {match[4]}
         </a>,
       );
     }
@@ -195,6 +277,7 @@ function isTableSeparator(line: string): boolean {
 
 type ParsedTextBlock =
   | { kind: "hr" }
+  | { kind: "image"; alt: string; url: string }
   | { kind: "table"; headers: string[]; rows: string[][] }
   | { kind: "heading"; level: number; text: string }
   | { kind: "list"; ordered: boolean; start?: number; items: string[] }
@@ -233,6 +316,14 @@ function parseTextBlocks(text: string): ParsedTextBlock[] {
       flushPara();
       flushList();
       blocks.push({ kind: "hr" });
+      continue;
+    }
+
+    const imgLineMatch = /^\s*!\[([^\]]*)\]\(([^\s)]+)\)\s*$/.exec(line);
+    if (imgLineMatch && isInternalAttachmentImageUrl(imgLineMatch[2]!)) {
+      flushPara();
+      flushList();
+      blocks.push({ kind: "image", alt: imgLineMatch[1]!.trim(), url: imgLineMatch[2]! });
       continue;
     }
 
@@ -314,6 +405,7 @@ function renderTextBlocks(
   blockKeyPrefix: string,
   fadeTail: boolean,
   onOpenFile?: (ref: string) => void,
+  onOpenImage?: (url: string, alt: string) => void,
 ): ReactNode[] {
   const blocks = parseTextBlocks(text);
   const fadeStartIdx = fadeTail ? Math.max(0, blocks.length - 2) : blocks.length;
@@ -324,6 +416,41 @@ function renderTextBlocks(
 
     if (block.kind === "hr") {
       return <hr key={key} className="my-3 border-white/[0.08]" />;
+    }
+
+    if (block.kind === "image") {
+      const resolvedSrc = buildApiAssetUrl(block.url);
+      const imageNode = (
+        <img
+          src={resolvedSrc}
+          alt={block.alt || "Image"}
+          loading="lazy"
+          className="block max-h-[420px] max-w-full w-auto h-auto object-contain"
+        />
+      );
+      return (
+        <figure key={key} className="my-2.5 max-w-full">
+          {onOpenImage ? (
+            <button
+              type="button"
+              onClick={() => onOpenImage(block.url, block.alt)}
+              title="Phóng to ảnh"
+              className="block max-w-full rounded-xl border border-white/[0.1] bg-agy-code/60 overflow-hidden transition hover:border-amber-200/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/50 cursor-zoom-in text-left"
+            >
+              {imageNode}
+            </button>
+          ) : (
+            <div className="inline-block max-w-full rounded-xl border border-white/[0.1] bg-agy-code/60 overflow-hidden">
+              {imageNode}
+            </div>
+          )}
+          {block.alt ? (
+            <figcaption className="mt-1 text-[11.5px] text-zinc-400">
+              {block.alt}
+            </figcaption>
+          ) : null}
+        </figure>
+      );
     }
 
     if (block.kind === "table") {
@@ -337,7 +464,7 @@ function renderTextBlocks(
               <tr className="border-b border-white/[0.08] bg-white/[0.03]">
                 {block.headers.map((h, idx) => (
                   <th key={idx} className="px-2.5 py-1.5 font-semibold text-zinc-200 whitespace-nowrap">
-                    {renderInline(h, undefined, onOpenFile)}
+                    {renderInline(h, undefined, onOpenFile, onOpenImage)}
                   </th>
                 ))}
               </tr>
@@ -353,6 +480,7 @@ function renderTextBlocks(
                           ? `${fadePrefix}-r${rIdx}c${cIdx}`
                           : undefined,
                         onOpenFile,
+                        onOpenImage,
                       )}
                     </td>
                   ))}
@@ -373,7 +501,7 @@ function renderTextBlocks(
             : "text-[13.5px] md:text-[14px] font-semibold text-zinc-200 mt-2 mb-1";
       return (
         <div key={key} className={cls}>
-          {renderInline(block.text, fadePrefix, onOpenFile)}
+          {renderInline(block.text, fadePrefix, onOpenFile, onOpenImage)}
         </div>
       );
     }
@@ -393,6 +521,7 @@ function renderTextBlocks(
                 item,
                 fadePrefix && idx >= lastItemIdx - 1 ? `${fadePrefix}-li${idx}` : undefined,
                 onOpenFile,
+                onOpenImage,
               )}
             </li>
           ))}
@@ -406,14 +535,14 @@ function renderTextBlocks(
           key={key}
           className="my-1.5 pl-3 py-0.5 border-l-2 border-amber-200/35 text-zinc-200/95 bg-amber-200/[0.025] rounded-r-lg leading-[1.7]"
         >
-          {renderInline(block.text, fadePrefix, onOpenFile)}
+          {renderInline(block.text, fadePrefix, onOpenFile, onOpenImage)}
         </blockquote>
       );
     }
 
     return (
       <p key={key} className="my-1.5 whitespace-pre-wrap leading-[1.75]">
-        {renderInline(block.text, fadePrefix, onOpenFile)}
+        {renderInline(block.text, fadePrefix, onOpenFile, onOpenImage)}
       </p>
     );
   });
@@ -423,8 +552,22 @@ export const MarkdownView = memo(function MarkdownView({
   content,
   streaming = false,
   onOpenFile,
+  onPreviewImages,
 }: MarkdownViewProps) {
   if (!content) return null;
+
+  const gallery = onPreviewImages ? extractMarkdownImages(content) : [];
+  const handleOpenImage = onPreviewImages
+    ? (url: string, alt: string) => {
+        const resolved = buildApiAssetUrl(url);
+        const idx = gallery.findIndex((item) => item.src === resolved);
+        if (idx >= 0) {
+          onPreviewImages(gallery, idx);
+        } else {
+          onPreviewImages([{ src: resolved, name: alt || url.split("/").pop() || "Image" }], 0);
+        }
+      }
+    : undefined;
 
   const segments: ReactNode[] = [];
   const fenceRegex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
@@ -435,7 +578,7 @@ export const MarkdownView = memo(function MarkdownView({
   while ((match = fenceRegex.exec(content)) !== null) {
     if (match.index > lastIndex) {
       segments.push(
-        ...renderTextBlocks(content.slice(lastIndex, match.index), `seg-${segIdx++}`, false, onOpenFile),
+        ...renderTextBlocks(content.slice(lastIndex, match.index), `seg-${segIdx++}`, false, onOpenFile, handleOpenImage),
       );
     }
     segments.push(
@@ -450,7 +593,7 @@ export const MarkdownView = memo(function MarkdownView({
     const unclosedFence = /^([\s\S]*?)```([a-zA-Z0-9_-]*)\n([\s\S]*)$/.exec(tail);
     if (unclosedFence) {
       if (unclosedFence[1]) {
-        segments.push(...renderTextBlocks(unclosedFence[1], `seg-${segIdx++}`, false, onOpenFile));
+        segments.push(...renderTextBlocks(unclosedFence[1], `seg-${segIdx++}`, false, onOpenFile, handleOpenImage));
       }
       segments.push(
         <CodeBlock
@@ -460,7 +603,7 @@ export const MarkdownView = memo(function MarkdownView({
         />,
       );
     } else {
-      segments.push(...renderTextBlocks(tail, `seg-${segIdx++}`, streaming, onOpenFile));
+      segments.push(...renderTextBlocks(tail, `seg-${segIdx++}`, streaming, onOpenFile, handleOpenImage));
     }
   }
 

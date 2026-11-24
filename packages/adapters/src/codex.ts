@@ -58,6 +58,22 @@ interface CodexEventPayload {
   };
 }
 
+function sanitizeMcpResultForLog(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const obj = value as Record<string, unknown>;
+  if (!Array.isArray(obj.content)) return value;
+  const nextContent = obj.content.map((block) => {
+    if (!block || typeof block !== "object") return block;
+    const rec = block as Record<string, unknown>;
+    if (rec.type === "image" && typeof rec.data === "string") {
+      const approxBytes = Math.floor((rec.data.length * 3) / 4);
+      return { ...rec, data: `[image omitted: ${approxBytes} bytes]` };
+    }
+    return block;
+  });
+  return { ...obj, content: nextContent };
+}
+
 function getIsolatedCodexHome(): string {
   const cfgBase =
     process.env.STUDIO_CONFIG_DIR?.trim() || path.join(os.homedir(), ".config", "token-studio");
@@ -601,13 +617,14 @@ export class CodexAdapter implements AgentEngine {
         }
 
         if (item.type === "mcp_tool_call") {
+          const sanitized = sanitizeMcpResultForLog(item.result ?? item.error ?? "");
           emit({
             type: "tool_result",
             sessionId: input.sessionId,
             turnId: input.turnId,
             toolCallId: callId,
             toolName: item.server ? `${item.server}:${item.tool ?? "tool"}` : (item.tool ?? "mcp"),
-            output: JSON.stringify(item.result ?? item.error ?? "", null, 2).slice(0, 12000),
+            output: JSON.stringify(sanitized, null, 2).slice(0, 12000),
             isError: Boolean(item.error) || item.status === "failed",
           });
           return;

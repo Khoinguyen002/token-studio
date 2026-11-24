@@ -33,6 +33,13 @@ func (bc *bufferedConn) Read(p []byte) (int, error) {
 	return bc.r.Read(p)
 }
 
+func (bc *bufferedConn) CloseWrite() error {
+	if cw, ok := bc.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return bc.Conn.Close()
+}
+
 func wrapHijackedConn(conn net.Conn, rw *bufio.ReadWriter) net.Conn {
 	if rw == nil || rw.Reader.Buffered() == 0 {
 		return conn
@@ -1968,6 +1975,9 @@ func spliceConns(a, b net.Conn) {
 		_, _ = io.Copy(dst, src)
 		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
+			if _, isWS := dst.(*ws.Conn); isWS {
+				_ = dst.SetReadDeadline(time.Now().Add(2 * time.Second))
+			}
 		} else {
 			_ = dst.Close()
 		}

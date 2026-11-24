@@ -3033,3 +3033,105 @@ func TestDownloadEndpointsAuthAndAssets(t *testing.T) {
 		t.Fatalf("expected releases_available=true, got %+v", info1)
 	}
 }
+
+func TestExecStreamNoPrematureEOF(t *testing.T) {
+	const adminTok = "exec-stress-admin-tok"
+	srv, err := NewServer(adminTok, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewServer err: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer func() {
+		_ = srv.Close()
+		ts.Close()
+	}()
+
+	jt, _ := srv.joinTokens.Create(5 * time.Minute)
+	body, _ := json.Marshal(map[string]string{"join_token": jt, "node_id": "exec-stress-node"})
+	resp, err := http.Post(ts.URL+"/api/v1/join/exchange", "application/json", bytes.NewReader(body))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("exchange failed: err=%v resp=%v", err, resp)
+	}
+	var exOut struct {
+		NodeToken string `json:"node_token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&exOut)
+	_ = resp.Body.Close()
+
+	notVPS := false
+	ag, err := agent.NewClient(agent.Options{
+		HubURL:       ts.URL,
+		Token:        exOut.NodeToken,
+		NodeID:       "exec-stress-node",
+		Name:         "Exec Stress",
+		IsVPS:        &notVPS,
+		Power:        power.NewManager(&fakePowerExec{}),
+		PingInterval: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewClient err: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	agDone := make(chan error, 1)
+	go func() { agDone <- ag.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-agDone:
+		case <-time.After(3 * time.Second):
+		}
+		waitForNodeOnline(t, srv, "exec-stress-node", false, 3*time.Second)
+	}()
+	waitForNodeOnline(t, srv, "exec-stress-node", true, 3*time.Second)
+
+	execCtx, execCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer execCancel()
+
+	for i := 0; i < 40; i++ {
+		var stdout, stderr bytes.Buffer
+		var cmdStr string
+		var stdinReader io.Reader
+		wantCode := 0
+		switch i % 4 {
+		case 0:
+			cmdStr = fmt.Sprintf("printf 'FAST_%d\\n'", i)
+		case 1:
+			// Simulate Go CLI passing os.Stdin (causes concurrent goroutine sending ExecFrameEOF in flight)
+			cmdStr = fmt.Sprintf("printf 'STDIN_%d:'; cat", i)
+			stdinReader = strings.NewReader("payload")
+		case 2:
+			cmdStr = fmt.Sprintf("head -c 65536 /dev/zero | tr '\\0' 'X'; echo '_TAIL_%d'", i)
+		case 3:
+			wantCode = 3
+			cmdStr = fmt.Sprintf("printf 'ERR_%d\\n' >&2; exit 3", i)
+		}
+
+		code, rErr := agent.RunRemoteExec(execCtx, ts.URL, adminTok, "exec-stress-node", protocol.ExecStartRequest{
+			Command: cmdStr,
+		}, stdinReader, &stdout, &stderr)
+		if rErr != nil {
+			t.Fatalf("iteration %d RunRemoteExec err=%v code=%d stdout=%q stderr=%q", i, rErr, code, stdout.String(), stderr.String())
+		}
+		if code != wantCode {
+			t.Fatalf("iteration %d expected exit code %d, got %d (stdout=%q stderr=%q)", i, wantCode, code, stdout.String(), stderr.String())
+		}
+		switch i % 4 {
+		case 0:
+			if stdout.String() != fmt.Sprintf("FAST_%d\n", i) {
+				t.Fatalf("iteration %d unexpected stdout: %q", i, stdout.String())
+			}
+		case 1:
+			if stdout.String() != fmt.Sprintf("STDIN_%d:payload", i) {
+				t.Fatalf("iteration %d unexpected stdin stdout: %q", i, stdout.String())
+			}
+		case 2:
+			if !strings.HasSuffix(stdout.String(), fmt.Sprintf("_TAIL_%d\n", i)) || len(stdout.String()) < 65536 {
+				t.Fatalf("iteration %d truncated output len=%d", i, len(stdout.String()))
+			}
+		case 3:
+			if stderr.String() != fmt.Sprintf("ERR_%d\n", i) {
+				t.Fatalf("iteration %d unexpected stderr: %q", i, stderr.String())
+			}
+		}
+	}
+}

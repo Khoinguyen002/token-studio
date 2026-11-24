@@ -324,6 +324,7 @@ export const TurnItem = memo(function TurnItem({
                 active={isLive && isLastSegment}
                 onStreamProgress={onStreamProgress}
                 onOpenFileRef={onOpenFileRef}
+                onPreviewImages={onPreviewImages}
               />
             );
           }

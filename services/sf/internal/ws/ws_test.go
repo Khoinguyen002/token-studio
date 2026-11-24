@@ -327,3 +327,68 @@ func TestUpgradeServerCheckOrigin(t *testing.T) {
 		t.Fatalf("unexpected msg: op=%d payload=%q err=%v", op, payload, rErr)
 	}
 }
+
+func TestConnCloseWriteAllowsDrain(t *testing.T) {
+	clientFrameRead := make(chan []byte, 1)
+	srvDone := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := UpgradeServer(w, r)
+		if err != nil {
+			srvDone <- err
+			return
+		}
+		defer conn.Close()
+
+		if err := conn.WriteBinary([]byte("final-exit-frame")); err != nil {
+			srvDone <- err
+			return
+		}
+		if err := conn.CloseWrite(); err != nil {
+			srvDone <- err
+			return
+		}
+		// Peer frame sent before consuming our Close frame must still be readable cleanly.
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, msg, rErr := conn.ReadMessage()
+		if rErr != nil {
+			srvDone <- rErr
+			return
+		}
+		clientFrameRead <- msg
+		_, _, eofErr := conn.ReadMessage()
+		srvDone <- eofErr
+	}))
+	defer srv.Close()
+
+	client, err := DialClient(context.Background(), srv.URL, "/", "tok", nil)
+	if err != nil {
+		t.Fatalf("DialClient: %v", err)
+	}
+	defer client.Close()
+
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	op, payload, rErr := client.ReadMessage()
+	if rErr != nil || op != 0x2 || string(payload) != "final-exit-frame" {
+		t.Fatalf("expected final-exit-frame, got op=%d payload=%q err=%v", op, payload, rErr)
+	}
+	// Client writes an in-flight frame before consuming the server Close control frame.
+	if err := client.WriteBinary([]byte("late-eof-frame")); err != nil {
+		t.Fatalf("WriteBinary after peer CloseWrite: %v", err)
+	}
+	if _, _, eofErr := client.ReadMessage(); !errors.Is(eofErr, io.EOF) {
+		t.Fatalf("expected clean io.EOF after CloseWrite, got %v", eofErr)
+	}
+	_ = client.Close()
+
+	select {
+	case msg := <-clientFrameRead:
+		if string(msg) != "late-eof-frame" {
+			t.Fatalf("expected late-eof-frame, got %q", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for server to read client frame after CloseWrite")
+	}
+	if err := <-srvDone; !errors.Is(err, io.EOF) {
+		t.Fatalf("expected server ReadMessage to finish with io.EOF, got %v", err)
+	}
+}

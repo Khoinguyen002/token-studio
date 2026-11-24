@@ -1,5 +1,8 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type { NodeMcpConfig, PermissionMode, RemoteDirEntry } from "@studio/protocol";
+import { ensureAttachmentsDir } from "../workspace/security.js";
 import type { Context } from "hono";
 import { z } from "zod";
 import {
@@ -27,6 +30,7 @@ interface NodeMcpTurnContext {
   nodePlatform?: string | null;
   projectPath: string;
   permissionMode: PermissionMode;
+  modelSupportsVision?: boolean;
   abortSignal?: AbortSignal;
   graceTimer?: NodeJS.Timeout;
 }
@@ -59,6 +63,37 @@ const ReadArgs = z.object({
   startLine: z.number().int().min(1).optional(),
   endLine: z.number().int().min(1).optional(),
 });
+const ReadImageArgs = z.object({
+  path: z.string().min(1).max(4096),
+  caption: z.string().max(300).optional(),
+  includeImage: z.boolean().optional(),
+});
+
+const IMAGE_ATTACHMENT_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+
+function detectImageFormat(buf: Buffer): { mimeType: string; ext: string } | null {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return { mimeType: "image/png", ext: ".png" };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mimeType: "image/jpeg", ext: ".jpg" };
+  }
+  if (buf.length >= 6) {
+    const hdr6 = buf.subarray(0, 6).toString("ascii");
+    if (hdr6 === "GIF87a" || hdr6 === "GIF89a") {
+      return { mimeType: "image/gif", ext: ".gif" };
+    }
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP") {
+    return { mimeType: "image/webp", ext: ".webp" };
+  }
+  return null;
+}
+
+function sameImageExt(curExt: string, canonicalExt: string): boolean {
+  if (curExt === canonicalExt) return true;
+  return canonicalExt === ".jpg" && curExt === ".jpeg";
+}
 const EditOpSchema = z.object({
   oldString: z.string().min(1).max(1024 * 1024),
   newString: z.string().max(1024 * 1024),
@@ -312,11 +347,17 @@ function mcpToolErr(message: string) {
 export class NodeMcpServer {
   private readonly portProvider: () => number;
   private readonly sf: SfClient;
+  private readonly attachmentsDirResolver: (sessionId: string) => string;
   private readonly tokens = new Map<string, NodeMcpTurnContext>();
 
-  constructor(opts: { portProvider: () => number; sf: SfClient }) {
+  constructor(opts: {
+    portProvider: () => number;
+    sf: SfClient;
+    attachmentsDirResolver?: (sessionId: string) => string;
+  }) {
     this.portProvider = opts.portProvider;
     this.sf = opts.sf;
+    this.attachmentsDirResolver = opts.attachmentsDirResolver ?? ensureAttachmentsDir;
   }
 
   registerTurnToken(params: {
@@ -327,6 +368,7 @@ export class NodeMcpServer {
     nodePlatform?: string | null;
     projectPath?: string;
     permissionMode: PermissionMode;
+    modelSupportsVision?: boolean;
     abortSignal?: AbortSignal;
   }): NodeMcpConfig {
     const projectPath = params.projectPath ?? "";
@@ -390,7 +432,11 @@ export class NodeMcpServer {
         : `Shell command text for ${targetLabel}`;
     const winDriveHint =
       isWindows && !ctx.projectPath
-        ? ' On Windows nodes without a project scope, "" lists mounted drives (C:, D:, ...) and drive-rooted paths like "D:/Projects" are supported.'
+        ? ' On Windows nodes without a project scope, "" lists mounted drives (C:, D:, ...) and drive-rooted paths like "D:/Projects" or "A:/Work" are supported across all node_* tools.'
+        : "";
+    const winPathHint =
+      isWindows && !ctx.projectPath
+        ? ' (or Windows drive path like "D:/Projects/file.ts")'
         : "";
     const tools: Array<Record<string, unknown>> = [
       {
@@ -414,12 +460,12 @@ export class NodeMcpServer {
       {
         name: "node_tree",
         description:
-          "List recursive directory tree (depth <=4, skips node_modules/.git/dist) on the remote node in one call.",
+          `List recursive directory tree (depth <=4, skips node_modules/.git/dist) on the remote node in one call.${winDriveHint}`,
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
           properties: {
-            path: { type: "string", description: "Relative directory path (default scope root)" },
+            path: { type: "string", description: `Relative directory path${winPathHint} (default scope root)` },
             maxEntries: {
               type: "integer",
               description: "Max entries to return (1..2000, default 500)",
@@ -430,13 +476,13 @@ export class NodeMcpServer {
       {
         name: "node_glob",
         description:
-          'Find files matching a glob pattern (e.g. "**/*.ts", "*.json") on the remote node.',
+          `Find files matching a glob pattern (e.g. "**/*.ts", "*.json") on the remote node.${winDriveHint}`,
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
           properties: {
             pattern: { type: "string", description: "Glob pattern to match file paths" },
-            path: { type: "string", description: "Relative search directory (default scope root)" },
+            path: { type: "string", description: `Relative search directory${winPathHint} (default scope root)` },
             maxResults: {
               type: "integer",
               description: "Max matches to return (1..500, default 200)",
@@ -448,7 +494,7 @@ export class NodeMcpServer {
       {
         name: "node_grep",
         description:
-          "Search text/code inside files on the remote node (skips node_modules/.git/binary files). Returns matching file, line number, and snippet.",
+          `Search text/code inside files on the remote node (skips node_modules/.git/binary files). Returns matching file, line number, and snippet. Prefer parallel node_grep calls for independent queries.${winDriveHint}`,
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
@@ -459,7 +505,7 @@ export class NodeMcpServer {
             },
             path: {
               type: "string",
-              description: "Relative directory or file path (default scope root)",
+              description: `Relative directory or file path${winPathHint} (default scope root)`,
             },
             glob: { type: "string", description: 'Optional file glob filter (e.g. "*.ts")' },
             caseSensitive: { type: "boolean", description: "Case-sensitive search (default false)" },
@@ -475,14 +521,32 @@ export class NodeMcpServer {
       {
         name: "node_read",
         description:
-          "Read a UTF-8 text file (<=4MB) on the remote node; rejects binary files. Supports optional 1-based startLine/endLine slicing and returns sha256 hash for node_edit.",
+          `Read a UTF-8 text file (<=4MB) on the remote node; rejects binary files (use node_read_image for images). Supports optional 1-based startLine/endLine slicing and returns sha256 hash for node_edit. Batch independent file reads in parallel.${winDriveHint}`,
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
           properties: {
-            path: { type: "string", description: "Relative file path" },
+            path: { type: "string", description: `Relative file path${winPathHint}` },
             startLine: { type: "integer", description: "Optional 1-based inclusive start line" },
             endLine: { type: "integer", description: "Optional 1-based inclusive end line" },
+          },
+          required: ["path"],
+        },
+      },
+      {
+        name: "node_read_image",
+        description:
+          `Read an image file (<=4MB; PNG, JPEG, WebP, GIF) from the remote node, persist a session attachment URL, and optionally pass it as visual context. Embed the returned \`markdown\` string (\`![caption](/api/sessions/...)\`) in your reply to display the image inline in chat.${winDriveHint}`,
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+        inputSchema: {
+          type: "object",
+          properties: {
+            path: { type: "string", description: `Relative image file path${winPathHint}` },
+            caption: { type: "string", description: "Optional short alt/caption text for inline display" },
+            includeImage: {
+              type: "boolean",
+              description: "Include raw image block in tool response for vision models (default true when supported; set false when only returning the image URL to the user)",
+            },
           },
           required: ["path"],
         },
@@ -493,12 +557,12 @@ export class NodeMcpServer {
       {
         name: "node_edit",
         description:
-          "Targeted search-and-replace edit in a text file on the remote node. Supports single edit (oldString/newString) or atomic batch edits[] (up to 50); pass expectedHash from node_read to avoid overwriting concurrent changes.",
+          `Targeted search-and-replace edit in a text file on the remote node. ALWAYS batch multiple changes to the same file into \`edits[]\` (atomic, up to 50 ops in one call) instead of calling node_edit repeatedly on the same file. Pass expectedHash from node_read to avoid overwriting concurrent changes.${winDriveHint}`,
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
           properties: {
-            path: { type: "string", description: "Relative file path" },
+            path: { type: "string", description: `Relative file path${winPathHint}` },
             oldString: { type: "string", description: "Exact text to find and replace (omit if using edits[])" },
             newString: { type: "string", description: "Replacement text (omit if using edits[])" },
             replaceAll: {
@@ -515,7 +579,7 @@ export class NodeMcpServer {
             },
             edits: {
               type: "array",
-              description: "Atomic list of sequential { oldString, newString, replaceAll?, startLine?, endLine? } operations",
+              description: "Atomic list of sequential { oldString, newString, replaceAll?, startLine?, endLine? } operations — preferred whenever making 2+ edits in one file",
               items: {
                 type: "object",
                 properties: {
@@ -539,12 +603,12 @@ export class NodeMcpServer {
       {
         name: "node_write",
         description:
-          "Write/overwrite a full text file on the remote node (creates parent dirs). Prefer node_edit for small edits; use node_write for new files or full rewrites.",
+          `Write/overwrite a full text file on the remote node (creates parent dirs). Prefer node_edit (with edits[]) for existing files; use node_write for new files or full rewrites.${winDriveHint}`,
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
           properties: {
-            path: { type: "string", description: "Relative file path" },
+            path: { type: "string", description: `Relative file path${winPathHint}` },
             content: { type: "string", description: "Full new file content (UTF-8)" },
           },
           required: ["path", "content"],
@@ -552,29 +616,29 @@ export class NodeMcpServer {
       },
       {
         name: "node_mkdir",
-        description: "Create a directory (recursive) on the remote node.",
+        description: `Create a directory (recursive) on the remote node.${winDriveHint}`,
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
-          properties: { path: { type: "string" } },
+          properties: { path: { type: "string", description: `Directory path${winPathHint}` } },
           required: ["path"],
         },
       },
       {
         name: "node_delete",
         description:
-          "Delete a file or directory (recursive) on the remote node. Destructive — confirm intent with the user first.",
+          `Delete a file or directory (recursive) on the remote node. Destructive — confirm intent with the user first.${winDriveHint}`,
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
-          properties: { path: { type: "string" } },
+          properties: { path: { type: "string", description: `Target path${winPathHint}` } },
           required: ["path"],
         },
       },
       {
         name: "node_exec",
         description:
-          `Run a shell command ON REMOTE NODE ${targetLabel} via ${execShellDesc}. Returns combined output + exit code. Use for quick shell work (<5s) on the node (use studio_tasks:run_background_command for longer jobs). Output capped at 1MB; server timeout 120s.`,
+          `Run a shell command ON REMOTE NODE ${targetLabel} via ${execShellDesc}. Prefer node_read/node_grep/node_glob/node_list/node_tree over shell commands for file inspection.${isWindows ? " UTF-8 output encoding is already enabled automatically — do not prepend [Console]::OutputEncoding boilerplate." : ""} Use for quick shell work (<5s) on the node (use studio_tasks:run_background_command for longer jobs). Output capped at 1MB; server timeout 120s.`,
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
@@ -582,7 +646,7 @@ export class NodeMcpServer {
             command: { type: "string", description: execCmdDesc },
             cwd: {
               type: "string",
-              description: "Relative working directory inside scope (default scope root)",
+              description: `Relative working directory inside scope${winPathHint} (default scope root)`,
             },
           },
           required: ["command"],
@@ -744,8 +808,12 @@ export class NodeMcpServer {
         if ("isError" in r) return r;
         const buf = Buffer.from(r.content_b64 ?? "", "base64");
         if (isLikelyBinaryBuffer(buf)) {
+          const ext = path.extname(scoped.displayPath).toLowerCase();
+          const imgHint = IMAGE_ATTACHMENT_EXTS.has(ext)
+            ? ". Use node_read_image to inspect or display image files."
+            : "";
           return mcpToolErr(
-            `Refusing to read binary file: ${scoped.displayPath} (${buf.length} bytes)`,
+            `Refusing to read binary file: ${scoped.displayPath} (${buf.length} bytes)${imgHint}`,
           );
         }
         const hash = sha256(buf);
@@ -775,6 +843,81 @@ export class NodeMcpServer {
           totalLines,
           content: fullText,
         });
+      }
+      case "node_read_image": {
+        const parsed = ReadImageArgs.safeParse(a);
+        if (!parsed.success) return mcpToolErr("Invalid args: path required");
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
+        if (!scoped.ok) return mcpToolErr(scoped.error);
+        const r = await this.runFs(ctx, { op: "read", path: scoped.nodePath }, reqSignal);
+        if ("isError" in r) {
+          const first = r.content?.[0];
+          const errText = first && "text" in first ? first.text : "";
+          if (errText.includes("exceeds") && errText.includes("limit")) {
+            return mcpToolErr(
+              `${errText}. Compress/resize the image under 4MB on the node first before calling node_read_image.`,
+            );
+          }
+          return r;
+        }
+        const buf = Buffer.from(r.content_b64 ?? "", "base64");
+        if (buf.length === 0) {
+          return mcpToolErr(`Empty image file: ${scoped.displayPath}`);
+        }
+        const fmt = detectImageFormat(buf);
+        if (!fmt) {
+          return mcpToolErr(
+            `Unsupported or invalid image file: ${scoped.displayPath} (supported formats: PNG, JPEG, WebP, GIF)`,
+          );
+        }
+        const dir = this.attachmentsDirResolver(ctx.sessionId);
+        const rawBase = path.basename(scoped.displayPath) || `image${fmt.ext}`;
+        const cleanedBase = rawBase.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 70) || "image";
+        const curExt = path.extname(cleanedBase).toLowerCase();
+        const safeBase = sameImageExt(curExt, fmt.ext)
+          ? cleanedBase
+          : `${cleanedBase}${fmt.ext}`;
+        const storedName = `${crypto.randomBytes(4).toString("hex")}-${safeBase}`;
+        const diskPath = path.join(dir, storedName);
+        fs.writeFileSync(diskPath, buf, { mode: 0o600 });
+
+        const url = `/api/sessions/${encodeURIComponent(ctx.sessionId)}/attachments/${encodeURIComponent(storedName)}`;
+        const rawCaption = (parsed.data.caption ?? rawBase)
+          .replace(/[\r\n\[\]]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 200);
+        const caption = rawCaption || rawBase;
+        const markdown = `![${caption}](${url})`;
+        const visionIncluded =
+          (parsed.data.includeImage ?? true) && ctx.modelSupportsVision !== false;
+
+        const content: Array<Record<string, unknown>> = [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                path: scoped.displayPath,
+                mimeType: fmt.mimeType,
+                size: buf.byteLength,
+                url,
+                markdown,
+                visionIncluded,
+                note: "Embed the exact `markdown` string in your reply to display this image inline to the user.",
+              },
+              null,
+              2,
+            ),
+          },
+        ];
+        if (visionIncluded) {
+          content.push({
+            type: "image",
+            data: buf.toString("base64"),
+            mimeType: fmt.mimeType,
+          });
+        }
+        return { content, isError: false };
       }
       case "node_edit": {
         if (ctx.permissionMode === "plan") return mcpToolErr("plan mode: edits are disabled");

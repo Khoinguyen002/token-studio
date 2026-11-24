@@ -63,7 +63,7 @@ interface EphemeralTokenEntry {
   graceTimer?: NodeJS.Timeout;
 }
 
-interface SseAccumulator {
+export interface SseAccumulator {
   actualModel?: string;
   stopReason?: string;
   receivedTerminalEvent: boolean;
@@ -82,7 +82,7 @@ interface SseAccumulator {
   maxChunkGapMs: number;
 }
 
-function createAccumulator(): SseAccumulator {
+export function createAccumulator(): SseAccumulator {
   return {
     receivedTerminalEvent: false,
     usage: {},
@@ -107,7 +107,7 @@ function extractWebSearchHint(action: unknown): string | undefined {
   return undefined;
 }
 
-function finalizeToolCalls(acc: SseAccumulator): LlmCapturedToolCall[] {
+export function finalizeToolCalls(acc: SseAccumulator): LlmCapturedToolCall[] {
   const out: LlmCapturedToolCall[] = [];
   for (const tc of acc.toolCalls.values()) {
     let args: unknown = tc.objArgs;
@@ -127,7 +127,7 @@ function finalizeToolCalls(acc: SseAccumulator): LlmCapturedToolCall[] {
   return out;
 }
 
-function parseSseDataEvent(
+export function parseSseDataEvent(
   provider: LlmProvider,
   payload: Record<string, unknown>,
   acc: SseAccumulator,
@@ -219,7 +219,17 @@ function parseSseDataEvent(
       typeof payload.item === "object"
     ) {
       const item = payload.item as Record<string, unknown>;
-      if (item.type === "web_search_call") {
+      if (item.type === "function_call" || item.type === "custom_tool_call") {
+        // Key consistently by item.id (which matches payload.item_id in delta events).
+        const mapKey = String(item.id ?? item.call_id ?? payload.output_index ?? acc.toolCalls.size);
+        const callId = typeof item.call_id === "string" ? item.call_id : mapKey;
+        const existing = acc.toolCalls.get(mapKey);
+        acc.toolCalls.set(mapKey, {
+          id: callId,
+          name: String(item.name ?? existing?.name ?? "function"),
+          rawArgs: existing?.rawArgs ?? "",
+        });
+      } else if (item.type === "web_search_call") {
         const wsId = `${reqPrefix}:ws:${String(item.id ?? payload.output_index ?? acc.toolCalls.size)}`;
         if (!acc.startedWebSearchIds.has(wsId)) {
           acc.startedWebSearchIds.add(wsId);
@@ -258,19 +268,34 @@ function parseSseDataEvent(
         const itemId = `${reqPrefix}:text:${String(payload.item_id ?? payload.output_index ?? 0)}`;
         onLiveEvent({ type: "text_delta", itemId, delta: payload.delta });
       }
-    } else if (evType === "response.function_call_arguments.delta" && typeof payload.delta === "string") {
-      const itemId = String(payload.item_id ?? "fn-0");
-      const tc = acc.toolCalls.get(itemId) ?? { id: itemId, name: "function", rawArgs: "" };
+    } else if (
+      (evType === "response.function_call_arguments.delta" ||
+        evType === "response.custom_tool_call_input.delta") &&
+      typeof payload.delta === "string"
+    ) {
+      const mapKey = String(payload.item_id ?? payload.output_index ?? "fn-0");
+      const tc = acc.toolCalls.get(mapKey) ?? { id: mapKey, name: "function", rawArgs: "" };
       tc.rawArgs += payload.delta;
-      acc.toolCalls.set(itemId, tc);
+      acc.toolCalls.set(mapKey, tc);
     } else if (evType === "response.output_item.done" && payload.item && typeof payload.item === "object") {
       const item = payload.item as Record<string, unknown>;
       if (item.type === "function_call" || item.type === "custom_tool_call") {
-        const itemId = String(item.call_id ?? item.id ?? acc.toolCalls.size);
-        acc.toolCalls.set(itemId, {
-          id: typeof item.call_id === "string" ? item.call_id : itemId,
-          name: String(item.name ?? "function"),
-          rawArgs: typeof item.arguments === "string" ? item.arguments : typeof item.input === "string" ? item.input : "",
+        const mapKey = String(item.id ?? item.call_id ?? payload.output_index ?? acc.toolCalls.size);
+        const callId = typeof item.call_id === "string" ? item.call_id : mapKey;
+        const rawFromDone =
+          typeof item.arguments === "string"
+            ? item.arguments
+            : typeof item.input === "string"
+              ? item.input
+              : "";
+        const prev = acc.toolCalls.get(mapKey);
+        if (typeof item.call_id === "string" && item.call_id !== mapKey) {
+          acc.toolCalls.delete(item.call_id);
+        }
+        acc.toolCalls.set(mapKey, {
+          id: callId,
+          name: String(item.name ?? prev?.name ?? "function"),
+          rawArgs: rawFromDone || prev?.rawArgs || "",
         });
       } else if (item.type === "web_search_call") {
         const itemId = String(item.id ?? `ws-${acc.toolCalls.size}`);

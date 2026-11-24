@@ -778,6 +778,16 @@ export class LogStore {
 
   // ---- Tool Executions ----
 
+  getLatestLlmRequestId(turnId: string): string | undefined {
+    if (this.closed || !turnId) return undefined;
+    const row = this.db
+      .prepare(
+        `SELECT id FROM llm_requests WHERE turn_id = ? ORDER BY step_index DESC, started_at DESC LIMIT 1`,
+      )
+      .get(turnId) as { id?: string } | undefined;
+    return row?.id;
+  }
+
   recordToolCall(input: {
     sessionId?: string;
     turnId?: string;
@@ -792,6 +802,8 @@ export class LogStore {
     const safeInput = redactValue(input.input, this.redactContext);
     const inputPreview = JSON.stringify(safeInput ?? {}).slice(0, 500);
     const inputBlobHash = this.putBlob("tool_input", safeInput);
+    const resolvedLlmReqId =
+      input.llmRequestId ?? (input.turnId ? this.getLatestLlmRequestId(input.turnId) : undefined) ?? null;
 
     if (input.turnId) {
       const clauses = ["tool_call_id = ?", "turn_id = ?"];
@@ -808,9 +820,13 @@ export class LogStore {
       if (existing?.id) {
         this.db
           .prepare(
-            `UPDATE tool_executions SET input_preview = ?, input_blob_hash = ? WHERE id = ?`,
+            `UPDATE tool_executions
+             SET input_preview = ?,
+                 input_blob_hash = ?,
+                 llm_request_id = COALESCE(llm_request_id, ?)
+             WHERE id = ?`,
           )
-          .run(inputPreview, inputBlobHash, existing.id);
+          .run(inputPreview, inputBlobHash, resolvedLlmReqId, existing.id);
         return;
       }
     }
@@ -826,7 +842,7 @@ export class LogStore {
         crypto.randomUUID(),
         input.sessionId ?? null,
         input.turnId ?? null,
-        input.llmRequestId ?? null,
+        resolvedLlmReqId,
         input.toolCallId,
         input.toolName,
         startedAt,

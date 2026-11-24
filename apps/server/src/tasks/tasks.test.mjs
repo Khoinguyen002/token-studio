@@ -899,3 +899,68 @@ test("BackgroundTaskManager rejects local host execution by default (Pure Hub bo
     env.cleanup();
   }
 });
+
+
+test("TaskMcpServer aligns and clamps waitMsBeforeAsync between 500 and 15000", async () => {
+  const env = createTestEnv();
+  const tm = new BackgroundTaskManager({ repo: env.repo, tasksRoot: env.tasksRoot, allowLocalExecution: true });
+  const sm = new ScheduleManager({ repo: env.repo });
+  let port = 0;
+  const mcpServer = new TaskMcpServer({
+    portProvider: () => port,
+    taskManager: tm,
+    scheduleManager: sm,
+  });
+  const app = new Hono();
+  app.all("/internal/mcp", (c) => mcpServer.handleRequest(c));
+  const srv = http.createServer(getRequestListener(app.fetch));
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  port = srv.address().port;
+
+  try {
+    const cfg = mcpServer.registerTurnToken({
+      sessionId: env.session.id,
+      turnId: "t-clamp",
+      workDir: env.workDir,
+      permissionMode: "acceptEdits",
+    });
+    const call = async (method, params = {}) => {
+      const res = await fetch(cfg.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.bearerToken}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      assert.equal(res.status, 200);
+      return (await res.json()).result;
+    };
+
+    const listed = await call("tools/list");
+    const runTool = listed.tools.find((t) => t.name === "run_background_command");
+    assert.equal(runTool.inputSchema.properties.waitMsBeforeAsync.minimum, 500);
+    assert.equal(runTool.inputSchema.properties.waitMsBeforeAsync.maximum, 15000);
+
+    // 20000 and 60000 would both have exceeded the old schema/max cap; clamping allows them cleanly
+    const rHigh = await call("tools/call", {
+      name: "run_background_command",
+      arguments: { command: "echo CLAMP_HIGH_OK", waitMsBeforeAsync: 60000 },
+    });
+    assert.equal(rHigh.isError, false);
+    const highData = JSON.parse(rHigh.content[0].text);
+    assert.match(highData.output, /CLAMP_HIGH_OK/);
+
+    const rLow = await call("tools/call", {
+      name: "run_background_command",
+      arguments: { command: "sleep 1.0; echo CLAMP_LOW_OK", waitMsBeforeAsync: 50 },
+    });
+    assert.equal(rLow.isError, false);
+    const lowData = JSON.parse(rLow.content[0].text);
+    assert.equal(lowData.backgrounded, true);
+  } finally {
+    mcpServer.disposeAll();
+    sm.shutdownAll();
+    await tm.shutdownAll(1000);
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(() => resolve()));
+    env.cleanup();
+  }
+});

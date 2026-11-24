@@ -49,6 +49,9 @@ jobs:
       - name: Run android release proxy tests
         run: node --test apps/server/src/android/android.test.mjs
 
+      - name: Run logging & observability tests
+        run: node --test apps/server/src/logging/logging.test.mjs
+
   sf-go:
     name: ssh-fleet (Go) Test & Vet
     runs-on: ubuntu-latest

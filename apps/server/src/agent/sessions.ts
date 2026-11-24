@@ -7,6 +7,7 @@ import {
   appendTurnToolBlock,
   isNightDiscountActive,
   TOKEN_PLAN_ENDPOINTS,
+  TOKEN_PLAN_MODELS,
   type ActiveSessionRuntimeSummary,
   type AdapterId,
   type AdapterTurnDiagnostics,
@@ -87,15 +88,21 @@ function nodeWorkPromptBlock(
   const scopeDesc = projectPath
     ? `project directory "${projectPath}" on the node (paths passed to node_* tools and default node_exec / run_background_command cwd are relative to that project directory)`
     : `the node root (paths passed to node_* tools and default cwd are relative to the node root)`;
+  const isWindows = /^win/i.test(platform?.trim() || "");
   return [
     `[REMOTE NODE WORKSPACE (studio_node MCP)]`,
     `This session works on the user's remote machine "${nodeName}"${platform ? ` (${platform})` : ""} (connected via tunnel).`,
-    `You have MCP tools: node_list, node_tree, node_glob, node_grep, node_read, node_edit, node_write, node_mkdir, node_delete, node_exec.`,
+    `You have MCP tools: node_list, node_tree, node_glob, node_grep, node_read, node_read_image, node_edit, node_write, node_mkdir, node_delete, node_exec.`,
     `- Working scope: ${scopeDesc}.`,
-    `- Use node_tree / node_glob / node_grep to explore and search code quickly, node_read (supports startLine/endLine and returns hash) to read files, and node_edit (with expectedHash) for targeted edits.`,
+    `- Use node_tree / node_glob / node_grep / node_list / node_read (supports startLine/endLine) instead of shell commands for reading, listing, and searching files.`,
+    `- Tool efficiency: batch independent node_read / node_grep / node_glob / node_list calls in parallel in one step instead of calling them one by one.`,
+    `- Editing efficiency: when making multiple changes to the same file, ALWAYS combine them into one \`node_edit\` call using \`edits[]\` (up to 50 ops) instead of calling \`node_edit\` repeatedly on that file; pass \`expectedHash\` when available.`,
+    `- Images & screenshots: use \`node_read_image\` to read PNG/JPEG/WebP/GIF images on the node and embed its returned \`markdown\` (\`![caption](/api/sessions/.../attachments/...)\`) verbatim in your reply so images render inline in chat.`,
     `- ALL file browsing/reading/editing goes through studio_node (node_*), and ALL shell work goes through studio_node (node_exec) or studio_tasks (run_background_command/manage_task/schedule), which execute on this remote node.`,
-    `- Your local workspace is an empty scratch dir on the hub server: native file/shell tools only affect that scratch, NOT the user's machine. Never use native tools for the user's project files.`,
-    `- node_exec and remote run_background_command run bash on Linux/macOS nodes and powershell.exe (-NoProfile -NonInteractive -Command) on Windows nodes; pick command syntax accordingly.`,
+    `- Your local workspace is an empty scratch dir on the hub server: NEVER use native local tools (Bash, Read, Edit, Write, etc.) for user files, even in resumed conversations.`,
+    isWindows
+      ? `- node_exec and remote run_background_command run powershell.exe (-NoProfile -NonInteractive -Command); UTF-8 output encoding is already enabled automatically (no need to prepend [Console]::OutputEncoding).`
+      : `- node_exec and remote run_background_command run bash on Linux/macOS nodes and powershell.exe (-NoProfile -NonInteractive -Command) on Windows nodes; pick command syntax accordingly.`,
     `- If a node tool reports the node is offline, stop and tell the user to run the connect command on that machine.`,
   ].join("\n");
 }
@@ -1091,6 +1098,7 @@ export class AgentSessionManager {
             traceId,
             sessionId: session.id,
             turnId,
+            llmRequestId: this.obs?.store.getLatestLlmRequestId(turnId),
             toolCallId: stamped.toolCallId,
             adapterId: params.adapterId,
           });
@@ -1118,6 +1126,7 @@ export class AgentSessionManager {
             traceId,
             sessionId: session.id,
             turnId,
+            llmRequestId: this.obs?.store.getLatestLlmRequestId(turnId),
             toolCallId: stamped.toolCallId,
             adapterId: params.adapterId,
             summary: `Tool result (${stamped.isError ? "error" : "ok"}, ${stamped.output.length} chars)`,
@@ -1410,6 +1419,10 @@ export class AgentSessionManager {
           : undefined;
 
       if (session.nodeId && params.adapterId === "codex" && this.taskServices?.nodeMcpServer) {
+        const catalogModel = TOKEN_PLAN_MODELS.find((m) => m.id === params.model);
+        const modelSupportsVision = catalogModel
+          ? catalogModel.capabilities.includes("vision")
+          : true;
         nodeMcp = this.taskServices.nodeMcpServer.registerTurnToken({
           sessionId: session.id,
           turnId,
@@ -1418,6 +1431,7 @@ export class AgentSessionManager {
           nodePlatform: resolvedNodePlatform,
           projectPath: nodeProjectPath,
           permissionMode: params.permissionMode,
+          modelSupportsVision,
           abortSignal: rt.abortController.signal,
         });
       }

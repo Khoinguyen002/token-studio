@@ -382,7 +382,7 @@ func (c *Conn) readMessageLocked() (byte, []byte, error) {
 			}
 			switch opcode {
 			case 0x8: // Close
-				_ = c.writeControlFrame(0x8, nil)
+				_ = c.replyCloseFrame()
 				return opcode, payload, io.EOF
 			case 0x9: // Ping
 				_ = c.writeControlFrame(0xA, payload)
@@ -486,6 +486,20 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 	return c.writeFrameLocked(opcode, payload)
 }
 
+// replyCloseFrame sends at most one RFC 6455 close control frame in response to a peer close.
+func (c *Conn) replyCloseFrame() error {
+	c.writeM.Lock()
+	defer c.writeM.Unlock()
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	_ = c.raw.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	err := c.writeFrameLocked(0x8, nil)
+	_ = c.raw.SetWriteDeadline(c.writeDeadline)
+	return err
+}
+
 func (c *Conn) writeControlFrame(opcode byte, payload []byte) error {
 	c.writeM.Lock()
 	defer c.writeM.Unlock()
@@ -546,6 +560,23 @@ func (c *Conn) writeFrameLocked(opcode byte, payload []byte) error {
 		if _, err := c.raw.Write(payload); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// CloseWrite sends the RFC 6455 close control frame and half-closes the underlying transport
+// when supported so buffered peer frames can finish draining without triggering a TCP RST.
+func (c *Conn) CloseWrite() error {
+	c.writeM.Lock()
+	if !c.closed {
+		c.closed = true
+		_ = c.raw.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		_ = c.writeFrameLocked(0x8, nil)
+		_ = c.raw.SetWriteDeadline(c.writeDeadline)
+	}
+	c.writeM.Unlock()
+	if cw, ok := c.raw.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
 	}
 	return nil
 }
