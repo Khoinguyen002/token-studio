@@ -576,7 +576,7 @@ export function StudioSidebar({
             onCloseMobile?.();
           }
         }}
-        className={`group relative pl-2 pr-10 md:pr-2 rounded-lg cursor-pointer flex items-center gap-1.5 transition-colors duration-150 ${
+        className={`group relative pl-2 pr-10 md:pr-8 rounded-lg cursor-pointer flex items-center gap-1.5 transition-colors duration-150 ${
           options.showOriginBadge ? "py-1.5 min-h-[42px] md:min-h-[46px]" : "min-h-9 py-1.5 md:py-0"
         } ${
           isActive
@@ -598,6 +598,9 @@ export function StudioSidebar({
 
         <div className="flex-1 min-w-0">
           <div className="text-[13px] md:text-[13.5px] leading-snug flex items-center min-w-0">
+            {rt && (
+              <Loader2 className="w-3 h-3 mr-1 shrink-0 text-amber-300 animate-spin" />
+            )}
             <span className={`truncate ${rt ? "agy-shimmer-text max-w-full" : ""}`}>
               {s.title}
             </span>
@@ -624,11 +627,7 @@ export function StudioSidebar({
         )}
 
         {!options.showOriginBadge && !rt && (
-          <span
-            className={`text-[10.5px] text-zinc-600 shrink-0 tabular-nums transition-opacity duration-150 ${
-              isMenuOpen ? "opacity-0" : "md:group-hover:opacity-0 md:group-focus-within:opacity-0"
-            }`}
-          >
+          <span className="text-[10.5px] text-zinc-600 shrink-0 tabular-nums">
             {formatRelativeTime(s.lastMessageAt)}
           </span>
         )}
@@ -663,7 +662,7 @@ export function StudioSidebar({
             "absolute right-1.5 top-1/2 -translate-y-1/2",
             isMenuOpen
               ? "opacity-100 text-zinc-100"
-              : "opacity-90 text-zinc-400 hover:text-zinc-100 md:[@media(hover:hover)]:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100",
+              : "opacity-100 text-zinc-500 hover:text-zinc-100",
           )}
         >
           <MoreVertical className="w-3.5 h-3.5" />
@@ -1193,7 +1192,7 @@ export function StudioSidebar({
                             setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
                             void handleCreateProjectChat(proj.id);
                           }}
-                          className="opacity-90 md:[@media(hover:hover)]:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100"
+                          className="text-zinc-500 hover:text-zinc-100"
                         >
                           <Plus className="w-3.5 h-3.5" />
                         </Button>
@@ -1221,7 +1220,7 @@ export function StudioSidebar({
                           className={cn(
                             isMenuOpen
                               ? "opacity-100 text-zinc-100"
-                              : "opacity-90 text-zinc-400 hover:text-zinc-100 md:[@media(hover:hover)]:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100",
+                              : "opacity-100 text-zinc-500 hover:text-zinc-100",
                           )}
                         >
                           <MoreVertical className="w-3.5 h-3.5" />

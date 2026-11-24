@@ -268,7 +268,7 @@ a:focus-visible,
 
   .agy-shimmer-text {
     background: none;
-    color: #a1a1aa;
-    -webkit-text-fill-color: #a1a1aa;
+    color: var(--color-amber-300);
+    -webkit-text-fill-color: var(--color-amber-300);
   }
 }

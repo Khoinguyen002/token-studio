@@ -617,9 +617,27 @@ export const ChatComposer = memo(function ChatComposer({
                     {msg.prompt}
                   </div>
                   {msg.attachedContext && msg.attachedContext.length > 0 && (
-                    <div className="mt-0.5 inline-flex items-center gap-1 text-[10px] text-zinc-500">
-                      <Paperclip className="w-2.5 h-2.5" />
-                      {msg.attachedContext.length} file
+                    <div className="mt-1 flex items-center gap-1">
+                      {msg.attachedContext
+                        .filter(
+                          (c) =>
+                            c.kind === "upload" &&
+                            c.mimeType?.startsWith("image/") &&
+                            c.previewUrl,
+                        )
+                        .slice(0, 4)
+                        .map((c, i) => (
+                          <img
+                            key={`${c.path}-${i}`}
+                            src={buildApiAssetUrl(c.previewUrl!)}
+                            alt={c.name ?? "attachment"}
+                            className="w-7 h-7 rounded-md object-cover border border-white/15"
+                          />
+                        ))}
+                      <span className="inline-flex items-center gap-1 text-[10px] text-zinc-500">
+                        <Paperclip className="w-2.5 h-2.5" />
+                        {msg.attachedContext.length} file
+                      </span>
                     </div>
                   )}
                 </div>
