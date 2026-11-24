@@ -97,10 +97,20 @@ export function registerWorkspaceRoutes(app: Hono, deps: ServerDeps): void {
 
   async function nodeWorkspaceTree(c: Context, scope: NodeWorkspaceScope): Promise<Response> {
     try {
+      const depthRaw = Number(c.req.query("depth") ?? 4);
+      const depth = Number.isFinite(depthRaw)
+        ? Math.min(8, Math.max(1, Math.round(depthRaw)))
+        : 4;
+      const deep = depth > 4;
       const [res, nodeInfo] = await Promise.all([
         sfClient.fsRequest(
           scope.nodeId,
-          { op: "tree", path: scope.basePath, max_depth: 4, max_results: 2000 },
+          {
+            op: "tree",
+            path: scope.basePath,
+            max_depth: depth,
+            max_results: deep ? 12000 : 2000,
+          },
           NODE_FS_TIMEOUT_MS,
         ),
         sfClient.getNode(scope.nodeId).catch(() => null),
@@ -108,7 +118,10 @@ export function registerWorkspaceRoutes(app: Hono, deps: ServerDeps): void {
       if (!res.ok) {
         return c.json({ error: res.error || "tree failed" }, 400);
       }
-      const tree = buildNodeTreeFromEntries(res.entries ?? []);
+      const entries = deep
+        ? (res.entries ?? []).filter((e) => !/(^|\/)(node_modules|\.git)(\/|$)/.test(e.path))
+        : (res.entries ?? []);
+      const tree = buildNodeTreeFromEntries(entries);
       const nodeLabel = nodeInfo?.name ?? scope.nodeId;
       const workspaceRoot = scope.basePath
         ? `node:${nodeLabel}/${scope.basePath}`

@@ -247,7 +247,7 @@ export function ChatCanvas({
         return;
       }
       try {
-        const res = await api.tree(sessionId);
+        const res = await api.tree(sessionId, 8);
         const files: string[] = [];
         const walk = (nodes: FileNode[]) => {
           for (const n of nodes) {

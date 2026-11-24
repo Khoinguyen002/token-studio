@@ -377,9 +377,9 @@ export const api = {
   },
 
   // Session-scoped Workspace APIs (for Auxiliary Drawer)
-  tree: (sessionId: string) =>
+  tree: (sessionId: string, depth?: number) =>
     requestJson<{ workspaceRoot: string; tree: FileNode[] }>(
-      `/api/workspace/tree?sessionId=${encodeURIComponent(sessionId)}`,
+      `/api/workspace/tree?sessionId=${encodeURIComponent(sessionId)}${depth ? `&depth=${depth}` : ""}`,
     ),
   readFile: (sessionId: string, relPath: string) =>
     requestJson<FileReadResult>(
