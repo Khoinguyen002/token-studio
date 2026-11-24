@@ -1184,7 +1184,7 @@ export function NodesModal({
       open={open}
       onClose={handleMainClose}
       ariaLabel="Fleet & Remote Nodes"
-      panelClassName="w-[min(1260px,96vw)] h-[min(820px,92dvh)] sm:h-[min(820px,88vh)] bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+      panelClassName="sm:w-[min(1260px,96vw)] h-[92dvh] sm:h-[min(820px,88vh)] bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
     >
       {/* Header */}
       <div className="min-h-12 px-3 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] shrink-0">
@@ -2172,7 +2172,7 @@ export function NodesModal({
       open={open && connectOpen}
       onClose={() => setConnectOpen(false)}
       ariaLabel="Connect New Machine"
-      panelClassName="w-[min(680px,94vw)] max-h-[88dvh] bg-agy-canvas border border-white/[0.10] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden"
+      panelClassName="sm:w-[min(680px,94vw)] sm:max-h-[88dvh] bg-agy-canvas border border-white/[0.10] shadow-[0_24px_64px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden"
     >
       <ConnectDevicePanel
         joinInfo={joinInfo}

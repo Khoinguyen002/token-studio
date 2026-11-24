@@ -231,7 +231,7 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
       open={open}
       onClose={onClose}
       ariaLabel="Add Project Workspace"
-      panelClassName="w-full max-w-3xl bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] overflow-hidden flex flex-col max-h-[92dvh] sm:max-h-[82vh]"
+      panelClassName="sm:max-w-3xl bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] overflow-hidden flex flex-col sm:max-h-[82vh]"
     >
       <div className="px-4 sm:px-5 py-3 border-b border-white/[0.06] flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">

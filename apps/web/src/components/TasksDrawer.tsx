@@ -242,7 +242,7 @@ export function TasksDrawer({
       open={open}
       onClose={onClose}
       ariaLabel="Background Tasks and Schedules"
-      panelClassName="bg-agy-surface border border-white/[0.1] rounded-2xl shadow-[0_24px_80px_rgba(0,0,0,0.6)] w-full max-w-4xl h-[84vh] max-h-[780px] flex flex-col overflow-hidden"
+      panelClassName="bg-agy-surface border border-white/[0.1] shadow-[0_24px_80px_rgba(0,0,0,0.6)] sm:max-w-4xl h-[84vh] sm:max-h-[780px] flex flex-col overflow-hidden"
     >
       {/* Header */}
       <div className="shrink-0 px-4 py-3 border-b border-white/[0.08] flex items-center justify-between gap-3">

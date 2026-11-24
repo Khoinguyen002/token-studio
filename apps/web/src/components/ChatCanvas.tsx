@@ -1091,7 +1091,7 @@ export function ChatCanvas({
           if (!reverting) setRevertTarget(null);
         }}
         ariaLabel="Revert conversation"
-        panelClassName="w-full max-w-md bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+        panelClassName="sm:max-w-md bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
       >
         {revertTarget && session && (
           <div className="p-4 sm:p-5 space-y-3">
