@@ -160,7 +160,7 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
                   autoExpand ? "max-h-28" : "max-h-48"
                 } ${showTopFade ? "agy-think-fade-top" : ""}`}
               >
-                <pre className="text-[12px] font-mono text-zinc-400/90 whitespace-pre-wrap break-words leading-relaxed">
+                <pre className="text-[12px] text-zinc-400/90 whitespace-pre-wrap break-words leading-relaxed">
                   {smoothThinking}
                 </pre>
               </div>
