@@ -1,0 +1,361 @@
+import type { StoredTurn } from "@studio/protocol";
+import {
+  Activity,
+  AlertCircle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Copy,
+  FileCode2,
+  FileText,
+  Image as ImageIcon,
+  Paperclip,
+  RotateCw,
+  ShieldAlert,
+  Square,
+  Undo2,
+} from "lucide-react";
+import { memo, useState } from "react";
+import { buildApiAssetUrl } from "../../lib/api";
+import type { NotifyFn } from "../ToastViewport";
+import { Button } from "../ui/Button";
+import { ActivityBatchView, SmoothTextBlock } from "./ActivityBatchView";
+import { buildTurnTimelineSegments, formatBytes } from "./formatters";
+import type { PreviewImageItem } from "./ImagePreviewModal";
+
+export const TurnItem = memo(function TurnItem({
+  turn,
+  workDir,
+  llmCount,
+  canResume = false,
+  hasExternalSession = false,
+  onOpenFile,
+  onOpenFileRef,
+  onInspectTurn,
+  onResumeTurn,
+  onPreviewImages,
+  onStreamProgress,
+  onNotify,
+  onRevertTurn,
+  revertDisabled = false,
+  isHistorical = false,
+}: {
+  turn: StoredTurn;
+  workDir: string;
+  llmCount?: number;
+  canResume?: boolean;
+  hasExternalSession?: boolean;
+  onOpenFile: (relPath: string) => void;
+  onOpenFileRef?: (ref: string) => void;
+  onInspectTurn: (turnId: string) => void;
+  onResumeTurn?: (turn: StoredTurn) => void;
+  onPreviewImages: (images: PreviewImageItem[], index: number) => void;
+  onStreamProgress?: () => void;
+  onNotify: NotifyFn;
+  onRevertTurn?: (turn: StoredTurn) => void;
+  revertDisabled?: boolean;
+  isHistorical?: boolean;
+}) {
+  const [copiedAnswer, setCopiedAnswer] = useState(false);
+
+  const isLive = turn.status === "running" || turn.status === "queued";
+  const segments = buildTurnTimelineSegments(turn);
+
+  const handleCopyAnswer = () => {
+    if (!turn.text) return;
+    void navigator.clipboard.writeText(turn.text).then(() => {
+      setCopiedAnswer(true);
+      setTimeout(() => setCopiedAnswer(false), 1500);
+    });
+  };
+
+  const [triggerExpanded, setTriggerExpanded] = useState(false);
+  const isSystemTrigger = turn.trigger === "wakeup" || turn.trigger === "schedule";
+
+  const uploadedImages = (turn.attachedContext ?? []).filter(
+    (c) => c.kind === "upload" && c.mimeType?.startsWith("image/") && c.previewUrl,
+  );
+  const fileChips = (turn.attachedContext ?? []).filter(
+    (c) => !(c.kind === "upload" && c.mimeType?.startsWith("image/") && c.previewUrl),
+  );
+
+  return (
+    <div className={isHistorical ? "space-y-3 agy-turn-virtual" : "space-y-3"}>
+      {isSystemTrigger ? (
+        <div className="group/prompt rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-2 text-xs text-zinc-400">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setTriggerExpanded((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-left text-zinc-300 hover:text-zinc-100 transition-colors"
+            >
+              {triggerExpanded ? (
+                <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+              )}
+              {turn.trigger === "schedule" ? (
+                <Clock className="w-3.5 h-3.5 text-amber-300" />
+              ) : (
+                <Activity className="w-3.5 h-3.5 text-amber-400" />
+              )}
+              <span className="font-medium">
+                {turn.trigger === "schedule" ? "Scheduled wakeup" : "Background task wakeup"}
+              </span>
+            </button>
+            {!isLive && onRevertTurn && !turn.id.startsWith("opt-") && (
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                disabled={revertDisabled}
+                onClick={() => onRevertTurn(turn)}
+                title="Revert to here"
+                aria-label="Revert to here"
+                className="shrink-0 text-zinc-600 hover:text-amber-300 transition-opacity opacity-100 sm:opacity-0 sm:group-hover/prompt:opacity-100 disabled:opacity-30"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+              </Button>
+            )}
+          </div>
+          {triggerExpanded && (
+            <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-black/30 border border-white/[0.06] p-2.5 text-[11px] font-mono text-zinc-300 leading-relaxed">
+              {turn.prompt}
+            </pre>
+          )}
+        </div>
+      ) : (
+        /* User Prompt — AGY Studio quiet elevated neutral bubble */
+        <div className="group/prompt flex justify-end items-center gap-1.5">
+        {!isLive && onRevertTurn && !turn.id.startsWith("opt-") && (
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            disabled={revertDisabled}
+            onClick={() => onRevertTurn(turn)}
+            title="Revert to here — xoá tin này và các turn sau, đưa prompt + file đính kèm về ô nhập"
+            aria-label="Revert to here"
+            className="shrink-0 text-zinc-600 hover:text-amber-300 transition-opacity opacity-100 sm:opacity-0 sm:group-hover/prompt:opacity-100 disabled:opacity-30"
+          >
+            <Undo2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+          </Button>
+        )}
+        <div className="max-w-[92%] sm:max-w-[82%] rounded-[18px] rounded-br-md bg-agy-surface border border-white/[0.075] px-3.5 py-2 text-[13.5px] md:text-[14px] text-zinc-100 space-y-2 shadow-[0_2px_12px_rgba(0,0,0,0.18)]">
+          {uploadedImages.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {uploadedImages.map((img, idx) => {
+                const src = buildApiAssetUrl(img.previewUrl!);
+                return (
+                  <button
+                    key={`${img.path}-${idx}`}
+                    type="button"
+                    onClick={() =>
+                      onPreviewImages(
+                        uploadedImages.map((item) => ({
+                          src: buildApiAssetUrl(item.previewUrl!),
+                          name: item.name ?? "Uploaded image",
+                          size: item.size,
+                        })),
+                        idx,
+                      )
+                    }
+                    title={img.name ?? "Uploaded image"}
+                    className="block rounded-lg overflow-hidden border border-white/[0.12] hover:border-amber-400/50 transition-colors bg-agy-code"
+                  >
+                    <img
+                      src={src}
+                      alt={img.name ?? "attachment"}
+                      className="w-14 h-14 object-cover"
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {fileChips.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {fileChips.map((c, idx) =>
+                c.kind === "upload" ? (
+                  <span
+                    key={`${c.path}-${idx}`}
+                    title={c.path}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-lg bg-white/[0.06] border border-white/[0.08] text-zinc-200"
+                  >
+                    <FileText className="w-3 h-3 text-amber-300 shrink-0" />
+                    <span className="truncate max-w-44">{c.name ?? c.path}</span>
+                    {c.size ? (
+                      <span className="text-[10px] text-zinc-500">{formatBytes(c.size)}</span>
+                    ) : null}
+                  </span>
+                ) : (
+                  <Button
+                    key={`${c.path}-${idx}`}
+                    variant="bare"
+                    size="auto"
+                    onClick={() => onOpenFile(c.path)}
+                    className="gap-1 text-[11px] font-mono px-2 py-0.5 bg-white/[0.06] border border-white/[0.08] text-amber-300 hover:bg-white/[0.1]"
+                  >
+                    <Paperclip className="w-2.5 h-2.5" />
+                    {c.path}
+                    {c.startLine ? `:${c.startLine}-${c.endLine}` : ""}
+                  </Button>
+                ),
+              )}
+            </div>
+          )}
+
+          <div className="whitespace-pre-wrap break-words leading-[1.54] tracking-[-0.006em]">{turn.prompt}</div>
+        </div>
+      </div>
+      )}
+
+      {/* Assistant Turn — Batched AGY Studio Activity Timeline */}
+      <div className="group/turn space-y-2">
+        {segments.map((seg, segIdx) => {
+          const isLastSegment = segIdx === segments.length - 1;
+
+          if (seg.kind === "text") {
+            return (
+              <SmoothTextBlock
+                key={`${turn.id}:m:${seg.id}`}
+                blockKey={`${turn.id}:m:${seg.id}`}
+                text={seg.text}
+                active={isLive && isLastSegment}
+                onStreamProgress={onStreamProgress}
+                onOpenFileRef={onOpenFileRef}
+              />
+            );
+          }
+
+          return (
+            <ActivityBatchView
+              key={`${turn.id}:a:${seg.id}`}
+              turnId={turn.id}
+              batch={seg}
+              workDir={workDir}
+              isLive={isLive}
+              isActiveBatch={isLive && isLastSegment}
+              onOpenFile={onOpenFile}
+              onStreamProgress={onStreamProgress}
+            />
+          );
+        })}
+
+        {/* Permission badges */}
+        {turn.permissions.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {turn.permissions.map((p) => (
+              <span
+                key={p.requestId}
+                className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-400/25 text-amber-300"
+              >
+                <ShieldAlert className="w-3 h-3" />
+                {p.toolName}: {p.decision}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {/* Initial Working indicator before first segment arrives */}
+        {isLive && segments.length === 0 && (
+          <div className="py-1">
+            <span className="agy-shimmer-text text-[13.5px] font-medium tracking-[-0.01em]">
+              {turn.status === "queued"
+                ? "Waiting for available slot"
+                : "Working"}
+            </span>
+          </div>
+        )}
+
+        {/* Understated AGY-style Turn Action & Metadata Bar */}
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-zinc-500 pt-0.5">
+          {!isLive && turn.text && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={handleCopyAnswer}
+              title="Copy response"
+              className="-ml-2 gap-1 text-zinc-500 hover:text-zinc-200"
+            >
+              {copiedAnswer ? (
+                <>
+                  <Check className="w-4 h-4 sm:w-3 sm:h-3 text-emerald-400" />
+                  <span className="text-emerald-400">Copied</span>
+                </>
+              ) : (
+                <Copy className="w-4 h-4 sm:w-3 sm:h-3" />
+              )}
+            </Button>
+          )}
+
+          <span className="font-mono text-zinc-500">{turn.model}</span>
+          {segments.length > 0 && turn.status === "queued" && (
+            <span className="agy-shimmer-text font-medium">Queued</span>
+          )}
+          {segments.length > 0 && turn.status === "running" && (
+            <span className="agy-shimmer-text font-medium">Working</span>
+          )}
+          {turn.durationMs !== undefined && !isLive && (
+            <>
+              <span className="text-zinc-700">·</span>
+              <span className="font-mono tabular-nums">{(turn.durationMs / 1000).toFixed(1)}s</span>
+            </>
+          )}
+          {turn.status === "aborted" && (
+            <span className="text-amber-400 font-medium">Stopped</span>
+          )}
+          {turn.error && (
+            <Button
+              variant="bare"
+              size="sm"
+              onClick={() => onNotify(turn.error!, "error")}
+              title={turn.error}
+              className="gap-1 border border-rose-400/25 bg-rose-500/12 text-rose-300 transition-colors hover:bg-rose-500/20"
+            >
+              <AlertCircle className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+              <span>Error</span>
+            </Button>
+          )}
+          {canResume && onResumeTurn && (turn.status === "aborted" || turn.status === "error") && (
+            <Button
+              variant="bare"
+              size="sm"
+              onClick={() => onResumeTurn(turn)}
+              title={
+                hasExternalSession
+                  ? "Tiếp tục phiên đang dở từ chỗ bị dừng"
+                  : "Gửi lại yêu cầu vừa bị gián đoạn"
+              }
+              className="gap-1 border border-amber-200/[0.22] bg-amber-300/[0.1] text-amber-200/95 hover:bg-amber-300/[0.18] transition-colors font-medium"
+            >
+              <RotateCw className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+              <span>
+                {hasExternalSession || turn.tools.length > 0 || turn.text.length > 0
+                  ? "Resume"
+                  : "Retry"}
+              </span>
+            </Button>
+          )}
+
+          {!turn.id.startsWith("opt-") && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => onInspectTurn(turn.id)}
+              aria-label="Inspect LLM requests"
+              title={
+                llmCount && llmCount > 0
+                  ? `Inspect ${llmCount} LLM request${llmCount > 1 ? "s" : ""}, prompts, tools, logs`
+                  : "Inspect LLM wire requests, prompts, tools, and logs"
+              }
+              className="ml-auto font-mono text-zinc-500 hover:text-zinc-200"
+            >
+              <Activity className="w-3.5 h-3.5 sm:w-3 sm:h-3 text-amber-400/80" />
+            </Button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});

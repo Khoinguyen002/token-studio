@@ -1,0 +1,1226 @@
+import type {
+  AdapterId,
+  AdapterStatus,
+  AttachedContext,
+  PermissionMode,
+  ProjectRecord,
+  QueuedMessage,
+  SessionDetail,
+  SlashCommandItem,
+  TokenPlanModel,
+} from "@studio/protocol";
+import {
+  ArrowUp,
+  Check,
+  ChevronDown,
+  FileCode2,
+  FileText,
+  Folder,
+  FolderGit2,
+  Image as ImageIcon,
+  ListPlus,
+  Loader2,
+  Lock,
+  MessageSquare,
+  Paperclip,
+  Plug,
+  Plus,
+  Shield,
+  ShieldAlert,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  SquarePen,
+  Wrench,
+  X,
+  Zap,
+} from "lucide-react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { DRAFT_SESSION_ID, type PendingUploadFile } from "../../hooks/useStudioSessions";
+import { buildApiAssetUrl } from "../../lib/api";
+import { guardClickAfterDismiss } from "../../lib/click-guard";
+import { cn } from "../../lib/cn";
+import type { NotifyFn } from "../ToastViewport";
+import { Button, TOOLBAR_BTN } from "../ui/Button";
+import { OverflowTooltip } from "../ui/OverflowTooltip";
+import { formatBytes } from "./formatters";
+import type { PreviewImageItem } from "./ImagePreviewModal";
+
+export interface ChatComposerProps {
+  session: SessionDetail;
+  isMobile?: boolean;
+  projects: ProjectRecord[];
+  adapters: AdapterStatus[];
+  models: TokenPlanModel[];
+  nightDiscountActive: boolean;
+  isRunning: boolean;
+  isSubmitting: boolean;
+  isCompacting: boolean;
+  draft: string;
+  attachedContext: AttachedContext[];
+  pendingFiles: PendingUploadFile[];
+  queue?: QueuedMessage[];
+  onSendQueuedNow?: (messageId: string) => void;
+  onRemoveQueued?: (messageId: string) => void;
+  onEditQueued?: (msg: QueuedMessage) => void;
+  onDraftChange: (v: string) => void;
+  onRemoveContext: (idx: number) => void;
+  onAddFiles: (files: File[]) => void;
+  onRemovePendingFile: (fileId: string) => void;
+  onUpdatePrefs: (patch: {
+    adapterId?: AdapterId;
+    model?: string;
+    permissionMode?: PermissionMode;
+    projectId?: string | null;
+  }) => void;
+  onSend: (
+    prompt: string,
+    opts: { adapterId: AdapterId; model: string; permissionMode: PermissionMode },
+  ) => void;
+  onAbort: () => void;
+  onOpenAddProject: () => void;
+  onOpenSettings: () => void;
+  onOpenExtensionsSettings?: () => void;
+  slashCommands?: SlashCommandItem[];
+  onPreviewImages: (images: PreviewImageItem[], index: number) => void;
+  onNotify: NotifyFn;
+}
+
+export const SANDBOX_MODES: Array<{
+  id: PermissionMode;
+  label: string;
+  desc: string;
+  icon: typeof Shield;
+  tone: string;
+}> = [
+  {
+    id: "plan",
+    label: "Read-only",
+    desc: "Chỉ đọc file & tìm kiếm, không sửa code",
+    icon: Lock,
+    tone: "text-zinc-300",
+  },
+  {
+    id: "acceptEdits",
+    label: "Workspace",
+    desc: "Sửa file trong dự án & chạy lệnh có mạng (khóa ghi ngoài dự án)",
+    icon: Shield,
+    tone: "text-amber-200/80",
+  },
+  {
+    id: "bypassPermissions",
+    label: "Full access",
+    desc: "Tắt sandbox, toàn quyền đọc/ghi máy & shell",
+    icon: ShieldAlert,
+    tone: "text-amber-300/90",
+  },
+];
+
+export const ChatComposer = memo(function ChatComposer({
+  session,
+  isMobile = false,
+  projects,
+  adapters,
+  models,
+  nightDiscountActive,
+  isRunning,
+  isSubmitting,
+  isCompacting,
+  draft,
+  attachedContext = [],
+  pendingFiles = [],
+  queue = [],
+  onSendQueuedNow,
+  onRemoveQueued,
+  onEditQueued,
+  onDraftChange,
+  onRemoveContext,
+  onAddFiles,
+  onRemovePendingFile,
+  onUpdatePrefs,
+  onSend,
+  onAbort,
+  onOpenAddProject,
+  onOpenSettings,
+  onOpenExtensionsSettings,
+  slashCommands = [],
+  onPreviewImages,
+  onNotify,
+}: ChatComposerProps) {
+  const adapterId: AdapterId = "codex";
+  const [model, setModel] = useState<string>(session.model);
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
+  const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [cursorPos, setCursorPos] = useState(0);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashHighlightIdx, setSlashHighlightIdx] = useState(0);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const attachMenuRef = useRef<HTMLDivElement | null>(null);
+  const projectMenuRef = useRef<HTMLDivElement | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
+  const modeMenuRef = useRef<HTMLDivElement | null>(null);
+  const slashMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setModel(session.model);
+    setPermissionMode(session.permissionMode);
+  }, [session.id, session.model, session.permissionMode]);
+
+  // Auto-resize textarea smoothly (1 line up to 120px on mobile, 200px on desktop)
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const isNarrow = window.innerWidth < 768;
+    const minH = isNarrow ? 34 : 40;
+    const maxH = isNarrow ? 120 : 200;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(maxH, Math.max(minH, el.scrollHeight))}px`;
+  }, [draft, session.id]);
+
+  // Close custom popovers on outside click (including elsewhere inside composer) or Escape
+  useEffect(() => {
+    if (!openMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      const activeContainer =
+        openMenu === "project"
+          ? projectMenuRef.current
+          : openMenu === "model"
+            ? modelMenuRef.current
+            : openMenu === "attach"
+              ? attachMenuRef.current
+              : modeMenuRef.current;
+      if (target && (!activeContainer || !activeContainer.contains(target))) {
+        guardClickAfterDismiss();
+        setOpenMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenMenu(null);
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openMenu]);
+
+  const selectedAdapter = adapters.find((a) => a.id === adapterId);
+  const normalizedMode: PermissionMode =
+    permissionMode === "dontAsk" ? "acceptEdits" : permissionMode;
+  const activeModeMeta =
+    SANDBOX_MODES.find((m) => m.id === normalizedMode) ?? SANDBOX_MODES[1]!;
+  const ActiveModeIcon = activeModeMeta.icon;
+  const activeModelMeta = models.find((m) => m.id === model);
+  const activeModelLabel = activeModelMeta?.label ?? model;
+
+  useEffect(() => {
+    if (selectedAdapter && !selectedAdapter.available && selectedAdapter.reason) {
+      onNotify(`${selectedAdapter.label}: ${selectedAdapter.reason}`, "warning");
+    }
+  }, [selectedAdapter?.id, selectedAdapter?.available, selectedAdapter?.reason, selectedAdapter?.label, onNotify]);
+
+  const handleSubmit = () => {
+    const trimmed = draft.trim();
+    if ((!trimmed && pendingFiles.length === 0) || isSubmitting) return;
+    if (!session.workDirExists) {
+      onNotify(`Thư mục làm việc không còn tồn tại trên đĩa: ${session.workDir}`, "error");
+      return;
+    }
+    if (selectedAdapter && !selectedAdapter.available) {
+      onNotify(selectedAdapter.reason ?? `Adapter ${selectedAdapter.id} chưa sẵn sàng.`, "error");
+      return;
+    }
+    setOpenMenu(null);
+    onSend(trimmed, { adapterId, model, permissionMode });
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const pastedFiles: File[] = [];
+    if (dt.files && dt.files.length > 0) {
+      for (const f of Array.from(dt.files)) {
+        pastedFiles.push(f);
+      }
+    } else if (dt.items) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind === "file") {
+          const f = item.getAsFile();
+          if (f) pastedFiles.push(f);
+        }
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
+      const normalized = pastedFiles.map((f, idx) => {
+        if (f.name && f.name !== "image.png") return f;
+        const ext = f.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+        return new File([f], `pasted-${stamp}${idx > 0 ? `-${idx + 1}` : ""}.${ext}`, {
+          type: f.type || "image/png",
+        });
+      });
+      onAddFiles(normalized);
+    }
+  };
+
+  const hasDraftToSend = draft.trim().length > 0 || pendingFiles.length > 0;
+  const canSend =
+    (draft.trim().length > 0 || pendingFiles.length > 0) &&
+    session.workDirExists &&
+    !isSubmitting &&
+    !isCompacting;
+
+  const canSwitchProject = session.turnCount === 0 && !isRunning;
+
+  // Detect active `/command` trigger right before caret
+  const slashTrigger = useMemo(() => {
+    if (slashDismissed) return null;
+    const clampedPos = Math.min(cursorPos, draft.length);
+    const before = draft.slice(0, clampedPos);
+    const match = /(?:^|\s)(\/[a-zA-Z0-9_.:-]*)$/.exec(before);
+    if (!match) return null;
+    const token = match[1]!;
+    const start = clampedPos - token.length;
+    return { token, query: token.slice(1).toLowerCase(), start, end: clampedPos };
+  }, [draft, cursorPos, slashDismissed]);
+
+  const filteredSlashCommands = useMemo(() => {
+    if (!slashTrigger) return [];
+    const q = slashTrigger.query;
+    if (!q) return slashCommands.slice(0, 18);
+    const scored = slashCommands
+      .map((item) => {
+        const cmd = item.command.slice(1).toLowerCase();
+        const label = item.label.toLowerCase();
+        const desc = (item.description ?? "").toLowerCase();
+        let score = 0;
+        if (cmd === q) score = 100;
+        else if (cmd.startsWith(q)) score = 80;
+        else if (label.startsWith(q)) score = 60;
+        else if (cmd.includes(q)) score = 40;
+        else if (label.includes(q) || desc.includes(q)) score = 20;
+        return { item, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score || a.item.command.localeCompare(b.item.command));
+    return scored.slice(0, 18).map((x) => x.item);
+  }, [slashCommands, slashTrigger]);
+
+  const slashMenuOpen = Boolean(slashTrigger);
+
+  useEffect(() => {
+    setSlashHighlightIdx(0);
+  }, [slashTrigger?.query, slashMenuOpen]);
+
+  // Close slash menu on outside click
+  useEffect(() => {
+    if (!slashMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        !slashMenuRef.current?.contains(target) &&
+        !textareaRef.current?.contains(target)
+      ) {
+        setSlashDismissed(true);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => window.removeEventListener("pointerdown", onPointerDown, true);
+  }, [slashMenuOpen]);
+
+  const applySlashCommand = (item: SlashCommandItem) => {
+    if (!slashTrigger) return;
+    const before = draft.slice(0, slashTrigger.start);
+    const after = draft.slice(slashTrigger.end);
+    const spacer = after.startsWith(" ") ? "" : " ";
+    const inserted = `${item.command}${spacer}`;
+    const nextDraft = `${before}${inserted}${after}`;
+    const nextPos = before.length + inserted.length;
+    onDraftChange(nextDraft);
+    setSlashDismissed(false);
+    setCursorPos(nextPos);
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextPos, nextPos);
+      }
+    });
+  };
+
+  // Detect already-inserted valid slash commands in the draft so user sees active Skill / MCP pills
+  const activeSlashChips = useMemo(() => {
+    if (!draft || slashCommands.length === 0) return [];
+    const byCmd = new Map(slashCommands.map((c) => [c.command.toLowerCase(), c]));
+    const found: SlashCommandItem[] = [];
+    const seen = new Set<string>();
+    const re = /(?:^|\s)(\/[a-zA-Z0-9_.:-]+)(?=\s|$|[.,!?;:])/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(draft)) !== null) {
+      const item = byCmd.get(m[1]!.toLowerCase());
+      if (item && !seen.has(item.id)) {
+        seen.add(item.id);
+        found.push(item);
+      }
+    }
+    return found;
+  }, [draft, slashCommands]);
+
+  const removeSlashCommandFromDraft = (cmd: string) => {
+    const escaped = cmd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const next = draft
+      .replace(new RegExp(`(^|\\s)${escaped}(?=\\s|$|[.,!?;:])`, "gi"), "$1")
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/^\s+/, "");
+    onDraftChange(next);
+  };
+
+  return (
+    <div className="px-2 sm:px-4 pb-[max(0.375rem,env(safe-area-inset-bottom,0px))] sm:pb-4 pt-1 sm:pt-2 shrink-0 bg-gradient-to-t from-agy-canvas via-agy-canvas/95 to-transparent">
+      <div className="max-w-3xl mx-auto relative">
+        {/* Slash Command Autocomplete Palette (`/skill`, `/mcp:server`, `/mcp:server:tool`) */}
+        {slashMenuOpen && (
+          <div
+            ref={slashMenuRef}
+            className="agy-pop-in absolute left-0 right-0 bottom-full mb-2 rounded-2xl bg-agy-elevated/[0.98] backdrop-blur-xl border border-white/[0.11] shadow-[0_20px_56px_rgba(0,0,0,0.68)] overflow-hidden z-50"
+          >
+            <div className="px-3 py-1.5 border-b border-white/[0.06] flex items-center justify-between text-[10.5px] text-zinc-500">
+              <span className="font-medium text-zinc-400">
+                Skills &amp; MCP Commands
+                {slashTrigger?.query ? ` · /${slashTrigger.query}` : ""}
+              </span>
+              <span className="hidden sm:inline font-mono">
+                ↑↓ · Enter/Tab · Esc
+              </span>
+            </div>
+
+            {filteredSlashCommands.length === 0 ? (
+              <div className="px-3.5 py-3 text-xs text-zinc-500 flex items-center justify-between gap-2">
+                <span>
+                  {slashCommands.length === 0
+                    ? "Chưa có skill (.agents/skills) hoặc MCP server nào được bật."
+                    : `Không khớp lệnh nào với "/${slashTrigger?.query ?? ""}".`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSlashDismissed(true);
+                    if (onOpenExtensionsSettings) {
+                      onOpenExtensionsSettings();
+                    } else {
+                      onOpenSettings();
+                    }
+                  }}
+                  className="text-[11px] text-amber-200/90 hover:text-amber-100 shrink-0"
+                >
+                  Settings
+                </button>
+              </div>
+            ) : (
+              <div className="max-h-64 overflow-y-auto p-1.5 space-y-0.5">
+                {filteredSlashCommands.map((item, idx) => {
+                  const highlighted = idx === slashHighlightIdx;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onMouseEnter={() => setSlashHighlightIdx(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applySlashCommand(item);
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded-xl text-left flex items-start gap-2.5 transition-colors ${
+                        highlighted
+                          ? "bg-white/[0.08] text-zinc-50"
+                          : "text-zinc-300 hover:bg-white/[0.05]"
+                      }`}
+                    >
+                      <span className="mt-0.5 shrink-0">
+                        {item.kind === "skill" ? (
+                          <Sparkles className="w-3.5 h-3.5 text-amber-300/90" />
+                        ) : item.kind === "mcp" ? (
+                          <Plug className="w-3.5 h-3.5 text-amber-400/90" />
+                        ) : (
+                          <Wrench className="w-3.5 h-3.5 text-zinc-400" />
+                        )}
+                      </span>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-xs font-medium text-zinc-100 truncate">
+                            {item.command}
+                          </span>
+                          <span className="flex items-center gap-1.5 shrink-0 text-[10px] font-mono">
+                            {item.source === "project" && (
+                              <span className="text-zinc-400">project</span>
+                            )}
+                            <span
+                              className={
+                                item.loadMode === "on-demand"
+                                  ? "text-amber-200/80"
+                                  : "text-zinc-500"
+                              }
+                            >
+                              {item.loadMode}
+                            </span>
+                          </span>
+                        </div>
+                        {item.description && (
+                          <div className="text-[11px] text-zinc-500 truncate mt-0.5">
+                            {item.description}
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+        {/* AGY Studio Floating Composer — outer shell with project picker + inner composer card */}
+        <div
+          className={`p-0.5 sm:p-1 rounded-[20px] sm:rounded-[24px] border transition-all ${
+            dragActive
+              ? "border-amber-300/60 bg-amber-300/[0.05] ring-2 ring-amber-300/15"
+              : "border-white/[0.11] bg-white/[0.025] focus-within:border-amber-200/35 focus-within:bg-amber-200/[0.015]"
+          }`}
+        >
+          {canSwitchProject && (
+            <div className="relative px-1.5 sm:px-2 pt-0.5 pb-1 sm:pb-1.5 flex items-center">
+              <div ref={projectMenuRef} className="min-w-0 flex sm:relative">
+                <Button
+                  align="start"
+                  variant="ghost"
+                  size="md"
+                  onClick={() => setOpenMenu((m) => (m === "project" ? null : "project"))}
+                  className={cn("max-w-full gap-1.5 sm:gap-2", openMenu === "project" && "bg-white/[0.07] text-zinc-100")}
+                >
+                  {session.kind === "project" ? (
+                    <Folder className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
+                  ) : (
+                    <MessageSquare className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
+                  )}
+                  <span className="truncate font-medium">
+                    {session.kind === "project" ? (session.projectName ?? "Project") : "Conversation"}
+                  </span>
+                  <ChevronDown
+                    className={`w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-500 shrink-0 transition-transform duration-150 ${
+                      openMenu === "project" ? "rotate-180 text-zinc-300" : ""
+                    }`}
+                  />
+                </Button>
+
+                {openMenu === "project" && (
+                  <div className="agy-pop-in absolute left-1 bottom-full mb-2 w-60 max-w-[calc(100%-0.5rem)] sm:left-0 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.6)] p-1 z-40">
+                    <div className="max-h-60 overflow-y-auto space-y-px">
+                      <Button
+                        align="between"
+                        variant="ghost"
+                        size="sm"
+                        fullWidth
+                        onClick={() => {
+                          onUpdatePrefs({ projectId: null });
+                          setOpenMenu(null);
+                        }}
+                        className={cn(
+                          "gap-2",
+                          !session.projectId
+                            ? "bg-white/[0.08] text-zinc-50 font-medium"
+                            : "text-zinc-300 hover:text-zinc-100",
+                        )}
+                      >
+                        <span className="inline-flex items-center gap-2 min-w-0">
+                          <MessageSquare className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
+                          <span className="truncate">Conversation</span>
+                        </span>
+                        {!session.projectId && (
+                          <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-300 shrink-0" />
+                        )}
+                      </Button>
+
+                      {projects.map((p) => {
+                        const selected = session.projectId === p.id;
+                        return (
+                          <Button
+                            align="between"
+                            key={p.id}
+                            variant="ghost"
+                            size="sm"
+                            fullWidth
+                            onClick={() => {
+                              onUpdatePrefs({ projectId: p.id });
+                              setOpenMenu(null);
+                            }}
+                            className={cn(
+                              "gap-2",
+                              selected
+                                ? "bg-white/[0.08] text-zinc-50 font-medium"
+                                : "text-zinc-300 hover:text-zinc-100",
+                            )}
+                          >
+                            <span className="inline-flex items-center gap-2 min-w-0">
+                              <Folder className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
+                              <span className="truncate">{p.name}</span>
+                            </span>
+                            {selected && (
+                              <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-300 shrink-0" />
+                            )}
+                          </Button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="mt-1 pt-1 border-t border-white/[0.07]">
+                      <Button
+                        align="start"
+                        variant="ghost"
+                        size="sm"
+                        fullWidth
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenAddProject();
+                        }}
+                        className="gap-2"
+                      >
+                        <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                        <span>Add project...</span>
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+        {queue.length > 0 && (
+          <div className="mb-2 space-y-1.5">
+            <div className="px-1 flex items-center gap-1.5 text-[11px] text-zinc-500">
+              <ListPlus className="w-3 h-3" />
+              <span>Hàng đợi ({queue.length}) — tự gửi lần lượt khi turn xong</span>
+            </div>
+            {queue.map((msg, idx) => (
+              <div
+                key={msg.id}
+                className="flex items-start gap-2 px-3 py-2 rounded-xl border border-white/[0.08] bg-agy-surface/80"
+              >
+                <span className="text-[10px] font-mono text-zinc-500 mt-0.5 shrink-0">{idx + 1}</span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-xs text-zinc-200 line-clamp-2 whitespace-pre-wrap break-words">
+                    {msg.prompt}
+                  </div>
+                  {msg.attachedContext && msg.attachedContext.length > 0 && (
+                    <div className="mt-0.5 inline-flex items-center gap-1 text-[10px] text-zinc-500">
+                      <Paperclip className="w-2.5 h-2.5" />
+                      {msg.attachedContext.length} file
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {onSendQueuedNow && (
+                    <Button
+                      variant="bare"
+                      size="icon-sm"
+                      onClick={() => onSendQueuedNow(msg.id)}
+                      title="Send now — dừng turn hiện tại và gửi ngay tin này"
+                      aria-label="Send now"
+                      className="text-amber-300 hover:bg-amber-500/15"
+                    >
+                      <Zap className="w-3.5 h-3.5" />
+                    </Button>
+                  )}
+                  {onEditQueued && (
+                    <Button
+                      variant="bare"
+                      size="icon-sm"
+                      onClick={() => onEditQueued(msg)}
+                      title="Sửa — đưa tin này về ô nhập"
+                      aria-label="Edit queued message"
+                      className="text-zinc-400 hover:text-zinc-100"
+                    >
+                      <SquarePen className="w-3.5 h-3.5" />
+                    </Button>
+                  )}
+                  {onRemoveQueued && (
+                    <Button
+                      variant="bare"
+                      size="icon-sm"
+                      onClick={() => onRemoveQueued(msg.id)}
+                      title="Xoá khỏi hàng đợi"
+                      aria-label="Remove queued message"
+                      className="text-zinc-400 hover:text-rose-300"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div
+          onDragOver={(e) => {
+            if (e.dataTransfer.types.includes("Files")) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "copy";
+              setDragActive(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDragActive(false);
+            }
+          }}
+          onDrop={(e) => {
+            if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+              e.preventDefault();
+              setDragActive(false);
+              onAddFiles(Array.from(e.dataTransfer.files));
+            }
+          }}
+          className="rounded-[18px] sm:rounded-[20px] border border-white/[0.09] bg-agy-surface shadow-[0_8px_32px_rgba(0,0,0,0.45)] transition-colors"
+        >
+          {(attachedContext.length > 0 || pendingFiles.length > 0 || activeSlashChips.length > 0) && (() => {
+            const composerPreviewImages: PreviewImageItem[] = [
+              ...pendingFiles
+                .filter((f): f is PendingUploadFile & { previewUrl: string } =>
+                  Boolean(f.previewUrl),
+                )
+                .map((f) => ({ src: f.previewUrl, name: f.name, size: f.size })),
+              ...attachedContext
+                .filter(
+                  (c): c is AttachedContext & { previewUrl: string } =>
+                    c.kind === "upload" &&
+                    Boolean(c.mimeType?.startsWith("image/")) &&
+                    Boolean(c.previewUrl),
+                )
+                .map((c) => ({
+                  src: buildApiAssetUrl(c.previewUrl),
+                  name: c.name ?? "attachment",
+                  size: c.size,
+                })),
+            ];
+            let previewCursor = 0;
+
+            return (
+            <div className="px-3 pt-2 pb-2 border-b border-white/[0.09] bg-white/[0.02] rounded-t-[19px] flex flex-wrap items-center gap-2">
+              {activeSlashChips.map((chip) => (
+                <span
+                  key={chip.id}
+                  title={chip.description || chip.command}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg bg-amber-300/[0.08] border border-amber-200/[0.18] text-amber-200/95"
+                >
+                  {chip.kind === "skill" ? (
+                    <Sparkles className="w-3 h-3 text-amber-300 shrink-0" />
+                  ) : chip.kind === "mcp" ? (
+                    <Plug className="w-3 h-3 text-amber-400 shrink-0" />
+                  ) : (
+                    <Wrench className="w-3 h-3 text-zinc-300 shrink-0" />
+                  )}
+                  <span>{chip.command}</span>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    onClick={() => removeSlashCommandFromDraft(chip.command)}
+                    aria-label={`Remove ${chip.command}`}
+                    className="-mr-1 text-amber-200/70 hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                  </Button>
+                </span>
+              ))}
+              {pendingFiles.map((item) => {
+                if (item.previewUrl) {
+                  const previewIdx = previewCursor++;
+                  return (
+                    <div
+                      key={item.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => onPreviewImages(composerPreviewImages, previewIdx)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onPreviewImages(composerPreviewImages, previewIdx);
+                        }
+                      }}
+                      title={`${item.name} (${formatBytes(item.size)})`}
+                      className="relative group w-10 h-10 shrink-0"
+                    >
+                      <div className="w-full h-full rounded-lg overflow-hidden border border-white/15 group-hover:border-amber-400/50 transition-colors bg-agy-code">
+                        <img
+                          src={item.previewUrl}
+                          alt={item.name}
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                      <Button
+                        variant="bare"
+                        size="icon-xs"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRemovePendingFile(item.id);
+                        }}
+                        aria-label={`Remove ${item.name}`}
+                        className="absolute -top-1.5 -right-1.5 bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                      >
+                        <X className="w-2.5 h-2.5" strokeWidth={2.5} />
+                      </Button>
+                    </div>
+                  );
+                }
+                return (
+                  <span
+                    key={item.id}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.11] text-zinc-200"
+                  >
+                    <FileText className="w-3 h-3 text-amber-200/90 shrink-0" />
+                    <span className="truncate max-w-44">{item.name}</span>
+                    <span className="text-[10px] text-zinc-500">{formatBytes(item.size)}</span>
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      onClick={() => onRemovePendingFile(item.id)}
+                      aria-label={`Remove ${item.name}`}
+                      className="-mr-1 text-zinc-400 hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                    </Button>
+                  </span>
+                );
+              })}
+
+              {attachedContext.map((ctx, idx) => {
+                const isImageUpload =
+                  ctx.kind === "upload" &&
+                  Boolean(ctx.mimeType?.startsWith("image/")) &&
+                  Boolean(ctx.previewUrl);
+                if (isImageUpload) {
+                  // Image uploads restored into the composer (e.g. after a revert)
+                  // must render as thumbnails like fresh pending uploads, not as a
+                  // text chip showing the server path.
+                  const previewIdx = previewCursor++;
+                  return (
+                    <div
+                      key={`${ctx.path}-${idx}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => onPreviewImages(composerPreviewImages, previewIdx)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onPreviewImages(composerPreviewImages, previewIdx);
+                        }
+                      }}
+                      title={`${ctx.name ?? "attachment"}${ctx.size ? ` (${formatBytes(ctx.size)})` : ""}`}
+                      className="relative group w-10 h-10 shrink-0"
+                    >
+                      <div className="w-full h-full rounded-lg overflow-hidden border border-white/15 group-hover:border-amber-400/50 transition-colors bg-agy-code">
+                        <img
+                          src={buildApiAssetUrl(ctx.previewUrl!)}
+                          alt={ctx.name ?? "attachment"}
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                      <Button
+                        variant="bare"
+                        size="icon-xs"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRemoveContext(idx);
+                        }}
+                        aria-label={`Remove ${ctx.name ?? ctx.path}`}
+                        className="absolute -top-1.5 -right-1.5 bg-black/90 ring-1 ring-white/25 text-zinc-300 hover:text-white hover:bg-black shadow-md opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                      >
+                        <X className="w-2.5 h-2.5" strokeWidth={2.5} />
+                      </Button>
+                    </div>
+                  );
+                }
+                return (
+                  <span
+                    key={`${ctx.path}-${idx}`}
+                    className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.11] text-amber-200/90"
+                  >
+                    <Paperclip className="w-3 h-3 text-zinc-400" />
+                    <span>
+                      {ctx.path}
+                      {ctx.startLine ? `:${ctx.startLine}-${ctx.endLine}` : ""}
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      onClick={() => onRemoveContext(idx)}
+                      aria-label={`Remove ${ctx.path}`}
+                      className="-mr-1 text-zinc-400 hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                    </Button>
+                  </span>
+                );
+              })}
+            </div>
+            );
+          })()}
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const files = e.target.files ? Array.from(e.target.files) : [];
+              if (files.length > 0) onAddFiles(files);
+              e.target.value = "";
+            }}
+          />
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const files = e.target.files ? Array.from(e.target.files) : [];
+              if (files.length > 0) onAddFiles(files);
+              e.target.value = "";
+            }}
+          />
+
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={draft}
+            onChange={(e) => {
+              setCursorPos(e.target.selectionStart ?? e.target.value.length);
+              setSlashDismissed(false);
+              onDraftChange(e.target.value);
+            }}
+            onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
+            onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
+            onSelect={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
+            onPaste={handlePaste}
+            enterKeyHint={isMobile ? "enter" : "send"}
+            onKeyDown={(e) => {
+              if (slashMenuOpen && !e.nativeEvent.isComposing) {
+                if (e.key === "ArrowDown" && filteredSlashCommands.length > 0) {
+                  e.preventDefault();
+                  setSlashHighlightIdx((i) => (i + 1) % filteredSlashCommands.length);
+                  return;
+                }
+                if (e.key === "ArrowUp" && filteredSlashCommands.length > 0) {
+                  e.preventDefault();
+                  setSlashHighlightIdx(
+                    (i) => (i - 1 + filteredSlashCommands.length) % filteredSlashCommands.length,
+                  );
+                  return;
+                }
+                if ((e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) && filteredSlashCommands.length > 0) {
+                  const chosen = filteredSlashCommands[slashHighlightIdx];
+                  if (chosen) {
+                    e.preventDefault();
+                    applySlashCommand(chosen);
+                    return;
+                  }
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setSlashDismissed(true);
+                  return;
+                }
+              }
+              // On mobile the keyboard's return key must insert a newline; sending is button-only.
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !isMobile) {
+                e.preventDefault();
+                handleSubmit();
+              }
+            }}
+            placeholder={
+              dragActive
+                ? "Thả tệp hoặc ảnh vào đây để đính kèm..."
+                : session.kind === "project"
+                  ? isMobile
+                    ? `Ask anything in ${session.projectName ?? "project"}...`
+                    : `Ask anything in ${session.projectName ?? "project"}... (/ skills & MCP · Cmd+V dán ảnh)`
+                  : isMobile
+                    ? "Ask anything..."
+                    : "Ask anything... (/ skills & MCP · Cmd+V dán ảnh)"
+            }
+            className="block w-full resize-none bg-transparent px-3 pt-3.5 pb-3 sm:px-4 sm:pt-3.5 sm:pb-1.5 text-[14px] md:text-[15px] text-zinc-100 placeholder:text-zinc-500 outline-none focus:outline-none leading-snug sm:leading-relaxed min-h-[34px] sm:min-h-[44px] max-h-[120px] md:max-h-[200px] overflow-y-auto"
+          />
+
+          <div className="relative px-1.5 sm:px-2.5 pb-1.5 sm:pb-2.5 pt-1.5 sm:pt-1 flex items-center justify-between gap-1.5 sm:gap-2">
+            <div className="flex-1 min-w-0 flex items-center gap-1">
+              {/* Attach menu: + opens separate image / file pickers */}
+              <div ref={attachMenuRef} className="relative shrink-0">
+                <Button
+                  size="icon-md"
+                  onClick={() => setOpenMenu((m) => (m === "attach" ? null : "attach"))}
+                  title="Đính kèm ảnh hoặc file (hoặc dán bằng Cmd+V)"
+                  aria-label="Attach image or file"
+                  aria-expanded={openMenu === "attach"}
+                  className={cn(
+                    TOOLBAR_BTN,
+                    "shrink-0",
+                    openMenu === "attach" && "border-white/[0.14] bg-white/[0.09] text-zinc-100",
+                  )}
+                >
+                  <Plus
+                    className={cn(
+                      "w-4 h-4 transition-transform duration-150",
+                      openMenu === "attach" && "rotate-45",
+                    )}
+                  />
+                </Button>
+                {openMenu === "attach" && (
+                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-52 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
+                    <Button
+                      variant="bare"
+                      size="auto"
+                      fullWidth
+                      align="start"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        imageInputRef.current?.click();
+                      }}
+                      className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                    >
+                      <ImageIcon className="w-4 h-4 shrink-0 text-amber-200/90" />
+                      <div className="flex-1 min-w-0 whitespace-normal">
+                        <div className="text-xs font-medium leading-tight">Upload ảnh</div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">Bộ chọn chỉ hiện ảnh</div>
+                      </div>
+                    </Button>
+                    <Button
+                      variant="bare"
+                      size="auto"
+                      fullWidth
+                      align="start"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        fileInputRef.current?.click();
+                      }}
+                      className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                    >
+                      <FileText className="w-4 h-4 shrink-0 text-amber-200/90" />
+                      <div className="flex-1 min-w-0 whitespace-normal">
+                        <div className="text-xs font-medium leading-tight">Upload file</div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">Mọi loại tệp (kể cả ảnh)</div>
+                      </div>
+                    </Button>
+                  </div>
+                )}
+              </div>
+
+              {/* Custom Model Selector Popover */}
+              <div ref={modelMenuRef} className="min-w-0 flex sm:relative">
+                <Button
+                  align="start"
+                  variant="ghost"
+                  size="md"
+                  aria-haspopup="listbox"
+                  aria-expanded={openMenu === "model"}
+                  onClick={() => setOpenMenu((m) => (m === "model" ? null : "model"))}
+                  className={cn(
+                    // Default state already carries the focus tint; opening the
+                    // picker adds the accent ring on top.
+                    "max-w-full gap-1.5 font-medium sm:px-2.5 bg-white/[0.09] text-zinc-200 hover:bg-white/[0.12] hover:text-zinc-100",
+                    openMenu === "model" && "text-zinc-100 ring-2 ring-agy-accent/40",
+                  )}
+                >
+                  <span className="truncate">{activeModelLabel}</span>
+                  {nightDiscountActive && activeModelMeta?.nightDiscountPercent && (
+                    <span className="text-[10px] font-mono text-amber-300/90 shrink-0">
+                      -{activeModelMeta.nightDiscountPercent}%
+                    </span>
+                  )}
+                </Button>
+
+                {openMenu === "model" && (
+                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-72 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40">
+                    <div className="max-h-64 overflow-y-auto space-y-px">
+                      {!models.some((m) => m.id === model) && model && (
+                        <Button
+                          align="between"
+                          variant="ghost"
+                          size="sm"
+                          fullWidth
+                          onClick={() => setOpenMenu(null)}
+                          className="gap-2 bg-white/[0.07] text-zinc-200"
+                        >
+                          <span className="truncate">{model} (hidden)</span>
+                          <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        </Button>
+                      )}
+                      {models.map((m) => {
+                        const selected = m.id === model;
+                        return (
+                          <Button
+                            align="between"
+                            key={m.id}
+                            variant="ghost"
+                            size="sm"
+                            fullWidth
+                            onClick={() => {
+                              setModel(m.id);
+                              onUpdatePrefs({ model: m.id });
+                              setOpenMenu(null);
+                            }}
+                            className={cn(
+                              "gap-2",
+                              selected
+                                ? "bg-white/[0.08] text-zinc-50 font-medium"
+                                : "text-zinc-300 hover:text-zinc-100",
+                            )}
+                          >
+                            <span className="truncate">{m.label}</span>
+                            <span className="flex items-center gap-1.5 shrink-0">
+                              {nightDiscountActive && m.nightDiscountPercent && (
+                                <span className="text-[10px] font-mono px-1.5 py-px rounded bg-amber-500/15 text-amber-300">
+                                  -{m.nightDiscountPercent}%
+                                </span>
+                              )}
+                              {selected && <Check className="w-3.5 h-3.5 text-amber-400" />}
+                            </span>
+                          </Button>
+                        );
+                      })}
+                    </div>
+                    <div className="mt-1 pt-1 border-t border-white/[0.07]">
+                      <Button
+                        align="start"
+                        variant="ghost"
+                        size="sm"
+                        fullWidth
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenSettings();
+                        }}
+                        className="gap-2"
+                      >
+                        <SlidersHorizontal className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                        <span>Manage visible models...</span>
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Custom Sandbox / Permission Mode Popover */}
+              <div ref={modeMenuRef} className="sm:relative shrink-0">
+                <Button
+                  variant="ghost"
+                  size="md"
+                  onClick={() => setOpenMenu((m) => (m === "mode" ? null : "mode"))}
+                  title={`Mode: ${activeModeMeta.label}`}
+                  aria-label={`Permission mode: ${activeModeMeta.label}`}
+                  className={cn(
+                    "gap-1 sm:gap-1.5 sm:px-2.5",
+                    openMenu === "mode" && "bg-white/[0.09] text-zinc-100",
+                  )}
+                >
+                  <ActiveModeIcon className={`w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0 ${activeModeMeta.tone}`} />
+                  <span className="hidden sm:inline">{activeModeMeta.label}</span>
+                </Button>
+
+                {openMenu === "mode" && (
+                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-80 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
+                    {SANDBOX_MODES.map((item) => {
+                      const Icon = item.icon;
+                      const selected = item.id === normalizedMode;
+                      return (
+                        <Button
+                          key={item.id}
+                          variant="bare"
+                          size="auto"
+                          fullWidth
+                          align="start"
+                          onClick={() => {
+                            setPermissionMode(item.id);
+                            onUpdatePrefs({ permissionMode: item.id });
+                            setOpenMenu(null);
+                          }}
+                          className={`px-3 py-2.5 sm:px-2.5 sm:py-2 text-left gap-2.5 ${
+                            selected
+                              ? "bg-white/[0.08] text-zinc-100"
+                              : "text-zinc-300 hover:bg-white/[0.05]"
+                          }`}
+                        >
+                          <Icon className={`w-4 h-4 sm:w-3.5 sm:h-3.5 mt-0.5 self-start shrink-0 ${item.tone}`} />
+                          <div className="flex-1 min-w-0 whitespace-normal">
+                            <div className="text-sm sm:text-xs font-medium leading-tight">{item.label}</div>
+                            <div className="text-[11.5px] sm:text-[10.5px] text-zinc-500 mt-0.5 leading-snug">
+                              {item.desc}
+                            </div>
+                          </div>
+                          {selected && (
+                            <Check className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-400 shrink-0 mt-0.5 self-start" />
+                          )}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {isRunning && hasDraftToSend && (
+                <Button
+                  variant="primary"
+                  size="icon-md"
+                  disabled={!canSend}
+                  onClick={handleSubmit}
+                  title="Xếp hàng (Enter) — tự gửi khi turn hiện tại xong"
+                  aria-label="Queue message"
+                >
+                  {isSubmitting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <ListPlus className="w-4.5 h-4.5 sm:w-4 sm:h-4" />
+                  )}
+                </Button>
+              )}
+              {isRunning ? (
+                <Button
+                  variant="bare"
+                  size="icon-md"
+                  onClick={onAbort}
+                  title="Stop generation"
+                  aria-label="Stop generation"
+                  className="bg-white/[0.07] hover:bg-rose-500/15 border border-white/[0.09] hover:border-rose-400/30 text-rose-400 hover:text-rose-300"
+                >
+                  <Square className="w-3 h-3 sm:w-2.5 sm:h-2.5 fill-current" />
+                </Button>
+              ) : (
+                <Button
+                  variant="primary"
+                  size="icon-md"
+                  disabled={!canSend}
+                  onClick={handleSubmit}
+                  title="Send (Enter)"
+                  aria-label="Send message"
+                >
+                  {isSubmitting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <ArrowUp className="w-4.5 h-4.5 sm:w-4 sm:h-4 stroke-[2.25]" />
+                  )}
+                </Button>
+              )}
+            </div>
+          </div>
+        </div>
+        </div>
+      </div>
+    </div>
+  );
+});
