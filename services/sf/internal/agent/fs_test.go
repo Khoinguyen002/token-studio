@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/base64"
 	"os"
 	"path/filepath"
@@ -55,6 +56,14 @@ func TestExecuteFSRequestOperationsAndJail(t *testing.T) {
 	binRead := executeFSRequest(root, protocol.FSRequest{ID: "5", Op: "read", Path: "sub/data.bin"})
 	if binRead.OK {
 		t.Fatalf("expected binary read to be rejected")
+	}
+	binAllow := executeFSRequest(root, protocol.FSRequest{ID: "5b", Op: "read", Path: "sub/data.bin", AllowBinary: true})
+	if !binAllow.OK {
+		t.Fatalf("expected allow_binary read to succeed: %s", binAllow.Error)
+	}
+	decBin, err := base64.StdEncoding.DecodeString(binAllow.ContentB64)
+	if err != nil || !bytes.Equal(decBin, []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01}) {
+		t.Fatalf("unexpected allow_binary bytes: err=%v bytes=%x", err, decBin)
 	}
 
 	// List + Tree + Glob + Grep

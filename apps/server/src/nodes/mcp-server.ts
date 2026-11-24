@@ -805,7 +805,17 @@ export class NodeMcpServer {
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const r = await this.runFs(ctx, { op: "read", path: scoped.nodePath }, reqSignal);
-        if ("isError" in r) return r;
+        if ("isError" in r) {
+          const first = r.content?.[0];
+          const errText = first && "text" in first ? first.text : "";
+          const ext = path.extname(scoped.displayPath).toLowerCase();
+          if (errText.toLowerCase().includes("binary") && IMAGE_ATTACHMENT_EXTS.has(ext)) {
+            return mcpToolErr(
+              `${errText}. Use node_read_image to inspect or display image files.`,
+            );
+          }
+          return r;
+        }
         const buf = Buffer.from(r.content_b64 ?? "", "base64");
         if (isLikelyBinaryBuffer(buf)) {
           const ext = path.extname(scoped.displayPath).toLowerCase();
@@ -849,10 +859,19 @@ export class NodeMcpServer {
         if (!parsed.success) return mcpToolErr("Invalid args: path required");
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
         if (!scoped.ok) return mcpToolErr(scoped.error);
-        const r = await this.runFs(ctx, { op: "read", path: scoped.nodePath }, reqSignal);
+        const r = await this.runFs(
+          ctx,
+          { op: "read", path: scoped.nodePath, allow_binary: true },
+          reqSignal,
+        );
         if ("isError" in r) {
           const first = r.content?.[0];
           const errText = first && "text" in first ? first.text : "";
+          if (errText.toLowerCase().includes("binary")) {
+            return mcpToolErr(
+              `${errText}. Remote sf agent is older than v1.4.5 and does not support binary image reads — update sf on that node via Nodes UI or "sf update".`,
+            );
+          }
           if (errText.includes("exceeds") && errText.includes("limit")) {
             return mcpToolErr(
               `${errText}. Compress/resize the image under 4MB on the node first before calling node_read_image.`,

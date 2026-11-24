@@ -952,7 +952,7 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 		if err != nil {
 			return fail(err.Error())
 		}
-		if isLikelyBinaryBytes(data) {
+		if !req.AllowBinary && isLikelyBinaryBytes(data) {
 			return fail("refusing to read binary file")
 		}
 		resp.OK = true

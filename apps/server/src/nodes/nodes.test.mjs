@@ -358,6 +358,11 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     path.join(agentRoot, "apps", "binary.dat"),
     Buffer.from([0x00, 0x01, 0x02, 0x65, 0x78, 0x70, 0x6f, 0x72, 0x74]),
   );
+  const e2ePngBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  fs.writeFileSync(path.join(agentRoot, "apps", "logo.png"), e2ePngBytes);
   fs.symlinkSync(outsideFile, path.join(agentRoot, "apps", "escape-link.txt"));
 
   const goPath = `${path.join(os.homedir(), ".local", "go", "bin")}:${process.env.PATH ?? ""}`;
@@ -591,9 +596,15 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
 
     // NodeMcpServer over HTTP JSON-RPC
     let mcpPort = 0;
+    const e2eAttachRoot = path.join(path.dirname(agentHome), "e2e-attachments");
     const nodeMcp = new NodeMcpServer({
       portProvider: () => mcpPort,
       sf,
+      attachmentsDirResolver: (sessionId) => {
+        const dir = path.join(e2eAttachRoot, sessionId);
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        return dir;
+      },
     });
     const mcpApp = new Hono();
     mcpApp.all("/internal/node-mcp", (c) => nodeMcp.handleRequest(c));
@@ -670,6 +681,25 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
 
     const binRead = await callTool(editToken.bearerToken, "node_read", { path: "apps/binary.dat" });
     assert.equal(binRead.isError, true);
+
+    // node_read on PNG rejects with node_read_image hint; node_read_image pulls real PNG bytes over live sf agent
+    const pngViaTextRead = await callTool(editToken.bearerToken, "node_read", { path: "apps/logo.png" });
+    assert.equal(pngViaTextRead.isError, true);
+    assert.match(pngViaTextRead.text, /Use node_read_image/);
+
+    const e2eImgRpc = await callMcp(editToken.bearerToken, "tools/call", {
+      name: "node_read_image",
+      arguments: { path: "apps/logo.png", caption: "E2E Logo" },
+    });
+    assert.equal(e2eImgRpc.result.isError, false);
+    assert.equal(e2eImgRpc.result.content.length, 2);
+    assert.equal(e2eImgRpc.result.content[1].type, "image");
+    assert.equal(e2eImgRpc.result.content[1].mimeType, "image/png");
+    assert.equal(e2eImgRpc.result.content[1].data, e2ePngBytes.toString("base64"));
+    const e2eImgMeta = JSON.parse(e2eImgRpc.result.content[0].text);
+    assert.match(e2eImgMeta.markdown, /^!\[E2E Logo\]\(\/api\/sessions\/sess-1\/attachments\//);
+    const savedE2ePath = path.join(e2eAttachRoot, "sess-1", e2eImgMeta.url.split("/").pop());
+    assert.equal(Buffer.compare(fs.readFileSync(savedE2ePath), e2ePngBytes), 0);
 
     const escapeRead = await callTool(editToken.bearerToken, "node_read", {
       path: "apps/escape-link.txt",
@@ -1376,9 +1406,11 @@ test("NodeMcpServer node_read_image persists attachment, checks magic bytes, and
     ["screens/evil.png", svgFake],
   ]);
 
+  let lastReadAllowBinary = null;
   const fakeSf = {
     async fsRequest(_nodeId, req) {
       if (req.op === "read") {
+        lastReadAllowBinary = Boolean(req.allow_binary);
         const b = files.get(req.path);
         if (!b) return { id: "1", ok: false, error: `ENOENT: ${req.path}` };
         return { id: "1", ok: true, content_b64: b.toString("base64"), size: b.length, mtime_ms: 1 };
@@ -1429,6 +1461,7 @@ test("NodeMcpServer node_read_image persists attachment, checks magic bytes, and
       caption: "Login [v2]\nScreen",
     });
     assert.equal(pngRes.isError, false);
+    assert.equal(lastReadAllowBinary, true);
     assert.equal(pngRes.content.length, 2);
     assert.equal(pngRes.content[0].type, "text");
     assert.equal(pngRes.content[1].type, "image");

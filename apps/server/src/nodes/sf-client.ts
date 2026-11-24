@@ -75,6 +75,7 @@ export interface SfFsRequest {
   max_depth?: number;
   max_results?: number;
   content_b64?: string;
+  allow_binary?: boolean;
 }
 
 export interface SfFsEntry {

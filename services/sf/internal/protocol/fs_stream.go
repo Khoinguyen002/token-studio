@@ -25,6 +25,7 @@ type FSRequest struct {
 	MaxDepth      int    `json:"max_depth,omitempty"`
 	MaxResults    int    `json:"max_results,omitempty"`
 	ContentB64    string `json:"content_b64,omitempty"`
+	AllowBinary   bool   `json:"allow_binary,omitempty"`
 }
 
 type FSEntry struct {
