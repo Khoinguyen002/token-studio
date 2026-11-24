@@ -103,7 +103,7 @@ export function ImagePreviewModal({
           <img
             src={current.src}
             alt={current.name}
-            className="max-w-[90vw] max-h-[80vh] w-auto h-auto object-contain rounded-xl border border-white/[0.12] bg-agy-code shadow-[0_24px_80px_rgba(0,0,0,0.85)] select-none"
+            className="max-w-[90vw] max-h-[80vh] w-auto h-auto min-w-[min(76vw,420px)] min-h-[min(62vh,420px)] object-contain rounded-xl border border-white/[0.12] bg-agy-code shadow-[0_24px_80px_rgba(0,0,0,0.85)] select-none"
           />
 
           {count > 1 && (
