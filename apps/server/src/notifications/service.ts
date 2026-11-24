@@ -413,12 +413,15 @@ export class NotificationService {
     });
   }
 
-  verifyIp(email: string, ip: string): boolean {
+  verifyIp(email: string, ip: string, verified = true): boolean {
     const res = this.db
-      .prepare("UPDATE access_ips SET verified = 1 WHERE email = ? AND ip = ?")
-      .run(email, ip);
+      .prepare("UPDATE access_ips SET verified = ? WHERE email = ? AND ip = ?")
+      .run(verified ? 1 : 0, email, ip);
     const known = this.knownIps.get(`${email}|${ip}`);
-    if (known) known.verified = true;
+    if (known) {
+      known.verified = verified;
+      known.lastAlert = Date.now();
+    }
     return Number(res.changes) > 0;
   }
 

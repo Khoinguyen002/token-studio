@@ -105,10 +105,14 @@ export function registerNotificationRoutes(app: Hono, deps: ServerDeps): void {
 
   app.post("/api/notifications/access-ips/verify", async (c) => {
     const parsed = z
-      .object({ email: z.string().min(1), ip: z.string().min(1) })
+      .object({ email: z.string().min(1), ip: z.string().min(1), verified: z.boolean().optional() })
       .safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: "Invalid body" }, 400);
-    const ok = notifications.verifyIp(parsed.data.email, parsed.data.ip);
+    const ok = notifications.verifyIp(
+      parsed.data.email,
+      parsed.data.ip,
+      parsed.data.verified ?? true,
+    );
     return ok ? c.json({ ok: true }) : c.json({ error: "IP not found" }, 404);
   });
 }

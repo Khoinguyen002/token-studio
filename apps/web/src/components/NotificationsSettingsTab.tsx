@@ -212,21 +212,19 @@ export function NotificationsSettingsTab({ onToast }: Props) {
                 </span>
                 <span className="flex items-center gap-2 shrink-0">
                   <span className="text-zinc-500">{r.hits}×</span>
-                  {!r.verified && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={busy}
-                      onClick={() =>
-                        void run(
-                          () => api.notifVerifyIp(r.email, r.ip).then(() => undefined),
-                          "Đã xác minh IP",
-                        )
-                      }
-                    >
-                      Xác minh
-                    </Button>
-                  )}
+                  <Button
+                    size="sm"
+                    variant={r.verified ? "ghost" : "secondary"}
+                    disabled={busy}
+                    onClick={() =>
+                      void run(
+                        () => api.notifVerifyIp(r.email, r.ip, !r.verified).then(() => undefined),
+                        r.verified ? "Đã bỏ xác minh IP" : "Đã xác minh IP",
+                      )
+                    }
+                  >
+                    {r.verified ? "Bỏ xác minh" : "Xác minh"}
+                  </Button>
                 </span>
               </div>
               <div className="text-zinc-500 truncate">{r.email}</div>
