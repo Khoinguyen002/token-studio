@@ -416,6 +416,14 @@ export function StudioSidebar({
     [runningMap, activityMap],
   );
 
+  const runningNodeIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of sessions) {
+      if (s.nodeId && runningMap[s.id]) set.add(s.nodeId);
+    }
+    return set;
+  }, [sessions, runningMap]);
+
   const recentSessions = useMemo(
     () => sortLive(sessions).slice(0, 5),
     [sessions, sortLive],
@@ -893,7 +901,14 @@ export function StudioSidebar({
                   <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", pm.dotClass)} />
                   <span className="flex-1 min-w-0">
                     <span className="flex items-center gap-1.5 min-w-0">
-                      <span className="text-xs font-medium truncate">{n.name}</span>
+                      <span
+                        className={cn(
+                          "text-xs font-medium truncate",
+                          runningNodeIds.has(n.id) && "agy-shimmer-text max-w-full",
+                        )}
+                      >
+                        {n.name}
+                      </span>
                       {n.isVps && (
                         <span className="text-[9.5px] font-mono px-1.5 py-px rounded-full bg-amber-500/15 text-amber-300 border border-amber-400/25 shrink-0">
                           VPS
