@@ -18,6 +18,7 @@ import {
   nodePathError,
   normalizeNodePath,
 } from "../nodes/paths.js";
+import type { NotificationService } from "../notifications/service.js";
 import type { SfClient } from "../nodes/sf-client.js";
 import type { TaskMcpServer } from "../tasks/mcp-server.js";
 import type { ScheduleManager } from "../tasks/schedule-manager.js";
@@ -44,6 +45,7 @@ export interface ServerDeps {
   taskMcpServer: TaskMcpServer;
   nodeMcpServer: NodeMcpServer;
   cfAccessVerifier: CloudflareAccessVerifier;
+  notifications: NotificationService;
   allowedHostSet: ReadonlySet<string>;
 }
 

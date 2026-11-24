@@ -503,6 +503,36 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const studio = useStudioSessions(showToast, workspaceNodeId);
 
   const navigate = useNavigate();
+  const selectSessionRef = useRef(studio.selectSession);
+  selectSessionRef.current = studio.selectSession;
+  useEffect(() => {
+    // Deep link from push notifications: `/node/<id>?session=<sessionId>`.
+    const openUrl = (raw: string) => {
+      let u: URL;
+      try {
+        u = new URL(raw, window.location.origin);
+      } catch {
+        return;
+      }
+      const sid = u.searchParams.get("session");
+      if (u.pathname === `/node/${encodeURIComponent(workspaceNodeId)}` && sid) {
+        selectSessionRef.current(sid);
+      } else if (u.pathname !== window.location.pathname) {
+        navigate(`${u.pathname}${u.search}`);
+      }
+    };
+    const params = new URLSearchParams(window.location.search);
+    const initial = params.get("session");
+    if (initial) {
+      selectSessionRef.current(initial);
+      params.delete("session");
+      const qs = params.toString();
+      window.history.replaceState({}, "", `${window.location.pathname}${qs ? `?${qs}` : ""}`);
+    }
+    const onMsg = (e: Event) => openUrl(String((e as CustomEvent).detail ?? ""));
+    window.addEventListener("studio-open-url", onMsg);
+    return () => window.removeEventListener("studio-open-url", onMsg);
+  }, [workspaceNodeId, navigate]);
   const [nodes, setNodes] = useState<RemoteNodeSummary[]>([]);
   const refreshNodes = useCallback(async () => {
     try {

@@ -5,9 +5,11 @@ import "./index.css";
 import { BrowserRouter } from "react-router-dom";
 import { App } from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { initNotifications } from "./lib/notifications";
 import { installGlobalErrorHandlers } from "./lib/telemetry";
 
 installGlobalErrorHandlers();
+initNotifications();
 
 const rootEl = document.getElementById("root");
 if (rootEl) {

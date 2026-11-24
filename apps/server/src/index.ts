@@ -10,6 +10,7 @@ import { CloudflareAccessVerifier } from "./auth/cf-access.js";
 import {
   CONVERSATIONS_ROOT,
   initRuntimeConfig,
+  STUDIO_CONFIG_DIR,
   loadStoredConfig,
   STUDIO_DB_PATH,
   STUDIO_LOGS_DIR,
@@ -27,12 +28,14 @@ import { LlmProxyManager } from "./logging/llm-proxy.js";
 import { maskSecretValue, type RedactContext } from "./logging/redact.js";
 import { LogStore } from "./logging/store.js";
 import { ModelCatalogService } from "./models/catalog.js";
+import { NotificationService } from "./notifications/service.js";
 import { NodeMcpServer } from "./nodes/mcp-server.js";
 import { SfClient } from "./nodes/sf-client.js";
 import { registerApiAuthMiddleware } from "./routes/auth-middleware.js";
 import type { ServerDeps } from "./routes/deps.js";
 import { registerLogRoutes } from "./routes/logs.js";
 import { registerMetaRoutes } from "./routes/meta.js";
+import { registerNotificationRoutes } from "./routes/notifications.js";
 import { registerNodeRoutes } from "./routes/nodes.js";
 import { registerProjectRoutes } from "./routes/projects.js";
 import { registerSessionRoutes } from "./routes/sessions.js";
@@ -269,6 +272,16 @@ if (config.authMode === "cf-access" && cfAccessVerifier.mode === "unconfigured")
   );
 }
 
+const notifications = new NotificationService(db, {
+  configDir: STUDIO_CONFIG_DIR,
+  repo,
+  sfClient,
+  loggerBus,
+  hasQueuedMessages: (id) => sessionManager.hasQueuedMessages(id),
+});
+sessionManager.subscribe((event) => notifications.handleStudioEvent(event));
+notifications.startNodeWatcher();
+
 const deps: ServerDeps = {
   config,
   repo,
@@ -285,6 +298,7 @@ const deps: ServerDeps = {
   taskMcpServer,
   nodeMcpServer,
   cfAccessVerifier,
+  notifications,
   allowedHostSet,
 };
 
@@ -297,6 +311,7 @@ registerSessionRoutes(app, deps);
 registerTaskRoutes(app, deps);
 registerWorkspaceRoutes(app, deps);
 registerNodeRoutes(app, deps);
+registerNotificationRoutes(app, deps);
 registerLogRoutes(app, deps);
 
 // ---- Local Transparent LLM Wire Proxy & Loopback MCP Bridges (MUST be registered BEFORE static fallback `*`) ----
@@ -374,6 +389,7 @@ const shutdown = async () => {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(pruneInterval);
+  notifications.stop();
   scheduleManager.shutdownAll();
   wakeupDispatcher.disposeAll();
   taskMcpServer.disposeAll();

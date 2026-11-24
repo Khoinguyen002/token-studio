@@ -14,6 +14,7 @@ import {
   CheckCircle2,
   Cpu,
   FolderGit2,
+  Bell,
   Globe,
   GripVertical,
   Plug,
@@ -36,6 +37,7 @@ import { api, type SettingsResponse } from "../lib/api";
 import { McpSettingsTab, SkillsSettingsTab } from "./ExtensionsSettingsTabs";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
+import { NotificationsSettingsTab } from "./NotificationsSettingsTab";
 import { Button } from "./ui/Button";
 
 const LogInspectorModal = lazy(() =>
@@ -50,6 +52,7 @@ export type SettingsTab =
   | "mcp"
   | "runtime"
   | "observability"
+  | "notifications"
   | "nodes";
 
 interface SettingsModalProps {
@@ -500,6 +503,7 @@ export function SettingsModal({
       badge: mcpServers.length > 0 ? String(mcpServers.length) : undefined,
     },
     { id: "runtime", label: "Runtime", icon: Cpu },
+    { id: "notifications", label: "Notifications", icon: Bell },
     { id: "observability", label: "Observability", icon: ScrollText },
   ];
 
@@ -1375,6 +1379,8 @@ export function SettingsModal({
             )}
           </div>
         )}
+
+        {activeTab === "notifications" && <NotificationsSettingsTab onToast={onToast} />}
 
         {/* TAB 4: RUNTIME & ADAPTERS */}
         {activeTab === "runtime" && (

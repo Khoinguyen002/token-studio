@@ -15,11 +15,13 @@
     "@studio/adapters": "workspace:*",
     "@studio/protocol": "workspace:*",
     "hono": "^4.13.19",
+    "web-push": "^3.6.7",
     "ws": "^8.18.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
+    "@types/web-push": "^3.6.4",
     "@types/ws": "^8.18.1",
     "typescript": "^7.0.2"
   }

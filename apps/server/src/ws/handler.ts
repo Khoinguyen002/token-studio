@@ -3,6 +3,7 @@ import type http from "node:http";
 import { StringDecoder } from "node:string_decoder";
 import { AgentClientMessageSchema } from "@studio/protocol";
 import WebSocket, { WebSocketServer } from "ws";
+import { extractClientIp } from "../notifications/service.js";
 import { assertSafeNodeId, nodePathError, normalizeNodePath } from "../nodes/paths.js";
 import {
   extractToken,
@@ -230,6 +231,16 @@ export function attachWebSocketHandler(
         socket.destroy();
         return;
       }
+
+      deps.notifications.recordAccess(
+        tokenOk ? "token" : ((cfResult as { email?: string }).email ?? "cf-access"),
+        extractClientIp((n) => {
+          const v = req.headers[n];
+          return Array.isArray(v) ? v[0] : v;
+        }),
+        req.headers["user-agent"],
+        req.headers["cf-ipcountry"] as string | undefined,
+      );
 
       if (pathname !== "/ws/terminal" && pathname !== "/ws/agent" && pathname !== "/ws/logs") {
         if (pathname === "/ws/workspace") {

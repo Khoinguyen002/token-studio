@@ -687,4 +687,61 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ command, cwd }),
     }),
+  notifConfig: () =>
+    requestJson<{
+      vapidPublicKey: string;
+      fcmEnabled: boolean;
+      devices: Array<{
+        id: string;
+        kind: "webpush" | "fcm";
+        endpoint: string;
+        label: string;
+        email: string | null;
+        prefs: { turn: boolean; node: boolean };
+        createdAt: number;
+      }>;
+    }>("/api/notifications/config"),
+  notifSubscribe: (body: {
+    endpoint: string;
+    keys: { p256dh: string; auth: string };
+    label?: string;
+  }) =>
+    requestJson<{ ok: boolean }>("/api/notifications/subscribe", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  notifRegisterFcm: (token: string, label?: string) =>
+    requestJson<{ ok: boolean }>("/api/notifications/register-fcm", {
+      method: "POST",
+      body: JSON.stringify({ token, label }),
+    }),
+  notifUnsubscribe: (endpoint: string) =>
+    requestJson<{ ok: boolean }>("/api/notifications/unsubscribe", {
+      method: "POST",
+      body: JSON.stringify({ endpoint }),
+    }),
+  notifPrefs: (endpoint: string, prefs: { turn?: boolean; node?: boolean }) =>
+    requestJson<{ ok: boolean }>("/api/notifications/prefs", {
+      method: "POST",
+      body: JSON.stringify({ endpoint, ...prefs }),
+    }),
+  notifPresence: (clientId: string, focused: boolean) =>
+    requestJson<{ ok: boolean }>("/api/notifications/presence", {
+      method: "POST",
+      body: JSON.stringify({ clientId, focused }),
+    }),
+  notifTest: () =>
+    requestJson<{ ok: boolean; sent: number }>("/api/notifications/test", { method: "POST" }),
+  notifAccessIps: () =>
+    requestJson<{
+      items: Array<{
+        email: string;
+        ip: string;
+        country: string | null;
+        userAgent: string | null;
+        firstSeen: number;
+        lastSeen: number;
+        hits: number;
+      }>;
+    }>("/api/notifications/access-ips"),
 };

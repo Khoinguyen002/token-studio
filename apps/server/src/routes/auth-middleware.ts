@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { Hono } from "hono";
+import { extractClientIp, requestEmail } from "../notifications/service.js";
 import {
   isAllowedHost,
   isAllowedOrigin,
@@ -55,6 +56,15 @@ export function registerApiAuthMiddleware(app: Hono, deps: ServerDeps): void {
       );
       return c.json({ error: "Unauthorized: invalid or missing Studio token" }, 401);
     }
+
+    const identity = cfResult.ok ? ((cfResult as { email?: string }).email ?? "cf-access") : "token";
+    requestEmail.set(c.req.raw, identity);
+    deps.notifications.recordAccess(
+      identity,
+      extractClientIp((n) => c.req.header(n)),
+      c.req.header("user-agent"),
+      c.req.header("cf-ipcountry"),
+    );
 
     if (isMutating && origin && !isAllowedOrigin(origin, allowedHostSet)) {
       loggerBus.warn(
