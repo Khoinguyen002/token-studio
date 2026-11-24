@@ -11,15 +11,31 @@ import {
   Terminal as TerminalIcon,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { api, getClientToken } from "../lib/api";
-import { CodeWorkspace, type OpenTab } from "./CodeWorkspace";
+import type { OpenTab } from "./CodeWorkspace";
 import { FileExplorer } from "./FileExplorer";
-import { GitGraph as GitGraphView } from "./GitGraph";
-import { TerminalDrawer } from "./TerminalDrawer";
 import type { NotifyFn } from "./ToastViewport";
 import { cn } from "../lib/cn";
 import { Button, TOOLBAR_BTN } from "./ui/Button";
+
+const CodeWorkspace = lazy(() =>
+  import("./CodeWorkspace").then((m) => ({ default: m.CodeWorkspace })),
+);
+const TerminalDrawer = lazy(() =>
+  import("./TerminalDrawer").then((m) => ({ default: m.TerminalDrawer })),
+);
+const GitGraphView = lazy(() =>
+  import("./GitGraph").then((m) => ({ default: m.GitGraph })),
+);
+
+function DrawerPaneFallback({ label }: { label: string }) {
+  return (
+    <div className="h-full w-full flex items-center justify-center bg-agy-canvas text-xs text-zinc-500">
+      <span className="agy-shimmer-text font-medium">{label}</span>
+    </div>
+  );
+}
 
 export type DrawerTab = "editor" | "terminal" | "git";
 
@@ -59,12 +75,19 @@ export function AuxiliaryDrawer({
   onToast,
 }: AuxiliaryDrawerProps) {
   const [activeTab, setActiveTab] = useState<DrawerTab>(initialTab);
+  const [terminalMounted, setTerminalMounted] = useState(initialTab === "terminal");
+  const [gitMounted, setGitMounted] = useState(initialTab === "git");
   const [showTree, setShowTree] = useState(true);
   const [tree, setTree] = useState<FileNode[]>([]);
   const [gitBranch, setGitBranch] = useState<string | undefined>(undefined);
   const [gitEntries, setGitEntries] = useState<GitStatusEntry[]>([]);
   const [tabsByWorkDir, setTabsByWorkDir] = useState<Record<string, WorkDirTabCache>>({});
   const [drawerWidth, setDrawerWidth] = useState(540);
+
+  useEffect(() => {
+    if (activeTab === "terminal") setTerminalMounted(true);
+    if (activeTab === "git") setGitMounted(true);
+  }, [activeTab]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sessionIdRef = useRef(sessionId);
@@ -522,45 +545,51 @@ export function AuxiliaryDrawer({
           </div>
         )}
         <div className={`flex-1 min-w-0 min-h-0 ${showTree ? "hidden md:block" : "block"}`}>
-          <CodeWorkspace
-            workDir={workDir}
-            renderSideBySide={
-              fullScreen ? drawerWidth >= 820 : drawerWidth >= 720 && !showTree
-            }
-            tabs={tabs}
-            activePath={activePath}
-            onSelectTab={(p) => updateWorkDirCache((c) => ({ ...c, activePath: p }))}
-            onCloseTab={(p) =>
-              updateWorkDirCache((c) => {
-                const next = c.tabs.filter((t) => t.path !== p);
-                const nextActive =
-                  c.activePath === p ? (next[next.length - 1]?.path ?? null) : c.activePath;
-                return { tabs: next, activePath: nextActive };
-              })
-            }
-            onChangeContent={(p, content) =>
-              updateWorkDirCache((c) => ({
-                ...c,
-                tabs: c.tabs.map((t) => (t.path === p ? { ...t, content } : t)),
-              }))
-            }
-            onSaveTab={handleSaveTab}
-            onReloadTab={handleReloadTab}
-            onToggleDiff={handleToggleDiff}
-            onAttachContext={onAttachContext}
-          />
+          <Suspense fallback={<DrawerPaneFallback label="Loading editor" />}>
+            <CodeWorkspace
+              workDir={workDir}
+              renderSideBySide={
+                fullScreen ? drawerWidth >= 820 : drawerWidth >= 720 && !showTree
+              }
+              tabs={tabs}
+              activePath={activePath}
+              onSelectTab={(p) => updateWorkDirCache((c) => ({ ...c, activePath: p }))}
+              onCloseTab={(p) =>
+                updateWorkDirCache((c) => {
+                  const next = c.tabs.filter((t) => t.path !== p);
+                  const nextActive =
+                    c.activePath === p ? (next[next.length - 1]?.path ?? null) : c.activePath;
+                  return { tabs: next, activePath: nextActive };
+                })
+              }
+              onChangeContent={(p, content) =>
+                updateWorkDirCache((c) => ({
+                  ...c,
+                  tabs: c.tabs.map((t) => (t.path === p ? { ...t, content } : t)),
+                }))
+              }
+              onSaveTab={handleSaveTab}
+              onReloadTab={handleReloadTab}
+              onToggleDiff={handleToggleDiff}
+              onAttachContext={onAttachContext}
+            />
+          </Suspense>
         </div>
       </div>
 
-      {/* Body: Terminal (stays mounted with hidden so PTY survives tab switching) */}
+      {/* Body: Terminal (mounts on first open, then stays mounted with hidden so PTY survives tab switching) */}
       <div className={`flex-1 min-h-0 ${activeTab === "terminal" ? "" : "hidden"}`}>
-        <TerminalDrawer
-          sessionId={sessionId}
-          nodeId={nodeId}
-          workspaceRoot={nodeId ? `node:${nodeId}:${workDir}` : workDir}
-          title={nodeId ? "Remote Terminal" : "Terminal"}
-          visible={visible && activeTab === "terminal"}
-        />
+        {terminalMounted && (
+          <Suspense fallback={<DrawerPaneFallback label="Loading terminal" />}>
+            <TerminalDrawer
+              sessionId={sessionId}
+              nodeId={nodeId}
+              workspaceRoot={nodeId ? `node:${nodeId}:${workDir}` : workDir}
+              title={nodeId ? "Remote Terminal" : "Terminal"}
+              visible={visible && activeTab === "terminal"}
+            />
+          </Suspense>
+        )}
       </div>
 
       {/* Body: Git (working-tree changes + commit history merged) */}
@@ -606,7 +635,11 @@ export function AuxiliaryDrawer({
 
         {/* Commit history (graph) */}
         <div className="flex-1 min-h-0">
-          <GitGraphView sessionId={sessionId} workDir={workDir} refreshNonce={refreshNonce} />
+          {gitMounted && (
+            <Suspense fallback={<DrawerPaneFallback label="Loading git history" />}>
+              <GitGraphView sessionId={sessionId} workDir={workDir} refreshNonce={refreshNonce} />
+            </Suspense>
+          )}
         </div>
       </div>
     </aside>

@@ -1584,7 +1584,7 @@ const ChatComposer = memo(function ChatComposer({
   onPreviewImages,
   onNotify,
 }: ChatComposerProps) {
-  const [adapterId, setAdapterId] = useState<AdapterId>(session.adapterId);
+  const adapterId: AdapterId = "codex";
   const [model, setModel] = useState<string>(session.model);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
   const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | null>(null);
@@ -1603,10 +1603,9 @@ const ChatComposer = memo(function ChatComposer({
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    setAdapterId(session.adapterId);
     setModel(session.model);
     setPermissionMode(session.permissionMode);
-  }, [session.id, session.adapterId, session.model, session.permissionMode]);
+  }, [session.id, session.model, session.permissionMode]);
 
   // Auto-resize textarea smoothly (1 line up to 120px on mobile, 200px on desktop)
   useEffect(() => {
@@ -1656,7 +1655,6 @@ const ChatComposer = memo(function ChatComposer({
   const ActiveModeIcon = activeModeMeta.icon;
   const activeModelMeta = models.find((m) => m.id === model);
   const activeModelLabel = activeModelMeta?.label ?? model;
-
 
   useEffect(() => {
     if (selectedAdapter && !selectedAdapter.available && selectedAdapter.reason) {
@@ -3514,7 +3512,7 @@ export function ChatCanvas({
                         ? "Continue from where you stopped and finish answering my previous request."
                         : stoppedTurn.prompt;
                       onSendPrompt(resumePrompt, {
-                        adapterId: session.adapterId ?? stoppedTurn.adapterId,
+                        adapterId: "codex",
                         model: session.model || stoppedTurn.model,
                         permissionMode: session.permissionMode ?? stoppedTurn.permissionMode,
                       });

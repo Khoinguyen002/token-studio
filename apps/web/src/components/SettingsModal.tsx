@@ -1071,32 +1071,51 @@ export function SettingsModal({
             </div>
 
             <div className="space-y-2">
-              <div className="text-xs font-semibold text-zinc-200">Adapter Diagnostics</div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-zinc-200">Adapter Diagnostics</div>
+                <span className="text-[10.5px] text-zinc-500">Pure Hub sử dụng Codex adapter</span>
+              </div>
               <div className="space-y-1.5">
-                {adapters.map((a) => (
-                  <div
-                    key={a.id}
-                    className="p-3 rounded-xl bg-agy-surface/70 border border-white/[0.07] flex items-start justify-between gap-2 text-xs"
-                  >
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-1.5 font-medium text-zinc-200">
-                        {a.available ? (
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                        ) : (
-                          <XCircle className="w-3.5 h-3.5 text-zinc-500" />
+                {adapters.map((a) => {
+                  const isCodex = a.id === "codex";
+                  return (
+                    <div
+                      key={a.id}
+                      className={`p-3 rounded-xl border flex items-start justify-between gap-2 text-xs ${
+                        isCodex
+                          ? "bg-agy-surface/70 border-white/[0.08]"
+                          : "bg-agy-surface/35 border-white/[0.05] opacity-60"
+                      }`}
+                    >
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap font-medium text-zinc-200">
+                          {a.available && isCodex ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                          )}
+                          <span>{a.label}</span>
+                          {isCodex ? (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-400/10 text-amber-300 border border-amber-400/20">
+                              Pure Hub active
+                            </span>
+                          ) : (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/[0.04] text-zinc-500 border border-white/[0.07]">
+                              Không hỗ trợ trên Pure Hub
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-zinc-400">
+                          Protocol: <span className="font-mono">{a.protocol}</span>
+                          {a.version ? ` · ${a.version}` : ""}
+                        </p>
+                        {isCodex && !a.available && a.installHint && (
+                          <p className="text-[10.5px] font-mono text-amber-300/90">{a.installHint}</p>
                         )}
-                        <span>{a.label}</span>
                       </div>
-                      <p className="text-[11px] text-zinc-400">
-                        Protocol: <span className="font-mono">{a.protocol}</span>
-                        {a.version ? ` · ${a.version}` : ""}
-                      </p>
-                      {!a.available && a.installHint && (
-                        <p className="text-[10.5px] font-mono text-amber-300/90">{a.installHint}</p>
-                      )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           </div>

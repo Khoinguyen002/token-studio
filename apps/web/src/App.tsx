@@ -8,16 +8,13 @@ import {
   type TokenPlanModel,
 } from "@studio/protocol";
 import { Laptop, RefreshCw, Server } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Navigate, Route, Routes, useNavigate, useParams } from "react-router-dom";
-import { AddProjectModal } from "./components/AddProjectModal";
-import { AuxiliaryDrawer, type DrawerTab } from "./components/AuxiliaryDrawer";
+import type { DrawerTab } from "./components/AuxiliaryDrawer";
 import { ChatCanvas } from "./components/ChatCanvas";
-import { LogInspectorModal, type LogInspectorTarget } from "./components/LogInspectorModal";
-import { NodesModal } from "./components/NodesModal";
-import { TasksDrawer } from "./components/TasksDrawer";
+import type { LogInspectorTarget } from "./components/LogInspectorModal";
 import { ResizeHandle } from "./components/ResizeHandle";
-import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
+import type { SettingsTab } from "./components/SettingsModal";
 import { StudioSidebar } from "./components/StudioSidebar";
 import {
   ToastViewport,
@@ -29,6 +26,33 @@ import { Button } from "./components/ui/Button";
 import { DRAFT_SESSION_ID, useStudioSessions } from "./hooks/useStudioSessions";
 import { useVisualViewport } from "./hooks/useVisualViewport";
 import { api, initClientToken, type HealthResponse } from "./lib/api";
+
+const AddProjectModal = lazy(() =>
+  import("./components/AddProjectModal").then((m) => ({ default: m.AddProjectModal })),
+);
+const AuxiliaryDrawer = lazy(() =>
+  import("./components/AuxiliaryDrawer").then((m) => ({ default: m.AuxiliaryDrawer })),
+);
+const LogInspectorModal = lazy(() =>
+  import("./components/LogInspectorModal").then((m) => ({ default: m.LogInspectorModal })),
+);
+const NodesModal = lazy(() =>
+  import("./components/NodesModal").then((m) => ({ default: m.NodesModal })),
+);
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })),
+);
+const TasksDrawer = lazy(() =>
+  import("./components/TasksDrawer").then((m) => ({ default: m.TasksDrawer })),
+);
+
+function useOpenedOnce(open: boolean): boolean {
+  const [mounted, setMounted] = useState(open);
+  useEffect(() => {
+    if (open) setMounted(true);
+  }, [open]);
+  return mounted;
+}
 
 const LAST_NODE_STORAGE_KEY = "token_studio_last_node";
 
@@ -184,16 +208,24 @@ function StandaloneWorkspaceView({
 
   return (
     <div className="app-viewport-fixed flex bg-agy-canvas text-zinc-100 overflow-hidden">
-      <AuxiliaryDrawer
-        sessionId={sessionId}
-        workDir={workDir}
-        nodeId={nodeId}
-        fullScreen
-        title={title}
-        initialTab={initialTab}
-        requestedFile={requestedFile}
-        onToast={showToast}
-      />
+      <Suspense
+        fallback={
+          <div className="flex-1 flex items-center justify-center bg-agy-canvas">
+            <span className="agy-shimmer-text text-[13.5px] font-medium">Loading workspace</span>
+          </div>
+        }
+      >
+        <AuxiliaryDrawer
+          sessionId={sessionId}
+          workDir={workDir}
+          nodeId={nodeId}
+          fullScreen
+          title={title}
+          initialTab={initialTab}
+          requestedFile={requestedFile}
+          onToast={showToast}
+        />
+      </Suspense>
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
@@ -324,16 +356,20 @@ function HubIndexRoute() {
         </div>
       </div>
 
-      <NodesModal
-        open={nodesOpen}
-        onClose={() => {
-          setNodesOpen(false);
-          void loadNodes();
-        }}
-        onToast={showToast}
-        onSelectWorkspace={(nid) => navigate(`/node/${encodeURIComponent(nid)}`)}
-        onNodesChanged={() => void loadNodes()}
-      />
+      {nodesOpen && (
+        <Suspense fallback={null}>
+          <NodesModal
+            open={nodesOpen}
+            onClose={() => {
+              setNodesOpen(false);
+              void loadNodes();
+            }}
+            onToast={showToast}
+            onSelectWorkspace={(nid) => navigate(`/node/${encodeURIComponent(nid)}`)}
+            onNodesChanged={() => void loadNodes()}
+          />
+        </Suspense>
+      )}
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
@@ -391,6 +427,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
   const [tasksOpen, setTasksOpen] = useState(false);
+  const addProjectMounted = useOpenedOnce(addProjectOpen);
+  const nodesMounted = useOpenedOnce(nodesOpen);
+  const settingsMounted = useOpenedOnce(settingsOpen);
+  const logsMounted = useOpenedOnce(logsOpen);
+  const tasksMounted = useOpenedOnce(tasksOpen);
   const [logsTarget, setLogsTarget] = useState<LogInspectorTarget | null>(null);
   const [turnLlmCounts, setTurnLlmCounts] = useState<Record<string, number>>({});
   const [sessionContextStats, setSessionContextStats] = useState<SessionContextStats | null>(null);
@@ -973,18 +1014,26 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
                   : "md:opacity-0 pointer-events-none"
               }`}
             >
-              <AuxiliaryDrawer
-                sessionId={activeSession.id}
-                workDir={activeSession.workDir}
-                nodeId={activeSession.nodeId ?? null}
-                width={rightWidth}
-                visible={drawerOpenVisual}
-                refreshNonce={studio.workspaceRefreshNonce}
-                requestedFile={requestedFile}
-                onAttachContext={(ctx) => studio.addAttachedContext(activeSession.id, ctx)}
-                onClose={() => setShowDrawer(false)}
-                onToast={showToast}
-              />
+              <Suspense
+                fallback={
+                  <div className="h-full w-full flex items-center justify-center bg-agy-sidebar text-xs text-zinc-500">
+                    <span className="agy-shimmer-text font-medium">Loading workspace</span>
+                  </div>
+                }
+              >
+                <AuxiliaryDrawer
+                  sessionId={activeSession.id}
+                  workDir={activeSession.workDir}
+                  nodeId={activeSession.nodeId ?? null}
+                  width={rightWidth}
+                  visible={drawerOpenVisual}
+                  refreshNonce={studio.workspaceRefreshNonce}
+                  requestedFile={requestedFile}
+                  onAttachContext={(ctx) => studio.addAttachedContext(activeSession.id, ctx)}
+                  onClose={() => setShowDrawer(false)}
+                  onToast={showToast}
+                />
+              </Suspense>
             </div>
           </div>
         </>
@@ -992,98 +1041,118 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
 
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
 
-      <AddProjectModal
-        open={addProjectOpen}
-        nodeId={workspaceNodeId}
-        onClose={() => setAddProjectOpen(false)}
-        onToast={showToast}
-        onConfirm={async (targetPath, name) => {
-          const project = await studio.addProject(targetPath, name, workspaceNodeId);
-          await studio.createProjectChat(project.id, { model: defaultNewModel });
-          showToast(`Đã thêm project "${project.name}".`, "success");
-        }}
-      />
+      {addProjectMounted && (
+        <Suspense fallback={null}>
+          <AddProjectModal
+            open={addProjectOpen}
+            nodeId={workspaceNodeId}
+            onClose={() => setAddProjectOpen(false)}
+            onToast={showToast}
+            onConfirm={async (targetPath, name) => {
+              const project = await studio.addProject(targetPath, name, workspaceNodeId);
+              await studio.createProjectChat(project.id, { model: defaultNewModel });
+              showToast(`Đã thêm project "${project.name}".`, "success");
+            }}
+          />
+        </Suspense>
+      )}
 
-      <NodesModal
-        open={nodesOpen}
-        onClose={() => setNodesOpen(false)}
-        onToast={showToast}
-        onSelectWorkspace={(nid) => handleSelectWorkspace(nid)}
-        onNodesChanged={() => void refreshNodes()}
-      />
+      {nodesMounted && (
+        <Suspense fallback={null}>
+          <NodesModal
+            open={nodesOpen}
+            onClose={() => setNodesOpen(false)}
+            onToast={showToast}
+            onSelectWorkspace={(nid) => handleSelectWorkspace(nid)}
+            onNodesChanged={() => void refreshNodes()}
+          />
+        </Suspense>
+      )}
 
-      <SettingsModal
-        open={settingsOpen}
-        initialTab={settingsInitialTab}
-        initialProjectId={settingsInitialProjectId}
-        projects={studio.projects}
-        activeProjectId={activeSession?.projectId ?? null}
-        adapters={adapters}
-        models={models}
-        nightDiscountActive={nightDiscountActive}
-        onRefreshModels={() => refreshMeta(true)}
-        onClose={() => setSettingsOpen(false)}
-        onToast={showToast}
-        onExtensionsChanged={() => setExtensionsRevision((v) => v + 1)}
-        onSaved={async () => {
-          await refreshMeta();
-          await studio.refreshLists();
-          setExtensionsRevision((v) => v + 1);
-        }}
-      />
+      {settingsMounted && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsOpen}
+            initialTab={settingsInitialTab}
+            initialProjectId={settingsInitialProjectId}
+            projects={studio.projects}
+            activeProjectId={activeSession?.projectId ?? null}
+            adapters={adapters}
+            models={models}
+            nightDiscountActive={nightDiscountActive}
+            onRefreshModels={() => refreshMeta(true)}
+            onClose={() => setSettingsOpen(false)}
+            onToast={showToast}
+            onExtensionsChanged={() => setExtensionsRevision((v) => v + 1)}
+            onSaved={async () => {
+              await refreshMeta();
+              await studio.refreshLists();
+              setExtensionsRevision((v) => v + 1);
+            }}
+          />
+        </Suspense>
+      )}
 
-      <LogInspectorModal
-        open={logsOpen}
-        activeSessionId={studio.activeSessionId}
-        target={logsTarget}
-        onClose={() => setLogsOpen(false)}
-        onToast={showToast}
-      />
+      {logsMounted && (
+        <Suspense fallback={null}>
+          <LogInspectorModal
+            open={logsOpen}
+            activeSessionId={studio.activeSessionId}
+            target={logsTarget}
+            onClose={() => setLogsOpen(false)}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
 
-      <TasksDrawer
-        open={tasksOpen}
-        sessionId={activeSession && activeSession.id !== DRAFT_SESSION_ID ? activeSession.id : null}
-        tasks={
-          activeSession && activeSession.id !== DRAFT_SESSION_ID
-            ? (studio.tasksBySession[activeSession.id] ?? [])
-            : []
-        }
-        schedules={
-          activeSession && activeSession.id !== DRAFT_SESSION_ID
-            ? (studio.schedulesBySession[activeSession.id] ?? [])
-            : []
-        }
-        wakeupPaused={
-          activeSession && activeSession.id !== DRAFT_SESSION_ID
-            ? (studio.wakeupPausedBySession[activeSession.id] ?? null)
-            : null
-        }
-        onClose={() => setTasksOpen(false)}
-        onRefresh={async () => {
-          if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
-            await studio.refreshSessionTasks(activeSession.id);
-          }
-        }}
-        onKillTask={async (taskId) => {
-          if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
-            await studio.killBackgroundTask(activeSession.id, taskId);
-          }
-        }}
-        onSendInput={async (taskId, input) => {
-          await studio.sendBackgroundTaskInput(taskId, input);
-        }}
-        onCancelSchedule={async (jobId) => {
-          if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
-            await studio.cancelScheduledJob(activeSession.id, jobId);
-          }
-        }}
-        onResumeWakeups={async () => {
-          if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
-            await studio.resumeSessionWakeups(activeSession.id);
-          }
-        }}
-        onToast={showToast}
-      />
+      {tasksMounted && (
+        <Suspense fallback={null}>
+          <TasksDrawer
+            open={tasksOpen}
+            sessionId={activeSession && activeSession.id !== DRAFT_SESSION_ID ? activeSession.id : null}
+            tasks={
+              activeSession && activeSession.id !== DRAFT_SESSION_ID
+                ? (studio.tasksBySession[activeSession.id] ?? [])
+                : []
+            }
+            schedules={
+              activeSession && activeSession.id !== DRAFT_SESSION_ID
+                ? (studio.schedulesBySession[activeSession.id] ?? [])
+                : []
+            }
+            wakeupPaused={
+              activeSession && activeSession.id !== DRAFT_SESSION_ID
+                ? (studio.wakeupPausedBySession[activeSession.id] ?? null)
+                : null
+            }
+            onClose={() => setTasksOpen(false)}
+            onRefresh={async () => {
+              if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+                await studio.refreshSessionTasks(activeSession.id);
+              }
+            }}
+            onKillTask={async (taskId) => {
+              if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+                await studio.killBackgroundTask(activeSession.id, taskId);
+              }
+            }}
+            onSendInput={async (taskId, input) => {
+              await studio.sendBackgroundTaskInput(taskId, input);
+            }}
+            onCancelSchedule={async (jobId) => {
+              if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+                await studio.cancelScheduledJob(activeSession.id, jobId);
+              }
+            }}
+            onResumeWakeups={async () => {
+              if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+                await studio.resumeSessionWakeups(activeSession.id);
+              }
+            }}
+            onToast={showToast}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
