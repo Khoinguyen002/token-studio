@@ -18,6 +18,7 @@ import {
   nodePathError,
   normalizeNodePath,
 } from "../nodes/paths.js";
+import type { AndroidReleaseService } from "../android/release-service.js";
 import type { NotificationService } from "../notifications/service.js";
 import type { SfClient } from "../nodes/sf-client.js";
 import type { TaskMcpServer } from "../tasks/mcp-server.js";
@@ -46,6 +47,7 @@ export interface ServerDeps {
   nodeMcpServer: NodeMcpServer;
   cfAccessVerifier: CloudflareAccessVerifier;
   notifications: NotificationService;
+  androidReleases: AndroidReleaseService;
   allowedHostSet: ReadonlySet<string>;
 }
 

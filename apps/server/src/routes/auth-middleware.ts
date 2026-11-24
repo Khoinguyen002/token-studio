@@ -29,14 +29,16 @@ export function registerApiAuthMiddleware(app: Hono, deps: ServerDeps): void {
       return c.json({ error: "Forbidden host" }, 403);
     }
 
-    const isAttachmentRead =
-      method === "GET" && /^\/api\/sessions\/[^/]+\/attachments\/[^/]+$/.test(reqPath);
+    const isDirectAssetRead =
+      method === "GET" &&
+      (/^\/api\/sessions\/[^/]+\/attachments\/[^/]+$/.test(reqPath) ||
+        reqPath === "/api/android/download");
     const token =
       c.req.header("x-studio-token") ??
       (c.req.header("authorization")?.startsWith("Bearer ")
         ? c.req.header("authorization")?.slice(7).trim()
         : undefined) ??
-      (isAttachmentRead ? c.req.query("token") : undefined);
+      (isDirectAssetRead ? c.req.query("token") : undefined);
 
     const origin = c.req.header("origin");
     const isMutating = !["GET", "HEAD", "OPTIONS"].includes(method);

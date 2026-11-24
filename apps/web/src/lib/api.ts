@@ -158,6 +158,25 @@ export interface HealthResponse {
   activeSessions: ActiveSessionRuntimeSummary[];
 }
 
+export interface AndroidLatestInfo {
+  available: boolean;
+  repo: string;
+  tag: string;
+  reason?: string;
+  assetId?: number;
+  fileName?: string;
+  sizeBytes?: number;
+  updatedAt?: string;
+  downloadUrl?: string;
+  versionName?: string;
+  versionCode?: number;
+  buildType?: "release" | "debug";
+  hasFirebase?: boolean;
+  commitSha?: string;
+  builtAt?: string;
+  runId?: string;
+}
+
 export interface SettingsResponse {
   apiKeyConfigured: boolean;
   apiKeySource: "env" | "config" | "none";
@@ -732,6 +751,10 @@ export const api = {
     }),
   notifTest: () =>
     requestJson<{ ok: boolean; sent: number }>("/api/notifications/test", { method: "POST" }),
+  androidLatest: (refresh = false) =>
+    requestJson<AndroidLatestInfo>(
+      refresh ? "/api/android/latest?refresh=1" : "/api/android/latest",
+    ),
   notifAccessIps: () =>
     requestJson<{
       items: Array<{

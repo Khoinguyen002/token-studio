@@ -43,6 +43,12 @@ jobs:
       - name: Run tasks & schedules tests
         run: node --test apps/server/src/tasks/tasks.test.mjs
 
+      - name: Run notifications tests
+        run: node --test apps/server/src/notifications/notifications.test.mjs
+
+      - name: Run android release proxy tests
+        run: node --test apps/server/src/android/android.test.mjs
+
   sf-go:
     name: ssh-fleet (Go) Test & Vet
     runs-on: ubuntu-latest

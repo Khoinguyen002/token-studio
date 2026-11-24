@@ -27,6 +27,7 @@ import {
   Server,
   ShieldCheck,
   SlidersHorizontal,
+  Smartphone,
   Sparkles,
   Trash2,
   X,
@@ -37,6 +38,7 @@ import { api, type SettingsResponse } from "../lib/api";
 import { McpSettingsTab, SkillsSettingsTab } from "./ExtensionsSettingsTabs";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
+import { AndroidAppSettingsTab } from "./AndroidAppSettingsTab";
 import { NotificationsSettingsTab } from "./NotificationsSettingsTab";
 import { Button } from "./ui/Button";
 
@@ -53,6 +55,7 @@ export type SettingsTab =
   | "runtime"
   | "observability"
   | "notifications"
+  | "mobile"
   | "nodes";
 
 interface SettingsModalProps {
@@ -504,6 +507,7 @@ export function SettingsModal({
     },
     { id: "runtime", label: "Runtime", icon: Cpu },
     { id: "notifications", label: "Notifications", icon: Bell },
+    { id: "mobile", label: "Android App", icon: Smartphone },
     { id: "observability", label: "Observability", icon: ScrollText },
   ];
 
@@ -1381,6 +1385,7 @@ export function SettingsModal({
         )}
 
         {activeTab === "notifications" && <NotificationsSettingsTab onToast={onToast} />}
+        {activeTab === "mobile" && <AndroidAppSettingsTab onToast={onToast} />}
 
         {/* TAB 4: RUNTIME & ADAPTERS */}
         {activeTab === "runtime" && (
@@ -1514,7 +1519,9 @@ export function SettingsModal({
                 ? "Thay đổi ở Skills & MCP được lưu ngay lập tức"
                 : activeTab === "observability"
                   ? "Observability & LLM wire — chỉ đọc"
-                  : "Đang chỉnh sửa cấp Global"}
+                  : activeTab === "notifications" || activeTab === "mobile"
+                    ? "Thông báo & ứng dụng Android"
+                    : "Đang chỉnh sửa cấp Global"}
         </span>
         <div className="flex items-center gap-2 shrink-0 ml-auto">
           <Button variant="secondary" size="md" onClick={onClose}>
@@ -1542,7 +1549,7 @@ export function SettingsModal({
               <Save className="w-3.5 h-3.5" />
               <span>{saving ? "Saving..." : "Save Node Settings"}</span>
             </Button>
-          ) : activeTab === "skills" || activeTab === "mcp" || activeTab === "observability" ? null : (
+          ) : activeTab === "skills" || activeTab === "mcp" || activeTab === "observability" || activeTab === "notifications" || activeTab === "mobile" ? null : (
             <Button
               variant="primary"
               size="md"

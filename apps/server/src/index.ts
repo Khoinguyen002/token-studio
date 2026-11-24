@@ -28,6 +28,7 @@ import { LlmProxyManager } from "./logging/llm-proxy.js";
 import { maskSecretValue, type RedactContext } from "./logging/redact.js";
 import { LogStore } from "./logging/store.js";
 import { ModelCatalogService } from "./models/catalog.js";
+import { AndroidReleaseService } from "./android/release-service.js";
 import { NotificationService } from "./notifications/service.js";
 import { NodeMcpServer } from "./nodes/mcp-server.js";
 import { SfClient } from "./nodes/sf-client.js";
@@ -35,6 +36,7 @@ import { registerApiAuthMiddleware } from "./routes/auth-middleware.js";
 import type { ServerDeps } from "./routes/deps.js";
 import { registerLogRoutes } from "./routes/logs.js";
 import { registerMetaRoutes } from "./routes/meta.js";
+import { registerAndroidRoutes } from "./routes/android.js";
 import { registerNotificationRoutes } from "./routes/notifications.js";
 import { registerNodeRoutes } from "./routes/nodes.js";
 import { registerProjectRoutes } from "./routes/projects.js";
@@ -282,6 +284,10 @@ const notifications = new NotificationService(db, {
 sessionManager.subscribe((event) => notifications.handleStudioEvent(event));
 notifications.startNodeWatcher();
 
+const androidReleases = new AndroidReleaseService({
+  cacheDir: path.join(STUDIO_CONFIG_DIR, "cache", "android"),
+});
+
 const deps: ServerDeps = {
   config,
   repo,
@@ -299,6 +305,7 @@ const deps: ServerDeps = {
   nodeMcpServer,
   cfAccessVerifier,
   notifications,
+  androidReleases,
   allowedHostSet,
 };
 
@@ -312,6 +319,7 @@ registerTaskRoutes(app, deps);
 registerWorkspaceRoutes(app, deps);
 registerNodeRoutes(app, deps);
 registerNotificationRoutes(app, deps);
+registerAndroidRoutes(app, deps);
 registerLogRoutes(app, deps);
 
 // ---- Local Transparent LLM Wire Proxy & Loopback MCP Bridges (MUST be registered BEFORE static fallback `*`) ----
