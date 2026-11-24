@@ -257,7 +257,7 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     acpArgs: stored.acpArgs ?? process.env.ACP_ARGS ?? "--acp",
     enabledModels: Array.isArray(stored.enabledModels) ? stored.enabledModels : null,
     nodeOverrides: stored.nodeOverrides ?? {},
-    inlineCodeColor: stored.inlineCodeColor ?? "coastal",
+    inlineCodeColor: stored.inlineCodeColor ?? "amber",
     sfHub: {
       url: envSfUrl || fallbackSfUrl || "http://127.0.0.1:8090",
       token: envSfToken || fallbackSfToken,

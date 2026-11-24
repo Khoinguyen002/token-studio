@@ -143,7 +143,7 @@ export function SettingsModal({
   const [nodeModelOverride, setNodeModelOverride] = useState("");
   const [nodeInheritPrompt, setNodeInheritPrompt] = useState(true);
   const [nodePromptOverride, setNodePromptOverride] = useState("");
-  const [inlineCodeColor, setInlineCodeColor] = useState<"coastal" | "amber" | "zinc">("coastal");
+  const [inlineCodeColor, setInlineCodeColor] = useState<"coastal" | "amber" | "zinc">("amber");
 
   const modelById = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
 
@@ -189,7 +189,7 @@ export function SettingsModal({
         setAcpCommand(s.acpCommand);
         setAcpArgs(s.acpArgs);
         setNodeOverrides(s.nodeOverrides ?? {});
-        setInlineCodeColor(s.inlineCodeColor ?? "coastal");
+        setInlineCodeColor(s.inlineCodeColor ?? "amber");
         setSelectedNodeId((prev) =>
           prev && nodes.some((n) => n.id === prev) ? prev : (nodes[0]?.id ?? ""),
         );
@@ -428,6 +428,7 @@ export function SettingsModal({
 
   const tabs: Array<{ id: SettingsTab; label: string; icon: typeof Globe; badge?: string }> = [
     { id: "global", label: "Global", icon: Globe },
+    { id: "nodes", label: "Nodes", icon: Server },
     {
       id: "projects",
       label: "Projects",
@@ -453,7 +454,6 @@ export function SettingsModal({
       badge: mcpServers.length > 0 ? String(mcpServers.length) : undefined,
     },
     { id: "runtime", label: "Runtime", icon: Cpu },
-    { id: "nodes", label: "Nodes", icon: Server },
     { id: "observability", label: "Observability", icon: ScrollText },
   ];
 
@@ -575,11 +575,11 @@ export function SettingsModal({
                   }
                   className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
                 >
-                  <option value="coastal" className="bg-agy-surface">
-                    Coastal teal (nổi bật)
-                  </option>
                   <option value="amber" className="bg-agy-surface">
-                    Champagne amber
+                    Champagne amber (nổi bật)
+                  </option>
+                  <option value="coastal" className="bg-agy-surface">
+                    Coastal teal
                   </option>
                   <option value="zinc" className="bg-agy-surface">
                     Zinc bright (neutral)

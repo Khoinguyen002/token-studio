@@ -636,7 +636,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     visibleModels[0]?.id;
 
   useEffect(() => {
-    document.documentElement.dataset.codeChip = health?.inlineCodeColor ?? "coastal";
+    document.documentElement.dataset.codeChip = health?.inlineCodeColor ?? "amber";
   }, [health?.inlineCodeColor]);
 
   const completedTurnKey = activeSession

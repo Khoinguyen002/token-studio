@@ -46,21 +46,27 @@
   --app-height: 100vh;
   --app-top: 0px;
   /* Inline code chip palette — switched by Settings → Global (data-code-chip). */
-  --code-chip-fg: var(--color-coastal-200);
-  --code-chip-bg: rgb(23 37 41 / 0.55);
-  --code-chip-border: rgb(108 163 176 / 0.35);
+  --code-chip-fg: var(--color-amber-100);
+  --code-chip-bg: rgb(152 134 107 / 0.22);
+  --code-chip-border: rgb(179 162 134 / 0.5);
 }
 
 :root[data-code-chip="amber"] {
-  --code-chip-fg: var(--color-amber-200);
-  --code-chip-bg: rgb(202 188 165 / 0.1);
-  --code-chip-border: rgb(202 188 165 / 0.3);
+  --code-chip-fg: var(--color-amber-100);
+  --code-chip-bg: rgb(152 134 107 / 0.22);
+  --code-chip-border: rgb(179 162 134 / 0.5);
+}
+
+:root[data-code-chip="coastal"] {
+  --code-chip-fg: var(--color-coastal-100);
+  --code-chip-bg: rgb(60 132 147 / 0.28);
+  --code-chip-border: rgb(108 163 176 / 0.55);
 }
 
 :root[data-code-chip="zinc"] {
-  --code-chip-fg: var(--color-zinc-100);
-  --code-chip-bg: rgb(255 255 255 / 0.08);
-  --code-chip-border: rgb(255 255 255 / 0.16);
+  --code-chip-fg: var(--color-zinc-50);
+  --code-chip-bg: rgb(255 255 255 / 0.12);
+  --code-chip-border: rgb(255 255 255 / 0.28);
 }
 
 @supports (height: 100dvh) {
