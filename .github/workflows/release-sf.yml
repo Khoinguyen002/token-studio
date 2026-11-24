@@ -1,0 +1,103 @@
+name: Release sf (ssh-fleet)
+
+on:
+  push:
+    tags:
+      - "sf-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. v1.4.2). Defaults to services/sf/VERSION"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-sf-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-sf:
+    name: Build & Publish sf Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: services/sf/go.mod
+
+      - name: Run Go race tests & vet
+        run: |
+          cd services/sf
+          go test -race -count=1 ./...
+          go vet ./...
+
+      - name: Resolve release version and tag
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          FILE_VER="$(tr -d ' \t\r\n' < services/sf/VERSION)"
+
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            TAG="$REF_NAME"
+            VER="${TAG#sf-}"
+            if [[ "$VER" != "$FILE_VER" ]]; then
+              echo "ERROR: Tag $TAG (version $VER) does not match services/sf/VERSION ($FILE_VER)" >&2
+              exit 1
+            fi
+          else
+            VER="${INPUT_VERSION:-$FILE_VER}"
+            VER="${VER#sf-}"
+            if [[ "$VER" != v* ]]; then
+              VER="v${VER}"
+            fi
+            TAG="sf-${VER}"
+          fi
+
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=${TAG}, version=${VER}"
+
+      - name: Build cross-platform sf binaries
+        env:
+          SF_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/build-sf.sh release-out
+          rm -f release-out/sf
+          cat release-out/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            release-out/sf-linux-amd64
+            release-out/sf-linux-arm64
+            release-out/sf-darwin-amd64
+            release-out/sf-darwin-arm64
+            release-out/sf-windows-amd64.exe
+            release-out/SHA256SUMS.txt
+            release-out/VERSION
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --target "$TARGET_SHA" \
+              --title "sf ${VERSION}" \
+              --generate-notes
+          fi
