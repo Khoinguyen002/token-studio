@@ -852,17 +852,18 @@ export function ChatCanvas({
                 className={cn(
                   TOOLBAR_BTN,
                   "relative gap-1.5 transition-colors px-2 md:px-2",
+                  runningTaskCount > 0 && "border-amber-400/35 bg-amber-500/[0.06]",
                   wakeupPaused && "border-amber-400/40 text-amber-200",
                 )}
               >
                 <Activity
                   className={cn(
                     "w-4.5 h-4.5 sm:w-3.5 sm:h-3.5",
-                    runningTaskCount > 0 ? "text-amber-300" : "",
+                    runningTaskCount > 0 ? "text-amber-300 animate-pulse sm:animate-none" : "",
                   )}
                 />
                 <span className="hidden sm:inline">
-                  <span className={runningTaskCount > 0 ? "agy-shimmer-text font-medium" : undefined}>
+                  <span className={runningTaskCount > 0 ? "agy-shimmer-amber font-medium" : undefined}>
                     Tasks
                   </span>
                 </span>

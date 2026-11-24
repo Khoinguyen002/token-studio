@@ -513,12 +513,38 @@ export const ActivityBatchView = memo(function ActivityBatchView({
     const isRunningTool = isActiveBatch && !finished;
     const isInterruptedTool = !isLive && !finished;
     const relFile = extractRelativeToolFile(tool.input, workDir);
+    const editInfo = parseToolEditInfo(tool, workDir);
     const open = expandedItems[tool.id] ?? false;
     const toolMs =
       tool.startedAt !== undefined
         ? Math.max(0, (tool.finishedAt ?? (isActiveBatch ? nowTick : tool.startedAt)) - tool.startedAt)
         : undefined;
     const toolElapsed = formatElapsed(toolMs);
+
+    if (editInfo) {
+      return (
+        <div className="space-y-1">
+          <EditToolRow
+            tool={tool}
+            editInfo={editInfo}
+            isRunningTool={isRunningTool}
+            isInterruptedTool={isInterruptedTool}
+            elapsed={toolElapsed}
+            open={open}
+            onToggle={() => toggleItem(tool.id)}
+            onOpenFile={onOpenFile}
+          />
+          {open && (
+            <ToolTraceDetail
+              tool={tool}
+              relFile={editInfo.relFile ?? relFile}
+              editInfo={editInfo}
+              onOpenFile={onOpenFile}
+            />
+          )}
+        </div>
+      );
+    }
 
     return (
       <div className="space-y-1">
@@ -566,6 +592,8 @@ export const ActivityBatchView = memo(function ActivityBatchView({
 
   // Case 2: Unified Batch Layout (keeps ThinkingBlockView mounted across thinking -> tools handoff)
   const showParentHeader = batch.tools.length > 0;
+  const singleEditTool = batch.tools.length === 1 ? batch.tools[0]! : null;
+  const singleEditInfo = singleEditTool ? parseToolEditInfo(singleEditTool, workDir) : null;
   const summaryTitle = summarizeActivityBatch(batch, workDir, isRunning);
   const hasAnyError = batch.tools.some((t) => t.isError);
   const hasAnyInterrupted = !isLive && batch.tools.some((t) => t.output === undefined);
@@ -574,42 +602,54 @@ export const ActivityBatchView = memo(function ActivityBatchView({
 
   return (
     <div className="space-y-1">
-      {showParentHeader && (
-        <button
-          type="button"
-          onClick={() => setUserToggled(!isExpanded)}
-          className="group/batch inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-100 transition-colors text-left"
-        >
-          <span
-            className={`truncate ${
-              isRunning
-                ? "agy-shimmer-text font-medium"
-                : hasAnyInterrupted
-                  ? "text-zinc-400"
-                  : "text-zinc-300/90"
-            }`}
+      {showParentHeader &&
+        (singleEditTool && singleEditInfo ? (
+          <EditToolRow
+            tool={singleEditTool}
+            editInfo={singleEditInfo}
+            isRunningTool={isRunning}
+            isInterruptedTool={hasAnyInterrupted}
+            elapsed={batchElapsed}
+            open={isExpanded}
+            onToggle={() => setUserToggled(!isExpanded)}
+            onOpenFile={onOpenFile}
+          />
+        ) : (
+          <button
+            type="button"
+            onClick={() => setUserToggled(!isExpanded)}
+            className="group/batch inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-100 transition-colors text-left"
           >
-            {summaryTitle}
-          </span>
-          {batchElapsed && (
-            <>
-              <span className="text-zinc-600 shrink-0">·</span>
-              <span className="text-[12px] text-zinc-500 tabular-nums shrink-0">{batchElapsed}</span>
-            </>
-          )}
-          {hasAnyError && <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />}
-          {hasAnyInterrupted && (
-            <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
-              (interrupted)
+            <span
+              className={`truncate ${
+                isRunning
+                  ? "agy-shimmer-text font-medium"
+                  : hasAnyInterrupted
+                    ? "text-zinc-400"
+                    : "text-zinc-300/90"
+              }`}
+            >
+              {summaryTitle}
             </span>
-          )}
-          {isExpanded ? (
-            <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-          ) : (
-            <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/batch:text-zinc-300 shrink-0 transition-colors" />
-          )}
-        </button>
-      )}
+            {batchElapsed && (
+              <>
+                <span className="text-zinc-600 shrink-0">·</span>
+                <span className="text-[12px] text-zinc-500 tabular-nums shrink-0">{batchElapsed}</span>
+              </>
+            )}
+            {hasAnyError && <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />}
+            {hasAnyInterrupted && (
+              <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
+                (interrupted)
+              </span>
+            )}
+            {isExpanded ? (
+              <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/batch:text-zinc-300 shrink-0 transition-colors" />
+            )}
+          </button>
+        ))}
 
       <div
         className={`grid transition-[grid-template-rows,opacity] duration-250 ease-out ${
@@ -634,7 +674,17 @@ export const ActivityBatchView = memo(function ActivityBatchView({
               />
             )}
 
-            {displayItems.map((item) => {
+            {singleEditTool && singleEditInfo ? (
+              isExpanded && (
+                <ToolTraceDetail
+                  tool={singleEditTool}
+                  relFile={singleEditInfo.relFile ?? extractRelativeToolFile(singleEditTool.input, workDir)}
+                  editInfo={singleEditInfo}
+                  onOpenFile={onOpenFile}
+                />
+              )
+            ) : (
+              displayItems.map((item) => {
               if (item.kind === "read_group") {
                 const open = expandedItems[item.id] ?? false;
                 const anyPending = isActiveBatch && item.tools.some((t) => t.output === undefined);
@@ -775,7 +825,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                   )}
                 </div>
               );
-            })}
+            }))}
           </div>
         </div>
       </div>

@@ -263,15 +263,31 @@ a:focus-visible,
   color: transparent;
   background-image: linear-gradient(
     105deg,
-    rgba(212, 212, 216, 0.92) 38%,
+    rgba(161, 161, 170, 0.72) 34%,
     rgba(250, 250, 250, 1) 50%,
-    rgba(212, 212, 216, 0.92) 62%
+    rgba(161, 161, 170, 0.72) 66%
   );
-  background-size: 300% 100%;
+  background-size: 240% 100%;
   background-clip: text;
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
-  animation: agy-shimmer 1.8s linear infinite;
+  animation: agy-shimmer 1.5s linear infinite;
+}
+
+.agy-shimmer-amber {
+  display: inline-block;
+  color: transparent;
+  background-image: linear-gradient(
+    105deg,
+    rgba(179, 162, 134, 0.8) 32%,
+    rgba(248, 246, 242, 1) 50%,
+    rgba(179, 162, 134, 0.8) 68%
+  );
+  background-size: 240% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: agy-shimmer 1.5s linear infinite;
 }
 
 .agy-think-fade-top {
@@ -299,8 +315,9 @@ a:focus-visible,
     scroll-behavior: auto !important;
   }
 
-  .agy-shimmer-text {
-    animation-duration: 2.8s !important;
+  .agy-shimmer-text,
+  .agy-shimmer-amber {
+    animation-duration: 2.6s !important;
     animation-iteration-count: infinite !important;
   }
 }
