@@ -11,6 +11,7 @@ import {
   ArrowUpCircle,
   Cable,
   Check,
+  ChevronDown,
   ChevronRight,
   Coffee,
   Copy,
@@ -37,7 +38,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "../lib/api";
 import { cn } from "../lib/cn";
 import { canWakeNode, getPowerStateMeta } from "../lib/node-status";
@@ -508,19 +509,20 @@ export function NodesModal({
   const [wolRelayId, setWolRelayId] = useState("");
   const [wolSaving, setWolSaving] = useState(false);
 
-  // File browser / editor / exec state
+  // File browser / editor state
   const [cwd, setCwd] = useState("");
   const [entries, setEntries] = useState<RemoteDirEntry[]>([]);
+  const [treeCache, setTreeCache] = useState<Record<string, RemoteDirEntry[]>>({});
+  const treeCacheRef = useRef<Record<string, RemoteDirEntry[]>>({});
+  treeCacheRef.current = treeCache;
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [treeLoading, setTreeLoading] = useState<Record<string, boolean>>({});
   const [loadingDir, setLoadingDir] = useState(false);
   const [dirError, setDirError] = useState<string | null>(null);
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
   const [creating, setCreating] = useState<"file" | "directory" | null>(null);
   const [newEntryName, setNewEntryName] = useState("");
-  const [execOpen, setExecOpen] = useState(false);
-  const [execInput, setExecInput] = useState("");
-  const [execBusy, setExecBusy] = useState(false);
-  const [execResult, setExecResult] = useState<{ exitCode: number; output: string } | null>(null);
 
   // Wake Relays tab state
   const [newRelayName, setNewRelayName] = useState("");
@@ -571,22 +573,97 @@ export function NodesModal({
     }
   }, []);
 
-  const loadDir = useCallback(async (nodeId: string, dirPath: string) => {
-    setLoadingDir(true);
-    setDirError(null);
-    try {
-      const res = await api.nodeList(nodeId, dirPath);
-      if (selectedIdRef.current !== nodeId) return;
-      setEntries(res.entries);
-      setCwd(dirPath);
-    } catch (err) {
-      if (selectedIdRef.current !== nodeId) return;
-      setEntries([]);
-      setDirError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (selectedIdRef.current === nodeId) setLoadingDir(false);
-    }
+  const fetchTreeDirs = useCallback(async (nodeId: string, rel: string): Promise<RemoteDirEntry[]> => {
+    const res = await api.nodeList(nodeId, rel);
+    return res.entries
+      .filter((e) => e.type === "directory")
+      .sort((a, b) => a.name.localeCompare(b.name));
   }, []);
+
+  const loadDir = useCallback(
+    async (nodeId: string, dirPath: string) => {
+      setLoadingDir(true);
+      setDirError(null);
+      try {
+        const res = await api.nodeList(nodeId, dirPath);
+        if (selectedIdRef.current !== nodeId) return;
+        const sorted = [...res.entries].sort((a, b) =>
+          a.type === b.type ? a.name.localeCompare(b.name) : a.type === "directory" ? -1 : 1,
+        );
+        const dirs = sorted.filter((e) => e.type === "directory");
+        setEntries(sorted);
+        setCwd(dirPath);
+        setTreeCache((prev) => {
+          const next = { ...prev, [dirPath]: dirs };
+          treeCacheRef.current = next;
+          return next;
+        });
+
+        const chain: string[] = [""];
+        if (dirPath) {
+          const parts = dirPath.split("/");
+          for (let i = 1; i <= parts.length; i++) chain.push(parts.slice(0, i).join("/"));
+        }
+        const missing = chain
+          .slice(0, -1)
+          .filter((p) => p !== dirPath && treeCacheRef.current[p] === undefined);
+        if (missing.length > 0) {
+          const loaded = await Promise.all(
+            missing.map(async (p) => [p, await fetchTreeDirs(nodeId, p)] as const),
+          );
+          if (selectedIdRef.current !== nodeId) return;
+          setTreeCache((prev) => {
+            const next = { ...prev };
+            for (const [p, list] of loaded) next[p] = list;
+            treeCacheRef.current = next;
+            return next;
+          });
+        }
+        setExpanded((prev) => {
+          const next = { ...prev };
+          for (const p of chain.slice(0, -1)) next[p] = true;
+          return next;
+        });
+      } catch (err) {
+        if (selectedIdRef.current !== nodeId) return;
+        setEntries([]);
+        setDirError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (selectedIdRef.current === nodeId) setLoadingDir(false);
+      }
+    },
+    [fetchTreeDirs],
+  );
+
+  const toggleTreeExpand = useCallback(
+    async (nodeId: string, path: string) => {
+      if (expanded[path]) {
+        setExpanded((prev) => ({ ...prev, [path]: false }));
+        return;
+      }
+      if (treeCacheRef.current[path] === undefined) {
+        setTreeLoading((prev) => ({ ...prev, [path]: true }));
+        try {
+          const dirs = await fetchTreeDirs(nodeId, path);
+          if (selectedIdRef.current !== nodeId) return;
+          setTreeCache((prev) => {
+            const next = { ...prev, [path]: dirs };
+            treeCacheRef.current = next;
+            return next;
+          });
+        } catch (err) {
+          onToast(err instanceof Error ? err.message : "Failed to load folders", "error");
+          return;
+        } finally {
+          if (selectedIdRef.current === nodeId) {
+            setTreeLoading((prev) => ({ ...prev, [path]: false }));
+          }
+        }
+      }
+      setExpanded((prev) => ({ ...prev, [path]: true }));
+    },
+    [expanded, fetchTreeDirs, onToast],
+  );
 
   useEffect(() => {
     if (!open) {
@@ -656,11 +733,14 @@ export function NodesModal({
       setUnlockPassword("");
       setWolOpen(false);
       setEntries([]);
+      treeCacheRef.current = {};
+      setTreeCache({});
+      setExpanded({});
+      setTreeLoading({});
       setDirError(null);
       setCwd("");
       setTabs([]);
       setActivePath(null);
-      setExecResult(null);
       setDetailTab("files");
       if (node && node.online) {
         void loadDir(node.id, "");
@@ -1040,21 +1120,42 @@ export function NodesModal({
     }
   };
 
-  const runExec = async () => {
-    const command = execInput.trim();
-    if (!command || !selectedId || execBusy) return;
-    setExecBusy(true);
-    setExecResult(null);
-    try {
-      const res = await api.nodeExec(selectedId, command, cwd || undefined);
-      setExecResult(res);
-      await loadDir(selectedId, cwdRef.current);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Exec failed", "error");
-    } finally {
-      setExecBusy(false);
-    }
-  };
+  const renderFolderTree = (nodeId: string, parentPath: string, depth: number): ReactNode =>
+    (treeCache[parentPath] ?? []).map((entry) => (
+      <div key={entry.path}>
+        <div
+          className={cn(
+            "flex items-center gap-1 pr-1.5 py-1 md:py-0.5 min-h-8 md:min-h-0 cursor-pointer transition-colors",
+            cwd === entry.path
+              ? "bg-white/[0.08] text-zinc-50"
+              : "text-zinc-300 hover:bg-white/[0.045]",
+          )}
+          style={{ paddingLeft: `${6 + depth * 12}px` }}
+          onClick={() => void loadDir(nodeId, entry.path)}
+        >
+          <button
+            type="button"
+            aria-label={expanded[entry.path] ? `Collapse ${entry.name}` : `Expand ${entry.name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              void toggleTreeExpand(nodeId, entry.path);
+            }}
+            className="shrink-0 w-5 h-5 flex items-center justify-center text-zinc-500 hover:text-zinc-200"
+          >
+            {treeLoading[entry.path] ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : expanded[entry.path] ? (
+              <ChevronDown className="w-3 h-3" />
+            ) : (
+              <ChevronRight className="w-3 h-3" />
+            )}
+          </button>
+          <Folder className="w-3.5 h-3.5 text-amber-400/75 shrink-0" />
+          <span className="truncate text-xs font-mono">{entry.name}</span>
+        </div>
+        {expanded[entry.path] && renderFolderTree(nodeId, entry.path, depth + 1)}
+      </div>
+    ));
 
   const crumbs = cwd ? cwd.split("/") : [];
   const onlineRelaysCount = wakeRelays.filter((r) => r.online).length;
@@ -1888,14 +1989,6 @@ export function NodesModal({
                       >
                         <FolderPlus className="w-4 h-4" />
                       </Button>
-                      <Button
-                        size="icon-sm"
-                        title="One-shot command"
-                        className={cn(execOpen && "bg-white/[0.08]")}
-                        onClick={() => setExecOpen((v) => !v)}
-                      >
-                        <Terminal className="w-4 h-4" />
-                      </Button>
                     </div>
 
                     {creating && (
@@ -1920,95 +2013,81 @@ export function NodesModal({
                       </div>
                     )}
 
-                    {/* Entries */}
+                    {/* Two-pane Explorer: folder tree (left) + folder entries (right) */}
                     <div
                       className={cn(
-                        "overflow-y-auto min-h-0",
-                        tabs.length > 0 ? "h-[36%] shrink-0" : "flex-1",
+                        "flex min-h-0",
+                        tabs.length > 0 ? "h-[38%] shrink-0" : "flex-1",
                       )}
                     >
                       {!selectedNode.online ? (
                         <p className="px-3 py-4 text-xs text-zinc-500">
                           Machine đang offline — hãy Wake hoặc khởi động <code>sf agent</code> để duyệt file.
                         </p>
-                      ) : dirError ? (
-                        <p className="px-3 py-4 text-xs text-rose-300">{dirError}</p>
-                      ) : entries.length === 0 && !loadingDir ? (
-                        <p className="px-3 py-4 text-xs text-zinc-500">Thư mục trống.</p>
                       ) : (
-                        entries.map((entry) => (
-                          <div
-                            key={entry.path}
-                            className="group flex items-center gap-2 px-2.5 py-1.5 hover:bg-white/[0.04] cursor-pointer border-b border-white/[0.03]"
-                            onClick={() =>
-                              entry.type === "directory"
-                                ? void loadDir(selectedNode.id, entry.path)
-                                : void openFile(entry.path)
-                            }
-                          >
-                            {entry.type === "directory" ? (
-                              <Folder className="w-3.5 h-3.5 text-amber-400/70 shrink-0" />
+                        <>
+                          {/* Left: folder tree */}
+                          <div className="hidden sm:block w-52 lg:w-60 shrink-0 border-r border-white/[0.06] overflow-y-auto py-1 bg-agy-sidebar/35">
+                            {treeCache[""] === undefined ? (
+                              <div className="px-3 py-4 text-xs text-zinc-500">
+                                {loadingDir ? "Loading..." : "No folders"}
+                              </div>
+                            ) : (treeCache[""]?.length ?? 0) === 0 ? (
+                              <div className="px-3 py-4 text-xs text-zinc-500">No folders</div>
                             ) : (
-                              <FileCode2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                              renderFolderTree(selectedNode.id, "", 0)
                             )}
-                            <span className="flex-1 min-w-0 truncate text-xs font-mono text-zinc-200">
-                              {entry.name}
-                            </span>
-                            <span className="text-[10px] text-zinc-600 font-mono shrink-0 hidden sm:inline">
-                              {entry.type === "file" ? formatSize(entry.size) : ""}
-                            </span>
-                            <span className="text-[10px] text-zinc-600 font-mono shrink-0 hidden md:inline">
-                              {formatTime(entry.mtimeMs)}
-                            </span>
-                            <Button
-                              size="icon-xs"
-                              className="opacity-0 group-hover:opacity-100 hover:text-rose-300 shrink-0"
-                              title="Delete on remote"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void removeEntry(entry);
-                              }}
-                            >
-                              <Trash2 className="w-3 h-3" />
-                            </Button>
                           </div>
-                        ))
+
+                          {/* Right: children of selected folder */}
+                          <div className="flex-1 min-w-0 overflow-y-auto">
+                            {dirError ? (
+                              <p className="px-3 py-4 text-xs text-rose-300">{dirError}</p>
+                            ) : entries.length === 0 && !loadingDir ? (
+                              <p className="px-3 py-4 text-xs text-zinc-500">Thư mục trống.</p>
+                            ) : (
+                              entries.map((entry) => (
+                                <div
+                                  key={entry.path}
+                                  className="group flex items-center gap-2 px-2.5 py-1.5 hover:bg-white/[0.04] cursor-pointer border-b border-white/[0.03]"
+                                  onClick={() =>
+                                    entry.type === "directory"
+                                      ? void loadDir(selectedNode.id, entry.path)
+                                      : void openFile(entry.path)
+                                  }
+                                >
+                                  {entry.type === "directory" ? (
+                                    <Folder className="w-3.5 h-3.5 text-amber-400/70 shrink-0" />
+                                  ) : (
+                                    <FileCode2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                                  )}
+                                  <span className="flex-1 min-w-0 truncate text-xs font-mono text-zinc-200">
+                                    {entry.name}
+                                  </span>
+                                  <span className="text-[10px] text-zinc-600 font-mono shrink-0 hidden sm:inline">
+                                    {entry.type === "file" ? formatSize(entry.size) : ""}
+                                  </span>
+                                  <span className="text-[10px] text-zinc-600 font-mono shrink-0 hidden md:inline">
+                                    {formatTime(entry.mtimeMs)}
+                                  </span>
+                                  <Button
+                                    size="icon-xs"
+                                    className="opacity-0 group-hover:opacity-100 hover:text-rose-300 shrink-0"
+                                    title="Delete on remote"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void removeEntry(entry);
+                                    }}
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </Button>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        </>
                       )}
                     </div>
-
-                    {/* One-shot Exec bar */}
-                    {execOpen && (
-                      <div className="border-t border-white/[0.06] bg-agy-surface/50 px-2.5 py-2 space-y-1.5 shrink-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[11px] font-mono text-amber-300/80 shrink-0">
-                            {selectedNode.os === "windows" ? ">" : "$"}
-                          </span>
-                          <input
-                            value={execInput}
-                            onChange={(e) => setExecInput(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") void runExec();
-                            }}
-                            placeholder={`chạy lệnh trong ${cwd || "root"} của node…`}
-                            className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-agy-canvas border border-white/[0.09] text-xs font-mono text-zinc-100 outline-none focus:border-agy-accent/50"
-                          />
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            disabled={execBusy || !execInput.trim()}
-                            onClick={() => void runExec()}
-                          >
-                            {execBusy ? "Running…" : "Run"}
-                          </Button>
-                        </div>
-                        {execResult && (
-                          <pre className="max-h-36 overflow-auto rounded-lg border border-white/[0.08] bg-agy-canvas px-2.5 py-2 text-[11px] font-mono text-zinc-300 whitespace-pre-wrap">
-                            {execResult.output || "(no output)"}
-                            {"\n"}[exit {execResult.exitCode}]
-                          </pre>
-                        )}
-                      </div>
-                    )}
 
                     {/* Code Editor */}
                     {tabs.length > 0 && (

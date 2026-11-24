@@ -112,7 +112,7 @@ function renderInline(
     if (raw.startsWith("`")) {
       const inner = raw.slice(1, -1);
       const fileRef = onOpenFile ? fileRefFromCode(inner) : null;
-      const chipCls = `px-1.5 py-[0.5px] rounded-md border font-mono text-[12px] md:text-[12.5px] [overflow-wrap:anywhere] bg-[color:var(--code-chip-bg)] border-[color:var(--code-chip-border)] text-[color:var(--code-chip-fg)]${fadeCls}`;
+      const chipCls = `agy-code-chip px-1.5 py-[0.5px] rounded-[5px] font-mono text-[12px] md:text-[12.5px] [overflow-wrap:anywhere] ${fadeCls.trim()}`;
       tokens.push(
         fileRef && onOpenFile ? (
           <button

@@ -583,19 +583,13 @@ export function StudioSidebar({
             ? "bg-white/[0.085] text-zinc-50 font-medium"
             : isMenuOpen
               ? "bg-white/[0.06] text-zinc-100"
-              : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.045]"
+              : unread && !rt
+                ? unread === "error"
+                  ? "text-rose-300 font-semibold hover:bg-white/[0.045]"
+                  : "text-zinc-100 font-semibold hover:bg-white/[0.045]"
+                : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.045]"
         }`}
       >
-        {unread && !rt && (
-          <div className="shrink-0 flex items-center justify-center w-3.5 h-3.5">
-            {unread === "error" ? (
-              <span className="w-2 h-2 rounded-full bg-rose-400" title="Finished with error" />
-            ) : (
-              <span className="w-2 h-2 rounded-full bg-amber-400" title="Completed" />
-            )}
-          </div>
-        )}
-
         <div className="flex-1 min-w-0">
           <div className="text-[13px] md:text-[13.5px] leading-snug flex items-center min-w-0">
             <span className={`truncate ${rt ? "agy-shimmer-text max-w-full" : ""}`}>

@@ -9,7 +9,7 @@ import {
   Loader2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../lib/api";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
@@ -50,12 +50,13 @@ function parentOf(rel: string): string | null {
  */
 export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: AddProjectModalProps) {
   const [treeCache, setTreeCache] = useState<Record<string, NodeFolderEntry[]>>({});
+  const treeCacheRef = useRef<Record<string, NodeFolderEntry[]>>({});
+  treeCacheRef.current = treeCache;
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [treeLoading, setTreeLoading] = useState<Record<string, boolean>>({});
   const [currentPath, setCurrentPath] = useState("");
   const [rightEntries, setRightEntries] = useState<NodeFolderEntry[]>([]);
   const [loadingRight, setLoadingRight] = useState(false);
-  const [selectedPath, setSelectedPath] = useState("");
   const [customName, setCustomName] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -64,12 +65,13 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
       const res = await api.nodeList(nodeId, rel);
       return res.entries
         .filter((e) => e.type === "directory")
-        .map((e) => ({ name: e.name, path: e.path, type: "directory" as const }));
+        .map((e) => ({ name: e.name, path: e.path, type: "directory" as const }))
+        .sort((a, b) => a.name.localeCompare(b.name));
     },
     [nodeId],
   );
 
-  /** Load right pane + make sure the left tree reveals (expands ancestors of) rel. */
+  /** Load right pane + populate left tree for res.path and expand its ancestors. */
   const openDir = useCallback(
     async (rel: string) => {
       setLoadingRight(true);
@@ -84,16 +86,27 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
         entries.sort((a, b) =>
           a.type === b.type ? a.name.localeCompare(b.name) : a.type === "directory" ? -1 : 1,
         );
+        const currentDirs = entries
+          .filter((e) => e.type === "directory")
+          .map((e) => ({ name: e.name, path: e.path, type: "directory" as const }));
+
         setCurrentPath(res.path);
         setRightEntries(entries);
+        setTreeCache((prev) => {
+          const next = { ...prev, [res.path]: currentDirs };
+          treeCacheRef.current = next;
+          return next;
+        });
 
-        // Reveal chain in the left tree: root -> ... -> parent of res.path.
+        // Reveal ancestor chain in the left tree: root -> ... -> parent of res.path.
         const chain: string[] = [""];
         if (res.path) {
           const parts = res.path.split("/");
           for (let i = 1; i <= parts.length; i++) chain.push(parts.slice(0, i).join("/"));
         }
-        const missing = chain.slice(0, -1).filter((p) => treeCache[p] === undefined);
+        const missing = chain
+          .slice(0, -1)
+          .filter((p) => p !== res.path && treeCacheRef.current[p] === undefined);
         if (missing.length > 0) {
           const loaded = await Promise.all(
             missing.map(async (p) => [p, await fetchDirs(p)] as const),
@@ -101,6 +114,7 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
           setTreeCache((prev) => {
             const next = { ...prev };
             for (const [p, dirs] of loaded) next[p] = dirs;
+            treeCacheRef.current = next;
             return next;
           });
         }
@@ -115,7 +129,7 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
         setLoadingRight(false);
       }
     },
-    [nodeId, fetchDirs, treeCache, onToast],
+    [nodeId, fetchDirs, onToast],
   );
 
   const toggleExpand = useCallback(
@@ -124,11 +138,15 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
         setExpanded((prev) => ({ ...prev, [path]: false }));
         return;
       }
-      if (treeCache[path] === undefined) {
+      if (treeCacheRef.current[path] === undefined) {
         setTreeLoading((prev) => ({ ...prev, [path]: true }));
         try {
           const dirs = await fetchDirs(path);
-          setTreeCache((prev) => ({ ...prev, [path]: dirs }));
+          setTreeCache((prev) => {
+            const next = { ...prev, [path]: dirs };
+            treeCacheRef.current = next;
+            return next;
+          });
         } catch (err) {
           onToast(err instanceof Error ? err.message : "Failed to load folders", "error");
           return;
@@ -138,14 +156,15 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
       }
       setExpanded((prev) => ({ ...prev, [path]: true }));
     },
-    [expanded, treeCache, fetchDirs, onToast],
+    [expanded, fetchDirs, onToast],
   );
 
   useEffect(() => {
     if (!open) return;
+    treeCacheRef.current = {};
     setTreeCache({});
     setExpanded({});
-    setSelectedPath("");
+    setCurrentPath("");
     setCustomName("");
     setRightEntries([]);
     void openDir("");
@@ -153,10 +172,9 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
   }, [open, nodeId]);
 
   const handleSubmit = async () => {
-    const target = selectedPath.trim();
     setSubmitting(true);
     try {
-      await onConfirm(target, customName.trim() || undefined);
+      await onConfirm(currentPath.trim(), customName.trim() || undefined);
       onClose();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to add project", "error");
@@ -210,7 +228,7 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
       ariaLabel="Add Project Workspace"
       panelClassName="w-full max-w-3xl bg-agy-canvas border border-white/[0.09] rounded-xl sm:rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.55)] overflow-hidden flex flex-col max-h-[92dvh] sm:max-h-[82vh]"
     >
-      <div className="px-4 sm:px-5 py-3.5 border-b border-white/[0.06] flex items-center justify-between shrink-0">
+      <div className="px-4 sm:px-5 py-3 border-b border-white/[0.06] flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
           <FolderPlus className="w-4 h-4 text-amber-400" />
           <span>Add Project Workspace</span>
@@ -220,70 +238,49 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
         </Button>
       </div>
 
-      <div className="p-4 sm:p-5 space-y-3.5 overflow-y-auto flex-1">
-        <div className="grid sm:grid-cols-2 gap-3.5">
-          <div className="space-y-1">
-            <label className="text-xs font-medium text-zinc-300">
-              Project Directory (relative to node root — empty = root)
-            </label>
-            <input
-              value={selectedPath}
-              onChange={(e) => setSelectedPath(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void handleSubmit();
-              }}
-              placeholder="vd: apps/web — để trống = root node"
-              className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 transition-colors"
-            />
-          </div>
-          <div className="space-y-1">
-            <label className="text-xs font-medium text-zinc-300">
-              Display Name <span className="text-zinc-500 font-normal">(optional)</span>
-            </label>
-            <input
-              value={customName}
-              onChange={(e) => setCustomName(e.target.value)}
-              placeholder="Mặc định lấy theo tên thư mục"
-              className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 transition-colors"
-            />
-          </div>
+      <div className="p-4 sm:p-5 space-y-3 overflow-y-auto flex-1">
+        <div className="space-y-1">
+          <label className="text-xs font-medium text-zinc-300">
+            Display Name <span className="text-zinc-500 font-normal">(optional)</span>
+          </label>
+          <input
+            value={customName}
+            onChange={(e) => setCustomName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void handleSubmit();
+            }}
+            placeholder="Mặc định lấy theo tên thư mục"
+            className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 text-base sm:text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 transition-colors"
+          />
         </div>
 
         {/* Two-pane remote node explorer */}
         <div className="border border-white/[0.08] rounded-xl overflow-hidden bg-agy-sidebar/70 flex flex-col">
-          <div className="px-2.5 py-2 border-b border-white/[0.06] flex items-center justify-between gap-2 bg-agy-surface/70 shrink-0">
-            <div className="flex items-center gap-1 min-w-0">
-              <Button size="icon-sm" onClick={() => void openDir("")} title="Node root" className="shrink-0">
-                <Home className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-              </Button>
-              <Button
-                size="icon-sm"
-                disabled={parent == null}
-                onClick={() => parent != null && void openDir(parent)}
-                title="Parent folder"
-                className="shrink-0"
-              >
-                <ArrowUp className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-              </Button>
-              <span className="text-[11px] font-mono text-zinc-400 truncate">
-                {currentPath || "/"}
-              </span>
-            </div>
-            <Button
-              variant="bare"
-              size="sm"
-              onClick={() => setSelectedPath(currentPath)}
-              className="shrink-0 border border-amber-400/25 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
-            >
-              Use Current
+          <div className="px-2.5 py-1.5 border-b border-white/[0.06] flex items-center gap-1 bg-agy-surface/70 shrink-0">
+            <Button size="icon-sm" onClick={() => void openDir("")} title="Node root" className="shrink-0">
+              <Home className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
             </Button>
+            <Button
+              size="icon-sm"
+              disabled={parent == null}
+              onClick={() => parent != null && void openDir(parent)}
+              title="Parent folder"
+              className="shrink-0"
+            >
+              <ArrowUp className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+            </Button>
+            <span className="text-[11.5px] font-mono text-zinc-300 truncate pl-1">
+              {currentPath || "/"}
+            </span>
           </div>
 
-          <div className="flex h-64 sm:h-72 min-h-0">
+          <div className="flex h-72 sm:h-80 min-h-0">
             {/* Left: folder tree */}
             <div className="w-2/5 min-w-0 border-r border-white/[0.06] overflow-y-auto py-1">
               {treeCache[""] === undefined ? (
-                <div className="px-3 py-6 text-center text-xs text-zinc-500">Loading tree...</div>
+                <div className="px-3 py-6 text-center text-xs text-zinc-500">Loading...</div>
+              ) : (treeCache[""]?.length ?? 0) === 0 ? (
+                <div className="px-3 py-6 text-center text-xs text-zinc-500">No folders</div>
               ) : (
                 renderTree("", 0)
               )}
@@ -299,14 +296,8 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
                   <div
                     key={entry.path}
                     onClick={() => entry.type === "directory" && void openDir(entry.path)}
-                    onDoubleClick={() => {
-                      if (entry.type === "directory") {
-                        setSelectedPath(entry.path);
-                        void openDir(entry.path);
-                      }
-                    }}
                     title={entry.type === "directory" ? entry.path : `${entry.path} (file)`}
-                    className={`min-h-11 sm:min-h-0 px-3 py-2.5 sm:py-1.5 flex items-center justify-between gap-2 text-xs transition-colors ${
+                    className={`min-h-10 sm:min-h-0 px-3 py-2 sm:py-1.5 flex items-center justify-between gap-2 text-xs transition-colors ${
                       entry.type === "directory"
                         ? "cursor-pointer text-zinc-300 hover:bg-white/[0.04]"
                         : "cursor-default text-zinc-500"
@@ -328,26 +319,28 @@ export function AddProjectModal({ open, nodeId, onClose, onConfirm, onToast }: A
               )}
             </div>
           </div>
-          <div className="px-2.5 py-1.5 border-t border-white/[0.06] text-[10.5px] text-zinc-500 shrink-0">
-            Click folder để browse · double-click hoặc “Use Current” để chọn làm project directory
-          </div>
         </div>
       </div>
 
-      <div className="px-4 sm:px-5 py-3.5 border-t border-white/[0.06] flex items-center justify-end gap-2 shrink-0 bg-agy-sidebar/50">
-        <Button variant="secondary" size="md" onClick={onClose}>
-          Cancel
-        </Button>
-        <Button
-          variant="primary"
-          size="md"
-          disabled={submitting}
-          onClick={() => void handleSubmit()}
-          className="gap-1.5 font-semibold"
-        >
-          <FolderPlus className="w-3.5 h-3.5" />
-          <span>{submitting ? "Adding..." : "Add Project"}</span>
-        </Button>
+      <div className="px-4 sm:px-5 py-3 border-t border-white/[0.06] flex items-center justify-between gap-3 shrink-0 bg-agy-sidebar/50">
+        <span className="text-[11px] font-mono text-zinc-400 truncate min-w-0">
+          {currentPath || "/ (node root)"}
+        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          <Button variant="secondary" size="md" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            size="md"
+            disabled={submitting}
+            onClick={() => void handleSubmit()}
+            className="gap-1.5 font-semibold"
+          >
+            <FolderPlus className="w-3.5 h-3.5" />
+            <span>{submitting ? "Adding..." : "Add Project"}</span>
+          </Button>
+        </div>
       </div>
     </ModalShell>
   );
