@@ -802,7 +802,7 @@ export function StudioSidebar({
       <div ref={workspaceMenuRef} className="relative shrink-0">
         <div className="h-11 px-3 md:px-3.5 flex items-center justify-between">
           <StudioMark className="w-4.5 h-4.5 shrink-0" />
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-3">
             {concurrency.active >= concurrency.max && (
               <span
                 title={`All ${concurrency.max} turn slots busy${concurrency.queued ? ` — ${concurrency.queued} queued` : ""}`}
