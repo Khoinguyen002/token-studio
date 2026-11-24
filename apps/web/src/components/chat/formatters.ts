@@ -100,7 +100,7 @@ export function friendlyToolName(toolName: string): string {
 
 export function getToolCategory(toolName: string): "read" | "edit" | "command" | "search" | "other" {
   const lower = toolBaseName(toolName);
-  if (lower === "read" || lower === "read_file" || lower === "node_read") return "read";
+  if (lower === "read" || lower === "read_file" || lower === "node_read" || lower === "node_read_image") return "read";
   if (
     lower === "edit" ||
     lower === "multiedit" ||
@@ -670,6 +670,30 @@ export function describeSingleToolRow(tool: StoredToolTrace, workDir: string, is
       return `Task ${label} failed`;
     }
     return `Ran task ${label}`;
+  }
+  if (toolBaseName(tool.name) === "schedule") {
+    const inObj =
+      tool.input && typeof tool.input === "object" ? (tool.input as Record<string, unknown>) : null;
+    const outObj = parseJsonObjectLoose(tool.output);
+    const sched =
+      outObj?.schedule && typeof outObj.schedule === "object"
+        ? (outObj.schedule as Record<string, unknown>)
+        : null;
+    const secs = typeof inObj?.durationSeconds === "number" ? inObj.durationSeconds : null;
+    const cron = typeof inObj?.cronExpression === "string" ? inObj.cronExpression : null;
+    const prompt = typeof inObj?.prompt === "string" ? compactText(inObj.prompt, 44) : null;
+    const fireAt = typeof sched?.fireAt === "number" ? sched.fireAt : null;
+    const when =
+      fireAt !== null
+        ? `fires ${new Date(fireAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`
+        : secs !== null
+          ? `in ${secs}s`
+          : cron
+            ? `cron ${cron}`
+            : null;
+    const kind = cron ? "cron" : "timer";
+    const head = isRunningTool ? `Scheduling ${kind}` : `Scheduled ${kind}`;
+    return [head, when, prompt].filter(Boolean).join(" · ");
   }
   if (cat === "command") {
     const cmd = hint ? compactText(hint, 64) : "command";
