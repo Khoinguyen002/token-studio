@@ -657,8 +657,13 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       const g = (n >> 8) & 255;
       const b = n & 255;
       const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-      root.style.setProperty("--code-chip-bg", hex);
-      root.style.setProperty("--code-chip-fg", lum > 0.45 ? "#09090b" : "#f4f4f6");
+      // Picked hue becomes the chip TEXT color; background is a 12% tint of it
+      // (same translucent style as the coastal palette). Too-dark picks are lifted.
+      root.style.setProperty(
+        "--code-chip-fg",
+        lum > 0.35 ? hex : `color-mix(in srgb, ${hex} 45%, white)`,
+      );
+      root.style.setProperty("--code-chip-bg", `color-mix(in srgb, ${hex} 12%, transparent)`);
     } else {
       root.style.removeProperty("--code-chip-bg");
       root.style.removeProperty("--code-chip-fg");

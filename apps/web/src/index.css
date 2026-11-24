@@ -56,8 +56,8 @@
 }
 
 :root[data-code-chip="accent"] {
-  --code-chip-fg: var(--color-zinc-950);
-  --code-chip-bg: var(--color-agy-accent);
+  --code-chip-fg: var(--color-agy-accent);
+  --code-chip-bg: rgb(202 188 165 / 0.12);
 }
 
 :root[data-code-chip="coastal"] {

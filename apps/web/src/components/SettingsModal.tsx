@@ -70,11 +70,11 @@ interface SettingsModalProps {
   onToast: NotifyFn;
 }
 
-/** Readable chip foreground (dark on light backgrounds, light on dark). */
+/** Chip text color for a picked hue: keep it if readable on dark, lift if too dark. */
 function chipFgFor(hex: string): string {
   const n = parseInt(hex.slice(1), 16);
   const lum = (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
-  return lum > 0.45 ? "#09090b" : "#f4f4f6";
+  return lum > 0.35 ? hex : `color-mix(in srgb, ${hex} 45%, white)`;
 }
 
 interface DragPayload {
@@ -627,7 +627,7 @@ export function SettingsModal({
                     Champagne amber
                   </option>
                   <option value="accent" className="bg-agy-surface">
-                    Accent solid (như nút Save)
+                    Accent champagne (chữ màu nút Save)
                   </option>
                   <option value="coastal" className="bg-agy-surface">
                     Coastal teal
@@ -636,7 +636,7 @@ export function SettingsModal({
                     Zinc bright (neutral)
                   </option>
                   <option value="custom" className="bg-agy-surface">
-                    Custom… (tự chọn màu)
+                    Custom… (tự chọn màu chữ)
                   </option>
                 </select>
                 {inlineCodeColor === "custom" && (
@@ -678,23 +678,25 @@ export function SettingsModal({
                           ? "text-zinc-200 bg-white/[0.06]"
                           : inlineCodeColor === "amber"
                             ? "text-agy-bronze bg-agy-bronze/10"
-                            : ""
+                            : inlineCodeColor === "accent"
+                              ? "text-amber-300 bg-amber-300/12"
+                              : ""
                     }`}
                     style={
-                      inlineCodeColor === "accent"
-                        ? { backgroundColor: "#cabca5", color: "#09090b" }
-                        : inlineCodeColor === "custom"
-                          ? {
-                              backgroundColor: /^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)
+                      inlineCodeColor === "custom"
+                        ? {
+                            color: chipFgFor(
+                              /^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)
                                 ? inlineCodeCustomColor
                                 : "#cabca5",
-                              color: chipFgFor(
-                                /^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)
-                                  ? inlineCodeCustomColor
-                                  : "#cabca5",
-                              ),
-                            }
-                          : undefined
+                            ),
+                            backgroundColor: `${
+                              /^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)
+                                ? inlineCodeCustomColor
+                                : "#cabca5"
+                            }1f`,
+                          }
+                        : undefined
                     }
                   >
                     queue_updated

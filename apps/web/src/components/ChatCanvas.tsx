@@ -275,13 +275,56 @@ export function ChatCanvas({
         if (pick) {
           onOpenFileInDrawer(pick, lineOpts);
         } else {
-          onNotify(`Không tìm thấy file khớp "${ref}" trong workspace`, "info");
+          // Fallback: breadth-first nodeList walk (works even when the tree
+          // endpoint caps depth), bounded to 60 dirs / depth 7.
+          const nodeId = session?.nodeId;
+          const base = projects.find((p) => p.id === session?.projectId)?.path ?? "";
+          let found: string | null = null;
+          if (nodeId) {
+            const queue: string[] = [base];
+            let visited = 0;
+            const want = rel.toLowerCase();
+            const wantStem = want.replace(/\.[^.]+$/, "");
+            while (queue.length > 0 && visited < 60 && !found) {
+              const dir = queue.shift()!;
+              visited += 1;
+              let entries: { name: string; path: string; type: string }[] = [];
+              try {
+                entries = (await api.nodeList(nodeId, dir)).entries;
+              } catch {
+                continue;
+              }
+              for (const e of entries) {
+                if (e.type === "file") {
+                  const b = e.name.toLowerCase();
+                  if (b === want || b.replace(/\.[^.]+$/, "") === wantStem) {
+                    found = e.path;
+                    break;
+                  }
+                } else {
+                  const relDir =
+                    base && e.path.startsWith(`${base}/`) ? e.path.slice(base.length + 1) : e.path;
+                  if (
+                    relDir.split("/").length < 7 &&
+                    !/(^|\/)(node_modules|\.git)$/.test(relDir)
+                  ) {
+                    queue.push(e.path);
+                  }
+                }
+              }
+            }
+          }
+          if (found) {
+            onOpenFileInDrawer(found, lineOpts);
+          } else {
+            onNotify(`Không tìm thấy file khớp "${ref}" trong workspace`, "info");
+          }
         }
       } catch (err) {
         onNotify(err instanceof Error ? err.message : "Failed to resolve file", "error");
       }
     },
-    [session?.id, session?.workDir, onOpenFileInDrawer, onNotify],
+    [session?.id, session?.workDir, session?.nodeId, session?.projectId, projects, onOpenFileInDrawer, onNotify],
   );
 
   useEffect(() => {
