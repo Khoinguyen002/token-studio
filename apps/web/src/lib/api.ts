@@ -150,7 +150,8 @@ export interface HealthResponse {
     string,
     { defaultModel?: string | null; systemPrompt?: string | null; appendToGlobalPrompt?: boolean }
   >;
-  inlineCodeColor?: "coastal" | "amber" | "zinc";
+  inlineCodeColor?: "coastal" | "amber" | "zinc" | "accent" | "custom";
+  inlineCodeCustomColor?: string;
   region: string;
   nightDiscountActive: boolean;
   concurrency: { active: number; queued: number; max: number };
@@ -172,7 +173,8 @@ export interface SettingsResponse {
     string,
     { defaultModel?: string | null; systemPrompt?: string | null; appendToGlobalPrompt?: boolean }
   >;
-  inlineCodeColor: "coastal" | "amber" | "zinc";
+  inlineCodeColor: "coastal" | "amber" | "zinc" | "accent" | "custom";
+  inlineCodeCustomColor: string;
 }
 
 export const api = {
@@ -204,7 +206,8 @@ export const api = {
       string,
       { defaultModel?: string | null; systemPrompt?: string | null; appendToGlobalPrompt?: boolean }
     >;
-    inlineCodeColor?: "coastal" | "amber" | "zinc";
+    inlineCodeColor?: "coastal" | "amber" | "zinc" | "accent" | "custom";
+    inlineCodeCustomColor?: string;
   }) =>
     requestJson<{ ok: boolean }>("/api/settings", {
       method: "PUT",

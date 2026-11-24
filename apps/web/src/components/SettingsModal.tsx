@@ -70,6 +70,13 @@ interface SettingsModalProps {
   onToast: NotifyFn;
 }
 
+/** Readable chip foreground (dark on light backgrounds, light on dark). */
+function chipFgFor(hex: string): string {
+  const n = parseInt(hex.slice(1), 16);
+  const lum = (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
+  return lum > 0.45 ? "#09090b" : "#f4f4f6";
+}
+
 interface DragPayload {
   id: string;
   from: "left" | "right";
@@ -143,7 +150,10 @@ export function SettingsModal({
   const [nodeModelOverride, setNodeModelOverride] = useState("");
   const [nodeInheritPrompt, setNodeInheritPrompt] = useState(true);
   const [nodePromptOverride, setNodePromptOverride] = useState("");
-  const [inlineCodeColor, setInlineCodeColor] = useState<"coastal" | "amber" | "zinc">("amber");
+  const [inlineCodeColor, setInlineCodeColor] = useState<
+    "coastal" | "amber" | "zinc" | "accent" | "custom"
+  >("amber");
+  const [inlineCodeCustomColor, setInlineCodeCustomColor] = useState("#cabca5");
 
   const modelById = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
 
@@ -211,6 +221,7 @@ export function SettingsModal({
         setAcpArgs(s.acpArgs);
         setNodeOverrides(s.nodeOverrides ?? {});
         setInlineCodeColor(s.inlineCodeColor ?? "amber");
+        setInlineCodeCustomColor(s.inlineCodeCustomColor ?? "#cabca5");
         const latestModels = modelsRef.current;
         if (s.enabledModels && s.enabledModels.length > 0) {
           const knownIds = new Set(latestModels.map((m) => m.id));
@@ -399,6 +410,7 @@ export function SettingsModal({
         acpArgs: acpArgs.trim(),
         enabledModels: isDefaultAllOrder ? null : selectedModels.map((m) => m.id),
         inlineCodeColor,
+        inlineCodeCustomColor,
       });
       await onSaved();
       onToast("Đã lưu cài đặt Global.", "success");
@@ -605,12 +617,17 @@ export function SettingsModal({
                 <select
                   value={inlineCodeColor}
                   onChange={(e) =>
-                    setInlineCodeColor(e.target.value as "coastal" | "amber" | "zinc")
+                    setInlineCodeColor(
+                      e.target.value as "coastal" | "amber" | "zinc" | "accent" | "custom",
+                    )
                   }
                   className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
                 >
                   <option value="amber" className="bg-agy-surface">
-                    Champagne amber (nổi bật)
+                    Champagne amber
+                  </option>
+                  <option value="accent" className="bg-agy-surface">
+                    Accent solid (như nút Save)
                   </option>
                   <option value="coastal" className="bg-agy-surface">
                     Coastal teal
@@ -618,7 +635,39 @@ export function SettingsModal({
                   <option value="zinc" className="bg-agy-surface">
                     Zinc bright (neutral)
                   </option>
+                  <option value="custom" className="bg-agy-surface">
+                    Custom… (tự chọn màu)
+                  </option>
                 </select>
+                {inlineCodeColor === "custom" && (
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="color"
+                      value={
+                        /^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)
+                          ? inlineCodeCustomColor
+                          : "#cabca5"
+                      }
+                      onChange={(e) => setInlineCodeCustomColor(e.target.value)}
+                      aria-label="Custom inline code chip color"
+                      className="w-9 h-9 shrink-0 rounded-lg border border-white/[0.12] bg-agy-surface cursor-pointer p-0.5"
+                    />
+                    <input
+                      value={inlineCodeCustomColor}
+                      onChange={(e) => {
+                        const v = e.target.value.trim();
+                        if (/^#[0-9a-fA-F]{0,6}$/.test(v)) setInlineCodeCustomColor(v);
+                      }}
+                      onBlur={() => {
+                        if (!/^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)) {
+                          setInlineCodeCustomColor("#cabca5");
+                        }
+                      }}
+                      aria-label="Custom chip color hex"
+                      className="w-28 bg-agy-surface border border-white/[0.09] rounded-lg px-2 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                    />
+                  </div>
+                )}
                 <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500">
                   <span>Màu chip inline code trong tin nhắn chat. Lưu cùng Global.</span>
                   <span
@@ -627,8 +676,26 @@ export function SettingsModal({
                         ? "text-coastal-300 bg-coastal-500/12"
                         : inlineCodeColor === "zinc"
                           ? "text-zinc-200 bg-white/[0.06]"
-                          : "text-agy-bronze bg-agy-bronze/10"
+                          : inlineCodeColor === "amber"
+                            ? "text-agy-bronze bg-agy-bronze/10"
+                            : ""
                     }`}
+                    style={
+                      inlineCodeColor === "accent"
+                        ? { backgroundColor: "#cabca5", color: "#09090b" }
+                        : inlineCodeColor === "custom"
+                          ? {
+                              backgroundColor: /^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)
+                                ? inlineCodeCustomColor
+                                : "#cabca5",
+                              color: chipFgFor(
+                                /^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)
+                                  ? inlineCodeCustomColor
+                                  : "#cabca5",
+                              ),
+                            }
+                          : undefined
+                    }
                   >
                     queue_updated
                   </span>

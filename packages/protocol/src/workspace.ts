@@ -96,8 +96,11 @@ export const NodeConfigOverrideSchema = z.object({
 });
 export type NodeConfigOverride = z.infer<typeof NodeConfigOverrideSchema>;
 
-export const InlineCodeColorSchema = z.enum(["coastal", "amber", "zinc"]);
+export const InlineCodeColorSchema = z.enum(["coastal", "amber", "zinc", "accent", "custom"]);
 export type InlineCodeColor = z.infer<typeof InlineCodeColorSchema>;
+
+/** Custom chip background hex (#rrggbb); foreground auto-picked for contrast. */
+export const InlineCodeCustomColorSchema = z.string().regex(/^#[0-9a-fA-F]{6}$/);
 
 export const UpdateSettingsSchema = z.object({
   defaultModel: z.string().trim().min(1).max(120).optional(),
@@ -110,6 +113,7 @@ export const UpdateSettingsSchema = z.object({
   /** Per-remote-node config layer: global > node > project inheritance. */
   nodeOverrides: z.record(z.string().min(1), NodeConfigOverrideSchema).optional(),
   inlineCodeColor: InlineCodeColorSchema.optional(),
+  inlineCodeCustomColor: InlineCodeCustomColorSchema.optional(),
 });
 
 export const ChangeWorkspaceSchema = z.object({

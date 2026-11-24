@@ -636,8 +636,23 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     visibleModels[0]?.id;
 
   useEffect(() => {
-    document.documentElement.dataset.codeChip = health?.inlineCodeColor ?? "amber";
-  }, [health?.inlineCodeColor]);
+    const mode = health?.inlineCodeColor ?? "amber";
+    const root = document.documentElement;
+    root.dataset.codeChip = mode;
+    if (mode === "custom") {
+      const hex = health?.inlineCodeCustomColor ?? "#cabca5";
+      const n = parseInt(hex.slice(1), 16);
+      const r = (n >> 16) & 255;
+      const g = (n >> 8) & 255;
+      const b = n & 255;
+      const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      root.style.setProperty("--code-chip-bg", hex);
+      root.style.setProperty("--code-chip-fg", lum > 0.45 ? "#09090b" : "#f4f4f6");
+    } else {
+      root.style.removeProperty("--code-chip-bg");
+      root.style.removeProperty("--code-chip-fg");
+    }
+  }, [health?.inlineCodeColor, health?.inlineCodeCustomColor]);
 
   const completedTurnKey = activeSession
     ? `${activeSession.id}:${activeSession.turns.map((t) => `${t.id}:${t.status}`).join(",")}`

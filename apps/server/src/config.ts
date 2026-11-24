@@ -20,6 +20,7 @@ export interface StoredConfig {
   enabledModels?: string[] | null;
   nodeOverrides?: Record<string, NodeConfigOverride>;
   inlineCodeColor?: InlineCodeColor;
+  inlineCodeCustomColor?: string;
   skillPrefs?: Record<string, SkillPreference>;
   mcpServers?: Record<string, McpServerConfig>;
 }
@@ -60,6 +61,7 @@ export interface StudioRuntimeConfig {
   enabledModels: string[] | null;
   nodeOverrides: Record<string, NodeConfigOverride>;
   inlineCodeColor: InlineCodeColor;
+  inlineCodeCustomColor: string;
   sfHub: StudioSfHubConfig;
 }
 
@@ -258,6 +260,7 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     enabledModels: Array.isArray(stored.enabledModels) ? stored.enabledModels : null,
     nodeOverrides: stored.nodeOverrides ?? {},
     inlineCodeColor: stored.inlineCodeColor ?? "amber",
+    inlineCodeCustomColor: stored.inlineCodeCustomColor ?? "#cabca5",
     sfHub: {
       url: envSfUrl || fallbackSfUrl || "http://127.0.0.1:8090",
       token: envSfToken || fallbackSfToken,

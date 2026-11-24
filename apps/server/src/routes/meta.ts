@@ -32,6 +32,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultModel: config.defaultModel,
       nodeOverrides: config.nodeOverrides,
       inlineCodeColor: config.inlineCodeColor,
+      inlineCodeCustomColor: config.inlineCodeCustomColor,
       region: TOKEN_PLAN_ENDPOINTS.region,
       nightDiscountActive: isNightDiscountActive(),
       concurrency: registry.semaphore.stats(),
@@ -75,6 +76,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       enabledModels: config.enabledModels,
       nodeOverrides: config.nodeOverrides,
       inlineCodeColor: config.inlineCodeColor,
+      inlineCodeCustomColor: config.inlineCodeCustomColor,
     });
   });
 
@@ -131,6 +133,10 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       config.inlineCodeColor = d.inlineCodeColor;
       toSave.inlineCodeColor = d.inlineCodeColor;
     }
+    if (d.inlineCodeCustomColor !== undefined) {
+      config.inlineCodeCustomColor = d.inlineCodeCustomColor;
+      toSave.inlineCodeCustomColor = d.inlineCodeCustomColor;
+    }
 
     saveStoredConfig(toSave);
     return c.json({
@@ -147,6 +153,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       enabledModels: config.enabledModels,
       nodeOverrides: config.nodeOverrides,
       inlineCodeColor: config.inlineCodeColor,
+      inlineCodeCustomColor: config.inlineCodeCustomColor,
     });
   });
 
