@@ -7,11 +7,21 @@ import { Button } from "./ui/Button";
 interface MarkdownViewProps {
   content: string;
   streaming?: boolean;
+  /** "thinking" renders reasoning prose: smaller, muted, mono, 6px paragraph rhythm. */
+  variant?: "chat" | "thinking";
   onOpenFile?: (ref: string) => void;
   onPreviewImages?: (images: PreviewImageItem[], index: number) => void;
 }
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+function CodeBlock({
+  lang,
+  code,
+  compact = false,
+}: {
+  lang: string;
+  code: string;
+  compact?: boolean;
+}) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
@@ -22,8 +32,12 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   };
 
   return (
-    <div className="my-2.5 max-w-full rounded-xl border border-white/[0.07] bg-agy-code overflow-hidden">
-      <div className="px-3 py-1.5 bg-white/[0.025] border-b border-white/[0.06] flex items-center justify-between text-[11px] font-mono text-zinc-400">
+    <div
+      className={`${compact ? "my-1.5 rounded-lg" : "my-2.5 rounded-xl"} max-w-full border border-white/[0.07] bg-agy-code overflow-hidden`}
+    >
+      <div
+        className={`${compact ? "px-2.5 py-1 text-[10.5px]" : "px-3 py-1.5 text-[11px]"} bg-white/[0.025] border-b border-white/[0.06] flex items-center justify-between font-mono text-zinc-400`}
+      >
         <span>{lang || "code"}</span>
         <Button
           size="sm"
@@ -43,7 +57,9 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           )}
         </Button>
       </div>
-      <pre className="p-3 overflow-x-auto text-[12px] md:text-[12.5px] font-mono text-zinc-200 leading-[1.52]">
+      <pre
+        className={`${compact ? "p-2.5 text-[11.5px] leading-[1.5]" : "p-3 text-[12px] md:text-[12.5px] leading-[1.52]"} overflow-x-auto font-mono text-zinc-200`}
+      >
         <code>{code}</code>
       </pre>
     </div>
@@ -404,9 +420,11 @@ function renderTextBlocks(
   text: string,
   blockKeyPrefix: string,
   fadeTail: boolean,
+  variant: "chat" | "thinking",
   onOpenFile?: (ref: string) => void,
   onOpenImage?: (url: string, alt: string) => void,
 ): ReactNode[] {
+  const thinking = variant === "thinking";
   const blocks = parseTextBlocks(text);
   const fadeStartIdx = fadeTail ? Math.max(0, blocks.length - 2) : blocks.length;
 
@@ -415,7 +433,7 @@ function renderTextBlocks(
     const fadePrefix = bIdx >= fadeStartIdx ? key : undefined;
 
     if (block.kind === "hr") {
-      return <hr key={key} className="my-3 border-white/[0.08]" />;
+      return <hr key={key} className={`${thinking ? "my-2" : "my-3"} border-white/[0.08]`} />;
     }
 
     if (block.kind === "image") {
@@ -493,8 +511,9 @@ function renderTextBlocks(
     }
 
     if (block.kind === "heading") {
-      const cls =
-        block.level === 1
+      const cls = thinking
+        ? "text-[12.5px] font-semibold text-zinc-300 mt-2 mb-1"
+        : block.level === 1
           ? "text-[15.5px] md:text-[16.5px] font-semibold tracking-tight text-zinc-100 mt-3 mb-1.5"
           : block.level === 2
             ? "text-[14.5px] md:text-[15px] font-semibold tracking-tight text-zinc-100 mt-2.5 mb-1"
@@ -513,10 +532,12 @@ function renderTextBlocks(
         <Tag
           key={key}
           start={block.ordered && block.start && block.start > 1 ? block.start : undefined}
-          className={`my-1.5 pl-5 space-y-1 ${block.ordered ? "list-decimal" : "list-disc"} marker:text-zinc-500`}
+          className={`${
+            thinking ? "my-1.5 pl-4 space-y-0.5" : "my-1.5 pl-5 space-y-1"
+          } ${block.ordered ? "list-decimal" : "list-disc"} marker:text-zinc-500`}
         >
           {block.items.map((item, idx) => (
-            <li key={idx} className="leading-[1.7]">
+            <li key={idx} className={thinking ? "leading-[1.55]" : "leading-[1.7]"}>
               {renderInline(
                 item,
                 fadePrefix && idx >= lastItemIdx - 1 ? `${fadePrefix}-li${idx}` : undefined,
@@ -533,7 +554,11 @@ function renderTextBlocks(
       return (
         <blockquote
           key={key}
-          className="my-1.5 pl-3 py-0.5 border-l-2 border-amber-200/35 text-zinc-200/95 bg-amber-200/[0.025] rounded-r-lg leading-[1.7]"
+          className={`my-1.5 pl-2.5 py-0.5 border-l-2 rounded-r-lg ${
+            thinking
+              ? "border-amber-200/25 text-zinc-400/90 bg-amber-200/[0.02] leading-[1.55]"
+              : "border-amber-200/35 text-zinc-200/95 bg-amber-200/[0.025] leading-[1.7]"
+          }`}
         >
           {renderInline(block.text, fadePrefix, onOpenFile, onOpenImage)}
         </blockquote>
@@ -541,20 +566,175 @@ function renderTextBlocks(
     }
 
     return (
-      <p key={key} className="my-1.5 whitespace-pre-wrap leading-[1.75]">
+      <p
+        key={key}
+        className={`whitespace-pre-wrap ${
+          thinking ? "my-1.5 first:mt-0 last:mb-0 leading-[1.55]" : "my-1.5 leading-[1.75]"
+        }`}
+      >
         {renderInline(block.text, fadePrefix, onOpenFile, onOpenImage)}
       </p>
     );
   });
 }
 
+type ThinkingSegment =
+  | { kind: "prose"; text: string }
+  | { kind: "code"; lang: string; code: string };
+
+/** Split reasoning into prose and fenced code. Only ``` at the start of a line
+ *  toggles a fence: reasoning often quotes "```" inline, and a loose regex cut
+ *  the block there. An unclosed fence (still streaming) yields a code segment. */
+function splitThinkingSegments(content: string): ThinkingSegment[] {
+  const out: ThinkingSegment[] = [];
+  const lines = content.replace(/\r\n?/g, "\n").split("\n");
+  let prose: string[] = [];
+  let code: string[] | null = null;
+  let lang = "";
+
+  const flushProse = () => {
+    const text = prose.join("\n");
+    if (text.trim()) out.push({ kind: "prose", text });
+    prose = [];
+  };
+
+  for (const line of lines) {
+    const fence = /^\s*```\s*([a-zA-Z0-9_+-]*)/.exec(line);
+    if (code) {
+      if (fence) {
+        out.push({ kind: "code", lang, code: code.join("\n") });
+        code = null;
+      } else {
+        code.push(line);
+      }
+      continue;
+    }
+    if (fence) {
+      flushProse();
+      lang = fence[1] ?? "";
+      code = [];
+      continue;
+    }
+    prose.push(line);
+  }
+  if (code) out.push({ kind: "code", lang, code: code.join("\n") });
+  flushProse();
+  return out;
+}
+
+/** Chat path: character-level fence regex (existing behaviour). */
+function renderChatSegments(
+  content: string,
+  variant: "chat" | "thinking",
+  streaming: boolean,
+  onOpenFile?: (ref: string) => void,
+  onOpenImage?: (url: string, alt: string) => void,
+): ReactNode[] {
+  const segments: ReactNode[] = [];
+  const fenceRegex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let segIdx = 0;
+
+  while ((match = fenceRegex.exec(content)) !== null) {
+    if (match.index > lastIndex) {
+      segments.push(
+        ...renderTextBlocks(
+          content.slice(lastIndex, match.index),
+          `seg-${segIdx++}`,
+          false,
+          variant,
+          onOpenFile,
+          onOpenImage,
+        ),
+      );
+    }
+    segments.push(
+      <CodeBlock
+        key={`code-${segIdx++}`}
+        lang={match[1] ?? ""}
+        code={match[2] ?? ""}
+        compact={variant === "thinking"}
+      />,
+    );
+    lastIndex = fenceRegex.lastIndex;
+  }
+
+  if (lastIndex < content.length) {
+    const tail = content.slice(lastIndex);
+    // Render an in-progress unclosed code fence as a CodeBlock immediately so streaming never jumps
+    const unclosedFence = /^([\s\S]*?)```([a-zA-Z0-9_-]*)\n([\s\S]*)$/.exec(tail);
+    if (unclosedFence) {
+      if (unclosedFence[1]) {
+        segments.push(
+          ...renderTextBlocks(
+            unclosedFence[1],
+            `seg-${segIdx++}`,
+            false,
+            variant,
+            onOpenFile,
+            onOpenImage,
+          ),
+        );
+      }
+      segments.push(
+        <CodeBlock
+          key={`code-open-${segIdx++}`}
+          lang={unclosedFence[2] ?? ""}
+          code={unclosedFence[3] ?? ""}
+          compact={variant === "thinking"}
+        />,
+      );
+    } else {
+      segments.push(
+        ...renderTextBlocks(tail, `seg-${segIdx++}`, streaming, variant, onOpenFile, onOpenImage),
+      );
+    }
+  }
+  return segments;
+}
+
+/** Thinking path: line-aware fences so an inline "```" quoted in reasoning
+ *  stays prose instead of cutting the block. */
+function renderThinkingSegments(
+  content: string,
+  variant: "chat" | "thinking",
+  onOpenFile?: (ref: string) => void,
+  onOpenImage?: (url: string, alt: string) => void,
+): ReactNode[] {
+  const segments: ReactNode[] = [];
+  let segIdx = 0;
+  for (const seg of splitThinkingSegments(content)) {
+    if (seg.kind === "code") {
+      segments.push(
+        <CodeBlock key={`code-${segIdx++}`} lang={seg.lang} code={seg.code} compact />,
+      );
+      continue;
+    }
+    segments.push(
+      ...renderTextBlocks(
+        seg.text,
+        `seg-${segIdx++}`,
+        false,
+        variant,
+        onOpenFile,
+        onOpenImage,
+      ),
+    );
+  }
+  return segments;
+}
+
 export const MarkdownView = memo(function MarkdownView({
   content,
   streaming = false,
+  variant = "chat",
   onOpenFile,
   onPreviewImages,
 }: MarkdownViewProps) {
   if (!content) return null;
+
+  const thinking = variant === "thinking";
 
   const gallery = onPreviewImages ? extractMarkdownImages(content) : [];
   const handleOpenImage = onPreviewImages
@@ -569,46 +749,18 @@ export const MarkdownView = memo(function MarkdownView({
       }
     : undefined;
 
-  const segments: ReactNode[] = [];
-  const fenceRegex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  let segIdx = 0;
-
-  while ((match = fenceRegex.exec(content)) !== null) {
-    if (match.index > lastIndex) {
-      segments.push(
-        ...renderTextBlocks(content.slice(lastIndex, match.index), `seg-${segIdx++}`, false, onOpenFile, handleOpenImage),
-      );
-    }
-    segments.push(
-      <CodeBlock key={`code-${segIdx++}`} lang={match[1] ?? ""} code={match[2] ?? ""} />,
-    );
-    lastIndex = fenceRegex.lastIndex;
-  }
-
-  if (lastIndex < content.length) {
-    const tail = content.slice(lastIndex);
-    // Render an in-progress unclosed code fence as a CodeBlock immediately so streaming never jumps
-    const unclosedFence = /^([\s\S]*?)```([a-zA-Z0-9_-]*)\n([\s\S]*)$/.exec(tail);
-    if (unclosedFence) {
-      if (unclosedFence[1]) {
-        segments.push(...renderTextBlocks(unclosedFence[1], `seg-${segIdx++}`, false, onOpenFile, handleOpenImage));
-      }
-      segments.push(
-        <CodeBlock
-          key={`code-open-${segIdx++}`}
-          lang={unclosedFence[2] ?? ""}
-          code={unclosedFence[3] ?? ""}
-        />,
-      );
-    } else {
-      segments.push(...renderTextBlocks(tail, `seg-${segIdx++}`, streaming, onOpenFile, handleOpenImage));
-    }
-  }
+  const segments = thinking
+    ? renderThinkingSegments(content, variant, onOpenFile, handleOpenImage)
+    : renderChatSegments(content, variant, streaming, onOpenFile, handleOpenImage);
 
   return (
-    <div className="text-[13.5px] md:text-[14px] text-zinc-100/95 tracking-[-0.006em] break-words">
+    <div
+      className={
+        thinking
+          ? "font-mono text-[12px] text-zinc-400/90 leading-[1.55] break-words [&_strong]:text-zinc-300 [&_em]:text-zinc-300"
+          : "text-[13.5px] md:text-[14px] text-zinc-100/95 tracking-[-0.006em] break-words"
+      }
+    >
       {segments}
     </div>
   );

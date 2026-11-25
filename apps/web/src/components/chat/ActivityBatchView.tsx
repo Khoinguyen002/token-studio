@@ -10,7 +10,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { useSmoothStream } from "../../hooks/useSmoothStream";
 import { cn } from "../../lib/cn";
 import { MarkdownView } from "../MarkdownView";
@@ -105,13 +105,8 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
     blockKey,
   );
 
-  // Split reasoning text into prose paragraphs and fenced code blocks (only
-  // ``` at line start toggles fence mode) so paragraph breaks render with a
-  // compact, uniform 6px gap while preserving fenced code verbatim.
-  const thinkingSegments = useMemo(
-    () => parseThinkingSegments(smoothThinking),
-    [smoothThinking],
-  );
+  // Reasoning goes through MarkdownView "thinking": real bold/lists/inline code
+  // plus a 6px paragraph rhythm. No more hand-rolled line normalisation.
 
   // Keep thinking viewport pinned to latest streamed line + notify outer chat scroll
   useEffect(() => {
@@ -179,18 +174,8 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
                   autoExpand ? "max-h-28" : "max-h-48"
                 } ${showTopFade ? "agy-think-fade-top" : ""}`}
               >
-                <div className="space-y-1.5 font-mono text-[12px] text-zinc-400/90 leading-[1.55] break-words">
-                  {thinkingSegments.map((seg, idx) =>
-                    seg.kind === "fence" ? (
-                      <pre key={idx} className="whitespace-pre-wrap">
-                        {seg.text}
-                      </pre>
-                    ) : (
-                      <p key={idx} className="whitespace-pre-wrap">
-                        {seg.text}
-                      </p>
-                    ),
-                  )}
+                <div>
+                  <MarkdownView content={smoothThinking} variant="thinking" />
                 </div>
               </div>
             </div>
@@ -474,53 +459,6 @@ const EditToolRow = memo(function EditToolRow({
     </div>
   );
 });
-
-type ThinkingSegment = { kind: "paragraph" | "fence"; text: string };
-
-/** Split thinking text into prose paragraphs and fenced code blocks.
- *  Only ``` at the start of a line counts as a fence — reasoning text often
- *  quotes "```" inline, which must stay normal prose. Blank lines outside a
- *  fence separate paragraphs (collapsed into one break); blank lines inside a
- *  fence are preserved verbatim. */
-function parseThinkingSegments(raw: string): ThinkingSegment[] {
-  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
-  const segments: ThinkingSegment[] = [];
-  let buf: string[] = [];
-  let inFence = false;
-
-  const flush = (kind: "paragraph" | "fence") => {
-    if (buf.length === 0) return;
-    segments.push({ kind, text: buf.join("\n") });
-    buf = [];
-  };
-
-  for (const line of lines) {
-    const isFence = /^\s*```/.test(line);
-    if (isFence) {
-      if (!inFence) {
-        flush("paragraph");
-        inFence = true;
-        buf.push(line);
-      } else {
-        buf.push(line);
-        flush("fence");
-        inFence = false;
-      }
-      continue;
-    }
-    if (inFence) {
-      buf.push(line);
-      continue;
-    }
-    if (line.trim() === "") {
-      flush("paragraph");
-      continue;
-    }
-    buf.push(line.replace(/[ \t]+$/, ""));
-  }
-  flush(inFence ? "fence" : "paragraph");
-  return segments;
-}
 
 export const ActivityBatchView = memo(function ActivityBatchView({
   turnId,
