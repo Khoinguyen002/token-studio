@@ -2,12 +2,14 @@ import { RefreshCw } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 
 /** Raw finger travel is damped by this factor before moving the chip. */
-const RESISTANCE = 0.55;
-/** Damped pull (px) that arms the reload. */
-const TRIGGER_PX = 64;
-const MAX_PULL_PX = 108;
+const RESISTANCE = 0.62;
+/** Damped pull (px) that arms the reload — ≈71px of finger travel. */
+const TRIGGER_PX = 44;
+const MAX_PULL_PX = 92;
 /** Ignore sub-pixel jitter so taps on buttons stay taps. */
 const CLAIM_PX = 3;
+/** Chip turn per pulled pixel (deg). */
+const SPIN_PER_PX = 4.5;
 
 /**
  * Browser-style pull-to-refresh for a scroll container: when the list sits at
@@ -25,7 +27,10 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
   const iconRef = useRef<SVGSVGElement | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const refreshingRef = useRef(false);
-  refreshingRef.current = refreshing;
+
+  useLayoutEffect(() => {
+    refreshingRef.current = refreshing;
+  }, [refreshing]);
 
   useLayoutEffect(() => {
     const scroller = scrollRef.current;
@@ -39,6 +44,8 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
     let startY = 0;
     let pull = 0;
 
+    // Initial pose is written imperatively (no `style` prop) so React re-renders
+    // can never clobber a pull that is being painted from this closure.
     chip.style.opacity = "0";
     chip.style.transform = "translate(-50%, -20px) scale(0.72)";
 
@@ -46,26 +53,50 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
       pull = next;
       const progress = Math.min(1, next / TRIGGER_PX);
       const armed = next >= TRIGGER_PX;
-      chip.style.opacity = String(Math.min(1, next / 36));
+      chip.style.opacity = String(Math.min(1, next / 26));
       chip.style.transform = `translate(-50%, ${Math.round(-20 + next)}px) scale(${(
         0.72 +
         0.28 * progress
       ).toFixed(3)})`;
-      icon.style.transform = `rotate(${Math.round(next * 3.4)}deg)`;
+      icon.style.transform = `rotate(${Math.round(next * SPIN_PER_PX)}deg)`;
       icon.style.color = armed ? "#cabca5" : "#a1a1aa";
-      chip.style.borderColor = armed ? "rgba(202,188,165,0.55)" : "rgba(255,255,255,0.12)";
+      chip.style.borderColor = armed ? "rgba(202,188,165,0.6)" : "rgba(255,255,255,0.12)";
+      chip.style.background = armed ? "rgba(32,33,40,0.98)" : "rgba(32,33,40,0.9)";
     };
 
+    /** Back to hidden. Runs on every non-committed gesture end. */
     const settleBack = () => {
       pull = 0;
       chip.style.transition = "transform 220ms cubic-bezier(0.32,0.72,0,1), opacity 180ms ease-out";
       chip.style.opacity = "0";
       chip.style.transform = "translate(-50%, -20px) scale(0.72)";
+      icon.style.transform = "";
       icon.style.color = "#a1a1aa";
       chip.style.borderColor = "rgba(255,255,255,0.12)";
+      chip.style.background = "rgba(32,33,40,0.9)";
       window.setTimeout(() => {
         chip.style.transition = "";
       }, 240);
+    };
+
+    const commitReload = () => {
+      icon.style.transform = "";
+      setRefreshing(true);
+      chip.style.transition = "transform 140ms ease-out";
+      chip.style.transform = "translate(-50%, 30px) scale(1)";
+      chip.style.opacity = "1";
+      chip.style.borderColor = "rgba(202,188,165,0.6)";
+      // One tick so the spinner paints; reload is the last thing we do.
+      window.setTimeout(() => {
+        try {
+          window.location.reload();
+        } catch {
+          window.location.replace(window.location.href);
+        }
+        // Safety net: some WebViews ignore reload(); a same-URL replace is a
+        // real navigation. Dies with the page when the reload above worked.
+        window.setTimeout(() => window.location.replace(window.location.href), 900);
+      }, 180);
     };
 
     /** Never pull while a modal owns the screen or a reload is already running. */
@@ -73,6 +104,8 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
       refreshingRef.current || !!document.querySelector('[role="dialog"][aria-modal="true"]');
 
     const onStart = (e: TouchEvent) => {
+      // A previous gesture may have been interrupted; never leave the chip stuck.
+      if (mode === "idle" && pull > 0) settleBack();
       if (e.touches.length !== 1 || blocked() || scroller.scrollTop > 0) {
         mode = "native";
         return;
@@ -111,6 +144,7 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
           return;
         }
         mode = "drag";
+        chip.style.transition = "none";
       }
 
       // Non-passive + capture: the browser must not rubber-band underneath.
@@ -120,26 +154,19 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
 
     const onEnd = () => {
       if (mode !== "drag") {
+        // Interrupted mid-pull (2nd finger, re-touch...) → clean up.
+        if (mode !== "native" && pull > 0) settleBack();
         mode = "idle";
         return;
       }
       const armed = pull >= TRIGGER_PX;
       mode = "idle";
-      if (!armed) {
-        settleBack();
-        return;
-      }
-      icon.style.transform = "";
-      setRefreshing(true);
-      chip.style.transition = "transform 160ms ease-out";
-      chip.style.transform = "translate(-50%, 34px) scale(1)";
-      chip.style.opacity = "1";
-      // Give the spinner one frame so the reload doesn't look like a freeze.
-      window.setTimeout(() => window.location.reload(), 260);
+      if (armed) commitReload();
+      else settleBack();
     };
 
     const onCancel = () => {
-      if (mode === "drag") settleBack();
+      if (mode === "drag" || pull > 0) settleBack();
       mode = "idle";
     };
 
