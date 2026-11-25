@@ -105,11 +105,11 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
     blockKey,
   );
 
-  // Reasoning text arrives in two shapes: one sentence per line (\n) or blank-line
-  // separated paragraphs (\n\n). Collapse blank lines (never inside a fence) so
-  // every thinking block reads with the same rhythm.
-  const normalizedThinking = useMemo(
-    () => normalizeThinkingSpacing(smoothThinking),
+  // Split reasoning text into prose paragraphs and fenced code blocks (only
+  // ``` at line start toggles fence mode) so paragraph breaks render with a
+  // compact, uniform 6px gap while preserving fenced code verbatim.
+  const thinkingSegments = useMemo(
+    () => parseThinkingSegments(smoothThinking),
     [smoothThinking],
   );
 
@@ -179,9 +179,19 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
                   autoExpand ? "max-h-28" : "max-h-48"
                 } ${showTopFade ? "agy-think-fade-top" : ""}`}
               >
-                <pre className="text-[12px] text-zinc-400/90 whitespace-pre-wrap break-words leading-[1.55]">
-                  {normalizedThinking}
-                </pre>
+                <div className="space-y-1.5 font-mono text-[12px] text-zinc-400/90 leading-[1.55] break-words">
+                  {thinkingSegments.map((seg, idx) =>
+                    seg.kind === "fence" ? (
+                      <pre key={idx} className="whitespace-pre-wrap">
+                        {seg.text}
+                      </pre>
+                    ) : (
+                      <p key={idx} className="whitespace-pre-wrap">
+                        {seg.text}
+                      </p>
+                    ),
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -465,23 +475,51 @@ const EditToolRow = memo(function EditToolRow({
   );
 });
 
-/** Drop blank lines outside fenced code blocks so thinking reads evenly.
+type ThinkingSegment = { kind: "paragraph" | "fence"; text: string };
+
+/** Split thinking text into prose paragraphs and fenced code blocks.
  *  Only ``` at the start of a line counts as a fence — reasoning text often
- *  quotes "```" inline, and a naive split on that broke normalisation. */
-function normalizeThinkingSpacing(text: string): string {
-  const out: string[] = [];
+ *  quotes "```" inline, which must stay normal prose. Blank lines outside a
+ *  fence separate paragraphs (collapsed into one break); blank lines inside a
+ *  fence are preserved verbatim. */
+function parseThinkingSegments(raw: string): ThinkingSegment[] {
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  const segments: ThinkingSegment[] = [];
+  let buf: string[] = [];
   let inFence = false;
-  for (const line of text.split("\n")) {
+
+  const flush = (kind: "paragraph" | "fence") => {
+    if (buf.length === 0) return;
+    segments.push({ kind, text: buf.join("\n") });
+    buf = [];
+  };
+
+  for (const line of lines) {
     const isFence = /^\s*```/.test(line);
-    if (isFence) inFence = !inFence;
-    if (isFence || inFence) {
-      out.push(line);
+    if (isFence) {
+      if (!inFence) {
+        flush("paragraph");
+        inFence = true;
+        buf.push(line);
+      } else {
+        buf.push(line);
+        flush("fence");
+        inFence = false;
+      }
       continue;
     }
-    if (line.trim() === "") continue;
-    out.push(line.replace(/[ \t]+$/, ""));
+    if (inFence) {
+      buf.push(line);
+      continue;
+    }
+    if (line.trim() === "") {
+      flush("paragraph");
+      continue;
+    }
+    buf.push(line.replace(/[ \t]+$/, ""));
   }
-  return out.join("\n");
+  flush(inFence ? "fence" : "paragraph");
+  return segments;
 }
 
 export const ActivityBatchView = memo(function ActivityBatchView({
