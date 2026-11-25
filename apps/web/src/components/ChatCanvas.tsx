@@ -1059,7 +1059,6 @@ export function ChatCanvas({
       </header>
 
       {/* Turns Stream */}
-      <PullToRefresh scrollRef={scrollRef} />
       <div
         ref={scrollRef}
         onScroll={handleScroll}
@@ -1159,6 +1158,7 @@ export function ChatCanvas({
           )}
         </div>
       </div>
+      <PullToRefresh scrollRef={scrollRef} />
 
       {/* Floating Composer */}
       <ChatComposer

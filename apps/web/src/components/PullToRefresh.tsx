@@ -1,5 +1,5 @@
 import { RefreshCw } from "lucide-react";
-import { useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 
 /** Raw finger travel is damped by this factor before moving the chip. */
 const RESISTANCE = 0.62;
@@ -11,16 +11,29 @@ const CLAIM_PX = 3;
 /** Chip turn per pulled pixel (deg). */
 const SPIN_PER_PX = 4.5;
 
+/** True when a nested scrollable element inside `root` can still scroll up. */
+function hasScrolledVerticalAncestor(target: EventTarget | null, root: HTMLElement): boolean {
+  let node = target instanceof HTMLElement ? target : null;
+  while (node && node !== root) {
+    if (node.scrollTop > 1 && node.scrollHeight > node.clientHeight + 1) {
+      const oy = window.getComputedStyle(node).overflowY;
+      if (oy === "auto" || oy === "scroll" || oy === "overlay") return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
 /**
  * Browser-style pull-to-refresh for a scroll container: when the list sits at
  * its very top, dragging down makes the chip follow the finger; releasing past
  * the trigger reloads the page.
  *
- * Touch listeners are registered here (non-passive, on the element, capture
- * phase) instead of via React props: the browser must be blocked on the first
- * vertical move, otherwise it claims the gesture as a native pan/rubber-band
- * and the pull never starts. Chip motion is written straight to the DOM so a
- * 60fps pull never re-renders the chat tree.
+ * Touch listeners are registered in `useEffect` (not `useLayoutEffect`) so
+ * sibling refs like `scrollRef` are guaranteed attached regardless of JSX order.
+ * Listeners are non-passive in capture phase so the browser can be blocked on
+ * the first vertical downward move, and chip motion is written straight to the
+ * DOM so a 60fps pull never re-renders the chat tree.
  */
 export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivElement | null> }) {
   const chipRef = useRef<HTMLDivElement | null>(null);
@@ -28,11 +41,11 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
   const [refreshing, setRefreshing] = useState(false);
   const refreshingRef = useRef(false);
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     refreshingRef.current = refreshing;
   }, [refreshing]);
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     const scroller = scrollRef.current;
     const chip = chipRef.current;
     const icon = iconRef.current;
@@ -43,6 +56,14 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
     let startX = 0;
     let startY = 0;
     let pull = 0;
+    let settleTimer: number | null = null;
+
+    const clearSettleTimer = () => {
+      if (settleTimer !== null) {
+        window.clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+    };
 
     // Initial pose is written imperatively (no `style` prop) so React re-renders
     // can never clobber a pull that is being painted from this closure.
@@ -66,6 +87,7 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
 
     /** Back to hidden. Runs on every non-committed gesture end. */
     const settleBack = () => {
+      clearSettleTimer();
       pull = 0;
       chip.style.transition = "transform 220ms cubic-bezier(0.32,0.72,0,1), opacity 180ms ease-out";
       chip.style.opacity = "0";
@@ -74,12 +96,14 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
       icon.style.color = "#a1a1aa";
       chip.style.borderColor = "rgba(255,255,255,0.12)";
       chip.style.background = "rgba(32,33,40,0.9)";
-      window.setTimeout(() => {
+      settleTimer = window.setTimeout(() => {
         chip.style.transition = "";
+        settleTimer = null;
       }, 240);
     };
 
     const commitReload = () => {
+      clearSettleTimer();
       icon.style.transform = "";
       setRefreshing(true);
       chip.style.transition = "transform 140ms ease-out";
@@ -104,9 +128,14 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
       refreshingRef.current || !!document.querySelector('[role="dialog"][aria-modal="true"]');
 
     const onStart = (e: TouchEvent) => {
-      // A previous gesture may have been interrupted; never leave the chip stuck.
-      if (mode === "idle" && pull > 0) settleBack();
-      if (e.touches.length !== 1 || blocked() || scroller.scrollTop > 0) {
+      // A previous gesture may have been interrupted (e.g. 2nd finger); never leave chip stuck.
+      if (pull > 0) settleBack();
+      if (
+        e.touches.length !== 1 ||
+        blocked() ||
+        scroller.scrollTop > 1 ||
+        hasScrolledVerticalAncestor(e.target, scroller)
+      ) {
         mode = "native";
         return;
       }
@@ -139,23 +168,23 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
           return;
         }
         if (dy < CLAIM_PX) return;
-        if (scroller.scrollTop > 0) {
+        if (scroller.scrollTop > 1 || hasScrolledVerticalAncestor(e.target, scroller)) {
           mode = "native";
           return;
         }
         mode = "drag";
+        clearSettleTimer();
         chip.style.transition = "none";
       }
 
       // Non-passive + capture: the browser must not rubber-band underneath.
-      e.preventDefault();
-      paint(Math.min(MAX_PULL_PX, dy * RESISTANCE));
+      if (e.cancelable) e.preventDefault();
+      paint(Math.min(MAX_PULL_PX, Math.max(0, dy) * RESISTANCE));
     };
 
     const onEnd = () => {
       if (mode !== "drag") {
-        // Interrupted mid-pull (2nd finger, re-touch...) → clean up.
-        if (mode !== "native" && pull > 0) settleBack();
+        if (pull > 0) settleBack();
         mode = "idle";
         return;
       }
@@ -176,6 +205,7 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
     scroller.addEventListener("touchend", onEnd, capture);
     scroller.addEventListener("touchcancel", onCancel, capture);
     return () => {
+      clearSettleTimer();
       scroller.removeEventListener("touchstart", onStart, capture);
       scroller.removeEventListener("touchmove", onMove, capture);
       scroller.removeEventListener("touchend", onEnd, capture);
@@ -187,7 +217,7 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
     <div
       ref={chipRef}
       aria-hidden="true"
-      className="pointer-events-none fixed left-1/2 top-[calc(env(safe-area-inset-top,0px)+64px)] z-20 flex h-9 w-9 items-center justify-center rounded-full border border-white/[0.12] bg-agy-elevated shadow-[0_10px_28px_rgba(0,0,0,0.55)]"
+      className="pointer-events-none fixed left-1/2 top-[calc(env(safe-area-inset-top,0px)+64px)] z-20 flex h-9 w-9 items-center justify-center rounded-full border border-white/[0.12] bg-agy-elevated opacity-0 shadow-[0_10px_28px_rgba(0,0,0,0.55)]"
     >
       <RefreshCw
         ref={iconRef}
