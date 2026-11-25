@@ -1,15 +1,19 @@
 import { RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState, type RefObject } from "react";
+import { guardClickAfterDismiss } from "../lib/click-guard";
 
 /** Raw finger travel is damped by this factor before moving the chip. */
 const RESISTANCE = 0.62;
 /** Damped pull (px) that arms the reload — ≈71px of finger travel. */
 const TRIGGER_PX = 44;
 const MAX_PULL_PX = 92;
-/** Ignore sub-pixel jitter so taps on buttons stay taps. */
-const CLAIM_PX = 3;
+/** Ignore sub-pixel jitter so taps stay taps (slightly wider on header buttons). */
+const CLAIM_PX_SCROLLER = 3;
+const CLAIM_PX_HEADER = 6;
 /** Chip turn per pulled pixel (deg). */
 const SPIN_PER_PX = 4.5;
+
+const EDITABLE_SELECTOR = 'input, textarea, select, [contenteditable="true"]';
 
 /** True when a nested scrollable element inside `root` can still scroll up. */
 function hasScrolledVerticalAncestor(target: EventTarget | null, root: HTMLElement): boolean {
@@ -25,17 +29,24 @@ function hasScrolledVerticalAncestor(target: EventTarget | null, root: HTMLEleme
 }
 
 /**
- * Browser-style pull-to-refresh for a scroll container: when the list sits at
- * its very top, dragging down makes the chip follow the finger; releasing past
- * the trigger reloads the page.
+ * Browser-style pull-to-refresh for the chat view:
+ * - Pulling down from `headerRef` works at **any** scroll position (no need to
+ *   scroll all the way back to the top of a long conversation).
+ * - Pulling down inside `scrollRef` works when the list is at its top.
  *
  * Touch listeners are registered in `useEffect` (not `useLayoutEffect`) so
- * sibling refs like `scrollRef` are guaranteed attached regardless of JSX order.
- * Listeners are non-passive in capture phase so the browser can be blocked on
- * the first vertical downward move, and chip motion is written straight to the
- * DOM so a 60fps pull never re-renders the chat tree.
+ * sibling refs are guaranteed attached regardless of JSX order. Listeners are
+ * non-passive in capture phase so the browser can be blocked on the first
+ * vertical downward move, and chip motion is written straight to the DOM so a
+ * 60fps pull never re-renders the chat tree.
  */
-export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivElement | null> }) {
+export function PullToRefresh({
+  scrollRef,
+  headerRef,
+}: {
+  scrollRef: RefObject<HTMLDivElement | null>;
+  headerRef?: RefObject<HTMLElement | null>;
+}) {
   const chipRef = useRef<HTMLDivElement | null>(null);
   const iconRef = useRef<SVGSVGElement | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -47,12 +58,14 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
 
   useEffect(() => {
     const scroller = scrollRef.current;
+    const header = headerRef?.current ?? null;
     const chip = chipRef.current;
     const icon = iconRef.current;
-    if (!scroller || !chip || !icon) return;
+    if ((!scroller && !header) || !chip || !icon) return;
 
     type Mode = "idle" | "pending" | "drag" | "native";
     let mode: Mode = "idle";
+    let fromHeader = false;
     let startX = 0;
     let startY = 0;
     let pull = 0;
@@ -65,17 +78,25 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
       }
     };
 
+    const syncAnchorTop = () => {
+      if (header) {
+        const bottom = header.getBoundingClientRect().bottom;
+        if (bottom > 0) chip.style.top = `${Math.round(bottom)}px`;
+      }
+    };
+
     // Initial pose is written imperatively (no `style` prop) so React re-renders
     // can never clobber a pull that is being painted from this closure.
+    syncAnchorTop();
     chip.style.opacity = "0";
-    chip.style.transform = "translate(-50%, -20px) scale(0.72)";
+    chip.style.transform = "translate(-50%, -36px) scale(0.72)";
 
     const paint = (next: number) => {
       pull = next;
       const progress = Math.min(1, next / TRIGGER_PX);
       const armed = next >= TRIGGER_PX;
       chip.style.opacity = String(Math.min(1, next / 26));
-      chip.style.transform = `translate(-50%, ${Math.round(-20 + next)}px) scale(${(
+      chip.style.transform = `translate(-50%, ${Math.round(-36 + next)}px) scale(${(
         0.72 +
         0.28 * progress
       ).toFixed(3)})`;
@@ -91,7 +112,7 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
       pull = 0;
       chip.style.transition = "transform 220ms cubic-bezier(0.32,0.72,0,1), opacity 180ms ease-out";
       chip.style.opacity = "0";
-      chip.style.transform = "translate(-50%, -20px) scale(0.72)";
+      chip.style.transform = "translate(-50%, -36px) scale(0.72)";
       icon.style.transform = "";
       icon.style.color = "#a1a1aa";
       chip.style.borderColor = "rgba(255,255,255,0.12)";
@@ -107,7 +128,7 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
       icon.style.transform = "";
       setRefreshing(true);
       chip.style.transition = "transform 140ms ease-out";
-      chip.style.transform = "translate(-50%, 30px) scale(1)";
+      chip.style.transform = "translate(-50%, 14px) scale(1)";
       chip.style.opacity = "1";
       chip.style.borderColor = "rgba(202,188,165,0.6)";
       // One tick so the spinner paints; reload is the last thing we do.
@@ -127,23 +148,26 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
     const blocked = () =>
       refreshingRef.current || !!document.querySelector('[role="dialog"][aria-modal="true"]');
 
-    const onStart = (e: TouchEvent) => {
+    const makeStart = (isHeader: boolean) => (e: TouchEvent) => {
       // A previous gesture may have been interrupted (e.g. 2nd finger); never leave chip stuck.
       if (pull > 0) settleBack();
-      if (
-        e.touches.length !== 1 ||
-        blocked() ||
-        scroller.scrollTop > 1 ||
-        hasScrolledVerticalAncestor(e.target, scroller)
-      ) {
+      const targetEl = e.target instanceof Element ? e.target : null;
+      if (e.touches.length !== 1 || blocked() || targetEl?.closest(EDITABLE_SELECTOR)) {
         mode = "native";
         return;
+      }
+      if (!isHeader) {
+        if (!scroller || scroller.scrollTop > 1 || hasScrolledVerticalAncestor(e.target, scroller)) {
+          mode = "native";
+          return;
+        }
       }
       const touch = e.touches[0];
       if (!touch) {
         mode = "native";
         return;
       }
+      fromHeader = isHeader;
       mode = "pending";
       startX = touch.clientX;
       startY = touch.clientY;
@@ -167,12 +191,18 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
           mode = "native";
           return;
         }
-        if (dy < CLAIM_PX) return;
-        if (scroller.scrollTop > 1 || hasScrolledVerticalAncestor(e.target, scroller)) {
+        const claimPx = fromHeader ? CLAIM_PX_HEADER : CLAIM_PX_SCROLLER;
+        if (dy < claimPx) return;
+        if (
+          !fromHeader &&
+          scroller &&
+          (scroller.scrollTop > 1 || hasScrolledVerticalAncestor(e.target, scroller))
+        ) {
           mode = "native";
           return;
         }
         mode = "drag";
+        syncAnchorTop();
         clearSettleTimer();
         chip.style.transition = "none";
       }
@@ -189,7 +219,9 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
         return;
       }
       const armed = pull >= TRIGGER_PX;
+      const wasHeader = fromHeader;
       mode = "idle";
+      if (wasHeader) guardClickAfterDismiss();
       if (armed) commitReload();
       else settleBack();
     };
@@ -200,18 +232,37 @@ export function PullToRefresh({ scrollRef }: { scrollRef: RefObject<HTMLDivEleme
     };
 
     const capture = { capture: true } as const;
-    scroller.addEventListener("touchstart", onStart, { ...capture, passive: true });
-    scroller.addEventListener("touchmove", onMove, { ...capture, passive: false });
-    scroller.addEventListener("touchend", onEnd, capture);
-    scroller.addEventListener("touchcancel", onCancel, capture);
+    const onScrollerStart = makeStart(false);
+    const onHeaderStart = makeStart(true);
+
+    if (scroller) {
+      scroller.addEventListener("touchstart", onScrollerStart, { ...capture, passive: true });
+      scroller.addEventListener("touchmove", onMove, { ...capture, passive: false });
+      scroller.addEventListener("touchend", onEnd, capture);
+      scroller.addEventListener("touchcancel", onCancel, capture);
+    }
+    if (header) {
+      header.addEventListener("touchstart", onHeaderStart, { ...capture, passive: true });
+      header.addEventListener("touchmove", onMove, { ...capture, passive: false });
+      header.addEventListener("touchend", onEnd, capture);
+      header.addEventListener("touchcancel", onCancel, capture);
+    }
     return () => {
       clearSettleTimer();
-      scroller.removeEventListener("touchstart", onStart, capture);
-      scroller.removeEventListener("touchmove", onMove, capture);
-      scroller.removeEventListener("touchend", onEnd, capture);
-      scroller.removeEventListener("touchcancel", onCancel, capture);
+      if (scroller) {
+        scroller.removeEventListener("touchstart", onScrollerStart, capture);
+        scroller.removeEventListener("touchmove", onMove, capture);
+        scroller.removeEventListener("touchend", onEnd, capture);
+        scroller.removeEventListener("touchcancel", onCancel, capture);
+      }
+      if (header) {
+        header.removeEventListener("touchstart", onHeaderStart, capture);
+        header.removeEventListener("touchmove", onMove, capture);
+        header.removeEventListener("touchend", onEnd, capture);
+        header.removeEventListener("touchcancel", onCancel, capture);
+      }
     };
-  }, [scrollRef]);
+  }, [scrollRef, headerRef]);
 
   return (
     <div

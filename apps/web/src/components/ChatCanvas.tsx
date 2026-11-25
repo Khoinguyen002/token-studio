@@ -387,6 +387,7 @@ export function ChatCanvas({
     setHeaderMenuOpen(false);
   }, [session?.id]);
 
+  const headerRef = useRef<HTMLElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
   const prependAnchorRef = useRef<{
@@ -654,7 +655,10 @@ export function ChatCanvas({
   return (
     <main className="flex-1 min-w-0 h-full flex flex-col bg-agy-canvas">
       {/* Minimal Frosted Header */}
-      <header className="relative z-30 shrink-0 border-b border-white/[0.06] bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]">
+      <header
+        ref={headerRef}
+        className="relative z-30 shrink-0 border-b border-white/[0.06] bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]"
+      >
         {/* Row 1: identity (project line + title) + primary actions */}
         <div className="px-2.5 sm:px-4 py-1.5 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 sm:gap-x-3">
           <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
@@ -1158,7 +1162,7 @@ export function ChatCanvas({
           )}
         </div>
       </div>
-      <PullToRefresh scrollRef={scrollRef} />
+      <PullToRefresh scrollRef={scrollRef} headerRef={headerRef} />
 
       {/* Floating Composer */}
       <ChatComposer
