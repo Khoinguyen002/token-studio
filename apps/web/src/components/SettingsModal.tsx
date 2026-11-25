@@ -1342,7 +1342,7 @@ export function SettingsModal({
         {/* TAB: NODES — middle layer of global > node > project */}
         {activeTab === "nodes" && (
           <div className="space-y-3">
-            <div className="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-agy-surface/70 border border-white/[0.07]">
+            <div className="flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-xl bg-agy-surface/70 border border-white/[0.07]">
               <Server className="w-4 h-4 text-amber-400 shrink-0" />
               <span className="text-xs font-medium text-zinc-300 shrink-0">Node</span>
               <select
@@ -1357,9 +1357,23 @@ export function SettingsModal({
                   </option>
                 ))}
               </select>
+              {selectedNode && (
+                <span className="hidden sm:inline-flex items-center gap-1.5 ml-auto text-[11px] font-mono text-zinc-500 shrink-0">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      selectedNode.online ? "bg-emerald-400" : "bg-zinc-600"
+                    }`}
+                  />
+                  {selectedNode.online ? "online" : "offline"}
+                  {selectedNode.platform ? ` · ${selectedNode.platform}` : ""}
+                  {selectedNode.version ? ` · ${selectedNode.version}` : ""}
+                </span>
+              )}
             </div>
             {selectedNode && (
-              <div className="space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)] gap-3">
+                {/* Left: model override + node facts */}
+                <div className="flex flex-col gap-3">
                 <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07] space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
@@ -1427,6 +1441,42 @@ export function SettingsModal({
                   )}
                 </div>
 
+                {/* Node facts */}
+                <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07]">
+                  <div className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 mb-1.5">
+                    Node facts
+                  </div>
+                  <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[11px] font-mono">
+                    <dt className="text-zinc-500">id</dt>
+                    <dd className="text-zinc-300 truncate">{selectedNode.id}</dd>
+                    <dt className="text-zinc-500">host</dt>
+                    <dd className="text-zinc-300 truncate">{selectedNode.hostname ?? "—"}</dd>
+                    {selectedNode.sshUser && (
+                      <>
+                        <dt className="text-zinc-500">ssh</dt>
+                        <dd className="text-zinc-300 truncate">
+                          {selectedNode.sshUser}:{selectedNode.sshPort ?? 22}
+                        </dd>
+                      </>
+                    )}
+                    {selectedNode.localIps && selectedNode.localIps.length > 0 && (
+                      <>
+                        <dt className="text-zinc-500">ip</dt>
+                        <dd className="text-zinc-300 truncate">
+                          {selectedNode.localIps.join(", ")}
+                        </dd>
+                      </>
+                    )}
+                    <dt className="text-zinc-500">seen</dt>
+                    <dd className="text-zinc-300">
+                      {selectedNode.lastSeenAt
+                        ? new Date(selectedNode.lastSeenAt).toLocaleString()
+                        : "—"}
+                    </dd>
+                  </dl>
+                </div>
+                </div>
+
                 <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07] space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="flex items-center gap-2 cursor-pointer select-none">
@@ -1455,16 +1505,16 @@ export function SettingsModal({
                   <textarea
                     value={nodePromptOverride}
                     onChange={(e) => setNodePromptOverride(e.target.value)}
-                    rows={4}
+                    rows={5}
                     placeholder={`Prompt riêng cho node ${selectedNode.name}...`}
-                    className="w-full resize-y bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
+                    className="w-full min-h-24 max-h-48 resize-y bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
                   />
 
-                  <div className="rounded-lg bg-agy-code/60 border border-white/[0.06] px-2.5 py-2">
-                    <div className="text-[10px] font-mono text-zinc-500 mb-0.5">
+                  <div className="rounded-lg bg-agy-code/60 border border-white/[0.06] overflow-hidden">
+                    <div className="px-2.5 py-1.5 border-b border-white/[0.05] text-[10px] font-mono text-zinc-500">
                       Effective prompt ({nodeComposedPrompt.length.toLocaleString()} chars)
                     </div>
-                    <pre className="text-[10.5px] font-mono text-zinc-400 whitespace-pre-wrap break-words max-h-24 overflow-y-auto">
+                    <pre className="px-2.5 py-2 text-[10.5px] font-mono text-zinc-400 whitespace-pre-wrap break-words max-h-44 overflow-y-auto">
                       {nodeComposedPrompt || "(trống)"}
                     </pre>
                   </div>
