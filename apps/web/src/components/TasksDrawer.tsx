@@ -29,6 +29,8 @@ interface TasksDrawerProps {
   tasks: BackgroundTaskSummary[];
   schedules: ScheduledJobSummary[];
   wakeupPaused: WakeupPausedState | null;
+  /** Task to open directly (e.g. picked from the chat header menu). */
+  initialTaskId?: string | null;
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onKillTask: (taskId: string) => Promise<void>;
@@ -89,6 +91,7 @@ export function TasksDrawer({
   tasks,
   schedules,
   wakeupPaused,
+  initialTaskId = null,
   onClose,
   onRefresh,
   onKillTask,
@@ -123,6 +126,14 @@ export function TasksDrawer({
     const first = tasks.find((t) => t.status === "running") ?? tasks[0] ?? null;
     setSelectedTaskId(first?.id ?? null);
   }, [open, sessionId, tasks, selectedTaskId]);
+
+  // Explicit focus (chat header menu) beats auto-select and works on mobile too,
+  // where the drawer normally stays on the list page.
+  useEffect(() => {
+    if (!open || !initialTaskId) return;
+    if (!tasks.some((t) => t.id === initialTaskId)) return;
+    setSelectedTaskId(initialTaskId);
+  }, [open, initialTaskId, tasks]);
 
   const loadInitialLog = useCallback(
     async (taskId: string) => {

@@ -431,6 +431,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
   const [tasksOpen, setTasksOpen] = useState(false);
+  const [tasksFocusId, setTasksFocusId] = useState<string | null>(null);
   const addProjectMounted = useOpenedOnce(addProjectOpen);
   const nodesMounted = useOpenedOnce(nodesOpen);
   const settingsMounted = useOpenedOnce(settingsOpen);
@@ -1024,6 +1025,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
                 0)
             : 0
         }
+        tasks={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (studio.tasksBySession[activeSession.id] ?? [])
+            : []
+        }
         activeScheduleCount={
           activeSession && activeSession.id !== DRAFT_SESSION_ID
             ? (studio.schedulesBySession[activeSession.id]?.filter((j) => j.status === "active").length ??
@@ -1036,10 +1042,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             activeSession.id !== DRAFT_SESSION_ID &&
             studio.wakeupPausedBySession[activeSession.id],
         )}
-        onOpenTasks={() => {
+        onOpenTasks={(taskId) => {
           if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
             void studio.refreshSessionTasks(activeSession.id);
           }
+          setTasksFocusId(taskId ?? null);
           setTasksOpen(true);
         }}
         onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
@@ -1211,7 +1218,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
                 ? (studio.wakeupPausedBySession[activeSession.id] ?? null)
                 : null
             }
-            onClose={() => setTasksOpen(false)}
+            initialTaskId={tasksFocusId}
+            onClose={() => {
+              setTasksOpen(false);
+              setTasksFocusId(null);
+            }}
             onRefresh={async () => {
               if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
                 await studio.refreshSessionTasks(activeSession.id);

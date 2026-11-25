@@ -4,6 +4,7 @@ import {
   type AdapterId,
   type AdapterStatus,
   type AttachedContext,
+  type BackgroundTaskSummary,
   type FileNode,
   type PermissionMode,
   type ProjectRecord,
@@ -113,7 +114,8 @@ interface ChatCanvasProps {
   runningTaskCount?: number;
   activeScheduleCount?: number;
   wakeupPaused?: boolean;
-  onOpenTasks?: () => void;
+  tasks?: BackgroundTaskSummary[];
+  onOpenTasks?: (taskId?: string) => void;
   onOpenMobileSidebar?: () => void;
   onNotify: NotifyFn;
 }
@@ -197,6 +199,7 @@ export function ChatCanvas({
   runningTaskCount = 0,
   activeScheduleCount = 0,
   wakeupPaused = false,
+  tasks = [],
   onOpenTasks,
   onOpenMobileSidebar,
   onNotify,
@@ -710,7 +713,7 @@ export function ChatCanvas({
                 </Button>
 
                 {headerMenuOpen && (
-                  <div className="agy-pop-in absolute right-0 top-full mt-1.5 w-64 max-w-[calc(100vw-1.5rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-0.5">
+                  <div className="agy-pop-in absolute right-0 top-full mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-0.5">
                     <Button
                       variant="bare"
                       size="auto"
@@ -851,6 +854,81 @@ export function ChatCanvas({
                         {session.compactedSummary}
                       </pre>
                     )}
+
+                    {tasks.length > 0 && (
+                      <div className="mt-1 pt-1 border-t border-white/[0.07]">
+                        <Button
+                          variant="bare"
+                          size="auto"
+                          fullWidth
+                          align="start"
+                          onClick={() => {
+                            setHeaderMenuOpen(false);
+                            onOpenTasks?.();
+                          }}
+                          className="rounded-lg px-2.5 py-1.5 gap-2 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                        >
+                          <Activity className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+                          <span className="flex-1 min-w-0 text-left text-xs font-medium">
+                            Background Tasks
+                          </span>
+                          <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
+                            {tasks.length}
+                          </span>
+                        </Button>
+                        {tasks.slice(0, 5).map((t) => (
+                          <Button
+                            key={t.id}
+                            variant="bare"
+                            size="auto"
+                            fullWidth
+                            align="start"
+                            onClick={() => {
+                              setHeaderMenuOpen(false);
+                              onOpenTasks?.(t.id);
+                            }}
+                            className="rounded-lg px-2.5 py-1.5 gap-2 text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+                          >
+                            <span
+                              className={cn(
+                                "w-1.5 h-1.5 rounded-full shrink-0 mt-1.5",
+                                t.status === "running"
+                                  ? "bg-emerald-400"
+                                  : t.status === "failed"
+                                    ? "bg-rose-400"
+                                    : t.status === "completed"
+                                      ? "bg-zinc-500"
+                                      : "bg-amber-400",
+                              )}
+                            />
+                            <span className="flex-1 min-w-0 text-left">
+                              <span className="block truncate text-[11.5px] text-zinc-300">
+                                {t.summary}
+                              </span>
+                              <span className="block text-[10px] font-mono text-zinc-500">
+                                {t.status}
+                                {typeof t.exitCode === "number" ? ` · exit ${t.exitCode}` : ""}
+                              </span>
+                            </span>
+                          </Button>
+                        ))}
+                        {tasks.length > 5 && (
+                          <Button
+                            variant="bare"
+                            size="auto"
+                            fullWidth
+                            align="start"
+                            onClick={() => {
+                              setHeaderMenuOpen(false);
+                              onOpenTasks?.();
+                            }}
+                            className="rounded-lg px-2.5 py-1 text-[11px] text-zinc-500 hover:bg-white/[0.05] hover:text-zinc-200"
+                          >
+                            <span className="flex-1 text-left">+{tasks.length - 5} more…</span>
+                          </Button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -860,7 +938,7 @@ export function ChatCanvas({
               <Button
                 variant="bare"
                 size="md"
-                onClick={onOpenTasks}
+                onClick={() => onOpenTasks?.()}
                 style={{ paddingLeft: 8, paddingRight: 8 }}
                 title="Background Tasks & Schedules"
                 aria-label="Background Tasks and Schedules"
