@@ -628,8 +628,24 @@ export function ChatCanvas({
     <main className="flex-1 min-w-0 h-full flex flex-col bg-agy-canvas">
       {/* Minimal Frosted Header */}
       <header className="relative z-30 shrink-0 border-b border-white/[0.06] bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]">
+        {/* Project name sits above the title: text only, primary accent */}
+        {headerKind === "project" && headerProjectName && (
+          <div
+            title={[
+              headerProjectName,
+              projectRecord?.gitBranch ? `git:${projectRecord.gitBranch}` : null,
+              headerModelLabel,
+              headerModeMeta.label,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+            className="px-2.5 pl-[3.25rem] sm:px-4 sm:pl-4 pt-2 pb-0.5 text-[10.5px] font-mono tracking-wide text-amber-300 truncate"
+          >
+            {headerProjectName}
+          </div>
+        )}
         {/* Row 1: identity + primary actions */}
-        <div className="h-11 px-2.5 sm:px-4 flex items-center justify-between gap-2 sm:gap-3">
+        <div className="min-h-12 px-2.5 sm:px-4 py-1.5 flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex-1 min-w-0 flex items-center gap-1.5 sm:gap-2 overflow-hidden">
             {onOpenMobileSidebar && (
               <Button
@@ -644,22 +660,6 @@ export function ChatCanvas({
                   <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
                 )}
               </Button>
-            )}
-
-            {headerKind === "project" && headerProjectName && (
-              <span
-                title={[
-                  headerProjectName,
-                  projectRecord?.gitBranch ? `git:${projectRecord.gitBranch}` : null,
-                  headerModelLabel,
-                  headerModeMeta.label,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-                className="hidden sm:inline-flex shrink-0 items-center max-w-40 truncate rounded-md border border-white/[0.06] bg-white/[0.04] px-1.5 py-0.5 text-[10.5px] font-mono text-zinc-400"
-              >
-                {headerProjectName}
-              </span>
             )}
 
             {editingTitle ? (
