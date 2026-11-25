@@ -764,7 +764,7 @@ export function ChatCanvas({
                           aria-label="Compact context"
                           className={cn(
                             TOOLBAR_BTN,
-                            "rounded-full",
+                            "rounded-full relative",
                             isColdResumeRisk && "border-amber-400/40 text-amber-200",
                           )}
                         >
@@ -772,6 +772,9 @@ export function ChatCanvas({
                             <Loader2 className="w-4 h-4 animate-spin text-amber-300" />
                           ) : (
                             <Minimize2 className="w-4 h-4" />
+                          )}
+                          {isColdResumeRisk && !isCompacting && (
+                            <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
                           )}
                         </Button>
                       )}

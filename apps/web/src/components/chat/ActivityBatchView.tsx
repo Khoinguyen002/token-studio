@@ -106,12 +106,12 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
   );
 
   // Reasoning text arrives in two shapes: one sentence per line (\n) or blank-line
-  // separated paragraphs (\n\n). Normalise to single newlines so every thinking
-  // block reads with the same rhythm instead of some being double-spaced.
-  const normalizedThinking = useMemo(() => {
-    if (smoothThinking.includes("```")) return smoothThinking;
-    return smoothThinking.replace(/\n{2,}/g, "\n").replace(/[ \t]+\n/g, "\n");
-  }, [smoothThinking]);
+  // separated paragraphs (\n\n). Collapse blank lines (never inside a fence) so
+  // every thinking block reads with the same rhythm.
+  const normalizedThinking = useMemo(
+    () => normalizeThinkingSpacing(smoothThinking),
+    [smoothThinking],
+  );
 
   // Keep thinking viewport pinned to latest streamed line + notify outer chat scroll
   useEffect(() => {
@@ -464,6 +464,25 @@ const EditToolRow = memo(function EditToolRow({
     </div>
   );
 });
+
+/** Drop blank lines outside fenced code blocks so thinking reads evenly.
+ *  Only ``` at the start of a line counts as a fence — reasoning text often
+ *  quotes "```" inline, and a naive split on that broke normalisation. */
+function normalizeThinkingSpacing(text: string): string {
+  const out: string[] = [];
+  let inFence = false;
+  for (const line of text.split("\n")) {
+    const isFence = /^\s*```/.test(line);
+    if (isFence) inFence = !inFence;
+    if (isFence || inFence) {
+      out.push(line);
+      continue;
+    }
+    if (line.trim() === "") continue;
+    out.push(line.replace(/[ \t]+$/, ""));
+  }
+  return out.join("\n");
+}
 
 export const ActivityBatchView = memo(function ActivityBatchView({
   turnId,
