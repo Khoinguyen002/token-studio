@@ -935,11 +935,11 @@ export function ChatCanvas({
                               setHeaderMenuOpen(false);
                               onOpenTasks?.(t.id);
                             }}
-                            className="rounded-lg px-2.5 py-1.5 gap-2 text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+                            className="rounded-lg px-2.5 py-1 gap-2 text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
                           >
                             <span
                               className={cn(
-                                "w-1.5 h-1.5 rounded-full shrink-0 mt-1.5",
+                                "w-1.5 h-1.5 rounded-full shrink-0 mt-[5px]",
                                 t.status === "running"
                                   ? "bg-emerald-400 animate-pulse"
                                   : t.status === "failed"
@@ -949,10 +949,10 @@ export function ChatCanvas({
                                       : "bg-amber-400",
                               )}
                             />
-                            <span className="flex-1 min-w-0 text-left">
+                            <span className="flex-1 min-w-0 text-left flex flex-col gap-0.5">
                               <span
                                 className={cn(
-                                  "block truncate text-[11.5px]",
+                                  "truncate text-[11.5px] leading-tight",
                                   t.status === "running"
                                     ? "agy-shimmer-text font-medium"
                                     : "text-zinc-300",
@@ -960,7 +960,7 @@ export function ChatCanvas({
                               >
                                 {t.summary}
                               </span>
-                              <span className="block text-[10px] font-mono text-zinc-500">
+                              <span className="text-[10px] font-mono leading-tight text-zinc-500">
                                 {t.status === "running" ? (
                                   <span className="text-emerald-300">running</span>
                                 ) : (
