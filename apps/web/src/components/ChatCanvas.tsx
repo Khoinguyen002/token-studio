@@ -52,6 +52,7 @@ import {
 } from "./chat/ImagePreviewModal";
 import { TurnItem } from "./chat/TurnItem";
 import { ModalShell } from "./ModalShell";
+import { PullToRefresh } from "./PullToRefresh";
 import type { NotifyFn } from "./ToastViewport";
 import { Button, TOOLBAR_BTN } from "./ui/Button";
 import { OverflowTooltip } from "./ui/OverflowTooltip";
@@ -1058,10 +1059,11 @@ export function ChatCanvas({
       </header>
 
       {/* Turns Stream */}
+      <PullToRefresh scrollRef={scrollRef} />
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-2.5 sm:px-4 py-2.5 sm:py-4"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-2.5 sm:px-4 py-2.5 sm:py-4"
       >
         <div
           className={`max-w-3xl mx-auto ${
