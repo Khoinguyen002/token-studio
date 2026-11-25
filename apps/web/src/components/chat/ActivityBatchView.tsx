@@ -10,7 +10,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useSmoothStream } from "../../hooks/useSmoothStream";
 import { cn } from "../../lib/cn";
 import { MarkdownView } from "../MarkdownView";
@@ -105,6 +105,16 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
     blockKey,
   );
 
+  // Blank lines between reasoning paragraphs were rendered at full line-height
+  // inside a <pre> (~19px). Split into paragraphs and space them tightly, but
+  // keep the <pre> path when the text contains a code fence so formatting is
+  // preserved verbatim.
+  const thinkingParts = useMemo(() => {
+    if (smoothThinking.includes("```")) return null;
+    const parts = smoothThinking.split(/\n{2,}/g);
+    return parts.length > 0 ? parts : [smoothThinking];
+  }, [smoothThinking]);
+
   // Keep thinking viewport pinned to latest streamed line + notify outer chat scroll
   useEffect(() => {
     if (!isOpen) return;
@@ -171,9 +181,17 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
                   autoExpand ? "max-h-28" : "max-h-48"
                 } ${showTopFade ? "agy-think-fade-top" : ""}`}
               >
-                <pre className="text-[12px] text-zinc-400/90 whitespace-pre-wrap break-words leading-relaxed">
-                  {smoothThinking}
-                </pre>
+                {thinkingParts ? (
+                  <div className="space-y-1.5 text-[12px] text-zinc-400/90 leading-[1.55] whitespace-pre-wrap break-words">
+                    {thinkingParts.map((part, idx) => (
+                      <p key={idx}>{part}</p>
+                    ))}
+                  </div>
+                ) : (
+                  <pre className="text-[12px] text-zinc-400/90 whitespace-pre-wrap break-words leading-[1.55]">
+                    {smoothThinking}
+                  </pre>
+                )}
               </div>
             </div>
           )}
