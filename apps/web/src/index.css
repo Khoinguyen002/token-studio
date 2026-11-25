@@ -251,10 +251,10 @@ a:focus-visible,
 
 @keyframes agy-shimmer {
   0% {
-    background-position: 100% 0;
+    background-position: 130% 0;
   }
   100% {
-    background-position: 0% 0;
+    background-position: -30% 0;
   }
 }
 
@@ -263,15 +263,16 @@ a:focus-visible,
   color: transparent;
   background-image: linear-gradient(
     105deg,
-    rgba(161, 161, 170, 0.72) 34%,
+    rgba(161, 161, 170, 0.62) 40%,
     rgba(250, 250, 250, 1) 50%,
-    rgba(161, 161, 170, 0.72) 66%
+    rgba(161, 161, 170, 0.62) 60%
   );
-  background-size: 240% 100%;
+  background-size: 300% 100%;
   background-clip: text;
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
-  animation: agy-shimmer 1.5s linear infinite;
+  will-change: background-position;
+  animation: agy-shimmer 2.6s linear infinite;
 }
 
 .agy-shimmer-amber {
@@ -279,15 +280,16 @@ a:focus-visible,
   color: transparent;
   background-image: linear-gradient(
     105deg,
-    rgba(179, 162, 134, 0.8) 32%,
+    rgba(179, 162, 134, 0.75) 40%,
     rgba(248, 246, 242, 1) 50%,
-    rgba(179, 162, 134, 0.8) 68%
+    rgba(179, 162, 134, 0.75) 60%
   );
-  background-size: 240% 100%;
+  background-size: 300% 100%;
   background-clip: text;
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
-  animation: agy-shimmer 1.5s linear infinite;
+  will-change: background-position;
+  animation: agy-shimmer 2.6s linear infinite;
 }
 
 .agy-think-fade-top {

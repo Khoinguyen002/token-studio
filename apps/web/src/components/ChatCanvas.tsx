@@ -707,7 +707,7 @@ export function ChatCanvas({
                   <MoreVertical className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                   {runningTaskCount > 0 && (
                     <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full overflow-hidden border border-amber-400/45 bg-amber-500/25 flex items-center justify-center">
-                      <span className="absolute inset-0 bg-[linear-gradient(105deg,transparent_35%,rgba(255,255,255,0.6)_50%,transparent_65%)] bg-[length:240%_100%] animate-[agy-shimmer_1.5s_linear_infinite]" />
+                      <span className="absolute inset-0 bg-[linear-gradient(105deg,transparent_35%,rgba(255,255,255,0.6)_50%,transparent_65%)] bg-[length:300%_100%] animate-[agy-shimmer_2.6s_linear_infinite]" />
                       <Activity className="relative w-2.5 h-2.5 text-amber-200" />
                     </span>
                   )}
@@ -962,7 +962,7 @@ export function ChatCanvas({
                               </span>
                               <span className="block text-[10px] font-mono text-zinc-500">
                                 {t.status === "running" ? (
-                                  <span className="agy-shimmer-text">running</span>
+                                  <span className="text-emerald-300">running</span>
                                 ) : (
                                   t.status
                                 )}
