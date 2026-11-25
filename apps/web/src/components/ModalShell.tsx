@@ -1,11 +1,5 @@
-import {
-  AnimatePresence,
-  motion,
-  useDragControls,
-  useMotionValue,
-  useTransform,
-} from "motion/react";
-import { useEffect, useState, type ReactNode } from "react";
+import { AnimatePresence, animate, motion, useMotionValue, useTransform } from "motion/react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 
@@ -39,15 +33,19 @@ interface ModalShellProps {
 
 /**
  * iOS sheet curve (Ionic/vaul): 500ms cubic-bezier(0.32, 0.72, 0, 1).
- * Same engine HeroUI uses (Motion / framer-motion): AnimatePresence for
- * enter/exit, drag controls + velocity-aware dismiss for the gesture.
+ * AnimatePresence owns enter/exit; a custom touch gesture (below) owns the
+ * drag so it can start anywhere on the sheet without stealing inner scrolling.
  */
 const EASE_IOS: [number, number, number, number] = [0.32, 0.72, 0, 1];
 const SHEET_SECONDS = 0.5;
+/** Finger travel (px) before the sheet starts following it. */
+const DRAG_START_PX = 10;
 /** Release past this offset (px) dismisses the sheet. */
 const DRAG_DISMISS_PX = 80;
 /** …or a downward flick faster than this (px/s) dismisses it (vaul-style). */
 const DRAG_DISMISS_VELOCITY = 500;
+/** A flick only counts once the sheet has moved this far (px). */
+const DRAG_FLICK_MIN_PX = 24;
 /**
  * Mobile sheets stop below the chat header (h-11 + 1px border) plus the
  * device safe-area top, so the header stays visible above the sheet.
@@ -55,14 +53,35 @@ const DRAG_DISMISS_VELOCITY = 500;
 const HEADER_SPARE = "pt-[calc(45px+env(safe-area-inset-top,0px))]";
 
 /**
+ * Open-modal stack (bottom → top). Every shell is its own portal subtree, so
+ * mount/toggle order == paint order: the last entry is the visible top sheet.
+ * Only that sheet may answer Escape / swipe-down; the ones below stay inert
+ * until they are on top again (fixes "Esc closed two modals at once").
+ */
+const openModalStack: string[] = [];
+
+/**
+ * Elements that own the touch gesture themselves: typing/selection targets and
+ * an opt-out hook for nested interactive canvases.
+ */
+const GESTURE_OPT_OUT = "input, textarea, select, [contenteditable='true'], [data-sheet-no-drag]";
+
+function isVerticallyScrollable(el: HTMLElement) {
+  if (el.scrollHeight <= el.clientHeight + 1) return false;
+  const { overflowY } = getComputedStyle(el);
+  return overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay";
+}
+
+/**
  * Single modal core for the whole app (same idea as ui/Button): one
  * enter/exit animation, one backdrop, one escape/backdrop-dismiss path.
- * Mobile (< sm) panels rise from the bottom like iOS sheets; the grabber
- * starts a Motion drag (damped upwards, free downwards), release snaps
- * back with a velocity-preserving spring or dismisses on distance/flick.
- * Backdrop dimming tracks drag progress. Desktop keeps a centered
- * scale/fade card. Portaled to body so stacking never depends on the
- * caller's subtree. Blur is desktop-only (GPU-expensive full-screen on phones).
+ * Mobile (< sm) panels rise from the bottom like iOS sheets. The whole sheet —
+ * not just the grabber — answers a downward swipe: the gesture only engages
+ * once it is vertical, downward and every scroll container under the finger is
+ * at its top, so inner lists/tabs keep scrolling normally. Backdrop dimming
+ * tracks drag progress. Desktop keeps a centered scale/fade card. Portaled to
+ * body so stacking never depends on the caller's subtree. Blur is desktop-only
+ * (GPU-expensive full-screen on phones).
  */
 export function ModalShell({
   open,
@@ -85,20 +104,38 @@ export function ModalShell({
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
+  const instanceId = useId();
+  const panelRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  useEffect(() => {
+    closeRef.current = onClose;
+  });
+
+  // Register in the stacking order while open; isTopModal() is read live by
+  // the key/gesture handlers so a freshly opened child always wins.
+  useEffect(() => {
+    if (!open) return;
+    openModalStack.push(instanceId);
+    return () => {
+      const index = openModalStack.lastIndexOf(instanceId);
+      if (index !== -1) openModalStack.splice(index, 1);
+    };
+  }, [open, instanceId]);
+  const isTopModal = () => openModalStack[openModalStack.length - 1] === instanceId;
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
+      if (e.key !== "Escape" || !isTopModal()) return;
+      e.preventDefault();
+      onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- isTopModal reads live module state
   }, [open, onClose]);
 
   const y = useMotionValue(0);
-  const dragControls = useDragControls();
   // Dim the backdrop as the sheet is dragged down (vaul-style progress link).
   const dimOpacity = useTransform(y, [0, 400], [1, 0.35]);
 
@@ -119,6 +156,119 @@ export function ModalShell({
         exit: { opacity: 0, scale: 0.96, y: 8 },
         transition: { duration: 0.2, ease: "easeOut" as const },
       };
+
+  // Swipe-down-to-close from anywhere on the sheet (mobile only).
+  useEffect(() => {
+    if (!open || isDesktop) return;
+    const panel = panelRef.current;
+    if (!panel) return;
+
+    type Mode = "idle" | "pending" | "drag" | "native";
+    let mode: Mode = "idle";
+    let startX = 0;
+    let startY = 0;
+    let base = 0;
+    let lastY = 0;
+    let lastT = 0;
+    let velocity = 0;
+
+    /** Only the top sheet drags, and never over a scrolled-away scroll container. */
+    const canStart = (target: EventTarget | null) => {
+      if (!(target instanceof Element) || !isTopModal()) return false;
+      if (target.closest(GESTURE_OPT_OUT)) return false;
+      let el: Element | null = target;
+      while (el && el !== panel) {
+        if (el instanceof HTMLElement && isVerticallyScrollable(el) && el.scrollTop > 0) {
+          return false;
+        }
+        el = el.parentElement;
+      }
+      return true;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1 || !canStart(e.target)) {
+        mode = "native";
+        return;
+      }
+      const touch = e.touches[0];
+      if (!touch) {
+        mode = "native";
+        return;
+      }
+      mode = "pending";
+      startX = touch.clientX;
+      startY = touch.clientY;
+      y.stop();
+      base = Math.max(0, y.get());
+      lastY = touch.clientY;
+      lastT = e.timeStamp;
+      velocity = 0;
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (mode !== "pending" && mode !== "drag") return;
+      const touch = e.touches[0];
+      if (!touch) return;
+      const dx = touch.clientX - startX;
+      const dy = touch.clientY - startY;
+
+      if (mode === "pending") {
+        // Upward or sideways → hand the gesture back to native scroll/tabs.
+        if (dy <= 0 || Math.abs(dx) > DRAG_START_PX) {
+          mode = "native";
+          return;
+        }
+        if (dy < DRAG_START_PX) return;
+        mode = "drag";
+      }
+
+      // Registered non-passive: stops the browser from rubber-banding/scrolling.
+      e.preventDefault();
+      y.set(Math.max(0, base + dy));
+
+      const dt = e.timeStamp - lastT;
+      if (dt > 0) {
+        velocity = ((touch.clientY - lastY) / dt) * 1000;
+        lastY = touch.clientY;
+        lastT = e.timeStamp;
+      }
+    };
+
+    const onTouchEnd = () => {
+      if (mode !== "drag") {
+        mode = "idle";
+        return;
+      }
+      mode = "idle";
+      const offset = Math.max(0, y.get());
+      const flick = velocity > DRAG_DISMISS_VELOCITY && offset > DRAG_FLICK_MIN_PX;
+      if (offset > DRAG_DISMISS_PX || flick) {
+        closeRef.current();
+      } else if (offset > 0) {
+        animate(y, 0, { type: "spring", stiffness: 400, damping: 40, velocity });
+      }
+    };
+
+    const onTouchCancel = () => {
+      if (mode === "drag" && y.get() > 0) {
+        animate(y, 0, { type: "spring", stiffness: 400, damping: 40 });
+      }
+      mode = "idle";
+    };
+
+    panel.addEventListener("touchstart", onTouchStart, { passive: true });
+    panel.addEventListener("touchmove", onTouchMove, { passive: false });
+    panel.addEventListener("touchend", onTouchEnd);
+    panel.addEventListener("touchcancel", onTouchCancel);
+    return () => {
+      panel.removeEventListener("touchstart", onTouchStart);
+      panel.removeEventListener("touchmove", onTouchMove);
+      panel.removeEventListener("touchend", onTouchEnd);
+      panel.removeEventListener("touchcancel", onTouchCancel);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- handlers read live refs/module state
+  }, [open, isDesktop, y, instanceId]);
 
   return createPortal(
     <AnimatePresence>
@@ -144,23 +294,12 @@ export function ModalShell({
             className={`absolute inset-0 ${backdropClassName}`}
           />
           <motion.div
+            ref={panelRef}
             role="dialog"
             aria-modal="true"
             aria-label={ariaLabel}
             style={{ y }}
             {...panelMotion}
-            drag={mobile ? "y" : false}
-            dragListener={false}
-            dragControls={dragControls}
-            dragConstraints={{ top: 0, bottom: 4000 }}
-            dragElastic={{ top: 0.08, bottom: 0 }}
-            dragMomentum={false}
-            dragTransition={{ bounceStiffness: 400, bounceDamping: 40 }}
-            onDragEnd={(_e, info) => {
-              if (info.offset.y > DRAG_DISMISS_PX || info.velocity.y > DRAG_DISMISS_VELOCITY) {
-                onClose();
-              }
-            }}
             className={[
               "relative",
               sheet
@@ -172,9 +311,8 @@ export function ModalShell({
             ].join(" ")}
           >
             <div
-              className="sm:hidden shrink-0 flex justify-center pt-2.5 pb-2.5 cursor-grab active:cursor-grabbing touch-none select-none"
-              onPointerDown={(e) => dragControls.start(e)}
-              aria-label="Drag down to close"
+              className="sm:hidden shrink-0 flex justify-center pt-2.5 pb-2.5 touch-none select-none"
+              aria-hidden="true"
             >
               <div className="h-1 w-9 rounded-full bg-white/20" />
             </div>
