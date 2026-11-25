@@ -14,7 +14,6 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
-  ClipboardPaste,
   FileCode2,
   FileText,
   Folder,
@@ -39,14 +38,10 @@ import {
 } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../../hooks/useStudioSessions";
-import {
-  SUGGEST_TTL_MS,
-  useClipboardImageSuggest,
-  type ClipboardImageSuggestion,
-} from "../../hooks/useClipboardImageSuggest";
 import { buildApiAssetUrl } from "../../lib/api";
 import { guardClickAfterDismiss } from "../../lib/click-guard";
 import { cn } from "../../lib/cn";
+import { isAndroidApp } from "../../lib/notifications";
 import type { NotifyFn } from "../ToastViewport";
 import { Button, TOOLBAR_BTN } from "../ui/Button";
 import { OverflowTooltip } from "../ui/OverflowTooltip";
@@ -164,13 +159,25 @@ export const ChatComposer = memo(function ChatComposer({
   const [slashHighlightIdx, setSlashHighlightIdx] = useState(0);
   const [queueCollapsed, setQueueCollapsed] = useState(false);
 
-  // Gợi ý dán ảnh vừa copy/chụp màn hình (chỉ khi không đang gửi/nén).
-  const {
-    suggestion: clipboardSuggestion,
-    accept: acceptClipboardSuggestion,
-    dismiss: dismissClipboardSuggestion,
-    pasteFromClipboard,
-  } = useClipboardImageSuggest(!isSubmitting && !isCompacting, onAddFiles);
+  const onAddFilesRef = useRef(onAddFiles);
+  onAddFilesRef.current = onAddFiles;
+  const nativeImageEnabledRef = useRef(!isSubmitting && !isCompacting);
+  nativeImageEnabledRef.current = !isSubmitting && !isCompacting;
+
+  // Nhận ảnh trực tiếp từ Android (Gboard/Samsung dán inline hoặc Android Share Sheet).
+  useEffect(() => {
+    if (!isAndroidApp()) return;
+    const onNativeImage = (e: Event) => {
+      if (!nativeImageEnabledRef.current) return;
+      const file = nativeDetailToFile((e as CustomEvent<unknown>).detail);
+      if (file) onAddFilesRef.current([file]);
+    };
+    window.addEventListener("studio-native-image", onNativeImage);
+    window.TokenStudioAndroid?.onWebImageBridgeReady?.();
+    return () => {
+      window.removeEventListener("studio-native-image", onNativeImage);
+    };
+  }, []);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -761,17 +768,6 @@ export const ChatComposer = memo(function ChatComposer({
           }}
           className="rounded-[18px] sm:rounded-[20px] border border-white/[0.09] bg-agy-surface shadow-[0_8px_32px_rgba(0,0,0,0.45)] transition-colors"
         >
-          {clipboardSuggestion && (
-            <ClipboardSuggestChip
-              key={clipboardSuggestion.detectedAt}
-              suggestion={clipboardSuggestion}
-              onAccept={() => {
-                const file = acceptClipboardSuggestion();
-                if (file) onAddFiles([file]);
-              }}
-              onDismiss={dismissClipboardSuggestion}
-            />
-          )}
           {(attachedContext.length > 0 || pendingFiles.length > 0 || activeSlashChips.length > 0) && (() => {
             const composerPreviewImages: PreviewImageItem[] = [
               ...pendingFiles
@@ -795,12 +791,7 @@ export const ChatComposer = memo(function ChatComposer({
             let previewCursor = 0;
 
             return (
-            <div
-              className={cn(
-                "px-3 pt-1.5 pb-1.5 border-b border-white/[0.09] bg-white/[0.02] flex flex-wrap items-center gap-1.5",
-                !clipboardSuggestion && "rounded-t-[19px]",
-              )}
-            >
+            <div className="px-3 pt-1.5 pb-1.5 border-b border-white/[0.09] bg-white/[0.02] rounded-t-[19px] flex flex-wrap items-center gap-1.5">
               {activeSlashChips.map((chip) => (
                 <span
                   key={chip.id}
@@ -1091,30 +1082,6 @@ export const ChatComposer = memo(function ChatComposer({
                       align="start"
                       onClick={() => {
                         setOpenMenu(null);
-                        void pasteFromClipboard().then((res) => {
-                          if (res === "empty") onNotify("Clipboard hiện không có ảnh", "info");
-                          else if (res === "denied") {
-                            onNotify("Trình duyệt chưa cấp quyền đọc clipboard", "warning");
-                          } else if (res === "unsupported") {
-                            onNotify("Trình duyệt này không hỗ trợ đọc ảnh từ clipboard", "warning");
-                          }
-                        });
-                      }}
-                      className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
-                    >
-                      <ClipboardPaste className="w-4 h-4 shrink-0 text-amber-200/90" />
-                      <div className="flex-1 min-w-0 whitespace-normal">
-                        <div className="text-xs font-medium leading-tight">Dán ảnh từ clipboard</div>
-                        <div className="text-[10px] text-zinc-500 mt-0.5">Đính kèm ảnh vừa chụp/copy</div>
-                      </div>
-                    </Button>
-                    <Button
-                      variant="bare"
-                      size="auto"
-                      fullWidth
-                      align="start"
-                      onClick={() => {
-                        setOpenMenu(null);
                         fileInputRef.current?.click();
                       }}
                       className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
@@ -1334,55 +1301,30 @@ export const ChatComposer = memo(function ChatComposer({
   );
 });
 
-/** Chip gợi ý dán ảnh vừa copy/chụp, tự đếm ngược và biến mất sau 10s. */
-function ClipboardSuggestChip({
-  suggestion,
-  onAccept,
-  onDismiss,
-}: {
-  suggestion: ClipboardImageSuggestion;
-  onAccept: () => void;
-  onDismiss: () => void;
-}) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 500);
-    return () => window.clearInterval(timer);
-  }, []);
-  const remainSec = Math.max(
-    1,
-    Math.ceil((SUGGEST_TTL_MS - (now - suggestion.detectedAt)) / 1000),
-  );
+/** Giới hạn base64 ảnh từ native bridge (~16MB binary), khớp với giới hạn phía Android. */
+const MAX_NATIVE_BASE64_LEN = 22 * 1024 * 1024;
 
-  return (
-    <div className="px-2.5 pt-2">
-      <div className="flex items-center gap-2 rounded-xl border border-amber-300/25 bg-amber-500/[0.08] px-2 py-1.5">
-        <img
-          src={suggestion.url}
-          alt=""
-          className="w-9 h-9 rounded-md object-cover border border-white/[0.12] shrink-0"
-        />
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-[11px] font-medium text-amber-200">
-            <ClipboardPaste className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">Ảnh vừa copy</span>
-            <span className="text-[10px] font-mono text-amber-200/60 shrink-0">còn {remainSec}s</span>
-          </div>
-          <div className="text-[10px] text-zinc-500 truncate">Dán vào tin nhắn?</div>
-        </div>
-        <Button variant="secondary" size="sm" onClick={onAccept} className="shrink-0">
-          Dán
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon-xs"
-          onClick={onDismiss}
-          aria-label="Bỏ gợi ý ảnh"
-          className="shrink-0 text-zinc-500 hover:text-zinc-200"
-        >
-          <X className="w-3.5 h-3.5" />
-        </Button>
-      </div>
-    </div>
-  );
+function nativeDetailToFile(raw: unknown): File | null {
+  if (!raw || typeof raw !== "object") return null;
+  const d = raw as { name?: string; mimeType?: string; base64?: string };
+  if (typeof d.base64 !== "string" || d.base64.length === 0 || d.base64.length > MAX_NATIVE_BASE64_LEN) {
+    return null;
+  }
+  const mime =
+    typeof d.mimeType === "string" && d.mimeType.startsWith("image/")
+      ? d.mimeType
+      : "image/png";
+  const ext = mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : (mime.split("/")[1] ?? "png");
+  const name =
+    typeof d.name === "string" && d.name.trim().length > 0
+      ? d.name.trim()
+      : `android-image-${Date.now()}.${ext}`;
+  try {
+    const bin = atob(d.base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new File([bytes], name, { type: mime });
+  } catch {
+    return null;
+  }
 }

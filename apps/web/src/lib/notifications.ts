@@ -7,7 +7,6 @@ declare global {
       getFcmToken?: () => string;
       getDeviceLabel?: () => string;
       onWebImageBridgeReady?: () => void;
-      requestClipboardImage?: () => boolean;
     };
     __onFcmToken?: (token: string) => void;
   }

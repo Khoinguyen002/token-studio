@@ -5,7 +5,6 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipDescription
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -32,7 +31,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
-import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -47,14 +45,11 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicReference
 
 class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
-    private lateinit var clipboardManager: ClipboardManager
     private var fileCallback: ValueCallback<Array<Uri>>? = null
 
     @Volatile
@@ -64,17 +59,7 @@ class MainActivity : AppCompatActivity() {
     private var webBridgeReady = false
 
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
-    private val lastSuggestedFingerprint = AtomicReference<String?>(null)
     private val pendingNativePayloads = ArrayDeque<String>()
-    private var clipboardSeeded = false
-    private var lastClipTimestamp = 0L
-    private var screenCaptureToken: Any? = null
-
-    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        if (hasWindowFocus()) {
-            checkNativeClipboardImage(markOnly = false)
-        }
-    }
 
     private val studioHost: String = Uri.parse(BuildConfig.STUDIO_URL).host.orEmpty()
 
@@ -95,7 +80,7 @@ class MainActivity : AppCompatActivity() {
             u.host.equals(studioHost, ignoreCase = true)
     }
 
-    /** JS bridge consumed by apps/web/src/lib/notifications.ts and useClipboardImageSuggest.ts. */
+    /** JS bridge consumed by apps/web/src/lib/notifications.ts and ChatComposer.tsx. */
     inner class Bridge {
         @JavascriptInterface
         fun getFcmToken(): String {
@@ -115,18 +100,6 @@ class MainActivity : AppCompatActivity() {
                 flushPendingNativePayloads()
             }
         }
-
-        @JavascriptInterface
-        fun requestClipboardImage(): Boolean {
-            if (!isStudioOrigin(currentUrl)) return false
-            val hasImg = hasImageMime(clipboardManager.primaryClipDescription)
-            if (hasImg) {
-                webView.post {
-                    checkNativeClipboardImage(markOnly = false, forceDirect = true)
-                }
-            }
-            return hasImg
-        }
     }
 
     private data class PendingNativeUri(
@@ -143,9 +116,6 @@ class MainActivity : AppCompatActivity() {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
-
-        clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboardManager.addPrimaryClipChangedListener(clipListener)
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#09090b"))
@@ -295,49 +265,9 @@ class MainActivity : AppCompatActivity() {
         handleShareIntent(intent)
     }
 
-    override fun onStart() {
-        super.onStart()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            try {
-                screenCaptureToken = ScreenCaptureApi34.register(this) {
-                    onNativeScreenCaptured()
-                }
-            } catch (_: SecurityException) {
-                // Ignore if permission was stripped by OEM policy.
-            }
-        }
-    }
-
-    override fun onStop() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            screenCaptureToken?.let { token ->
-                try {
-                    ScreenCaptureApi34.unregister(this, token)
-                } catch (_: Exception) {
-                    // Ignore
-                }
-            }
-            screenCaptureToken = null
-        }
-        super.onStop()
-    }
-
     override fun onResume() {
         super.onResume()
         if (isStudioOrigin(currentUrl)) pushCachedToken()
-    }
-
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) return
-        if (!clipboardSeeded) {
-            clipboardSeeded = true
-            checkNativeClipboardImage(markOnly = true)
-        } else {
-            webView.postDelayed({
-                if (hasWindowFocus()) checkNativeClipboardImage(markOnly = false)
-            }, 250L)
-        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -373,11 +303,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (imageUris.isNotEmpty()) {
-            dispatchNativeImageUris(
-                uris = imageUris,
-                suggest = false,
-                capturedAt = System.currentTimeMillis(),
-            )
+            dispatchNativeImageUris(imageUris)
         }
         return if (!hasNonImage && imageUris.isNotEmpty()) null else payload
     }
@@ -415,21 +341,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (uris.isNotEmpty()) {
-            dispatchNativeImageUris(
-                uris = uris,
-                suggest = false,
-                capturedAt = System.currentTimeMillis(),
-            )
+            dispatchNativeImageUris(uris)
         }
-    }
-
-    private fun onNativeScreenCaptured() {
-        webView.postDelayed({
-            if (hasWindowFocus()) checkNativeClipboardImage(markOnly = false)
-        }, 450L)
-        webView.postDelayed({
-            if (hasWindowFocus()) checkNativeClipboardImage(markOnly = false)
-        }, 1200L)
     }
 
     private fun hasImageMime(desc: ClipDescription?): Boolean {
@@ -451,48 +364,6 @@ class MainActivity : AppCompatActivity() {
         if (hasImageMime(desc)) return true
         if (!intentType.isNullOrBlank() && intentType.startsWith("image/", ignoreCase = true)) return true
         return false
-    }
-
-    private fun checkNativeClipboardImage(markOnly: Boolean, forceDirect: Boolean = false) {
-        val desc = try {
-            clipboardManager.primaryClipDescription
-        } catch (_: Exception) {
-            null
-        } ?: return
-        if (!hasImageMime(desc)) return
-
-        val ts = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) desc.timestamp else 0L
-        if (!forceDirect) {
-            if (markOnly) {
-                if (ts > 0L) lastClipTimestamp = ts
-                return
-            }
-            if (ts > 0L && ts == lastClipTimestamp) return
-            if (ts > 0L && (System.currentTimeMillis() - ts) > CLIP_MAX_AGE_MS) {
-                lastClipTimestamp = ts
-                return
-            }
-            if (ts > 0L) lastClipTimestamp = ts
-        } else if (ts > 0L) {
-            lastClipTimestamp = ts
-        }
-
-        val clip = try {
-            clipboardManager.primaryClip
-        } catch (_: Exception) {
-            null
-        } ?: return
-        for (i in 0 until clip.itemCount) {
-            val uri = clip.getItemAt(i).uri ?: continue
-            if (isImageUri(uri, desc)) {
-                dispatchNativeImageUris(
-                    uris = listOf(uri),
-                    suggest = !forceDirect,
-                    capturedAt = if (ts > 0L) ts else System.currentTimeMillis(),
-                )
-                return
-            }
-        }
     }
 
     private fun resolveMimeType(uri: Uri): String {
@@ -524,7 +395,7 @@ class MainActivity : AppCompatActivity() {
         return "android-image-${System.currentTimeMillis()}.$ext"
     }
 
-    private fun dispatchNativeImageUris(uris: List<Uri>, suggest: Boolean, capturedAt: Long) {
+    private fun dispatchNativeImageUris(uris: List<Uri>) {
         val opened = ArrayList<PendingNativeUri>(uris.size)
         for (uri in uris) {
             val pfd = try {
@@ -547,22 +418,16 @@ class MainActivity : AppCompatActivity() {
                         null
                     }
                     if (bytes == null) continue
-                    val fp = computeImageFingerprint(bytes, item.mimeType)
-                    if (suggest) {
-                        if (lastSuggestedFingerprint.get() == fp) continue
-                    }
-                    lastSuggestedFingerprint.set(fp)
 
                     val jsonStr = JSONObject().apply {
                         put("name", item.name)
                         put("mimeType", item.mimeType)
                         put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
-                        put("capturedAt", capturedAt)
                     }.toString()
 
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed) {
-                            deliverNativeImagePayload(suggest, jsonStr)
+                            deliverNativeImagePayload(jsonStr)
                         }
                     }
                 }
@@ -578,21 +443,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun deliverNativeImagePayload(suggest: Boolean, jsonStr: String) {
-        val eventName = if (suggest) "studio-native-clipboard-image" else "studio-native-image"
+    private fun deliverNativeImagePayload(jsonStr: String) {
         if (webBridgeReady && isStudioOrigin(webView.url)) {
             webView.evaluateJavascript(
-                "window.dispatchEvent(new CustomEvent('$eventName', { detail: $jsonStr }))",
+                "window.dispatchEvent(new CustomEvent('studio-native-image', { detail: $jsonStr }))",
                 null,
             )
             return
         }
-        if (!suggest) {
-            if (pendingNativePayloads.size >= MAX_PENDING_PAYLOADS) {
-                pendingNativePayloads.removeFirst()
-            }
-            pendingNativePayloads.addLast(jsonStr)
+        if (pendingNativePayloads.size >= MAX_PENDING_PAYLOADS) {
+            pendingNativePayloads.removeFirst()
         }
+        pendingNativePayloads.addLast(jsonStr)
     }
 
     private fun flushPendingNativePayloads() {
@@ -620,18 +482,6 @@ class MainActivity : AppCompatActivity() {
             }
             return if (total > 0) out.toByteArray() else null
         }
-    }
-
-    private fun computeImageFingerprint(bytes: ByteArray, mimeType: String): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        md.update("${bytes.size}:$mimeType:".toByteArray(Charsets.UTF_8))
-        val headLen = minOf(bytes.size, 32 * 1024)
-        md.update(bytes, 0, headLen)
-        if (bytes.size > headLen) {
-            val tailLen = minOf(bytes.size - headLen, 32 * 1024)
-            md.update(bytes, bytes.size - tailLen, tailLen)
-        }
-        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     private fun isSafeRelativePath(path: String?): Boolean =
@@ -697,24 +547,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        clipboardManager.removePrimaryClipChangedListener(clipListener)
         ioExecutor.shutdownNow()
         StudioMessagingService.onTokenRefreshed = null
         webView.destroy()
         super.onDestroy()
-    }
-
-    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    private object ScreenCaptureApi34 {
-        fun register(activity: Activity, onCaptured: () -> Unit): Activity.ScreenCaptureCallback {
-            val cb = Activity.ScreenCaptureCallback { onCaptured() }
-            activity.registerScreenCaptureCallback(ContextCompat.getMainExecutor(activity), cb)
-            return cb
-        }
-
-        fun unregister(activity: Activity, token: Any) {
-            activity.unregisterScreenCaptureCallback(token as Activity.ScreenCaptureCallback)
-        }
     }
 
     companion object {
@@ -722,7 +558,6 @@ class MainActivity : AppCompatActivity() {
         const val KEY_TOKEN = "fcm_token"
         const val EXTRA_URL = "url"
         private const val REQ_FILE = 1001
-        private const val CLIP_MAX_AGE_MS = 60_000L
         private const val MAX_NATIVE_IMAGE_BYTES = 10 * 1024 * 1024
         private const val MAX_PENDING_PAYLOADS = 10
         private val IMAGE_MIME_TYPES = arrayOf("image/*")
