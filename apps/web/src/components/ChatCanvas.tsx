@@ -671,7 +671,7 @@ export function ChatCanvas({
               )}
             </Button>
           )}
-          <div className="min-w-0 flex flex-col gap-px">
+          <div className="min-w-0 flex flex-col gap-0.5">
             {headerKind === "project" && headerProjectName && (
               <div
                 title={[
@@ -713,7 +713,7 @@ export function ChatCanvas({
               <OverflowTooltip
                 text={headerTitle}
                 ariaLabel={`Session title: ${headerTitle}`}
-                className="flex-1 min-h-10 sm:min-h-0 py-1.5 sm:py-0.5 text-[14px] md:text-[15px] font-semibold text-zinc-100 hover:text-white"
+                className="flex-1 min-h-6 py-0 sm:py-0.5 text-[14px] md:text-[15px] leading-tight font-semibold text-zinc-100 hover:text-white"
               />
             )}
             </div>
