@@ -298,12 +298,20 @@ export class NotificationService {
     if (event.status === "aborted" || event.aborted) return;
     if (this.deps.hasQueuedMessages(event.sessionId)) return;
     const session = this.deps.repo.getSession(event.sessionId);
-    const title = session?.title?.trim() || "Session";
+    const title = clip(session?.title?.trim() || "Session", 60);
     const failed = event.status === "error";
+    const detail = this.deps.repo.getSessionWithTurns(event.sessionId, { turnLimit: 1 });
+    const lastTurn = detail?.turns[detail.turns.length - 1];
+    const preview = collapseForNotification(
+      failed ? (lastTurn?.error ?? "") : (lastTurn?.text ?? ""),
+      140,
+    );
     this.fire({
       kind: "turn",
-      title: failed ? `Lỗi · ${title}` : `Agent đã trả lời xong · ${title}`,
-      body: failed ? "Phiên kết thúc với lỗi." : "Phiên làm việc đã hoàn tất.",
+      // The notification already comes from "K Studio": repeating the status in
+      // the title and a hostname + "đã hoàn tất" body was pure noise.
+      title: failed ? `Lỗi · ${title}` : title,
+      body: failed ? preview || "Turn kết thúc với lỗi." : preview || "Đã trả lời xong.",
       url: session?.nodeId
         ? `/node/${encodeURIComponent(session.nodeId)}?session=${encodeURIComponent(event.sessionId)}`
         : "/",
@@ -404,6 +412,26 @@ export class NotificationService {
       hits: Number(r.hits),
     }));
   }
+}
+
+function clip(value: string, max: number): string {
+  const s = value.trim();
+  return s.length <= max ? s : `${s.slice(0, max - 1).trimEnd()}…`;
+}
+
+/** Turn text is markdown; the OS notification renders plain text. */
+function collapseForNotification(raw: string, max: number): string {
+  const flat = raw
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, "")
+    .replace(/[*_~]{1,3}/g, "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clip(flat, max);
 }
 
 function parsePrefs(raw: string): DevicePrefs {
