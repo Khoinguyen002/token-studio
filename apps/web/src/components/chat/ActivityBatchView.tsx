@@ -598,6 +598,9 @@ export const ActivityBatchView = memo(function ActivityBatchView({
   const showParentHeader = batch.tools.length > 0;
   const singleEditTool = batch.tools.length === 1 ? batch.tools[0]! : null;
   const singleEditInfo = singleEditTool ? parseToolEditInfo(singleEditTool, workDir) : null;
+  // Edit detail is user-driven only: auto-expanding it on every tool result
+  // pushed the chat down mid-run (heavy layout shift).
+  const singleEditOpen = singleEditTool ? (expandedItems[singleEditTool.id] ?? false) : false;
   const summaryTitle = summarizeActivityBatch(batch, workDir, isRunning);
   const hasAnyError = batch.tools.some((t) => t.isError);
   const hasAnyInterrupted = !isLive && batch.tools.some((t) => t.output === undefined);
@@ -614,8 +617,11 @@ export const ActivityBatchView = memo(function ActivityBatchView({
             isRunningTool={isRunning}
             isInterruptedTool={hasAnyInterrupted}
             elapsed={batchElapsed}
-            open={isExpanded}
-            onToggle={() => setUserToggled(!isExpanded)}
+            open={singleEditOpen}
+            onToggle={() => {
+              toggleItem(singleEditTool.id);
+              setUserToggled(!singleEditOpen);
+            }}
             onOpenFile={onOpenFile}
           />
         ) : (
@@ -679,7 +685,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
             )}
 
             {singleEditTool && singleEditInfo ? (
-              isExpanded && (
+              singleEditOpen && (
                 <ToolTraceDetail
                   tool={singleEditTool}
                   relFile={singleEditInfo.relFile ?? extractRelativeToolFile(singleEditTool.input, workDir)}
