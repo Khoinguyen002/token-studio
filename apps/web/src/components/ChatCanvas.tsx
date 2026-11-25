@@ -941,7 +941,7 @@ export function ChatCanvas({
                               className={cn(
                                 "w-1.5 h-1.5 rounded-full shrink-0 mt-1.5",
                                 t.status === "running"
-                                  ? "bg-emerald-400"
+                                  ? "bg-emerald-400 animate-pulse"
                                   : t.status === "failed"
                                     ? "bg-rose-400"
                                     : t.status === "completed"
@@ -950,11 +950,22 @@ export function ChatCanvas({
                               )}
                             />
                             <span className="flex-1 min-w-0 text-left">
-                              <span className="block truncate text-[11.5px] text-zinc-300">
+                              <span
+                                className={cn(
+                                  "block truncate text-[11.5px]",
+                                  t.status === "running"
+                                    ? "agy-shimmer-text font-medium"
+                                    : "text-zinc-300",
+                                )}
+                              >
                                 {t.summary}
                               </span>
                               <span className="block text-[10px] font-mono text-zinc-500">
-                                {t.status}
+                                {t.status === "running" ? (
+                                  <span className="agy-shimmer-text">running</span>
+                                ) : (
+                                  t.status
+                                )}
                                 {typeof t.exitCode === "number" ? ` · exit ${t.exitCode}` : ""}
                               </span>
                             </span>
