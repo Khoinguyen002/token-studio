@@ -1,5 +1,5 @@
 import { AnimatePresence, animate, motion, useMotionValue, useTransform } from "motion/react";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 
@@ -38,8 +38,6 @@ interface ModalShellProps {
  */
 const EASE_IOS: [number, number, number, number] = [0.32, 0.72, 0, 1];
 const SHEET_SECONDS = 0.5;
-/** Finger travel (px) before the sheet starts following it. */
-const DRAG_START_PX = 10;
 /** Release past this offset (px) dismisses the sheet. */
 const DRAG_DISMISS_PX = 80;
 /** …or a downward flick faster than this (px/s) dismisses it (vaul-style). */
@@ -115,10 +113,11 @@ export function ModalShell({
   // the key/gesture handlers so a freshly opened child always wins.
   useEffect(() => {
     if (!open) return;
-    openModalStack.push(instanceId);
+    if (!openModalStack.includes(instanceId)) openModalStack.push(instanceId);
     return () => {
-      const index = openModalStack.lastIndexOf(instanceId);
-      if (index !== -1) openModalStack.splice(index, 1);
+      for (let i = openModalStack.length - 1; i >= 0; i -= 1) {
+        if (openModalStack[i] === instanceId) openModalStack.splice(i, 1);
+      }
     };
   }, [open, instanceId]);
   const isTopModal = () => openModalStack[openModalStack.length - 1] === instanceId;
@@ -145,8 +144,8 @@ export function ModalShell({
 
   const panelMotion = mobile
     ? {
-        initial: { y: "100%" },
-        animate: { y: 0 },
+        // Enter is driven imperatively below (see the slide-up effect) so no
+        // `animate` target can fight the finger while the sheet is dragged.
         exit: { y: "100%" },
         transition: { duration: SHEET_SECONDS, ease: EASE_IOS },
       }
@@ -156,6 +155,16 @@ export function ModalShell({
         exit: { opacity: 0, scale: 0.96, y: 8 },
         transition: { duration: 0.2, ease: "easeOut" as const },
       };
+
+  // Sheet rises from below on open (mobile). Kept out of the `animate` prop so
+  // nothing re-applies `y: 0` mid-drag; exit still uses AnimatePresence.
+  useLayoutEffect(() => {
+    if (!open || isDesktop) return;
+    y.stop();
+    y.set(panelRef.current?.offsetHeight || window.innerHeight);
+    const controls = animate(y, 0, { duration: SHEET_SECONDS, ease: EASE_IOS });
+    return () => controls.stop();
+  }, [open, isDesktop, y]);
 
   // Swipe-down-to-close from anywhere on the sheet (mobile only).
   useEffect(() => {
@@ -214,12 +223,20 @@ export function ModalShell({
       const dy = touch.clientY - startY;
 
       if (mode === "pending") {
-        // Upward or sideways → hand the gesture back to native scroll/tabs.
-        if (dy <= 0 || Math.abs(dx) > DRAG_START_PX) {
+        // Sideways → tabs / horizontal rails own the gesture.
+        if (Math.abs(dx) > Math.abs(dy) + 2) {
           mode = "native";
           return;
         }
-        if (dy < DRAG_START_PX) return;
+        // Upward → plain native scrolling.
+        if (dy <= 0) {
+          mode = "native";
+          return;
+        }
+        // Claim on the very first vertical-downward move: once the browser
+        // starts a native pan it stops sending cancelable touchmoves, so
+        // waiting for a bigger threshold loses the gesture to rubber-band.
+        if (dy < 3) return;
         mode = "drag";
       }
 
@@ -257,15 +274,16 @@ export function ModalShell({
       mode = "idle";
     };
 
-    panel.addEventListener("touchstart", onTouchStart, { passive: true });
-    panel.addEventListener("touchmove", onTouchMove, { passive: false });
-    panel.addEventListener("touchend", onTouchEnd);
-    panel.addEventListener("touchcancel", onTouchCancel);
+    // Capture phase: inner scrollers/editors sometimes stop propagation.
+    panel.addEventListener("touchstart", onTouchStart, { passive: true, capture: true });
+    panel.addEventListener("touchmove", onTouchMove, { passive: false, capture: true });
+    panel.addEventListener("touchend", onTouchEnd, { capture: true });
+    panel.addEventListener("touchcancel", onTouchCancel, { capture: true });
     return () => {
-      panel.removeEventListener("touchstart", onTouchStart);
-      panel.removeEventListener("touchmove", onTouchMove);
-      panel.removeEventListener("touchend", onTouchEnd);
-      panel.removeEventListener("touchcancel", onTouchCancel);
+      panel.removeEventListener("touchstart", onTouchStart, { capture: true });
+      panel.removeEventListener("touchmove", onTouchMove, { capture: true });
+      panel.removeEventListener("touchend", onTouchEnd, { capture: true });
+      panel.removeEventListener("touchcancel", onTouchCancel, { capture: true });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- handlers read live refs/module state
   }, [open, isDesktop, y, instanceId]);
