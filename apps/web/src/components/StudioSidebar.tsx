@@ -871,7 +871,7 @@ export function StudioSidebar({
         </div>
 
         {workspaceMenuOpen && (
-          <div className="agy-pop-in absolute left-2.5 right-2.5 md:left-3 md:right-3 top-full mt-1 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-50 space-y-px">
+          <div className="agy-pop-in absolute left-2.5 right-2.5 md:left-3 md:right-3 top-full mt-1 rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-50 space-y-px">
             {nodes.map((n) => {
               const pm = getPowerStateMeta(n);
               const wakeable = canWakeNode(n);
@@ -1328,7 +1328,7 @@ export function StudioSidebar({
               left: menuPos ? `${menuPos.left}px` : `${openMenu.anchorRect.right + 8}px`,
             }}
             onClick={(e) => e.stopPropagation()}
-            className="agy-pop-in fixed z-50 w-44 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.65)] p-1 space-y-px select-none"
+            className="agy-pop-in fixed z-50 w-44 rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 space-y-px select-none"
           >
             {menuSession ? (
               <>

@@ -392,7 +392,7 @@ export const ChatComposer = memo(function ChatComposer({
         {slashMenuOpen && (
           <div
             ref={slashMenuRef}
-            className="agy-pop-in absolute left-0 right-0 bottom-full mb-2 rounded-2xl bg-agy-elevated/[0.98] backdrop-blur-xl border border-white/[0.11] shadow-[0_20px_56px_rgba(0,0,0,0.68)] overflow-hidden z-50"
+            className="agy-pop-in absolute left-0 right-0 bottom-full mb-2 rounded-2xl bg-agy-canvas/[0.98] backdrop-blur-xl border border-white/[0.12] shadow-[0_20px_56px_rgba(0,0,0,0.72)] overflow-hidden z-50"
           >
             <div className="px-3 py-1.5 border-b border-white/[0.06] flex items-center justify-between text-[10.5px] text-zinc-500">
               <span className="font-medium text-zinc-400">
@@ -644,7 +644,7 @@ export const ChatComposer = memo(function ChatComposer({
                 </Button>
 
                 {openMenu === "project" && (
-                  <div className="agy-pop-in absolute left-1 bottom-full mb-2 w-60 max-w-[calc(100%-0.5rem)] sm:left-0 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.6)] p-1 z-40">
+                  <div className="agy-pop-in absolute left-1 bottom-full mb-2 w-60 max-w-[calc(100%-0.5rem)] sm:left-0 rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-40">
                     <div className="max-h-60 overflow-y-auto space-y-px">
                       <Button
                         align="between"
@@ -1036,7 +1036,7 @@ export const ChatComposer = memo(function ChatComposer({
                   />
                 </Button>
                 {openMenu === "attach" && (
-                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-52 rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
+                  <div className="agy-pop-in absolute left-0 bottom-full mb-2 w-52 rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-40 space-y-px">
                     <Button
                       variant="bare"
                       size="auto"
@@ -1100,7 +1100,7 @@ export const ChatComposer = memo(function ChatComposer({
                 </Button>
 
                 {openMenu === "model" && (
-                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-72 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40">
+                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-72 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-40">
                     <div className="max-h-64 overflow-y-auto space-y-px">
                       {!models.some((m) => m.id === model) && model && (
                         <Button
@@ -1187,7 +1187,7 @@ export const ChatComposer = memo(function ChatComposer({
                 </Button>
 
                 {openMenu === "mode" && (
-                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-80 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-px">
+                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-80 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-40 space-y-px">
                     {SANDBOX_MODES.map((item) => {
                       const Icon = item.icon;
                       const selected = item.id === normalizedMode;
