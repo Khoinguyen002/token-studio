@@ -24,7 +24,6 @@ import {
   FileText,
   Folder,
   FolderGit2,
-  Gauge,
   Hash,
   Loader2,
   MessageSquare,
@@ -594,12 +593,7 @@ export function ChatCanvas({
     idleMinutes >= 55 &&
     currentContextTokens >= 30_000;
   const contextUsageRatio = modelContextWindow > 0 ? currentContextTokens / modelContextWindow : 0;
-  const contextToneCls =
-    currentContextTokens >= 200_000 || contextUsageRatio >= 0.75
-      ? "text-rose-300 border-rose-400/30 bg-rose-500/10"
-      : currentContextTokens >= 100_000 || contextUsageRatio >= 0.5
-        ? "text-amber-200 border-amber-400/30 bg-amber-500/10"
-        : "text-zinc-300 border-white/[0.08] bg-white/[0.02]";
+  const contextRingCircumference = 2 * Math.PI * 19;
   const hitRate = contextStats?.cacheHitRate ?? null;
   const hitToneCls =
     hitRate === null
@@ -723,22 +717,9 @@ export function ChatCanvas({
                 </Button>
 
                 {headerMenuOpen && (
-                  <div className="agy-pop-in absolute right-0 top-full mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-0.5">
+                  <div className="agy-pop-in absolute right-0 top-full mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-40 space-y-0.5">
                     {/* Icon-only quick actions */}
                     <div className="flex items-center gap-1 px-1 pt-0.5 pb-1">
-                      <Button
-                        variant="bare"
-                        size="icon-md"
-                        onClick={() => {
-                          setHeaderMenuOpen(false);
-                          onOpenSessionLogs?.();
-                        }}
-                        title="Context & logs"
-                        aria-label="Context and logs"
-                        className={cn(TOOLBAR_BTN, "rounded-full")}
-                      >
-                        <Gauge className="w-4 h-4" />
-                      </Button>
                       <Button
                         variant="bare"
                         size="icon-md"
@@ -810,16 +791,70 @@ export function ChatCanvas({
                         </Button>
                       )}
                     </div>
-                    <div className="px-2.5 pb-1.5 flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
-                      <span className={cn("px-1.5 py-px rounded border", contextToneCls)}>
-                        {formatCompactTokens(currentContextTokens)} / {formatCompactTokens(modelContextWindow)}
-                      </span>
-                      {hitRate !== null && (
-                        <span className={hitToneCls}>cache {Math.round(hitRate)}%</span>
-                      )}
-                      {isColdResumeRisk && (
-                        <span className="text-amber-300">idle {formatIdleDuration(idleMinutes)}</span>
-                      )}
+                    <div className="px-2.5 pb-2 pt-0.5 flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          onOpenSessionLogs?.();
+                        }}
+                        title={`Context: ${formatCompactTokens(currentContextTokens)} / ${formatCompactTokens(modelContextWindow)} — mở Log Inspector`}
+                        aria-label="Context usage"
+                        className="relative h-11 w-11 shrink-0 rounded-full"
+                      >
+                        <svg viewBox="0 0 44 44" className="h-11 w-11 -rotate-90" aria-hidden="true">
+                          <circle
+                            cx="22"
+                            cy="22"
+                            r="19"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="3.5"
+                            className="text-white/10"
+                          />
+                          <circle
+                            cx="22"
+                            cy="22"
+                            r="19"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="3.5"
+                            strokeLinecap="round"
+                            className="text-amber-300 transition-[stroke-dasharray] duration-300"
+                            strokeDasharray={`${
+                              Math.min(1, Math.max(0.004, contextUsageRatio)) * contextRingCircumference
+                            } ${contextRingCircumference}`}
+                          />
+                        </svg>
+                        <span className="absolute inset-0 flex items-center justify-center text-[10px] font-mono font-medium text-zinc-200">
+                          {formatCompactTokens(modelContextWindow)}
+                        </span>
+                      </button>
+                      <div className="min-w-0 space-y-0.5">
+                        <div
+                          className={cn(
+                            "text-[10.5px] font-mono",
+                            contextUsageRatio >= 0.9
+                              ? "text-rose-300"
+                              : contextUsageRatio >= 0.6
+                                ? "text-amber-300"
+                                : "text-zinc-400",
+                          )}
+                        >
+                          {formatCompactTokens(currentContextTokens)} used ·{" "}
+                          {Math.round(contextUsageRatio * 100)}%
+                        </div>
+                        {hitRate !== null && (
+                          <div className={cn("text-[10px] font-mono", hitToneCls)}>
+                            cache {Math.round(hitRate)}%
+                          </div>
+                        )}
+                        {isColdResumeRisk && (
+                          <div className="text-[10px] font-mono text-amber-300">
+                            idle {formatIdleDuration(idleMinutes)}
+                          </div>
+                        )}
+                      </div>
                     </div>
                     {session.hasCompactedSummary && session.compactedSummary && (
                       <Button
