@@ -798,9 +798,9 @@ export function StudioSidebar({
       >
       {/* Brand Header — Pure Hub node switcher lives here */}
       <div ref={workspaceMenuRef} className="relative shrink-0">
-        <div className="h-11 px-3 md:px-3.5 flex items-center justify-between">
+        <div className="h-[52px] md:h-11 px-3 md:px-3.5 pt-2 md:pt-0 flex items-center justify-between">
           <StudioMark className="w-4.5 h-4.5 shrink-0" />
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-2.5 md:gap-4">
             {concurrency.active >= concurrency.max && (
               <span
                 title={`All ${concurrency.max} turn slots busy${concurrency.queued ? ` — ${concurrency.queued} queued` : ""}`}
