@@ -3135,3 +3135,234 @@ func TestExecStreamNoPrematureEOF(t *testing.T) {
 		}
 	}
 }
+
+func TestPersistentFSMultiplexingConcurrent(t *testing.T) {
+	const adminTok = "fs-mux-admin-tok"
+	srv, err := NewServer(adminTok, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewServer err: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer func() {
+		_ = srv.Close()
+		ts.Close()
+	}()
+
+	jt, _ := srv.joinTokens.Create(5 * time.Minute)
+	body, _ := json.Marshal(map[string]string{"join_token": jt, "node_id": "fs-mux-node"})
+	resp, err := http.Post(ts.URL+"/api/v1/join/exchange", "application/json", bytes.NewReader(body))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("exchange failed: err=%v resp=%v", err, resp)
+	}
+	var exOut struct {
+		NodeToken string `json:"node_token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&exOut)
+	_ = resp.Body.Close()
+
+	fsRoot := t.TempDir()
+	for i := 0; i < 12; i++ {
+		name := fmt.Sprintf("file_%02d.txt", i)
+		if wErr := os.WriteFile(filepath.Join(fsRoot, name), []byte(fmt.Sprintf("alpha_%d\nbeta_%d\ngamma_%d\n", i, i, i)), 0644); wErr != nil {
+			t.Fatalf("seed file %s: %v", name, wErr)
+		}
+	}
+
+	notVPS := false
+	ag, err := agent.NewClient(agent.Options{
+		HubURL:       ts.URL,
+		Token:        exOut.NodeToken,
+		NodeID:       "fs-mux-node",
+		Name:         "FS Mux",
+		FSRoot:       fsRoot,
+		IsVPS:        &notVPS,
+		Power:        power.NewManager(&fakePowerExec{}),
+		PingInterval: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewClient err: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	agDone := make(chan error, 1)
+	go func() { agDone <- ag.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-agDone:
+		case <-time.After(3 * time.Second):
+		}
+		waitForNodeOnline(t, srv, "fs-mux-node", false, 3*time.Second)
+	}()
+	waitForNodeOnline(t, srv, "fs-mux-node", true, 3*time.Second)
+
+	conn, err := ws.DialClient(ctx, ts.URL, "/tunnel/client-fs?node_id=fs-mux-node", adminTok, nil)
+	if err != nil {
+		t.Fatalf("DialClient /tunnel/client-fs err: %v", err)
+	}
+	defer conn.Close()
+
+	const totalReqs = 12
+	var writeM sync.Mutex
+	var sendWG sync.WaitGroup
+	for i := 0; i < totalReqs; i++ {
+		sendWG.Add(1)
+		go func(idx int) {
+			defer sendWG.Done()
+			req := protocol.FSRequest{
+				ID:   fmt.Sprintf("req-%d", idx),
+				Op:   "read",
+				Path: fmt.Sprintf("file_%02d.txt", idx),
+			}
+			if idx%3 == 1 {
+				req.StartLine = 2
+				req.EndLine = 2
+			} else if idx%3 == 2 {
+				req = protocol.FSRequest{
+					ID:          fmt.Sprintf("req-%d", idx),
+					Op:          "edit",
+					Path:        fmt.Sprintf("file_%02d.txt", idx),
+					Edits:       []protocol.FSEditOp{{OldString: fmt.Sprintf("beta_%d", idx), NewString: fmt.Sprintf("beta_%d_ok", idx)}},
+				}
+			}
+			raw, _ := json.Marshal(req)
+			writeM.Lock()
+			wErr := protocol.WriteFSFrame(conn, protocol.FSFrameRequest, raw)
+			writeM.Unlock()
+			if wErr != nil {
+				t.Errorf("WriteFSFrame %d err: %v", idx, wErr)
+			}
+		}(i)
+	}
+	sendWG.Wait()
+
+	got := make(map[string]protocol.FSResponse, totalReqs)
+	_ = conn.SetReadDeadline(time.Now().Add(8 * time.Second))
+	for i := 0; i < totalReqs; i++ {
+		ft, payload, rErr := protocol.ReadFSFrame(conn)
+		if rErr != nil {
+			t.Fatalf("ReadFSFrame %d err: %v", i, rErr)
+		}
+		if ft != protocol.FSFrameResponse {
+			t.Fatalf("unexpected frame type 0x%02x", ft)
+		}
+		var fsResp protocol.FSResponse
+		if uErr := json.Unmarshal(payload, &fsResp); uErr != nil {
+			t.Fatalf("unmarshal FSResponse err: %v", uErr)
+		}
+		got[fsResp.ID] = fsResp
+	}
+
+	for i := 0; i < totalReqs; i++ {
+		r, ok := got[fmt.Sprintf("req-%d", i)]
+		if !ok || !r.OK {
+			t.Fatalf("missing or failed response for req-%d: %+v", i, r)
+		}
+		if i%3 == 1 {
+			dec, _ := base64.StdEncoding.DecodeString(r.ContentB64)
+			if !r.Sliced || string(dec) != fmt.Sprintf("beta_%d", i) {
+				t.Fatalf("req-%d unexpected slice: %+v dec=%q", i, r, string(dec))
+			}
+		} else if i%3 == 2 {
+			if r.Replacements != 1 {
+				t.Fatalf("req-%d expected 1 replacement, got %+v", i, r)
+			}
+		} else {
+			dec, _ := base64.StdEncoding.DecodeString(r.ContentB64)
+			if !strings.Contains(string(dec), fmt.Sprintf("alpha_%d", i)) {
+				t.Fatalf("req-%d unexpected full read: %q", i, string(dec))
+			}
+		}
+	}
+}
+
+func TestExecStreamStaysOpenUntilClientCloses(t *testing.T) {
+	const adminTok = "exec-open-wait-tok"
+	srv, err := NewServer(adminTok, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewServer err: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer func() {
+		_ = srv.Close()
+		ts.Close()
+	}()
+
+	jt, _ := srv.joinTokens.Create(5 * time.Minute)
+	body, _ := json.Marshal(map[string]string{"join_token": jt, "node_id": "exec-hold-node"})
+	resp, err := http.Post(ts.URL+"/api/v1/join/exchange", "application/json", bytes.NewReader(body))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("exchange failed: err=%v resp=%v", err, resp)
+	}
+	var exOut struct {
+		NodeToken string `json:"node_token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&exOut)
+	_ = resp.Body.Close()
+
+	notVPS := false
+	ag, err := agent.NewClient(agent.Options{
+		HubURL:       ts.URL,
+		Token:        exOut.NodeToken,
+		NodeID:       "exec-hold-node",
+		Name:         "Exec Hold",
+		IsVPS:        &notVPS,
+		Power:        power.NewManager(&fakePowerExec{}),
+		PingInterval: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewClient err: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	agDone := make(chan error, 1)
+	go func() { agDone <- ag.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-agDone:
+		case <-time.After(3 * time.Second):
+		}
+		waitForNodeOnline(t, srv, "exec-hold-node", false, 3*time.Second)
+	}()
+	waitForNodeOnline(t, srv, "exec-hold-node", true, 3*time.Second)
+
+	conn, err := ws.DialClient(ctx, ts.URL, "/tunnel/client-exec?node_id=exec-hold-node", adminTok, nil)
+	if err != nil {
+		t.Fatalf("DialClient /tunnel/client-exec err: %v", err)
+	}
+	defer conn.Close()
+
+	startPayload, _ := json.Marshal(protocol.ExecStartRequest{Command: "printf 'hi\\n'; exit 7"})
+	if wErr := protocol.WriteExecFrame(conn, protocol.ExecFrameStart, startPayload); wErr != nil {
+		t.Fatalf("write start frame err: %v", wErr)
+	}
+	if wErr := protocol.WriteExecFrame(conn, protocol.ExecFrameEOF, nil); wErr != nil {
+		t.Fatalf("write eof frame err: %v", wErr)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	gotExit := false
+	for !gotExit {
+		ft, payload, rErr := protocol.ReadExecFrame(conn)
+		if rErr != nil {
+			t.Fatalf("ReadExecFrame before exit err: %v", rErr)
+		}
+		if ft == protocol.ExecFrameExit {
+			var exitPayload protocol.ExecExitPayload
+			if uErr := json.Unmarshal(payload, &exitPayload); uErr != nil || exitPayload.Code != 7 {
+				t.Fatalf("unexpected exit payload: %+v err=%v", exitPayload, uErr)
+			}
+			gotExit = true
+		}
+	}
+
+	// Verify server/agent does NOT immediately send a WebSocket Close frame right after ExecFrameExit:
+	// reading should hit our short client read timeout instead of EOF/Close.
+	_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	var one [1]byte
+	_, nErr := conn.Read(one[:])
+	var ne net.Error
+	if !errors.As(nErr, &ne) || !ne.Timeout() {
+		t.Fatalf("expected stream to remain open waiting for client close, got read err=%v", nErr)
+	}
+	_ = conn.Close()
+}

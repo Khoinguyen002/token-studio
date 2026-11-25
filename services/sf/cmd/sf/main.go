@@ -2108,7 +2108,7 @@ func cmdAgent(args []string) error {
 			CFClientSecret:  *cfSecret,
 			CurrentVersion:  version.Version,
 			RequireChecksum: true,
-		}, 30*time.Minute, 1*time.Minute, func() {
+		}, 5*time.Minute, 1*time.Minute, func() {
 			restarting.Store(true)
 			cancelRun()
 			time.Sleep(150 * time.Millisecond)

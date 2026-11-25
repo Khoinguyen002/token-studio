@@ -347,7 +347,7 @@ func StartAutoLoop(ctx context.Context, opts Options, interval, initialDelay tim
 		initialDelay = 1 * time.Minute
 	}
 	if interval <= 0 {
-		interval = 30 * time.Minute
+		interval = 5 * time.Minute
 	}
 
 	runOnce := func() bool {

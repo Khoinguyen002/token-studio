@@ -403,6 +403,7 @@ const shutdown = async () => {
   wakeupDispatcher.disposeAll();
   taskMcpServer.disposeAll();
   nodeMcpServer.disposeAll();
+  sfClient.dispose();
   llmProxy.disposeAll();
   await sessionManager.abortAllAndShutdown(3000);
   await taskManager.shutdownAll(1500);

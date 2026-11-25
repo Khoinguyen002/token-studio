@@ -20,6 +20,7 @@ const MCP_TOKEN_GRACE_MS = 5_000;
 const MCP_TOKEN_ENV_VAR = "STUDIO_NODE_MCP_TOKEN";
 const FS_TIMEOUT_MS = 30_000;
 const EXEC_TIMEOUT_MS = 120_000;
+const EDIT_FALLBACK_TTL_MS = 5 * 60_000;
 
 interface NodeMcpTurnContext {
   token: string;
@@ -349,6 +350,7 @@ export class NodeMcpServer {
   private readonly sf: SfClient;
   private readonly attachmentsDirResolver: (sessionId: string) => string;
   private readonly tokens = new Map<string, NodeMcpTurnContext>();
+  private readonly editFallbackNodes = new Map<string, number>();
 
   constructor(opts: {
     portProvider: () => number;
@@ -412,6 +414,7 @@ export class NodeMcpServer {
       if (entry.graceTimer) clearTimeout(entry.graceTimer);
     }
     this.tokens.clear();
+    this.editFallbackNodes.clear();
   }
 
   private toolDefinitions(ctx: NodeMcpTurnContext) {
@@ -804,7 +807,16 @@ export class NodeMcpServer {
         }
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
         if (!scoped.ok) return mcpToolErr(scoped.error);
-        const r = await this.runFs(ctx, { op: "read", path: scoped.nodePath }, reqSignal);
+        const r = await this.runFs(
+          ctx,
+          {
+            op: "read",
+            path: scoped.nodePath,
+            ...(parsed.data.startLine !== undefined ? { start_line: parsed.data.startLine } : {}),
+            ...(parsed.data.endLine !== undefined ? { end_line: parsed.data.endLine } : {}),
+          },
+          reqSignal,
+        );
         if ("isError" in r) {
           const first = r.content?.[0];
           const errText = first && "text" in first ? first.text : "";
@@ -815,6 +827,19 @@ export class NodeMcpServer {
             );
           }
           return r;
+        }
+        if (r.sliced === true && typeof r.sha256 === "string" && r.sha256.length > 0) {
+          const sliceText = Buffer.from(r.content_b64 ?? "", "base64").toString("utf8");
+          return mcpToolOk({
+            path: scoped.displayPath,
+            hash: r.sha256,
+            size: r.size ?? 0,
+            mtimeMs: r.mtime_ms ?? 0,
+            totalLines: r.total_lines ?? 0,
+            startLine: r.start_line ?? 1,
+            endLine: r.end_line ?? 0,
+            content: sliceText,
+          });
         }
         const buf = Buffer.from(r.content_b64 ?? "", "base64");
         if (isLikelyBinaryBuffer(buf)) {
@@ -946,6 +971,69 @@ export class NodeMcpServer {
         }
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
         if (!scoped.ok) return mcpToolErr(scoped.error);
+        const ops =
+          parsed.data.edits && parsed.data.edits.length > 0
+            ? parsed.data.edits
+            : [
+                {
+                  oldString: parsed.data.oldString!,
+                  newString: parsed.data.newString!,
+                  replaceAll: parsed.data.replaceAll,
+                  startLine: parsed.data.startLine,
+                  endLine: parsed.data.endLine,
+                },
+              ];
+
+        const fallbackCachedAt = this.editFallbackNodes.get(ctx.nodeId);
+        const fallbackFresh =
+          fallbackCachedAt !== undefined && Date.now() - fallbackCachedAt < EDIT_FALLBACK_TTL_MS;
+        if (!fallbackFresh) {
+          if (fallbackCachedAt !== undefined) this.editFallbackNodes.delete(ctx.nodeId);
+          const eRes = await this.runFs(
+            ctx,
+            {
+              op: "edit",
+              path: scoped.nodePath,
+              edits: ops.map((op) => ({
+                old_string: op.oldString,
+                new_string: op.newString,
+                ...(op.replaceAll ? { replace_all: true } : {}),
+                ...(op.startLine !== undefined ? { start_line: op.startLine } : {}),
+                ...(op.endLine !== undefined ? { end_line: op.endLine } : {}),
+              })),
+              ...(parsed.data.expectedHash ? { expected_hash: parsed.data.expectedHash } : {}),
+            },
+            reqSignal,
+          );
+          if (!("isError" in eRes)) {
+            return mcpToolOk({
+              ok: true,
+              path: scoped.displayPath,
+              replacements: eRes.replacements ?? ops.length,
+              hash: eRes.sha256 ?? "",
+              size: eRes.size ?? 0,
+              diff: {
+                added: eRes.diff?.added ?? 0,
+                removed: eRes.diff?.removed ?? 0,
+                startLine: eRes.diff?.start_line ?? 1,
+                endLine: eRes.diff?.end_line ?? 1,
+                hunks: (eRes.diff?.hunks ?? []).map((h) => ({
+                  startLine: h.start_line,
+                  endLine: h.end_line,
+                  added: h.added,
+                  removed: h.removed,
+                })),
+              },
+            });
+          }
+          const first = eRes.content?.[0];
+          const errText = first && "text" in first ? first.text : "";
+          if (!/unknown fs op:\s*edit/i.test(errText)) {
+            return eRes;
+          }
+          this.editFallbackNodes.set(ctx.nodeId, Date.now());
+        }
+
         const cur = await this.runFs(ctx, { op: "read", path: scoped.nodePath }, reqSignal);
         if ("isError" in cur) return cur;
         const curBuf = Buffer.from(cur.content_b64 ?? "", "base64");
@@ -959,18 +1047,6 @@ export class NodeMcpServer {
           );
         }
         const content = curBuf.toString("utf8");
-        const ops =
-          parsed.data.edits && parsed.data.edits.length > 0
-            ? parsed.data.edits
-            : [
-                {
-                  oldString: parsed.data.oldString!,
-                  newString: parsed.data.newString!,
-                  replaceAll: parsed.data.replaceAll,
-                  startLine: parsed.data.startLine,
-                  endLine: parsed.data.endLine,
-                },
-              ];
 
         let working = content;
         let totalReplacements = 0;
@@ -1017,41 +1093,49 @@ export class NodeMcpServer {
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
         if (!scoped.ok) return mcpToolErr(scoped.error);
 
-        let beforeContent: string | null = null;
-        const prev = await this.runFs(ctx, { op: "read", path: scoped.nodePath }, reqSignal);
-        if (!("isError" in prev)) {
-          const prevBuf = Buffer.from(prev.content_b64 ?? "", "base64");
-          if (!isLikelyBinaryBuffer(prevBuf)) {
-            beforeContent = prevBuf.toString("utf8");
-          }
-        }
-
         const bytes = Buffer.from(parsed.data.content, "utf8");
         const r = await this.runFs(
           ctx,
-          { op: "write", path: scoped.nodePath, content_b64: bytes.toString("base64") },
+          {
+            op: "write",
+            path: scoped.nodePath,
+            content_b64: bytes.toString("base64"),
+            include_diff: true,
+          },
           reqSignal,
         );
         if ("isError" in r) return r;
 
-        const created = beforeContent === null;
-        const newLinesCount = splitNormalizedLines(parsed.data.content).length;
-        const diff: LineDiffSummary = created
-          ? {
-              added: newLinesCount,
-              removed: 0,
-              startLine: 1,
-              endLine: Math.max(1, newLinesCount),
-            }
-          : computeLineDiffSummary(beforeContent!, parsed.data.content);
+        const hash = r.sha256 || sha256(bytes);
+        if (r.diff) {
+          return mcpToolOk({
+            ok: true,
+            path: scoped.displayPath,
+            created: Boolean(r.created),
+            size: bytes.length,
+            hash,
+            diff: {
+              added: r.diff.added ?? 0,
+              removed: r.diff.removed ?? 0,
+              startLine: r.diff.start_line ?? 1,
+              endLine: r.diff.end_line ?? 1,
+            },
+          });
+        }
 
+        const newLinesCount = splitNormalizedLines(parsed.data.content).length;
         return mcpToolOk({
           ok: true,
           path: scoped.displayPath,
-          created,
+          created: false,
           size: bytes.length,
-          hash: sha256(bytes),
-          diff,
+          hash,
+          diff: {
+            added: newLinesCount,
+            removed: 0,
+            startLine: 1,
+            endLine: Math.max(1, newLinesCount),
+          },
         });
       }
       case "node_mkdir": {

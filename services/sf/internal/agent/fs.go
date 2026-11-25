@@ -3,7 +3,9 @@ package agent
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -938,6 +940,9 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 		if err != nil {
 			return fail(err.Error())
 		}
+		if !req.AllowBinary && req.StartLine > 0 && req.EndLine > 0 && req.EndLine < req.StartLine {
+			return fail("Invalid args: endLine must be >= startLine")
+		}
 		st, err := os.Stat(target)
 		if err != nil {
 			return fail(err.Error())
@@ -956,9 +961,32 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 			return fail("refusing to read binary file")
 		}
 		resp.OK = true
-		resp.ContentB64 = base64.StdEncoding.EncodeToString(data)
+		resp.SHA256 = sha256Hex(data)
 		resp.Size = int64(len(data))
 		resp.MtimeMs = st.ModTime().UnixMilli()
+		if !req.AllowBinary && (req.StartLine > 0 || req.EndLine > 0) {
+			lines := splitRawLines(string(data))
+			totalLines := len(lines)
+			from := req.StartLine
+			if from < 1 {
+				from = 1
+			}
+			to := totalLines
+			if req.EndLine > 0 && req.EndLine < to {
+				to = req.EndLine
+			}
+			sliceText := ""
+			if totalLines > 0 && from <= to && from-1 < totalLines {
+				sliceText = strings.Join(lines[from-1:to], "\n")
+			}
+			resp.ContentB64 = base64.StdEncoding.EncodeToString([]byte(sliceText))
+			resp.TotalLines = totalLines
+			resp.StartLine = from
+			resp.EndLine = to
+			resp.Sliced = true
+			return resp
+		}
+		resp.ContentB64 = base64.StdEncoding.EncodeToString(data)
 		return resp
 
 	case "write":
@@ -973,52 +1001,140 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 		if len(data) > protocol.MaxFSFileBytes {
 			return fail(fmt.Sprintf("content exceeds %d bytes limit", protocol.MaxFSFileBytes))
 		}
-		parent := filepath.Dir(target)
-		if err := os.MkdirAll(parent, 0755); err != nil {
-			return fail(err.Error())
-		}
-		mode := os.FileMode(0644)
-		if st, sErr := os.Stat(target); sErr == nil {
-			if st.IsDir() {
+		fsWriteMu.Lock()
+		defer fsWriteMu.Unlock()
+
+		var created bool
+		var diffPtr *protocol.FSLineDiffSummary
+		if req.IncludeDiff {
+			var beforeText string
+			hasBeforeText := false
+			stPrev, sErr := os.Stat(target)
+			if sErr != nil {
+				if errors.Is(sErr, os.ErrNotExist) {
+					created = true
+				}
+			} else if stPrev.IsDir() {
 				return fail("target is a directory")
+			} else if stPrev.Size() <= protocol.MaxFSFileBytes {
+				if prevData, rErr := os.ReadFile(target); rErr == nil && !isLikelyBinaryBytes(prevData) {
+					beforeText = string(prevData)
+					hasBeforeText = true
+				} else {
+					// Keep previous semantics: if prior file is binary/unreadable, treat diff as newly written lines
+					created = true
+				}
+			} else {
+				created = true
 			}
-			mode = st.Mode().Perm()
+			if hasBeforeText && !isLikelyBinaryBytes(data) {
+				d := computeLineDiffSummary(beforeText, string(data))
+				diffPtr = &d
+			} else {
+				newLinesCount := len(splitNormalizedLines(string(data)))
+				endLine := 1
+				if newLinesCount > 1 {
+					endLine = newLinesCount
+				}
+				d := protocol.FSLineDiffSummary{
+					Added:     newLinesCount,
+					Removed:   0,
+					StartLine: 1,
+					EndLine:   endLine,
+				}
+				diffPtr = &d
+			}
 		}
-		tmp, err := os.CreateTemp(parent, ".sf-write-*")
+
+		mtime, err := atomicWriteFile(target, data)
 		if err != nil {
 			return fail(err.Error())
 		}
-		tmpName := tmp.Name()
-		cleanup := true
-		defer func() {
-			if cleanup {
-				_ = os.Remove(tmpName)
-			}
-		}()
-		_ = tmp.Chmod(mode)
-		if _, err := tmp.Write(data); err != nil {
-			_ = tmp.Close()
-			return fail(err.Error())
-		}
-		if err := tmp.Sync(); err != nil {
-			_ = tmp.Close()
-			return fail(err.Error())
-		}
-		if err := tmp.Close(); err != nil {
-			return fail(err.Error())
-		}
-		if err := os.Rename(tmpName, target); err != nil {
-			return fail(err.Error())
-		}
-		cleanup = false
-		st, err := os.Stat(target)
-		mtime := time.Now().UnixMilli()
-		if err == nil {
-			mtime = st.ModTime().UnixMilli()
-		}
 		resp.OK = true
+		resp.SHA256 = sha256Hex(data)
 		resp.Size = int64(len(data))
 		resp.MtimeMs = mtime
+		resp.Created = created
+		resp.Diff = diffPtr
+		return resp
+
+	case "edit":
+		if len(req.Edits) == 0 || len(req.Edits) > 50 {
+			return fail("Invalid args: edits[] (1..50 items) required")
+		}
+		_, _, target, _, err := resolveFSPathWithConfig(cfg, req.Path, false)
+		if err != nil {
+			return fail(err.Error())
+		}
+		displayPath := strings.TrimSpace(req.Path)
+		if displayPath == "" {
+			displayPath = target
+		}
+
+		fsWriteMu.Lock()
+		defer fsWriteMu.Unlock()
+
+		st, err := os.Stat(target)
+		if err != nil {
+			return fail(err.Error())
+		}
+		if st.IsDir() {
+			return fail("cannot edit a directory")
+		}
+		if st.Size() > protocol.MaxFSFileBytes {
+			return fail(fmt.Sprintf("file exceeds %d bytes limit", protocol.MaxFSFileBytes))
+		}
+		curData, err := os.ReadFile(target)
+		if err != nil {
+			return fail(err.Error())
+		}
+		if isLikelyBinaryBytes(curData) {
+			return fail("Refusing to edit binary file: " + displayPath)
+		}
+		currentHash := sha256Hex(curData)
+		if req.ExpectedHash != "" && req.ExpectedHash != currentHash {
+			return fail(fmt.Sprintf("Conflict: %s changed on node (expected %s, current %s). Re-read the file first.", displayPath, req.ExpectedHash, currentHash))
+		}
+
+		content := string(curData)
+		working := content
+		totalReplacements := 0
+		hunks := make([]protocol.FSLineDiffHunk, 0, len(req.Edits))
+		for i, op := range req.Edits {
+			nextContent, reps, hunk, opErr := applySingleFSEdit(working, op, displayPath)
+			if opErr != nil {
+				if len(req.Edits) > 1 {
+					return fail(fmt.Sprintf("edits[%d]: %v", i, opErr))
+				}
+				return fail(opErr.Error())
+			}
+			working = nextContent
+			totalReplacements += reps
+			if len(hunks) < 20 {
+				hunks = append(hunks, hunk)
+			}
+		}
+
+		nextBytes := []byte(working)
+		if len(nextBytes) > protocol.MaxFSFileBytes {
+			return fail(fmt.Sprintf("content exceeds %d bytes limit", protocol.MaxFSFileBytes))
+		}
+		mtime, err := atomicWriteFile(target, nextBytes)
+		if err != nil {
+			return fail(err.Error())
+		}
+		totalDiff := computeLineDiffSummary(content, working)
+		if len(hunks) > 0 {
+			totalDiff.StartLine = hunks[0].StartLine
+			totalDiff.EndLine = hunks[0].EndLine
+		}
+		totalDiff.Hunks = hunks
+		resp.OK = true
+		resp.SHA256 = sha256Hex(nextBytes)
+		resp.Size = int64(len(nextBytes))
+		resp.MtimeMs = mtime
+		resp.Replacements = totalReplacements
+		resp.Diff = &totalDiff
 		return resp
 
 	case "mkdir":
@@ -1026,6 +1142,8 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 		if err != nil {
 			return fail(err.Error())
 		}
+		fsWriteMu.Lock()
+		defer fsWriteMu.Unlock()
 		if err := os.MkdirAll(target, 0755); err != nil {
 			return fail(err.Error())
 		}
@@ -1037,6 +1155,8 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 		if err != nil {
 			return fail(err.Error())
 		}
+		fsWriteMu.Lock()
+		defer fsWriteMu.Unlock()
 		if _, err := os.Lstat(target); err != nil {
 			return fail(err.Error())
 		}
@@ -1049,6 +1169,310 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 	default:
 		return fail("unknown fs op: " + req.Op)
 	}
+}
+
+var fsWriteMu sync.Mutex
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func atomicWriteFile(target string, data []byte) (int64, error) {
+	parent := filepath.Dir(target)
+	if err := os.MkdirAll(parent, 0755); err != nil {
+		return 0, err
+	}
+	mode := os.FileMode(0644)
+	if st, sErr := os.Stat(target); sErr == nil {
+		if st.IsDir() {
+			return 0, errors.New("target is a directory")
+		}
+		mode = st.Mode().Perm()
+	}
+	tmp, err := os.CreateTemp(parent, ".sf-write-*")
+	if err != nil {
+		return 0, err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	_ = tmp.Chmod(mode)
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return 0, err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		return 0, err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return 0, err
+	}
+	cleanup = false
+	st, err := os.Stat(target)
+	if err == nil {
+		return st.ModTime().UnixMilli(), nil
+	}
+	return time.Now().UnixMilli(), nil
+}
+
+func splitRawLines(text string) []string {
+	if text == "" {
+		return nil
+	}
+	norm := strings.ReplaceAll(text, "\r\n", "\n")
+	return strings.Split(norm, "\n")
+}
+
+func splitNormalizedLines(text string) []string {
+	if text == "" {
+		return nil
+	}
+	norm := strings.ReplaceAll(text, "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	if len(lines) > 1 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+func lcsLength1D(a, b []string) int {
+	m := len(a)
+	n := len(b)
+	if m == 0 || n == 0 {
+		return 0
+	}
+	if int64(m)*int64(n) > 2_000_000 {
+		counts := make(map[string]int, len(b))
+		for _, line := range b {
+			counts[line]++
+		}
+		shared := 0
+		for _, line := range a {
+			if counts[line] > 0 {
+				shared++
+				counts[line]--
+			}
+		}
+		return shared
+	}
+	rows, cols := a, b
+	if m < n {
+		rows, cols = b, a
+	}
+	prev := make([]int, len(cols)+1)
+	curr := make([]int, len(cols)+1)
+	for _, ri := range rows {
+		for j := 1; j <= len(cols); j++ {
+			if ri == cols[j-1] {
+				curr[j] = prev[j-1] + 1
+			} else if prev[j] >= curr[j-1] {
+				curr[j] = prev[j]
+			} else {
+				curr[j] = curr[j-1]
+			}
+		}
+		prev, curr = curr, prev
+		clear(curr)
+	}
+	return prev[len(cols)]
+}
+
+func computeLineDiffSummary(before, after string) protocol.FSLineDiffSummary {
+	oldLines := splitNormalizedLines(before)
+	newLines := splitNormalizedLines(after)
+	minLen := len(oldLines)
+	if len(newLines) < minLen {
+		minLen = len(newLines)
+	}
+	prefix := 0
+	for prefix < minLen && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < minLen-prefix && oldLines[len(oldLines)-1-suffix] == newLines[len(newLines)-1-suffix] {
+		suffix++
+	}
+	oldMid := oldLines[prefix : len(oldLines)-suffix]
+	newMid := newLines[prefix : len(newLines)-suffix]
+	if len(oldMid) == 0 && len(newMid) == 0 {
+		line := 1
+		if prefix > 1 {
+			line = prefix
+		}
+		return protocol.FSLineDiffSummary{Added: 0, Removed: 0, StartLine: line, EndLine: line}
+	}
+	lcs := lcsLength1D(oldMid, newMid)
+	added := len(newMid) - lcs
+	if added < 0 {
+		added = 0
+	}
+	removed := len(oldMid) - lcs
+	if removed < 0 {
+		removed = 0
+	}
+	startLine := prefix + 1
+	endLine := len(newLines) - suffix
+	if endLine < startLine {
+		endLine = startLine
+	}
+	return protocol.FSLineDiffSummary{
+		Added:     added,
+		Removed:   removed,
+		StartLine: startLine,
+		EndLine:   endLine,
+	}
+}
+
+func lineNumberAtOffset(text string, offset int) int {
+	line := 1
+	for i := 0; i < offset && i < len(text); i++ {
+		if text[i] == '\n' {
+			line++
+		}
+	}
+	return line
+}
+
+func offsetForLineRange(text string, startLine, endLine int) (int, int) {
+	if startLine <= 0 && endLine <= 0 {
+		return 0, len(text)
+	}
+	sLine := startLine
+	if sLine <= 0 {
+		sLine = 1
+	}
+	hasEnd := endLine > 0
+	line := 1
+	startIdx := 0
+	if sLine > 1 {
+		startIdx = len(text)
+	}
+	endIdx := len(text)
+	for i := 0; i < len(text); i++ {
+		if line == sLine && startIdx == len(text) && sLine > 1 {
+			startIdx = i
+		}
+		if text[i] == '\n' {
+			if hasEnd && line == endLine {
+				endIdx = i + 1
+				break
+			}
+			line++
+			if line == sLine {
+				startIdx = i + 1
+			}
+		}
+	}
+	if startIdx > endIdx {
+		return 0, 0
+	}
+	return startIdx, endIdx
+}
+
+func findNearLineHint(content, needle string) string {
+	normNeedle := strings.ReplaceAll(needle, "\r\n", "\n")
+	firstNonEmpty := ""
+	for _, l := range strings.Split(normNeedle, "\n") {
+		trimmed := strings.TrimSpace(l)
+		if len(trimmed) >= 6 {
+			firstNonEmpty = trimmed
+			break
+		}
+	}
+	if firstNonEmpty == "" {
+		return ""
+	}
+	normContent := strings.ReplaceAll(content, "\r\n", "\n")
+	for i, l := range strings.Split(normContent, "\n") {
+		if strings.Contains(strings.TrimSpace(l), firstNonEmpty) {
+			return fmt.Sprintf(" (similar line found near line %d — check indentation/whitespace)", i+1)
+		}
+	}
+	return ""
+}
+
+func applySingleFSEdit(content string, op protocol.FSEditOp, displayPath string) (string, int, protocol.FSLineDiffHunk, error) {
+	if op.OldString == "" {
+		return "", 0, protocol.FSLineDiffHunk{}, errors.New("Invalid args: old_string required")
+	}
+	if op.OldString == op.NewString {
+		return "", 0, protocol.FSLineDiffHunk{}, fmt.Errorf("No changes in %s: oldString and newString are identical", displayPath)
+	}
+	if op.StartLine > 0 && op.EndLine > 0 && op.EndLine < op.StartLine {
+		return "", 0, protocol.FSLineDiffHunk{}, fmt.Errorf("Invalid line range: endLine (%d) < startLine (%d)", op.EndLine, op.StartLine)
+	}
+	startIdx, endIdx := offsetForLineRange(content, op.StartLine, op.EndLine)
+	slice := content[startIdx:endIdx]
+
+	matchOld := op.OldString
+	matchNew := op.NewString
+	count := strings.Count(slice, matchOld)
+	if count == 0 && strings.Contains(slice, "\r\n") && !strings.Contains(matchOld, "\r\n") {
+		crlfOld := strings.ReplaceAll(matchOld, "\n", "\r\n")
+		crlfCount := strings.Count(slice, crlfOld)
+		if crlfCount > 0 {
+			matchOld = crlfOld
+			normNew := strings.ReplaceAll(matchNew, "\r\n", "\n")
+			matchNew = strings.ReplaceAll(normNew, "\n", "\r\n")
+			count = crlfCount
+		}
+	}
+	if count == 0 {
+		scopeNote := ""
+		if op.StartLine > 0 || op.EndLine > 0 {
+			s := 1
+			if op.StartLine > 0 {
+				s = op.StartLine
+			}
+			e := "EOF"
+			if op.EndLine > 0 {
+				e = fmt.Sprintf("%d", op.EndLine)
+			}
+			scopeNote = fmt.Sprintf(" within lines %d..%s", s, e)
+		}
+		hint := findNearLineHint(content, op.OldString)
+		return "", 0, protocol.FSLineDiffHunk{}, fmt.Errorf("oldString not found in %s%s%s", displayPath, scopeNote, hint)
+	}
+	if count > 1 && !op.ReplaceAll {
+		return "", 0, protocol.FSLineDiffHunk{}, fmt.Errorf("oldString matched %d places in %s; provide more context, pass startLine/endLine, or set replaceAll=true", count, displayPath)
+	}
+
+	firstMatchIdx := strings.Index(slice, matchOld)
+	var replacedSlice string
+	if op.ReplaceAll {
+		replacedSlice = strings.ReplaceAll(slice, matchOld, matchNew)
+	} else {
+		replacedSlice = slice[:firstMatchIdx] + matchNew + slice[firstMatchIdx+len(matchOld):]
+	}
+	nextContent := content[:startIdx] + replacedSlice + content[endIdx:]
+	firstMatchOffset := startIdx + firstMatchIdx
+	opDiff := computeLineDiffSummary(matchOld, matchNew)
+	baseLine := lineNumberAtOffset(content, firstMatchOffset)
+	sLine := baseLine + opDiff.StartLine - 1
+	eLine := baseLine + opDiff.EndLine - 1
+	if eLine < sLine {
+		eLine = sLine
+	}
+	reps := 1
+	if op.ReplaceAll {
+		reps = count
+	}
+	hunk := protocol.FSLineDiffHunk{
+		StartLine: sLine,
+		EndLine:   eLine,
+		Added:     opDiff.Added * reps,
+		Removed:   opDiff.Removed * reps,
+	}
+	return nextContent, reps, hunk, nil
 }
 
 func (c *Client) handleOpenFSStream(ctx context.Context, sendFrame func(protocol.ControlFrame) error, streamID string) {
@@ -1064,7 +1488,12 @@ func (c *Client) handleOpenFSStream(ctx context.Context, sendFrame func(protocol
 		})
 		return
 	}
-	defer remoteConn.Close()
+
+	var reqWG sync.WaitGroup
+	defer func() {
+		_ = remoteConn.Close()
+		reqWG.Wait()
+	}()
 
 	done := make(chan struct{})
 	defer close(done)
@@ -1088,6 +1517,7 @@ func (c *Client) handleOpenFSStream(ctx context.Context, sendFrame func(protocol
 	}
 
 	cfg := c.fsConfig()
+	sem := make(chan struct{}, 8)
 	for {
 		ft, payload, rErr := protocol.ReadFSFrame(br)
 		if rErr != nil {
@@ -1108,9 +1538,21 @@ func (c *Client) handleOpenFSStream(ctx context.Context, sendFrame func(protocol
 			})
 			continue
 		}
-		resp := executeFSRequestWithConfig(cfg, req)
-		if err := writeResponse(resp); err != nil {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
 			return
 		}
+		reqWG.Add(1)
+		go func(r protocol.FSRequest) {
+			defer func() {
+				<-sem
+				reqWG.Done()
+			}()
+			resp := executeFSRequestWithConfig(cfg, r)
+			if err := writeResponse(resp); err != nil {
+				_ = remoteConn.Close()
+			}
+		}(req)
 	}
 }

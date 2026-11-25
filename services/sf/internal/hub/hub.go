@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ssh-fleet/internal/protocol"
@@ -1969,10 +1970,30 @@ func (s *Server) sendESP32Wake(relay *esp32WakeRelay, mac, broadcastIP string, p
 
 func spliceConns(a, b net.Conn) {
 	var wg sync.WaitGroup
+	var peerCleanEOF atomic.Bool
 	wg.Add(2)
 	copyOne := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src)
+		_, copyErr := io.Copy(dst, src)
+		if copyErr == nil {
+			peerCleanEOF.Store(true)
+			if tc, ok := dst.(interface{ CloseWrite() error }); ok {
+				_ = tc.CloseWrite()
+				if _, isWS := dst.(*ws.Conn); isWS {
+					_ = dst.SetReadDeadline(time.Now().Add(2 * time.Second))
+				}
+			} else {
+				_ = dst.Close()
+			}
+			return
+		}
+		if !peerCleanEOF.Load() && !errors.Is(copyErr, net.ErrClosed) && !errors.Is(copyErr, os.ErrDeadlineExceeded) {
+			if dstWS, ok := dst.(*ws.Conn); ok {
+				_ = dstWS.CloseWriteWithCode(1011, "upstream stream error")
+				_ = dst.SetReadDeadline(time.Now().Add(2 * time.Second))
+				return
+			}
+		}
 		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 			if _, isWS := dst.(*ws.Conn); isWS {

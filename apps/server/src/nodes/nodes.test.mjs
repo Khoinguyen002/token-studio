@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
+import { WebSocketServer } from "ws";
 import {
   closeStudioDatabase,
   migrateLocalWorkspaceToNode,
@@ -386,6 +387,8 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
 
   let hubProc = null;
   let agentProc = null;
+  let sf = null;
+  let sfWithCf = null;
   let mcpHttpServer = null;
   let taskMcpHttpServer = null;
   let taskManager = null;
@@ -414,7 +417,7 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
       },
     );
 
-    const sf = new SfClient({ url: hubUrl, token: hubToken });
+    sf = new SfClient({ url: hubUrl, token: hubToken });
 
     await waitUntilAsync(async () => {
       const info = await sf.getHubInfo();
@@ -477,7 +480,7 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
 
     // When SfClient has SF_CF_CLIENT_ID & SF_CF_CLIENT_SECRET configured, embed them escaped.
     assert.equal(hubInfo.cfCredentialsConfigured, false);
-    const sfWithCf = new SfClient({
+    sfWithCf = new SfClient({
       url: hubUrl,
       token: hubToken,
       cfClientId: "abc123.access",
@@ -780,6 +783,29 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
       "const a = 99;\nconst x = 10;\nconst b = 2;\nconst x = 20;\nconst y = 30;\n",
     );
 
+    // Sliced node_read returns exact line slice + full-file hash usable in node_edit
+    const sliceRead = await callTool(editToken.bearerToken, "node_read", {
+      path: "apps/new-file.ts",
+      startLine: 2,
+      endLine: 4,
+    });
+    assert.equal(sliceRead.isError, false);
+    const fullReadCheck = await callTool(editToken.bearerToken, "node_read", {
+      path: "apps/new-file.ts",
+    });
+    assert.equal(sliceRead.data.hash, fullReadCheck.data.hash);
+    assert.equal(sliceRead.data.totalLines, fullReadCheck.data.totalLines);
+    assert.equal(sliceRead.data.content, "const x = 10;\nconst b = 2;\nconst x = 20;");
+
+    const slicedHashEdit = await callTool(editToken.bearerToken, "node_edit", {
+      path: "apps/new-file.ts",
+      oldString: "const b = 2;",
+      newString: "const b = 22;",
+      expectedHash: sliceRead.data.hash,
+    });
+    assert.equal(slicedHashEdit.isError, false);
+    assert.equal(slicedHashEdit.data.replacements, 1);
+
     // node_mkdir & node_delete
     const mkRes = await callTool(editToken.bearerToken, "node_mkdir", { path: "apps/sub/dir" });
     assert.equal(mkRes.isError, false);
@@ -1023,6 +1049,8 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
   } finally {
     await taskManager?.shutdownAll(500);
     if (taskDb) closeStudioDatabase(taskDb);
+    sf?.dispose();
+    sfWithCf?.dispose();
     await stopChild(agentProc);
     await stopChild(hubProc);
     if (mcpHttpServer) {
@@ -1216,6 +1244,7 @@ test("TaskMcpServer & NodeMcpServer tools/list advertise exact node OS & shell",
   } finally {
     taskMcp.disposeAll();
     nodeMcp.disposeAll();
+    sf.dispose();
     sm.shutdownAll();
     await tm.shutdownAll(500);
     srv.closeAllConnections?.();
@@ -1515,5 +1544,294 @@ test("NodeMcpServer node_read_image persists attachment, checks magic bytes, and
     srv.closeAllConnections?.();
     await new Promise((resolve) => srv.close(() => resolve()));
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function encodeBinaryFrame(type, objOrBuf) {
+  const payload = Buffer.isBuffer(objOrBuf)
+    ? objOrBuf
+    : Buffer.from(JSON.stringify(objOrBuf), "utf8");
+  const out = Buffer.allocUnsafe(5 + payload.length);
+  out[0] = type;
+  out.writeUInt32BE(payload.length, 1);
+  payload.copy(out, 5);
+  return out;
+}
+
+test("SfClient pools FS WebSocket per node, isolates aborts, and retries stale read-only calls", async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let fsConnections = 0;
+  const activeSockets = new Set();
+
+  wss.on("connection", (ws, req) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname === "/tunnel/client-fs") {
+      fsConnections += 1;
+      activeSockets.add(ws);
+      ws.on("close", () => activeSockets.delete(ws));
+      let buf = Buffer.alloc(0);
+      ws.on("message", (raw) => {
+        buf = Buffer.concat([buf, Buffer.isBuffer(raw) ? raw : Buffer.from(raw)]);
+        while (buf.length >= 5) {
+          const len = buf.readUInt32BE(1);
+          if (buf.length < 5 + len) break;
+          const payload = buf.subarray(5, 5 + len);
+          buf = buf.subarray(5 + len);
+          const msg = JSON.parse(payload.toString("utf8"));
+          const delayMs = msg.path === "slow.txt" ? 120 : msg.path === "sibling.txt" ? 40 : 5;
+          setTimeout(() => {
+            if (ws.readyState === ws.OPEN) {
+              ws.send(encodeBinaryFrame(0x11, { id: msg.id, ok: true, content_b64: Buffer.from(msg.path ?? "").toString("base64") }));
+            }
+          }, delayMs).unref();
+        }
+      });
+    }
+  });
+
+  server.on("upgrade", (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const sf = new SfClient({ url: `http://127.0.0.1:${port}`, token: "tok" });
+
+  try {
+    // 1. Sequential + parallel calls reuse a single pooled WebSocket
+    const r1 = await sf.fsRequest("n1", { op: "read", path: "one.txt" });
+    assert.equal(r1.ok, true);
+    const parallel = await Promise.all([
+      sf.fsRequest("n1", { op: "read", path: "two.txt" }),
+      sf.fsRequest("n1", { op: "read", path: "three.txt" }),
+      sf.fsRequest("n1", { op: "read", path: "four.txt" }),
+    ]);
+    assert.equal(parallel.length, 3);
+    assert.equal(fsConnections, 1);
+
+    // 2. Per-request abort rejects only that caller while sibling finishes on the same WebSocket
+    const abortCtrl = new AbortController();
+    const abortedP = sf.fsRequest("n1", { op: "read", path: "slow.txt" }, 5000, abortCtrl.signal);
+    const siblingP = sf.fsRequest("n1", { op: "read", path: "sibling.txt" }, 5000);
+    setTimeout(() => abortCtrl.abort(), 15).unref();
+
+    await assert.rejects(abortedP, (err) => err instanceof NodeAbortedError);
+    const siblingRes = await siblingP;
+    assert.equal(Buffer.from(siblingRes.content_b64, "base64").toString("utf8"), "sibling.txt");
+    assert.equal(fsConnections, 1);
+
+    // 3. Stale closed pooled socket triggers single transparent retry for read-only op
+    for (const sock of activeSockets) sock.terminate();
+    await new Promise((r) => setTimeout(r, 30));
+    const recovered = await sf.fsRequest("n1", { op: "read", path: "recovered.txt" }, 5000);
+    assert.equal(Buffer.from(recovered.content_b64, "base64").toString("utf8"), "recovered.txt");
+    assert.equal(fsConnections, 2);
+  } finally {
+    sf.dispose();
+    for (const sock of activeSockets) sock.terminate();
+    wss.close();
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("NodeMcpServer single-RPC write/edit and fallback on legacy agent", async () => {
+  const opsCalled = [];
+  let legacyMode = false;
+  let stored = "hello world\n";
+  const fakeSf = {
+    async fsRequest(_nodeId, req) {
+      opsCalled.push(req.op);
+      if (req.op === "edit") {
+        if (legacyMode) {
+          return { id: req.id, ok: false, error: "unknown fs op: edit" };
+        }
+        stored = "hello single-rpc\n";
+        return {
+          id: req.id,
+          ok: true,
+          sha256: crypto.createHash("sha256").update(stored).digest("hex"),
+          size: stored.length,
+          replacements: 1,
+          diff: { added: 1, removed: 1, start_line: 1, end_line: 1, hunks: [{ start_line: 1, end_line: 1, added: 1, removed: 1 }] },
+        };
+      }
+      if (req.op === "read") {
+        return {
+          id: req.id,
+          ok: true,
+          content_b64: Buffer.from(stored, "utf8").toString("base64"),
+          size: stored.length,
+          mtime_ms: 1,
+        };
+      }
+      if (req.op === "write") {
+        const text = Buffer.from(req.content_b64 ?? "", "base64").toString("utf8");
+        stored = text;
+        if (!legacyMode && req.include_diff) {
+          return {
+            id: req.id,
+            ok: true,
+            created: false,
+            sha256: crypto.createHash("sha256").update(text).digest("hex"),
+            size: text.length,
+            mtime_ms: 2,
+            diff: { added: 1, removed: 1, start_line: 1, end_line: 1 },
+          };
+        }
+        return { id: req.id, ok: true, size: text.length, mtime_ms: 2 };
+      }
+      return { id: req.id, ok: false, error: "unexpected" };
+    },
+  };
+
+  let mcpPort = 0;
+  const nodeMcp = new NodeMcpServer({ portProvider: () => mcpPort, sf: fakeSf });
+  const app = new Hono();
+  app.all("/internal/node-mcp", (c) => nodeMcp.handleRequest(c));
+  const srv = http.createServer(getRequestListener(app.fetch));
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  mcpPort = srv.address().port;
+
+  try {
+    const callTool = async (bearer, name, args) => {
+      const res = await fetch(`http://127.0.0.1:${mcpPort}/internal/node-mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      });
+      assert.equal(res.status, 200);
+      const r = (await res.json()).result;
+      return { isError: Boolean(r.isError), data: r.isError ? r.content[0].text : JSON.parse(r.content[0].text) };
+    };
+
+    const tokModern = nodeMcp.registerTurnToken({
+      sessionId: "s-opt",
+      turnId: "t1",
+      nodeId: "node-modern",
+      nodeName: "Modern",
+      permissionMode: "acceptEdits",
+    });
+
+    // 1. Modern write uses 1 RPC (no pre-read)
+    opsCalled.length = 0;
+    const wModern = await callTool(tokModern.bearerToken, "node_write", { path: "a.txt", content: "v2\n" });
+    assert.equal(wModern.isError, false);
+    assert.deepEqual(opsCalled, ["write"]);
+    assert.equal(wModern.data.created, false);
+    assert.equal(wModern.data.diff.added, 1);
+
+    // 2. Modern edit uses 1 RPC ("edit")
+    opsCalled.length = 0;
+    const eModern = await callTool(tokModern.bearerToken, "node_edit", {
+      path: "a.txt",
+      oldString: "v2",
+      newString: "single-rpc",
+    });
+    assert.equal(eModern.isError, false);
+    assert.deepEqual(opsCalled, ["edit"]);
+    assert.equal(eModern.data.replacements, 1);
+
+    // 3. Legacy fallback caches unsupported nodeId after first "unknown fs op: edit"
+    legacyMode = true;
+    stored = "alpha\nbeta\n";
+    const tokLegacy = nodeMcp.registerTurnToken({
+      sessionId: "s-leg",
+      turnId: "t2",
+      nodeId: "node-legacy",
+      nodeName: "Legacy",
+      permissionMode: "acceptEdits",
+    });
+
+    opsCalled.length = 0;
+    const eLegacy1 = await callTool(tokLegacy.bearerToken, "node_edit", {
+      path: "a.txt",
+      oldString: "alpha",
+      newString: "ALPHA",
+    });
+    assert.equal(eLegacy1.isError, false);
+    assert.deepEqual(opsCalled, ["edit", "read", "write"]);
+
+    opsCalled.length = 0;
+    const eLegacy2 = await callTool(tokLegacy.bearerToken, "node_edit", {
+      path: "a.txt",
+      oldString: "beta",
+      newString: "BETA",
+    });
+    assert.equal(eLegacy2.isError, false);
+    assert.deepEqual(opsCalled, ["read", "write"]);
+
+    opsCalled.length = 0;
+    const wLegacy = await callTool(tokLegacy.bearerToken, "node_write", {
+      path: "b.txt",
+      content: "line1\nline2\n",
+    });
+    assert.equal(wLegacy.isError, false);
+    assert.deepEqual(opsCalled, ["write"]);
+    assert.equal(wLegacy.data.diff.added, 2);
+  } finally {
+    nodeMcp.disposeAll();
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test("SfClient.openExecStream drains buffered exit frame and surfaces wsCode on unexpected close", async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let mode = "exit-and-close";
+
+  wss.on("connection", (ws) => {
+    ws.on("message", () => {
+      if (mode === "exit-and-close") {
+        const combined = Buffer.concat([
+          encodeBinaryFrame(0x03, Buffer.from("out-ok\n", "utf8")),
+          encodeBinaryFrame(0x05, Buffer.from(JSON.stringify({ code: 0 }), "utf8")),
+        ]);
+        ws.send(combined);
+        ws.close(1000, "done");
+      } else if (mode === "drop-no-exit") {
+        ws.send(encodeBinaryFrame(0x03, Buffer.from("partial\n", "utf8")));
+        ws.close(1011, "upstream drop");
+      }
+    });
+  });
+
+  server.on("upgrade", (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const sf = new SfClient({ url: `http://127.0.0.1:${port}`, token: "tok" });
+
+  try {
+    // 1. Clean exit frame resolves exitCode=0 with stdout
+    const res1 = await new Promise((resolve) => {
+      let stdout = "";
+      void sf.openExecStream("n1", {
+        command: "echo ok",
+        onStdout: (c) => { stdout += c.toString("utf8"); },
+        onExit: (code, error) => resolve({ code, error, stdout }),
+      });
+    });
+    assert.equal(res1.code, 0);
+    assert.equal(res1.error, undefined);
+    assert.equal(res1.stdout, "out-ok\n");
+
+    // 2. Unexpected close surfaces wsCode & reason
+    mode = "drop-no-exit";
+    const res2 = await new Promise((resolve) => {
+      void sf.openExecStream("n1", {
+        command: "echo partial",
+        onExit: (code, error) => resolve({ code, error }),
+      });
+    });
+    assert.equal(res2.code, 1);
+    assert.match(res2.error, /Remote exec stream disconnected unexpectedly \(wsCode=1011, reason=upstream drop\)/);
+  } finally {
+    sf.dispose();
+    wss.close();
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(() => resolve()));
   }
 });

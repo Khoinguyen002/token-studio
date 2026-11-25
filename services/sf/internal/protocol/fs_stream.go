@@ -14,18 +14,46 @@ const (
 	MaxFSFileBytes  = 4 * 1024 * 1024 // 4 MiB raw file read/write limit
 )
 
+type FSEditOp struct {
+	OldString  string `json:"old_string"`
+	NewString  string `json:"new_string"`
+	ReplaceAll bool   `json:"replace_all,omitempty"`
+	StartLine  int    `json:"start_line,omitempty"`
+	EndLine    int    `json:"end_line,omitempty"`
+}
+
+type FSLineDiffHunk struct {
+	StartLine int `json:"start_line"`
+	EndLine   int `json:"end_line"`
+	Added     int `json:"added"`
+	Removed   int `json:"removed"`
+}
+
+type FSLineDiffSummary struct {
+	Added     int              `json:"added"`
+	Removed   int              `json:"removed"`
+	StartLine int              `json:"start_line"`
+	EndLine   int              `json:"end_line"`
+	Hunks     []FSLineDiffHunk `json:"hunks,omitempty"`
+}
+
 type FSRequest struct {
-	ID            string `json:"id"`
-	Op            string `json:"op"` // list|tree|glob|grep|read|write|mkdir|delete
-	Path          string `json:"path,omitempty"`
-	Pattern       string `json:"pattern,omitempty"`
-	Glob          string `json:"glob,omitempty"`
-	CaseSensitive bool   `json:"case_sensitive,omitempty"`
-	Regex         bool   `json:"regex,omitempty"`
-	MaxDepth      int    `json:"max_depth,omitempty"`
-	MaxResults    int    `json:"max_results,omitempty"`
-	ContentB64    string `json:"content_b64,omitempty"`
-	AllowBinary   bool   `json:"allow_binary,omitempty"`
+	ID            string     `json:"id"`
+	Op            string     `json:"op"` // list|tree|glob|grep|read|write|edit|mkdir|delete
+	Path          string     `json:"path,omitempty"`
+	Pattern       string     `json:"pattern,omitempty"`
+	Glob          string     `json:"glob,omitempty"`
+	CaseSensitive bool       `json:"case_sensitive,omitempty"`
+	Regex         bool       `json:"regex,omitempty"`
+	MaxDepth      int        `json:"max_depth,omitempty"`
+	MaxResults    int        `json:"max_results,omitempty"`
+	ContentB64    string     `json:"content_b64,omitempty"`
+	AllowBinary   bool       `json:"allow_binary,omitempty"`
+	StartLine     int        `json:"start_line,omitempty"`
+	EndLine       int        `json:"end_line,omitempty"`
+	Edits         []FSEditOp `json:"edits,omitempty"`
+	ExpectedHash  string     `json:"expected_hash,omitempty"`
+	IncludeDiff   bool       `json:"include_diff,omitempty"`
 }
 
 type FSEntry struct {
@@ -43,16 +71,24 @@ type FSGrepMatch struct {
 }
 
 type FSResponse struct {
-	ID         string        `json:"id"`
-	OK         bool          `json:"ok"`
-	Error      string        `json:"error,omitempty"`
-	Entries    []FSEntry     `json:"entries,omitempty"`
-	Matches    []string      `json:"matches,omitempty"`
-	Grep       []FSGrepMatch `json:"grep,omitempty"`
-	Truncated  bool          `json:"truncated,omitempty"`
-	ContentB64 string        `json:"content_b64,omitempty"`
-	Size       int64         `json:"size,omitempty"`
-	MtimeMs    int64         `json:"mtime_ms,omitempty"`
+	ID           string             `json:"id"`
+	OK           bool               `json:"ok"`
+	Error        string             `json:"error,omitempty"`
+	Entries      []FSEntry          `json:"entries,omitempty"`
+	Matches      []string           `json:"matches,omitempty"`
+	Grep         []FSGrepMatch      `json:"grep,omitempty"`
+	Truncated    bool               `json:"truncated,omitempty"`
+	ContentB64   string             `json:"content_b64,omitempty"`
+	Size         int64              `json:"size,omitempty"`
+	MtimeMs      int64              `json:"mtime_ms,omitempty"`
+	SHA256       string             `json:"sha256,omitempty"`
+	TotalLines   int                `json:"total_lines,omitempty"`
+	StartLine    int                `json:"start_line,omitempty"`
+	EndLine      int                `json:"end_line,omitempty"`
+	Sliced       bool               `json:"sliced,omitempty"`
+	Replacements int                `json:"replacements,omitempty"`
+	Created      bool               `json:"created,omitempty"`
+	Diff         *FSLineDiffSummary `json:"diff,omitempty"`
 }
 
 // WriteFSFrame writes a single framed FS RPC message:

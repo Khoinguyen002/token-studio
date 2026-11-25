@@ -519,59 +519,78 @@ func (c *Conn) writeFrameLocked(opcode byte, payload []byte) error {
 		maskBit = 0x80
 	}
 
-	var header []byte
+	var hdrLen int
 	if n < 126 {
-		header = []byte{0x80 | opcode, maskBit | byte(n)}
+		hdrLen = 2
 	} else if n <= 65535 {
-		header = make([]byte, 4)
-		header[0] = 0x80 | opcode
-		header[1] = maskBit | 126
-		binary.BigEndian.PutUint16(header[2:], uint16(n))
+		hdrLen = 4
 	} else {
-		header = make([]byte, 10)
-		header[0] = 0x80 | opcode
-		header[1] = maskBit | 127
-		binary.BigEndian.PutUint64(header[2:], uint64(n))
+		hdrLen = 10
+	}
+	if c.isClient {
+		hdrLen += 4
+	}
+
+	frame := make([]byte, hdrLen+n)
+	frame[0] = 0x80 | opcode
+	var pos int
+	if n < 126 {
+		frame[1] = maskBit | byte(n)
+		pos = 2
+	} else if n <= 65535 {
+		frame[1] = maskBit | 126
+		binary.BigEndian.PutUint16(frame[2:4], uint16(n))
+		pos = 4
+	} else {
+		frame[1] = maskBit | 127
+		binary.BigEndian.PutUint64(frame[2:10], uint64(n))
+		pos = 10
 	}
 
 	if c.isClient {
 		var maskKey [4]byte
 		_, _ = rand.Read(maskKey[:])
-		header = append(header, maskKey[:]...)
-		masked := make([]byte, n)
+		copy(frame[pos:pos+4], maskKey[:])
+		pos += 4
 		for i := range payload {
-			masked[i] = payload[i] ^ maskKey[i%4]
+			frame[pos+i] = payload[i] ^ maskKey[i%4]
 		}
-		if _, err := c.raw.Write(header); err != nil {
-			return err
-		}
-		if n > 0 {
-			if _, err := c.raw.Write(masked); err != nil {
-				return err
-			}
-		}
-		return nil
+	} else if n > 0 {
+		copy(frame[pos:], payload)
 	}
 
-	if _, err := c.raw.Write(header); err != nil {
-		return err
-	}
-	if n > 0 {
-		if _, err := c.raw.Write(payload); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := c.raw.Write(frame)
+	return err
 }
 
-// CloseWrite sends the RFC 6455 close control frame and half-closes the underlying transport
-// when supported so buffered peer frames can finish draining without triggering a TCP RST.
-func (c *Conn) CloseWrite() error {
+func encodeClosePayload(code uint16, reason string) []byte {
+	if code == 0 {
+		return nil
+	}
+	rb := []byte(reason)
+	if len(rb) > 123 {
+		limit := 123
+		for limit > 0 && (rb[limit]&0xC0) == 0x80 {
+			limit--
+		}
+		rb = rb[:limit]
+	}
+	payload := make([]byte, 2+len(rb))
+	binary.BigEndian.PutUint16(payload[:2], code)
+	if len(rb) > 0 {
+		copy(payload[2:], rb)
+	}
+	return payload
+}
+
+// CloseWriteWithCode sends an RFC 6455 close control frame with status code/reason
+// and half-closes the underlying transport when supported.
+func (c *Conn) CloseWriteWithCode(code uint16, reason string) error {
 	c.writeM.Lock()
 	if !c.closed {
 		c.closed = true
 		_ = c.raw.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-		_ = c.writeFrameLocked(0x8, nil)
+		_ = c.writeFrameLocked(0x8, encodeClosePayload(code, reason))
 		_ = c.raw.SetWriteDeadline(c.writeDeadline)
 	}
 	c.writeM.Unlock()
@@ -579,6 +598,25 @@ func (c *Conn) CloseWrite() error {
 		return cw.CloseWrite()
 	}
 	return nil
+}
+
+// CloseWrite sends a clean RFC 6455 normal closure (1000) frame and half-closes the underlying transport
+// when supported so buffered peer frames can finish draining without triggering a TCP RST.
+func (c *Conn) CloseWrite() error {
+	return c.CloseWriteWithCode(1000, "")
+}
+
+// CloseWithCode sends an RFC 6455 close control frame with status code/reason and closes the underlying connection.
+func (c *Conn) CloseWithCode(code uint16, reason string) error {
+	c.writeM.Lock()
+	if !c.closed {
+		c.closed = true
+		_ = c.raw.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		_ = c.writeFrameLocked(0x8, encodeClosePayload(code, reason))
+		_ = c.raw.SetWriteDeadline(c.writeDeadline)
+	}
+	c.writeM.Unlock()
+	return c.raw.Close()
 }
 
 func (c *Conn) Close() error {

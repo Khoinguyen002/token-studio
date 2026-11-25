@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -390,5 +391,66 @@ func TestConnCloseWriteAllowsDrain(t *testing.T) {
 	}
 	if err := <-srvDone; !errors.Is(err, io.EOF) {
 		t.Fatalf("expected server ReadMessage to finish with io.EOF, got %v", err)
+	}
+}
+
+func TestCloseWriteWithCodeAndCoalescedWrite(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := UpgradeServer(w, r)
+		if err != nil {
+			t.Errorf("UpgradeServer: %v", err)
+			return
+		}
+		defer conn.Close()
+
+		mode := r.URL.Query().Get("mode")
+		if mode == "close-with-code" {
+			_ = conn.WriteBinary([]byte("msg"))
+			_ = conn.CloseWithCode(1008, "policy violation")
+			return
+		}
+		_ = conn.WriteBinary([]byte("coalesced-payload"))
+		_ = conn.CloseWriteWithCode(1011, "upstream stream error")
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _, _ = conn.ReadMessage()
+	}))
+	defer srv.Close()
+
+	// 1. CloseWriteWithCode preserves status code and reason on wire
+	c1, err := DialClient(context.Background(), srv.URL, "/?mode=half", "tok", nil)
+	if err != nil {
+		t.Fatalf("DialClient c1: %v", err)
+	}
+	defer c1.Close()
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	op, msg, err := c1.ReadMessage()
+	if err != nil || op != 0x2 || string(msg) != "coalesced-payload" {
+		t.Fatalf("expected coalesced-payload, got op=%d msg=%q err=%v", op, msg, err)
+	}
+	opClose, closePayload, errClose := c1.ReadMessage()
+	if !errors.Is(errClose, io.EOF) || opClose != 0x8 {
+		t.Fatalf("expected EOF close frame, got op=%d err=%v", opClose, errClose)
+	}
+	if len(closePayload) < 2 || binary.BigEndian.Uint16(closePayload[:2]) != 1011 || string(closePayload[2:]) != "upstream stream error" {
+		t.Fatalf("unexpected close payload: %x (%q)", closePayload, string(closePayload))
+	}
+
+	// 2. CloseWithCode sends code 1008 + reason
+	c2, err := DialClient(context.Background(), srv.URL, "/?mode=close-with-code", "tok", nil)
+	if err != nil {
+		t.Fatalf("DialClient c2: %v", err)
+	}
+	defer c2.Close()
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	op2, msg2, err2 := c2.ReadMessage()
+	if err2 != nil || op2 != 0x2 || string(msg2) != "msg" {
+		t.Fatalf("expected msg, got op=%d msg=%q err=%v", op2, msg2, err2)
+	}
+	_, closePayload2, errClose2 := c2.ReadMessage()
+	if !errors.Is(errClose2, io.EOF) {
+		t.Fatalf("expected EOF close frame on c2, got %v", errClose2)
+	}
+	if len(closePayload2) < 2 || binary.BigEndian.Uint16(closePayload2[:2]) != 1008 || string(closePayload2[2:]) != "policy violation" {
+		t.Fatalf("unexpected close payload c2: %x (%q)", closePayload2, string(closePayload2))
 	}
 }

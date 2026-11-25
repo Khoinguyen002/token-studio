@@ -26,6 +26,9 @@ import {
 const FS_FRAME_REQUEST = 0x10;
 const FS_FRAME_RESPONSE = 0x11;
 const MAX_FS_FRAME_BYTES = 8 * 1024 * 1024;
+const FS_STREAM_KEEPALIVE_MS = 25_000;
+const FS_STREAM_IDLE_MS = 60_000;
+const READ_ONLY_FS_OPS = new Set<SfFsRequest["op"]>(["list", "tree", "glob", "grep", "read"]);
 
 const EXEC_FRAME_START = 0x00;
 const EXEC_FRAME_STDIN = 0x01;
@@ -64,9 +67,32 @@ export interface SfClientConfig {
   cfClientSecret?: string;
 }
 
+export interface SfFsEditOp {
+  old_string: string;
+  new_string: string;
+  replace_all?: boolean;
+  start_line?: number;
+  end_line?: number;
+}
+
+export interface SfFsLineDiffHunk {
+  start_line: number;
+  end_line: number;
+  added: number;
+  removed: number;
+}
+
+export interface SfFsLineDiffSummary {
+  added: number;
+  removed: number;
+  start_line: number;
+  end_line: number;
+  hunks?: SfFsLineDiffHunk[];
+}
+
 export interface SfFsRequest {
   id: string;
-  op: "list" | "tree" | "glob" | "grep" | "read" | "write" | "mkdir" | "delete";
+  op: "list" | "tree" | "glob" | "grep" | "read" | "write" | "edit" | "mkdir" | "delete";
   path?: string;
   pattern?: string;
   glob?: string;
@@ -76,6 +102,11 @@ export interface SfFsRequest {
   max_results?: number;
   content_b64?: string;
   allow_binary?: boolean;
+  start_line?: number;
+  end_line?: number;
+  edits?: SfFsEditOp[];
+  expected_hash?: string;
+  include_diff?: boolean;
 }
 
 export interface SfFsEntry {
@@ -103,6 +134,14 @@ export interface SfFsResponse {
   content_b64?: string;
   size?: number;
   mtime_ms?: number;
+  sha256?: string;
+  total_lines?: number;
+  start_line?: number;
+  end_line?: number;
+  sliced?: boolean;
+  replacements?: number;
+  created?: boolean;
+  diff?: SfFsLineDiffSummary;
 }
 
 interface RawNodeWol {
@@ -340,12 +379,346 @@ function escapeDoubleQuotedPowerShell(val: string): string {
   return val.replace(/([`"$])/g, "`$1");
 }
 
+type FsAttemptResult =
+  | { ok: true; response: SfFsResponse }
+  | { ok: false; error: Error; bytesSent: boolean };
+
+interface OpenFsWaiter {
+  resolve: () => void;
+  reject: (err: Error) => void;
+  cleanup: () => void;
+}
+
+interface PendingFsWaiter {
+  resolve: (res: FsAttemptResult) => void;
+  rejectTransport: (err: Error) => void;
+  cleanup: () => void;
+}
+
+class FsChannel {
+  private readonly ws: WebSocket;
+  private readonly fb = new FrameBuffer();
+  private state: "connecting" | "open" | "closed" = "connecting";
+  private readonly openWaiters = new Set<OpenFsWaiter>();
+  private readonly pending = new Map<string, PendingFsWaiter>();
+  private pingTimer: NodeJS.Timeout | null = null;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private connectTimer: NodeJS.Timeout | null = null;
+  private closeErr: Error | null = null;
+
+  constructor(
+    _nodeId: string,
+    url: string,
+    headers: Record<string, string>,
+    private readonly onEvict: (ch: FsChannel) => void,
+  ) {
+    // Never pass a subprotocol: ssh-fleet's RFC 6455 handshake does not echo Sec-WebSocket-Protocol.
+    this.ws = new WebSocket(url, { headers });
+
+    this.connectTimer = setTimeout(() => {
+      this.failAll(new NodeTimeoutError("fs", WS_CONNECT_TIMEOUT_MS));
+    }, WS_CONNECT_TIMEOUT_MS);
+    this.connectTimer.unref?.();
+
+    this.ws.on("unexpected-response", (_reqMsg, resMsg) => {
+      void readUnexpectedResponse(resMsg, "fs", WS_CONNECT_TIMEOUT_MS).then((err) => {
+        this.failAll(err);
+      });
+    });
+
+    this.ws.on("open", () => {
+      if (this.state !== "connecting") return;
+      this.state = "open";
+      if (this.connectTimer) {
+        clearTimeout(this.connectTimer);
+        this.connectTimer = null;
+      }
+      this.pingTimer = setInterval(() => {
+        if (this.state === "open" && this.ws.readyState === WebSocket.OPEN) {
+          try {
+            this.ws.ping();
+          } catch {
+            // ignore
+          }
+        }
+      }, FS_STREAM_KEEPALIVE_MS);
+      this.pingTimer.unref?.();
+
+      const waiters = [...this.openWaiters];
+      this.openWaiters.clear();
+      for (const w of waiters) {
+        w.resolve();
+      }
+      this.armIdleIfEmpty();
+    });
+
+    this.ws.on("message", (rawData) => {
+      if (this.state === "closed") return;
+      try {
+        this.fb.push(toBuffer(rawData));
+        for (const frame of this.fb.drain(MAX_FS_FRAME_BYTES)) {
+          if (frame.type !== FS_FRAME_RESPONSE) continue;
+          const parsed = JSON.parse(frame.payload.toString("utf8")) as SfFsResponse;
+          if (parsed.id) {
+            const waiter = this.pending.get(parsed.id);
+            if (waiter) {
+              waiter.resolve({ ok: true, response: parsed });
+            }
+          } else if (this.pending.size === 1) {
+            const first = this.pending.values().next().value as PendingFsWaiter | undefined;
+            if (first) {
+              first.resolve({ ok: true, response: parsed });
+            }
+          }
+        }
+      } catch (err) {
+        this.failAll(err instanceof Error ? err : new SfHubError(String(err), 502));
+      }
+    });
+
+    this.ws.on("error", (err) => {
+      this.failAll(
+        new SfHubError(
+          `FS tunnel error: ${err instanceof Error ? err.message : String(err)}`,
+          502,
+        ),
+      );
+    });
+
+    this.ws.on("close", (code) => {
+      this.failAll(
+        new SfHubError(`FS stream closed before receiving response (wsCode=${code})`, 502),
+      );
+    });
+  }
+
+  isUsable(): boolean {
+    if (this.state === "closed") return false;
+    if (this.state === "open" && this.ws.readyState !== WebSocket.OPEN) return false;
+    return true;
+  }
+
+  dispose(): void {
+    this.failAll(new SfHubError("SfClient disposed", 503));
+  }
+
+  private clearTimers(): void {
+    if (this.connectTimer) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private armIdleIfEmpty(): void {
+    if (this.state !== "open" || this.pending.size > 0 || this.openWaiters.size > 0) return;
+    if (this.idleTimer) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.state !== "open" || this.pending.size > 0 || this.openWaiters.size > 0) return;
+      this.state = "closed";
+      this.closeErr = new SfHubError("FS stream closed after idle timeout", 502);
+      this.clearTimers();
+      this.onEvict(this);
+      try {
+        this.ws.close();
+      } catch {
+        try {
+          this.ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }, FS_STREAM_IDLE_MS);
+    this.idleTimer.unref?.();
+  }
+
+  private failAll(err: Error): void {
+    if (this.state === "closed") return;
+    this.state = "closed";
+    this.closeErr = err;
+    this.clearTimers();
+    this.onEvict(this);
+    try {
+      this.ws.terminate();
+    } catch {
+      // ignore
+    }
+    const openList = [...this.openWaiters];
+    this.openWaiters.clear();
+    for (const w of openList) {
+      w.reject(err);
+    }
+    const pendingList = [...this.pending.values()];
+    this.pending.clear();
+    for (const w of pendingList) {
+      w.rejectTransport(err);
+    }
+  }
+
+  private waitForOpen(deadlineMs: number, op: SfFsRequest["op"], signal?: AbortSignal): Promise<void> {
+    if (this.state === "open") return Promise.resolve();
+    if (this.state === "closed") {
+      return Promise.reject(
+        this.closeErr ?? new SfHubError(`FS stream closed before sending "${op}"`, 502),
+      );
+    }
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) {
+      return Promise.reject(new NodeTimeoutError(op, 0));
+    }
+    if (signal?.aborted) {
+      return Promise.reject(new NodeAbortedError(op));
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const waiter: OpenFsWaiter = {
+        resolve: () => {
+          if (settled) return;
+          settled = true;
+          waiter.cleanup();
+          resolve();
+        },
+        reject: (err: Error) => {
+          if (settled) return;
+          settled = true;
+          waiter.cleanup();
+          reject(err);
+        },
+        cleanup: () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          this.openWaiters.delete(waiter);
+        },
+      };
+      const onAbort = () => waiter.reject(new NodeAbortedError(op));
+      const timer = setTimeout(() => {
+        waiter.reject(new NodeTimeoutError(op, remaining));
+      }, remaining);
+      timer.unref?.();
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      this.openWaiters.add(waiter);
+    });
+  }
+
+  async request(
+    op: SfFsRequest["op"],
+    reqId: string,
+    frameBuf: Buffer,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<FsAttemptResult> {
+    const deadlineMs = Date.now() + timeoutMs;
+    this.clearIdleTimer();
+
+    if (this.state === "connecting") {
+      try {
+        await this.waitForOpen(deadlineMs, op, signal);
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err : new SfHubError(String(err), 502),
+          bytesSent: false,
+        };
+      }
+    }
+
+    if (this.state !== "open" || this.ws.readyState !== WebSocket.OPEN) {
+      return {
+        ok: false,
+        error: this.closeErr ?? new SfHubError(`FS stream closed before sending "${op}"`, 502),
+        bytesSent: false,
+      };
+    }
+    if (signal?.aborted) {
+      return { ok: false, error: new NodeAbortedError(op), bytesSent: false };
+    }
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) {
+      this.armIdleIfEmpty();
+      return { ok: false, error: new NodeTimeoutError(op, timeoutMs), bytesSent: false };
+    }
+
+    return new Promise<FsAttemptResult>((resolve) => {
+      let settled = false;
+      let bytesSent = false;
+
+      const finish = (res: FsAttemptResult) => {
+        if (settled) return;
+        settled = true;
+        waiter.cleanup();
+        this.pending.delete(reqId);
+        this.armIdleIfEmpty();
+        resolve(res);
+      };
+
+      const onAbort = () => {
+        finish({ ok: false, error: new NodeAbortedError(op), bytesSent });
+      };
+
+      const timer = setTimeout(() => {
+        finish({ ok: false, error: new NodeTimeoutError(op, timeoutMs), bytesSent });
+      }, remaining);
+      timer.unref?.();
+
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      const waiter: PendingFsWaiter = {
+        resolve: (res) => finish(res),
+        rejectTransport: (err) => finish({ ok: false, error: err, bytesSent }),
+        cleanup: () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+        },
+      };
+
+      this.clearIdleTimer();
+      this.pending.set(reqId, waiter);
+
+      try {
+        sendBinaryChunks(this.ws, frameBuf);
+        bytesSent = true;
+      } catch (err) {
+        const wrapped =
+          err instanceof SfHubError
+            ? err
+            : new SfHubError(err instanceof Error ? err.message : String(err), 502);
+        this.pending.delete(reqId);
+        waiter.cleanup();
+        settled = true;
+        this.failAll(wrapped);
+        resolve({ ok: false, error: wrapped, bytesSent: false });
+      }
+    });
+  }
+}
+
 export class SfClient {
   readonly url: string;
   private readonly token: string;
   readonly publicUrl: string;
   private readonly cfClientId: string;
   private readonly cfClientSecret: string;
+  private readonly fsPool = new Map<string, FsChannel>();
 
   constructor(cfg: SfClientConfig) {
     this.url = (cfg.url || "http://127.0.0.1:8090").trim().replace(/\/+$/, "");
@@ -353,6 +726,13 @@ export class SfClient {
     this.publicUrl = (cfg.publicUrl || "").trim().replace(/\/+$/, "");
     this.cfClientId = (cfg.cfClientId || "").trim();
     this.cfClientSecret = (cfg.cfClientSecret || "").trim();
+  }
+
+  dispose(): void {
+    for (const ch of this.fsPool.values()) {
+      ch.dispose();
+    }
+    this.fsPool.clear();
   }
 
   isConfigured(): boolean {
@@ -772,6 +1152,24 @@ export class SfClient {
     );
   }
 
+  private getOrCreateFsChannel(nodeId: string): { channel: FsChannel; reused: boolean } {
+    const existing = this.fsPool.get(nodeId);
+    if (existing && existing.isUsable()) {
+      return { channel: existing, reused: true };
+    }
+    if (existing) {
+      this.fsPool.delete(nodeId);
+    }
+    const url = this.wsUrl("/tunnel/client-fs", { node_id: nodeId });
+    const ch = new FsChannel(nodeId, url, this.authHeaders(), (evicted) => {
+      if (this.fsPool.get(nodeId) === evicted) {
+        this.fsPool.delete(nodeId);
+      }
+    });
+    this.fsPool.set(nodeId, ch);
+    return { channel: ch, reused: false };
+  }
+
   async fsRequest(
     nodeId: string,
     req: Omit<SfFsRequest, "id">,
@@ -789,100 +1187,40 @@ export class SfClient {
       throw new NodeAbortedError(req.op);
     }
 
-    const reqId = crypto.randomUUID();
-    const payload = Buffer.from(JSON.stringify({ id: reqId, ...req }), "utf8");
-    const frameBuf = encodeFrame(FS_FRAME_REQUEST, payload);
-    const url = this.wsUrl("/tunnel/client-fs", { node_id: nodeId });
+    const runOnce = (channel: FsChannel) => {
+      const reqId = crypto.randomUUID();
+      const payload = Buffer.from(JSON.stringify({ id: reqId, ...req }), "utf8");
+      const frameBuf = encodeFrame(FS_FRAME_REQUEST, payload);
+      return channel.request(req.op, reqId, frameBuf, timeoutMs, signal);
+    };
 
-    return new Promise<SfFsResponse>((resolve, reject) => {
-      // Never pass a subprotocol: ssh-fleet's RFC 6455 handshake does not echo Sec-WebSocket-Protocol.
-      const ws = new WebSocket(url, { headers: this.authHeaders() });
-      const fb = new FrameBuffer();
-      let settled = false;
+    const { channel, reused } = this.getOrCreateFsChannel(nodeId);
+    const attempt = await runOnce(channel);
+    if (attempt.ok) {
+      return attempt.response;
+    }
+    const err = attempt.error;
+    const isTransport502 = err instanceof SfHubError && err.status === 502;
+    const canRetry =
+      reused &&
+      isTransport502 &&
+      !signal?.aborted &&
+      (!attempt.bytesSent || READ_ONLY_FS_OPS.has(req.op));
+    if (!canRetry) {
+      throw err;
+    }
 
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-      };
+    if (this.fsPool.get(nodeId) === channel) {
+      this.fsPool.delete(nodeId);
+    }
+    channel.dispose();
 
-      const finishResolve = (res: SfFsResponse) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        try {
-          ws.close();
-        } catch {
-          ws.terminate();
-        }
-        resolve(res);
-      };
-
-      const finishReject = (err: Error) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        try {
-          ws.terminate();
-        } catch {
-          // ignore
-        }
-        reject(err);
-      };
-
-      const onAbort = () => finishReject(new NodeAbortedError(req.op));
-
-      const timer = setTimeout(() => {
-        finishReject(new NodeTimeoutError(req.op, timeoutMs));
-      }, timeoutMs);
-      timer.unref?.();
-
-      if (signal) {
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
-
-      ws.on("unexpected-response", (_reqMsg, resMsg) => {
-        void readUnexpectedResponse(resMsg, req.op, timeoutMs).then(finishReject);
-      });
-
-      ws.on("open", () => {
-        if (settled) return;
-        try {
-          sendBinaryChunks(ws, frameBuf);
-        } catch (err) {
-          finishReject(err instanceof Error ? err : new SfHubError(String(err), 502));
-        }
-      });
-
-      ws.on("message", (rawData) => {
-        if (settled) return;
-        try {
-          fb.push(toBuffer(rawData));
-          for (const frame of fb.drain(MAX_FS_FRAME_BYTES)) {
-            if (frame.type !== FS_FRAME_RESPONSE) continue;
-            const parsed = JSON.parse(frame.payload.toString("utf8")) as SfFsResponse;
-            if (!parsed.id || parsed.id === reqId) {
-              finishResolve(parsed);
-              return;
-            }
-          }
-        } catch (err) {
-          finishReject(err instanceof Error ? err : new SfHubError(String(err), 502));
-        }
-      });
-
-      ws.on("error", (err) => {
-        finishReject(
-          new SfHubError(
-            `FS tunnel error on ${req.op}: ${err instanceof Error ? err.message : String(err)}`,
-            502,
-          ),
-        );
-      });
-
-      ws.on("close", () => {
-        finishReject(new SfHubError(`FS stream closed before receiving "${req.op}" response`, 502));
-      });
-    });
+    const { channel: freshChannel } = this.getOrCreateFsChannel(nodeId);
+    const retry = await runOnce(freshChannel);
+    if (retry.ok) {
+      return retry.response;
+    }
+    throw retry.error;
   }
 
   async exec(
@@ -1286,11 +1624,37 @@ export class SfClient {
         }
       });
 
-      ws.on("close", () => {
+      ws.on("close", (code, reason) => {
         if (!opened) {
-          rejectBeforeOpen(new SfHubError("Exec stream closed before opening", 502));
-        } else if (!finished) {
-          finishExit(1, "Remote exec stream disconnected unexpectedly");
+          rejectBeforeOpen(new SfHubError(`Exec stream closed before opening (wsCode=${code})`, 502));
+          return;
+        }
+        if (!finished) {
+          try {
+            for (const frame of fb.drain(MAX_EXEC_FRAME_BYTES)) {
+              if (frame.type === EXEC_FRAME_STDOUT) {
+                if (frame.payload.length > 0) opts.onStdout?.(frame.payload);
+              } else if (frame.type === EXEC_FRAME_STDERR) {
+                if (frame.payload.length > 0) opts.onStderr?.(frame.payload);
+              } else if (frame.type === EXEC_FRAME_EXIT) {
+                const parsed = JSON.parse(frame.payload.toString("utf8")) as {
+                  code?: number;
+                  error?: string;
+                };
+                finishExit(typeof parsed.code === "number" ? parsed.code : -1, parsed.error);
+                return;
+              }
+            }
+          } catch {
+            // fall through to unexpected disconnect
+          }
+        }
+        if (!finished) {
+          const reasonStr = reason && reason.length > 0 ? reason.toString("utf8") : "";
+          const detail = [`wsCode=${code}`, reasonStr ? `reason=${reasonStr}` : ""]
+            .filter(Boolean)
+            .join(", ");
+          finishExit(1, `Remote exec stream disconnected unexpectedly (${detail})`);
         }
       });
     });

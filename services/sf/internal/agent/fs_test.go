@@ -2,9 +2,12 @@ package agent
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"ssh-fleet/internal/protocol"
@@ -275,6 +278,154 @@ func TestExecuteFSRequestMultiDriveAndSecurity(t *testing.T) {
 	}
 	if _, err := resolveExecDirWithConfig(cfg, "D:/../outside"); err == nil {
 		t.Fatalf("expected .. exec dir on drive to fail")
+	}
+}
+
+func TestExecuteFSRequestSlicedReadWriteDiffAndAtomicEdit(t *testing.T) {
+	root := t.TempDir()
+	sumHex := func(s string) string {
+		h := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(h[:])
+	}
+
+	// 1. Write with IncludeDiff on create vs overwrite
+	v1 := "line1\nline2\nline3\nline4\nline5\n"
+	wNew := executeFSRequest(root, protocol.FSRequest{
+		ID:          "w1",
+		Op:          "write",
+		Path:        "src/demo.txt",
+		ContentB64:  base64.StdEncoding.EncodeToString([]byte(v1)),
+		IncludeDiff: true,
+	})
+	if !wNew.OK || !wNew.Created || wNew.SHA256 != sumHex(v1) || wNew.Diff == nil || wNew.Diff.Added != 5 || wNew.Diff.Removed != 0 {
+		t.Fatalf("unexpected write-create diff: %+v", wNew)
+	}
+
+	// Empty file slice read edge case
+	wEmpty := executeFSRequest(root, protocol.FSRequest{
+		ID:          "we",
+		Op:          "write",
+		Path:        "src/empty.txt",
+		ContentB64:  "",
+		IncludeDiff: true,
+	})
+	if !wEmpty.OK || !wEmpty.Created || wEmpty.Diff == nil || wEmpty.Diff.Added != 0 {
+		t.Fatalf("unexpected empty write: %+v", wEmpty)
+	}
+	rdEmptySlice := executeFSRequest(root, protocol.FSRequest{
+		ID:        "re",
+		Op:        "read",
+		Path:      "src/empty.txt",
+		StartLine: 1,
+		EndLine:   5,
+	})
+	if !rdEmptySlice.OK || !rdEmptySlice.Sliced || rdEmptySlice.TotalLines != 0 || rdEmptySlice.StartLine != 1 || rdEmptySlice.EndLine != 0 || rdEmptySlice.ContentB64 != "" {
+		t.Fatalf("unexpected empty slice read: %+v", rdEmptySlice)
+	}
+
+	// 2. Sliced read returns sliced lines + full-file SHA256
+	rdSlice := executeFSRequest(root, protocol.FSRequest{
+		ID:        "rs",
+		Op:        "read",
+		Path:      "src/demo.txt",
+		StartLine: 2,
+		EndLine:   4,
+	})
+	if !rdSlice.OK || !rdSlice.Sliced || rdSlice.TotalLines != 6 || rdSlice.StartLine != 2 || rdSlice.EndLine != 4 || rdSlice.SHA256 != sumHex(v1) || rdSlice.Size != int64(len(v1)) {
+		t.Fatalf("unexpected sliced read metadata: %+v", rdSlice)
+	}
+	decSlice, err := base64.StdEncoding.DecodeString(rdSlice.ContentB64)
+	if err != nil || string(decSlice) != "line2\nline3\nline4" {
+		t.Fatalf("unexpected slice payload: %q err=%v", string(decSlice), err)
+	}
+	if badRange := executeFSRequest(root, protocol.FSRequest{Op: "read", Path: "src/demo.txt", StartLine: 4, EndLine: 2}); badRange.OK {
+		t.Fatalf("expected invalid line range error")
+	}
+
+	// Overwrite with IncludeDiff
+	v2 := "line1\nline2_mod\nline3\nline4\nline5\n"
+	wOver := executeFSRequest(root, protocol.FSRequest{
+		ID:          "w2",
+		Op:          "write",
+		Path:        "src/demo.txt",
+		ContentB64:  base64.StdEncoding.EncodeToString([]byte(v2)),
+		IncludeDiff: true,
+	})
+	if !wOver.OK || wOver.Created || wOver.Diff == nil || wOver.Diff.Added != 1 || wOver.Diff.Removed != 1 || wOver.Diff.StartLine != 2 {
+		t.Fatalf("unexpected overwrite diff: %+v", wOver)
+	}
+
+	// 3. Atomic edit: hash conflict, identical noop, not found hint, multi-edit with line scope & replace_all
+	if cErr := executeFSRequest(root, protocol.FSRequest{
+		Op:           "edit",
+		Path:         "src/demo.txt",
+		ExpectedHash: "deadbeef",
+		Edits:        []protocol.FSEditOp{{OldString: "line3", NewString: "line3_x"}},
+	}); cErr.OK || !strings.Contains(cErr.Error, "Conflict:") {
+		t.Fatalf("expected conflict error, got %+v", cErr)
+	}
+	if noopErr := executeFSRequest(root, protocol.FSRequest{
+		Op:    "edit",
+		Path:  "src/demo.txt",
+		Edits: []protocol.FSEditOp{{OldString: "line3", NewString: "line3"}},
+	}); noopErr.OK || !strings.Contains(noopErr.Error, "identical") {
+		t.Fatalf("expected identical error, got %+v", noopErr)
+	}
+	if hintErr := executeFSRequest(root, protocol.FSRequest{
+		Op:    "edit",
+		Path:  "src/demo.txt",
+		Edits: []protocol.FSEditOp{{OldString: "line2_modified", NewString: "x"}},
+	}); hintErr.OK || !strings.Contains(hintErr.Error, "oldString not found") {
+		t.Fatalf("expected not found error, got %+v", hintErr)
+	}
+
+	ed := executeFSRequest(root, protocol.FSRequest{
+		ID:           "ed1",
+		Op:           "edit",
+		Path:         "src/demo.txt",
+		ExpectedHash: wOver.SHA256,
+		Edits: []protocol.FSEditOp{
+			{OldString: "line2_mod", NewString: "line2_a\nline2_b"},
+			{OldString: "line", NewString: "row", ReplaceAll: true, StartLine: 5, EndLine: 6},
+		},
+	})
+	if !ed.OK || ed.Replacements != 3 || ed.Diff == nil || len(ed.Diff.Hunks) != 2 {
+		t.Fatalf("unexpected atomic edit result: %+v", ed)
+	}
+	afterBytes, _ := os.ReadFile(filepath.Join(root, "src/demo.txt"))
+	wantAfter := "line1\nline2_a\nline2_b\nline3\nrow4\nrow5\n"
+	if string(afterBytes) != wantAfter || ed.SHA256 != sumHex(wantAfter) {
+		t.Fatalf("edited content mismatch: got=%q want=%q resp=%+v", string(afterBytes), wantAfter, ed)
+	}
+
+	// 4. CRLF preservation on edit + traversal & binary rejection
+	_ = os.WriteFile(filepath.Join(root, "src/crlf.txt"), []byte("a=1\r\nb=2\r\n"), 0644)
+	edCRLF := executeFSRequest(root, protocol.FSRequest{
+		Op:    "edit",
+		Path:  "src/crlf.txt",
+		Edits: []protocol.FSEditOp{{OldString: "a=1\nb=2", NewString: "a=10\nb=20"}},
+	})
+	if !edCRLF.OK {
+		t.Fatalf("expected CRLF edit to succeed: %s", edCRLF.Error)
+	}
+	gotCRLF, _ := os.ReadFile(filepath.Join(root, "src/crlf.txt"))
+	if string(gotCRLF) != "a=10\r\nb=20\r\n" {
+		t.Fatalf("CRLF not preserved: %q", string(gotCRLF))
+	}
+	_ = os.WriteFile(filepath.Join(root, "src/bin.dat"), []byte{0x00, 0x01, 0x02}, 0644)
+	if binEdit := executeFSRequest(root, protocol.FSRequest{
+		Op:    "edit",
+		Path:  "src/bin.dat",
+		Edits: []protocol.FSEditOp{{OldString: "a", NewString: "b"}},
+	}); binEdit.OK {
+		t.Fatalf("expected binary edit to fail")
+	}
+	if travEdit := executeFSRequest(root, protocol.FSRequest{
+		Op:    "edit",
+		Path:  "../escape.txt",
+		Edits: []protocol.FSEditOp{{OldString: "a", NewString: "b"}},
+	}); travEdit.OK {
+		t.Fatalf("expected traversal edit to fail")
 	}
 }
 
