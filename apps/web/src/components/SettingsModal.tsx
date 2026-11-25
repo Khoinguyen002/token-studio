@@ -538,7 +538,15 @@ export function SettingsModal({
         <div
           role="tablist"
           aria-label="Settings sections"
-          className="flex items-center gap-0.5 sm:gap-1 p-1 rounded-full bg-agy-sidebar border border-white/[0.06] overflow-x-auto scrollbar-none shrink-0"
+          onWheel={(e) => {
+            // Desktop mouse: translate vertical wheel into horizontal scroll
+            // (the rail is a single row below sm).
+            const el = e.currentTarget;
+            if (el.scrollWidth <= el.clientWidth) return;
+            if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+            el.scrollLeft += e.deltaY;
+          }}
+          className="flex items-center gap-0.5 sm:gap-1 p-1 rounded-full bg-agy-sidebar border border-white/[0.06] flex-nowrap overflow-x-auto scrollbar-none sm:flex-wrap sm:overflow-visible"
         >
           {tabs.map((t) => {
             const Icon = t.icon;
@@ -551,7 +559,7 @@ export function SettingsModal({
                 size="auto"
                 aria-selected={active}
                 onClick={() => setActiveTab(t.id)}
-                className={`min-h-10 sm:min-h-0 px-2.5 py-2 sm:py-1.5 shrink-0 text-xs gap-1.5 ${
+                className={`min-h-10 sm:min-h-0 px-2.5 sm:px-2 py-2 sm:py-1.5 shrink-0 text-xs gap-1.5 ${
                   active
                     ? "bg-agy-elevated text-zinc-100 shadow-xs"
                     : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.03]"
