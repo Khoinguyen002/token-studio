@@ -980,7 +980,7 @@ export function StudioSidebar({
         onScroll={() => {
           if (openMenu) positionMenu();
         }}
-        className="flex-1 min-h-0 overflow-y-auto px-1.5 pb-2 md:pb-3 space-y-2.5 md:space-y-3.5 [&>section+section]:pt-2.5 md:[&>section+section]:pt-3.5 [&>section+section]:border-t [&>section+section]:border-white/[0.08]"
+        className="flex-1 min-h-0 overflow-y-auto px-1.5 pb-2 md:pb-3 space-y-2.5 md:space-y-3.5 [&>section+section]:pt-2.5 md:[&>section+section]:pt-3.5 [&>section+section]:border-t [&>section+section]:border-white/[0.08] scrollbar-none [&::-webkit-scrollbar]:hidden"
       >
         {initialLoading && sessions.length === 0 && projects.length === 0 ? (
           <div className="space-y-3 pt-1 animate-pulse" aria-label="Loading sessions">
