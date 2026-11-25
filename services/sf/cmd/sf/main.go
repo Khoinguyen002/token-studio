@@ -1647,7 +1647,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile="%s"
+EnvironmentFile=%s
 ExecStart="%s" hub --listen "%s" --data-dir "%s"%s
 Restart=always
 RestartSec=3
@@ -1672,7 +1672,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile="%s"
+EnvironmentFile=%s
 ExecStart="%s" hub --listen "%s" --data-dir "%s"%s
 Restart=always
 RestartSec=3
