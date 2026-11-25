@@ -3,7 +3,12 @@ import { api, getClientToken } from "./api";
 declare global {
   interface Window {
     /** Injected by the K Studio Android app (WebView bridge). */
-    TokenStudioAndroid?: { getFcmToken?: () => string; getDeviceLabel?: () => string };
+    TokenStudioAndroid?: {
+      getFcmToken?: () => string;
+      getDeviceLabel?: () => string;
+      onWebImageBridgeReady?: () => void;
+      requestClipboardImage?: () => boolean;
+    };
     __onFcmToken?: (token: string) => void;
   }
 }

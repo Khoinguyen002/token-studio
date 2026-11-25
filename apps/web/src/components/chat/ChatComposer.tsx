@@ -39,7 +39,11 @@ import {
 } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../../hooks/useStudioSessions";
-import { useClipboardImageSuggest, type ClipboardImageSuggestion } from "../../hooks/useClipboardImageSuggest";
+import {
+  SUGGEST_TTL_MS,
+  useClipboardImageSuggest,
+  type ClipboardImageSuggestion,
+} from "../../hooks/useClipboardImageSuggest";
 import { buildApiAssetUrl } from "../../lib/api";
 import { guardClickAfterDismiss } from "../../lib/click-guard";
 import { cn } from "../../lib/cn";
@@ -165,7 +169,8 @@ export const ChatComposer = memo(function ChatComposer({
     suggestion: clipboardSuggestion,
     accept: acceptClipboardSuggestion,
     dismiss: dismissClipboardSuggestion,
-  } = useClipboardImageSuggest(!isSubmitting && !isCompacting);
+    pasteFromClipboard,
+  } = useClipboardImageSuggest(!isSubmitting && !isCompacting, onAddFiles);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1086,6 +1091,30 @@ export const ChatComposer = memo(function ChatComposer({
                       align="start"
                       onClick={() => {
                         setOpenMenu(null);
+                        void pasteFromClipboard().then((res) => {
+                          if (res === "empty") onNotify("Clipboard hiện không có ảnh", "info");
+                          else if (res === "denied") {
+                            onNotify("Trình duyệt chưa cấp quyền đọc clipboard", "warning");
+                          } else if (res === "unsupported") {
+                            onNotify("Trình duyệt này không hỗ trợ đọc ảnh từ clipboard", "warning");
+                          }
+                        });
+                      }}
+                      className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                    >
+                      <ClipboardPaste className="w-4 h-4 shrink-0 text-amber-200/90" />
+                      <div className="flex-1 min-w-0 whitespace-normal">
+                        <div className="text-xs font-medium leading-tight">Dán ảnh từ clipboard</div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">Đính kèm ảnh vừa chụp/copy</div>
+                      </div>
+                    </Button>
+                    <Button
+                      variant="bare"
+                      size="auto"
+                      fullWidth
+                      align="start"
+                      onClick={() => {
+                        setOpenMenu(null);
                         fileInputRef.current?.click();
                       }}
                       className="px-2.5 py-2 text-left gap-2.5 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
@@ -1305,7 +1334,7 @@ export const ChatComposer = memo(function ChatComposer({
   );
 });
 
-/** Chip gợi ý dán ảnh vừa copy/chụp, tự đếm tuổi và biến mất sau 10s. */
+/** Chip gợi ý dán ảnh vừa copy/chụp, tự đếm ngược và biến mất sau 10s. */
 function ClipboardSuggestChip({
   suggestion,
   onAccept,
@@ -1320,7 +1349,10 @@ function ClipboardSuggestChip({
     const timer = window.setInterval(() => setNow(Date.now()), 500);
     return () => window.clearInterval(timer);
   }, []);
-  const ageSec = Math.max(0, Math.floor((now - suggestion.detectedAt) / 1000));
+  const remainSec = Math.max(
+    1,
+    Math.ceil((SUGGEST_TTL_MS - (now - suggestion.detectedAt)) / 1000),
+  );
 
   return (
     <div className="px-2.5 pt-2">
@@ -1334,7 +1366,7 @@ function ClipboardSuggestChip({
           <div className="flex items-center gap-1.5 text-[11px] font-medium text-amber-200">
             <ClipboardPaste className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">Ảnh vừa copy</span>
-            <span className="text-[10px] font-mono text-amber-200/60 shrink-0">{ageSec}s</span>
+            <span className="text-[10px] font-mono text-amber-200/60 shrink-0">còn {remainSec}s</span>
           </div>
           <div className="text-[10px] text-zinc-500 truncate">Dán vào tin nhắn?</div>
         </div>
