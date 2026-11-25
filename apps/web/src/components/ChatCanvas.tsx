@@ -24,6 +24,7 @@ import {
   FileText,
   Folder,
   FolderGit2,
+  GitBranch,
   Hash,
   Loader2,
   MessageSquare,
@@ -213,6 +214,7 @@ export function ChatCanvas({
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [showSummaryPreview, setShowSummaryPreview] = useState(false);
   const [imagePreview, setImagePreview] = useState<ImagePreviewState | null>(null);
+  const [gitBranch, setGitBranch] = useState<string | null>(null);
 
   const openImagePreview = useCallback((images: PreviewImageItem[], index: number) => {
     if (images.length === 0) return;
@@ -226,6 +228,27 @@ export function ChatCanvas({
   useEffect(() => {
     setShowSummaryPreview(false);
   }, [session?.id, session?.compactedAt]);
+
+  // Branch hiện tại của workspace để hiển thị cạnh tên project ở header.
+  useEffect(() => {
+    const id = session?.id;
+    if (!id || id === DRAFT_SESSION_ID || session?.kind !== "project" || !session.workDirExists) {
+      setGitBranch(null);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .gitStatus(id)
+      .then((res) => {
+        if (!cancelled) setGitBranch(res.isGitRepo ? (res.branch ?? null) : null);
+      })
+      .catch(() => {
+        if (!cancelled) setGitBranch(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.id, session?.kind, session?.workDirExists]);
   const headerMenuRef = useRef<HTMLDivElement | null>(null);
   const [revertTarget, setRevertTarget] = useState<StoredTurn | null>(null);
   const [reverting, setReverting] = useState(false);
@@ -621,6 +644,8 @@ export function ChatCanvas({
   const headerTitle =
     isSwitching && activeSessionSummary ? activeSessionSummary.title : session.title;
   const headerModelLabel = models.find((m) => m.id === session.model)?.label ?? session.model;
+  // Branch chỉ hiện khi đã load xong session đang xem (lúc chuyển session thì ẩn).
+  const headerBranch = isSwitching ? null : (gitBranch ?? projectRecord?.gitBranch ?? null);
   const headerModeId = session.permissionMode === "dontAsk" ? "acceptEdits" : session.permissionMode;
   const headerModeMeta = SANDBOX_MODES.find((m) => m.id === headerModeId) ?? SANDBOX_MODES[1]!;
   const showChatSkeleton = isSwitching || (loading && session.turns.length === 0);
@@ -651,15 +676,24 @@ export function ChatCanvas({
               <div
                 title={[
                   headerProjectName,
-                  projectRecord?.gitBranch ? `git:${projectRecord.gitBranch}` : null,
+                  headerBranch ? `git:${headerBranch}` : null,
                   headerModelLabel,
                   headerModeMeta.label,
                 ]
                   .filter(Boolean)
                   .join(" · ")}
-                className="text-[10.5px] font-mono tracking-wide text-amber-300 truncate"
+                className="flex items-center gap-1.5 min-w-0 text-[10.5px] font-mono tracking-wide text-amber-300"
               >
-                {headerProjectName}
+                <span className="truncate">{headerProjectName}</span>
+                {headerBranch && (
+                  <span
+                    className="inline-flex items-center gap-1 shrink-0 min-w-0 text-zinc-500"
+                    title={`git:${headerBranch}`}
+                  >
+                    <GitBranch className="w-3 h-3 shrink-0" />
+                    <span className="truncate max-w-24 sm:max-w-40">{headerBranch}</span>
+                  </span>
+                )}
               </div>
             )}
             <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
