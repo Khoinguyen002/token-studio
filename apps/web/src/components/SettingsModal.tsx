@@ -33,7 +33,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { api, type SettingsResponse } from "../lib/api";
 import { McpSettingsTab, SkillsSettingsTab } from "./ExtensionsSettingsTabs";
 import { ModalShell } from "./ModalShell";
@@ -117,6 +117,55 @@ export function SettingsModal({
   const [projectSkillsDir, setProjectSkillsDir] = useState<string | undefined>(undefined);
   const [mcpServers, setMcpServers] = useState<PublicMcpServerConfig[]>([]);
   const [loadingExtensions, setLoadingExtensions] = useState(false);
+
+  // Tabs rail behaves like a slider: drag with mouse, swipe on touch, wheel scroll.
+  const railRef = useRef<HTMLDivElement>(null);
+  const railDragRef = useRef({ down: false, moved: false, startX: 0, startLeft: 0 });
+  const [railEdges, setRailEdges] = useState({ left: false, right: false });
+  const syncRailEdges = useCallback(() => {
+    const el = railRef.current;
+    if (!el) return;
+    const max = el.scrollWidth - el.clientWidth;
+    setRailEdges({ left: el.scrollLeft > 4, right: max > 4 && el.scrollLeft < max - 4 });
+  }, []);
+  useEffect(() => {
+    const el = railRef.current;
+    if (!el || !open) return;
+    const ro = new ResizeObserver(syncRailEdges);
+    ro.observe(el);
+    syncRailEdges();
+    return () => ro.disconnect();
+  }, [open, syncRailEdges]);
+  useEffect(() => {
+    if (!open) return;
+    railRef.current
+      ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+      ?.scrollIntoView({ inline: "center", block: "nearest" });
+    syncRailEdges();
+  }, [open, activeTab, syncRailEdges]);
+  const onRailPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "touch" || e.button !== 0) return;
+    const el = railRef.current;
+    if (!el) return;
+    railDragRef.current = { down: true, moved: false, startX: e.clientX, startLeft: el.scrollLeft };
+  };
+  const onRailPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const s = railDragRef.current;
+    const el = railRef.current;
+    if (!s.down || !el) return;
+    const dx = e.clientX - s.startX;
+    if (!s.moved && Math.abs(dx) < 5) return;
+    if (!s.moved) {
+      s.moved = true;
+      el.setPointerCapture?.(e.pointerId);
+    }
+    el.scrollLeft = s.startLeft - dx;
+  };
+  const endRailDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const el = railRef.current;
+    railDragRef.current.down = false;
+    if (el?.hasPointerCapture?.(e.pointerId)) el.releasePointerCapture(e.pointerId);
+  };
 
   // Global draft state
   const [defaultModel, setDefaultModel] = useState("glm-5.3");
@@ -535,19 +584,33 @@ export function SettingsModal({
           </Button>
         </div>
 
-        <div
-          role="tablist"
-          aria-label="Settings sections"
-          onWheel={(e) => {
-            // Desktop mouse: translate vertical wheel into horizontal scroll
-            // (the rail is a single row below sm).
-            const el = e.currentTarget;
-            if (el.scrollWidth <= el.clientWidth) return;
-            if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
-            el.scrollLeft += e.deltaY;
-          }}
-          className="flex items-center gap-0.5 sm:gap-1 p-1 rounded-full bg-agy-sidebar border border-white/[0.06] flex-nowrap overflow-x-auto scrollbar-none sm:flex-wrap sm:overflow-visible"
-        >
+        <div className="relative min-w-0">
+          <div
+            ref={railRef}
+            role="tablist"
+            aria-label="Settings sections"
+            onScroll={syncRailEdges}
+            onWheel={(e) => {
+              // Mouse wheel scrolls the rail horizontally instead of doing nothing.
+              const el = e.currentTarget;
+              if (el.scrollWidth <= el.clientWidth) return;
+              if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+              el.scrollLeft += e.deltaY;
+            }}
+            onPointerDown={onRailPointerDown}
+            onPointerMove={onRailPointerMove}
+            onPointerUp={endRailDrag}
+            onPointerCancel={endRailDrag}
+            onPointerLeave={endRailDrag}
+            onClickCapture={(e) => {
+              // Swallow the click that ends a drag so tabs don't fire by accident.
+              if (!railDragRef.current.moved) return;
+              railDragRef.current.moved = false;
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            className="flex items-center gap-0.5 sm:gap-1 p-1 rounded-full bg-agy-sidebar border border-white/[0.06] flex-nowrap overflow-x-auto touch-pan-x overscroll-x-contain cursor-grab select-none [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          >
           {tabs.map((t) => {
             const Icon = t.icon;
             const active = activeTab === t.id;
@@ -575,6 +638,13 @@ export function SettingsModal({
               </Button>
             );
           })}
+          </div>
+          {railEdges.left && (
+            <div className="pointer-events-none absolute inset-y-0 left-0 w-10 rounded-l-full bg-gradient-to-r from-agy-sidebar via-agy-sidebar/85 to-transparent" />
+          )}
+          {railEdges.right && (
+            <div className="pointer-events-none absolute inset-y-0 right-0 w-10 rounded-r-full bg-gradient-to-l from-agy-sidebar via-agy-sidebar/85 to-transparent" />
+          )}
         </div>
       </div>
 
