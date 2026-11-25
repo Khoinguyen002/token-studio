@@ -134,6 +134,7 @@ function renderInline(
   fadeKeyPrefix?: string,
   onOpenFile?: (ref: string) => void,
   onOpenImage?: (url: string, alt: string) => void,
+  variant: "chat" | "thinking" = "chat",
 ): ReactNode[] {
   const tokens: ReactNode[] = [];
   const regex =
@@ -162,7 +163,9 @@ function renderInline(
     if (raw.startsWith("`")) {
       const inner = raw.slice(1, -1);
       const fileRef = onOpenFile ? fileRefFromCode(inner) : null;
-      const chipCls = `agy-code-chip px-1.5 py-[0.5px] rounded-[5px] font-mono text-[12px] md:text-[12.5px] [overflow-wrap:anywhere] ${fadeCls.trim()}`;
+      const chipCls = `agy-code-chip px-1.5 py-[0.5px] rounded-[5px] font-mono ${
+        variant === "thinking" ? "text-[11px]" : "text-[12px] md:text-[12.5px]"
+      } [overflow-wrap:anywhere] ${fadeCls.trim()}`;
       tokens.push(
         fileRef && onOpenFile ? (
           <button
@@ -188,6 +191,7 @@ function renderInline(
             fadeKeyPrefix ? `${fadeKeyPrefix}-b${tokenIdx}` : undefined,
             onOpenFile,
             onOpenImage,
+            variant,
           )}
         </strong>,
       );
@@ -199,6 +203,7 @@ function renderInline(
             fadeKeyPrefix ? `${fadeKeyPrefix}-e${tokenIdx}` : undefined,
             onOpenFile,
             onOpenImage,
+            variant,
           )}
         </em>,
       );
@@ -482,7 +487,7 @@ function renderTextBlocks(
               <tr className="border-b border-white/[0.08] bg-white/[0.03]">
                 {block.headers.map((h, idx) => (
                   <th key={idx} className="px-2.5 py-1.5 font-semibold text-zinc-200 whitespace-nowrap">
-                    {renderInline(h, undefined, onOpenFile, onOpenImage)}
+                    {renderInline(h, undefined, onOpenFile, onOpenImage, variant)}
                   </th>
                 ))}
               </tr>
@@ -499,6 +504,7 @@ function renderTextBlocks(
                           : undefined,
                         onOpenFile,
                         onOpenImage,
+                        variant,
                       )}
                     </td>
                   ))}
@@ -520,7 +526,7 @@ function renderTextBlocks(
             : "text-[13.5px] md:text-[14px] font-semibold text-zinc-200 mt-2 mb-1";
       return (
         <div key={key} className={cls}>
-          {renderInline(block.text, fadePrefix, onOpenFile, onOpenImage)}
+          {renderInline(block.text, fadePrefix, onOpenFile, onOpenImage, variant)}
         </div>
       );
     }
@@ -543,6 +549,7 @@ function renderTextBlocks(
                 fadePrefix && idx >= lastItemIdx - 1 ? `${fadePrefix}-li${idx}` : undefined,
                 onOpenFile,
                 onOpenImage,
+                variant,
               )}
             </li>
           ))}
@@ -560,7 +567,7 @@ function renderTextBlocks(
               : "border-amber-200/35 text-zinc-200/95 bg-amber-200/[0.025] leading-[1.7]"
           }`}
         >
-          {renderInline(block.text, fadePrefix, onOpenFile, onOpenImage)}
+          {renderInline(block.text, fadePrefix, onOpenFile, onOpenImage, variant)}
         </blockquote>
       );
     }
@@ -572,7 +579,7 @@ function renderTextBlocks(
           thinking ? "my-1.5 first:mt-0 last:mb-0 leading-[1.55]" : "my-1.5 leading-[1.75]"
         }`}
       >
-        {renderInline(block.text, fadePrefix, onOpenFile, onOpenImage)}
+        {renderInline(block.text, fadePrefix, onOpenFile, onOpenImage, variant)}
       </p>
     );
   });
@@ -599,9 +606,9 @@ function splitThinkingSegments(content: string): ThinkingSegment[] {
   };
 
   for (const line of lines) {
-    const fence = /^\s*```\s*([a-zA-Z0-9_+-]*)/.exec(line);
     if (code) {
-      if (fence) {
+      // A fence only closes on a bare ``` line — "```tsx" inside code stays code.
+      if (/^\s*```\s*$/.test(line)) {
         out.push({ kind: "code", lang, code: code.join("\n") });
         code = null;
       } else {
@@ -609,9 +616,12 @@ function splitThinkingSegments(content: string): ThinkingSegment[] {
       }
       continue;
     }
-    if (fence) {
+    // Anchored: a prose line that merely starts with ``` (e.g. "```inline text")
+    // is not a fence opener.
+    const open = /^\s*```\s*([a-zA-Z0-9_+-]*)\s*$/.exec(line);
+    if (open) {
       flushProse();
-      lang = fence[1] ?? "";
+      lang = open[1] ?? "";
       code = [];
       continue;
     }
