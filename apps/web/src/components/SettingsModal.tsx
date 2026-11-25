@@ -121,6 +121,7 @@ export function SettingsModal({
   // Tabs rail behaves like a slider: drag with mouse, swipe on touch, wheel scroll.
   const railRef = useRef<HTMLDivElement>(null);
   const railDragRef = useRef({ down: false, moved: false, startX: 0, startLeft: 0 });
+  const railCenteredRef = useRef(false);
   const [railEdges, setRailEdges] = useState({ left: false, right: false });
   const syncRailEdges = useCallback(() => {
     const el = railRef.current;
@@ -137,10 +138,20 @@ export function SettingsModal({
     return () => ro.disconnect();
   }, [open, syncRailEdges]);
   useEffect(() => {
-    if (!open) return;
-    railRef.current
-      ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
-      ?.scrollIntoView({ inline: "center", block: "nearest" });
+    if (!open) {
+      railCenteredRef.current = false;
+      return;
+    }
+    const rail = railRef.current;
+    if (!rail) return;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    // First centring happens while the sheet is still animating in -> jump.
+    // Later tab switches glide so the rail tracks the selection.
+    const behavior: ScrollBehavior = !railCenteredRef.current || reduced ? "auto" : "smooth";
+    railCenteredRef.current = true;
+    rail
+      .querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+      ?.scrollIntoView({ behavior, inline: "center", block: "nearest" });
     syncRailEdges();
   }, [open, activeTab, syncRailEdges]);
   const onRailPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
