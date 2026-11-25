@@ -413,6 +413,10 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   );
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [showDrawer, setShowDrawer] = useState(false);
+  const [drawerTabRequest, setDrawerTabRequest] = useState<{
+    tab: DrawerTab;
+    nonce: number;
+  } | null>(null);
   const [drawerMounted, setDrawerMounted] = useState(false);
   const [drawerVisible, setDrawerVisible] = useState(false);
   const [drawerOpenVisual, setDrawerOpenVisual] = useState(false);
@@ -929,6 +933,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         isSubmitting={isSubmittingActive}
         showDrawer={showDrawer}
         onToggleDrawer={toggleDrawer}
+        onOpenTerminal={() => {
+          setDrawerTabRequest({ tab: "terminal", nonce: Date.now() });
+          setShowDrawer(true);
+          if (window.innerWidth < 1360) setSidebarCollapsed(true);
+        }}
         onOpenFileInDrawer={openFileInDrawer}
         onDraftChange={(val) => {
           if (activeSession) studio.setDraft(activeSession.id, val);
@@ -1113,6 +1122,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
                   width={rightWidth}
                   visible={drawerOpenVisual}
                   refreshNonce={studio.workspaceRefreshNonce}
+                  requestedTab={drawerTabRequest}
                   requestedFile={requestedFile}
                   onAttachContext={(ctx) => studio.addAttachedContext(activeSession.id, ctx)}
                   onClose={() => setShowDrawer(false)}

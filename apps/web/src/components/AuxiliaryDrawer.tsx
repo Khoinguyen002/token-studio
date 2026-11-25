@@ -48,6 +48,8 @@ interface AuxiliaryDrawerProps {
   fullScreen?: boolean;
   title?: string;
   initialTab?: DrawerTab;
+  /** Force a tab from outside (e.g. "Open terminal" in the chat header). */
+  requestedTab?: { tab: DrawerTab; nonce: number } | null;
   refreshNonce?: number;
   requestedFile: {
     path: string;
@@ -75,6 +77,7 @@ export function AuxiliaryDrawer({
   fullScreen = false,
   title,
   initialTab = "editor",
+  requestedTab = null,
   refreshNonce = 0,
   requestedFile,
   onAttachContext,
@@ -95,6 +98,12 @@ export function AuxiliaryDrawer({
     if (activeTab === "terminal") setTerminalMounted(true);
     if (activeTab === "git") setGitMounted(true);
   }, [activeTab]);
+
+  // External tab request (chat header shortcut) — nonce makes repeat clicks work.
+  useEffect(() => {
+    if (!requestedTab || !visible) return;
+    setActiveTab(requestedTab.tab);
+  }, [requestedTab, visible]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sessionIdRef = useRef(sessionId);

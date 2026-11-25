@@ -34,6 +34,7 @@ import {
   PanelRight,
   RotateCw,
   SquarePen,
+  Terminal,
   Undo2,
   X,
 } from "lucide-react";
@@ -116,6 +117,8 @@ interface ChatCanvasProps {
   wakeupPaused?: boolean;
   tasks?: BackgroundTaskSummary[];
   onOpenTasks?: (taskId?: string) => void;
+  /** Open the workspace drawer on the Terminal tab. */
+  onOpenTerminal?: () => void;
   onOpenMobileSidebar?: () => void;
   onNotify: NotifyFn;
 }
@@ -201,6 +204,7 @@ export function ChatCanvas({
   wakeupPaused = false,
   tasks = [],
   onOpenTasks,
+  onOpenTerminal,
   onOpenMobileSidebar,
   onNotify,
 }: ChatCanvasProps) {
@@ -707,6 +711,12 @@ export function ChatCanvas({
                   )}
                 >
                   <MoreVertical className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                  {runningTaskCount > 0 && (
+                    <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full overflow-hidden border border-amber-400/45 bg-amber-500/25 flex items-center justify-center">
+                      <span className="absolute inset-0 bg-[linear-gradient(105deg,transparent_35%,rgba(255,255,255,0.6)_50%,transparent_65%)] bg-[length:240%_100%] animate-[agy-shimmer_1.5s_linear_infinite]" />
+                      <Activity className="relative w-2.5 h-2.5 text-amber-200" />
+                    </span>
+                  )}
                   {isColdResumeRisk && (
                     <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
                   )}
@@ -714,111 +724,103 @@ export function ChatCanvas({
 
                 {headerMenuOpen && (
                   <div className="agy-pop-in absolute right-0 top-full mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] rounded-xl bg-agy-elevated border border-white/[0.1] shadow-[0_16px_44px_rgba(0,0,0,0.55)] p-1 z-40 space-y-0.5">
-                    <Button
-                      variant="bare"
-                      size="auto"
-                      fullWidth
-                      align="start"
-                      onClick={() => {
-                        setHeaderMenuOpen(false);
-                        setTitleDraft(headerTitle);
-                        setEditingTitle(true);
-                      }}
-                      className="rounded-lg px-2.5 py-1.5 text-left gap-2 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
-                    >
-                      <SquarePen className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-zinc-400" />
-                      <div className="flex-1 min-w-0 whitespace-normal">
-                        <div className="text-xs font-medium leading-tight">Rename title</div>
-                        <div className="text-[10px] text-zinc-500 mt-0.5">Đổi tên hiển thị của phiên</div>
-                      </div>
-                    </Button>
-
-                    <Button
-                      variant="bare"
-                      size="auto"
-                      fullWidth
-                      align="start"
-                      onClick={() => {
-                        setHeaderMenuOpen(false);
-                        onOpenSessionLogs?.();
-                      }}
-                      className="rounded-lg px-2.5 py-1.5 text-left gap-2 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
-                    >
-                      <Gauge className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-zinc-400" />
-                      <div className="flex-1 min-w-0 whitespace-normal">
-                        <div className="text-xs font-medium leading-tight">Context</div>
-                        <div className="mt-1 flex items-center gap-1.5 flex-wrap">
-                          <span className={cn("text-[10px] font-mono px-1.5 py-px rounded border", contextToneCls)}>
-                            {formatCompactTokens(currentContextTokens)} / {formatCompactTokens(modelContextWindow)}
-                          </span>
-                          {hitRate !== null && (
-                            <span className={cn("text-[10px] font-mono", hitToneCls)}>
-                              Cache {Math.round(hitRate)}%
-                            </span>
+                    {/* Icon-only quick actions */}
+                    <div className="flex items-center gap-1 px-1 pt-0.5 pb-1">
+                      <Button
+                        variant="bare"
+                        size="icon-md"
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          onOpenSessionLogs?.();
+                        }}
+                        title="Context & logs"
+                        aria-label="Context and logs"
+                        className={cn(TOOLBAR_BTN, "rounded-full")}
+                      >
+                        <Gauge className="w-4 h-4" />
+                      </Button>
+                      <Button
+                        variant="bare"
+                        size="icon-md"
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          setTitleDraft(headerTitle);
+                          setEditingTitle(true);
+                        }}
+                        title="Rename title"
+                        aria-label="Rename title"
+                        className={cn(TOOLBAR_BTN, "rounded-full")}
+                      >
+                        <SquarePen className="w-4 h-4" />
+                      </Button>
+                      {!isDraftSession && (
+                        <Button
+                          variant="bare"
+                          size="icon-md"
+                          onClick={() => {
+                            setHeaderMenuOpen(false);
+                            void navigator.clipboard.writeText(session.id).catch(() =>
+                              onNotify("Không copy được — trình duyệt chặn clipboard.", "error"),
+                            );
+                          }}
+                          title="Copy session ID"
+                          aria-label="Copy session ID"
+                          className={cn(TOOLBAR_BTN, "rounded-full")}
+                        >
+                          <Hash className="w-4 h-4" />
+                        </Button>
+                      )}
+                      {onCompactSession && (
+                        <Button
+                          variant="bare"
+                          size="icon-md"
+                          disabled={isRunning || isSubmitting || isCompacting}
+                          onClick={() => {
+                            setHeaderMenuOpen(false);
+                            void onCompactSession();
+                          }}
+                          title={isColdResumeRisk ? "Compact (cache đã hết hạn)" : "Compact context"}
+                          aria-label="Compact context"
+                          className={cn(
+                            TOOLBAR_BTN,
+                            "rounded-full",
+                            isColdResumeRisk && "border-amber-400/40 text-amber-200",
                           )}
-                        </div>
-                        <div className="text-[10px] text-zinc-500 mt-0.5">Mở Log Inspector xem chi tiết</div>
-                      </div>
-                    </Button>
-
-                    {onCompactSession && (
-                      <Button
-                        variant="bare"
-                        size="auto"
-                        fullWidth
-                        align="start"
-                        disabled={isRunning || isSubmitting || isCompacting}
-                        onClick={() => {
-                          setHeaderMenuOpen(false);
-                          void onCompactSession();
-                        }}
-                        className="rounded-lg px-2.5 py-1.5 text-left gap-2 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
-                      >
-                        {isCompacting ? (
-                          <Loader2 className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 animate-spin text-amber-300" />
-                        ) : (
-                          <Minimize2
-                            className={cn(
-                              "w-3.5 h-3.5 mt-0.5 self-start shrink-0",
-                              isColdResumeRisk ? "text-amber-300" : "text-zinc-400",
-                            )}
-                          />
-                        )}
-                        <div className="flex-1 min-w-0 whitespace-normal">
-                          <div className={cn("text-xs font-medium leading-tight", isColdResumeRisk && "text-amber-200")}>
-                            Compact
-                          </div>
-                          <div className="text-[10px] text-zinc-500 mt-0.5 leading-snug">
-                            {isColdResumeRisk
-                              ? `Phiên đã nghỉ ${formatIdleDuration(idleMinutes)} — cache hết hạn, nên nén trước khi gửi tiếp (~${formatCompactTokens(currentContextTokens)} tokens)`
-                              : "Nén lịch sử phiên bằng model Flash (bản gốc lưu vào archive)"}
-                          </div>
-                        </div>
-                      </Button>
-                    )}
-
-                    {!isDraftSession && (
-                      <Button
-                        variant="bare"
-                        size="auto"
-                        fullWidth
-                        align="start"
-                        onClick={() => {
-                          setHeaderMenuOpen(false);
-                          void navigator.clipboard.writeText(session.id).catch(() =>
-                            onNotify("Không copy được — trình duyệt chặn clipboard.", "error"),
-                          );
-                        }}
-                        className="rounded-lg px-2.5 py-1.5 text-left gap-2 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
-                      >
-                        <Hash className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-zinc-400" />
-                        <div className="flex-1 min-w-0 whitespace-normal">
-                          <div className="text-xs font-medium leading-tight">Copy ID phiên</div>
-                          <div className="text-[10px] text-zinc-500 mt-0.5 font-mono truncate">{session.id}</div>
-                        </div>
-                      </Button>
-                    )}
-
+                        >
+                          {isCompacting ? (
+                            <Loader2 className="w-4 h-4 animate-spin text-amber-300" />
+                          ) : (
+                            <Minimize2 className="w-4 h-4" />
+                          )}
+                        </Button>
+                      )}
+                      {onOpenTerminal && (
+                        <Button
+                          variant="bare"
+                          size="icon-md"
+                          onClick={() => {
+                            setHeaderMenuOpen(false);
+                            onOpenTerminal();
+                          }}
+                          title="Open terminal"
+                          aria-label="Open terminal"
+                          className={cn(TOOLBAR_BTN, "rounded-full")}
+                        >
+                          <Terminal className="w-4 h-4" />
+                        </Button>
+                      )}
+                    </div>
+                    <div className="px-2.5 pb-1.5 flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                      <span className={cn("px-1.5 py-px rounded border", contextToneCls)}>
+                        {formatCompactTokens(currentContextTokens)} / {formatCompactTokens(modelContextWindow)}
+                      </span>
+                      {hitRate !== null && (
+                        <span className={hitToneCls}>cache {Math.round(hitRate)}%</span>
+                      )}
+                      {isColdResumeRisk && (
+                        <span className="text-amber-300">idle {formatIdleDuration(idleMinutes)}</span>
+                      )}
+                    </div>
                     {session.hasCompactedSummary && session.compactedSummary && (
                       <Button
                         variant="bare"
@@ -872,6 +874,17 @@ export function ChatCanvas({
                           <span className="flex-1 min-w-0 text-left text-xs font-medium">
                             Background Tasks
                           </span>
+                          {activeScheduleCount > 0 && (
+                            <span className="text-[10px] font-mono text-zinc-500">
+                              {activeScheduleCount} sched
+                            </span>
+                          )}
+                          {wakeupPaused && (
+                            <span
+                              title="Wakeups paused"
+                              className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0"
+                            />
+                          )}
                           <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
                             {tasks.length}
                           </span>
@@ -932,43 +945,6 @@ export function ChatCanvas({
                   </div>
                 )}
               </div>
-            )}
-
-            {!isDraftSession && onOpenTasks && (
-              <Button
-                variant="bare"
-                size="md"
-                onClick={() => onOpenTasks?.()}
-                style={{ paddingLeft: 8, paddingRight: 8 }}
-                title="Background Tasks & Schedules"
-                aria-label="Background Tasks and Schedules"
-                className={cn(
-                  TOOLBAR_BTN,
-                  "relative gap-1.5 transition-colors px-2 md:px-2",
-                  runningTaskCount > 0 && "border-amber-400/35 bg-amber-500/[0.06]",
-                  wakeupPaused && "border-amber-400/40 text-amber-200",
-                )}
-              >
-                <Activity
-                  className={cn(
-                    "w-4.5 h-4.5 sm:w-3.5 sm:h-3.5",
-                    runningTaskCount > 0 ? "text-amber-300 animate-pulse sm:animate-none" : "",
-                  )}
-                />
-                <span className="hidden sm:inline">
-                  <span className={runningTaskCount > 0 ? "agy-shimmer-amber font-medium" : undefined}>
-                    Tasks
-                  </span>
-                </span>
-                {runningTaskCount + activeScheduleCount > 0 && (
-                  <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-amber-500/20 text-amber-300 border border-amber-400/30 leading-none">
-                    {runningTaskCount + activeScheduleCount}
-                  </span>
-                )}
-                {wakeupPaused && (
-                  <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
-                )}
-              </Button>
             )}
 
             <Button
