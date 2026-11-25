@@ -628,40 +628,40 @@ export function ChatCanvas({
     <main className="flex-1 min-w-0 h-full flex flex-col bg-agy-canvas">
       {/* Minimal Frosted Header */}
       <header className="relative z-30 shrink-0 border-b border-white/[0.06] bg-agy-canvas/90 backdrop-blur-md pt-[env(safe-area-inset-top,0px)]">
-        {/* Project name sits above the title: text only, primary accent */}
-        {headerKind === "project" && headerProjectName && (
-          <div
-            title={[
-              headerProjectName,
-              projectRecord?.gitBranch ? `git:${projectRecord.gitBranch}` : null,
-              headerModelLabel,
-              headerModeMeta.label,
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-            className="px-2.5 pl-[3.25rem] sm:px-4 sm:pl-4 pt-2 pb-0.5 text-[10.5px] font-mono tracking-wide text-amber-300 truncate"
-          >
-            {headerProjectName}
-          </div>
-        )}
-        {/* Row 1: identity + primary actions */}
-        <div className="min-h-12 px-2.5 sm:px-4 py-1.5 flex items-center justify-between gap-2 sm:gap-3">
-          <div className="flex-1 min-w-0 flex items-center gap-1.5 sm:gap-2 overflow-hidden">
-            {onOpenMobileSidebar && (
-              <Button
-                size="icon-md"
-                onClick={onOpenMobileSidebar}
-                title="Open sidebar"
-                aria-label="Open sidebar"
-                className={cn(TOOLBAR_BTN, "relative -ml-1 shrink-0 md:hidden")}
+        {/* Row 1: identity (project line + title) + primary actions */}
+        <div className="px-2.5 sm:px-4 py-1.5 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 sm:gap-x-3">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+          {onOpenMobileSidebar && (
+            <Button
+              size="icon-md"
+              onClick={onOpenMobileSidebar}
+              title="Open sidebar"
+              aria-label="Open sidebar"
+              className={cn(TOOLBAR_BTN, "relative shrink-0 md:hidden")}
+            >
+              <PanelLeft className="w-4.5 h-4.5" />
+              {Object.keys(runningMap).length > 0 && (
+                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+              )}
+            </Button>
+          )}
+          <div className="min-w-0 flex flex-col gap-px">
+            {headerKind === "project" && headerProjectName && (
+              <div
+                title={[
+                  headerProjectName,
+                  projectRecord?.gitBranch ? `git:${projectRecord.gitBranch}` : null,
+                  headerModelLabel,
+                  headerModeMeta.label,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+                className="text-[10.5px] font-mono tracking-wide text-amber-300 truncate"
               >
-                <PanelLeft className="w-4.5 h-4.5" />
-                {Object.keys(runningMap).length > 0 && (
-                  <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
-                )}
-              </Button>
+                {headerProjectName}
+              </div>
             )}
-
+            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
             {editingTitle ? (
               <input
                 autoFocus
@@ -681,7 +681,8 @@ export function ChatCanvas({
                 className="flex-1 min-h-10 sm:min-h-0 py-1.5 sm:py-0.5 text-[14px] md:text-[15px] font-semibold text-zinc-100 hover:text-white"
               />
             )}
-
+            </div>
+          </div>
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
