@@ -24,7 +24,6 @@ import {
   Folder,
   FolderGit2,
   Gauge,
-  GitBranch,
   Hash,
   Loader2,
   MessageSquare,
@@ -623,7 +622,6 @@ export function ChatCanvas({
   const headerModelLabel = models.find((m) => m.id === session.model)?.label ?? session.model;
   const headerModeId = session.permissionMode === "dontAsk" ? "acceptEdits" : session.permissionMode;
   const headerModeMeta = SANDBOX_MODES.find((m) => m.id === headerModeId) ?? SANDBOX_MODES[1]!;
-  const HeaderModeIcon = headerModeMeta.icon;
   const showChatSkeleton = isSwitching || (loading && session.turns.length === 0);
 
   return (
@@ -646,6 +644,22 @@ export function ChatCanvas({
                   <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
                 )}
               </Button>
+            )}
+
+            {headerKind === "project" && headerProjectName && (
+              <span
+                title={[
+                  headerProjectName,
+                  projectRecord?.gitBranch ? `git:${projectRecord.gitBranch}` : null,
+                  headerModelLabel,
+                  headerModeMeta.label,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+                className="hidden sm:inline-flex shrink-0 items-center max-w-40 truncate rounded-md border border-white/[0.06] bg-white/[0.04] px-1.5 py-0.5 text-[10.5px] font-mono text-zinc-400"
+              >
+                {headerProjectName}
+              </span>
             )}
 
             {editingTitle ? (
@@ -903,42 +917,6 @@ export function ChatCanvas({
           </div>
         </div>
 
-        {/* Row 2: metadata strip (breadcrumb + model + mode) */}
-        <div className="h-7 px-2.5 sm:px-4 pb-1 flex items-center gap-1.5 text-[11px] md:text-[11.5px] text-zinc-500 overflow-hidden">
-          <div className="flex items-center gap-1.5 min-w-0 max-w-[55%] shrink-0">
-            {headerKind === "project" && (
-              <>
-                <OverflowTooltip
-                  text={headerProjectName ?? "Project"}
-                  ariaLabel={`Project: ${headerProjectName ?? "Project"}`}
-                  className="min-w-0 max-w-[36vw] sm:max-w-40 truncate text-zinc-400 hover:text-zinc-200"
-                />
-                <span className="text-zinc-600 select-none shrink-0">/</span>
-              </>
-            )}
-            {projectRecord?.gitBranch && (
-              <span className="inline-flex items-center gap-1 font-mono text-zinc-500 min-w-0">
-                <GitBranch className="w-3 h-3 shrink-0" />
-                <span className="truncate">{projectRecord.gitBranch}</span>
-              </span>
-            )}
-          </div>
-          <div className="ml-auto flex items-center gap-2.5 min-w-0 shrink-0">
-            <span
-              className="font-mono text-zinc-500 truncate max-w-[38vw] sm:max-w-52"
-              title={session.model}
-            >
-              {headerModelLabel}
-            </span>
-            <span
-              className="inline-flex items-center gap-1 shrink-0"
-              title={`Permission mode: ${headerModeMeta.label}`}
-            >
-              <HeaderModeIcon className={cn("w-3 h-3 shrink-0", headerModeMeta.tone)} />
-              <span className="hidden xs:inline">{headerModeMeta.label}</span>
-            </span>
-          </div>
-        </div>
       </header>
 
       {/* Turns Stream */}
