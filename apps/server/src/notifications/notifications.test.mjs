@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { isFcmUnregisteredResponse } from "../../dist/notifications/fcm.js";
 import { NotificationService, extractClientIp } from "../../dist/notifications/service.js";
 
-function make(nodesList = []) {
+function make(nodesList = [], turns = [{ text: "**Xong** r\u1ed3i nh\u00e9." }]) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "notif-"));
   const db = new DatabaseSync(":memory:");
   const warns = [];
@@ -15,7 +15,10 @@ function make(nodesList = []) {
   let currentNodes = nodesList;
   const svc = new NotificationService(db, {
     configDir: dir,
-    repo: { getSession: () => ({ title: "T" }) },
+    repo: {
+      getSession: () => ({ title: "T" }),
+      getSessionWithTurns: () => ({ turns }),
+    },
     sfClient: { listNodes: async () => ({ nodes: currentNodes }) },
     loggerBus: {
       warn: (...a) => warns.push(a),
@@ -68,6 +71,10 @@ test("turn_done notifies, aborted does not", () => {
   svc.handleStudioEvent({ type: "turn_done", sessionId: "s", turnId: "t", status: "aborted", durationMs: 1 });
   assert.equal(sent.length, 1);
   assert.equal(sent[0].url, "/");
+  // Title = session topic only (no "Agent đã trả lời xong" prefix), body = reply preview,
+  // markdown stripped: notification stays short instead of repeating the status.
+  assert.equal(sent[0].title, "T");
+  assert.equal(sent[0].body, "Xong rồi nhé.");
 });
 
 test("device upsert/prefs/remove", () => {

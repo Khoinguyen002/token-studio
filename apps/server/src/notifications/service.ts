@@ -344,7 +344,8 @@ export class NotificationService {
         this.fire({
           kind: "node",
           title: n.online ? `Node online · ${n.name}` : `Node offline · ${n.name}`,
-          body: n.online ? "Máy đã kết nối lại với Hub." : "Máy đã mất kết nối với Hub.",
+          // The title already says online/offline; the body only repeated it.
+          body: "",
           url: "/",
           tag: `node-${n.id}`,
         });
