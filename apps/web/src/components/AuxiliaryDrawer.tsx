@@ -13,6 +13,10 @@ import {
 } from "lucide-react";
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { api, getClientToken } from "../lib/api";
+import {
+  scrollIntoViewX,
+  useHorizontalWheelScroll,
+} from "../hooks/useHorizontalWheelScroll";
 import type { OpenTab } from "./CodeWorkspace";
 import { FileExplorer } from "./FileExplorer";
 import type { NotifyFn } from "./ToastViewport";
@@ -106,7 +110,17 @@ export function AuxiliaryDrawer({
   }, [requestedTab, visible]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const panelTabsRef = useHorizontalWheelScroll<HTMLDivElement>();
   const sessionIdRef = useRef(sessionId);
+
+  // Dải pill Editor/Terminal/Git có thể tràn khi drawer hẹp: kéo pill đang active vào tầm nhìn.
+  useEffect(() => {
+    const strip = panelTabsRef.current;
+    if (!strip) return;
+    const target = strip.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (target) scrollIntoViewX(strip, target);
+  }, [activeTab]);
+
   sessionIdRef.current = sessionId;
 
   const currentCache = tabsByWorkDir[workDir] ?? { tabs: [], activePath: null };
@@ -489,7 +503,12 @@ export function AuxiliaryDrawer({
                 )}
               </div>
             )}
-            <div role="tablist" aria-label="Workspace panels" className="flex items-center gap-0.5 p-0.5 rounded-full bg-black/25 border border-white/[0.05] overflow-x-auto scrollbar-none min-w-0">
+            <div
+              ref={panelTabsRef}
+              role="tablist"
+              aria-label="Workspace panels"
+              className="flex items-center gap-0.5 p-0.5 rounded-full bg-black/25 border border-white/[0.05] overflow-x-auto scrollbar-none min-w-0"
+            >
             <Button
               variant="bare"
               size="auto"

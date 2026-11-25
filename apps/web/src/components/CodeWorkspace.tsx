@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { cn } from "../lib/cn";
+import { scrollIntoViewX, useHorizontalWheelScroll } from "../hooks/useHorizontalWheelScroll";
 import { Button } from "./ui/Button";
 
 export interface OpenTab {
@@ -99,6 +100,17 @@ export function CodeWorkspace({
   const lastRevealedNonceRef = useRef<number>(0);
   const activeTab = tabs.find((t) => t.path === activePath) ?? null;
   const lastExternalHashRef = useRef<string | null>(null);
+  const tabStripRef = useHorizontalWheelScroll<HTMLDivElement>();
+
+  // Tab tràn khỏi dải: tự cuộn để tab đang mở luôn nằm trong tầm nhìn.
+  useEffect(() => {
+    const strip = tabStripRef.current;
+    if (!strip || !activePath) return;
+    const target = Array.from(strip.children).find(
+      (node) => (node as HTMLElement).dataset.tabPath === activePath,
+    ) as HTMLElement | undefined;
+    if (target) scrollIntoViewX(strip, target);
+  }, [activePath, tabs.length]);
 
   const applyRevealToEditor = (
     editor: MonacoEditorInstance,
@@ -213,7 +225,10 @@ export function CodeWorkspace({
     <div className="h-full flex flex-col bg-agy-canvas min-w-0">
       {/* Tabs + Actions */}
       <div className="h-11 sm:h-9 border-b border-white/[0.06] flex items-center justify-between bg-agy-sidebar shrink-0">
-        <div className="flex items-center overflow-x-auto min-w-0 scrollbar-none">
+        <div
+          ref={tabStripRef}
+          className="flex items-center overflow-x-auto min-w-0 scrollbar-none"
+        >
           {tabs.map((tab) => {
             const tabDirty = tab.content !== tab.savedContent;
             const active = tab.path === activePath;
@@ -221,6 +236,7 @@ export function CodeWorkspace({
             return (
               <div
                 key={tab.path}
+                data-tab-path={tab.path}
                 onClick={() => onSelectTab(tab.path)}
                 className={`group h-11 sm:h-9 px-3 flex items-center gap-2 border-r border-white/[0.06] text-xs font-mono cursor-pointer select-none shrink-0 transition-colors ${
                   active
