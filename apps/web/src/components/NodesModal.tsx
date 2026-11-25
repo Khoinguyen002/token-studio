@@ -1188,8 +1188,8 @@ export function NodesModal({
       panelClassName="sm:w-[min(1260px,96vw)] sm:h-[min(820px,88vh)] bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
     >
       {/* Header */}
-      <div className="min-h-12 px-3 sm:px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
+      <div className="px-3 sm:px-4 py-2 sm:py-1.5 sm:min-h-12 flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-white/[0.06] shrink-0">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1 sm:flex-none">
           <div className="flex items-center gap-2 min-w-0">
             <Laptop className="w-4 h-4 text-amber-300 shrink-0" />
             <span className="text-sm font-semibold text-zinc-100 truncate">
@@ -1197,7 +1197,31 @@ export function NodesModal({
             </span>
           </div>
 
-          <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-agy-sidebar border border-white/[0.06]">
+          {hub?.reachable && hub.version && (
+            <span className="hidden lg:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-white/[0.07] bg-agy-surface text-[10.5px] font-mono text-zinc-400">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              sf hub {formatVersion(hub.version)}
+            </span>
+          )}
+
+          {/* Mobile: keep close/refresh on the title row */}
+          <div className="sm:hidden ml-auto flex items-center gap-1">
+            <Button
+              size="icon-sm"
+              title="Refresh Fleet"
+              onClick={() => void refreshAll(true)}
+              disabled={loadingFleet}
+            >
+              <RefreshCw className={cn("w-4 h-4", loadingFleet && "animate-spin")} />
+            </Button>
+            <Button size="icon-sm" onClick={onClose} aria-label="Close">
+              <X className="w-4 h-4" />
+            </Button>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 w-full sm:w-auto sm:contents">
+          <div className="flex flex-1 sm:flex-none items-center gap-0.5 p-0.5 rounded-full bg-agy-sidebar border border-white/[0.06]">
             <Button
               variant="bare"
               size="auto"
@@ -1231,15 +1255,18 @@ export function NodesModal({
             </Button>
           </div>
 
-          {hub?.reachable && hub.version && (
-            <span className="hidden lg:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-white/[0.07] bg-agy-surface text-[10.5px] font-mono text-zinc-400">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-              sf hub {formatVersion(hub.version)}
-            </span>
-          )}
+          <Button
+            size="sm"
+            className="sm:hidden shrink-0"
+            variant={connectOpen ? "primary" : "secondary"}
+            onClick={() => setConnectOpen((v) => !v)}
+          >
+            <Cable className="w-3.5 h-3.5" />
+            <span>Connect</span>
+          </Button>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="hidden sm:flex items-center gap-1.5 sm:ml-auto">
           <Button
             size="sm"
             variant={connectOpen ? "primary" : "secondary"}
@@ -1416,8 +1443,87 @@ export function NodesModal({
         </div>
       ) : (
         <div className="flex-1 min-h-0 flex flex-col md:flex-row">
-          {/* Left machine sidebar */}
-          <div className="md:w-64 shrink-0 border-b md:border-b-0 md:border-r border-white/[0.06] flex flex-col max-h-52 md:max-h-none bg-agy-sidebar/40">
+          {/* Mobile machine picker: search + status + horizontal chips (no cramped 208px list) */}
+          <div className="md:hidden shrink-0 border-b border-white/[0.06] bg-agy-sidebar/40 px-2 py-2 space-y-1.5">
+            <div className="flex items-center gap-1.5">
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  value={filterQuery}
+                  onChange={(e) => setFilterQuery(e.target.value)}
+                  placeholder="Tìm máy…"
+                  className="w-full h-8 pl-8 pr-2.5 rounded-lg bg-agy-canvas border border-white/[0.08] text-xs text-zinc-100 placeholder:text-zinc-600 outline-none focus:border-agy-accent/50"
+                />
+              </div>
+              <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-agy-canvas border border-white/[0.06] shrink-0">
+                {(
+                  [
+                    ["all", "All"],
+                    ["online", "Online"],
+                    ["offline", "Offline"],
+                  ] as const
+                ).map(([k, lbl]) => (
+                  <Button
+                    key={k}
+                    variant="bare"
+                    size="auto"
+                    onClick={() => setFilterStatus(k)}
+                    className={cn(
+                      "h-[26px] px-2 text-[10px] rounded-full",
+                      filterStatus === k
+                        ? "bg-agy-elevated text-zinc-100"
+                        : "text-zinc-400 hover:text-zinc-200",
+                    )}
+                  >
+                    {lbl}
+                  </Button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none">
+              {filteredNodes.length === 0 ? (
+                <p className="px-1 py-1.5 text-[11.5px] text-zinc-500">
+                  {nodes.length === 0
+                    ? "Chưa có machine nào trên sf hub. Bấm Connect để thêm máy."
+                    : "Không có machine khớp bộ lọc."}
+                </p>
+              ) : (
+                filteredNodes.map((node) => {
+                  const pm = getPowerStateMeta(node);
+                  const isActive = node.id === selectedId;
+                  return (
+                    <button
+                      key={node.id}
+                      type="button"
+                      onClick={() => selectNode(node)}
+                      title={pm.label}
+                      className={cn(
+                        "shrink-0 inline-flex items-center gap-1.5 h-9 px-2.5 rounded-full border text-xs transition-colors",
+                        isActive
+                          ? "bg-agy-elevated border-white/[0.14] text-zinc-100"
+                          : "bg-agy-surface/70 border-white/[0.08] text-zinc-300",
+                      )}
+                    >
+                      <span className={cn("w-2 h-2 rounded-full shrink-0", pm.dotClass)} />
+                      <span className="max-w-[150px] truncate">{node.name}</span>
+                      {node.isVps && (
+                        <span className="text-[9px] font-mono px-1 rounded-full bg-white/[0.06] text-zinc-400">
+                          VPS
+                        </span>
+                      )}
+                      {node.online && node.keyringLocked === true && (
+                        <Lock className="w-3 h-3 text-amber-300 shrink-0" />
+                      )}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          {/* Desktop machine sidebar */}
+          <div className="hidden md:flex md:w-64 shrink-0 border-r border-white/[0.06] flex-col bg-agy-sidebar/40">
             <div className="p-2 space-y-1.5 border-b border-white/[0.06]">
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1517,7 +1623,7 @@ export function NodesModal({
             {!selectedNode ? (
               <div className="flex-1 flex items-center justify-center p-6 text-center">
                 <p className="text-xs text-zinc-500 max-w-sm leading-relaxed">
-                  Chọn một machine ở cột trái để điều khiển nguồn, cấu hình Wake-on-LAN, duyệt file hoặc mở Terminal.
+                  Chọn một machine để điều khiển nguồn, cấu hình Wake-on-LAN, duyệt file hoặc mở Terminal.
                 </p>
               </div>
             ) : (
@@ -1525,7 +1631,7 @@ export function NodesModal({
                 {/* Machine detail header & power controls */}
                 <div className="px-3 py-2.5 border-b border-white/[0.06] bg-agy-surface/40 space-y-2 shrink-0">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <div className="flex items-center gap-2 min-w-0 w-full sm:w-auto sm:flex-1">
                       {renamingId === selectedNode.id ? (
                         <div className="flex items-center gap-1.5">
                           <input
@@ -1591,7 +1697,7 @@ export function NodesModal({
                       )}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
                       {onSelectWorkspace && (
                         <Button
                           size="sm"
@@ -1618,35 +1724,42 @@ export function NodesModal({
                           ) : (
                             <ArrowUpCircle className="w-3.5 h-3.5" />
                           )}
-                          <span>Update</span>
+                          <span className="hidden sm:inline">Update</span>
                         </Button>
                       )}
                       <Button
                         size="sm"
                         variant="danger"
+                        title="Delete machine"
                         onClick={() => void removeNode(selectedNode)}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
-                        <span>Delete</span>
+                        <span className="hidden sm:inline">Delete</span>
                       </Button>
                     </div>
                   </div>
 
-                  {/* Metadata line */}
+                  {/* Metadata line: compact on mobile (id/ssh hidden), wraps instead of clipping) */}
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-zinc-400">
-                    <span>id: {selectedNode.id}</span>
-                    {selectedNode.hostname && <span>host: {selectedNode.hostname}</span>}
-                    {selectedNode.platform && <span>{selectedNode.platform}</span>}
+                    <span className="hidden sm:inline shrink-0 whitespace-nowrap">id: {selectedNode.id}</span>
+                    {selectedNode.hostname && (
+                      <span className="shrink-0 whitespace-nowrap">host: {selectedNode.hostname}</span>
+                    )}
+                    {selectedNode.platform && <span className="shrink-0">{selectedNode.platform}</span>}
                     {selectedNode.sshUser && (
-                      <span>
+                      <span className="hidden sm:inline whitespace-nowrap">
                         ssh: {selectedNode.sshUser}:{selectedNode.sshPort ?? 22}
                       </span>
                     )}
                     {selectedNode.localIps && selectedNode.localIps.length > 0 && (
-                      <span>ip: {selectedNode.localIps.join(", ")}</span>
+                      <span className="shrink-0 whitespace-nowrap">
+                        ip: {selectedNode.localIps.join(", ")}
+                      </span>
                     )}
-                    {selectedNode.version && <span>{formatVersion(selectedNode.version)}</span>}
-                    <span>seen: {formatTime(selectedNode.lastSeenAt)}</span>
+                    {selectedNode.version && (
+                      <span className="shrink-0 whitespace-nowrap">{formatVersion(selectedNode.version)}</span>
+                    )}
+                    <span className="shrink-0 whitespace-nowrap">seen: {formatTime(selectedNode.lastSeenAt)}</span>
                   </div>
 
                   {/* Power & WoL control bar */}
@@ -1726,7 +1839,7 @@ export function NodesModal({
                         size="sm"
                         variant="subtle"
                         onClick={() => setWolOpen((v) => !v)}
-                        className="ml-auto"
+                        className="sm:ml-auto"
                       >
                         <Wifi className="w-3.5 h-3.5 text-amber-300" />
                         <span>
