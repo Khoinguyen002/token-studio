@@ -105,14 +105,12 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
     blockKey,
   );
 
-  // Blank lines between reasoning paragraphs were rendered at full line-height
-  // inside a <pre> (~19px). Split into paragraphs and space them tightly, but
-  // keep the <pre> path when the text contains a code fence so formatting is
-  // preserved verbatim.
-  const thinkingParts = useMemo(() => {
-    if (smoothThinking.includes("```")) return null;
-    const parts = smoothThinking.split(/\n{2,}/g);
-    return parts.length > 0 ? parts : [smoothThinking];
+  // Reasoning text arrives in two shapes: one sentence per line (\n) or blank-line
+  // separated paragraphs (\n\n). Normalise to single newlines so every thinking
+  // block reads with the same rhythm instead of some being double-spaced.
+  const normalizedThinking = useMemo(() => {
+    if (smoothThinking.includes("```")) return smoothThinking;
+    return smoothThinking.replace(/\n{2,}/g, "\n").replace(/[ \t]+\n/g, "\n");
   }, [smoothThinking]);
 
   // Keep thinking viewport pinned to latest streamed line + notify outer chat scroll
@@ -181,17 +179,9 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
                   autoExpand ? "max-h-28" : "max-h-48"
                 } ${showTopFade ? "agy-think-fade-top" : ""}`}
               >
-                {thinkingParts ? (
-                  <div className="space-y-1.5 text-[12px] text-zinc-400/90 leading-[1.55] whitespace-pre-wrap break-words">
-                    {thinkingParts.map((part, idx) => (
-                      <p key={idx}>{part}</p>
-                    ))}
-                  </div>
-                ) : (
-                  <pre className="text-[12px] text-zinc-400/90 whitespace-pre-wrap break-words leading-[1.55]">
-                    {smoothThinking}
-                  </pre>
-                )}
+                <pre className="text-[12px] text-zinc-400/90 whitespace-pre-wrap break-words leading-[1.55]">
+                  {normalizedThinking}
+                </pre>
               </div>
             </div>
           )}
