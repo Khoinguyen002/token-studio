@@ -793,7 +793,11 @@ export function SettingsModal({
         {/* TAB 1: GLOBAL */}
         {activeTab === "global" && (
           <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-2.5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <Globe className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>Global</span>
+              </div>
               <DomainSubTabs
                 value={globalSubTab}
                 onChange={setGlobalSubTab}
