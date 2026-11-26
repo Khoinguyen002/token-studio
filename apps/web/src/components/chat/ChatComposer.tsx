@@ -47,6 +47,7 @@ import { Button, TOOLBAR_BTN } from "../ui/Button";
 import { OverflowTooltip } from "../ui/OverflowTooltip";
 import { formatBytes } from "./formatters";
 import type { PreviewImageItem } from "./ImagePreviewModal";
+import { SlashTokenInput, type SlashTokenInputHandle } from "./SlashTokenInput";
 
 export interface ChatComposerProps {
   session: SessionDetail;
@@ -185,7 +186,7 @@ export const ChatComposer = memo(function ChatComposer({
     };
   }, []);
 
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editorRef = useRef<SlashTokenInputHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
@@ -203,17 +204,6 @@ export const ChatComposer = memo(function ChatComposer({
     setModel(session.model);
     setPermissionMode(session.permissionMode);
   }
-
-  // Auto-resize textarea smoothly (1 line up to 120px on mobile, 200px on desktop)
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    const isNarrow = window.innerWidth < 768;
-    const minH = isNarrow ? 34 : 40;
-    const maxH = isNarrow ? 120 : 200;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(maxH, Math.max(minH, el.scrollHeight))}px`;
-  }, [draft, session.id]);
 
   // Close custom popovers on outside click (including elsewhere inside composer) or Escape
   useEffect(() => {
@@ -274,34 +264,17 @@ export const ChatComposer = memo(function ChatComposer({
     onSend(trimmed, { adapterId, model, permissionMode });
   };
 
-  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const dt = e.clipboardData;
-    if (!dt) return;
-    const pastedFiles: File[] = [];
-    if (dt.files && dt.files.length > 0) {
-      for (const f of Array.from(dt.files)) {
-        pastedFiles.push(f);
-      }
-    } else if (dt.items) {
-      for (const item of Array.from(dt.items)) {
-        if (item.kind === "file") {
-          const f = item.getAsFile();
-          if (f) pastedFiles.push(f);
-        }
-      }
-    }
-    if (pastedFiles.length > 0) {
-      e.preventDefault();
-      const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
-      const normalized = pastedFiles.map((f, idx) => {
-        if (f.name && f.name !== "image.png") return f;
-        const ext = f.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
-        return new File([f], `pasted-${stamp}${idx > 0 ? `-${idx + 1}` : ""}.${ext}`, {
-          type: f.type || "image/png",
-        });
+  const handlePasteFiles = (pastedFiles: File[]) => {
+    if (pastedFiles.length === 0) return;
+    const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
+    const normalized = pastedFiles.map((f, idx) => {
+      if (f.name && f.name !== "image.png") return f;
+      const ext = f.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+      return new File([f], `pasted-${stamp}${idx > 0 ? `-${idx + 1}` : ""}.${ext}`, {
+        type: f.type || "image/png",
       });
-      onAddFiles(normalized);
-    }
+    });
+    onAddFiles(normalized);
   };
 
   const hasDraftToSend = draft.trim().length > 0 || pendingFiles.length > 0;
@@ -375,7 +348,7 @@ export const ChatComposer = memo(function ChatComposer({
       if (
         target &&
         !slashMenuRef.current?.contains(target) &&
-        !textareaRef.current?.contains(target)
+        !editorRef.current?.containsNode(target)
       ) {
         setSlashDismissed(true);
       }
@@ -395,51 +368,7 @@ export const ChatComposer = memo(function ChatComposer({
     onDraftChange(nextDraft);
     setSlashDismissed(false);
     setCursorPos(nextPos);
-    window.requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextPos, nextPos);
-      }
-    });
-  };
-
-  // Detect already-inserted valid slash commands in the draft so user sees active Skill / MCP pills
-  const activeSlashChips = useMemo(() => {
-    if (!draft || slashCommands.length === 0) return [];
-    const byCmd = new Map<string, SlashCommandItem>();
-    for (const c of slashCommands) {
-      byCmd.set(c.command.toLowerCase(), c);
-      for (const alias of c.aliases ?? []) {
-        const aliasCmd = `/${alias.toLowerCase()}`;
-        if (!byCmd.has(aliasCmd)) {
-          byCmd.set(aliasCmd, c);
-        }
-      }
-    }
-    const found: SlashCommandItem[] = [];
-    const seen = new Set<string>();
-    const re = /(?:^|\s)(\/[a-zA-Z0-9_.:-]+)(?=\s|$|[.,!?;:])/g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(draft)) !== null) {
-      const item = byCmd.get(m[1]!.toLowerCase());
-      if (item && !seen.has(item.id)) {
-        seen.add(item.id);
-        found.push(item);
-      }
-    }
-    return found;
-  }, [draft, slashCommands]);
-
-  const removeSlashCommandFromDraft = (item: SlashCommandItem) => {
-    const cmds = [item.command, ...(item.aliases ?? []).map((a) => `/${a}`)];
-    let next = draft;
-    for (const cmd of cmds) {
-      const escaped = cmd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      next = next.replace(new RegExp(`(^|\\s)${escaped}(?=\\s|$|[.,!?;:])`, "gi"), "$1");
-    }
-    next = next.replace(/[ \t]{2,}/g, " ").replace(/^\s+/, "");
-    onDraftChange(next);
+    editorRef.current?.focusAndSetCaret(nextPos);
   };
 
   return (
@@ -820,7 +749,7 @@ export const ChatComposer = memo(function ChatComposer({
           }}
           className="rounded-[18px] sm:rounded-[20px] border border-white/[0.09] bg-agy-surface shadow-[0_8px_32px_rgba(0,0,0,0.45)] transition-colors"
         >
-          {(attachedContext.length > 0 || pendingFiles.length > 0 || activeSlashChips.length > 0) && (() => {
+          {(attachedContext.length > 0 || pendingFiles.length > 0) && (() => {
             const composerPreviewImages: PreviewImageItem[] = [
               ...pendingFiles
                 .filter((f): f is PendingUploadFile & { previewUrl: string } =>
@@ -844,31 +773,6 @@ export const ChatComposer = memo(function ChatComposer({
 
             return (
             <div className="px-3 pt-1.5 pb-1.5 border-b border-white/[0.09] bg-white/[0.02] rounded-t-[19px] flex flex-wrap items-center gap-1.5">
-              {activeSlashChips.map((chip) => (
-                <span
-                  key={chip.id}
-                  title={chip.description || chip.command}
-                  className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg bg-amber-300/[0.08] border border-amber-200/[0.18] text-amber-200/95"
-                >
-                  {chip.kind === "skill" ? (
-                    <Sparkles className="w-3 h-3 text-amber-300 shrink-0" />
-                  ) : chip.kind === "mcp" ? (
-                    <Plug className="w-3 h-3 text-amber-400 shrink-0" />
-                  ) : (
-                    <Wrench className="w-3 h-3 text-zinc-300 shrink-0" />
-                  )}
-                  <span>{chip.command}</span>
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    onClick={() => removeSlashCommandFromDraft(chip)}
-                    aria-label={`Remove ${chip.command}`}
-                    className="-mr-1 text-amber-200/70 hover:text-white"
-                  >
-                    <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                  </Button>
-                </span>
-              ))}
               {pendingFiles.map((item) => {
                 if (item.previewUrl) {
                   const previewIdx = previewCursor++;
@@ -1027,20 +931,27 @@ export const ChatComposer = memo(function ChatComposer({
             }}
           />
 
-          <textarea
-            ref={textareaRef}
-            rows={1}
+          <SlashTokenInput
+            ref={editorRef}
             value={draft}
-            onChange={(e) => {
-              setCursorPos(e.target.selectionStart ?? e.target.value.length);
-              setSlashDismissed(false);
-              onDraftChange(e.target.value);
-            }}
-            onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
-            onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
-            onSelect={(e) => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
-            onPaste={handlePaste}
+            slashCommands={slashCommands}
+            activeTriggerRange={slashTrigger ? { start: slashTrigger.start, end: slashTrigger.end } : null}
+            isMobile={isMobile}
             enterKeyHint={isMobile ? "enter" : "send"}
+            onChange={(nextVal, nextPos, meta) => {
+              setCursorPos(nextPos);
+              setSlashDismissed(Boolean(meta?.onChipEdge));
+              onDraftChange(nextVal);
+            }}
+            onCursorChange={(nextPos, meta) => {
+              setCursorPos(nextPos);
+              if (meta?.onChipEdge) {
+                setSlashDismissed(true);
+              }
+            }}
+            onBlur={() => setSlashDismissed(true)}
+            onPasteFiles={handlePasteFiles}
+            onSubmit={handleSubmit}
             onKeyDown={(e) => {
               if (slashMenuOpen && !e.nativeEvent.isComposing) {
                 if (e.key === "ArrowDown" && filteredSlashCommands.length > 0) {
@@ -1069,11 +980,6 @@ export const ChatComposer = memo(function ChatComposer({
                   return;
                 }
               }
-              // On mobile the keyboard's return key must insert a newline; sending is button-only.
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !isMobile) {
-                e.preventDefault();
-                handleSubmit();
-              }
             }}
             placeholder={
               dragActive
@@ -1082,7 +988,7 @@ export const ChatComposer = memo(function ChatComposer({
                   ? `Ask anything in ${session.projectName ?? "project"}...`
                   : "Ask anything..."
             }
-            className="block w-full resize-none bg-transparent px-3 pt-3.5 pb-3 sm:px-4 sm:pt-3.5 sm:pb-1.5 text-[14px] md:text-[15px] text-zinc-100 placeholder:text-zinc-500 outline-none focus:outline-none leading-snug sm:leading-relaxed min-h-[34px] sm:min-h-[44px] max-h-[120px] md:max-h-[200px] overflow-y-auto"
+            className="block w-full px-3 pt-3.5 pb-3 sm:px-4 sm:pt-3.5 sm:pb-1.5 text-[14px] md:text-[15px] leading-snug sm:leading-relaxed min-h-[34px] sm:min-h-[44px] max-h-[120px] md:max-h-[200px]"
           />
 
           <div className="relative px-1.5 sm:px-2.5 pb-1.5 sm:pb-2.5 pt-1.5 sm:pt-1 flex items-center justify-between gap-1.5 sm:gap-2">
