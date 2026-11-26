@@ -84,40 +84,7 @@ function tomlKey(key: string): string {
   return /^[A-Za-z0-9_]+$/.test(key) ? key : JSON.stringify(key);
 }
 
-function buildMcpTomlBlocks(mcpServers?: McpServerRuntimeConfig[]): string[] {
-  if (!mcpServers || mcpServers.length === 0) return [];
-  const lines: string[] = [];
-  for (const srv of mcpServers) {
-    // Reserve built-in MCP bridges so user extensions cannot shadow them
-    if (srv.name === "studio_tasks" || srv.name === "studio_node") continue;
-    const key = tomlKey(srv.name);
-    lines.push(`[mcp_servers.${key}]`);
-    // Default disabled in shared config.toml; each turn selectively activates via -c mcp_servers.<name>.enabled=true
-    lines.push(`enabled = false`);
-    if (srv.transport === "stdio" && srv.command) {
-      lines.push(`command = ${JSON.stringify(srv.command)}`);
-      if (srv.args && srv.args.length > 0) {
-        lines.push(`args = [${srv.args.map((a) => JSON.stringify(a)).join(", ")}]`);
-      }
-      if (srv.env && Object.keys(srv.env).length > 0) {
-        lines.push(``);
-        lines.push(`[mcp_servers.${key}.env]`);
-        for (const [k, v] of Object.entries(srv.env)) {
-          lines.push(`${tomlKey(k)} = ${JSON.stringify(v)}`);
-        }
-      }
-    } else if (srv.transport === "http" && srv.url) {
-      lines.push(`url = ${JSON.stringify(srv.url)}`);
-      if (srv.bearerTokenEnvVar) {
-        lines.push(`bearer_token_env_var = ${JSON.stringify(srv.bearerTokenEnvVar)}`);
-      }
-    }
-    lines.push(``);
-  }
-  return lines;
-}
-
-function ensureCodexHomeConfig(activeModel?: string, mcpServers?: McpServerRuntimeConfig[]): string {
+function ensureCodexHomeConfig(activeModel?: string): string {
   const codexHome = getIsolatedCodexHome();
   fs.mkdirSync(codexHome, { recursive: true, mode: 0o700 });
 
@@ -188,7 +155,6 @@ function ensureCodexHomeConfig(activeModel?: string, mcpServers?: McpServerRunti
     `[agents]`,
     `max_threads = 2`,
     ``,
-    ...buildMcpTomlBlocks(mcpServers),
   ].join("\n");
 
   fs.writeFileSync(configPath, configToml, { encoding: "utf8", mode: 0o600 });
@@ -261,7 +227,7 @@ export class CodexAdapter implements AgentEngine {
       );
     }
 
-    const codexHome = ensureCodexHomeConfig(input.model, input.mcpServers);
+    const codexHome = ensureCodexHomeConfig(input.model);
     // Attach image uploads natively via `codex exec -i <path>` so the model
     // actually sees the pixels instead of a text path placeholder it cannot
     // open (codex exec has no Read/file tool). Only for vision-capable models;
@@ -295,11 +261,19 @@ export class CodexAdapter implements AgentEngine {
     args.push("-c", `model_providers.Token_Plan.base_url="${escapedBaseUrl}"`);
     args.push("-c", `sandbox_mode="${sandbox}"`);
     args.push("-c", `approval_policy="never"`);
-    if (input.mcpServers && input.mcpServers.length > 0) {
-      for (const srv of input.mcpServers) {
-        if (srv.enabledForTurn && srv.name !== "studio_tasks" && srv.name !== "studio_node") {
-          args.push("-c", `mcp_servers.${tomlKey(srv.name)}.enabled=true`);
-        }
+    if (input.extMcp && input.extMcp.servers.length > 0) {
+      const extEnvVar = input.extMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
+      for (const srv of input.extMcp.servers) {
+        if (srv.name === "studio_tasks" || srv.name === "studio_node") continue;
+        const escapedExtUrl = srv.url.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        const toolsClause =
+          srv.approveTools && srv.approveTools.length > 0
+            ? `,tools={${srv.approveTools.map((t) => `${tomlKey(t)}={approval_mode="approve"}`).join(",")}}`
+            : "";
+        args.push(
+          "-c",
+          `mcp_servers.${tomlKey(srv.name)}={url="${escapedExtUrl}",bearer_token_env_var="${extEnvVar}"${toolsClause}}`,
+        );
       }
     }
     if (input.taskMcp) {
@@ -351,11 +325,15 @@ export class CodexAdapter implements AgentEngine {
     delete childEnv.ANTHROPIC_AUTH_TOKEN;
     delete childEnv.STUDIO_TASK_MCP_TOKEN;
     delete childEnv.STUDIO_NODE_MCP_TOKEN;
+    delete childEnv.STUDIO_EXT_MCP_TOKEN;
     if (input.taskMcp) {
       childEnv[input.taskMcp.envVarName] = input.taskMcp.bearerToken;
     }
     if (input.nodeMcp) {
       childEnv[input.nodeMcp.envVarName] = input.nodeMcp.bearerToken;
+    }
+    if (input.extMcp && input.extMcp.servers.length > 0) {
+      childEnv[input.extMcp.envVarName] = input.extMcp.bearerToken;
     }
 
     childEnv.CODEX_HOME = codexHome;

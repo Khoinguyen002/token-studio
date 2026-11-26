@@ -2,7 +2,9 @@ import type {
   AdapterStatus,
   DiscoveredRule,
   DiscoveredSkill,
+  McpScope,
   ProjectRecord,
+  PublicMcpSecretEntry,
   PublicMcpServerConfig,
   RemoteNodeSummary,
   TokenPlanModel,
@@ -48,13 +50,12 @@ const LogInspectorModal = lazy(() =>
   import("./LogInspectorModal").then((m) => ({ default: m.LogInspectorModal })),
 );
 
-export type SettingsDomainSubTab = "general" | "skills" | "rules";
+export type SettingsDomainSubTab = "general" | "skills" | "rules" | "mcp";
 
 export type SettingsTab =
   | "global"
   | "projects"
   | "models"
-  | "mcp"
   | "runtime"
   | "observability"
   | "notifications"
@@ -83,13 +84,17 @@ interface SettingsModalProps {
 function DomainSubTabs({
   value,
   onChange,
-  skillsCount,
-  rulesCount,
+  skillsCount = 0,
+  rulesCount = 0,
+  mcpCount = 0,
+  showSkillsRules = true,
 }: {
   value: SettingsDomainSubTab;
   onChange: (next: SettingsDomainSubTab) => void;
-  skillsCount: number;
-  rulesCount: number;
+  skillsCount?: number;
+  rulesCount?: number;
+  mcpCount?: number;
+  showSkillsRules?: boolean;
 }) {
   const items: Array<{
     id: SettingsDomainSubTab;
@@ -98,17 +103,27 @@ function DomainSubTabs({
     badge?: string;
   }> = [
     { id: "general", label: "General", icon: SlidersHorizontal },
+    ...(showSkillsRules
+      ? [
+          {
+            id: "skills" as const,
+            label: "Skills",
+            icon: BookOpen,
+            badge: skillsCount > 0 ? String(skillsCount) : undefined,
+          },
+          {
+            id: "rules" as const,
+            label: "Rules",
+            icon: ListChecks,
+            badge: rulesCount > 0 ? String(rulesCount) : undefined,
+          },
+        ]
+      : []),
     {
-      id: "skills",
-      label: "Skills",
-      icon: BookOpen,
-      badge: skillsCount > 0 ? String(skillsCount) : undefined,
-    },
-    {
-      id: "rules",
-      label: "Rules",
-      icon: ListChecks,
-      badge: rulesCount > 0 ? String(rulesCount) : undefined,
+      id: "mcp",
+      label: "MCP",
+      icon: Plug,
+      badge: mcpCount > 0 ? String(mcpCount) : undefined,
     },
   ];
 
@@ -186,6 +201,7 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [globalSubTab, setGlobalSubTab] = useState<SettingsDomainSubTab>("general");
+  const [nodeSubTab, setNodeSubTab] = useState<SettingsDomainSubTab>("general");
   const [projectSubTab, setProjectSubTab] = useState<SettingsDomainSubTab>("general");
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [globalSkills, setGlobalSkills] = useState<DiscoveredSkill[]>([]);
@@ -193,14 +209,35 @@ export function SettingsModal({
   const [globalRules, setGlobalRules] = useState<DiscoveredRule[]>([]);
   const [globalRulesDir, setGlobalRulesDir] = useState("~/.agents/rules");
   const [loadingGlobalExtensions, setLoadingGlobalExtensions] = useState(false);
+  const [mcpServers, setMcpServers] = useState<PublicMcpServerConfig[]>([]);
+  const [globalMcpRawJson, setGlobalMcpRawJson] = useState('{\n  "mcpServers": {}\n}\n');
+  const [globalMcpSecrets, setGlobalMcpSecrets] = useState<PublicMcpSecretEntry[]>([]);
+
+  const [nodeMcpServers, setNodeMcpServers] = useState<PublicMcpServerConfig[]>([]);
+  const [nodeMcpRawJson, setNodeMcpRawJson] = useState('{\n  "mcpServers": {}\n}\n');
+  const [nodeMcpSecrets, setNodeMcpSecrets] = useState<PublicMcpSecretEntry[]>([]);
+  const [nodeMcpInheritedSecretKeys, setNodeMcpInheritedSecretKeys] = useState<
+    Array<{ key: string; scope: McpScope }>
+  >([]);
+  const [loadingNodeExtensions, setLoadingNodeExtensions] = useState(false);
+  const loadedNodeExtensionsIdRef = useRef<string | null>(null);
+  const nodeExtensionsReqSeqRef = useRef(0);
+
   const [projectSkills, setProjectSkills] = useState<DiscoveredSkill[]>([]);
   const [projectSkillsDir, setProjectSkillsDir] = useState<string | undefined>(undefined);
   const [projectSkillsError, setProjectSkillsError] = useState<string | undefined>(undefined);
   const [projectRules, setProjectRules] = useState<DiscoveredRule[]>([]);
   const [projectRulesDir, setProjectRulesDir] = useState<string | undefined>(undefined);
   const [projectRulesError, setProjectRulesError] = useState<string | undefined>(undefined);
+  const [projectMcpServers, setProjectMcpServers] = useState<PublicMcpServerConfig[]>([]);
+  const [projectMcpRawJson, setProjectMcpRawJson] = useState('{\n  "mcpServers": {}\n}\n');
+  const [projectMcpSecrets, setProjectMcpSecrets] = useState<PublicMcpSecretEntry[]>([]);
+  const [projectMcpInheritedSecretKeys, setProjectMcpInheritedSecretKeys] = useState<
+    Array<{ key: string; scope: McpScope }>
+  >([]);
+  const [projectMcpFiles, setProjectMcpFiles] = useState<string[]>([]);
+  const [projectMcpError, setProjectMcpError] = useState<string | undefined>(undefined);
   const [loadingProjectExtensions, setLoadingProjectExtensions] = useState(false);
-  const [mcpServers, setMcpServers] = useState<PublicMcpServerConfig[]>([]);
   const loadedProjectExtensionsIdRef = useRef<string | null>(null);
   const projectExtensionsReqSeqRef = useRef(0);
 
@@ -312,12 +349,14 @@ export function SettingsModal({
   const loadGlobalExtensions = useCallback(async (refresh = false) => {
     setLoadingGlobalExtensions(true);
     try {
-      const ext = await api.getExtensions(null, { refresh });
+      const ext = await api.getExtensions({ refresh });
       setGlobalSkills(ext.skills.filter((s) => s.source === "global"));
       setGlobalSkillsDir(ext.globalSkillsDir);
       setGlobalRules(ext.rules.filter((r) => r.source === "global"));
       setGlobalRulesDir(ext.globalRulesDir);
       setMcpServers(ext.mcpServers);
+      setGlobalMcpRawJson(ext.mcpRawJson);
+      setGlobalMcpSecrets(ext.mcpSecrets);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to load global skills, rules & MCP", "error");
     } finally {
@@ -325,11 +364,32 @@ export function SettingsModal({
     }
   }, [onToast]);
 
+  const loadNodeExtensions = useCallback(async (nodeId: string, refresh = false) => {
+    const seq = ++nodeExtensionsReqSeqRef.current;
+    setLoadingNodeExtensions(true);
+    try {
+      const ext = await api.getExtensions({ nodeId, refresh });
+      if (seq !== nodeExtensionsReqSeqRef.current) return;
+      setNodeMcpServers(ext.mcpServers);
+      setNodeMcpRawJson(ext.mcpRawJson);
+      setNodeMcpSecrets(ext.mcpSecrets);
+      setNodeMcpInheritedSecretKeys(ext.mcpInheritedSecretKeys);
+    } catch (err) {
+      if (seq === nodeExtensionsReqSeqRef.current) {
+        onToast(err instanceof Error ? err.message : "Failed to load node MCP", "error");
+      }
+    } finally {
+      if (seq === nodeExtensionsReqSeqRef.current) {
+        setLoadingNodeExtensions(false);
+      }
+    }
+  }, [onToast]);
+
   const loadProjectExtensions = useCallback(async (projectId: string, refresh = false) => {
     const seq = ++projectExtensionsReqSeqRef.current;
     setLoadingProjectExtensions(true);
     try {
-      const ext = await api.getExtensions(projectId, { refresh });
+      const ext = await api.getExtensions({ projectId, refresh });
       if (seq !== projectExtensionsReqSeqRef.current) return;
       setProjectSkills(ext.skills.filter((s) => s.source === "project"));
       setProjectSkillsDir(ext.projectSkillsDir);
@@ -337,11 +397,18 @@ export function SettingsModal({
       setProjectRules(ext.rules.filter((r) => r.source === "project"));
       setProjectRulesDir(ext.projectRulesDir);
       setProjectRulesError(ext.projectRulesError);
+      setProjectMcpServers(ext.mcpServers);
+      setProjectMcpRawJson(ext.mcpRawJson);
+      setProjectMcpSecrets(ext.mcpSecrets);
+      setProjectMcpInheritedSecretKeys(ext.mcpInheritedSecretKeys);
+      setProjectMcpFiles(ext.projectMcpFiles ?? []);
+      setProjectMcpError(ext.projectMcpError);
     } catch (err) {
       if (seq === projectExtensionsReqSeqRef.current) {
         const msg = err instanceof Error ? err.message : "Failed to load project extensions";
         setProjectSkillsError(msg);
         setProjectRulesError(msg);
+        setProjectMcpError(msg);
       }
     } finally {
       if (seq === projectExtensionsReqSeqRef.current) {
@@ -369,10 +436,12 @@ export function SettingsModal({
   useEffect(() => {
     if (!open) {
       loadedProjectExtensionsIdRef.current = null;
+      loadedNodeExtensionsIdRef.current = null;
       return;
     }
     setActiveTab(initialTab);
     setGlobalSubTab(initialTab === "global" ? initialSubTab : "general");
+    setNodeSubTab(initialTab === "nodes" && initialSubTab === "mcp" ? "mcp" : "general");
     setProjectSubTab(initialTab === "projects" ? initialSubTab : "general");
     setLeftSearch("");
     void loadGlobalExtensionsRef.current(false);
@@ -434,6 +503,12 @@ export function SettingsModal({
     setProjectRules([]);
     setProjectRulesDir(undefined);
     setProjectRulesError(undefined);
+    setProjectMcpServers([]);
+    setProjectMcpRawJson('{\n  "mcpServers": {}\n}\n');
+    setProjectMcpSecrets([]);
+    setProjectMcpInheritedSecretKeys([]);
+    setProjectMcpFiles([]);
+    setProjectMcpError(undefined);
     void loadProjectExtensions(selectedProject.id, false);
   }, [open, activeTab, selectedProject?.id, loadProjectExtensions]);
 
@@ -441,6 +516,17 @@ export function SettingsModal({
     () => nodes.find((n) => n.id === selectedNodeId) ?? nodes[0] ?? null,
     [nodes, selectedNodeId],
   );
+
+  useEffect(() => {
+    if (!open || activeTab !== "nodes" || !selectedNode?.id) return;
+    if (loadedNodeExtensionsIdRef.current === selectedNode.id) return;
+    loadedNodeExtensionsIdRef.current = selectedNode.id;
+    setNodeMcpServers([]);
+    setNodeMcpRawJson('{\n  "mcpServers": {}\n}\n');
+    setNodeMcpSecrets([]);
+    setNodeMcpInheritedSecretKeys([]);
+    void loadNodeExtensions(selectedNode.id, false);
+  }, [open, activeTab, selectedNode?.id, loadNodeExtensions]);
 
   // Hydrate project override fields whenever the selected project changes
   const projSyncKey = selectedProject
@@ -670,12 +756,6 @@ export function SettingsModal({
       icon: Sparkles,
       badge: `${selectedModels.length}/${models.length}`,
     },
-    {
-      id: "mcp",
-      label: "MCP",
-      icon: Plug,
-      badge: mcpServers.length > 0 ? String(mcpServers.length) : undefined,
-    },
     { id: "runtime", label: "Runtime", icon: Cpu },
     { id: "notifications", label: "Notifications", icon: Bell },
     { id: "mobile", label: "Android App", icon: Smartphone },
@@ -814,6 +894,7 @@ export function SettingsModal({
                 onChange={setGlobalSubTab}
                 skillsCount={globalSkills.length}
                 rulesCount={globalRules.length}
+                mcpCount={mcpServers.length}
               />
             </div>
 
@@ -1009,6 +1090,26 @@ export function SettingsModal({
                 onToast={onToast}
               />
             )}
+
+            {globalSubTab === "mcp" && (
+              <McpSettingsTab
+                scope="global"
+                embedded
+                mcpServers={mcpServers}
+                rawJson={globalMcpRawJson}
+                secrets={globalMcpSecrets}
+                inheritedSecretKeys={[]}
+                loading={loadingGlobalExtensions}
+                onRefresh={() => loadGlobalExtensions(true)}
+                onUpdated={async () => {
+                  loadedNodeExtensionsIdRef.current = null;
+                  loadedProjectExtensionsIdRef.current = null;
+                  await loadGlobalExtensions(true);
+                  onExtensionsChanged?.();
+                }}
+                onToast={onToast}
+              />
+            )}
           </div>
         )}
 
@@ -1045,6 +1146,7 @@ export function SettingsModal({
                       onChange={setProjectSubTab}
                       skillsCount={projectSkills.length}
                       rulesCount={projectRules.length}
+                      mcpCount={projectMcpServers.length}
                     />
                   )}
                 </div>
@@ -1218,6 +1320,30 @@ export function SettingsModal({
                           rules={projectRules}
                           rulesDir={projectRulesDir}
                           rulesError={projectRulesError}
+                          loading={loadingProjectExtensions}
+                          onRefresh={() => loadProjectExtensions(selectedProject.id, true)}
+                          onUpdated={async () => {
+                            await loadProjectExtensions(selectedProject.id, true);
+                            onExtensionsChanged?.();
+                          }}
+                          onToast={onToast}
+                        />
+                      </div>
+                    )}
+
+                    {projectSubTab === "mcp" && (
+                      <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07]">
+                        <McpSettingsTab
+                          scope="project"
+                          projectId={selectedProject.id}
+                          nodeId={selectedProject.nodeId ?? undefined}
+                          embedded
+                          mcpServers={projectMcpServers}
+                          rawJson={projectMcpRawJson}
+                          secrets={projectMcpSecrets}
+                          inheritedSecretKeys={projectMcpInheritedSecretKeys}
+                          projectMcpFiles={projectMcpFiles}
+                          projectMcpError={projectMcpError}
                           loading={loadingProjectExtensions}
                           onRefresh={() => loadProjectExtensions(selectedProject.id, true)}
                           onUpdated={async () => {
@@ -1522,50 +1648,49 @@ export function SettingsModal({
           </div>
         )}
 
-        {/* TAB: MCP */}
-        {activeTab === "mcp" && (
-          <McpSettingsTab
-            mcpServers={mcpServers}
-            onUpdated={async () => {
-              await loadGlobalExtensions();
-              onExtensionsChanged?.();
-            }}
-            onToast={onToast}
-          />
-        )}
-
         {/* TAB: NODES — middle layer of global > node > project */}
         {activeTab === "nodes" && (
           <div className="space-y-3">
-            <div className="flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-xl bg-agy-surface/70 border border-white/[0.07]">
-              <Server className="w-4 h-4 text-amber-400 shrink-0" />
-              <span className="text-xs font-medium text-zinc-300 shrink-0">Node</span>
-              <select
-                value={selectedNode?.id ?? ""}
-                onChange={(e) => setSelectedNodeId(e.target.value)}
-                className="min-w-0 flex-1 sm:max-w-72 bg-agy-canvas border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-medium text-zinc-100 focus:outline-none focus:border-amber-400/50"
-              >
-                {nodes.map((n) => (
-                  <option key={n.id} value={n.id} className="bg-agy-surface">
-                    {n.name}
-                    {n.online ? "" : " (offline)"}
-                  </option>
-                ))}
-              </select>
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-xl bg-agy-surface/70 border border-white/[0.07] min-w-0 flex-1">
+                <Server className="w-4 h-4 text-amber-400 shrink-0" />
+                <span className="text-xs font-medium text-zinc-300 shrink-0">Node</span>
+                <select
+                  value={selectedNode?.id ?? ""}
+                  onChange={(e) => setSelectedNodeId(e.target.value)}
+                  className="min-w-0 flex-1 sm:max-w-72 bg-agy-canvas border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-medium text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                >
+                  {nodes.map((n) => (
+                    <option key={n.id} value={n.id} className="bg-agy-surface">
+                      {n.name}
+                      {n.online ? "" : " (offline)"}
+                    </option>
+                  ))}
+                </select>
+                {selectedNode && (
+                  <span className="hidden sm:inline-flex items-center gap-1.5 ml-auto text-[11px] font-mono text-zinc-500 shrink-0">
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        selectedNode.online ? "bg-emerald-400" : "bg-zinc-600"
+                      }`}
+                    />
+                    {selectedNode.online ? "online" : "offline"}
+                    {selectedNode.platform ? ` · ${selectedNode.platform}` : ""}
+                    {selectedNode.version ? ` · ${selectedNode.version}` : ""}
+                  </span>
+                )}
+              </div>
+
               {selectedNode && (
-                <span className="hidden sm:inline-flex items-center gap-1.5 ml-auto text-[11px] font-mono text-zinc-500 shrink-0">
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      selectedNode.online ? "bg-emerald-400" : "bg-zinc-600"
-                    }`}
-                  />
-                  {selectedNode.online ? "online" : "offline"}
-                  {selectedNode.platform ? ` · ${selectedNode.platform}` : ""}
-                  {selectedNode.version ? ` · ${selectedNode.version}` : ""}
-                </span>
+                <DomainSubTabs
+                  value={nodeSubTab}
+                  onChange={setNodeSubTab}
+                  showSkillsRules={false}
+                  mcpCount={nodeMcpServers.length}
+                />
               )}
             </div>
-            {selectedNode && (
+            {selectedNode && nodeSubTab === "general" && (
               <div className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,1.35fr)] gap-3">
                 {/* Left: model override + node facts */}
                 <div className="flex flex-col gap-3">
@@ -1716,6 +1841,29 @@ export function SettingsModal({
                 </div>
               </div>
             )}
+
+            {selectedNode && nodeSubTab === "mcp" && (
+              <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07]">
+                <McpSettingsTab
+                  scope="node"
+                  nodeId={selectedNode.id}
+                  nodeName={selectedNode.name}
+                  embedded
+                  mcpServers={nodeMcpServers}
+                  rawJson={nodeMcpRawJson}
+                  secrets={nodeMcpSecrets}
+                  inheritedSecretKeys={nodeMcpInheritedSecretKeys}
+                  loading={loadingNodeExtensions}
+                  onRefresh={() => loadNodeExtensions(selectedNode.id, true)}
+                  onUpdated={async () => {
+                    loadedProjectExtensionsIdRef.current = null;
+                    await loadNodeExtensions(selectedNode.id, true);
+                    onExtensionsChanged?.();
+                  }}
+                  onToast={onToast}
+                />
+              </div>
+            )}
           </div>
         )}
 
@@ -1849,18 +1997,18 @@ export function SettingsModal({
           {activeTab === "projects" && selectedProject
             ? projectSubTab === "general"
               ? `Đang chỉnh sửa cấp Project: ${selectedProject.name}`
-              : "Thay đổi ở Project Skills & Rules được lưu ngay lập tức"
+              : "Thay đổi ở Project Extensions & MCP được lưu ngay lập tức"
             : activeTab === "nodes" && selectedNode
-              ? `Đang chỉnh sửa cấp Node: ${selectedNode.name}`
+              ? nodeSubTab === "general"
+                ? `Đang chỉnh sửa cấp Node: ${selectedNode.name}`
+                : "Thay đổi ở Node MCP được lưu ngay lập tức"
               : activeTab === "global" && globalSubTab !== "general"
-                ? "Thay đổi ở Global Skills & Rules được lưu ngay lập tức"
-                : activeTab === "mcp"
-                  ? "Thay đổi ở MCP được lưu ngay lập tức"
-                  : activeTab === "observability"
-                    ? "Observability & LLM wire — chỉ đọc"
-                    : activeTab === "notifications" || activeTab === "mobile"
-                      ? "Thông báo & ứng dụng Android"
-                      : "Đang chỉnh sửa cấp Global"}
+                ? "Thay đổi ở Global Extensions & MCP được lưu ngay lập tức"
+                : activeTab === "observability"
+                  ? "Observability & LLM wire — chỉ đọc"
+                  : activeTab === "notifications" || activeTab === "mobile"
+                    ? "Thông báo & ứng dụng Android"
+                    : "Đang chỉnh sửa cấp Global"}
         </span>
         <div className="flex items-center gap-2 shrink-0 ml-auto">
           <Button variant="secondary" size="md" onClick={onClose}>
@@ -1880,18 +2028,19 @@ export function SettingsModal({
               </Button>
             ) : null
           ) : activeTab === "nodes" ? (
-            <Button
-              variant="primary"
-              size="md"
-              disabled={saving || !selectedNode}
-              onClick={() => void handleSaveNode()}
-              className="gap-1.5 font-semibold"
-            >
-              <Save className="w-3.5 h-3.5" />
-              <span>{saving ? "Saving..." : "Save Node Settings"}</span>
-            </Button>
+            nodeSubTab === "general" ? (
+              <Button
+                variant="primary"
+                size="md"
+                disabled={saving || !selectedNode}
+                onClick={() => void handleSaveNode()}
+                className="gap-1.5 font-semibold"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{saving ? "Saving..." : "Save Node Settings"}</span>
+              </Button>
+            ) : null
           ) : (activeTab === "global" && globalSubTab !== "general") ||
-            activeTab === "mcp" ||
             activeTab === "observability" ||
             activeTab === "notifications" ||
             activeTab === "mobile" ? null : (

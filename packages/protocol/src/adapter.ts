@@ -47,6 +47,18 @@ export interface NodeMcpConfig {
   projectPath?: string;
 }
 
+export interface ExtMcpServerEndpoint {
+  name: string;
+  url: string;
+  approveTools?: string[];
+}
+
+export interface ExtMcpTurnConfig {
+  bearerToken: string;
+  envVarName: string;
+  servers: ExtMcpServerEndpoint[];
+}
+
 export interface RunTurnInput {
   sessionId: string;
   turnId: string;
@@ -62,6 +74,7 @@ export interface RunTurnInput {
   proxyConfig?: ProxyConfig;
   taskMcp?: TaskMcpConfig;
   nodeMcp?: NodeMcpConfig;
+  extMcp?: ExtMcpTurnConfig;
   mcpServers?: McpServerRuntimeConfig[];
 }
 

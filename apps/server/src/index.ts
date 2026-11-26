@@ -29,6 +29,8 @@ import { maskSecretValue, type RedactContext } from "./logging/redact.js";
 import { LogStore } from "./logging/store.js";
 import { ModelCatalogService } from "./models/catalog.js";
 import { AndroidReleaseService } from "./android/release-service.js";
+import { collectMcpSecretsForRedaction } from "./extensions/manager.js";
+import { ExtMcpProxy } from "./extensions/mcp-proxy.js";
 import { NotificationService } from "./notifications/service.js";
 import { NodeMcpServer } from "./nodes/mcp-server.js";
 import { SfClient } from "./nodes/sf-client.js";
@@ -99,6 +101,7 @@ const registry = new AdapterRegistry({
 let llmProxyRef: LlmProxyManager | null = null;
 let taskMcpRef: TaskMcpServer | null = null;
 let nodeMcpRef: NodeMcpServer | null = null;
+let extMcpRef: ExtMcpProxy | null = null;
 const redactContext: RedactContext = {
   getExactSecrets: () => {
     const out: Array<{ value: string; mask: string }> = [];
@@ -132,14 +135,10 @@ const redactContext: RedactContext = {
     if (nodeMcpRef) {
       out.push(...nodeMcpRef.getActiveEphemeralSecrets());
     }
-    const storedForRedact = loadStoredConfig();
-    for (const srv of Object.values(storedForRedact.mcpServers ?? {})) {
-      for (const [k, v] of Object.entries(srv.env ?? {})) {
-        if (v && v.length >= 6 && /(key|token|secret|pass|pwd|auth|cred|private)/i.test(k)) {
-          out.push({ value: v, mask: maskSecretValue(v) });
-        }
-      }
+    if (extMcpRef) {
+      out.push(...extMcpRef.getActiveEphemeralSecrets());
     }
+    out.push(...collectMcpSecretsForRedaction(loadStoredConfig()));
     return out;
   },
 };
@@ -256,12 +255,20 @@ const taskMcpServer = new TaskMcpServer({
 });
 taskMcpRef = taskMcpServer;
 
+const extMcpProxy = new ExtMcpProxy({
+  portProvider: getListeningPort,
+  sfClient,
+  bus: loggerBus,
+});
+extMcpRef = extMcpProxy;
+
 sessionManager.setTaskServices({
   taskManager,
   scheduleManager,
   wakeupDispatcher,
   mcpServer: taskMcpServer,
   nodeMcpServer,
+  extMcpProxy,
   sfClient,
 });
 
@@ -303,6 +310,7 @@ const deps: ServerDeps = {
   wakeupDispatcher,
   taskMcpServer,
   nodeMcpServer,
+  extMcpProxy,
   cfAccessVerifier,
   notifications,
   androidReleases,
@@ -326,6 +334,8 @@ registerLogRoutes(app, deps);
 app.all("/llm-proxy/*", (c) => llmProxy.handleProxyRequest(c));
 app.all("/internal/mcp", (c) => taskMcpServer.handleRequest(c));
 app.all("/internal/node-mcp", (c) => nodeMcpServer.handleRequest(c));
+app.all("/internal/ext-mcp", (c) => extMcpProxy.handleLazyBridgeRequest(c));
+app.all("/internal/ext-mcp/:name", (c) => extMcpProxy.handleRequest(c));
 
 // Static fallback for production build (apps/web/dist)
 const webDistDir = path.resolve(__dirname, "../../web/dist");
@@ -403,6 +413,7 @@ const shutdown = async () => {
   wakeupDispatcher.disposeAll();
   taskMcpServer.disposeAll();
   nodeMcpServer.disposeAll();
+  extMcpProxy.disposeAll();
   sfClient.dispose();
   llmProxy.disposeAll();
   await sessionManager.abortAllAndShutdown(3000);

@@ -60,6 +60,7 @@ export interface SessionTaskServices {
   wakeupDispatcher: WakeupDispatcher;
   mcpServer: TaskMcpServer;
   nodeMcpServer?: import("../nodes/mcp-server.js").NodeMcpServer;
+  extMcpProxy?: import("../extensions/mcp-proxy.js").ExtMcpProxy;
   sfClient?: import("../nodes/sf-client.js").SfClient;
 }
 
@@ -1345,6 +1346,7 @@ export class AgentSessionManager {
     let usedPendingCompaction = false;
     let taskMcp: import("@studio/protocol").TaskMcpConfig | undefined;
     let nodeMcp: import("@studio/protocol").NodeMcpConfig | undefined;
+    let extMcp: import("@studio/protocol").ExtMcpTurnConfig | undefined;
     const proxyConfig =
       this.obs && params.apiKey
         ? this.obs.proxy.issueTurnProxyConfig({
@@ -1454,10 +1456,21 @@ export class AgentSessionManager {
       const resolvedExt = await resolveTurnExtensions({
         prompt: params.prompt,
         projectTarget,
+        nodeId: session.nodeId ?? undefined,
         stored: loadStoredConfig(),
         sfClient: this.taskServices?.sfClient,
         signal: rt.abortController.signal,
       });
+
+      if (params.adapterId === "codex" && this.taskServices?.extMcpProxy) {
+        extMcp = this.taskServices.extMcpProxy.registerTurnToken({
+          sessionId: session.id,
+          turnId,
+          workDir,
+          servers: resolvedExt.mcpServers,
+          abortSignal: rt.abortController.signal,
+        });
+      }
 
       const effectiveSystemPrompt = [
         baseSystemPrompt,
@@ -1487,17 +1500,37 @@ export class AgentSessionManager {
         );
       }
 
+      if (resolvedExt.projectMcpError) {
+        this.obs?.bus.warn(
+          "agent",
+          "extensions.mcp_scan_failed",
+          `Failed to scan project MCP config: ${resolvedExt.projectMcpError}`,
+          {
+            traceId,
+            sessionId: session.id,
+            turnId,
+            adapterId: params.adapterId,
+            data: {
+              nodeId: session.nodeId ?? null,
+              projectPath: nodeProjectPath || null,
+              error: resolvedExt.projectMcpError,
+            },
+          },
+        );
+      }
+
       if (
         resolvedExt.activatedSkills.length > 0 ||
         resolvedExt.mandatoryRules.length > 0 ||
         resolvedExt.indexedSkills.length > 0 ||
         resolvedExt.indexedRules.length > 0 ||
-        resolvedExt.activatedMcpServers.length > 0
+        resolvedExt.activatedMcpServers.length > 0 ||
+        resolvedExt.lazyMcpServers.length > 0
       ) {
         this.obs?.bus.info(
           "agent",
           "extensions.resolved",
-          `Activated skills=[${resolvedExt.activatedSkills.join(",") || "none"}] mandatoryRules=[${resolvedExt.mandatoryRules.join(",") || "none"}] indexedSkills=${resolvedExt.indexedSkills.length} indexedRules=${resolvedExt.indexedRules.length} mcp=[${resolvedExt.activatedMcpServers.join(",") || "none"}]`,
+          `Activated skills=[${resolvedExt.activatedSkills.join(",") || "none"}] mandatoryRules=[${resolvedExt.mandatoryRules.join(",") || "none"}] indexedSkills=${resolvedExt.indexedSkills.length} indexedRules=${resolvedExt.indexedRules.length} mcp=[${resolvedExt.activatedMcpServers.join(",") || "none"}] lazyMcp=[${resolvedExt.lazyMcpServers.join(",") || "none"}]`,
           {
             traceId,
             sessionId: session.id,
@@ -1510,6 +1543,7 @@ export class AgentSessionManager {
               indexedSkills: resolvedExt.indexedSkills,
               indexedRules: resolvedExt.indexedRules,
               activatedMcpServers: resolvedExt.activatedMcpServers,
+              lazyMcpServers: resolvedExt.lazyMcpServers,
               requestedMcpTools: resolvedExt.requestedMcpTools,
             },
           },
@@ -1607,6 +1641,7 @@ export class AgentSessionManager {
           proxyConfig,
           taskMcp,
           nodeMcp,
+          extMcp,
           mcpServers: resolvedExt.mcpServers,
         },
         adapterEmit,
@@ -1644,6 +1679,9 @@ export class AgentSessionManager {
       }
       if (nodeMcp && this.taskServices?.nodeMcpServer) {
         this.taskServices.nodeMcpServer.revokeTurnToken(nodeMcp.bearerToken);
+      }
+      if (extMcp && this.taskServices?.extMcpProxy) {
+        this.taskServices.extMcpProxy.revokeTurnToken(extMcp.bearerToken);
       }
       if (rt.flushTimer) {
         clearTimeout(rt.flushTimer);

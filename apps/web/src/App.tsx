@@ -742,16 +742,17 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const fetchSlashCommands = useCallback(
     async (
       projectId: string | null,
+      nodeId: string | null,
       opts?: { refresh?: boolean; clearProjectCommands?: boolean },
     ) => {
       const seq = ++slashReqSeqRef.current;
-      slashFetchedProjectRef.current = projectId;
+      slashFetchedProjectRef.current = `${projectId ?? ""}|${nodeId ?? ""}`;
       if (opts?.clearProjectCommands) {
-        setSlashCommands((prev) => prev.filter((item) => item.source !== "project"));
+        setSlashCommands((prev) => prev.filter((item) => item.source === "global"));
       }
       setSlashCommandsLoading(true);
       try {
-        const res = await api.getSlashCommands(projectId, { refresh: opts?.refresh });
+        const res = await api.getSlashCommands(projectId, { nodeId, refresh: opts?.refresh });
         if (seq !== slashReqSeqRef.current) return;
         setSlashCommands(res.commands);
         setSlashCommandsError(res.projectSkillsError);
@@ -768,23 +769,31 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   );
 
   const activeSessionProjectId = activeSession?.projectId ?? null;
+  const activeSessionNodeId = activeSession?.nodeId ?? workspaceNodeId ?? null;
   useEffect(() => {
-    const projectChanged = slashFetchedProjectRef.current !== activeSessionProjectId;
+    const scopeKey = `${activeSessionProjectId ?? ""}|${activeSessionNodeId ?? ""}`;
+    const scopeChanged = slashFetchedProjectRef.current !== scopeKey;
     const workspaceRefreshed =
       studio.workspaceRefreshNonce !== prevWorkspaceRefreshNonceRef.current;
     prevWorkspaceRefreshNonceRef.current = studio.workspaceRefreshNonce;
 
-    void fetchSlashCommands(activeSessionProjectId, {
+    void fetchSlashCommands(activeSessionProjectId, activeSessionNodeId, {
       refresh: workspaceRefreshed || extensionsRevision > 0,
-      clearProjectCommands: projectChanged,
+      clearProjectCommands: scopeChanged,
     });
-  }, [activeSessionProjectId, extensionsRevision, studio.workspaceRefreshNonce, fetchSlashCommands]);
+  }, [
+    activeSessionProjectId,
+    activeSessionNodeId,
+    extensionsRevision,
+    studio.workspaceRefreshNonce,
+    fetchSlashCommands,
+  ]);
 
   const handleSlashPaletteOpen = useCallback(() => {
     if (!slashCommandsLoading && Date.now() - slashLastFetchedAtRef.current > 10_000) {
-      void fetchSlashCommands(activeSessionProjectId, { refresh: true });
+      void fetchSlashCommands(activeSessionProjectId, activeSessionNodeId, { refresh: true });
     }
-  }, [activeSessionProjectId, slashCommandsLoading, fetchSlashCommands]);
+  }, [activeSessionProjectId, activeSessionNodeId, slashCommandsLoading, fetchSlashCommands]);
 
   const canShowDrawer = Boolean(
     showDrawer &&

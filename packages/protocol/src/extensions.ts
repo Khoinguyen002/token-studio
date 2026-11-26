@@ -60,6 +60,63 @@ export const McpToolSummarySchema = z.object({
 });
 export type McpToolSummary = z.infer<typeof McpToolSummarySchema>;
 
+export const McpScopeSchema = z.enum(["global", "node", "project"]);
+export type McpScope = z.infer<typeof McpScopeSchema>;
+
+export const McpSourceKindSchema = z.enum([
+  "global",
+  "node",
+  "project-hub",
+  "project-repo-agents",
+  "project-repo-root",
+]);
+export type McpSourceKind = z.infer<typeof McpSourceKindSchema>;
+
+export const McpRunOnSchema = z.enum(["hub", "node"]);
+export type McpRunOn = z.infer<typeof McpRunOnSchema>;
+
+export const McpPrefOverrideSchema = z.object({
+  enabled: z.boolean().optional(),
+  loadMode: ExtensionLoadModeSchema.optional(),
+  approvedCommandHash: z.string().optional(),
+});
+export type McpPrefOverride = z.infer<typeof McpPrefOverrideSchema>;
+
+export const McpTestCacheEntrySchema = z.object({
+  cachedTools: z.array(McpToolSummarySchema).optional(),
+  lastTestedAt: z.number().int().nonnegative().optional(),
+  lastTestError: z.string().optional(),
+});
+export type McpTestCacheEntry = z.infer<typeof McpTestCacheEntrySchema>;
+
+export const McpSecretKeySchema = z
+  .string()
+  .trim()
+  .min(1, "Secret key is required")
+  .max(128, "Secret key must be at most 128 characters")
+  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "Secret key must match [A-Za-z_][A-Za-z0-9_]*");
+
+export interface PublicMcpSecretEntry {
+  key: string;
+  value: string;
+  masked: boolean;
+  scope: McpScope;
+}
+
+export function isValidMcpUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const normalized = trimmed
+    .replace(/:\$\{[A-Za-z_][A-Za-z0-9_]*\}/g, ":8080")
+    .replace(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/g, "placeholder");
+  try {
+    const parsed = new URL(normalized);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export const McpServerNameSchema = z
   .string()
   .trim()
@@ -72,12 +129,15 @@ export const McpServerConfigSchema = z.object({
   transport: z.enum(["stdio", "http"]),
   enabled: z.boolean().default(true),
   loadMode: ExtensionLoadModeSchema.default("on-demand"),
+  runOn: McpRunOnSchema.optional(),
   // stdio fields
   command: z.string().trim().min(1).optional(),
   args: z.array(z.string()).optional(),
   env: z.record(z.string(), z.string()).optional(),
+  cwd: z.string().trim().max(1024).optional(),
   // http fields
-  url: z.string().trim().url().optional(),
+  url: z.string().trim().refine(isValidMcpUrl, "Invalid MCP URL").optional(),
+  headers: z.record(z.string(), z.string()).optional(),
   bearerTokenEnvVar: z
     .string()
     .trim()
@@ -95,11 +155,27 @@ export interface PublicMcpServerConfig {
   transport: "stdio" | "http";
   enabled: boolean;
   loadMode: ExtensionLoadMode;
+  runOn: McpRunOn;
+  explicitRunOn?: McpRunOn;
+  scope: McpScope;
+  source: McpSourceKind;
+  sourceFile?: string;
+  inherited?: boolean;
+  hasPrefOverride?: boolean;
+  overridesScope?: McpScope;
+  needsApproval?: boolean;
+  commandHash?: string;
+  referencedVars: string[];
+  missingVars: string[];
+  editable: boolean;
   command?: string;
   args?: string[];
+  cwd?: string;
   /** Env entries with secret values masked; UI sends "__KEEP__" to preserve unchanged secrets */
   envEntries: Array<{ key: string; value: string; masked: boolean }>;
   url?: string;
+  /** HTTP headers with secret values masked; UI sends "__KEEP__" to preserve unchanged secrets */
+  headerEntries: Array<{ key: string; value: string; masked: boolean }>;
   bearerTokenEnvVar?: string;
   cachedTools: McpToolSummary[];
   lastTestedAt?: number;
@@ -110,11 +186,20 @@ export interface McpServerRuntimeConfig {
   name: string;
   transport: "stdio" | "http";
   enabledForTurn: boolean;
+  runOn: McpRunOn;
+  scope: McpScope;
+  source: McpSourceKind;
   command?: string;
   args?: string[];
   env?: Record<string, string>;
+  expandEnvKeys?: string[];
+  cwd?: string;
   url?: string;
+  headers?: Record<string, string>;
   bearerTokenEnvVar?: string;
+  cachedTools?: McpToolSummary[];
+  nodeId?: string;
+  projectPath?: string;
 }
 
 export interface SlashCommandItem {
@@ -123,7 +208,7 @@ export interface SlashCommandItem {
   label: string;
   kind: "skill" | "mcp" | "mcp_tool";
   description: string;
-  source?: "global" | "project";
+  source?: "global" | "node" | "project";
   loadMode: ExtensionLoadMode;
   aliases?: string[];
   serverName?: string;
@@ -159,14 +244,40 @@ export const UpsertGlobalRuleBodySchema = z.object({
   loadMode: ExtensionLoadModeSchema.default("on-demand"),
 });
 
+function refineMcpScopeTarget(
+  val: { scope: McpScope; nodeId?: string; projectId?: string },
+  ctx: z.RefinementCtx,
+): void {
+  if (val.scope === "node" && !val.nodeId) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["nodeId"],
+      message: "nodeId is required when scope is 'node'",
+    });
+  }
+  if (val.scope === "project" && !val.projectId) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["projectId"],
+      message: "projectId is required when scope is 'project'",
+    });
+  }
+}
+
 export const UpsertMcpServerBodySchema = z
   .object({
+    scope: McpScopeSchema.default("global"),
+    nodeId: z.string().trim().min(1).optional(),
+    projectId: z.string().trim().min(1).optional(),
+    originalName: McpServerNameSchema.optional(),
     name: McpServerNameSchema,
     transport: z.enum(["stdio", "http"]),
     enabled: z.boolean().default(true),
     loadMode: ExtensionLoadModeSchema.default("on-demand"),
+    runOn: McpRunOnSchema.optional(),
     command: z.string().trim().optional(),
     args: z.array(z.string()).optional(),
+    cwd: z.string().trim().max(1024).optional(),
     envEntries: z
       .array(
         z.object({
@@ -176,9 +287,18 @@ export const UpsertMcpServerBodySchema = z
       )
       .optional(),
     url: z.string().trim().optional(),
+    headerEntries: z
+      .array(
+        z.object({
+          key: z.string().trim().min(1),
+          value: z.string(),
+        }),
+      )
+      .optional(),
     bearerTokenEnvVar: z.string().trim().optional(),
   })
   .superRefine((val, ctx) => {
+    refineMcpScopeTarget(val, ctx);
     if (val.transport === "stdio" && !val.command) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -193,23 +313,12 @@ export const UpsertMcpServerBodySchema = z
           path: ["url"],
           message: "URL is required for HTTP MCP servers",
         });
-      } else {
-        try {
-          const parsed = new URL(val.url);
-          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-            ctx.addIssue({
-              code: z.ZodIssueCode.custom,
-              path: ["url"],
-              message: "URL must start with http:// or https://",
-            });
-          }
-        } catch {
-          ctx.addIssue({
-            code: z.ZodIssueCode.custom,
-            path: ["url"],
-            message: "Invalid MCP URL",
-          });
-        }
+      } else if (!isValidMcpUrl(val.url)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["url"],
+          message: "Invalid MCP URL (must start with http:// or https://)",
+        });
       }
       if (val.bearerTokenEnvVar && !/^[A-Z0-9_]+$/.test(val.bearerTokenEnvVar)) {
         ctx.addIssue({
@@ -220,3 +329,56 @@ export const UpsertMcpServerBodySchema = z
       }
     }
   });
+
+export const SaveRawMcpConfigBodySchema = z
+  .object({
+    scope: McpScopeSchema.default("global"),
+    nodeId: z.string().trim().min(1).optional(),
+    projectId: z.string().trim().min(1).optional(),
+    rawJson: z.string().max(512_000),
+  })
+  .superRefine(refineMcpScopeTarget);
+
+export const UpdateMcpPrefBodySchema = z
+  .object({
+    scope: McpScopeSchema,
+    nodeId: z.string().trim().min(1).optional(),
+    projectId: z.string().trim().min(1).optional(),
+    enabled: z.boolean().optional(),
+    loadMode: ExtensionLoadModeSchema.optional(),
+    approveCommandHash: z.string().trim().min(1).max(128).optional(),
+    reset: z.boolean().optional(),
+  })
+  .superRefine(refineMcpScopeTarget);
+
+export const TestMcpServerBodySchema = z
+  .object({
+    scope: McpScopeSchema.default("global"),
+    nodeId: z.string().trim().min(1).optional(),
+    projectId: z.string().trim().min(1).optional(),
+  })
+  .superRefine(refineMcpScopeTarget);
+
+export const ReplaceMcpSecretsBodySchema = z
+  .object({
+    scope: McpScopeSchema.default("global"),
+    nodeId: z.string().trim().min(1).optional(),
+    projectId: z.string().trim().min(1).optional(),
+    entries: z.array(
+      z.object({
+        key: McpSecretKeySchema,
+        value: z.string().max(16_384),
+      }),
+    ),
+  })
+  .superRefine(refineMcpScopeTarget);
+
+export const UpsertMcpSecretBodySchema = z
+  .object({
+    scope: McpScopeSchema.default("global"),
+    nodeId: z.string().trim().min(1).optional(),
+    projectId: z.string().trim().min(1).optional(),
+    key: McpSecretKeySchema,
+    value: z.string().max(16_384),
+  })
+  .superRefine(refineMcpScopeTarget);

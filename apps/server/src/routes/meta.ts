@@ -1,19 +1,31 @@
 import fs from "node:fs";
 import {
   isNightDiscountActive,
+  McpScopeSchema,
+  ReplaceMcpSecretsBodySchema,
+  SaveRawMcpConfigBodySchema,
+  TestMcpServerBodySchema,
   TOKEN_PLAN_ENDPOINTS,
+  UpdateMcpPrefBodySchema,
   UpdateRulePrefBodySchema,
   UpdateSettingsSchema,
   UpdateSkillPrefBodySchema,
   UpsertGlobalRuleBodySchema,
   UpsertGlobalSkillBodySchema,
+  UpsertMcpSecretBodySchema,
   UpsertMcpServerBodySchema,
+  type McpPrefOverride,
+  type McpScope,
   type McpServerConfig,
+  type McpTestCacheEntry,
+  type PublicMcpSecretEntry,
   type RulePreference,
 } from "@studio/protocol";
 import type { Hono } from "hono";
-import { loadStoredConfig, saveStoredConfig } from "../config.js";
+import { loadStoredConfig, saveStoredConfig, type StoredConfig } from "../config.js";
 import {
+  buildMcpPrefKey,
+  buildMcpSecretScopeKey,
   buildScopedPrefKey,
   deleteGlobalRule,
   deleteGlobalSkill,
@@ -23,13 +35,18 @@ import {
   findScopedPrefByKey,
   getGlobalRulesDir,
   getGlobalSkillsDir,
+  getScopeMcpServersBucket,
+  KEEP_SECRET_PLACEHOLDER,
   listSlashCommands,
   mergeMcpEnvEntries,
+  mergeMcpHeaderEntries,
+  parseRawMcpConfigJson,
   readGlobalRuleDetail,
   readGlobalSkillDetail,
   renameScopedPref,
-  testMcpServer,
-  toPublicMcpServer,
+  RESERVED_MCP_NAMES,
+  resolveScopedMcpServers,
+  setScopeMcpServersBucket,
   upsertGlobalRule,
   upsertGlobalSkill,
   upsertScopedPref,
@@ -203,15 +220,30 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
 
   app.get("/api/extensions", async (c) => {
     const forceRefresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
-    const target = await resolveOptionalProjectTarget(c.req.query("projectId"));
+    const rawProjectId = c.req.query("projectId")?.trim();
+    const rawNodeId = c.req.query("nodeId")?.trim();
+    const target = await resolveOptionalProjectTarget(rawProjectId);
     const stored = loadStoredConfig();
-    const discovered = await discoverExtensions(target, stored, {
-      sfClient,
-      forceRefresh,
-    });
-    const mcpServers = Object.values(stored.mcpServers ?? {})
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .map(toPublicMcpServer);
+
+    const mcpScope: McpScope = target ? "project" : rawNodeId ? "node" : "global";
+    const mcpNodeId = target?.kind === "remote" ? target.nodeId : rawNodeId;
+    const mcpProjectId = target?.projectId;
+
+    const [discovered, resolvedMcp] = await Promise.all([
+      discoverExtensions(target, stored, {
+        sfClient,
+        forceRefresh,
+      }),
+      resolveScopedMcpServers({
+        scope: mcpScope,
+        nodeId: mcpNodeId,
+        projectId: mcpProjectId,
+        projectTarget: target,
+        stored,
+        sfClient,
+        forceRefresh,
+      }),
+    ]);
 
     return c.json({
       globalSkillsDir: getGlobalSkillsDir(),
@@ -222,15 +254,23 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       projectRulesDir: discovered.projectRulesDir,
       projectRulesError: discovered.projectRulesError,
       rules: discovered.rules,
-      mcpServers,
+      mcpServers: resolvedMcp.effectiveServers,
+      mcpRawJson: resolvedMcp.rawJson,
+      mcpSecrets: resolvedMcp.secrets,
+      mcpInheritedSecretKeys: resolvedMcp.inheritedSecretKeys,
+      projectMcpFiles: resolvedMcp.projectMcpFiles,
+      projectMcpError: resolvedMcp.projectMcpError,
+      mcpScope: resolvedMcp.scope,
     });
   });
 
   app.get("/api/extensions/slash-commands", async (c) => {
     const forceRefresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
     const target = await resolveOptionalProjectTarget(c.req.query("projectId"));
+    const nodeId = c.req.query("nodeId")?.trim() || undefined;
     const stored = loadStoredConfig();
     const result = await listSlashCommands(target, stored, {
+      nodeId,
       sfClient,
       forceRefresh,
     });
@@ -418,6 +458,74 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
     }
   });
 
+  async function resolveMcpRouteContext(
+    scope: McpScope,
+    nodeId?: string,
+    projectId?: string,
+  ): Promise<{
+    scope: McpScope;
+    scopeId?: string;
+    nodeId?: string;
+    projectId?: string;
+    projectTarget?: SkillProjectTarget;
+    localWorkDir?: string;
+  }> {
+    if (scope === "project") {
+      const pid = projectId?.trim();
+      if (!pid) throw new ExtensionCrudError("projectId is required for project MCP scope", 400);
+      const proj = repo.getProject(pid);
+      if (!proj) throw new ExtensionCrudError(`Project not found: ${pid}`, 404);
+      const projectTarget = await resolveOptionalProjectTarget(pid);
+      return {
+        scope: "project",
+        scopeId: proj.id,
+        projectId: proj.id,
+        nodeId: proj.nodeId ?? (nodeId?.trim() || undefined),
+        projectTarget,
+        localWorkDir: !proj.nodeId ? proj.path : undefined,
+      };
+    }
+    if (scope === "node") {
+      const nid = nodeId?.trim();
+      if (!nid) throw new ExtensionCrudError("nodeId is required for node MCP scope", 400);
+      return { scope: "node", scopeId: nid, nodeId: nid };
+    }
+    return { scope: "global" };
+  }
+
+  function removeCaseInsensitiveEntry<T>(
+    map: Record<string, T> | undefined,
+    key: string,
+  ): { next: Record<string, T>; removedKey?: string; removedValue?: T } {
+    const lower = key.toLowerCase();
+    const next: Record<string, T> = {};
+    let removedKey: string | undefined;
+    let removedValue: T | undefined;
+    for (const [k, v] of Object.entries(map ?? {})) {
+      if (k.toLowerCase() === lower && removedKey === undefined) {
+        removedKey = k;
+        removedValue = v;
+        continue;
+      }
+      next[k] = v;
+    }
+    return { next, removedKey, removedValue };
+  }
+
+  function toPublicSecretEntries(
+    bucket: Record<string, string> | undefined,
+    scope: McpScope,
+  ): PublicMcpSecretEntry[] {
+    return Object.entries(bucket ?? {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, value]) => ({
+        key,
+        value: value.length > 0 ? KEEP_SECRET_PLACEHOLDER : "",
+        masked: value.length > 0,
+        scope,
+      }));
+  }
+
   app.post("/api/extensions/mcp", async (c) => {
     const parsed = UpsertMcpServerBodySchema.safeParse(await c.req.json());
     if (!parsed.success) {
@@ -425,69 +533,388 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
     }
 
     const d = parsed.data;
-    if (d.name === "studio_tasks") {
-      return c.json({ error: 'Name "studio_tasks" is reserved for built-in background tasks.' }, 400);
+    if (RESERVED_MCP_NAMES.has(d.name.toLowerCase())) {
+      return c.json(
+        { error: `Name "${d.name}" is reserved for built-in Token Studio tools.` },
+        400,
+      );
     }
+
+    let ctx: Awaited<ReturnType<typeof resolveMcpRouteContext>>;
+    try {
+      ctx = await resolveMcpRouteContext(d.scope, d.nodeId, d.projectId);
+    } catch (err) {
+      if (err instanceof ExtensionCrudError) return c.json({ error: err.message }, err.status);
+      throw err;
+    }
+
     const stored = loadStoredConfig();
-    const existing = stored.mcpServers?.[d.name];
+    const currentBucket = getScopeMcpServersBucket(stored, ctx.scope, ctx.scopeId);
+    const lookupName = d.originalName ?? d.name;
+    const existing =
+      currentBucket[lookupName] ??
+      Object.values(currentBucket).find((s) => s.name.toLowerCase() === lookupName.toLowerCase());
+
+    const nextBucketBase =
+      d.originalName && d.originalName.toLowerCase() !== d.name.toLowerCase()
+        ? removeCaseInsensitiveEntry(currentBucket, d.originalName).next
+        : removeCaseInsensitiveEntry(currentBucket, d.name).next;
+
+    const nextArgs =
+      d.transport === "stdio" ? (d.args ?? []).filter((a) => a.length > 0) : undefined;
+    const nextCwd = d.transport === "stdio" && d.cwd ? d.cwd : undefined;
+    const endpointChanged =
+      !existing ||
+      existing.transport !== d.transport ||
+      existing.command !== (d.transport === "stdio" ? d.command : undefined) ||
+      JSON.stringify(existing.args ?? []) !== JSON.stringify(nextArgs ?? []) ||
+      existing.cwd !== nextCwd ||
+      existing.url !== (d.transport === "http" ? d.url : undefined);
+
     const nextServer: McpServerConfig = {
       name: d.name,
       transport: d.transport,
       enabled: d.enabled,
       loadMode: d.loadMode,
+      ...(d.runOn ? { runOn: d.runOn } : {}),
       command: d.transport === "stdio" ? d.command : undefined,
-      args: d.transport === "stdio" ? (d.args ?? []).filter((a) => a.length > 0) : undefined,
+      args: nextArgs && nextArgs.length > 0 ? nextArgs : undefined,
       env: d.transport === "stdio" ? mergeMcpEnvEntries(d.envEntries, existing?.env) : undefined,
+      cwd: nextCwd,
       url: d.transport === "http" ? d.url : undefined,
+      headers:
+        d.transport === "http" ? mergeMcpHeaderEntries(d.headerEntries, existing?.headers) : undefined,
       bearerTokenEnvVar:
         d.transport === "http" && d.bearerTokenEnvVar ? d.bearerTokenEnvVar : undefined,
-      cachedTools: existing?.cachedTools,
-      lastTestedAt: existing?.lastTestedAt,
-      lastTestError: existing?.lastTestError,
+      cachedTools: endpointChanged ? undefined : existing?.cachedTools,
+      lastTestedAt: endpointChanged ? undefined : existing?.lastTestedAt,
+      lastTestError: endpointChanged ? undefined : existing?.lastTestError,
     };
 
-    const nextServers = { ...(stored.mcpServers ?? {}), [d.name]: nextServer };
-    saveStoredConfig({ mcpServers: nextServers });
-    return c.json({ ok: true, server: toPublicMcpServer(nextServer) });
+    const nextBucket = { ...nextBucketBase, [d.name]: nextServer };
+    const patch: Partial<StoredConfig> = setScopeMcpServersBucket(
+      stored,
+      ctx.scope,
+      ctx.scopeId,
+      nextBucket,
+    );
+
+    if (endpointChanged || (d.originalName && d.originalName.toLowerCase() !== d.name.toLowerCase())) {
+      const nextCache = { ...(stored.mcpTestCache ?? {}) };
+      if (d.originalName) {
+        delete nextCache[buildMcpPrefKey(ctx.scope, d.originalName, ctx.scopeId)];
+      }
+      if (endpointChanged) {
+        delete nextCache[buildMcpPrefKey(ctx.scope, d.name, ctx.scopeId)];
+      }
+      patch.mcpTestCache = nextCache;
+    }
+
+    const saved = saveStoredConfig(patch);
+    const resolved = await resolveScopedMcpServers({
+      scope: ctx.scope,
+      nodeId: ctx.nodeId,
+      projectId: ctx.projectId,
+      projectTarget: ctx.projectTarget,
+      stored: saved,
+      sfClient,
+    });
+    const publicSrv = resolved.effectiveServers.find(
+      (s) => s.name.toLowerCase() === d.name.toLowerCase(),
+    );
+    return c.json({ ok: true, server: publicSrv });
   });
 
-  app.delete("/api/extensions/mcp/:name", (c) => {
-    const name = decodeURIComponent(c.req.param("name")).trim();
-    const stored = loadStoredConfig();
-    const nextServers = { ...(stored.mcpServers ?? {}) };
-    if (!(name in nextServers)) {
-      return c.json({ error: `MCP server not found: ${name}` }, 404);
+  app.put("/api/extensions/mcp/raw", async (c) => {
+    const parsed = SaveRawMcpConfigBodySchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
     }
-    delete nextServers[name];
-    saveStoredConfig({ mcpServers: nextServers });
-    return c.json({ ok: true });
+
+    const d = parsed.data;
+    try {
+      const ctx = await resolveMcpRouteContext(d.scope, d.nodeId, d.projectId);
+      const stored = loadStoredConfig();
+      const existingBucket = getScopeMcpServersBucket(stored, ctx.scope, ctx.scopeId);
+      const nextBucket = parseRawMcpConfigJson(d.rawJson, existingBucket);
+      const saved = saveStoredConfig(
+        setScopeMcpServersBucket(stored, ctx.scope, ctx.scopeId, nextBucket),
+      );
+      const resolved = await resolveScopedMcpServers({
+        scope: ctx.scope,
+        nodeId: ctx.nodeId,
+        projectId: ctx.projectId,
+        projectTarget: ctx.projectTarget,
+        stored: saved,
+        sfClient,
+      });
+      return c.json({
+        ok: true,
+        rawJson: resolved.rawJson,
+        servers: resolved.effectiveServers,
+      });
+    } catch (err) {
+      if (err instanceof ExtensionCrudError) {
+        return c.json({ error: err.message }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  app.put("/api/extensions/mcp/:name/pref", async (c) => {
+    const name = decodeURIComponent(c.req.param("name")).trim();
+    if (!name) return c.json({ error: "Missing MCP server name" }, 400);
+    if (RESERVED_MCP_NAMES.has(name.toLowerCase())) {
+      return c.json({ error: `Name "${name}" is reserved` }, 400);
+    }
+
+    const parsed = UpdateMcpPrefBodySchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+
+    try {
+      const ctx = await resolveMcpRouteContext(d.scope, d.nodeId, d.projectId);
+      const stored = loadStoredConfig();
+      const prefKey = buildMcpPrefKey(ctx.scope, name, ctx.scopeId);
+
+      if (d.reset) {
+        const cleaned = removeCaseInsensitiveEntry(stored.mcpPrefs, prefKey).next;
+        saveStoredConfig({ mcpPrefs: cleaned });
+        return c.json({ ok: true });
+      }
+
+      const prev = findScopedPrefByKey(stored.mcpPrefs, prefKey);
+      const nextPref: McpPrefOverride = {
+        ...(prev ?? {}),
+      };
+      if (d.enabled !== undefined) nextPref.enabled = d.enabled;
+      if (d.loadMode !== undefined) nextPref.loadMode = d.loadMode;
+      if (d.approveCommandHash !== undefined) nextPref.approvedCommandHash = d.approveCommandHash;
+
+      const nextPrefs = upsertScopedPref(stored.mcpPrefs, prefKey, nextPref);
+      saveStoredConfig({ mcpPrefs: nextPrefs });
+      return c.json({ ok: true, preference: nextPref });
+    } catch (err) {
+      if (err instanceof ExtensionCrudError) {
+        return c.json({ error: err.message }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  app.put("/api/extensions/mcp/secrets", async (c) => {
+    const parsed = ReplaceMcpSecretsBodySchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+    try {
+      const ctx = await resolveMcpRouteContext(d.scope, d.nodeId, d.projectId);
+      const stored = loadStoredConfig();
+      const secretScopeKey = buildMcpSecretScopeKey(ctx.scope, ctx.scopeId);
+      const existing = stored.mcpSecrets?.[secretScopeKey] ?? {};
+
+      const nextBucket: Record<string, string> = {};
+      for (const entry of d.entries) {
+        const k = entry.key.trim();
+        if (!k) continue;
+        if (entry.value === KEEP_SECRET_PLACEHOLDER && k in existing) {
+          nextBucket[k] = existing[k]!;
+        } else {
+          nextBucket[k] = entry.value;
+        }
+      }
+
+      const nextAll = { ...(stored.mcpSecrets ?? {}) };
+      if (Object.keys(nextBucket).length === 0) {
+        delete nextAll[secretScopeKey];
+      } else {
+        nextAll[secretScopeKey] = nextBucket;
+      }
+      saveStoredConfig({ mcpSecrets: nextAll });
+      return c.json({ ok: true, secrets: toPublicSecretEntries(nextBucket, ctx.scope) });
+    } catch (err) {
+      if (err instanceof ExtensionCrudError) {
+        return c.json({ error: err.message }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/extensions/mcp/secrets", async (c) => {
+    const parsed = UpsertMcpSecretBodySchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
+    try {
+      const ctx = await resolveMcpRouteContext(d.scope, d.nodeId, d.projectId);
+      const stored = loadStoredConfig();
+      const secretScopeKey = buildMcpSecretScopeKey(ctx.scope, ctx.scopeId);
+      const existing = { ...(stored.mcpSecrets?.[secretScopeKey] ?? {}) };
+      if (d.value === "") {
+        delete existing[d.key];
+      } else if (d.value !== KEEP_SECRET_PLACEHOLDER || !(d.key in existing)) {
+        existing[d.key] = d.value;
+      }
+      const nextAll = { ...(stored.mcpSecrets ?? {}) };
+      if (Object.keys(existing).length === 0) {
+        delete nextAll[secretScopeKey];
+      } else {
+        nextAll[secretScopeKey] = existing;
+      }
+      saveStoredConfig({ mcpSecrets: nextAll });
+      return c.json({ ok: true, secrets: toPublicSecretEntries(existing, ctx.scope) });
+    } catch (err) {
+      if (err instanceof ExtensionCrudError) {
+        return c.json({ error: err.message }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  app.delete("/api/extensions/mcp/:name", async (c) => {
+    const name = decodeURIComponent(c.req.param("name")).trim();
+    const scopeRes = McpScopeSchema.safeParse(c.req.query("scope") || "global");
+    if (!scopeRes.success) {
+      return c.json({ error: "Invalid MCP scope" }, 400);
+    }
+
+    try {
+      const ctx = await resolveMcpRouteContext(
+        scopeRes.data,
+        c.req.query("nodeId") || undefined,
+        c.req.query("projectId") || undefined,
+      );
+      const stored = loadStoredConfig();
+      const currentBucket = getScopeMcpServersBucket(stored, ctx.scope, ctx.scopeId);
+      const { next, removedKey } = removeCaseInsensitiveEntry(currentBucket, name);
+      if (!removedKey) {
+        return c.json({ error: `MCP server not found: ${name}` }, 404);
+      }
+
+      const patch: Partial<StoredConfig> = setScopeMcpServersBucket(
+        stored,
+        ctx.scope,
+        ctx.scopeId,
+        next,
+      );
+      const cacheKey = buildMcpPrefKey(ctx.scope, removedKey, ctx.scopeId);
+      const nextCache = removeCaseInsensitiveEntry(stored.mcpTestCache, cacheKey).next;
+      patch.mcpTestCache = nextCache;
+      saveStoredConfig(patch);
+      return c.json({ ok: true });
+    } catch (err) {
+      if (err instanceof ExtensionCrudError) {
+        return c.json({ error: err.message }, err.status);
+      }
+      throw err;
+    }
   });
 
   app.post("/api/extensions/mcp/:name/test", async (c) => {
     const name = decodeURIComponent(c.req.param("name")).trim();
-    const stored = loadStoredConfig();
-    const srv = stored.mcpServers?.[name];
-    if (!srv) {
-      return c.json({ error: `MCP server not found: ${name}` }, 404);
+    let rawBody: unknown = {};
+    try {
+      const text = await c.req.text();
+      if (text.trim()) rawBody = JSON.parse(text);
+    } catch {
+      return c.json({ error: "Invalid JSON body" }, 400);
     }
 
-    const res = await testMcpServer(srv);
-    const updated: McpServerConfig = {
-      ...srv,
-      cachedTools: res.ok ? res.tools : srv.cachedTools,
-      lastTestedAt: Date.now(),
-      lastTestError: res.ok ? undefined : res.error,
-    };
-    saveStoredConfig({
-      mcpServers: { ...(stored.mcpServers ?? {}), [name]: updated },
-    });
+    const parsed = TestMcpServerBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    const d = parsed.data;
 
-    return c.json({
-      ok: res.ok,
-      tools: res.tools,
-      error: res.error,
-      durationMs: res.durationMs,
-      server: toPublicMcpServer(updated),
-    });
+    try {
+      const ctx = await resolveMcpRouteContext(d.scope, d.nodeId, d.projectId);
+      const stored = loadStoredConfig();
+      const resolved = await resolveScopedMcpServers({
+        scope: ctx.scope,
+        nodeId: ctx.nodeId,
+        projectId: ctx.projectId,
+        projectTarget: ctx.projectTarget,
+        stored,
+        sfClient,
+        forceRefresh: true,
+      });
+
+      const pub = resolved.effectiveServers.find(
+        (s) => s.name.toLowerCase() === name.toLowerCase(),
+      );
+      if (!pub) {
+        return c.json({ error: `MCP server not found: ${name}` }, 404);
+      }
+      if (pub.needsApproval) {
+        return c.json(
+          { error: "MCP server from repository requires approval before testing or running." },
+          403,
+        );
+      }
+
+      const runtimeSrv = resolved.allRuntimeServers.find(
+        (s) => s.name.toLowerCase() === name.toLowerCase(),
+      );
+      if (!runtimeSrv) {
+        return c.json({ error: `MCP server runtime config unavailable: ${name}` }, 400);
+      }
+
+      const res = await deps.extMcpProxy.testServer(runtimeSrv, {
+        workDir: ctx.localWorkDir,
+      });
+
+      const testedAt = Date.now();
+      const cacheKey = buildMcpPrefKey(ctx.scope, pub.name, ctx.scopeId);
+      const cacheEntry: McpTestCacheEntry = {
+        cachedTools: res.ok ? res.tools : pub.cachedTools,
+        lastTestedAt: testedAt,
+        lastTestError: res.ok ? undefined : res.error,
+      };
+      const nextCache = upsertScopedPref(stored.mcpTestCache, cacheKey, cacheEntry);
+      const patch: Partial<StoredConfig> = { mcpTestCache: nextCache };
+
+      if (pub.editable) {
+        const ownBucket = { ...getScopeMcpServersBucket(stored, ctx.scope, ctx.scopeId) };
+        const ownKey = Object.keys(ownBucket).find(
+          (k) => k.toLowerCase() === pub.name.toLowerCase(),
+        );
+        if (ownKey && ownBucket[ownKey]) {
+          ownBucket[ownKey] = {
+            ...ownBucket[ownKey]!,
+            cachedTools: cacheEntry.cachedTools,
+            lastTestedAt: cacheEntry.lastTestedAt,
+            lastTestError: cacheEntry.lastTestError,
+          };
+          Object.assign(
+            patch,
+            setScopeMcpServersBucket(stored, ctx.scope, ctx.scopeId, ownBucket),
+          );
+        }
+      }
+
+      saveStoredConfig(patch);
+
+      return c.json({
+        ok: res.ok,
+        tools: res.tools,
+        error: res.error,
+        durationMs: res.durationMs,
+        server: {
+          ...pub,
+          cachedTools: cacheEntry.cachedTools ?? [],
+          lastTestedAt: cacheEntry.lastTestedAt,
+          lastTestError: cacheEntry.lastTestError,
+        },
+      });
+    } catch (err) {
+      if (err instanceof ExtensionCrudError) {
+        return c.json({ error: err.message }, err.status);
+      }
+      throw err;
+    }
   });
 }

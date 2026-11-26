@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,14 +7,21 @@ import type {
   DiscoveredSkill,
   ExtensionLoadMode,
   ExtensionScope,
+  McpPrefOverride,
+  McpRunOn,
+  McpScope,
   McpServerConfig,
   McpServerRuntimeConfig,
+  McpSourceKind,
+  McpTestCacheEntry,
   McpToolSummary,
+  PublicMcpSecretEntry,
   PublicMcpServerConfig,
   RulePreference,
   SkillPreference,
   SlashCommandItem,
 } from "@studio/protocol";
+import { isValidMcpUrl, McpServerNameSchema } from "@studio/protocol";
 import type { StoredConfig } from "../config.js";
 import {
   isLikelyBinaryBuffer,
@@ -33,7 +40,6 @@ const MAX_PROJECT_RULES = 50;
 const REMOTE_SKILLS_TIMEOUT_MS = 8_000;
 const REMOTE_SKILLS_READ_CONCURRENCY = 6;
 const PROJECT_SKILLS_CACHE_TTL_MS = 10_000;
-const MCP_TEST_TIMEOUT_MS = 12_000;
 
 const NON_SKILL_TOP_DIRS = new Set([
   "memory",
@@ -101,14 +107,30 @@ interface CachedRemoteAgents {
   fetchedAt: number;
 }
 
+interface RepoDiscoveredMcp {
+  config: McpServerConfig;
+  source: "project-repo-root" | "project-repo-agents";
+  sourceFile: string;
+}
+
+interface CachedProjectMcp {
+  servers: RepoDiscoveredMcp[];
+  files: string[];
+  error?: string;
+  fetchedAt: number;
+}
+
 const projectAgentsCache = new Map<string, CachedRemoteAgents>();
+const projectMcpCache = new Map<string, CachedProjectMcp>();
 
 export function clearProjectSkillsCache(): void {
   projectAgentsCache.clear();
+  projectMcpCache.clear();
 }
 
 export function clearProjectExtensionsCache(): void {
   projectAgentsCache.clear();
+  projectMcpCache.clear();
 }
 
 export function getGlobalSkillsDir(): string {
@@ -127,52 +149,1074 @@ export function getProjectRulesDir(workDir: string): string {
   return path.join(workDir, ".agents", "rules");
 }
 
+export const RESERVED_MCP_NAMES = new Set(["studio_tasks", "studio_node", "studio_mcp"]);
+const VAR_REF_REGEX = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const MAX_MCP_FILE_BYTES = 256_000;
+
 function isSensitiveEnvKey(key: string): boolean {
   return /(key|token|secret|pass|pwd|auth|cred|private)/i.test(key);
 }
 
-export function toPublicMcpServer(cfg: McpServerConfig): PublicMcpServerConfig {
-  const envEntries = Object.entries(cfg.env ?? {}).map(([key, value]) => {
-    const masked = isSensitiveEnvKey(key) && value.length > 0;
+function isSensitiveHeaderKey(key: string): boolean {
+  return /(authorization|api[-_]?key|token|secret|cookie|pass|auth|cred|private)/i.test(key);
+}
+
+/** Keep `${VAR}` templates visible in UI/raw JSON as long as no inline secret text is mixed in. */
+function isPlaceholderOnlyValue(value: string): boolean {
+  if (!value.includes("${")) return false;
+  const remainder = value.replace(VAR_REF_REGEX, "").trim();
+  return /^(?:Bearer|Basic|Token|Api-?Key)?[\s:/.,=-]*$/i.test(remainder);
+}
+
+function maskKeyValueEntries(
+  map: Record<string, string> | undefined,
+  sensitivePred: (key: string) => boolean,
+): Array<{ key: string; value: string; masked: boolean }> {
+  return Object.entries(map ?? {}).map(([key, value]) => {
+    const masked = sensitivePred(key) && value.length > 0 && !isPlaceholderOnlyValue(value);
     return {
       key,
       value: masked ? KEEP_SECRET_PLACEHOLDER : value,
       masked,
     };
   });
-
-  return {
-    name: cfg.name,
-    transport: cfg.transport,
-    enabled: cfg.enabled,
-    loadMode: cfg.loadMode,
-    command: cfg.command,
-    args: cfg.args ?? [],
-    envEntries,
-    url: cfg.url,
-    bearerTokenEnvVar: cfg.bearerTokenEnvVar,
-    cachedTools: cfg.cachedTools ?? [],
-    lastTestedAt: cfg.lastTestedAt,
-    lastTestError: cfg.lastTestError,
-  };
 }
 
-export function mergeMcpEnvEntries(
+function mergeKeyValueEntries(
   entries: Array<{ key: string; value: string }> | undefined,
-  existingEnv?: Record<string, string>,
+  existingMap?: Record<string, string>,
 ): Record<string, string> | undefined {
   if (!entries || entries.length === 0) return undefined;
   const out: Record<string, string> = {};
   for (const entry of entries) {
     const k = entry.key.trim();
     if (!k) continue;
-    if (entry.value === KEEP_SECRET_PLACEHOLDER && existingEnv && k in existingEnv) {
-      out[k] = existingEnv[k]!;
+    if (entry.value === KEEP_SECRET_PLACEHOLDER && existingMap && k in existingMap) {
+      out[k] = existingMap[k]!;
     } else {
       out[k] = entry.value;
     }
   }
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function mergeMcpEnvEntries(
+  entries: Array<{ key: string; value: string }> | undefined,
+  existingEnv?: Record<string, string>,
+): Record<string, string> | undefined {
+  return mergeKeyValueEntries(entries, existingEnv);
+}
+
+export function mergeMcpHeaderEntries(
+  entries: Array<{ key: string; value: string }> | undefined,
+  existingHeaders?: Record<string, string>,
+): Record<string, string> | undefined {
+  return mergeKeyValueEntries(entries, existingHeaders);
+}
+
+export function buildMcpPrefKey(scope: McpScope, name: string, scopeId?: string): string {
+  const id = scopeId?.trim();
+  if (scope === "node" && id) return `node:${id}:${name}`;
+  if (scope === "project" && id) return `project:${id}:${name}`;
+  return `global:${name}`;
+}
+
+export function buildMcpSecretScopeKey(scope: McpScope, scopeId?: string): string {
+  const id = scopeId?.trim();
+  if (scope === "node" && id) return `node:${id}`;
+  if (scope === "project" && id) return `project:${id}`;
+  return "global";
+}
+
+export function defaultMcpRunOn(scope: McpScope, transport: "stdio" | "http"): McpRunOn {
+  if (transport === "http") return "hub";
+  return scope === "global" ? "hub" : "node";
+}
+
+export function computeMcpCommandHash(srv: {
+  command?: string;
+  args?: string[];
+  cwd?: string;
+}): string {
+  return crypto
+    .createHash("sha256")
+    .update(
+      JSON.stringify({
+        command: srv.command ?? "",
+        args: srv.args ?? [],
+        cwd: srv.cwd ?? "",
+      }),
+    )
+    .digest("hex")
+    .slice(0, 16);
+}
+
+export function getScopeMcpServersBucket(
+  stored: StoredConfig,
+  scope: McpScope,
+  scopeId?: string,
+): Record<string, McpServerConfig> {
+  if (scope === "global") return stored.mcpServers ?? {};
+  const id = scopeId?.trim();
+  if (!id) return {};
+  if (scope === "node") return stored.nodeMcpServers?.[id] ?? {};
+  return stored.projectMcpServers?.[id] ?? {};
+}
+
+export function setScopeMcpServersBucket(
+  stored: StoredConfig,
+  scope: McpScope,
+  scopeId: string | undefined,
+  nextBucket: Record<string, McpServerConfig>,
+): Partial<StoredConfig> {
+  if (scope === "global") {
+    return { mcpServers: nextBucket };
+  }
+  const id = scopeId?.trim();
+  if (!id) {
+    throw new ExtensionCrudError(`${scope} ID is required`, 400);
+  }
+  if (scope === "node") {
+    const nextAll = { ...(stored.nodeMcpServers ?? {}) };
+    if (Object.keys(nextBucket).length === 0) {
+      delete nextAll[id];
+    } else {
+      nextAll[id] = nextBucket;
+    }
+    return { nodeMcpServers: nextAll };
+  }
+  const nextAll = { ...(stored.projectMcpServers ?? {}) };
+  if (Object.keys(nextBucket).length === 0) {
+    delete nextAll[id];
+  } else {
+    nextAll[id] = nextBucket;
+  }
+  return { projectMcpServers: nextAll };
+}
+
+function collectVarsFromText(text: string | undefined, out: Set<string>): void {
+  if (!text) return;
+  VAR_REF_REGEX.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = VAR_REF_REGEX.exec(text)) !== null) {
+    if (m[1]) out.add(m[1]);
+  }
+}
+
+export function extractMcpReferencedVars(
+  cfg: Pick<McpServerConfig, "command" | "args" | "env" | "cwd" | "url" | "headers">,
+): string[] {
+  const vars = new Set<string>();
+  collectVarsFromText(cfg.command, vars);
+  for (const arg of cfg.args ?? []) collectVarsFromText(arg, vars);
+  collectVarsFromText(cfg.cwd, vars);
+  for (const val of Object.values(cfg.env ?? {})) collectVarsFromText(val, vars);
+  collectVarsFromText(cfg.url, vars);
+  for (const val of Object.values(cfg.headers ?? {})) collectVarsFromText(val, vars);
+  return [...vars].sort((a, b) => a.localeCompare(b));
+}
+
+export function resolveSecretLookupMap(
+  stored: StoredConfig,
+  ctx: { nodeId?: string; projectId?: string },
+): Map<string, { value: string; scope: McpScope }> {
+  const out = new Map<string, { value: string; scope: McpScope }>();
+  const addBucket = (bucket: Record<string, string> | undefined, scope: McpScope) => {
+    if (!bucket) return;
+    for (const [k, v] of Object.entries(bucket)) {
+      if (k && typeof v === "string") {
+        out.set(k, { value: v, scope });
+      }
+    }
+  };
+  addBucket(stored.mcpSecrets?.global, "global");
+  if (ctx.nodeId?.trim()) {
+    addBucket(stored.mcpSecrets?.[buildMcpSecretScopeKey("node", ctx.nodeId)], "node");
+  }
+  if (ctx.projectId?.trim()) {
+    addBucket(stored.mcpSecrets?.[buildMcpSecretScopeKey("project", ctx.projectId)], "project");
+  }
+  return out;
+}
+
+function interpolateMcpTemplate(
+  raw: string,
+  secrets: Map<string, { value: string }>,
+  allowHubProcessEnv: boolean,
+  missing: Set<string>,
+): { value: string; hadUnresolvedVar: boolean } {
+  let hadUnresolvedVar = false;
+  const value = raw.replace(VAR_REF_REGEX, (full, varName: string) => {
+    const secretHit = secrets.get(varName);
+    if (secretHit !== undefined) {
+      return secretHit.value;
+    }
+    if (allowHubProcessEnv) {
+      const envHit = process.env[varName];
+      if (envHit !== undefined) return envHit;
+    }
+    hadUnresolvedVar = true;
+    missing.add(varName);
+    return full;
+  });
+  return { value, hadUnresolvedVar };
+}
+
+export function resolveMcpServerRuntimeVars(
+  cfg: McpServerConfig,
+  runOn: McpRunOn,
+  stored: StoredConfig,
+  ctx: { nodeId?: string; projectId?: string },
+): {
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  expandEnvKeys: string[];
+  url?: string;
+  headers?: Record<string, string>;
+  referencedVars: string[];
+  missingVars: string[];
+} {
+  const secrets = resolveSecretLookupMap(stored, ctx);
+  const allowHubProcessEnv = runOn === "hub";
+  const missing = new Set<string>();
+  const expandEnvKeys: string[] = [];
+  const referencedVars = extractMcpReferencedVars(cfg);
+
+  const command = cfg.command
+    ? interpolateMcpTemplate(cfg.command, secrets, allowHubProcessEnv, missing).value
+    : undefined;
+  const args = cfg.args
+    ? cfg.args.map((a) => interpolateMcpTemplate(a, secrets, allowHubProcessEnv, missing).value)
+    : undefined;
+  const cwd = cfg.cwd
+    ? interpolateMcpTemplate(cfg.cwd, secrets, allowHubProcessEnv, missing).value
+    : undefined;
+  const url = cfg.url
+    ? interpolateMcpTemplate(cfg.url, secrets, allowHubProcessEnv, missing).value
+    : undefined;
+
+  let env: Record<string, string> | undefined;
+  if (cfg.env && Object.keys(cfg.env).length > 0) {
+    env = {};
+    for (const [k, rawVal] of Object.entries(cfg.env)) {
+      const res = interpolateMcpTemplate(rawVal, secrets, allowHubProcessEnv, missing);
+      env[k] = res.value;
+      if (runOn === "node" && res.hadUnresolvedVar) {
+        expandEnvKeys.push(k);
+      }
+    }
+  }
+
+  let headers: Record<string, string> | undefined;
+  if (cfg.headers && Object.keys(cfg.headers).length > 0) {
+    headers = {};
+    for (const [k, rawVal] of Object.entries(cfg.headers)) {
+      headers[k] = interpolateMcpTemplate(rawVal, secrets, true, missing).value;
+    }
+  }
+
+  if (cfg.transport === "http" && cfg.bearerTokenEnvVar) {
+    if (!referencedVars.includes(cfg.bearerTokenEnvVar)) {
+      referencedVars.push(cfg.bearerTokenEnvVar);
+      referencedVars.sort((a, b) => a.localeCompare(b));
+    }
+    const secretHit = secrets.get(cfg.bearerTokenEnvVar)?.value;
+    const procHit = process.env[cfg.bearerTokenEnvVar]?.trim();
+    if (!secretHit && !procHit) {
+      missing.add(cfg.bearerTokenEnvVar);
+    } else if (secretHit && (!headers || !Object.keys(headers).some((h) => h.toLowerCase() === "authorization"))) {
+      headers = { ...(headers ?? {}), Authorization: `Bearer ${secretHit}` };
+    }
+  }
+
+  return {
+    command,
+    args,
+    cwd,
+    env,
+    expandEnvKeys,
+    url,
+    headers,
+    referencedVars,
+    missingVars: [...missing].sort((a, b) => a.localeCompare(b)),
+  };
+}
+
+export function collectMcpSecretsForRedaction(
+  stored: StoredConfig,
+): Array<{ value: string; mask: string }> {
+  const out: Array<{ value: string; mask: string }> = [];
+  const maskVal = (val: string) =>
+    val.length <= 10 ? "[REDACTED_MCP_SECRET]" : `${val.slice(0, 4)}…${val.slice(-4)}`;
+
+  for (const bucket of Object.values(stored.mcpSecrets ?? {})) {
+    for (const val of Object.values(bucket ?? {})) {
+      if (typeof val === "string" && val.length >= 4) {
+        out.push({ value: val, mask: maskVal(val) });
+      }
+    }
+  }
+
+  const scanServers = (bucket: Record<string, McpServerConfig> | undefined) => {
+    for (const srv of Object.values(bucket ?? {})) {
+      for (const [k, v] of Object.entries(srv.env ?? {})) {
+        if (v && v.length >= 6 && isSensitiveEnvKey(k) && !isPlaceholderOnlyValue(v)) {
+          out.push({ value: v, mask: maskVal(v) });
+        }
+      }
+      for (const [k, v] of Object.entries(srv.headers ?? {})) {
+        if (v && v.length >= 6 && isSensitiveHeaderKey(k) && !isPlaceholderOnlyValue(v)) {
+          out.push({ value: v, mask: maskVal(v) });
+        }
+      }
+    }
+  };
+  scanServers(stored.mcpServers);
+  for (const bucket of Object.values(stored.nodeMcpServers ?? {})) scanServers(bucket);
+  for (const bucket of Object.values(stored.projectMcpServers ?? {})) scanServers(bucket);
+  return out;
+}
+
+export interface ToPublicMcpMeta {
+  scope?: McpScope;
+  source?: McpSourceKind;
+  sourceFile?: string;
+  runOn?: McpRunOn;
+  inherited?: boolean;
+  hasPrefOverride?: boolean;
+  overridesScope?: McpScope;
+  needsApproval?: boolean;
+  commandHash?: string;
+  referencedVars?: string[];
+  missingVars?: string[];
+  editable?: boolean;
+  cachedTools?: McpToolSummary[];
+  lastTestedAt?: number;
+  lastTestError?: string;
+}
+
+export function toPublicMcpServer(
+  cfg: McpServerConfig,
+  meta?: ToPublicMcpMeta,
+): PublicMcpServerConfig {
+  const scope = meta?.scope ?? "global";
+  const runOn = meta?.runOn ?? cfg.runOn ?? defaultMcpRunOn(scope, cfg.transport);
+  return {
+    name: cfg.name,
+    transport: cfg.transport,
+    enabled: cfg.enabled,
+    loadMode: cfg.loadMode,
+    runOn,
+    explicitRunOn: cfg.runOn,
+    scope,
+    source: meta?.source ?? "global",
+    sourceFile: meta?.sourceFile,
+    inherited: meta?.inherited,
+    hasPrefOverride: meta?.hasPrefOverride,
+    overridesScope: meta?.overridesScope,
+    needsApproval: meta?.needsApproval,
+    commandHash: meta?.commandHash,
+    referencedVars: meta?.referencedVars ?? extractMcpReferencedVars(cfg),
+    missingVars: meta?.missingVars ?? [],
+    editable: meta?.editable ?? true,
+    command: cfg.command,
+    args: cfg.args ?? [],
+    cwd: cfg.cwd,
+    envEntries: maskKeyValueEntries(cfg.env, isSensitiveEnvKey),
+    url: cfg.url,
+    headerEntries: maskKeyValueEntries(cfg.headers, isSensitiveHeaderKey),
+    bearerTokenEnvVar: cfg.bearerTokenEnvVar,
+    cachedTools: meta?.cachedTools ?? cfg.cachedTools ?? [],
+    lastTestedAt: meta?.lastTestedAt ?? cfg.lastTestedAt,
+    lastTestError: meta?.lastTestError ?? cfg.lastTestError,
+  };
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+function parseStringMapField(
+  raw: unknown,
+  fieldLabel: string,
+  serverName: string,
+  existingMap?: Record<string, string>,
+): Record<string, string> | undefined {
+  if (raw === undefined) return undefined;
+  if (!isPlainObject(raw)) {
+    throw new ExtensionCrudError(
+      `MCP "${serverName}": "${fieldLabel}" must be a JSON object`,
+      400,
+    );
+  }
+  const out: Record<string, string> = {};
+  for (const [rawKey, rawVal] of Object.entries(raw)) {
+    const k = rawKey.trim();
+    if (!k) continue;
+    if (typeof rawVal !== "string") {
+      throw new ExtensionCrudError(
+        `MCP "${serverName}": ${fieldLabel}.${k} must be a string`,
+        400,
+      );
+    }
+    if (rawVal === KEEP_SECRET_PLACEHOLDER && existingMap && k in existingMap) {
+      out[k] = existingMap[k]!;
+    } else {
+      out[k] = rawVal;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function parseRawMcpConfigJson(
+  rawJson: string,
+  existingServers?: Record<string, McpServerConfig>,
+): Record<string, McpServerConfig> {
+  let parsedRoot: unknown;
+  try {
+    parsedRoot = JSON.parse(rawJson.replace(/^\uFEFF/, ""));
+  } catch (err) {
+    throw new ExtensionCrudError(
+      `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+      400,
+    );
+  }
+  if (!isPlainObject(parsedRoot) || !isPlainObject(parsedRoot.mcpServers)) {
+    throw new ExtensionCrudError('Config must be a JSON object with a "mcpServers" object', 400);
+  }
+
+  const out: Record<string, McpServerConfig> = {};
+  const seenLower = new Set<string>();
+
+  for (const [rawKey, rawEntry] of Object.entries(parsedRoot.mcpServers)) {
+    const name = rawKey.trim();
+    const nameRes = McpServerNameSchema.safeParse(name);
+    if (!nameRes.success) {
+      throw new ExtensionCrudError(
+        `Invalid MCP server name "${rawKey}": ${nameRes.error.issues[0]?.message ?? "invalid name"}`,
+        400,
+      );
+    }
+    const lower = name.toLowerCase();
+    if (RESERVED_MCP_NAMES.has(lower)) {
+      throw new ExtensionCrudError(`MCP name "${name}" is reserved`, 400);
+    }
+    if (seenLower.has(lower)) {
+      throw new ExtensionCrudError(`Duplicate MCP server name (case-insensitive): "${name}"`, 400);
+    }
+    seenLower.add(lower);
+
+    if (!isPlainObject(rawEntry)) {
+      throw new ExtensionCrudError(`MCP "${name}" entry must be an object`, 400);
+    }
+
+    const command = typeof rawEntry.command === "string" ? rawEntry.command.trim() : "";
+    const urlVal =
+      typeof rawEntry.url === "string"
+        ? rawEntry.url.trim()
+        : typeof rawEntry.serverUrl === "string"
+          ? rawEntry.serverUrl.trim()
+          : "";
+
+    if (command && urlVal) {
+      throw new ExtensionCrudError(
+        `MCP "${name}" cannot specify both "command" (stdio) and "url"/"serverUrl" (http)`,
+        400,
+      );
+    }
+    if (!command && !urlVal) {
+      throw new ExtensionCrudError(
+        `MCP "${name}" must specify either "command" (stdio) or "url"/"serverUrl" (http)`,
+        400,
+      );
+    }
+
+    const existing =
+      existingServers?.[name] ??
+      Object.values(existingServers ?? {}).find((s) => s.name.toLowerCase() === lower);
+
+    const transport: "stdio" | "http" = command ? "stdio" : "http";
+    if (typeof rawEntry.type === "string") {
+      const t = rawEntry.type.trim().toLowerCase();
+      if (t !== "stdio" && t !== "http" && t !== "streamable-http" && t !== "streamablehttp") {
+        throw new ExtensionCrudError(
+          `MCP "${name}": unsupported type "${rawEntry.type}" (use stdio or Streamable HTTP)`,
+          400,
+        );
+      }
+    }
+
+    let enabled = true;
+    if (typeof rawEntry.disabled === "boolean") {
+      enabled = !rawEntry.disabled;
+    } else if (typeof rawEntry.enabled === "boolean") {
+      enabled = rawEntry.enabled;
+    }
+
+    let loadMode: ExtensionLoadMode = "on-demand";
+    if (rawEntry.loadMode !== undefined) {
+      if (rawEntry.loadMode !== "always" && rawEntry.loadMode !== "on-demand") {
+        throw new ExtensionCrudError(
+          `MCP "${name}": loadMode must be "always" or "on-demand"`,
+          400,
+        );
+      }
+      loadMode = rawEntry.loadMode;
+    }
+
+    let runOn: McpRunOn | undefined;
+    if (rawEntry.runOn !== undefined) {
+      if (rawEntry.runOn !== "hub" && rawEntry.runOn !== "node") {
+        throw new ExtensionCrudError(`MCP "${name}": runOn must be "hub" or "node"`, 400);
+      }
+      runOn = rawEntry.runOn;
+    }
+
+    if (transport === "stdio") {
+      let args: string[] | undefined;
+      if (rawEntry.args !== undefined) {
+        if (!Array.isArray(rawEntry.args) || rawEntry.args.some((a) => typeof a !== "string")) {
+          throw new ExtensionCrudError(`MCP "${name}": "args" must be an array of strings`, 400);
+        }
+        args = rawEntry.args.filter((a) => a.length > 0);
+      }
+      const cwd =
+        typeof rawEntry.cwd === "string" && rawEntry.cwd.trim() ? rawEntry.cwd.trim() : undefined;
+      const env = parseStringMapField(rawEntry.env, "env", name, existing?.env);
+      out[name] = {
+        name,
+        transport: "stdio",
+        enabled,
+        loadMode,
+        ...(runOn ? { runOn } : {}),
+        command,
+        ...(args && args.length > 0 ? { args } : {}),
+        ...(env ? { env } : {}),
+        ...(cwd ? { cwd } : {}),
+        cachedTools: existing?.cachedTools,
+        lastTestedAt: existing?.lastTestedAt,
+        lastTestError: existing?.lastTestError,
+      };
+    } else {
+      if (!isValidMcpUrl(urlVal)) {
+        throw new ExtensionCrudError(
+          `MCP "${name}": invalid URL "${urlVal}" (must start with http:// or https://)`,
+          400,
+        );
+      }
+      const headers = parseStringMapField(rawEntry.headers, "headers", name, existing?.headers);
+      let bearerTokenEnvVar: string | undefined;
+      if (typeof rawEntry.bearerTokenEnvVar === "string" && rawEntry.bearerTokenEnvVar.trim()) {
+        const bv = rawEntry.bearerTokenEnvVar.trim();
+        if (!/^[A-Z0-9_]+$/.test(bv)) {
+          throw new ExtensionCrudError(
+            `MCP "${name}": bearerTokenEnvVar must be UPPER_SNAKE_CASE`,
+            400,
+          );
+        }
+        bearerTokenEnvVar = bv;
+      }
+      out[name] = {
+        name,
+        transport: "http",
+        enabled,
+        loadMode,
+        ...(runOn ? { runOn } : {}),
+        url: urlVal,
+        ...(headers ? { headers } : {}),
+        ...(bearerTokenEnvVar ? { bearerTokenEnvVar } : {}),
+        cachedTools: existing?.cachedTools,
+        lastTestedAt: existing?.lastTestedAt,
+        lastTestError: existing?.lastTestError,
+      };
+    }
+  }
+
+  return out;
+}
+
+export function formatRawMcpConfigJson(
+  servers: Record<string, McpServerConfig> | undefined,
+): string {
+  const mcpServers: Record<string, Record<string, unknown>> = {};
+  const sorted = Object.values(servers ?? {}).sort((a, b) => a.name.localeCompare(b.name));
+
+  for (const srv of sorted) {
+    const entry: Record<string, unknown> = {};
+    if (srv.transport === "stdio") {
+      entry.command = srv.command ?? "";
+      if (srv.args && srv.args.length > 0) entry.args = srv.args;
+      if (srv.cwd) entry.cwd = srv.cwd;
+      if (srv.env && Object.keys(srv.env).length > 0) {
+        const maskedEnv: Record<string, string> = {};
+        for (const { key, value } of maskKeyValueEntries(srv.env, isSensitiveEnvKey)) {
+          maskedEnv[key] = value;
+        }
+        entry.env = maskedEnv;
+      }
+    } else {
+      entry.url = srv.url ?? "";
+      if (srv.headers && Object.keys(srv.headers).length > 0) {
+        const maskedHeaders: Record<string, string> = {};
+        for (const { key, value } of maskKeyValueEntries(srv.headers, isSensitiveHeaderKey)) {
+          maskedHeaders[key] = value;
+        }
+        entry.headers = maskedHeaders;
+      }
+      if (srv.bearerTokenEnvVar) entry.bearerTokenEnvVar = srv.bearerTokenEnvVar;
+    }
+    if (srv.runOn) entry.runOn = srv.runOn;
+    if (srv.loadMode === "always") entry.loadMode = "always";
+    if (!srv.enabled) entry.disabled = true;
+    mcpServers[srv.name] = entry;
+  }
+
+  return `${JSON.stringify({ mcpServers }, null, 2)}\n`;
+}
+
+async function readOptionalProjectMcpFile(
+  target: SkillProjectTarget,
+  relPath: string,
+  sfClient?: RemoteSkillFsClient,
+  signal?: AbortSignal,
+): Promise<{ exists: boolean; content?: string; error?: string }> {
+  if (target.kind === "local") {
+    const absPath = path.join(target.workDir, ...relPath.split("/"));
+    if (!fs.existsSync(absPath)) return { exists: false };
+    try {
+      const stat = fs.statSync(absPath);
+      if (!stat.isFile() || stat.size > MAX_MCP_FILE_BYTES) {
+        return { exists: true, error: `${relPath}: file too large or not a regular file` };
+      }
+      const content = fs.readFileSync(absPath, "utf8");
+      return { exists: true, content };
+    } catch (err) {
+      return {
+        exists: true,
+        error: `${relPath}: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  const scoped = resolveNodeScopedPath(target.projectPath, relPath, false);
+  if (!scoped.ok) {
+    return { exists: false, error: `${relPath}: ${scoped.error}` };
+  }
+  if (!sfClient) {
+    return { exists: false, error: "Remote node client unavailable" };
+  }
+  try {
+    const readRes = await sfClient.fsRequest(
+      target.nodeId,
+      { op: "read", path: scoped.nodePath },
+      REMOTE_SKILLS_TIMEOUT_MS,
+      signal,
+    );
+    if (!readRes.ok) {
+      if (isNotExistError(readRes.error)) return { exists: false };
+      return { exists: true, error: `${relPath}: ${readRes.error || "failed to read"}` };
+    }
+    if (typeof readRes.size === "number" && readRes.size > MAX_MCP_FILE_BYTES) {
+      return { exists: true, error: `${relPath}: exceeds ${MAX_MCP_FILE_BYTES} bytes` };
+    }
+    const buf = Buffer.from(readRes.content_b64 ?? "", "base64");
+    if (buf.length > MAX_MCP_FILE_BYTES || isLikelyBinaryBuffer(buf)) {
+      return { exists: true, error: `${relPath}: binary or oversized file` };
+    }
+    return { exists: true, content: buf.toString("utf8") };
+  } catch (err) {
+    return {
+      exists: false,
+      error: `${relPath}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+async function discoverProjectRepoMcpServers(
+  target: SkillProjectTarget | undefined,
+  opts?: { sfClient?: RemoteSkillFsClient; forceRefresh?: boolean; signal?: AbortSignal },
+): Promise<{ servers: RepoDiscoveredMcp[]; files: string[]; error?: string }> {
+  if (!target) return { servers: [], files: [] };
+  const cacheKey =
+    target.kind === "remote"
+      ? `remote\0${target.nodeId}\0${normalizeNodePath(target.projectPath)}`
+      : `local\0${path.resolve(target.workDir)}`;
+
+  if (!opts?.forceRefresh) {
+    const cached = projectMcpCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < PROJECT_SKILLS_CACHE_TTL_MS) {
+      return { servers: cached.servers, files: cached.files, error: cached.error };
+    }
+  }
+
+  const specs: Array<{ relPath: string; source: "project-repo-root" | "project-repo-agents" }> = [
+    { relPath: ".mcp.json", source: "project-repo-root" },
+    { relPath: ".agents/mcp_config.json", source: "project-repo-agents" },
+  ];
+
+  const reads = await Promise.all(
+    specs.map((s) => readOptionalProjectMcpFile(target, s.relPath, opts?.sfClient, opts?.signal)),
+  );
+
+  const files: string[] = [];
+  const errors: string[] = [];
+  const servers: RepoDiscoveredMcp[] = [];
+  let transientTransportFailure = false;
+
+  for (let i = 0; i < specs.length; i++) {
+    const spec = specs[i]!;
+    const res = reads[i]!;
+    if (res.error) {
+      errors.push(res.error);
+      if (!res.exists) transientTransportFailure = true;
+      continue;
+    }
+    if (!res.exists || !res.content || !res.content.trim()) continue;
+    files.push(spec.relPath);
+    try {
+      const parsedMap = parseRawMcpConfigJson(res.content);
+      for (const cfg of Object.values(parsedMap)) {
+        servers.push({ config: cfg, source: spec.source, sourceFile: spec.relPath });
+      }
+    } catch (err) {
+      errors.push(`${spec.relPath}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  const error = errors.length > 0 ? errors.join("; ") : undefined;
+  if (!transientTransportFailure) {
+    projectMcpCache.set(cacheKey, { servers, files, error, fetchedAt: Date.now() });
+  }
+  return { servers, files, error };
+}
+
+export interface ResolveScopedMcpResult {
+  scope: McpScope;
+  effectiveServers: PublicMcpServerConfig[];
+  runtimeServers: McpServerRuntimeConfig[];
+  /** Includes approved disabled servers so settings Test works before enabling. */
+  allRuntimeServers: McpServerRuntimeConfig[];
+  rawJson: string;
+  secrets: PublicMcpSecretEntry[];
+  inheritedSecretKeys: Array<{ key: string; scope: McpScope }>;
+  projectMcpFiles: string[];
+  projectMcpError?: string;
+}
+
+export async function resolveScopedMcpServers(params: {
+  scope?: McpScope;
+  nodeId?: string;
+  projectId?: string;
+  projectTarget?: SkillProjectTarget;
+  stored: StoredConfig;
+  sfClient?: RemoteSkillFsClient;
+  forceRefresh?: boolean;
+  signal?: AbortSignal;
+}): Promise<ResolveScopedMcpResult> {
+  const scope: McpScope =
+    params.scope ?? (params.projectTarget || params.projectId ? "project" : params.nodeId ? "node" : "global");
+
+  const effectiveNodeId =
+    scope === "global"
+      ? undefined
+      : (params.projectTarget?.kind === "remote" ? params.projectTarget.nodeId : params.nodeId)?.trim() ||
+        undefined;
+  const effectiveProjectId =
+    scope === "project"
+      ? (params.projectId ?? params.projectTarget?.projectId)?.trim() || undefined
+      : undefined;
+  const effectiveProjectPath =
+    scope === "project" && params.projectTarget?.kind === "remote"
+      ? params.projectTarget.projectPath
+      : undefined;
+  const currentScopeId = scope === "node" ? effectiveNodeId : scope === "project" ? effectiveProjectId : undefined;
+
+  const repoDiscovery =
+    scope === "project" && params.projectTarget
+      ? await discoverProjectRepoMcpServers(params.projectTarget, {
+          sfClient: params.sfClient,
+          forceRefresh: params.forceRefresh,
+          signal: params.signal,
+        })
+      : { servers: [], files: [], error: undefined };
+
+  interface LayeredServer {
+    config: McpServerConfig;
+    definedScope: McpScope;
+    definedScopeId?: string;
+    source: McpSourceKind;
+    sourceFile?: string;
+    editable: boolean;
+    overridesScope?: McpScope;
+  }
+
+  const byNameLower = new Map<string, LayeredServer>();
+  const applyLayer = (
+    items: Array<Omit<LayeredServer, "overridesScope">>,
+  ) => {
+    for (const item of items) {
+      const lower = item.config.name.toLowerCase();
+      if (RESERVED_MCP_NAMES.has(lower)) continue;
+      const prev = byNameLower.get(lower);
+      const overridesScope = prev
+        ? prev.definedScope !== item.definedScope
+          ? prev.definedScope
+          : prev.overridesScope
+        : undefined;
+      byNameLower.set(lower, { ...item, overridesScope });
+    }
+  };
+
+  // Layer 1: Global
+  applyLayer(
+    Object.values(params.stored.mcpServers ?? {}).map((config) => ({
+      config,
+      definedScope: "global",
+      source: "global",
+      editable: scope === "global",
+    })),
+  );
+
+  // Layer 2: Node
+  if ((scope === "node" || scope === "project") && effectiveNodeId) {
+    applyLayer(
+      Object.values(params.stored.nodeMcpServers?.[effectiveNodeId] ?? {}).map((config) => ({
+        config,
+        definedScope: "node",
+        definedScopeId: effectiveNodeId,
+        source: "node",
+        editable: scope === "node",
+      })),
+    );
+  }
+
+  // Layer 3: Project (.mcp.json < .agents/mcp_config.json < Project Hub overrides)
+  if (scope === "project") {
+    applyLayer(
+      repoDiscovery.servers
+        .filter((s) => s.source === "project-repo-root")
+        .map((s) => ({
+          config: s.config,
+          definedScope: "project",
+          definedScopeId: effectiveProjectId,
+          source: "project-repo-root",
+          sourceFile: s.sourceFile,
+          editable: false,
+        })),
+    );
+    applyLayer(
+      repoDiscovery.servers
+        .filter((s) => s.source === "project-repo-agents")
+        .map((s) => ({
+          config: s.config,
+          definedScope: "project",
+          definedScopeId: effectiveProjectId,
+          source: "project-repo-agents",
+          sourceFile: s.sourceFile,
+          editable: false,
+        })),
+    );
+    if (effectiveProjectId) {
+      applyLayer(
+        Object.values(params.stored.projectMcpServers?.[effectiveProjectId] ?? {}).map((config) => ({
+          config,
+          definedScope: "project",
+          definedScopeId: effectiveProjectId,
+          source: "project-hub",
+          editable: true,
+        })),
+      );
+    }
+  }
+
+  const effectiveServers: PublicMcpServerConfig[] = [];
+  const runtimeServers: McpServerRuntimeConfig[] = [];
+  const allRuntimeServers: McpServerRuntimeConfig[] = [];
+
+  for (const item of byNameLower.values()) {
+    const cfg = item.config;
+    const inherited = item.definedScope !== scope;
+    const isRepo = item.source === "project-repo-root" || item.source === "project-repo-agents";
+
+    // Inherit pref overrides strictly from layers below definedScope (or at project scope for repo entries).
+    let effectiveEnabled = cfg.enabled;
+    let effectiveLoadMode = cfg.loadMode;
+
+    const prefSteps: Array<{ pScope: McpScope; pScopeId?: string }> = [];
+    if (item.definedScope === "global") {
+      if ((scope === "node" || scope === "project") && effectiveNodeId) {
+        prefSteps.push({ pScope: "node", pScopeId: effectiveNodeId });
+      }
+      if (scope === "project" && effectiveProjectId) {
+        prefSteps.push({ pScope: "project", pScopeId: effectiveProjectId });
+      }
+    } else if (item.definedScope === "node") {
+      if (scope === "project" && effectiveProjectId) {
+        prefSteps.push({ pScope: "project", pScopeId: effectiveProjectId });
+      }
+    } else if (isRepo && effectiveProjectId) {
+      prefSteps.push({ pScope: "project", pScopeId: effectiveProjectId });
+    }
+
+    let hasPrefOverride = false;
+    let projectPref: McpPrefOverride | undefined;
+    for (const step of prefSteps) {
+      const pref = findScopedPrefByKey(
+        params.stored.mcpPrefs,
+        buildMcpPrefKey(step.pScope, cfg.name, step.pScopeId),
+      );
+      if (!pref) continue;
+      if (pref.enabled !== undefined) effectiveEnabled = pref.enabled;
+      if (pref.loadMode !== undefined) effectiveLoadMode = pref.loadMode;
+      if (step.pScope === scope && (pref.enabled !== undefined || pref.loadMode !== undefined)) {
+        hasPrefOverride = true;
+      }
+      if (step.pScope === "project") {
+        projectPref = pref;
+      }
+    }
+
+    // Trust gate for repository stdio commands
+    let needsApproval = false;
+    let commandHash: string | undefined;
+    if (isRepo && cfg.transport === "stdio") {
+      commandHash = computeMcpCommandHash(cfg);
+      const approved = Boolean(
+        projectPref?.approvedCommandHash && projectPref.approvedCommandHash === commandHash,
+      );
+      if (!approved) {
+        needsApproval = true;
+        effectiveEnabled = false;
+      }
+    }
+
+    // Execution target: respect explicit runOn; otherwise Global -> hub, Node/Project stdio -> node (if nodeId exists)
+    const fallbackRunOn: McpRunOn =
+      cfg.transport === "http"
+        ? "hub"
+        : item.definedScope === "global"
+          ? "hub"
+          : effectiveNodeId
+            ? "node"
+            : "hub";
+    const runOn: McpRunOn = cfg.runOn ?? fallbackRunOn;
+
+    // Test cache lookup: active scope -> defined scope -> server object fields
+    const activeCacheKey = buildMcpPrefKey(scope, cfg.name, currentScopeId);
+    const definedCacheKey = buildMcpPrefKey(item.definedScope, cfg.name, item.definedScopeId);
+    const testCache =
+      findScopedPrefByKey(params.stored.mcpTestCache, activeCacheKey) ??
+      findScopedPrefByKey(params.stored.mcpTestCache, definedCacheKey);
+
+    const cachedTools = testCache?.cachedTools ?? cfg.cachedTools ?? [];
+    const lastTestedAt = testCache?.lastTestedAt ?? cfg.lastTestedAt;
+    const lastTestError = testCache?.lastTestError ?? cfg.lastTestError;
+
+    const resolvedVars = resolveMcpServerRuntimeVars(cfg, runOn, params.stored, {
+      nodeId: effectiveNodeId,
+      projectId: effectiveProjectId,
+    });
+
+    const pub = toPublicMcpServer(
+      { ...cfg, enabled: effectiveEnabled, loadMode: effectiveLoadMode },
+      {
+        scope: item.definedScope,
+        source: item.source,
+        sourceFile: item.sourceFile,
+        runOn,
+        inherited,
+        hasPrefOverride,
+        overridesScope: item.overridesScope,
+        needsApproval,
+        commandHash,
+        referencedVars: resolvedVars.referencedVars,
+        missingVars: resolvedVars.missingVars,
+        editable: item.editable,
+        cachedTools,
+        lastTestedAt,
+        lastTestError,
+      },
+    );
+    effectiveServers.push(pub);
+
+    if (!needsApproval) {
+      const runtimeCfg: McpServerRuntimeConfig = {
+        name: cfg.name,
+        transport: cfg.transport,
+        enabledForTurn: false,
+        runOn,
+        scope: item.definedScope,
+        source: item.source,
+        command: resolvedVars.command,
+        args: resolvedVars.args,
+        env: resolvedVars.env,
+        expandEnvKeys: resolvedVars.expandEnvKeys.length > 0 ? resolvedVars.expandEnvKeys : undefined,
+        cwd: resolvedVars.cwd,
+        url: resolvedVars.url,
+        headers: resolvedVars.headers,
+        bearerTokenEnvVar: cfg.bearerTokenEnvVar,
+        cachedTools: cachedTools.length > 0 ? cachedTools : undefined,
+        nodeId: effectiveNodeId,
+        projectPath: effectiveProjectPath,
+      };
+      allRuntimeServers.push(runtimeCfg);
+      if (effectiveEnabled) {
+        runtimeServers.push(runtimeCfg);
+      }
+    }
+  }
+
+  effectiveServers.sort((a, b) => {
+    const aOwn = a.inherited ? 1 : 0;
+    const bOwn = b.inherited ? 1 : 0;
+    if (aOwn !== bOwn) return aOwn - bOwn;
+    return a.name.localeCompare(b.name);
+  });
+
+  const ownBucket = getScopeMcpServersBucket(params.stored, scope, currentScopeId);
+  const rawJson = formatRawMcpConfigJson(ownBucket);
+
+  const ownSecretsBucket =
+    params.stored.mcpSecrets?.[buildMcpSecretScopeKey(scope, currentScopeId)] ?? {};
+  const secrets: PublicMcpSecretEntry[] = Object.entries(ownSecretsBucket)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => ({
+      key,
+      value: value.length > 0 ? KEEP_SECRET_PLACEHOLDER : "",
+      masked: value.length > 0,
+      scope,
+    }));
+
+  const inheritedSecretMap = new Map<string, McpScope>();
+  if (scope === "node" || scope === "project") {
+    for (const key of Object.keys(params.stored.mcpSecrets?.global ?? {})) {
+      inheritedSecretMap.set(key, "global");
+    }
+  }
+  if (scope === "project" && effectiveNodeId) {
+    for (const key of Object.keys(
+      params.stored.mcpSecrets?.[buildMcpSecretScopeKey("node", effectiveNodeId)] ?? {},
+    )) {
+      inheritedSecretMap.set(key, "node");
+    }
+  }
+  const inheritedSecretKeys = [...inheritedSecretMap.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, s]) => ({ key, scope: s }));
+
+  return {
+    scope,
+    effectiveServers,
+    runtimeServers,
+    allRuntimeServers,
+    rawJson,
+    secrets,
+    inheritedSecretKeys,
+    projectMcpFiles: repoDiscovery.files,
+    projectMcpError: repoDiscovery.error,
+  };
 }
 
 export function normalizeSkillSlug(raw: string, fallback: string): string {
@@ -1366,14 +2410,31 @@ export async function discoverExtensions(
 export async function listSlashCommands(
   target: SkillProjectTarget | undefined,
   stored: StoredConfig,
-  opts?: { sfClient?: RemoteSkillFsClient; forceRefresh?: boolean; signal?: AbortSignal },
+  opts?: {
+    nodeId?: string;
+    sfClient?: RemoteSkillFsClient;
+    forceRefresh?: boolean;
+    signal?: AbortSignal;
+  },
 ): Promise<ListSlashCommandsResult> {
   const items: SlashCommandItem[] = [];
-  const discovered = await discoverExtensionsInternal(
-    target,
-    { skillPrefs: stored.skillPrefs, rulePrefs: stored.rulePrefs },
-    opts,
-  );
+  const [discovered, resolvedMcp] = await Promise.all([
+    discoverExtensionsInternal(
+      target,
+      { skillPrefs: stored.skillPrefs, rulePrefs: stored.rulePrefs },
+      opts,
+    ),
+    resolveScopedMcpServers({
+      scope: target ? "project" : opts?.nodeId ? "node" : "global",
+      nodeId: target?.kind === "remote" ? target.nodeId : opts?.nodeId,
+      projectId: target?.projectId,
+      projectTarget: target,
+      stored,
+      sfClient: opts?.sfClient,
+      forceRefresh: opts?.forceRefresh,
+      signal: opts?.signal,
+    }),
+  ]);
 
   for (const skill of discovered.skills) {
     if (!skill.enabled) continue;
@@ -1391,11 +2452,8 @@ export async function listSlashCommands(
     });
   }
 
-  const servers = Object.values(stored.mcpServers ?? {}).sort((a, b) =>
-    a.name.localeCompare(b.name),
-  );
-  for (const srv of servers) {
-    if (!srv.enabled) continue;
+  for (const srv of resolvedMcp.effectiveServers) {
+    if (!srv.enabled || srv.needsApproval) continue;
     const tools = srv.cachedTools ?? [];
     items.push({
       id: `mcp:${srv.name}`,
@@ -1404,8 +2462,9 @@ export async function listSlashCommands(
       kind: "mcp",
       description:
         tools.length > 0
-          ? `MCP server (${srv.transport}, ${tools.length} tools)`
-          : `MCP server (${srv.transport})`,
+          ? `MCP server (${srv.transport}, ${srv.runOn}, ${tools.length} tools)`
+          : `MCP server (${srv.transport}, ${srv.runOn})`,
+      source: srv.scope,
       loadMode: srv.loadMode,
       serverName: srv.name,
     });
@@ -1417,6 +2476,7 @@ export async function listSlashCommands(
         label: `${srv.name}:${tool.name}`,
         kind: "mcp_tool",
         description: tool.description || `Tool ${tool.name} on MCP server ${srv.name}`,
+        source: srv.scope,
         loadMode: srv.loadMode,
         serverName: srv.name,
         toolName: tool.name,
@@ -1805,21 +2865,59 @@ export interface ResolvedTurnExtensions {
   indexedSkills: string[];
   indexedRules: string[];
   activatedMcpServers: string[];
+  lazyMcpServers: string[];
   requestedMcpTools: string[];
   projectSkillsError?: string;
   projectRulesError?: string;
+  projectMcpError?: string;
 }
 
 export async function resolveTurnExtensions(params: {
   prompt: string;
   projectTarget?: SkillProjectTarget;
   workDir?: string;
+  nodeId?: string;
   stored: StoredConfig;
   sfClient?: RemoteSkillFsClient;
   signal?: AbortSignal;
 }): Promise<ResolvedTurnExtensions> {
-  const configuredServers = Object.values(params.stored.mcpServers ?? {}).filter((s) => s.enabled);
-  const serverByName = new Map(configuredServers.map((s) => [s.name.toLowerCase(), s]));
+  const target: SkillProjectTarget | undefined =
+    params.projectTarget ??
+    (params.workDir && fs.existsSync(params.workDir)
+      ? { kind: "local", workDir: params.workDir }
+      : undefined);
+
+  const effectiveNodeId =
+    target?.kind === "remote" ? target.nodeId : params.nodeId?.trim() || undefined;
+  const mcpScope: McpScope = target ? "project" : effectiveNodeId ? "node" : "global";
+
+  const [discovered, resolvedMcp] = await Promise.all([
+    discoverExtensionsInternal(
+      target,
+      { skillPrefs: params.stored.skillPrefs, rulePrefs: params.stored.rulePrefs },
+      {
+        sfClient: params.sfClient,
+        forceRefresh: true,
+        signal: params.signal,
+      },
+    ),
+    resolveScopedMcpServers({
+      scope: mcpScope,
+      nodeId: effectiveNodeId,
+      projectId: target?.projectId,
+      projectTarget: target,
+      stored: params.stored,
+      sfClient: params.sfClient,
+      forceRefresh: true,
+      signal: params.signal,
+    }),
+  ]);
+
+  const effectivePublicByName = new Map(
+    resolvedMcp.effectiveServers.map((s) => [s.name.toLowerCase(), s]),
+  );
+  const enabledRuntimeServers = resolvedMcp.runtimeServers;
+  const serverByName = new Map(enabledRuntimeServers.map((s) => [s.name.toLowerCase(), s]));
 
   const rawSkillTokens: string[] = [];
   const requestedMcpNames = new Set<string>();
@@ -1849,22 +2947,6 @@ export async function resolveTurnExtensions(params: {
 
     rawSkillTokens.push(lower);
   }
-
-  const target: SkillProjectTarget | undefined =
-    params.projectTarget ??
-    (params.workDir && fs.existsSync(params.workDir)
-      ? { kind: "local", workDir: params.workDir }
-      : undefined);
-
-  const discovered = await discoverExtensionsInternal(
-    target,
-    { skillPrefs: params.stored.skillPrefs, rulePrefs: params.stored.rulePrefs },
-    {
-      sfClient: params.sfClient,
-      forceRefresh: true,
-      signal: params.signal,
-    },
-  );
 
   const enabledSkills = discovered.skills.filter((s) => s.enabled);
   const skillByToken = new Map<string, DiscoveredSkill & { rawContent: string }>();
@@ -1947,6 +3029,46 @@ export async function resolveTurnExtensions(params: {
     );
   }
 
+  const mcpServers: McpServerRuntimeConfig[] = [];
+  const activatedMcpServers: string[] = [];
+  const lazyMcpServers: string[] = [];
+  const lazySummaryLines: string[] = [];
+
+  const sortedRuntimeServers = [...enabledRuntimeServers].sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  for (const srv of sortedRuntimeServers) {
+    const pub = effectivePublicByName.get(srv.name.toLowerCase());
+    const enabledForTurn = pub?.loadMode === "always" || requestedMcpNames.has(srv.name);
+    if (enabledForTurn) {
+      activatedMcpServers.push(srv.name);
+    } else {
+      lazyMcpServers.push(srv.name);
+      const cachedNames = (srv.cachedTools ?? []).map((t) => t.name).slice(0, 25);
+      const toolsNote =
+        cachedNames.length > 0
+          ? `tools: ${cachedNames.join(", ")}${(srv.cachedTools?.length ?? 0) > 25 ? ", …" : ""}`
+          : "call mcp_get_tool_schema to inspect tools";
+      lazySummaryLines.push(`- ${srv.name} (${srv.transport}, ${srv.runOn}, ${srv.scope}): ${toolsNote}`);
+    }
+    mcpServers.push({
+      ...srv,
+      enabledForTurn,
+    });
+  }
+
+  if (lazySummaryLines.length > 0) {
+    systemSections.push(
+      [
+        "[ON-DEMAND MCP SERVERS (studio_mcp)]",
+        "The following on-demand MCP servers are available via `studio_mcp` (`mcp_get_tool_schema` + `mcp_call_tool`) without needing `/mcp:...`.",
+        "When relevant to the user's request, call `studio_mcp:mcp_get_tool_schema` to fetch a tool's `inputSchema`, then execute it with `studio_mcp:mcp_call_tool`.",
+        "",
+        ...lazySummaryLines,
+      ].join("\n"),
+    );
+  }
+
   const systemPromptAddition = systemSections.join("\n\n");
 
   const turnPrefixBlocks: string[] = [];
@@ -1964,26 +3086,6 @@ export async function resolveTurnExtensions(params: {
         explicitSkills.map((s) => formatActivatedSkillXml(s, s.rawContent)).join("\n\n"),
       ].join("\n\n"),
     );
-  }
-
-  const mcpServers: McpServerRuntimeConfig[] = [];
-  const activatedMcpServers: string[] = [];
-
-  for (const srv of configuredServers) {
-    const enabledForTurn = srv.loadMode === "always" || requestedMcpNames.has(srv.name);
-    if (enabledForTurn) {
-      activatedMcpServers.push(srv.name);
-    }
-    mcpServers.push({
-      name: srv.name,
-      transport: srv.transport,
-      enabledForTurn,
-      command: srv.command,
-      args: srv.args,
-      env: srv.env,
-      url: srv.url,
-      bearerTokenEnvVar: srv.bearerTokenEnvVar,
-    });
   }
 
   if (requestedMcpNames.size > 0 || requestedMcpTools.length > 0) {
@@ -2017,260 +3119,10 @@ export async function resolveTurnExtensions(params: {
     indexedSkills: enabledSkills.map((s) => s.name),
     indexedRules: onDemandRules.map((r) => r.name),
     activatedMcpServers,
+    lazyMcpServers,
     requestedMcpTools: requestedMcpTools.map((t) => `${t.server}:${t.tool}`),
     projectSkillsError: discovered.projectSkillsError,
     projectRulesError: discovered.projectRulesError,
+    projectMcpError: resolvedMcp.projectMcpError,
   };
-}
-
-export interface McpTestResult {
-  ok: boolean;
-  tools: McpToolSummary[];
-  error?: string;
-  durationMs: number;
-}
-
-function parseMcpToolsPayload(result: unknown): McpToolSummary[] {
-  if (!result || typeof result !== "object") return [];
-  const rawTools = (result as Record<string, unknown>).tools;
-  if (!Array.isArray(rawTools)) return [];
-  const out: McpToolSummary[] = [];
-  for (const item of rawTools) {
-    if (!item || typeof item !== "object") continue;
-    const obj = item as Record<string, unknown>;
-    if (typeof obj.name === "string" && obj.name.trim()) {
-      out.push({
-        name: obj.name.trim(),
-        description:
-          typeof obj.description === "string" && obj.description.trim()
-            ? obj.description.trim().slice(0, 220)
-            : undefined,
-      });
-    }
-  }
-  return out;
-}
-
-async function testStdioMcpServer(cfg: McpServerConfig): Promise<McpToolSummary[]> {
-  if (!cfg.command) throw new Error("Missing stdio command");
-
-  return await new Promise<McpToolSummary[]>((resolve, reject) => {
-    const child = spawn(cfg.command!, cfg.args ?? [], {
-      env: { ...process.env, ...(cfg.env ?? {}) },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-
-    let buf = "";
-    let stderrBuf = "";
-    let settled = false;
-    let initSentTools = false;
-
-    const cleanup = () => {
-      clearTimeout(timer);
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-      setTimeout(() => {
-        try {
-          if (!child.killed) child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-      }, 600).unref();
-    };
-
-    const fail = (err: Error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
-
-    const succeed = (tools: McpToolSummary[]) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(tools);
-    };
-
-    const timer = setTimeout(() => {
-      fail(
-        new Error(
-          `Timed out after ${MCP_TEST_TIMEOUT_MS / 1000}s waiting for MCP stdio response${stderrBuf ? `: ${stderrBuf.slice(0, 240)}` : ""}`,
-        ),
-      );
-    }, MCP_TEST_TIMEOUT_MS);
-
-    child.on("error", (err) => fail(err));
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
-      if (stderrBuf.length < 2000) stderrBuf += chunk;
-    });
-
-    const sendRpc = (payload: Record<string, unknown>) => {
-      child.stdin.write(`${JSON.stringify(payload)}\n`);
-    };
-
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      buf += chunk;
-      let nl = buf.indexOf("\n");
-      while (nl !== -1) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        nl = buf.indexOf("\n");
-        if (!line) continue;
-        let msg: Record<string, unknown>;
-        try {
-          msg = JSON.parse(line) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        if (msg.id === 1) {
-          if (msg.error) {
-            fail(new Error(`MCP initialize error: ${JSON.stringify(msg.error)}`));
-            return;
-          }
-          if (!initSentTools) {
-            initSentTools = true;
-            sendRpc({ jsonrpc: "2.0", method: "notifications/initialized", params: {} });
-            sendRpc({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
-          }
-        } else if (msg.id === 2) {
-          if (msg.error) {
-            fail(new Error(`MCP tools/list error: ${JSON.stringify(msg.error)}`));
-            return;
-          }
-          succeed(parseMcpToolsPayload(msg.result));
-          return;
-        }
-      }
-    });
-
-    child.on("close", (code) => {
-      if (!settled) {
-        fail(
-          new Error(
-            `MCP process exited (code ${String(code)}) before responding${stderrBuf ? `: ${stderrBuf.trim().slice(0, 240)}` : ""}`,
-          ),
-        );
-      }
-    });
-
-    sendRpc({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2024-11-05",
-        capabilities: {},
-        clientInfo: { name: "token-studio", version: "0.1.0" },
-      },
-    });
-  });
-}
-
-async function parseHttpMcpResponse(res: Response): Promise<Record<string, unknown>> {
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}: ${text.slice(0, 260)}`);
-  }
-  const ct = (res.headers.get("content-type") ?? "").toLowerCase();
-  if (ct.includes("text/event-stream")) {
-    const lines = text.split(/\r?\n/);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const l = lines[i]!;
-      if (l.startsWith("data:")) {
-        const raw = l.slice(5).trim();
-        if (!raw || raw === "[DONE]") continue;
-        try {
-          return JSON.parse(raw) as Record<string, unknown>;
-        } catch {
-          // continue
-        }
-      }
-    }
-    throw new Error("Empty SSE response from MCP server");
-  }
-  return JSON.parse(text) as Record<string, unknown>;
-}
-
-async function testHttpMcpServer(cfg: McpServerConfig): Promise<McpToolSummary[]> {
-  if (!cfg.url) throw new Error("Missing MCP server URL");
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    Accept: "application/json, text/event-stream",
-  };
-  if (cfg.bearerTokenEnvVar) {
-    const tokenVal = process.env[cfg.bearerTokenEnvVar]?.trim();
-    if (!tokenVal) {
-      throw new Error(`Environment variable ${cfg.bearerTokenEnvVar} is not set on server`);
-    }
-    headers.Authorization = `Bearer ${tokenVal}`;
-  }
-
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), MCP_TEST_TIMEOUT_MS);
-  try {
-    const initRes = await fetch(cfg.url, {
-      method: "POST",
-      headers,
-      signal: ac.signal,
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2024-11-05",
-          capabilities: {},
-          clientInfo: { name: "token-studio", version: "0.1.0" },
-        },
-      }),
-    });
-    const sessionHeader = initRes.headers.get("mcp-session-id");
-    const initJson = await parseHttpMcpResponse(initRes);
-    if (initJson.error) {
-      throw new Error(`MCP initialize error: ${JSON.stringify(initJson.error)}`);
-    }
-
-    const listHeaders = sessionHeader ? { ...headers, "mcp-session-id": sessionHeader } : headers;
-    const listRes = await fetch(cfg.url, {
-      method: "POST",
-      headers: listHeaders,
-      signal: ac.signal,
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 2,
-        method: "tools/list",
-        params: {},
-      }),
-    });
-    const listJson = await parseHttpMcpResponse(listRes);
-    if (listJson.error) {
-      throw new Error(`MCP tools/list error: ${JSON.stringify(listJson.error)}`);
-    }
-    return parseMcpToolsPayload(listJson.result);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-export async function testMcpServer(cfg: McpServerConfig): Promise<McpTestResult> {
-  const startedAt = Date.now();
-  try {
-    const tools =
-      cfg.transport === "stdio"
-        ? await testStdioMcpServer(cfg)
-        : await testHttpMcpServer(cfg);
-    return { ok: true, tools, durationMs: Math.max(0, Date.now() - startedAt) };
-  } catch (err) {
-    return {
-      ok: false,
-      tools: [],
-      error: err instanceof Error ? err.message : String(err),
-      durationMs: Math.max(0, Date.now() - startedAt),
-    };
-  }
 }
