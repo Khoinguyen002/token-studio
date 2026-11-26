@@ -1021,8 +1021,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           setSettingsOpen(true);
         }}
         onOpenExtensionsSettings={() => {
-          setSettingsInitialTab("skills");
-          setSettingsInitialProjectId(null);
+          const projId = activeSession?.projectId ?? null;
+          setSettingsInitialTab(projId ? "projects" : "skills");
+          setSettingsInitialProjectId(projId);
           setSettingsOpen(true);
         }}
         slashCommands={slashCommands}

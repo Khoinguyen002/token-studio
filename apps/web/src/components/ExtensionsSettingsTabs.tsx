@@ -26,27 +26,30 @@ import { api } from "../lib/api";
 import type { NotifyFn } from "./ToastViewport";
 
 interface SkillsSettingsTabProps {
+  scope: "global" | "project";
   skills: DiscoveredSkill[];
-  globalSkillsDir: string;
-  projectSkillsDir?: string;
-  projectSkillsError?: string;
+  skillsDir?: string;
+  skillsError?: string;
   loading: boolean;
+  embedded?: boolean;
   onRefresh: () => Promise<void>;
   onUpdated: () => Promise<void>;
   onToast: NotifyFn;
 }
 
 export function SkillsSettingsTab({
+  scope,
   skills,
-  globalSkillsDir,
-  projectSkillsDir,
-  projectSkillsError,
+  skillsDir,
+  skillsError,
   loading,
+  embedded = false,
   onRefresh,
   onUpdated,
   onToast,
 }: SkillsSettingsTabProps) {
   const [busyName, setBusyName] = useState<string | null>(null);
+  const isProject = scope === "project";
 
   const patchSkill = async (
     skill: DiscoveredSkill,
@@ -64,56 +67,80 @@ export function SkillsSettingsTab({
   };
 
   return (
-    <div className="space-y-4">
+    <div className={embedded ? "space-y-3" : "space-y-4"}>
       <div className="flex items-start justify-between gap-3">
         <div className="space-y-1">
-          <div className="text-xs font-semibold text-zinc-100">
-            Auto-discovered Skills ({skills.length})
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-zinc-100">
+              {isProject ? `Project Skills (${skills.length})` : `Global Skills (${skills.length})`}
+            </span>
+            {embedded && (
+              <span className="text-[10px] font-mono text-zinc-500">
+                Lưu ngay
+              </span>
+            )}
           </div>
-          <p className="text-[11px] text-zinc-400 leading-relaxed">
-            Tự động quét chuẩn <code className="font-mono text-zinc-300">.agents/skills/*/SKILL.md</code>{" "}
-            (cũng hỗ trợ <code className="font-mono text-zinc-300">.agents/skills/*.md</code> và{" "}
-            <code className="font-mono text-zinc-300">.agents/*/SKILL.md</code>) trong project.
-            Chọn <strong className="text-zinc-200 font-medium">On-demand</strong> để tiết kiệm token (chỉ nạp vào turn khi mày gõ{" "}
-            <code className="font-mono text-amber-200/90">/tên-skill</code> trong khung chat).
-          </p>
+          {isProject ? (
+            <p className="text-[11px] text-zinc-400 leading-relaxed">
+              Tự động quét <code className="font-mono text-zinc-300">.agents/skills/*/SKILL.md</code>{" "}
+              (và <code className="font-mono text-zinc-300">.agents/skills/*.md</code>,{" "}
+              <code className="font-mono text-zinc-300">.agents/*/SKILL.md</code>) của project này. Project skill ghi đè Global skill nếu trùng tên.
+            </p>
+          ) : (
+            <p className="text-[11px] text-zinc-400 leading-relaxed">
+              Tự động quét chuẩn <code className="font-mono text-zinc-300">~/.agents/skills/*/SKILL.md</code>{" "}
+              (dùng chung cho mọi cuộc hội thoại và project). Chọn{" "}
+              <strong className="text-zinc-200 font-medium">On-demand</strong> để tiết kiệm token (chỉ nạp vào turn khi mày gõ{" "}
+              <code className="font-mono text-amber-200/90">/tên-skill</code> trong khung chat).
+            </p>
+          )}
         </div>
         <button
           type="button"
           disabled={loading}
           onClick={() => void onRefresh()}
-          className="px-2.5 py-1.5 rounded-lg bg-agy-surface border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100 hover:bg-agy-elevated flex items-center gap-1.5 shrink-0 transition-colors disabled:opacity-40"
+          className={`px-2.5 py-1.5 rounded-lg border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100 hover:bg-agy-elevated flex items-center gap-1.5 shrink-0 transition-colors disabled:opacity-40 ${
+            embedded ? "bg-agy-canvas/80" : "bg-agy-surface"
+          }`}
         >
           <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
           <span>Rescan</span>
         </button>
       </div>
 
-      <div className="p-2.5 rounded-xl bg-agy-sidebar/70 border border-white/[0.06] text-[11px] font-mono text-zinc-400 space-y-1">
-        <div className="truncate">
-          <span className="text-zinc-500">Global:</span> {globalSkillsDir}
-        </div>
-        {projectSkillsDir && (
-          <div className="truncate">
-            <span className="text-zinc-500">Project:</span> {projectSkillsDir}
+      {skillsDir && (
+        <div className="p-2.5 rounded-xl bg-agy-sidebar/70 border border-white/[0.06] text-[11px] font-mono text-zinc-400">
+          <div className="truncate" title={skillsDir}>
+            <span className="text-zinc-500">{isProject ? "Project:" : "Global:"}</span> {skillsDir}
           </div>
-        )}
-      </div>
-
-      {projectSkillsError && (
-        <div className="p-2.5 rounded-xl bg-amber-950/50 border border-amber-400/25 text-[11px] text-amber-200/90 leading-relaxed">
-          Không quét được thư mục <code className="font-mono">.agents</code> của project: {projectSkillsError}
         </div>
       )}
 
-      {skills.length === 0 ? (
-        <div className="p-6 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
+      {skillsError && (
+        <div className="p-2.5 rounded-xl bg-amber-950/50 border border-amber-400/25 text-[11px] text-amber-200/90 leading-relaxed">
+          Không quét được thư mục <code className="font-mono">.agents</code> của project: {skillsError}
+        </div>
+      )}
+
+      {loading && skills.length === 0 ? (
+        <div className="p-5 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
+          <Loader2 className="w-4 h-4 animate-spin text-amber-300 mx-auto" />
+          <p className="text-[11px] text-zinc-400">
+            {isProject ? "Đang quét .agents của project..." : "Đang quét global skills..."}
+          </p>
+        </div>
+      ) : skills.length === 0 ? (
+        <div className="p-5 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
           <Sparkles className="w-5 h-5 text-zinc-500 mx-auto" />
-          <p className="text-xs text-zinc-300 font-medium">Chưa tìm thấy skill nào</p>
+          <p className="text-xs text-zinc-300 font-medium">
+            {isProject ? "Chưa tìm thấy project skill nào" : "Chưa tìm thấy global skill nào"}
+          </p>
           <p className="text-[11px] text-zinc-500">
             Tạo thư mục kèm file <code className="font-mono">SKILL.md</code> trong{" "}
-            <code className="font-mono">~/.agents/skills/</code> hoặc{" "}
-            <code className="font-mono">&lt;project&gt;/.agents/skills/</code> rồi bấm Rescan.
+            <code className="font-mono">
+              {isProject ? "<project>/.agents/skills/" : "~/.agents/skills/"}
+            </code>{" "}
+            rồi bấm Rescan.
           </p>
         </div>
       ) : (
@@ -125,8 +152,12 @@ export function SkillsSettingsTab({
                 key={skill.name}
                 className={`p-3 rounded-xl border transition-colors ${
                   skill.enabled
-                    ? "bg-agy-surface/75 border-white/[0.08]"
-                    : "bg-agy-surface/35 border-white/[0.05] opacity-65"
+                    ? embedded
+                      ? "bg-agy-canvas/70 border-white/[0.08]"
+                      : "bg-agy-surface/75 border-white/[0.08]"
+                    : embedded
+                      ? "bg-agy-canvas/35 border-white/[0.05] opacity-65"
+                      : "bg-agy-surface/35 border-white/[0.05] opacity-65"
                 }`}
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -136,15 +167,6 @@ export function SkillsSettingsTab({
                       <code className="text-[11px] font-mono px-1.5 py-px rounded bg-white/[0.05] border border-amber-200/[0.14] text-amber-100/85">
                         /{skill.name}
                       </code>
-                      <span
-                        className={`text-[10px] font-mono ${
-                          skill.source === "project"
-                            ? "px-1.5 py-px rounded bg-coastal-900/70 border border-coastal-400/20 text-coastal-300"
-                            : "text-zinc-500"
-                        }`}
-                      >
-                        {skill.source === "project" ? "Project" : "Global"}
-                      </span>
                     </div>
                     {skill.description && (
                       <p className="text-[11.5px] text-zinc-400 leading-relaxed line-clamp-2">

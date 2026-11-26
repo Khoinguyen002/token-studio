@@ -112,12 +112,16 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
-  const [skills, setSkills] = useState<DiscoveredSkill[]>([]);
+  const [globalSkills, setGlobalSkills] = useState<DiscoveredSkill[]>([]);
   const [globalSkillsDir, setGlobalSkillsDir] = useState("~/.agents/skills");
+  const [loadingGlobalExtensions, setLoadingGlobalExtensions] = useState(false);
+  const [projectSkills, setProjectSkills] = useState<DiscoveredSkill[]>([]);
   const [projectSkillsDir, setProjectSkillsDir] = useState<string | undefined>(undefined);
   const [projectSkillsError, setProjectSkillsError] = useState<string | undefined>(undefined);
+  const [loadingProjectSkills, setLoadingProjectSkills] = useState(false);
   const [mcpServers, setMcpServers] = useState<PublicMcpServerConfig[]>([]);
-  const [loadingExtensions, setLoadingExtensions] = useState(false);
+  const loadedProjectSkillsIdRef = useRef<string | null>(null);
+  const projectSkillsReqSeqRef = useRef(0);
 
   // Tabs rail behaves like a slider: drag with mouse, swipe on touch, wheel scroll.
   const railRef = useRef<HTMLDivElement>(null);
@@ -224,21 +228,41 @@ export function SettingsModal({
 
   const modelById = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
 
-  const loadExtensions = useCallback(async (refresh = false) => {
-    setLoadingExtensions(true);
+  const loadGlobalExtensions = useCallback(async (refresh = false) => {
+    setLoadingGlobalExtensions(true);
     try {
-      const ext = await api.getExtensions(activeProjectId ?? initialProjectId ?? null, { refresh });
-      setSkills(ext.skills);
+      const ext = await api.getExtensions(null, { refresh });
+      setGlobalSkills(ext.skills.filter((s) => s.source === "global"));
       setGlobalSkillsDir(ext.globalSkillsDir);
-      setProjectSkillsDir(ext.projectSkillsDir);
-      setProjectSkillsError(ext.projectSkillsError);
       setMcpServers(ext.mcpServers);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Failed to load skills & MCP", "error");
+      onToast(err instanceof Error ? err.message : "Failed to load global skills & MCP", "error");
     } finally {
-      setLoadingExtensions(false);
+      setLoadingGlobalExtensions(false);
     }
-  }, [activeProjectId, initialProjectId, onToast]);
+  }, [onToast]);
+
+  const loadProjectSkills = useCallback(async (projectId: string, refresh = false) => {
+    const seq = ++projectSkillsReqSeqRef.current;
+    setLoadingProjectSkills(true);
+    try {
+      const ext = await api.getExtensions(projectId, { refresh });
+      if (seq !== projectSkillsReqSeqRef.current) return;
+      setProjectSkills(ext.skills.filter((s) => s.source === "project"));
+      setProjectSkillsDir(ext.projectSkillsDir);
+      setProjectSkillsError(ext.projectSkillsError);
+    } catch (err) {
+      if (seq === projectSkillsReqSeqRef.current) {
+        setProjectSkillsError(
+          err instanceof Error ? err.message : "Failed to load project skills",
+        );
+      }
+    } finally {
+      if (seq === projectSkillsReqSeqRef.current) {
+        setLoadingProjectSkills(false);
+      }
+    }
+  }, []);
 
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
@@ -248,8 +272,8 @@ export function SettingsModal({
   nodesRef.current = nodes;
   const activeProjectIdRef = useRef(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
-  const loadExtensionsRef = useRef(loadExtensions);
-  loadExtensionsRef.current = loadExtensions;
+  const loadGlobalExtensionsRef = useRef(loadGlobalExtensions);
+  loadGlobalExtensionsRef.current = loadGlobalExtensions;
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
 
@@ -257,10 +281,13 @@ export function SettingsModal({
   // (or when caller explicitly requests a new initialTab/initialProjectId).
   // Background polling of `nodes` / `projects` / `models` must NOT reset activeTab or discard edits.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      loadedProjectSkillsIdRef.current = null;
+      return;
+    }
     setActiveTab(initialTab);
     setLeftSearch("");
-    void loadExtensionsRef.current();
+    void loadGlobalExtensionsRef.current(false);
 
     const curProjects = projectsRef.current;
     const curNodes = nodesRef.current;
@@ -308,6 +335,16 @@ export function SettingsModal({
     () => projects.find((p) => p.id === selectedProjectId) ?? projects[0] ?? null,
     [projects, selectedProjectId],
   );
+
+  useEffect(() => {
+    if (!open || activeTab !== "projects" || !selectedProject?.id) return;
+    if (loadedProjectSkillsIdRef.current === selectedProject.id) return;
+    loadedProjectSkillsIdRef.current = selectedProject.id;
+    setProjectSkills([]);
+    setProjectSkillsDir(undefined);
+    setProjectSkillsError(undefined);
+    void loadProjectSkills(selectedProject.id, false);
+  }, [open, activeTab, selectedProject?.id, loadProjectSkills]);
 
   const selectedNode = useMemo(
     () => nodes.find((n) => n.id === selectedNodeId) ?? nodes[0] ?? null,
@@ -544,9 +581,9 @@ export function SettingsModal({
     },
     {
       id: "skills",
-      label: "Skills",
+      label: "Global Skills",
       icon: BookOpen,
-      badge: skills.length > 0 ? String(skills.length) : undefined,
+      badge: globalSkills.length > 0 ? String(globalSkills.length) : undefined,
     },
     {
       id: "mcp",
@@ -1006,6 +1043,24 @@ export function SettingsModal({
                         </pre>
                       </div>
                     </div>
+
+                    {/* Project Skills (.agents) */}
+                    <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07]">
+                      <SkillsSettingsTab
+                        scope="project"
+                        embedded
+                        skills={projectSkills}
+                        skillsDir={projectSkillsDir}
+                        skillsError={projectSkillsError}
+                        loading={loadingProjectSkills}
+                        onRefresh={() => loadProjectSkills(selectedProject.id, true)}
+                        onUpdated={async () => {
+                          await loadProjectSkills(selectedProject.id, true);
+                          onExtensionsChanged?.();
+                        }}
+                        onToast={onToast}
+                      />
+                    </div>
                   </div>
                 )}
               </>
@@ -1300,17 +1355,16 @@ export function SettingsModal({
           </div>
         )}
 
-        {/* TAB: SKILLS */}
+        {/* TAB: GLOBAL SKILLS */}
         {activeTab === "skills" && (
           <SkillsSettingsTab
-            skills={skills}
-            globalSkillsDir={globalSkillsDir}
-            projectSkillsDir={projectSkillsDir}
-            projectSkillsError={projectSkillsError}
-            loading={loadingExtensions}
-            onRefresh={() => loadExtensions(true)}
+            scope="global"
+            skills={globalSkills}
+            skillsDir={globalSkillsDir}
+            loading={loadingGlobalExtensions}
+            onRefresh={() => loadGlobalExtensions(true)}
             onUpdated={async () => {
-              await loadExtensions(true);
+              await loadGlobalExtensions(true);
               onExtensionsChanged?.();
             }}
             onToast={onToast}
@@ -1322,7 +1376,7 @@ export function SettingsModal({
           <McpSettingsTab
             mcpServers={mcpServers}
             onUpdated={async () => {
-              await loadExtensions();
+              await loadGlobalExtensions();
               onExtensionsChanged?.();
             }}
             onToast={onToast}
@@ -1646,7 +1700,7 @@ export function SettingsModal({
             : activeTab === "nodes" && selectedNode
               ? `Đang chỉnh sửa cấp Node: ${selectedNode.name}`
               : activeTab === "skills" || activeTab === "mcp"
-                ? "Thay đổi ở Skills & MCP được lưu ngay lập tức"
+                ? "Thay đổi ở Global Skills & MCP được lưu ngay lập tức"
                 : activeTab === "observability"
                   ? "Observability & LLM wire — chỉ đọc"
                   : activeTab === "notifications" || activeTab === "mobile"
