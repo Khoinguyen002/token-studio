@@ -19,6 +19,7 @@ import { PathSecurityError, parseByteRange } from "../workspace/fs.js";
 import {
   ensureAttachmentsDir,
   ensureScratchDir,
+  getAttachmentsDirIfExists,
   resolveAttachmentPath,
 } from "../workspace/security.js";
 import { nodeRouteError, type ServerDeps } from "./deps.js";
@@ -92,11 +93,14 @@ function inferAttachmentMime(fileName: string, fallback?: string): string {
     ".webm": "video/webm",
     ".mov": "video/quicktime",
     ".ogv": "video/ogg",
+    ".mkv": "video/x-matroska",
     ".mp3": "audio/mpeg",
     ".m4a": "audio/mp4",
     ".wav": "audio/wav",
     ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
     ".flac": "audio/flac",
+    ".aac": "audio/aac",
     ".pdf": "application/pdf",
     ".json": "application/json; charset=utf-8",
     ".txt": "text/plain; charset=utf-8",
@@ -606,7 +610,10 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       return c.json({ error: "Session not found" }, 404);
     }
     try {
-      const dir = ensureAttachmentsDir(sessionId);
+      const dir = getAttachmentsDirIfExists(sessionId);
+      if (!dir) {
+        return c.json({ attachments: [] });
+      }
       const items = fs
         .readdirSync(dir, { withFileTypes: true })
         .filter((e) => e.isFile())
@@ -639,22 +646,38 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
     const fileName = c.req.param("file");
     try {
       const filePath = resolveAttachmentPath(sessionId, fileName);
-      const buf = fs.readFileSync(filePath);
       const mime = inferAttachmentMime(fileName);
-      const total = buf.length;
+      const total = fs.statSync(filePath).size;
       const headers: Record<string, string> = {
         "Content-Type": mime,
         "X-Content-Type-Options": "nosniff",
         "Accept-Ranges": "bytes",
         "Cache-Control": "private, max-age=3600",
       };
+      if (mime === "image/svg+xml") {
+        // Isolate scripts inside inline-viewed SVG attachments from the main app origin.
+        headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+      }
       const range = parseByteRange(c.req.header("range"), total);
       if (range) {
-        headers["Content-Range"] = `bytes ${range.start}-${range.end}/${total}`;
-        headers["Content-Length"] = String(range.end - range.start + 1);
-        return new Response(buf.subarray(range.start, range.end + 1), { status: 206, headers });
+        const len = range.end - range.start + 1;
+        const slice = Buffer.allocUnsafe(len);
+        const fd = fs.openSync(filePath, "r");
+        try {
+          const bytesRead = fs.readSync(fd, slice, 0, len, range.start);
+          const actualEnd = bytesRead > 0 ? range.start + bytesRead - 1 : range.start;
+          headers["Content-Range"] = `bytes ${range.start}-${actualEnd}/${total}`;
+          headers["Content-Length"] = String(bytesRead);
+          return new Response(bytesRead === len ? slice : slice.subarray(0, bytesRead), {
+            status: 206,
+            headers,
+          });
+        } finally {
+          fs.closeSync(fd);
+        }
       }
-      headers["Content-Length"] = String(total);
+      const buf = fs.readFileSync(filePath);
+      headers["Content-Length"] = String(buf.length);
       return new Response(buf, { headers });
     } catch (err) {
       if (err instanceof PathSecurityError) {

@@ -11,6 +11,7 @@ const listeners = new Set<() => void>();
 function subscribe(onChange: () => void): () => void {
   listeners.add(onChange);
   if (timer === null) {
+    now = Date.now();
     timer = setInterval(() => {
       now = Date.now();
       for (const listener of listeners) listener();

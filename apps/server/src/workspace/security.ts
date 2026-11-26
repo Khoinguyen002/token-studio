@@ -122,6 +122,25 @@ export function ensureAttachmentsDir(sessionId: string): string {
   return fs.realpathSync(target);
 }
 
+/** Read-only counterpart to ensureAttachmentsDir: avoids creating empty directories on GET. */
+export function getAttachmentsDirIfExists(sessionId: string): string | null {
+  const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, "");
+  if (!safeId || safeId !== sessionId) {
+    throw new PathSecurityError("Invalid session id for attachments directory.");
+  }
+  if (!fs.existsSync(ATTACHMENTS_ROOT)) return null;
+  const realRoot = fs.realpathSync(ATTACHMENTS_ROOT);
+  const candidate = path.join(realRoot, safeId);
+  if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) {
+    return null;
+  }
+  const realCandidate = fs.realpathSync(candidate);
+  if (!isInsideRoot(realRoot, realCandidate) || path.dirname(realCandidate) !== realRoot) {
+    throw new PathSecurityError("Attachments directory escapes root.");
+  }
+  return realCandidate;
+}
+
 export function resolveAttachmentPath(sessionId: string, fileName: string): string {
   const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, "");
   if (!safeId || safeId !== sessionId) {

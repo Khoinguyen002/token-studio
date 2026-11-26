@@ -458,7 +458,10 @@ export const TurnItem = memo(function TurnItem({
           {!isLive && finishedAt > 0 && (
             <>
               <span className="text-zinc-700">·</span>
-              <span className="font-mono tabular-nums text-zinc-500/80">
+              <span
+                title={new Date(finishedAt).toLocaleString()}
+                className="font-mono tabular-nums text-zinc-500/80"
+              >
                 <FinishedAgo at={finishedAt} />
               </span>
             </>

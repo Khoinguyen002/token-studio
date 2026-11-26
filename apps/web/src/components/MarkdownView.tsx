@@ -81,7 +81,7 @@ function renderPlainSegment(text: string, fadeKeyPrefix?: string): ReactNode {
 }
 
 const FILE_EXT_RE =
-  /\.(tsx?|jsx?|mjs|cjs|css|scss|less|json|jsonc|md|markdown|mdx|html?|sql|sh|bash|zsh|py|rb|rs|go|java|kt|swift|c|h|cpp|hpp|cs|php|yml|yaml|toml|ini|cfg|conf|env|txt|xml|svg|png|jpe?g|gif|webp|ico|db|sqlite3?|lock|log|csv|tsv|proto|graphql|vue|svelte|astro)$/i;
+  /\.(tsx?|jsx?|mjs|cjs|css|scss|less|json|jsonc|md|markdown|mdx|html?|sql|sh|bash|zsh|py|rb|rs|go|java|kt|swift|c|h|cpp|hpp|cs|php|yml|yaml|toml|ini|cfg|conf|env|txt|xml|svg|png|jpe?g|gif|webp|avif|bmp|ico|mp4|m4v|webm|mov|ogv|mkv|mp3|m4a|wav|ogg|oga|flac|aac|db|sqlite3?|lock|log|csv|tsv|proto|graphql|vue|svelte|astro)$/i;
 const SPECIAL_FILE_RE = /^(Dockerfile|Makefile|LICENSE)$/;
 const DOTFILE_RE = /^\.[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PASCAL_RE = /^[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*$/;
@@ -92,6 +92,8 @@ function fileRefFromCode(raw: string): string | null {
   if (!t || t.length > 200 || /\s/.test(t)) return null;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t)) return null; // URLs are not files
   if (t.includes("..")) return null;
+  // Reject template placeholders, globs, and illegal filename characters (e.g. `p<spid>.png`, `*.ts`, `{id}.json`).
+  if (/[<>|"*?{}]/.test(t)) return null;
   const ref = t.replace(/^\.\//, "");
   const base = ref.split("/").pop() ?? "";
   const looksLikeFile =
@@ -127,6 +129,7 @@ function extractMarkdownImages(content: string): PreviewImageItem[] {
     out.push({
       src,
       name: (m[1] ?? "").trim() || rawUrl.split("/").pop() || "Image",
+      kind: mediaKindFromName(rawUrl) ?? "image",
     });
   }
   return out;
@@ -213,7 +216,10 @@ function renderInline(
     } else if (raw.startsWith("![")) {
       const imgAlt = (match[2] ?? "").trim();
       const imgUrl = match[3] ?? "";
-      if (isInternalAttachmentImageUrl(imgUrl) && mediaKindFromName(imgUrl) === null) {
+      const inlineAttachmentKind = isInternalAttachmentImageUrl(imgUrl)
+        ? (mediaKindFromName(imgUrl) ?? "image")
+        : null;
+      if (inlineAttachmentKind === "image") {
         const resolved = buildApiAssetUrl(imgUrl);
         tokens.push(
           onOpenImage ? (
@@ -241,8 +247,7 @@ function renderInline(
             />
           ),
         );
-      } else if (isInternalAttachmentImageUrl(imgUrl)) {
-        const MediaIcon = mediaKindFromName(imgUrl) === "video" ? Play : ImageIcon;
+      } else if (inlineAttachmentKind !== null) {
         tokens.push(
           <button
             key={`img-media-${tokenIdx}`}
@@ -251,7 +256,7 @@ function renderInline(
             title={`Xem ${imgUrl}`}
             className={`my-1 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/[0.1] bg-agy-code/60 px-2 py-1 align-baseline font-mono text-[11.5px] text-coastal-200 transition-colors hover:border-amber-200/45 hover:text-zinc-100 cursor-pointer${fadeCls}`}
           >
-            <MediaIcon className="w-3.5 h-3.5 shrink-0" />
+            <Play className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">{imgAlt || imgUrl.split("/").pop()}</span>
           </button>,
         );
@@ -267,7 +272,7 @@ function renderInline(
             {imgAlt || imgUrl}
           </a>,
         );
-      } else if (onOpenImage && mediaKindFromName(imgUrl)) {
+      } else if (onOpenImage && mediaKindFromName(imgUrl) && !/[<>|"*?{}]/.test(imgUrl)) {
         const MediaIcon = mediaKindFromName(imgUrl) === "image" ? ImageIcon : Play;
         tokens.push(
           <button
@@ -810,7 +815,16 @@ export const MarkdownView = memo(function MarkdownView({
           if (idx >= 0) {
             onPreviewImages(gallery, idx);
           } else {
-            onPreviewImages([{ src: resolved, name: alt || url.split("/").pop() || "Image" }], 0);
+            onPreviewImages(
+              [
+                {
+                  src: resolved,
+                  name: alt || url.split("/").pop() || "Image",
+                  kind: mediaKindFromName(url) ?? "image",
+                },
+              ],
+              0,
+            );
           }
         }
       : undefined;

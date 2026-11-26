@@ -197,13 +197,19 @@ export function registerWorkspaceRoutes(app: Hono, deps: ServerDeps): void {
       const buf = Buffer.from(r.content_b64 ?? "", "base64");
       const total = buf.length;
       const fileName = scoped.displayPath.split("/").pop() || "file";
+      const asciiFallback = fileName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "file";
+      const mime = inferMediaMime(scoped.displayPath);
       const headers: Record<string, string> = {
-        "Content-Type": inferMediaMime(scoped.displayPath),
-        "Content-Disposition": `inline; filename="${encodeURIComponent(fileName)}"`,
+        "Content-Type": mime,
+        "Content-Disposition": `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
         "X-Content-Type-Options": "nosniff",
         "Accept-Ranges": "bytes",
         "Cache-Control": "private, max-age=300",
       };
+      if (mime === "image/svg+xml") {
+        // Isolate scripts inside inline-viewed SVG workspace files from the main app origin.
+        headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+      }
       const range = parseByteRange(c.req.header("range"), total);
       if (range) {
         headers["Content-Range"] = `bytes ${range.start}-${range.end}/${total}`;

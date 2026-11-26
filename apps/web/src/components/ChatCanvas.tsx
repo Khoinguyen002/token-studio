@@ -235,20 +235,22 @@ export function ChatCanvas({
   const [showSummaryPreview, setShowSummaryPreview] = useState(false);
   const [imagePreview, setImagePreview] = useState<ImagePreviewState | null>(null);
   const [gitBranch, setGitBranch] = useState<string | null>(null);
-  const [sessionMediaCache, setSessionMediaCache] = useState<Record<string, PreviewImageItem[]>>(
-    {},
-  );
+  const sessionMediaCacheRef = useRef<Map<string, PreviewImageItem[]>>(new Map());
+  const resolvingFileRefsRef = useRef<Set<string>>(new Set());
 
   const openImagePreview = useCallback((images: PreviewImageItem[], index: number) => {
     if (images.length === 0) return;
     setImagePreview({ images, index });
   }, []);
 
-  /** Load + cache the session attachment list so badges like `s9006.png` resolve to real files. */
-  const loadSessionMedia = useCallback(
-    async (sessionId: string, force = false): Promise<PreviewImageItem[]> => {
-      const cached = sessionMediaCache[sessionId];
-      if (cached && !force) return cached;
+  /** Resolve media refs against cached session attachments, fetching once on miss. */
+  const resolveSessionMedia = useCallback(
+    async (sessionId: string, ref: string): Promise<PreviewImageItem | null> => {
+      const cached = sessionMediaCacheRef.current.get(sessionId);
+      if (cached) {
+        const hit = matchSessionMedia(cached, ref);
+        if (hit) return hit;
+      }
       try {
         const res = await api.listAttachments(sessionId);
         const items: PreviewImageItem[] = res.attachments.map((a) => ({
@@ -257,13 +259,13 @@ export function ChatCanvas({
           size: a.size,
           kind: mediaKindFromMime(a.mimeType) ?? mediaKindFromName(a.name) ?? "image",
         }));
-        setSessionMediaCache((prev) => ({ ...prev, [sessionId]: items }));
-        return items;
+        sessionMediaCacheRef.current.set(sessionId, items);
+        return matchSessionMedia(items, ref);
       } catch {
-        return [];
+        return null;
       }
     },
-    [sessionMediaCache],
+    [],
   );
 
   const [prevSessionId, setPrevSessionId] = useState(session?.id);
@@ -361,27 +363,33 @@ export function ChatCanvas({
   const handleOpenMediaRef = useCallback(
     (ref: string, alt?: string) => {
       const id = session?.id;
+      const workDir = session?.workDir ?? "";
       const kind = mediaKindFromName(ref);
       if (!id || !kind) return;
+      let rel = ref.trim().replace(/^\.\//, "");
+      const root = workDir.endsWith("/") ? workDir : `${workDir}/`;
+      if (workDir && rel.startsWith(root)) rel = rel.slice(root.length);
+      const isExplicitWorkspacePath = rel.includes("/") && !rel.startsWith("/");
       void (async () => {
-        const uploaded = findUploadedMedia(ref);
-        if (uploaded.length > 0) {
-          openImagePreview(uploaded, 0);
-          return;
+        if (!isExplicitWorkspacePath) {
+          const uploaded = findUploadedMedia(ref);
+          if (uploaded.length > 0) {
+            openImagePreview(uploaded, 0);
+            return;
+          }
+          const hit = await resolveSessionMedia(id, ref);
+          if (hit) {
+            openImagePreview([hit], 0);
+            return;
+          }
         }
-        let hit = matchSessionMedia(await loadSessionMedia(id), ref);
-        if (!hit) hit = matchSessionMedia(await loadSessionMedia(id, true), ref);
-        if (hit) {
-          openImagePreview([hit], 0);
-          return;
-        }
-        const rel = ref.trim().replace(/^\.\//, "").replace(/^\/+/, "");
-        if (!rel) return;
+        const cleaned = rel.replace(/^\/+/, "");
+        if (!cleaned) return;
         openImagePreview(
           [
             {
-              src: api.workspaceRawUrl(id, rel),
-              name: alt?.trim() || rel.split("/").pop() || rel,
+              src: api.workspaceRawUrl(id, cleaned),
+              name: alt?.trim() || cleaned.split("/").pop() || cleaned,
               kind,
             },
           ],
@@ -389,7 +397,7 @@ export function ChatCanvas({
         );
       })();
     },
-    [findUploadedMedia, loadSessionMedia, openImagePreview, session?.id],
+    [findUploadedMedia, resolveSessionMedia, openImagePreview, session?.id, session?.workDir],
   );
 
   const handleOpenFileRef = useCallback(
@@ -404,28 +412,34 @@ export function ChatCanvas({
       const lineOpts: OpenFileOptions | undefined =
         startLine && Number.isFinite(startLine) ? { startLine, endLine } : undefined;
 
+      if (/[<>|"*?{}]/.test(rawPath)) {
+        onNotify(`Tên file không hợp lệ: ${ref}`, "info");
+        return;
+      }
+
+      let rel = rawPath.replace(/^\.\//, "");
+      const root = workDir.endsWith("/") ? workDir : `${workDir}/`;
+      if (rel.startsWith(root)) rel = rel.slice(root.length);
+      const isExplicitWorkspacePath = rel.includes("/") && !rel.startsWith("/");
       const mediaKind = mediaKindFromName(rawPath);
-      if (mediaKind) {
+      const openResolved = (target: string) => {
+        if (mediaKind) openWorkspaceMedia(target);
+        else onOpenFileInDrawer(target, lineOpts);
+      };
+
+      if (mediaKind && !isExplicitWorkspacePath) {
         const uploaded = findUploadedMedia(rawPath);
         if (uploaded.length > 0) {
           openImagePreview(uploaded, 0);
           return;
         }
-        let hit = matchSessionMedia(await loadSessionMedia(sessionId), rawPath);
-        if (!hit) hit = matchSessionMedia(await loadSessionMedia(sessionId, true), rawPath);
+        const hit = await resolveSessionMedia(sessionId, rawPath);
         if (hit) {
           openImagePreview([hit], 0);
           return;
         }
       }
 
-      let rel = rawPath.replace(/^\.\//, "");
-      const root = workDir.endsWith("/") ? workDir : `${workDir}/`;
-      if (rel.startsWith(root)) rel = rel.slice(root.length);
-      const openResolved = (target: string) => {
-        if (mediaKind) openWorkspaceMedia(target);
-        else onOpenFileInDrawer(target, lineOpts);
-      };
       if (rel.includes("/")) {
         if (rel.startsWith("/")) {
           onNotify(`File nằm ngoài workspace: ${ref}`, "info");
@@ -434,6 +448,10 @@ export function ChatCanvas({
         openResolved(rel);
         return;
       }
+
+      const resolveKey = `${sessionId}:${rawPath}`;
+      if (resolvingFileRefsRef.current.has(resolveKey)) return;
+      resolvingFileRefsRef.current.add(resolveKey);
       try {
         const res = await api.tree(sessionId, 8);
         const files: string[] = [];
@@ -455,73 +473,29 @@ export function ChatCanvas({
         const pick = candidates[0];
         if (pick) {
           openResolved(pick);
+        } else if (mediaKind) {
+          onNotify(
+            `Không tìm thấy ảnh/video "${ref}" trong tệp đính kèm hoặc workspace`,
+            "info",
+          );
         } else {
-          // Fallback: breadth-first nodeList walk (works even when the tree
-          // endpoint caps depth), bounded to 60 dirs / depth 7.
-          const nodeId = session?.nodeId;
-          const base = projects.find((p) => p.id === session?.projectId)?.path ?? "";
-          let found: string | null = null;
-          if (nodeId) {
-            const queue: string[] = [base];
-            let visited = 0;
-            const want = rel.toLowerCase();
-            const wantStem = want.replace(/\.[^.]+$/, "");
-            while (queue.length > 0 && visited < 60 && !found) {
-              const dir = queue.shift()!;
-              visited += 1;
-              let entries: { name: string; path: string; type: string }[] = [];
-              try {
-                entries = (await api.nodeList(nodeId, dir)).entries;
-              } catch {
-                continue;
-              }
-              for (const e of entries) {
-                if (e.type === "file") {
-                  const b = e.name.toLowerCase();
-                  if (b === want || b.replace(/\.[^.]+$/, "") === wantStem) {
-                    found = e.path;
-                    break;
-                  }
-                } else {
-                  const relDir =
-                    base && e.path.startsWith(`${base}/`) ? e.path.slice(base.length + 1) : e.path;
-                  if (
-                    relDir.split("/").length < 7 &&
-                    !/(^|\/)(node_modules|\.git)$/.test(relDir)
-                  ) {
-                    queue.push(e.path);
-                  }
-                }
-              }
-            }
-          }
-          if (found) {
-            openResolved(found);
-          } else if (mediaKind) {
-            onNotify(
-              `Không tìm thấy ảnh/video "${ref}" trong tệp đính kèm hoặc workspace`,
-              "info",
-            );
-          } else {
-            onNotify(`Không tìm thấy file khớp "${ref}" trong workspace`, "info");
-          }
+          onNotify(`Không tìm thấy file khớp "${ref}" trong workspace`, "info");
         }
       } catch (err) {
         onNotify(err instanceof Error ? err.message : "Failed to resolve file", "error");
+      } finally {
+        resolvingFileRefsRef.current.delete(resolveKey);
       }
     },
     [
       session?.id,
       session?.workDir,
-      session?.nodeId,
-      session?.projectId,
-      projects,
       onOpenFileInDrawer,
       onNotify,
       findUploadedMedia,
       openImagePreview,
       openWorkspaceMedia,
-      loadSessionMedia,
+      resolveSessionMedia,
     ],
   );
 
