@@ -682,6 +682,9 @@ export function SettingsModal({
     { id: "observability", label: "Observability", icon: ScrollText },
   ];
 
+  const activeTabMeta = tabs.find((t) => t.id === activeTab) ?? tabs[0]!;
+  const ActiveTabIcon = activeTabMeta.icon;
+
   return (
     <ModalShell
       open={open}
@@ -778,6 +781,18 @@ export function SettingsModal({
             : "flex-1 min-h-0 overflow-y-auto p-4 sm:p-5"
         }
       >
+        {activeTab === "observability" ? (
+          <div className="px-4 sm:px-5 pt-3.5 pb-3 border-b border-white/[0.06] flex items-center gap-2 text-sm font-semibold text-zinc-100 shrink-0">
+            <ActiveTabIcon className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>{activeTabMeta.label}</span>
+          </div>
+        ) : (
+          <div className="pb-3 mb-4 border-b border-white/[0.06] flex items-center gap-2 text-sm font-semibold text-zinc-100">
+            <ActiveTabIcon className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>{activeTabMeta.label}</span>
+          </div>
+        )}
+
         {activeTab === "observability" && (
           <Suspense fallback={null}>
             <LogInspectorModal
@@ -793,11 +808,7 @@ export function SettingsModal({
         {/* TAB 1: GLOBAL */}
         {activeTab === "global" && (
           <div className="space-y-4">
-            <div className="space-y-2.5">
-              <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-                <Globe className="w-4 h-4 text-amber-400 shrink-0" />
-                <span>Global</span>
-              </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <DomainSubTabs
                 value={globalSubTab}
                 onChange={setGlobalSubTab}
