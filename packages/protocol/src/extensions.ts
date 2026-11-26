@@ -5,7 +5,7 @@ export type ExtensionLoadMode = z.infer<typeof ExtensionLoadModeSchema>;
 
 export const SkillPreferenceSchema = z.object({
   enabled: z.boolean().default(true),
-  loadMode: ExtensionLoadModeSchema.default("on-demand"),
+  loadMode: ExtensionLoadModeSchema.optional().default("on-demand"),
 });
 export type SkillPreference = z.infer<typeof SkillPreferenceSchema>;
 
@@ -18,6 +18,25 @@ export interface DiscoveredSkill {
   enabled: boolean;
   loadMode: ExtensionLoadMode;
   aliases?: string[];
+  nodeId?: string;
+}
+
+export const RulePreferenceSchema = z.object({
+  enabled: z.boolean().default(true),
+  /** Optional explicit override; when omitted, rule uses its frontmatter trigger default. */
+  loadMode: ExtensionLoadModeSchema.optional(),
+});
+export type RulePreference = z.infer<typeof RulePreferenceSchema>;
+
+export interface DiscoveredRule {
+  name: string;
+  description: string;
+  source: "global" | "project";
+  filePath: string;
+  dirPath: string;
+  trigger?: string;
+  enabled: boolean;
+  loadMode: ExtensionLoadMode;
   nodeId?: string;
 }
 
@@ -98,6 +117,11 @@ export interface SlashCommandItem {
 }
 
 export const UpdateSkillPrefBodySchema = z.object({
+  enabled: z.boolean().optional(),
+  loadMode: ExtensionLoadModeSchema.optional(),
+});
+
+export const UpdateRulePrefBodySchema = z.object({
   enabled: z.boolean().optional(),
   loadMode: ExtensionLoadModeSchema.optional(),
 });

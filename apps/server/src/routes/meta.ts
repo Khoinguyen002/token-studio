@@ -2,15 +2,18 @@ import fs from "node:fs";
 import {
   isNightDiscountActive,
   TOKEN_PLAN_ENDPOINTS,
+  UpdateRulePrefBodySchema,
   UpdateSettingsSchema,
   UpdateSkillPrefBodySchema,
   UpsertMcpServerBodySchema,
   type McpServerConfig,
+  type RulePreference,
 } from "@studio/protocol";
 import type { Hono } from "hono";
 import { loadStoredConfig, saveStoredConfig } from "../config.js";
 import {
-  discoverSkills,
+  discoverExtensions,
+  getGlobalRulesDir,
   getGlobalSkillsDir,
   listSlashCommands,
   mergeMcpEnvEntries,
@@ -187,7 +190,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
     const forceRefresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
     const target = await resolveOptionalProjectTarget(c.req.query("projectId"));
     const stored = loadStoredConfig();
-    const discovered = await discoverSkills(target, stored.skillPrefs, {
+    const discovered = await discoverExtensions(target, stored, {
       sfClient,
       forceRefresh,
     });
@@ -200,6 +203,10 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       projectSkillsDir: discovered.projectSkillsDir,
       projectSkillsError: discovered.projectSkillsError,
       skills: discovered.skills,
+      globalRulesDir: getGlobalRulesDir(),
+      projectRulesDir: discovered.projectRulesDir,
+      projectRulesError: discovered.projectRulesError,
+      rules: discovered.rules,
       mcpServers,
     });
   });
@@ -232,10 +239,34 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
     const prev = nextPrefs[skillName] ?? { enabled: true, loadMode: "on-demand" as const };
     nextPrefs[skillName] = {
       enabled: parsed.data.enabled ?? prev.enabled,
-      loadMode: parsed.data.loadMode ?? prev.loadMode,
+      loadMode: "on-demand",
     };
     saveStoredConfig({ skillPrefs: nextPrefs });
     return c.json({ ok: true, name: skillName, preference: nextPrefs[skillName] });
+  });
+
+  app.put("/api/extensions/rules/:name", async (c) => {
+    const ruleName = decodeURIComponent(c.req.param("name")).trim();
+    if (!ruleName) return c.json({ error: "Missing rule name" }, 400);
+
+    const parsed = UpdateRulePrefBodySchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+
+    const stored = loadStoredConfig();
+    const nextPrefs = { ...(stored.rulePrefs ?? {}) };
+    const prev = nextPrefs[ruleName];
+    const nextPref: RulePreference = {
+      enabled: parsed.data.enabled ?? prev?.enabled ?? true,
+    };
+    const nextLoadMode = parsed.data.loadMode ?? prev?.loadMode;
+    if (nextLoadMode) {
+      nextPref.loadMode = nextLoadMode;
+    }
+    nextPrefs[ruleName] = nextPref;
+    saveStoredConfig({ rulePrefs: nextPrefs });
+    return c.json({ ok: true, name: ruleName, preference: nextPref });
   });
 
   app.post("/api/extensions/mcp", async (c) => {

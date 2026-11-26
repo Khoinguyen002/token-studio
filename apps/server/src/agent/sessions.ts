@@ -1488,12 +1488,15 @@ export class AgentSessionManager {
 
       if (
         resolvedExt.activatedSkills.length > 0 ||
+        resolvedExt.mandatoryRules.length > 0 ||
+        resolvedExt.indexedSkills.length > 0 ||
+        resolvedExt.indexedRules.length > 0 ||
         resolvedExt.activatedMcpServers.length > 0
       ) {
         this.obs?.bus.info(
           "agent",
           "extensions.resolved",
-          `Activated skills=[${resolvedExt.activatedSkills.join(",") || "none"}] mcp=[${resolvedExt.activatedMcpServers.join(",") || "none"}]`,
+          `Activated skills=[${resolvedExt.activatedSkills.join(",") || "none"}] mandatoryRules=[${resolvedExt.mandatoryRules.join(",") || "none"}] indexedSkills=${resolvedExt.indexedSkills.length} indexedRules=${resolvedExt.indexedRules.length} mcp=[${resolvedExt.activatedMcpServers.join(",") || "none"}]`,
           {
             traceId,
             sessionId: session.id,
@@ -1502,6 +1505,9 @@ export class AgentSessionManager {
             data: {
               activatedSkills: resolvedExt.activatedSkills,
               explicitlyInvokedSkills: resolvedExt.explicitlyInvokedSkills,
+              mandatoryRules: resolvedExt.mandatoryRules,
+              indexedSkills: resolvedExt.indexedSkills,
+              indexedRules: resolvedExt.indexedRules,
               activatedMcpServers: resolvedExt.activatedMcpServers,
               requestedMcpTools: resolvedExt.requestedMcpTools,
             },

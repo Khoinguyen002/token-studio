@@ -1,5 +1,6 @@
 import type {
   AdapterStatus,
+  DiscoveredRule,
   DiscoveredSkill,
   ProjectRecord,
   PublicMcpServerConfig,
@@ -17,6 +18,7 @@ import {
   Bell,
   Globe,
   GripVertical,
+  ListChecks,
   Plug,
   Plus,
   RefreshCw,
@@ -35,7 +37,7 @@ import {
 } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { api, type SettingsResponse } from "../lib/api";
-import { McpSettingsTab, SkillsSettingsTab } from "./ExtensionsSettingsTabs";
+import { McpSettingsTab, RulesSettingsTab, SkillsSettingsTab } from "./ExtensionsSettingsTabs";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
 import { AndroidAppSettingsTab } from "./AndroidAppSettingsTab";
@@ -51,6 +53,7 @@ export type SettingsTab =
   | "projects"
   | "models"
   | "skills"
+  | "rules"
   | "mcp"
   | "runtime"
   | "observability"
@@ -114,14 +117,19 @@ export function SettingsModal({
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [globalSkills, setGlobalSkills] = useState<DiscoveredSkill[]>([]);
   const [globalSkillsDir, setGlobalSkillsDir] = useState("~/.agents/skills");
+  const [globalRules, setGlobalRules] = useState<DiscoveredRule[]>([]);
+  const [globalRulesDir, setGlobalRulesDir] = useState("~/.agents/rules");
   const [loadingGlobalExtensions, setLoadingGlobalExtensions] = useState(false);
   const [projectSkills, setProjectSkills] = useState<DiscoveredSkill[]>([]);
   const [projectSkillsDir, setProjectSkillsDir] = useState<string | undefined>(undefined);
   const [projectSkillsError, setProjectSkillsError] = useState<string | undefined>(undefined);
-  const [loadingProjectSkills, setLoadingProjectSkills] = useState(false);
+  const [projectRules, setProjectRules] = useState<DiscoveredRule[]>([]);
+  const [projectRulesDir, setProjectRulesDir] = useState<string | undefined>(undefined);
+  const [projectRulesError, setProjectRulesError] = useState<string | undefined>(undefined);
+  const [loadingProjectExtensions, setLoadingProjectExtensions] = useState(false);
   const [mcpServers, setMcpServers] = useState<PublicMcpServerConfig[]>([]);
-  const loadedProjectSkillsIdRef = useRef<string | null>(null);
-  const projectSkillsReqSeqRef = useRef(0);
+  const loadedProjectExtensionsIdRef = useRef<string | null>(null);
+  const projectExtensionsReqSeqRef = useRef(0);
 
   // Tabs rail behaves like a slider: drag with mouse, swipe on touch, wheel scroll.
   const railRef = useRef<HTMLDivElement>(null);
@@ -234,32 +242,37 @@ export function SettingsModal({
       const ext = await api.getExtensions(null, { refresh });
       setGlobalSkills(ext.skills.filter((s) => s.source === "global"));
       setGlobalSkillsDir(ext.globalSkillsDir);
+      setGlobalRules(ext.rules.filter((r) => r.source === "global"));
+      setGlobalRulesDir(ext.globalRulesDir);
       setMcpServers(ext.mcpServers);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Failed to load global skills & MCP", "error");
+      onToast(err instanceof Error ? err.message : "Failed to load global skills, rules & MCP", "error");
     } finally {
       setLoadingGlobalExtensions(false);
     }
   }, [onToast]);
 
-  const loadProjectSkills = useCallback(async (projectId: string, refresh = false) => {
-    const seq = ++projectSkillsReqSeqRef.current;
-    setLoadingProjectSkills(true);
+  const loadProjectExtensions = useCallback(async (projectId: string, refresh = false) => {
+    const seq = ++projectExtensionsReqSeqRef.current;
+    setLoadingProjectExtensions(true);
     try {
       const ext = await api.getExtensions(projectId, { refresh });
-      if (seq !== projectSkillsReqSeqRef.current) return;
+      if (seq !== projectExtensionsReqSeqRef.current) return;
       setProjectSkills(ext.skills.filter((s) => s.source === "project"));
       setProjectSkillsDir(ext.projectSkillsDir);
       setProjectSkillsError(ext.projectSkillsError);
+      setProjectRules(ext.rules.filter((r) => r.source === "project"));
+      setProjectRulesDir(ext.projectRulesDir);
+      setProjectRulesError(ext.projectRulesError);
     } catch (err) {
-      if (seq === projectSkillsReqSeqRef.current) {
-        setProjectSkillsError(
-          err instanceof Error ? err.message : "Failed to load project skills",
-        );
+      if (seq === projectExtensionsReqSeqRef.current) {
+        const msg = err instanceof Error ? err.message : "Failed to load project extensions";
+        setProjectSkillsError(msg);
+        setProjectRulesError(msg);
       }
     } finally {
-      if (seq === projectSkillsReqSeqRef.current) {
-        setLoadingProjectSkills(false);
+      if (seq === projectExtensionsReqSeqRef.current) {
+        setLoadingProjectExtensions(false);
       }
     }
   }, []);
@@ -282,7 +295,7 @@ export function SettingsModal({
   // Background polling of `nodes` / `projects` / `models` must NOT reset activeTab or discard edits.
   useEffect(() => {
     if (!open) {
-      loadedProjectSkillsIdRef.current = null;
+      loadedProjectExtensionsIdRef.current = null;
       return;
     }
     setActiveTab(initialTab);
@@ -338,13 +351,16 @@ export function SettingsModal({
 
   useEffect(() => {
     if (!open || activeTab !== "projects" || !selectedProject?.id) return;
-    if (loadedProjectSkillsIdRef.current === selectedProject.id) return;
-    loadedProjectSkillsIdRef.current = selectedProject.id;
+    if (loadedProjectExtensionsIdRef.current === selectedProject.id) return;
+    loadedProjectExtensionsIdRef.current = selectedProject.id;
     setProjectSkills([]);
     setProjectSkillsDir(undefined);
     setProjectSkillsError(undefined);
-    void loadProjectSkills(selectedProject.id, false);
-  }, [open, activeTab, selectedProject?.id, loadProjectSkills]);
+    setProjectRules([]);
+    setProjectRulesDir(undefined);
+    setProjectRulesError(undefined);
+    void loadProjectExtensions(selectedProject.id, false);
+  }, [open, activeTab, selectedProject?.id, loadProjectExtensions]);
 
   const selectedNode = useMemo(
     () => nodes.find((n) => n.id === selectedNodeId) ?? nodes[0] ?? null,
@@ -584,6 +600,12 @@ export function SettingsModal({
       label: "Global Skills",
       icon: BookOpen,
       badge: globalSkills.length > 0 ? String(globalSkills.length) : undefined,
+    },
+    {
+      id: "rules",
+      label: "Global Rules",
+      icon: ListChecks,
+      badge: globalRules.length > 0 ? String(globalRules.length) : undefined,
     },
     {
       id: "mcp",
@@ -1052,10 +1074,28 @@ export function SettingsModal({
                         skills={projectSkills}
                         skillsDir={projectSkillsDir}
                         skillsError={projectSkillsError}
-                        loading={loadingProjectSkills}
-                        onRefresh={() => loadProjectSkills(selectedProject.id, true)}
+                        loading={loadingProjectExtensions}
+                        onRefresh={() => loadProjectExtensions(selectedProject.id, true)}
                         onUpdated={async () => {
-                          await loadProjectSkills(selectedProject.id, true);
+                          await loadProjectExtensions(selectedProject.id, true);
+                          onExtensionsChanged?.();
+                        }}
+                        onToast={onToast}
+                      />
+                    </div>
+
+                    {/* Project Rules (.agents/rules) */}
+                    <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07]">
+                      <RulesSettingsTab
+                        scope="project"
+                        embedded
+                        rules={projectRules}
+                        rulesDir={projectRulesDir}
+                        rulesError={projectRulesError}
+                        loading={loadingProjectExtensions}
+                        onRefresh={() => loadProjectExtensions(selectedProject.id, true)}
+                        onUpdated={async () => {
+                          await loadProjectExtensions(selectedProject.id, true);
                           onExtensionsChanged?.();
                         }}
                         onToast={onToast}
@@ -1361,6 +1401,22 @@ export function SettingsModal({
             scope="global"
             skills={globalSkills}
             skillsDir={globalSkillsDir}
+            loading={loadingGlobalExtensions}
+            onRefresh={() => loadGlobalExtensions(true)}
+            onUpdated={async () => {
+              await loadGlobalExtensions(true);
+              onExtensionsChanged?.();
+            }}
+            onToast={onToast}
+          />
+        )}
+
+        {/* TAB: GLOBAL RULES */}
+        {activeTab === "rules" && (
+          <RulesSettingsTab
+            scope="global"
+            rules={globalRules}
+            rulesDir={globalRulesDir}
             loading={loadingGlobalExtensions}
             onRefresh={() => loadGlobalExtensions(true)}
             onUpdated={async () => {
@@ -1699,8 +1755,8 @@ export function SettingsModal({
             ? `Đang chỉnh sửa cấp Project: ${selectedProject.name}`
             : activeTab === "nodes" && selectedNode
               ? `Đang chỉnh sửa cấp Node: ${selectedNode.name}`
-              : activeTab === "skills" || activeTab === "mcp"
-                ? "Thay đổi ở Global Skills & MCP được lưu ngay lập tức"
+              : activeTab === "skills" || activeTab === "rules" || activeTab === "mcp"
+                ? "Thay đổi ở Global Skills, Rules & MCP được lưu ngay lập tức"
                 : activeTab === "observability"
                   ? "Observability & LLM wire — chỉ đọc"
                   : activeTab === "notifications" || activeTab === "mobile"
@@ -1733,7 +1789,7 @@ export function SettingsModal({
               <Save className="w-3.5 h-3.5" />
               <span>{saving ? "Saving..." : "Save Node Settings"}</span>
             </Button>
-          ) : activeTab === "skills" || activeTab === "mcp" || activeTab === "observability" || activeTab === "notifications" || activeTab === "mobile" ? null : (
+          ) : activeTab === "skills" || activeTab === "rules" || activeTab === "mcp" || activeTab === "observability" || activeTab === "notifications" || activeTab === "mobile" ? null : (
             <Button
               variant="primary"
               size="md"

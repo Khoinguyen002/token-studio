@@ -1,4 +1,5 @@
 import type {
+  DiscoveredRule,
   DiscoveredSkill,
   ExtensionLoadMode,
   PublicMcpServerConfig,
@@ -7,6 +8,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ListChecks,
   Loader2,
   Pencil,
   Plug,
@@ -53,7 +55,7 @@ export function SkillsSettingsTab({
 
   const patchSkill = async (
     skill: DiscoveredSkill,
-    patch: { enabled?: boolean; loadMode?: ExtensionLoadMode },
+    patch: { enabled?: boolean },
   ) => {
     setBusyName(skill.name);
     try {
@@ -84,14 +86,16 @@ export function SkillsSettingsTab({
             <p className="text-[11px] text-zinc-400 leading-relaxed">
               Tự động quét <code className="font-mono text-zinc-300">.agents/skills/*/SKILL.md</code>{" "}
               (và <code className="font-mono text-zinc-300">.agents/skills/*.md</code>,{" "}
-              <code className="font-mono text-zinc-300">.agents/*/SKILL.md</code>) của project này. Project skill ghi đè Global skill nếu trùng tên.
+              <code className="font-mono text-zinc-300">.agents/*/SKILL.md</code>) của project này. Skills luôn chạy{" "}
+              <strong className="text-zinc-200 font-medium">On-demand</strong> — tên + đường dẫn được liệt kê gọn trong system prompt để agent tự đọc khi cần, hoặc gọi trực tiếp qua{" "}
+              <code className="font-mono text-amber-200/90">/tên-skill</code>. Project skill ghi đè Global skill nếu trùng tên.
             </p>
           ) : (
             <p className="text-[11px] text-zinc-400 leading-relaxed">
               Tự động quét chuẩn <code className="font-mono text-zinc-300">~/.agents/skills/*/SKILL.md</code>{" "}
-              (dùng chung cho mọi cuộc hội thoại và project). Chọn{" "}
-              <strong className="text-zinc-200 font-medium">On-demand</strong> để tiết kiệm token (chỉ nạp vào turn khi mày gõ{" "}
-              <code className="font-mono text-amber-200/90">/tên-skill</code> trong khung chat).
+              (dùng chung cho mọi cuộc hội thoại và project). Skills luôn chạy{" "}
+              <strong className="text-zinc-200 font-medium">On-demand</strong> — tên skill được liệt kê gọn trong system prompt để agent tự nạp khi cần hoặc gọi trực tiếp bằng{" "}
+              <code className="font-mono text-amber-200/90">/tên-skill</code>.
             </p>
           )}
         </div>
@@ -179,36 +183,6 @@ export function SkillsSettingsTab({
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
-                    {/* Load mode pill */}
-                    <div className="inline-flex items-center p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.07] text-[10.5px]">
-                      <button
-                        type="button"
-                        disabled={busy || !skill.enabled}
-                        onClick={() => void patchSkill(skill, { loadMode: "on-demand" })}
-                        title="Chỉ nạp khi gọi bằng /slash command (tiết kiệm token)"
-                        className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
-                          skill.loadMode === "on-demand"
-                            ? "bg-agy-elevated text-amber-200 font-medium"
-                            : "text-zinc-500 hover:text-zinc-300"
-                        }`}
-                      >
-                        On-demand
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy || !skill.enabled}
-                        onClick={() => void patchSkill(skill, { loadMode: "always" })}
-                        title="Tự động nạp vào mọi turn"
-                        className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
-                          skill.loadMode === "always"
-                            ? "bg-agy-elevated text-zinc-100 font-medium"
-                            : "text-zinc-500 hover:text-zinc-300"
-                        }`}
-                      >
-                        Always
-                      </button>
-                    </div>
-
                     {/* Enable switch */}
                     <button
                       type="button"
@@ -223,6 +197,221 @@ export function SkillsSettingsTab({
                       <span
                         className={`block w-3.5 h-3.5 rounded-full bg-zinc-950 transition-transform ${
                           skill.enabled ? "translate-x-4" : "translate-x-0.5"
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface RulesSettingsTabProps {
+  scope: "global" | "project";
+  rules: DiscoveredRule[];
+  rulesDir?: string;
+  rulesError?: string;
+  loading: boolean;
+  embedded?: boolean;
+  onRefresh: () => Promise<void>;
+  onUpdated: () => Promise<void>;
+  onToast: NotifyFn;
+}
+
+export function RulesSettingsTab({
+  scope,
+  rules,
+  rulesDir,
+  rulesError,
+  loading,
+  embedded = false,
+  onRefresh,
+  onUpdated,
+  onToast,
+}: RulesSettingsTabProps) {
+  const [busyName, setBusyName] = useState<string | null>(null);
+  const isProject = scope === "project";
+
+  const patchRule = async (
+    rule: DiscoveredRule,
+    patch: { enabled?: boolean; loadMode?: ExtensionLoadMode },
+  ) => {
+    setBusyName(rule.name);
+    try {
+      await api.updateRulePref(rule.name, patch);
+      await onUpdated();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to update rule", "error");
+    } finally {
+      setBusyName(null);
+    }
+  };
+
+  return (
+    <div className={embedded ? "space-y-3" : "space-y-4"}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-zinc-100">
+              {isProject ? `Project Rules (${rules.length})` : `Global Rules (${rules.length})`}
+            </span>
+            {embedded && (
+              <span className="text-[10px] font-mono text-zinc-500">
+                Lưu ngay
+              </span>
+            )}
+          </div>
+          {isProject ? (
+            <p className="text-[11px] text-zinc-400 leading-relaxed">
+              Tự động quét <code className="font-mono text-zinc-300">.agents/rules/*.md</code>{" "}
+              (và <code className="font-mono text-zinc-300">.agents/rules/*/RULE.md</code>) của project này. Project rule ghi đè Global rule nếu trùng tên. Chỉ rule đặt{" "}
+              <strong className="text-zinc-200 font-medium">Always</strong> mới chèn toàn bộ nội dung vào mọi turn; rule{" "}
+              <strong className="text-zinc-200 font-medium">On-demand</strong> chỉ liệt kê tên để agent tự đọc khi cần.
+            </p>
+          ) : (
+            <p className="text-[11px] text-zinc-400 leading-relaxed">
+              Tự động quét <code className="font-mono text-zinc-300">~/.agents/rules/*.md</code>{" "}
+              (và <code className="font-mono text-zinc-300">~/.agents/rules/*/RULE.md</code>). Chỉ rule đặt{" "}
+              <strong className="text-zinc-200 font-medium">Always</strong> (bắt buộc) mới chèn chi tiết vào prompt; rule{" "}
+              <strong className="text-zinc-200 font-medium">On-demand</strong> chỉ liệt kê tên để tiết kiệm context.
+            </p>
+          )}
+        </div>
+        <button
+          type="button"
+          disabled={loading}
+          onClick={() => void onRefresh()}
+          className={`px-2.5 py-1.5 rounded-lg border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100 hover:bg-agy-elevated flex items-center gap-1.5 shrink-0 transition-colors disabled:opacity-40 ${
+            embedded ? "bg-agy-canvas/80" : "bg-agy-surface"
+          }`}
+        >
+          <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
+          <span>Rescan</span>
+        </button>
+      </div>
+
+      {rulesDir && (
+        <div className="p-2.5 rounded-xl bg-agy-sidebar/70 border border-white/[0.06] text-[11px] font-mono text-zinc-400">
+          <div className="truncate" title={rulesDir}>
+            <span className="text-zinc-500">{isProject ? "Project:" : "Global:"}</span> {rulesDir}
+          </div>
+        </div>
+      )}
+
+      {rulesError && (
+        <div className="p-2.5 rounded-xl bg-amber-950/50 border border-amber-400/25 text-[11px] text-amber-200/90 leading-relaxed">
+          Không quét được thư mục <code className="font-mono">.agents/rules</code> của project: {rulesError}
+        </div>
+      )}
+
+      {loading && rules.length === 0 ? (
+        <div className="p-5 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
+          <Loader2 className="w-4 h-4 animate-spin text-amber-300 mx-auto" />
+          <p className="text-[11px] text-zinc-400">
+            {isProject ? "Đang quét .agents/rules của project..." : "Đang quét global rules..."}
+          </p>
+        </div>
+      ) : rules.length === 0 ? (
+        <div className="p-5 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
+          <ListChecks className="w-5 h-5 text-zinc-500 mx-auto" />
+          <p className="text-xs text-zinc-300 font-medium">
+            {isProject ? "Chưa tìm thấy project rule nào" : "Chưa tìm thấy global rule nào"}
+          </p>
+          <p className="text-[11px] text-zinc-500">
+            Tạo file <code className="font-mono">.md</code> trong{" "}
+            <code className="font-mono">
+              {isProject ? "<project>/.agents/rules/" : "~/.agents/rules/"}
+            </code>{" "}
+            rồi bấm Rescan.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {rules.map((rule) => {
+            const busy = busyName === rule.name;
+            return (
+              <div
+                key={rule.name}
+                className={`p-3 rounded-xl border transition-colors ${
+                  rule.enabled
+                    ? embedded
+                      ? "bg-agy-canvas/70 border-white/[0.08]"
+                      : "bg-agy-surface/75 border-white/[0.08]"
+                    : embedded
+                      ? "bg-agy-canvas/35 border-white/[0.05] opacity-65"
+                      : "bg-agy-surface/35 border-white/[0.05] opacity-65"
+                }`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-zinc-100">{rule.name}</span>
+                      {rule.trigger && (
+                        <span className="text-[10.5px] font-mono px-1.5 py-px rounded bg-white/[0.05] border border-white/[0.08] text-zinc-400">
+                          trigger: {rule.trigger}
+                        </span>
+                      )}
+                    </div>
+                    {rule.description && (
+                      <p className="text-[11.5px] text-zinc-400 leading-relaxed line-clamp-2">
+                        {rule.description}
+                      </p>
+                    )}
+                    <div className="text-[10.5px] font-mono text-zinc-500 truncate" title={rule.filePath}>
+                      {rule.filePath}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {/* Load mode pill */}
+                    <div className="inline-flex items-center p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.07] text-[10.5px]">
+                      <button
+                        type="button"
+                        disabled={busy || !rule.enabled}
+                        onClick={() => void patchRule(rule, { loadMode: "on-demand" })}
+                        title="Chỉ liệt kê tên trong system prompt; agent tự đọc khi liên quan"
+                        className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
+                          rule.loadMode === "on-demand"
+                            ? "bg-agy-elevated text-zinc-100 font-medium"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        On-demand
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || !rule.enabled}
+                        onClick={() => void patchRule(rule, { loadMode: "always" })}
+                        title="Bắt buộc — chèn toàn bộ nội dung rule vào mọi turn"
+                        className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
+                          rule.loadMode === "always"
+                            ? "bg-agy-elevated text-amber-200 font-medium"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        Always
+                      </button>
+                    </div>
+
+                    {/* Enable switch */}
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={rule.enabled}
+                      disabled={busy}
+                      onClick={() => void patchRule(rule, { enabled: !rule.enabled })}
+                      className={`relative w-8 h-4.5 rounded-full transition-colors ${
+                        rule.enabled ? "bg-amber-400/85" : "bg-white/[0.12]"
+                      }`}
+                    >
+                      <span
+                        className={`block w-3.5 h-3.5 rounded-full bg-zinc-950 transition-transform ${
+                          rule.enabled ? "translate-x-4" : "translate-x-0.5"
                         }`}
                       />
                     </button>

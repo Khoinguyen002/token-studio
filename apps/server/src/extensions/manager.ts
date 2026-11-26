@@ -3,11 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
+  DiscoveredRule,
   DiscoveredSkill,
+  ExtensionLoadMode,
   McpServerConfig,
   McpServerRuntimeConfig,
   McpToolSummary,
   PublicMcpServerConfig,
+  RulePreference,
   SkillPreference,
   SlashCommandItem,
 } from "@studio/protocol";
@@ -23,6 +26,9 @@ export const KEEP_SECRET_PLACEHOLDER = "__KEEP__";
 const MAX_SKILL_CONTENT_BYTES = 24_000;
 const MAX_SKILL_FILE_BYTES = 256_000;
 const MAX_PROJECT_SKILLS = 50;
+const MAX_RULE_CONTENT_BYTES = 24_000;
+const MAX_RULE_FILE_BYTES = 256_000;
+const MAX_PROJECT_RULES = 50;
 const REMOTE_SKILLS_TIMEOUT_MS = 8_000;
 const REMOTE_SKILLS_READ_CONCURRENCY = 6;
 const PROJECT_SKILLS_CACHE_TTL_MS = 10_000;
@@ -51,6 +57,15 @@ export interface DiscoverSkillsResult {
   projectSkillsError?: string;
 }
 
+export interface DiscoverExtensionsResult {
+  skills: DiscoveredSkill[];
+  rules: DiscoveredRule[];
+  projectSkillsDir?: string;
+  projectRulesDir?: string;
+  projectSkillsError?: string;
+  projectRulesError?: string;
+}
+
 export interface ListSlashCommandsResult {
   commands: SlashCommandItem[];
   projectSkillsError?: string;
@@ -67,15 +82,32 @@ interface InternalSkill {
   rawContent: string;
 }
 
-interface CachedRemoteSkills {
+interface InternalRule {
+  name: string;
+  description: string;
+  source: "global" | "project";
+  filePath: string;
+  dirPath: string;
+  trigger?: string;
+  defaultLoadMode: ExtensionLoadMode;
+  nodeId?: string;
+  rawContent: string;
+}
+
+interface CachedRemoteAgents {
   skills: InternalSkill[];
+  rules: InternalRule[];
   fetchedAt: number;
 }
 
-const projectSkillsCache = new Map<string, CachedRemoteSkills>();
+const projectAgentsCache = new Map<string, CachedRemoteAgents>();
 
 export function clearProjectSkillsCache(): void {
-  projectSkillsCache.clear();
+  projectAgentsCache.clear();
+}
+
+export function clearProjectExtensionsCache(): void {
+  projectAgentsCache.clear();
 }
 
 export function getGlobalSkillsDir(): string {
@@ -84,6 +116,14 @@ export function getGlobalSkillsDir(): string {
 
 export function getProjectSkillsDir(workDir: string): string {
   return path.join(workDir, ".agents", "skills");
+}
+
+export function getGlobalRulesDir(): string {
+  return path.join(os.homedir(), ".agents", "rules");
+}
+
+export function getProjectRulesDir(workDir: string): string {
+  return path.join(workDir, ".agents", "rules");
 }
 
 function isSensitiveEnvKey(key: string): boolean {
@@ -198,31 +238,20 @@ function extractFallbackDescription(body: string): string {
   return "";
 }
 
-/**
- * Parse YAML frontmatter (`--- ... ---`) from SKILL.md cleanly without external YAML deps.
- * Extracts `name` and `description` (supports quoted, unquoted, and multiline folded/block values).
- */
-export function parseSkillFrontmatter(
-  rawContent: string,
-  fallbackName: string,
-): { name: string; description: string; body: string } {
+function parseFrontmatterBlock(rawContent: string): {
+  fields: Record<string, string>;
+  body: string;
+} {
   const normalized = rawContent.replace(/^\uFEFF/, "");
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(normalized);
   if (!match) {
-    const body = normalized.trim();
-    return {
-      name: normalizeSkillSlug(fallbackName, fallbackName),
-      description: extractFallbackDescription(body),
-      body,
-    };
+    return { fields: {}, body: normalized.trim() };
   }
 
   const frontmatter = match[1] ?? "";
   const body = (match[2] ?? "").trim();
   const lines = frontmatter.split(/\r?\n/);
-
-  let rawName = fallbackName;
-  let description = "";
+  const fields: Record<string, string> = {};
 
   const stripQuotes = (val: string): string => {
     const trimmed = val.trim();
@@ -242,30 +271,72 @@ export function parseSkillFrontmatter(
     const key = kv[1]!.toLowerCase();
     const rawVal = (kv[2] ?? "").trim();
 
-    if (key === "name" && rawVal) {
-      rawName = stripQuotes(rawVal) || fallbackName;
-      continue;
-    }
-
-    if (key === "description") {
-      if (rawVal === ">" || rawVal === "|" || rawVal === ">-" || rawVal === "|-") {
-        const collected: string[] = [];
-        while (i + 1 < lines.length && /^[ \t]+/.test(lines[i + 1]!)) {
-          i += 1;
-          collected.push(lines[i]!.trim());
-        }
-        description = collected.join(" ").trim();
-      } else {
-        description = stripQuotes(rawVal);
+    if (rawVal === ">" || rawVal === "|" || rawVal === ">-" || rawVal === "|-") {
+      const collected: string[] = [];
+      while (i + 1 < lines.length && /^[ \t]+/.test(lines[i + 1]!)) {
+        i += 1;
+        collected.push(lines[i]!.trim());
       }
+      fields[key] = collected.join(" ").trim();
+    } else {
+      fields[key] = stripQuotes(rawVal);
     }
   }
 
+  return { fields, body };
+}
+
+/**
+ * Parse YAML frontmatter (`--- ... ---`) from SKILL.md cleanly without external YAML deps.
+ * Extracts `name` and `description` (supports quoted, unquoted, and multiline folded/block values).
+ */
+export function parseSkillFrontmatter(
+  rawContent: string,
+  fallbackName: string,
+): { name: string; description: string; body: string } {
+  const { fields, body } = parseFrontmatterBlock(rawContent);
+  const rawName = fields.name?.trim() || fallbackName;
   const name = normalizeSkillSlug(rawName, fallbackName);
-  if (!description) {
-    description = extractFallbackDescription(body);
-  }
+  const description = fields.description?.trim() || extractFallbackDescription(body);
   return { name, description, body };
+}
+
+/**
+ * Parse YAML frontmatter (`--- ... ---`) from a `.agents/rules` markdown file.
+ * Derives default `loadMode` from `trigger` (`always_on` / `always` / `mandatory`) or `alwaysApply: true`.
+ */
+export function parseRuleFrontmatter(
+  rawContent: string,
+  fallbackName: string,
+): {
+  name: string;
+  description: string;
+  trigger?: string;
+  defaultLoadMode: ExtensionLoadMode;
+  body: string;
+} {
+  const { fields, body } = parseFrontmatterBlock(rawContent);
+  const rawName = fields.name?.trim() || fallbackName;
+  const name = normalizeSkillSlug(rawName, fallbackName);
+  const description = fields.description?.trim() || extractFallbackDescription(body);
+  const trigger = fields.trigger?.trim() || undefined;
+  const alwaysApplyRaw = (
+    fields.alwaysapply ||
+    fields.always_apply ||
+    fields.always ||
+    ""
+  ).trim();
+  const isMandatory =
+    Boolean(trigger && /^(always_on|always|mandatory)$/i.test(trigger)) ||
+    alwaysApplyRaw.toLowerCase() === "true";
+
+  return {
+    name,
+    description,
+    trigger,
+    defaultLoadMode: isMandatory ? "always" : "on-demand",
+    body,
+  };
 }
 
 export interface TreeFsEntry {
@@ -282,16 +353,22 @@ export interface SkillTreeCandidate {
   probe: boolean;
 }
 
+export interface RuleTreeCandidate {
+  relInAgents: string;
+  fallbackName: string;
+  dirPath: string;
+  priority: 1 | 2 | 3;
+  probe: boolean;
+}
+
 function isIgnoredSegment(seg: string): boolean {
   return !seg || seg.startsWith(".") || seg.startsWith("Icon") || seg === "node_modules";
 }
 
-/**
- * Collects candidate skill files from a directory listing relative to `.agents`.
- * Handles canonical `skills/<name>/SKILL.md`, nested `skills/<group>/<name>/SKILL.md`,
- * single-file `skills/<name>.md`, direct `<name>/SKILL.md`, and symlinked dir probes.
- */
-export function collectSkillCandidatesFromTree(entries: TreeFsEntry[]): SkillTreeCandidate[] {
+function normalizeTreeEntries(entries: TreeFsEntry[]): {
+  normalized: Array<{ segs: string[]; rel: string; type: "file" | "directory" }>;
+  dirsWithChildren: Set<string>;
+} {
   const dirsWithChildren = new Set<string>();
   const normalized: Array<{ segs: string[]; rel: string; type: "file" | "directory" }> = [];
 
@@ -306,6 +383,17 @@ export function collectSkillCandidatesFromTree(entries: TreeFsEntry[]): SkillTre
       dirsWithChildren.add(segs.slice(0, k).join("/").toLowerCase());
     }
   }
+
+  return { normalized, dirsWithChildren };
+}
+
+/**
+ * Collects candidate skill files from a directory listing relative to `.agents`.
+ * Handles canonical `skills/<name>/SKILL.md`, nested `skills/<group>/<name>/SKILL.md`,
+ * single-file `skills/<name>.md`, direct `<name>/SKILL.md`, and symlinked dir probes.
+ */
+export function collectSkillCandidatesFromTree(entries: TreeFsEntry[]): SkillTreeCandidate[] {
+  const { normalized, dirsWithChildren } = normalizeTreeEntries(entries);
 
   const byRelLower = new Map<string, SkillTreeCandidate>();
   const addCandidate = (cand: SkillTreeCandidate) => {
@@ -409,6 +497,96 @@ export function collectSkillCandidatesFromTree(entries: TreeFsEntry[]): SkillTre
     .slice(0, MAX_PROJECT_SKILLS);
 }
 
+/**
+ * Collects candidate rule files from a directory listing relative to `.agents`.
+ * Handles flat `rules/<name>.md`, nested `rules/<group>/<name>.md`, `rules/<name>/RULE.md`,
+ * and symlinked directory probes under `rules/`.
+ */
+export function collectRuleCandidatesFromTree(entries: TreeFsEntry[]): RuleTreeCandidate[] {
+  const { normalized, dirsWithChildren } = normalizeTreeEntries(entries);
+
+  const byRelLower = new Map<string, RuleTreeCandidate>();
+  const addCandidate = (cand: RuleTreeCandidate) => {
+    const key = cand.relInAgents.toLowerCase();
+    const existing = byRelLower.get(key);
+    if (
+      !existing ||
+      cand.priority < existing.priority ||
+      (cand.priority === existing.priority && !cand.probe && existing.probe)
+    ) {
+      byRelLower.set(key, cand);
+    }
+  };
+
+  for (const item of normalized) {
+    const { segs, rel, type } = item;
+    const firstLower = segs[0]!.toLowerCase();
+    if (firstLower !== "rules") continue;
+
+    if (type === "file") {
+      // Priority 1: rules/<name>.md
+      if (segs.length === 2) {
+        const fileLower = segs[1]!.toLowerCase();
+        if (fileLower.endsWith(".md") && fileLower !== "readme.md" && fileLower !== "rule.md") {
+          addCandidate({
+            relInAgents: rel,
+            fallbackName: segs[1]!.replace(/\.md$/i, ""),
+            dirPath: ".agents/rules",
+            priority: 1,
+            probe: false,
+          });
+        }
+        continue;
+      }
+
+      // Priority 2a & 2b: rules/<name>/RULE.md or rules/<group>/<name>.md
+      if (segs.length === 3) {
+        const fileLower = segs[2]!.toLowerCase();
+        if (fileLower === "rule.md") {
+          addCandidate({
+            relInAgents: rel,
+            fallbackName: segs[1]!,
+            dirPath: `.agents/rules/${segs[1]!}`,
+            priority: 2,
+            probe: false,
+          });
+        } else if (fileLower.endsWith(".md") && fileLower !== "readme.md") {
+          addCandidate({
+            relInAgents: rel,
+            fallbackName: segs[2]!.replace(/\.md$/i, ""),
+            dirPath: `.agents/rules/${segs[1]!}`,
+            priority: 2,
+            probe: false,
+          });
+        }
+      }
+      continue;
+    }
+
+    // type === "directory": probe untraversed symlinked rules/<name>/RULE.md
+    const relLower = rel.toLowerCase();
+    if (dirsWithChildren.has(relLower)) continue;
+
+    if (segs.length === 2) {
+      addCandidate({
+        relInAgents: `${rel}/RULE.md`,
+        fallbackName: segs[1]!,
+        dirPath: `.agents/rules/${segs[1]!}`,
+        priority: 3,
+        probe: true,
+      });
+    }
+  }
+
+  return [...byRelLower.values()]
+    .sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      if (a.probe !== b.probe) return a.probe ? 1 : -1;
+      return a.relInAgents.localeCompare(b.relInAgents);
+    })
+    .slice(0, MAX_PROJECT_RULES);
+}
+
 function buildSkillAliases(skillName: string, fallbackName: string): string[] {
   const fbSlug = normalizeSkillSlug(fallbackName, "");
   if (!fbSlug || fbSlug.toLowerCase() === skillName.toLowerCase()) {
@@ -417,8 +595,8 @@ function buildSkillAliases(skillName: string, fallbackName: string): string[] {
   return [fbSlug];
 }
 
-function dedupeInternalSkillsByPriority(items: InternalSkill[]): InternalSkill[] {
-  const byNameLower = new Map<string, InternalSkill>();
+function dedupeByNameLower<T extends { name: string }>(items: T[]): T[] {
+  const byNameLower = new Map<string, T>();
   for (const item of items) {
     const key = item.name.toLowerCase();
     if (!byNameLower.has(key)) {
@@ -489,6 +667,18 @@ function walkLocalDirTree(rootDir: string, maxDepth: number): TreeFsEntry[] {
   return out;
 }
 
+function readLocalUtf8Text(filePath: string, maxBytes: number): string | null {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size > maxBytes) return null;
+    const buf = fs.readFileSync(filePath);
+    if (buf.length === 0 || buf.length > maxBytes || isLikelyBinaryBuffer(buf)) return null;
+    return buf.toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
 function scanGlobalSkillsDirectory(rootDir: string): InternalSkill[] {
   const rawEntries = walkLocalDirTree(rootDir, 3);
   if (rawEntries.length === 0) return [];
@@ -504,66 +694,113 @@ function scanGlobalSkillsDirectory(rootDir: string): InternalSkill[] {
   for (const cand of candidates) {
     const relFromSkills = cand.relInAgents.replace(/^skills\//i, "");
     const skillFile = path.join(rootDir, ...relFromSkills.split("/"));
-    try {
-      const stat = fs.statSync(skillFile);
-      if (!stat.isFile() || stat.size > MAX_SKILL_FILE_BYTES) continue;
-      const buf = fs.readFileSync(skillFile);
-      if (buf.length === 0 || isLikelyBinaryBuffer(buf)) continue;
-      const content = buf.toString("utf8");
-      const parsed = parseSkillFrontmatter(content, cand.fallbackName);
-      const dirRelFromSkills = cand.dirPath.replace(/^\.agents\/skills\/?/i, "");
-      const dirPath = dirRelFromSkills
-        ? path.join(rootDir, ...dirRelFromSkills.split("/"))
-        : rootDir;
-      parsedList.push({
-        name: parsed.name,
-        description: parsed.description,
-        source: "global",
-        filePath: skillFile,
-        dirPath,
-        aliases: buildSkillAliases(parsed.name, cand.fallbackName),
-        rawContent: content.replace(/^\uFEFF/, "").trim(),
-      });
-    } catch {
-      // skip unreadable skill file
-    }
+    const content = readLocalUtf8Text(skillFile, MAX_SKILL_FILE_BYTES);
+    if (!content) continue;
+    const parsed = parseSkillFrontmatter(content, cand.fallbackName);
+    const dirRelFromSkills = cand.dirPath.replace(/^\.agents\/skills\/?/i, "");
+    const dirPath = dirRelFromSkills
+      ? path.join(rootDir, ...dirRelFromSkills.split("/"))
+      : rootDir;
+    parsedList.push({
+      name: parsed.name,
+      description: parsed.description,
+      source: "global",
+      filePath: skillFile,
+      dirPath,
+      aliases: buildSkillAliases(parsed.name, cand.fallbackName),
+      rawContent: content.replace(/^\uFEFF/, "").trim(),
+    });
   }
 
-  return dedupeInternalSkillsByPriority(parsedList);
+  return dedupeByNameLower(parsedList);
 }
 
-function scanLocalProjectSkills(workDir: string): InternalSkill[] {
-  const agentsDir = path.join(workDir, ".agents");
-  const entries = walkLocalDirTree(agentsDir, 4);
-  if (entries.length === 0) return [];
+function scanGlobalRulesDirectory(rootDir: string): InternalRule[] {
+  const rawEntries = walkLocalDirTree(rootDir, 2);
+  if (rawEntries.length === 0) return [];
 
-  const candidates = collectSkillCandidatesFromTree(entries);
-  const parsedList: InternalSkill[] = [];
+  // Wrap relative paths under `rules/` so we reuse `collectRuleCandidatesFromTree`.
+  const wrappedEntries: TreeFsEntry[] = rawEntries.map((e) => ({
+    ...e,
+    path: `rules/${e.path}`,
+  }));
+  const candidates = collectRuleCandidatesFromTree(wrappedEntries);
+  const parsedList: InternalRule[] = [];
 
   for (const cand of candidates) {
-    const skillFile = path.join(agentsDir, ...cand.relInAgents.split("/"));
-    try {
-      const stat = fs.statSync(skillFile);
-      if (!stat.isFile() || stat.size > MAX_SKILL_FILE_BYTES) continue;
-      const buf = fs.readFileSync(skillFile);
-      if (buf.length === 0 || isLikelyBinaryBuffer(buf)) continue;
-      const content = buf.toString("utf8");
-      const parsed = parseSkillFrontmatter(content, cand.fallbackName);
-      parsedList.push({
-        name: parsed.name,
-        description: parsed.description,
-        source: "project",
-        filePath: skillFile,
-        dirPath: path.join(workDir, ...cand.dirPath.split("/")),
-        aliases: buildSkillAliases(parsed.name, cand.fallbackName),
-        rawContent: content.replace(/^\uFEFF/, "").trim(),
-      });
-    } catch {
-      // skip unreadable skill file
-    }
+    const relFromRules = cand.relInAgents.replace(/^rules\//i, "");
+    const ruleFile = path.join(rootDir, ...relFromRules.split("/"));
+    const content = readLocalUtf8Text(ruleFile, MAX_RULE_FILE_BYTES);
+    if (!content) continue;
+    const parsed = parseRuleFrontmatter(content, cand.fallbackName);
+    const dirRelFromRules = cand.dirPath.replace(/^\.agents\/rules\/?/i, "");
+    const dirPath = dirRelFromRules
+      ? path.join(rootDir, ...dirRelFromRules.split("/"))
+      : rootDir;
+    parsedList.push({
+      name: parsed.name,
+      description: parsed.description,
+      source: "global",
+      filePath: ruleFile,
+      dirPath,
+      trigger: parsed.trigger,
+      defaultLoadMode: parsed.defaultLoadMode,
+      rawContent: content.replace(/^\uFEFF/, "").trim(),
+    });
   }
 
-  return dedupeInternalSkillsByPriority(parsedList);
+  return dedupeByNameLower(parsedList);
+}
+
+function scanLocalProjectAgents(workDir: string): {
+  skills: InternalSkill[];
+  rules: InternalRule[];
+} {
+  const agentsDir = path.join(workDir, ".agents");
+  const entries = walkLocalDirTree(agentsDir, 4);
+  if (entries.length === 0) return { skills: [], rules: [] };
+
+  const skillCandidates = collectSkillCandidatesFromTree(entries);
+  const skillList: InternalSkill[] = [];
+  for (const cand of skillCandidates) {
+    const skillFile = path.join(agentsDir, ...cand.relInAgents.split("/"));
+    const content = readLocalUtf8Text(skillFile, MAX_SKILL_FILE_BYTES);
+    if (!content) continue;
+    const parsed = parseSkillFrontmatter(content, cand.fallbackName);
+    skillList.push({
+      name: parsed.name,
+      description: parsed.description,
+      source: "project",
+      filePath: skillFile,
+      dirPath: path.join(workDir, ...cand.dirPath.split("/")),
+      aliases: buildSkillAliases(parsed.name, cand.fallbackName),
+      rawContent: content.replace(/^\uFEFF/, "").trim(),
+    });
+  }
+
+  const ruleCandidates = collectRuleCandidatesFromTree(entries);
+  const ruleList: InternalRule[] = [];
+  for (const cand of ruleCandidates) {
+    const ruleFile = path.join(agentsDir, ...cand.relInAgents.split("/"));
+    const content = readLocalUtf8Text(ruleFile, MAX_RULE_FILE_BYTES);
+    if (!content) continue;
+    const parsed = parseRuleFrontmatter(content, cand.fallbackName);
+    ruleList.push({
+      name: parsed.name,
+      description: parsed.description,
+      source: "project",
+      filePath: ruleFile,
+      dirPath: path.join(workDir, ...cand.dirPath.split("/")),
+      trigger: parsed.trigger,
+      defaultLoadMode: parsed.defaultLoadMode,
+      rawContent: content.replace(/^\uFEFF/, "").trim(),
+    });
+  }
+
+  return {
+    skills: dedupeByNameLower(skillList),
+    rules: dedupeByNameLower(ruleList),
+  };
 }
 
 function isNotExistError(errMsg?: string): boolean {
@@ -592,32 +829,78 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-async function scanRemoteProjectSkills(params: {
+async function readRemoteUtf8File(
+  sfClient: RemoteSkillFsClient,
+  nodeId: string,
+  filePath: string,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  try {
+    const readRes = await sfClient.fsRequest(
+      nodeId,
+      { op: "read", path: filePath },
+      REMOTE_SKILLS_TIMEOUT_MS,
+      signal,
+    );
+    if (!readRes.ok || !readRes.content_b64) return null;
+    if (typeof readRes.size === "number" && readRes.size > maxBytes) {
+      return null;
+    }
+    const buf = Buffer.from(readRes.content_b64, "base64");
+    if (buf.length === 0 || buf.length > maxBytes || isLikelyBinaryBuffer(buf)) {
+      return null;
+    }
+    return buf.toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
+async function scanRemoteProjectAgents(params: {
   nodeId: string;
   projectPath: string;
   nodeName?: string;
   sfClient?: RemoteSkillFsClient;
   forceRefresh?: boolean;
   signal?: AbortSignal;
-}): Promise<{ skills: InternalSkill[]; projectSkillsDir: string; error?: string }> {
+}): Promise<{
+  skills: InternalSkill[];
+  rules: InternalRule[];
+  projectSkillsDir: string;
+  projectRulesDir: string;
+  error?: string;
+}> {
   const normProject = normalizeNodePath(params.projectPath);
   const relAgents = normProject ? `${normProject}/.agents` : ".agents";
   const projectSkillsDir = params.nodeName ? `${params.nodeName}:${relAgents}` : relAgents;
+  const projectRulesDir = `${projectSkillsDir}/rules`;
 
   const scoped = resolveNodeScopedPath(params.projectPath, ".agents", false);
   if (!scoped.ok) {
-    return { skills: [], projectSkillsDir, error: scoped.error };
+    return { skills: [], rules: [], projectSkillsDir, projectRulesDir, error: scoped.error };
   }
 
   if (!params.sfClient) {
-    return { skills: [], projectSkillsDir, error: "Remote node client unavailable" };
+    return {
+      skills: [],
+      rules: [],
+      projectSkillsDir,
+      projectRulesDir,
+      error: "Remote node client unavailable",
+    };
   }
 
   const cacheKey = `${params.nodeId}\0${normProject}`;
   if (!params.forceRefresh) {
-    const cached = projectSkillsCache.get(cacheKey);
+    const cached = projectAgentsCache.get(cacheKey);
     if (cached && Date.now() - cached.fetchedAt < PROJECT_SKILLS_CACHE_TTL_MS) {
-      return { skills: cached.skills, projectSkillsDir };
+      return {
+        skills: cached.skills,
+        rules: cached.rules,
+        projectSkillsDir,
+        projectRulesDir,
+      };
     }
   }
 
@@ -637,19 +920,23 @@ async function scanRemoteProjectSkills(params: {
   } catch (err) {
     return {
       skills: [],
+      rules: [],
       projectSkillsDir,
+      projectRulesDir,
       error: err instanceof Error ? err.message : String(err),
     };
   }
 
   if (!treeRes.ok) {
     if (isNotExistError(treeRes.error)) {
-      projectSkillsCache.set(cacheKey, { skills: [], fetchedAt: Date.now() });
-      return { skills: [], projectSkillsDir };
+      projectAgentsCache.set(cacheKey, { skills: [], rules: [], fetchedAt: Date.now() });
+      return { skills: [], rules: [], projectSkillsDir, projectRulesDir };
     }
     return {
       skills: [],
+      rules: [],
       projectSkillsDir,
+      projectRulesDir,
       error: treeRes.error || "Failed to scan .agents directory",
     };
   }
@@ -659,31 +946,60 @@ async function scanRemoteProjectSkills(params: {
     name: e.name,
     type: e.type,
   }));
-  const candidates = collectSkillCandidatesFromTree(treeEntries);
 
-  const loaded = await mapWithConcurrency(
-    candidates,
-    REMOTE_SKILLS_READ_CONCURRENCY,
-    async (cand): Promise<InternalSkill | null> => {
-      try {
-        const readRes = await params.sfClient!.fsRequest(
+  // Fallback for symlinked `.agents/rules` directory (Go filepath.WalkDir skips symlink children).
+  let ruleTreeEntries = treeEntries;
+  const hasRulesDirEntry = treeEntries.some(
+    (e) =>
+      e.type === "directory" &&
+      e.path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase() === "rules",
+  );
+  const hasRulesChildrenInTree = treeEntries.some((e) =>
+    e.path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase().startsWith("rules/"),
+  );
+  if (hasRulesDirEntry && !hasRulesChildrenInTree) {
+    try {
+      const listRes = await params.sfClient.fsRequest(
+        params.nodeId,
+        { op: "list", path: `${scoped.nodePath}/rules` },
+        REMOTE_SKILLS_TIMEOUT_MS,
+        params.signal,
+      );
+      if (listRes.ok && Array.isArray(listRes.entries)) {
+        const extraEntries: TreeFsEntry[] = [];
+        for (const entry of listRes.entries) {
+          if (!entry.name || isIgnoredSegment(entry.name)) continue;
+          extraEntries.push({
+            path: `rules/${entry.name}`,
+            name: entry.name,
+            type: entry.type,
+          });
+        }
+        if (extraEntries.length > 0) {
+          ruleTreeEntries = [...treeEntries, ...extraEntries];
+        }
+      }
+    } catch {
+      // Best-effort symlink fallback; keep original tree entries
+    }
+  }
+
+  const skillCandidates = collectSkillCandidatesFromTree(treeEntries);
+  const ruleCandidates = collectRuleCandidatesFromTree(ruleTreeEntries);
+
+  const [loadedSkills, loadedRules] = await Promise.all([
+    mapWithConcurrency(
+      skillCandidates,
+      REMOTE_SKILLS_READ_CONCURRENCY,
+      async (cand): Promise<InternalSkill | null> => {
+        const text = await readRemoteUtf8File(
+          params.sfClient!,
           params.nodeId,
-          {
-            op: "read",
-            path: `${scoped.nodePath}/${cand.relInAgents}`,
-          },
-          REMOTE_SKILLS_TIMEOUT_MS,
+          `${scoped.nodePath}/${cand.relInAgents}`,
+          MAX_SKILL_FILE_BYTES,
           params.signal,
         );
-        if (!readRes.ok || !readRes.content_b64) return null;
-        if (typeof readRes.size === "number" && readRes.size > MAX_SKILL_FILE_BYTES) {
-          return null;
-        }
-        const buf = Buffer.from(readRes.content_b64, "base64");
-        if (buf.length === 0 || buf.length > MAX_SKILL_FILE_BYTES || isLikelyBinaryBuffer(buf)) {
-          return null;
-        }
-        const text = buf.toString("utf8");
+        if (!text) return null;
         const parsed = parseSkillFrontmatter(text, cand.fallbackName);
         return {
           name: parsed.name,
@@ -695,17 +1011,53 @@ async function scanRemoteProjectSkills(params: {
           nodeId: params.nodeId,
           rawContent: text.replace(/^\uFEFF/, "").trim(),
         };
-      } catch {
-        return null;
-      }
-    },
-  );
+      },
+    ),
+    mapWithConcurrency(
+      ruleCandidates,
+      REMOTE_SKILLS_READ_CONCURRENCY,
+      async (cand): Promise<InternalRule | null> => {
+        const text = await readRemoteUtf8File(
+          params.sfClient!,
+          params.nodeId,
+          `${scoped.nodePath}/${cand.relInAgents}`,
+          MAX_RULE_FILE_BYTES,
+          params.signal,
+        );
+        if (!text) return null;
+        const parsed = parseRuleFrontmatter(text, cand.fallbackName);
+        return {
+          name: parsed.name,
+          description: parsed.description,
+          source: "project",
+          filePath: `.agents/${cand.relInAgents}`,
+          dirPath: cand.dirPath,
+          trigger: parsed.trigger,
+          defaultLoadMode: parsed.defaultLoadMode,
+          nodeId: params.nodeId,
+          rawContent: text.replace(/^\uFEFF/, "").trim(),
+        };
+      },
+    ),
+  ]);
 
-  const deduped = dedupeInternalSkillsByPriority(
-    loaded.filter((item): item is InternalSkill => item !== null),
+  const dedupedSkills = dedupeByNameLower(
+    loadedSkills.filter((item): item is InternalSkill => item !== null),
   );
-  projectSkillsCache.set(cacheKey, { skills: deduped, fetchedAt: Date.now() });
-  return { skills: deduped, projectSkillsDir };
+  const dedupedRules = dedupeByNameLower(
+    loadedRules.filter((item): item is InternalRule => item !== null),
+  );
+  projectAgentsCache.set(cacheKey, {
+    skills: dedupedSkills,
+    rules: dedupedRules,
+    fetchedAt: Date.now(),
+  });
+  return {
+    skills: dedupedSkills,
+    rules: dedupedRules,
+    projectSkillsDir,
+    projectRulesDir,
+  };
 }
 
 function lookupSkillPref(
@@ -729,26 +1081,52 @@ function lookupSkillPref(
   return undefined;
 }
 
-async function discoverSkillsInternal(
+function lookupRulePref(
+  prefs: Record<string, RulePreference> | undefined,
+  ruleName: string,
+): RulePreference | undefined {
+  if (!prefs) return undefined;
+  if (prefs[ruleName]) return prefs[ruleName];
+
+  const lowerName = ruleName.toLowerCase();
+  for (const [k, v] of Object.entries(prefs)) {
+    if (k.toLowerCase() === lowerName) return v;
+  }
+  return undefined;
+}
+
+async function discoverExtensionsInternal(
   target: SkillProjectTarget | undefined,
-  prefs: Record<string, SkillPreference> | undefined,
+  prefs: {
+    skillPrefs?: Record<string, SkillPreference>;
+    rulePrefs?: Record<string, RulePreference>;
+  },
   opts?: { sfClient?: RemoteSkillFsClient; forceRefresh?: boolean; signal?: AbortSignal },
 ): Promise<{
   skills: Array<DiscoveredSkill & { rawContent: string }>;
+  rules: Array<DiscoveredRule & { rawContent: string }>;
   projectSkillsDir?: string;
+  projectRulesDir?: string;
   projectSkillsError?: string;
+  projectRulesError?: string;
 }> {
-  const byNameLower = new Map<string, InternalSkill>();
+  const skillsByNameLower = new Map<string, InternalSkill>();
+  const rulesByNameLower = new Map<string, InternalRule>();
 
   for (const s of scanGlobalSkillsDirectory(getGlobalSkillsDir())) {
-    byNameLower.set(s.name.toLowerCase(), s);
+    skillsByNameLower.set(s.name.toLowerCase(), s);
+  }
+  for (const r of scanGlobalRulesDirectory(getGlobalRulesDir())) {
+    rulesByNameLower.set(r.name.toLowerCase(), r);
   }
 
   let projectSkillsDir: string | undefined;
+  let projectRulesDir: string | undefined;
   let projectSkillsError: string | undefined;
+  let projectRulesError: string | undefined;
 
   if (target?.kind === "remote") {
-    const remoteRes = await scanRemoteProjectSkills({
+    const remoteRes = await scanRemoteProjectAgents({
       nodeId: target.nodeId,
       projectPath: target.projectPath,
       nodeName: target.nodeName,
@@ -757,20 +1135,31 @@ async function discoverSkillsInternal(
       signal: opts?.signal,
     });
     projectSkillsDir = remoteRes.projectSkillsDir;
+    projectRulesDir = remoteRes.projectRulesDir;
     projectSkillsError = remoteRes.error;
+    projectRulesError = remoteRes.error;
     for (const s of remoteRes.skills) {
-      byNameLower.set(s.name.toLowerCase(), s);
+      skillsByNameLower.set(s.name.toLowerCase(), s);
+    }
+    for (const r of remoteRes.rules) {
+      rulesByNameLower.set(r.name.toLowerCase(), r);
     }
   } else if (target?.kind === "local") {
     projectSkillsDir = path.join(target.workDir, ".agents");
-    for (const s of scanLocalProjectSkills(target.workDir)) {
-      byNameLower.set(s.name.toLowerCase(), s);
+    projectRulesDir = getProjectRulesDir(target.workDir);
+    const localRes = scanLocalProjectAgents(target.workDir);
+    for (const s of localRes.skills) {
+      skillsByNameLower.set(s.name.toLowerCase(), s);
+    }
+    for (const r of localRes.rules) {
+      rulesByNameLower.set(r.name.toLowerCase(), r);
     }
   }
 
-  const skills = [...byNameLower.values()]
+  // Skills are strictly always on-demand (ignore any legacy loadMode in stored prefs).
+  const skills = [...skillsByNameLower.values()]
     .map((s) => {
-      const pref = lookupSkillPref(prefs, s);
+      const pref = lookupSkillPref(prefs.skillPrefs, s);
       return {
         name: s.name,
         description: s.description,
@@ -778,7 +1167,7 @@ async function discoverSkillsInternal(
         filePath: s.filePath,
         dirPath: s.dirPath,
         enabled: pref?.enabled ?? true,
-        loadMode: pref?.loadMode ?? "on-demand",
+        loadMode: "on-demand" as const,
         aliases: s.aliases.length > 0 ? s.aliases : undefined,
         nodeId: s.nodeId,
         rawContent: s.rawContent,
@@ -789,7 +1178,35 @@ async function discoverSkillsInternal(
       return a.name.localeCompare(b.name);
     });
 
-  return { skills, projectSkillsDir, projectSkillsError };
+  const rules = [...rulesByNameLower.values()]
+    .map((r) => {
+      const pref = lookupRulePref(prefs.rulePrefs, r.name);
+      return {
+        name: r.name,
+        description: r.description,
+        source: r.source,
+        filePath: r.filePath,
+        dirPath: r.dirPath,
+        trigger: r.trigger,
+        enabled: pref?.enabled ?? true,
+        loadMode: pref?.loadMode ?? r.defaultLoadMode,
+        nodeId: r.nodeId,
+        rawContent: r.rawContent,
+      };
+    })
+    .sort((a, b) => {
+      if (a.source !== b.source) return a.source === "project" ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+
+  return {
+    skills,
+    rules,
+    projectSkillsDir,
+    projectRulesDir,
+    projectSkillsError,
+    projectRulesError,
+  };
 }
 
 /**
@@ -802,9 +1219,9 @@ export async function discoverSkills(
   prefs?: Record<string, SkillPreference>,
   opts?: { sfClient?: RemoteSkillFsClient; forceRefresh?: boolean; signal?: AbortSignal },
 ): Promise<DiscoverSkillsResult> {
-  const { skills, projectSkillsDir, projectSkillsError } = await discoverSkillsInternal(
+  const { skills, projectSkillsDir, projectSkillsError } = await discoverExtensionsInternal(
     target,
-    prefs,
+    { skillPrefs: prefs },
     opts,
   );
   return {
@@ -814,13 +1231,47 @@ export async function discoverSkills(
   };
 }
 
+/**
+ * Discovers both skills and rules from global `~/.agents/{skills,rules}` and project `.agents/{skills,rules}`.
+ */
+export async function discoverExtensions(
+  target: SkillProjectTarget | undefined,
+  stored: StoredConfig,
+  opts?: { sfClient?: RemoteSkillFsClient; forceRefresh?: boolean; signal?: AbortSignal },
+): Promise<DiscoverExtensionsResult> {
+  const {
+    skills,
+    rules,
+    projectSkillsDir,
+    projectRulesDir,
+    projectSkillsError,
+    projectRulesError,
+  } = await discoverExtensionsInternal(
+    target,
+    { skillPrefs: stored.skillPrefs, rulePrefs: stored.rulePrefs },
+    opts,
+  );
+  return {
+    skills: skills.map(({ rawContent: _raw, ...pub }) => pub),
+    rules: rules.map(({ rawContent: _raw, ...pub }) => pub),
+    projectSkillsDir,
+    projectRulesDir,
+    projectSkillsError,
+    projectRulesError,
+  };
+}
+
 export async function listSlashCommands(
   target: SkillProjectTarget | undefined,
   stored: StoredConfig,
   opts?: { sfClient?: RemoteSkillFsClient; forceRefresh?: boolean; signal?: AbortSignal },
 ): Promise<ListSlashCommandsResult> {
   const items: SlashCommandItem[] = [];
-  const discovered = await discoverSkillsInternal(target, stored.skillPrefs, opts);
+  const discovered = await discoverExtensionsInternal(
+    target,
+    { skillPrefs: stored.skillPrefs, rulePrefs: stored.rulePrefs },
+    opts,
+  );
 
   for (const skill of discovered.skills) {
     if (!skill.enabled) continue;
@@ -833,7 +1284,7 @@ export async function listSlashCommands(
         skill.description ||
         `Load skill ${skill.name} from ${skill.source} .agents`,
       source: skill.source,
-      loadMode: skill.loadMode,
+      loadMode: "on-demand",
       aliases: skill.aliases,
     });
   }
@@ -890,8 +1341,16 @@ function formatActivatedSkillXml(skill: DiscoveredSkill, rawContent: string): st
   return `<activated_skill name="${escapeXmlAttr(skill.name)}" command="/${escapeXmlAttr(skill.name)}" source="${escapeXmlAttr(skill.source)}" dir="${escapeXmlAttr(skill.dirPath)}" file="${escapeXmlAttr(skill.filePath)}">\n${content}\n</activated_skill>`;
 }
 
+function formatMandatoryRuleXml(rule: DiscoveredRule, rawContent: string): string {
+  let content = rawContent.trim();
+  if (content.length > MAX_RULE_CONTENT_BYTES) {
+    content = `${content.slice(0, MAX_RULE_CONTENT_BYTES)}\n\n[Truncated at ${MAX_RULE_CONTENT_BYTES} chars]`;
+  }
+  return `<mandatory_rule name="${escapeXmlAttr(rule.name)}" source="${escapeXmlAttr(rule.source)}" file="${escapeXmlAttr(rule.filePath)}">\n${content}\n</mandatory_rule>`;
+}
+
 export interface ResolvedTurnExtensions {
-  /** Stable across turns (always-on skills) -> appended to effectiveSystemPrompt. */
+  /** Workspace skills/rules index + mandatory rule details -> appended to effectiveSystemPrompt. */
   systemPromptAddition: string;
   /** Per-turn explicit invocations (/skill, /mcp:*) -> prepended to adapterPrompt. */
   turnPromptPrefix: string;
@@ -900,9 +1359,13 @@ export interface ResolvedTurnExtensions {
   mcpServers: McpServerRuntimeConfig[];
   activatedSkills: string[];
   explicitlyInvokedSkills: string[];
+  mandatoryRules: string[];
+  indexedSkills: string[];
+  indexedRules: string[];
   activatedMcpServers: string[];
   requestedMcpTools: string[];
   projectSkillsError?: string;
+  projectRulesError?: string;
 }
 
 export async function resolveTurnExtensions(params: {
@@ -945,94 +1408,114 @@ export async function resolveTurnExtensions(params: {
     rawSkillTokens.push(lower);
   }
 
-  const hasCandidateSkillTokens = rawSkillTokens.length > 0;
-  const hasAlwaysSkillPref = Object.values(params.stored.skillPrefs ?? {}).some(
-    (p) => p.enabled !== false && p.loadMode === "always",
-  );
+  const target: SkillProjectTarget | undefined =
+    params.projectTarget ??
+    (params.workDir && fs.existsSync(params.workDir)
+      ? { kind: "local", workDir: params.workDir }
+      : undefined);
 
-  let projectSkillsError: string | undefined;
-  const explicitSkills: Array<DiscoveredSkill & { rawContent: string }> = [];
-  const alwaysSkills: Array<DiscoveredSkill & { rawContent: string }> = [];
-
-  if (hasCandidateSkillTokens || hasAlwaysSkillPref) {
-    const target: SkillProjectTarget | undefined =
-      params.projectTarget ??
-      (params.workDir && fs.existsSync(params.workDir)
-        ? { kind: "local", workDir: params.workDir }
-        : undefined);
-
-    const discovered = await discoverSkillsInternal(target, params.stored.skillPrefs, {
+  const discovered = await discoverExtensionsInternal(
+    target,
+    { skillPrefs: params.stored.skillPrefs, rulePrefs: params.stored.rulePrefs },
+    {
       sfClient: params.sfClient,
       forceRefresh: true,
       signal: params.signal,
-    });
-    projectSkillsError = discovered.projectSkillsError;
+    },
+  );
 
-    const enabledSkills = discovered.skills.filter((s) => s.enabled);
-    const skillByToken = new Map<string, DiscoveredSkill & { rawContent: string }>();
+  const enabledSkills = discovered.skills.filter((s) => s.enabled);
+  const skillByToken = new Map<string, DiscoveredSkill & { rawContent: string }>();
 
-    for (const skill of enabledSkills) {
-      skillByToken.set(skill.name.toLowerCase(), skill);
-    }
-    for (const skill of enabledSkills) {
-      for (const alias of skill.aliases ?? []) {
-        const key = alias.toLowerCase();
-        if (!skillByToken.has(key)) {
-          skillByToken.set(key, skill);
-        }
-      }
-    }
-
-    const seenExplicit = new Set<string>();
-    for (const tokenLower of rawSkillTokens) {
-      const matched = skillByToken.get(tokenLower);
-      if (matched && !seenExplicit.has(matched.name)) {
-        seenExplicit.add(matched.name);
-        explicitSkills.push(matched);
-      }
-    }
-
-    for (const skill of enabledSkills) {
-      if (skill.loadMode === "always") {
-        alwaysSkills.push(skill);
+  for (const skill of enabledSkills) {
+    skillByToken.set(skill.name.toLowerCase(), skill);
+  }
+  for (const skill of enabledSkills) {
+    for (const alias of skill.aliases ?? []) {
+      const key = alias.toLowerCase();
+      if (!skillByToken.has(key)) {
+        skillByToken.set(key, skill);
       }
     }
   }
 
-  let systemPromptAddition = "";
-  if (alwaysSkills.length > 0) {
-    const blocks = alwaysSkills.map((skill) => formatActivatedSkillXml(skill, skill.rawContent));
-    systemPromptAddition = [
-      "[ALWAYS-ACTIVE SKILLS]",
-      "The following skill(s) are always active for this workspace. Follow their instructions whenever relevant to the user's request. If a skill references supporting files (scripts/, references/, resources/, etc.), access them relative to the skill's `dir` path shown below (on remote node sessions, use studio_node:node_read / studio_node:node_list / studio_node:node_exec with paths relative to the project root).",
-      "",
-      blocks.join("\n\n"),
-    ].join("\n");
+  const explicitSkills: Array<DiscoveredSkill & { rawContent: string }> = [];
+  const seenExplicit = new Set<string>();
+  for (const tokenLower of rawSkillTokens) {
+    const matched = skillByToken.get(tokenLower);
+    if (matched && !seenExplicit.has(matched.name)) {
+      seenExplicit.add(matched.name);
+      explicitSkills.push(matched);
+    }
   }
+
+  const enabledRules = discovered.rules.filter((r) => r.enabled);
+  const mandatoryRules = enabledRules.filter((r) => r.loadMode === "always");
+  const onDemandRules = enabledRules.filter((r) => r.loadMode !== "always");
+
+  const systemSections: string[] = [];
+  if (enabledSkills.length > 0 || onDemandRules.length > 0) {
+    const isRemote = target?.kind === "remote";
+    const indexLines: string[] = [
+      "[WORKSPACE SKILLS & RULES]",
+      "To save context tokens, only names and locations of available skills and on-demand rules are listed below.",
+      isRemote
+        ? "For project entries (.agents/...), read the referenced file on the remote node via `studio_node:node_read` ONLY when relevant to the user's request or requested directly. Do NOT read unrelated files up front."
+        : "Read the referenced file ONLY when relevant to the user's request or requested directly. Do NOT read unrelated files up front.",
+    ];
+
+    if (enabledSkills.length > 0) {
+      indexLines.push("", "Available skills (on-demand; user may also invoke directly via /<name>):");
+      for (const s of enabledSkills) {
+        indexLines.push(
+          isRemote && s.source === "global"
+            ? `- ${s.name} (global; user can invoke /${s.name})`
+            : `- ${s.name} (${s.filePath})`,
+        );
+      }
+    }
+
+    if (onDemandRules.length > 0) {
+      indexLines.push("", "Available rules (on-demand — read when relevant to the task):");
+      for (const r of onDemandRules) {
+        indexLines.push(
+          isRemote && r.source === "global" ? `- ${r.name} (global)` : `- ${r.name} (${r.filePath})`,
+        );
+      }
+    }
+
+    systemSections.push(indexLines.join("\n"));
+  }
+
+  if (mandatoryRules.length > 0) {
+    const blocks = mandatoryRules.map((rule) => formatMandatoryRuleXml(rule, rule.rawContent));
+    systemSections.push(
+      [
+        "[MANDATORY RULES]",
+        "The following rule(s) are mandatory for this workspace. You MUST follow them on every turn.",
+        "",
+        blocks.join("\n\n"),
+      ].join("\n"),
+    );
+  }
+
+  const systemPromptAddition = systemSections.join("\n\n");
 
   const turnPrefixBlocks: string[] = [];
   if (explicitSkills.length > 0) {
-    const alwaysSet = new Set(alwaysSkills.map((s) => s.name));
-    const onDemandExplicit = explicitSkills.filter((s) => !alwaysSet.has(s.name));
-    const alwaysExplicit = explicitSkills.filter((s) => alwaysSet.has(s.name));
-
     const headerLines = [
       "[ACTIVATED SKILLS — MANDATORY INSTRUCTIONS]",
       `The user explicitly invoked the following skill(s) via slash command: ${explicitSkills.map((s) => `/${s.name}`).join(", ")}.`,
       "You MUST follow the workflow, rules, and instructions of each activated skill for this turn — do not ignore them or treat the /skill token as plain text.",
       "If a skill references supporting files (scripts/, references/, resources/, etc.), read or execute them relative to the skill's `dir` path (on remote node sessions, use studio_node:node_read / studio_node:node_list / studio_node:node_exec with paths relative to the project root).",
     ];
-    if (alwaysExplicit.length > 0) {
-      headerLines.push(
-        `Already loaded in your system instructions ([ALWAYS-ACTIVE SKILLS]): ${alwaysExplicit.map((s) => `/${s.name}`).join(", ")} — prioritize and apply them for this turn.`,
-      );
-    }
 
-    const parts = [headerLines.join("\n")];
-    if (onDemandExplicit.length > 0) {
-      parts.push(onDemandExplicit.map((s) => formatActivatedSkillXml(s, s.rawContent)).join("\n\n"));
-    }
-    turnPrefixBlocks.push(parts.join("\n\n"));
+    turnPrefixBlocks.push(
+      [
+        headerLines.join("\n"),
+        explicitSkills.map((s) => formatActivatedSkillXml(s, s.rawContent)).join("\n\n"),
+      ].join("\n\n"),
+    );
   }
 
   const mcpServers: McpServerRuntimeConfig[] = [];
@@ -1075,20 +1558,20 @@ export async function resolveTurnExtensions(params: {
     .filter(Boolean)
     .join("\n\n");
 
-  const activatedSet = new Set<string>();
-  for (const s of alwaysSkills) activatedSet.add(s.name);
-  for (const s of explicitSkills) activatedSet.add(s.name);
-
   return {
     systemPromptAddition,
     turnPromptPrefix,
     extensionsPromptAddition,
     mcpServers,
-    activatedSkills: [...activatedSet],
+    activatedSkills: explicitSkills.map((s) => s.name),
     explicitlyInvokedSkills: explicitSkills.map((s) => s.name),
+    mandatoryRules: mandatoryRules.map((r) => r.name),
+    indexedSkills: enabledSkills.map((s) => s.name),
+    indexedRules: onDemandRules.map((r) => r.name),
     activatedMcpServers,
     requestedMcpTools: requestedMcpTools.map((t) => `${t.server}:${t.tool}`),
-    projectSkillsError,
+    projectSkillsError: discovered.projectSkillsError,
+    projectRulesError: discovered.projectRulesError,
   };
 }
 

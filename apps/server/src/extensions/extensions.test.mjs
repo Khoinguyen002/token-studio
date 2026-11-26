@@ -4,11 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  clearProjectExtensionsCache,
   clearProjectSkillsCache,
+  collectRuleCandidatesFromTree,
   collectSkillCandidatesFromTree,
+  discoverExtensions,
   discoverSkills,
   listSlashCommands,
   normalizeSkillSlug,
+  parseRuleFrontmatter,
   parseSkillFrontmatter,
   resolveTurnExtensions,
 } from "../../dist/extensions/manager.js";
@@ -49,7 +53,7 @@ function makeBaseConfig(overrides = {}) {
   };
 }
 
-function createMockSfClient({ treeByPath = {}, filesByPath = {}, errorByPath = {} }) {
+function createMockSfClient({ treeByPath = {}, listByPath = {}, filesByPath = {}, errorByPath = {} }) {
   const calls = [];
   return {
     calls,
@@ -66,6 +70,13 @@ function createMockSfClient({ treeByPath = {}, filesByPath = {}, errorByPath = {
         }
         if (entry.error) {
           return { id: "1", ok: false, error: entry.error };
+        }
+        return { id: "1", ok: true, entries: entry.entries ?? [] };
+      }
+      if (req.op === "list") {
+        const entry = listByPath[targetPath];
+        if (!entry) {
+          return { id: "1", ok: false, error: "open: no such file or directory" };
         }
         return { id: "1", ok: true, entries: entry.entries ?? [] };
       }
@@ -382,16 +393,18 @@ test("listSlashCommands orders project skills before global skills before MCP co
     );
     assert.deepEqual(commands[0]?.aliases, ["a-folder"]);
     assert.equal(commands[0]?.source, "project");
-    assert.equal(commands[1]?.loadMode, "always");
+    // Skills are strictly always on-demand regardless of legacy skillPrefs.loadMode
+    assert.equal(commands[1]?.loadMode, "on-demand");
     assert.equal(commands[2]?.source, "global");
+    assert.equal(commands[3]?.loadMode, "on-demand");
   });
 });
 
-test("resolveTurnExtensions fast-paths plain prompts, injects mandatory turnPromptPrefix for /skill and alias, keeps always skills in systemPromptAddition, and supports MCP", async () => {
+test("resolveTurnExtensions injects compact workspace index on plain prompts, full skill in turnPromptPrefix on /skill, never makes skills always-on, and supports MCP", async () => {
   await withTempHome(async (tmpHome) => {
     writeSkillFile(
       path.join(tmpHome, ".agents", "skills", "always-rule", "SKILL.md"),
-      "---\nname: always-rule\ndescription: Always active\n---\nAlways follow this rule.",
+      "---\nname: always-rule\ndescription: SECRET_GLOBAL_DESC should not appear in index\n---\nAlways follow this skill.",
     );
 
     const sfClient = createMockSfClient({
@@ -405,32 +418,37 @@ test("resolveTurnExtensions fast-paths plain prompts, injects mandatory turnProm
       },
       filesByPath: {
         "proj/.agents/skills/my-skill/SKILL.md":
-          "---\nname: my-skill\ndescription: My skill\n---\nRun scripts/check.sh inside this skill.",
+          "---\nname: my-skill\ndescription: SECRET_SKILL_DESC\n---\nRun scripts/check.sh inside this skill.",
         "proj/.agents/skills/custom-dir/SKILL.md":
-          "---\nname: Nice Skill\ndescription: Custom name\n---\nAlias instructions.",
+          "---\nname: Nice Skill\ndescription: SECRET_ALIAS_DESC\n---\nAlias instructions.",
       },
     });
 
-    // 1) Fast path: plain prompt with no always prefs -> 0 RPC calls
+    // 1) Plain prompt discovers enabled skills and emits compact name+path index in systemPromptAddition
     const plainRes = await resolveTurnExtensions({
       prompt: "Explain src/index.ts please",
       projectTarget: { kind: "remote", nodeId: "n1", projectPath: "proj" },
       stored: makeBaseConfig(),
       sfClient,
     });
-    assert.equal(sfClient.calls.length, 0);
-    assert.equal(plainRes.systemPromptAddition, "");
+    assert.match(plainRes.systemPromptAddition, /\[WORKSPACE SKILLS & RULES\]/);
+    assert.match(plainRes.systemPromptAddition, /- my-skill \(\.agents\/skills\/my-skill\/SKILL\.md\)/);
+    assert.match(plainRes.systemPromptAddition, /- nice-skill \(\.agents\/skills\/custom-dir\/SKILL\.md\)/);
+    assert.match(plainRes.systemPromptAddition, /- always-rule \(global; user can invoke \/always-rule\)/);
+    assert.doesNotMatch(plainRes.systemPromptAddition, /SECRET_SKILL_DESC|SECRET_ALIAS_DESC|SECRET_GLOBAL_DESC/);
+    assert.doesNotMatch(plainRes.systemPromptAddition, /\[MANDATORY RULES\]|\[ALWAYS-ACTIVE SKILLS\]/);
     assert.equal(plainRes.turnPromptPrefix, "");
     assert.deepEqual(plainRes.activatedSkills, []);
+    assert.deepEqual(plainRes.indexedSkills, ["my-skill", "nice-skill", "always-rule"]);
 
-    // 2) Explicit /my-skill -> turnPromptPrefix has mandatory header + project-relative dir/file, systemPromptAddition is empty
+    // 2) Explicit /my-skill -> turnPromptPrefix has mandatory header + project-relative dir/file
     const explicitRes = await resolveTurnExtensions({
       prompt: "/my-skill check the repo",
       projectTarget: { kind: "remote", nodeId: "n1", projectPath: "proj" },
       stored: makeBaseConfig(),
       sfClient,
     });
-    assert.equal(explicitRes.systemPromptAddition, "");
+    assert.match(explicitRes.systemPromptAddition, /\[WORKSPACE SKILLS & RULES\]/);
     assert.deepEqual(explicitRes.activatedSkills, ["my-skill"]);
     assert.deepEqual(explicitRes.explicitlyInvokedSkills, ["my-skill"]);
     assert.match(explicitRes.turnPromptPrefix, /\[ACTIVATED SKILLS — MANDATORY INSTRUCTIONS\]/);
@@ -464,8 +482,8 @@ test("resolveTurnExtensions fast-paths plain prompts, injects mandatory turnProm
     assert.match(aliasAndMcp.turnPromptPrefix, /<requested_mcp_tools>/);
     assert.match(aliasAndMcp.turnPromptPrefix, /notion:search/);
 
-    // 4) Always-on skill goes into systemPromptAddition and is NOT duplicated when explicitly invoked
-    const alwaysBoth = await resolveTurnExtensions({
+    // 4) Legacy skillPrefs with loadMode="always" is ignored; explicit /always-rule injects into turnPromptPrefix
+    const legacyAlwaysSkill = await resolveTurnExtensions({
       prompt: "/always-rule apply carefully",
       projectTarget: { kind: "remote", nodeId: "n1", projectPath: "proj" },
       stored: makeBaseConfig({
@@ -475,17 +493,265 @@ test("resolveTurnExtensions fast-paths plain prompts, injects mandatory turnProm
       }),
       sfClient,
     });
-    assert.match(alwaysBoth.systemPromptAddition, /\[ALWAYS-ACTIVE SKILLS\]/);
-    assert.match(alwaysBoth.systemPromptAddition, /<activated_skill name="always-rule"/);
-    assert.match(
-      alwaysBoth.turnPromptPrefix,
-      /Already loaded in your system instructions \(\[ALWAYS-ACTIVE SKILLS\]\): \/always-rule/,
-    );
-    assert.doesNotMatch(alwaysBoth.turnPromptPrefix, /<activated_skill name="always-rule"/);
+    assert.doesNotMatch(legacyAlwaysSkill.systemPromptAddition, /\[ALWAYS-ACTIVE SKILLS\]/);
+    assert.doesNotMatch(legacyAlwaysSkill.systemPromptAddition, /<activated_skill/);
+    assert.match(legacyAlwaysSkill.turnPromptPrefix, /<activated_skill name="always-rule"/);
   });
 });
 
-test("local project scanning handles .agents/skills, single-file skills, and symlinked directories safely", async () => {
+test("parseRuleFrontmatter handles trigger variants, alwaysApply, BOM/CRLF, multiline descriptions, and fallback", () => {
+  const modelDecision = parseRuleFrontmatter(
+    "\uFEFF---\r\ntrigger: model_decision\r\ndescription: >-\r\n  Constraints for task\r\n  execution\r\n---\r\n\r\n# Operational Rules\r\nFollow carefully.",
+    "agent-operational-rules",
+  );
+  assert.equal(modelDecision.name, "agent-operational-rules");
+  assert.equal(modelDecision.trigger, "model_decision");
+  assert.equal(modelDecision.defaultLoadMode, "on-demand");
+  assert.equal(modelDecision.description, "Constraints for task execution");
+
+  const alwaysOn = parseRuleFrontmatter(
+    "---\ntrigger: always_on\ndescription: Must always apply\n---\nStrict constraints.",
+    "always-on-rule",
+  );
+  assert.equal(alwaysOn.trigger, "always_on");
+  assert.equal(alwaysOn.defaultLoadMode, "always");
+
+  const mandatoryTrig = parseRuleFrontmatter(
+    "---\nname: Release Gate\ntrigger: mandatory\n---\nCheck everything.",
+    "release-gate",
+  );
+  assert.equal(mandatoryTrig.name, "release-gate");
+  assert.equal(mandatoryTrig.defaultLoadMode, "always");
+
+  const alwaysApply = parseRuleFrontmatter(
+    "---\nalwaysApply: true\ndescription: Always apply bool\n---\nRule body.",
+    "apply-bool",
+  );
+  assert.equal(alwaysApply.defaultLoadMode, "always");
+
+  const plainRule = parseRuleFrontmatter("# Plain Rule\nNever break types.", "plain-rule");
+  assert.equal(plainRule.name, "plain-rule");
+  assert.equal(plainRule.trigger, undefined);
+  assert.equal(plainRule.defaultLoadMode, "on-demand");
+  assert.equal(plainRule.description, "Plain Rule");
+});
+
+test("collectRuleCandidatesFromTree collects flat, folder RULE.md, grouped, and symlink probe candidates cleanly", () => {
+  const candidates = collectRuleCandidatesFromTree([
+    { path: "rules", name: "rules", type: "directory" },
+    { path: "rules/README.md", name: "README.md", type: "file" },
+    { path: "rules/.hidden.md", name: ".hidden.md", type: "file" },
+    { path: "rules/node_modules/bad.md", name: "bad.md", type: "file" },
+    { path: "rules/alpha.md", name: "alpha.md", type: "file" },
+    { path: "rules/beta-folder", name: "beta-folder", type: "directory" },
+    { path: "rules/beta-folder/RULE.md", name: "RULE.md", type: "file" },
+    { path: "rules/group/gamma.md", name: "gamma.md", type: "file" },
+    { path: "rules/linked-rule", name: "linked-rule", type: "directory" },
+    { path: "skills/foo/SKILL.md", name: "SKILL.md", type: "file" },
+  ]);
+
+  assert.deepEqual(
+    candidates.map((c) => ({
+      rel: c.relInAgents,
+      priority: c.priority,
+      probe: c.probe,
+      dirPath: c.dirPath,
+    })),
+    [
+      { rel: "rules/alpha.md", priority: 1, probe: false, dirPath: ".agents/rules" },
+      { rel: "rules/beta-folder/RULE.md", priority: 2, probe: false, dirPath: ".agents/rules/beta-folder" },
+      { rel: "rules/group/gamma.md", priority: 2, probe: false, dirPath: ".agents/rules/group" },
+      { rel: "rules/linked-rule/RULE.md", priority: 3, probe: true, dirPath: ".agents/rules/linked-rule" },
+    ],
+  );
+});
+
+test("discoverExtensions unifies skills and rules in 1 remote tree RPC, handles rulePrefs, project override, and symlinked .agents/rules", async () => {
+  await withTempHome(async (tmpHome) => {
+    writeSkillFile(
+      path.join(tmpHome, ".agents", "rules", "shared-rule.md"),
+      "---\ntrigger: model_decision\ndescription: Global shared rule\n---\nGlobal rule body",
+    );
+    writeSkillFile(
+      path.join(tmpHome, ".agents", "rules", "global-always.md"),
+      "---\ntrigger: always_on\ndescription: Global mandatory rule\n---\nAlways enforced globally.",
+    );
+
+    const sfClient = createMockSfClient({
+      treeByPath: {
+        "proj-one/.agents": {
+          entries: [
+            { path: "skills/one/SKILL.md", name: "SKILL.md", type: "file" },
+            { path: "rules", name: "rules", type: "directory" },
+            { path: "rules/shared-rule.md", name: "shared-rule.md", type: "file" },
+            { path: "rules/project-demand.md", name: "project-demand.md", type: "file" },
+          ],
+        },
+        "symlink-proj/.agents": {
+          entries: [
+            { path: "skills/s1/SKILL.md", name: "SKILL.md", type: "file" },
+            // Simulate symlinked .agents/rules directory where tree returns only top directory without children
+            { path: "rules", name: "rules", type: "directory" },
+          ],
+        },
+      },
+      listByPath: {
+        "symlink-proj/.agents/rules": {
+          entries: [
+            { name: "via-symlink.md", path: "via-symlink.md", type: "file", size: 64, mtime_ms: 0 },
+            { name: "nested-link", path: "nested-link", type: "directory", size: 0, mtime_ms: 0 },
+          ],
+        },
+      },
+      filesByPath: {
+        "proj-one/.agents/skills/one/SKILL.md": "---\nname: one\ndescription: Skill one\n---\nSkill 1",
+        "proj-one/.agents/rules/shared-rule.md":
+          "---\ntrigger: always_on\ndescription: Project shared rule override\n---\nProject rule body",
+        "proj-one/.agents/rules/project-demand.md":
+          "---\ntrigger: model_decision\ndescription: On-demand rule\n---\nDemand body",
+        "symlink-proj/.agents/skills/s1/SKILL.md": "---\nname: s1\n---\nS1",
+        "symlink-proj/.agents/rules/via-symlink.md":
+          "---\ntrigger: model_decision\ndescription: Symlinked rule\n---\nFrom symlinked rules dir",
+        "symlink-proj/.agents/rules/nested-link/RULE.md":
+          "---\ntrigger: always_on\n---\nNested linked rule",
+      },
+    });
+
+    clearProjectExtensionsCache();
+
+    // 1) Unified scan fetches both skills and rules in ONE tree RPC
+    const res1 = await discoverExtensions(
+      { kind: "remote", nodeId: "n1", projectPath: "proj-one", nodeName: "Mac" },
+      makeBaseConfig({
+        rulePrefs: {
+          // Only enabled stored -> preserves frontmatter trigger=always_on
+          "shared-rule": { enabled: true },
+          // Explicit override -> model_decision forced to always
+          "project-demand": { enabled: true, loadMode: "always" },
+          // Explicit override -> global always_on forced to on-demand
+          "global-always": { enabled: true, loadMode: "on-demand" },
+        },
+      }),
+      { sfClient },
+    );
+
+    const treeCalls = sfClient.calls.filter((c) => c.op === "tree");
+    assert.equal(treeCalls.length, 1);
+    assert.equal(res1.projectRulesDir, "Mac:proj-one/.agents/rules");
+    assert.equal(res1.skills.length, 1);
+    assert.deepEqual(
+      res1.rules.map((r) => ({
+        name: r.name,
+        source: r.source,
+        loadMode: r.loadMode,
+        trigger: r.trigger,
+      })),
+      [
+        { name: "project-demand", source: "project", loadMode: "always", trigger: "model_decision" },
+        { name: "shared-rule", source: "project", loadMode: "always", trigger: "always_on" },
+        { name: "global-always", source: "global", loadMode: "on-demand", trigger: "always_on" },
+      ],
+    );
+
+    // 2) Symlinked .agents/rules dir triggers ONE fallback list RPC and discovers both files and folder RULE.md
+    const symRes = await discoverExtensions(
+      { kind: "remote", nodeId: "n1", projectPath: "symlink-proj" },
+      makeBaseConfig(),
+      { sfClient },
+    );
+    const listCalls = sfClient.calls.filter((c) => c.op === "list");
+    assert.equal(listCalls.length, 1);
+    assert.equal(listCalls[0]?.path, "symlink-proj/.agents/rules");
+    assert.deepEqual(
+      symRes.rules.map((r) => ({ name: r.name, loadMode: r.loadMode })).slice(0, 2),
+      [
+        { name: "nested-link", loadMode: "always" },
+        { name: "via-symlink", loadMode: "on-demand" },
+      ],
+    );
+  });
+});
+
+test("resolveTurnExtensions injects workspace index (names+paths only) and mandatory rule full details without duplication", async () => {
+  await withTempHome(async (tmpHome) => {
+    writeSkillFile(
+      path.join(tmpHome, ".agents", "skills", "global-skill", "SKILL.md"),
+      "---\nname: global-skill\ndescription: LONG_GLOBAL_SKILL_DESCRIPTION\n---\nSkill details",
+    );
+    writeSkillFile(
+      path.join(tmpHome, ".agents", "rules", "global-mandatory.md"),
+      "---\ntrigger: always_on\ndescription: Global mandatory\n---\nAlways check global invariant.",
+    );
+
+    const sfClient = createMockSfClient({
+      treeByPath: {
+        "proj/.agents": {
+          entries: [
+            { path: "skills/proj-skill/SKILL.md", name: "SKILL.md", type: "file" },
+            { path: "skills/disabled-skill/SKILL.md", name: "SKILL.md", type: "file" },
+            { path: "rules/on-demand-rule.md", name: "on-demand-rule.md", type: "file" },
+            { path: "rules/proj-mandatory.md", name: "proj-mandatory.md", type: "file" },
+            { path: "rules/disabled-rule.md", name: "disabled-rule.md", type: "file" },
+          ],
+        },
+      },
+      filesByPath: {
+        "proj/.agents/skills/proj-skill/SKILL.md":
+          "---\nname: proj-skill\ndescription: LONG_PROJ_SKILL_DESCRIPTION\n---\nSkill body",
+        "proj/.agents/skills/disabled-skill/SKILL.md":
+          "---\nname: disabled-skill\ndescription: Disabled\n---\nShould not appear",
+        "proj/.agents/rules/on-demand-rule.md":
+          "---\ntrigger: model_decision\ndescription: LONG_ONDEMAND_RULE_DESCRIPTION\n---\nOn-demand rule body.",
+        "proj/.agents/rules/proj-mandatory.md":
+          "---\ntrigger: model_decision\ndescription: Promoted mandatory\n---\nMust verify release audit.",
+        "proj/.agents/rules/disabled-rule.md":
+          "---\ntrigger: always_on\ndescription: Disabled rule\n---\nMust stay excluded.",
+      },
+    });
+
+    const resolved = await resolveTurnExtensions({
+      prompt: "Refactor component",
+      projectTarget: { kind: "remote", nodeId: "n1", projectPath: "proj" },
+      stored: makeBaseConfig({
+        skillPrefs: {
+          "disabled-skill": { enabled: false, loadMode: "on-demand" },
+        },
+        rulePrefs: {
+          "proj-mandatory": { enabled: true, loadMode: "always" },
+          "disabled-rule": { enabled: false, loadMode: "always" },
+        },
+      }),
+      sfClient,
+    });
+
+    assert.deepEqual(resolved.indexedSkills, ["proj-skill", "global-skill"]);
+    assert.deepEqual(resolved.indexedRules, ["on-demand-rule"]);
+    assert.deepEqual(resolved.mandatoryRules, ["proj-mandatory", "global-mandatory"]);
+
+    assert.match(resolved.systemPromptAddition, /\[WORKSPACE SKILLS & RULES\]/);
+    assert.match(resolved.systemPromptAddition, /\[MANDATORY RULES\]/);
+    assert.match(resolved.systemPromptAddition, /- proj-skill \(\.agents\/skills\/proj-skill\/SKILL\.md\)/);
+    assert.match(resolved.systemPromptAddition, /- on-demand-rule \(\.agents\/rules\/on-demand-rule\.md\)/);
+    assert.doesNotMatch(
+      resolved.systemPromptAddition,
+      /LONG_GLOBAL_SKILL_DESCRIPTION|LONG_PROJ_SKILL_DESCRIPTION|LONG_ONDEMAND_RULE_DESCRIPTION|disabled-skill|disabled-rule/,
+    );
+    // Mandatory rules must not be listed in the on-demand index subsection
+    const indexPart = resolved.systemPromptAddition.split("[MANDATORY RULES]")[0] ?? "";
+    assert.doesNotMatch(indexPart, /proj-mandatory|global-mandatory/);
+    assert.match(
+      resolved.systemPromptAddition,
+      /<mandatory_rule name="proj-mandatory" source="project" file="\.agents\/rules\/proj-mandatory\.md">[\s\S]*Must verify release audit\./,
+    );
+    assert.match(
+      resolved.systemPromptAddition,
+      /<mandatory_rule name="global-mandatory" source="global"[\s\S]*Always check global invariant\./,
+    );
+    assert.equal(resolved.turnPromptPrefix, "");
+  });
+});
+
+test("local project scanning handles .agents/skills, .agents/rules, single-file entries, and symlinked directories safely", async () => {
   await withTempHome(async () => {
     const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), "ts-local-proj-"));
     const externalSkillDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-ext-skill-"));
@@ -497,6 +763,10 @@ test("local project scanning handles .agents/skills, single-file skills, and sym
       writeSkillFile(
         path.join(tmpProj, ".agents", "skills", "single-file.md"),
         "# Single File Title\nDo something quick.",
+      );
+      writeSkillFile(
+        path.join(tmpProj, ".agents", "rules", "local-rule.md"),
+        "---\ntrigger: always_on\ndescription: Local rule\n---\nFollow local rule.",
       );
       writeSkillFile(
         path.join(externalSkillDir, "SKILL.md"),
@@ -514,11 +784,16 @@ test("local project scanning handles .agents/skills, single-file skills, and sym
         "dir",
       );
 
-      const res = await discoverSkills({ kind: "local", workDir: tmpProj });
+      const res = await discoverExtensions({ kind: "local", workDir: tmpProj }, makeBaseConfig());
       assert.equal(res.projectSkillsError, undefined);
+      assert.equal(res.projectRulesError, undefined);
       assert.deepEqual(
         res.skills.map((s) => s.name),
         ["linked-local", "local-one", "single-file"],
+      );
+      assert.deepEqual(
+        res.rules.map((r) => ({ name: r.name, loadMode: r.loadMode })),
+        [{ name: "local-rule", loadMode: "always" }],
       );
       assert.equal(
         res.skills.find((s) => s.name === "single-file")?.description,
@@ -531,7 +806,9 @@ test("local project scanning handles .agents/skills, single-file skills, and sym
         stored: makeBaseConfig(),
       });
       assert.deepEqual(resolved.activatedSkills, ["linked-local"]);
+      assert.deepEqual(resolved.mandatoryRules, ["local-rule"]);
       assert.match(resolved.turnPromptPrefix, /Linked body/);
+      assert.match(resolved.systemPromptAddition, /Follow local rule\./);
     } finally {
       fs.rmSync(tmpProj, { recursive: true, force: true });
       fs.rmSync(externalSkillDir, { recursive: true, force: true });

@@ -465,15 +465,17 @@ export const ChatComposer = memo(function ChatComposer({
                                 project
                               </span>
                             )}
-                            <span
-                              className={
-                                item.loadMode === "on-demand"
-                                  ? "text-amber-200/80"
-                                  : "text-zinc-500"
-                              }
-                            >
-                              {item.loadMode}
-                            </span>
+                            {item.kind !== "skill" && (
+                              <span
+                                className={
+                                  item.loadMode === "on-demand"
+                                    ? "text-amber-200/80"
+                                    : "text-zinc-500"
+                                }
+                              >
+                                {item.loadMode}
+                              </span>
+                            )}
                           </span>
                         </div>
                         {item.description && (

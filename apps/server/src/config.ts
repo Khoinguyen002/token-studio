@@ -6,6 +6,7 @@ import type {
   InlineCodeColor,
   McpServerConfig,
   NodeConfigOverride,
+  RulePreference,
   SkillPreference,
 } from "@studio/protocol";
 
@@ -22,6 +23,7 @@ export interface StoredConfig {
   inlineCodeColor?: InlineCodeColor;
   inlineCodeCustomColor?: string;
   skillPrefs?: Record<string, SkillPreference>;
+  rulePrefs?: Record<string, RulePreference>;
   mcpServers?: Record<string, McpServerConfig>;
 }
 

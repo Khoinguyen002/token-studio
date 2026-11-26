@@ -6,6 +6,7 @@ import type {
   BackgroundTaskSummary,
   CompactSessionResult,
   CreateWakeRelayResult,
+  DiscoveredRule,
   DiscoveredSkill,
   ExtensionLoadMode,
   FileNode,
@@ -559,7 +560,7 @@ export const api = {
       method: "POST",
     }),
 
-  // Extensions: Skills (.agents) & MCP Servers
+  // Extensions: Skills & Rules (.agents) + MCP Servers
   getExtensions: (projectId?: string | null, opts?: { refresh?: boolean }) => {
     const params = new URLSearchParams();
     if (projectId) params.set("projectId", projectId);
@@ -570,6 +571,10 @@ export const api = {
       projectSkillsDir?: string;
       projectSkillsError?: string;
       skills: DiscoveredSkill[];
+      globalRulesDir: string;
+      projectRulesDir?: string;
+      projectRulesError?: string;
+      rules: DiscoveredRule[];
       mcpServers: PublicMcpServerConfig[];
     }>(`/api/extensions${qs}`);
   },
@@ -585,13 +590,25 @@ export const api = {
   },
   updateSkillPref: (
     name: string,
-    payload: { enabled?: boolean; loadMode?: ExtensionLoadMode },
+    payload: { enabled?: boolean },
   ) =>
     requestJson<{
       ok: boolean;
       name: string;
       preference: { enabled: boolean; loadMode: ExtensionLoadMode };
     }>(`/api/extensions/skills/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  updateRulePref: (
+    name: string,
+    payload: { enabled?: boolean; loadMode?: ExtensionLoadMode },
+  ) =>
+    requestJson<{
+      ok: boolean;
+      name: string;
+      preference: { enabled: boolean; loadMode?: ExtensionLoadMode };
+    }>(`/api/extensions/rules/${encodeURIComponent(name)}`, {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
