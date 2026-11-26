@@ -6,6 +6,7 @@ import type {
   DiscoveredRule,
   DiscoveredSkill,
   ExtensionLoadMode,
+  ExtensionScope,
   McpServerConfig,
   McpServerRuntimeConfig,
   McpToolSummary,
@@ -48,8 +49,8 @@ const NON_SKILL_TOP_DIRS = new Set([
 export type RemoteSkillFsClient = Pick<SfClient, "fsRequest">;
 
 export type SkillProjectTarget =
-  | { kind: "remote"; nodeId: string; projectPath: string; nodeName?: string }
-  | { kind: "local"; workDir: string };
+  | { kind: "remote"; nodeId: string; projectPath: string; nodeName?: string; projectId?: string }
+  | { kind: "local"; workDir: string; projectId?: string };
 
 export interface DiscoverSkillsResult {
   skills: DiscoveredSkill[];
@@ -255,10 +256,16 @@ function parseFrontmatterBlock(rawContent: string): {
 
   const stripQuotes = (val: string): string => {
     const trimmed = val.trim();
-    if (
-      (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
-    ) {
+    if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (typeof parsed === "string") return parsed;
+      } catch {
+        // fall through to simple slice
+      }
+      return trimmed.slice(1, -1);
+    }
+    if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
       return trimmed.slice(1, -1);
     }
     return trimmed;
@@ -1060,23 +1067,119 @@ async function scanRemoteProjectAgents(params: {
   };
 }
 
+export function buildScopedPrefKey(
+  scope: ExtensionScope,
+  name: string,
+  projectId?: string,
+): string {
+  const pid = projectId?.trim();
+  if (scope === "project" && pid) {
+    return `project:${pid}:${name}`;
+  }
+  if (scope === "project") {
+    return `project:${name}`;
+  }
+  return `global:${name}`;
+}
+
+export function upsertScopedPref<T>(
+  prefs: Record<string, T> | undefined,
+  key: string,
+  value: T,
+): Record<string, T> {
+  const next: Record<string, T> = {};
+  const keyLower = key.toLowerCase();
+  for (const [k, v] of Object.entries(prefs ?? {})) {
+    if (k.toLowerCase() === keyLower) continue;
+    next[k] = v;
+  }
+  next[key] = value;
+  return next;
+}
+
+export function findScopedPrefByKey<T>(
+  prefs: Record<string, T> | undefined,
+  key: string,
+  legacyFallbackName?: string,
+): T | undefined {
+  if (!prefs) return undefined;
+  if (key in prefs) return prefs[key];
+
+  const keyLower = key.toLowerCase();
+  for (const [k, v] of Object.entries(prefs)) {
+    if (k.toLowerCase() === keyLower) return v;
+  }
+
+  if (legacyFallbackName) {
+    if (!legacyFallbackName.includes(":") && legacyFallbackName in prefs) {
+      return prefs[legacyFallbackName];
+    }
+    const fbLower = legacyFallbackName.toLowerCase();
+    for (const [k, v] of Object.entries(prefs)) {
+      if (!k.includes(":") && k.toLowerCase() === fbLower) return v;
+    }
+  }
+  return undefined;
+}
+
+export function deleteScopedPref<T>(
+  prefs: Record<string, T> | undefined,
+  scope: ExtensionScope,
+  name: string,
+  projectId?: string,
+): Record<string, T> {
+  const keyLower = buildScopedPrefKey(scope, name, projectId).toLowerCase();
+  const next: Record<string, T> = {};
+  for (const [k, v] of Object.entries(prefs ?? {})) {
+    if (k.toLowerCase() === keyLower) continue;
+    next[k] = v;
+  }
+  return next;
+}
+
+export function renameScopedPref<T>(
+  prefs: Record<string, T> | undefined,
+  scope: ExtensionScope,
+  oldName: string,
+  newName: string,
+  projectId?: string,
+): Record<string, T> {
+  const oldKey = buildScopedPrefKey(scope, oldName, projectId);
+  const newKey = buildScopedPrefKey(scope, newName, projectId);
+  const prev = findScopedPrefByKey(prefs, oldKey, scope === "global" ? oldName : undefined);
+  const cleaned = deleteScopedPref(prefs, scope, oldName, projectId);
+  if (prev === undefined) return cleaned;
+  return upsertScopedPref(cleaned, newKey, prev);
+}
+
 function lookupSkillPref(
   prefs: Record<string, SkillPreference> | undefined,
   skill: InternalSkill,
+  projectId?: string,
 ): SkillPreference | undefined {
   if (!prefs) return undefined;
-  if (prefs[skill.name]) return prefs[skill.name];
 
-  const lowerName = skill.name.toLowerCase();
-  for (const [k, v] of Object.entries(prefs)) {
-    if (k.toLowerCase() === lowerName) return v;
-  }
+  const scopedPrimary = buildScopedPrefKey(skill.source, skill.name, projectId);
+  const exactPrimary = findScopedPrefByKey(prefs, scopedPrimary);
+  if (exactPrimary !== undefined) return exactPrimary;
+
   for (const alias of skill.aliases) {
-    if (prefs[alias]) return prefs[alias];
-    const lowerAlias = alias.toLowerCase();
-    for (const [k, v] of Object.entries(prefs)) {
-      if (k.toLowerCase() === lowerAlias) return v;
-    }
+    const scopedAlias = buildScopedPrefKey(skill.source, alias, projectId);
+    const matchedAlias = findScopedPrefByKey(prefs, scopedAlias);
+    if (matchedAlias !== undefined) return matchedAlias;
+  }
+
+  // Backward-compatible fallback for legacy unscoped keys (without `:`)
+  const legacyPrimary = findScopedPrefByKey(prefs, scopedPrimary, skill.name);
+  if (legacyPrimary !== undefined) return legacyPrimary;
+
+  for (const alias of skill.aliases) {
+    const legacyAlias = findScopedPrefByKey(
+      prefs,
+      buildScopedPrefKey(skill.source, alias, projectId),
+      alias,
+    );
+    if (legacyAlias !== undefined) return legacyAlias;
   }
   return undefined;
 }
@@ -1084,15 +1187,12 @@ function lookupSkillPref(
 function lookupRulePref(
   prefs: Record<string, RulePreference> | undefined,
   ruleName: string,
+  source: ExtensionScope,
+  projectId?: string,
 ): RulePreference | undefined {
   if (!prefs) return undefined;
-  if (prefs[ruleName]) return prefs[ruleName];
-
-  const lowerName = ruleName.toLowerCase();
-  for (const [k, v] of Object.entries(prefs)) {
-    if (k.toLowerCase() === lowerName) return v;
-  }
-  return undefined;
+  const scopedKey = buildScopedPrefKey(source, ruleName, projectId);
+  return findScopedPrefByKey(prefs, scopedKey, ruleName);
 }
 
 async function discoverExtensionsInternal(
@@ -1156,10 +1256,12 @@ async function discoverExtensionsInternal(
     }
   }
 
+  const projectId = target?.projectId;
+
   // Skills are strictly always on-demand (ignore any legacy loadMode in stored prefs).
   const skills = [...skillsByNameLower.values()]
     .map((s) => {
-      const pref = lookupSkillPref(prefs.skillPrefs, s);
+      const pref = lookupSkillPref(prefs.skillPrefs, s, projectId);
       return {
         name: s.name,
         description: s.description,
@@ -1180,7 +1282,7 @@ async function discoverExtensionsInternal(
 
   const rules = [...rulesByNameLower.values()]
     .map((r) => {
-      const pref = lookupRulePref(prefs.rulePrefs, r.name);
+      const pref = lookupRulePref(prefs.rulePrefs, r.name, r.source, projectId);
       return {
         name: r.name,
         description: r.description,
@@ -1325,6 +1427,346 @@ export async function listSlashCommands(
   return { commands: items, projectSkillsError: discovered.projectSkillsError };
 }
 
+function formatShortIndexDescription(desc: string, maxLen = 160): string {
+  const normalized = desc.replace(/\s+/g, " ").trim();
+  if (!normalized) return "";
+  if (normalized.length <= maxLen) return normalized;
+  return `${normalized.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+export class ExtensionCrudError extends Error {
+  readonly status: 400 | 404 | 409;
+
+  constructor(message: string, status: 400 | 404 | 409) {
+    super(message);
+    this.name = "ExtensionCrudError";
+    this.status = status;
+  }
+}
+
+function resolveNearestExistingRealpath(targetPath: string): string | null {
+  let cur = path.resolve(targetPath);
+  while (true) {
+    try {
+      return fs.realpathSync(cur);
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return null;
+      cur = parent;
+    }
+  }
+}
+
+function assertPathStrictlyInside(rootDir: string, targetPath: string): void {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new ExtensionCrudError("Path escapes global extensions directory", 400);
+  }
+  if (!fs.existsSync(resolvedRoot)) {
+    return;
+  }
+  const realRoot = fs.realpathSync(resolvedRoot);
+  try {
+    const lstat = fs.lstatSync(resolvedTarget);
+    if (lstat.isSymbolicLink()) {
+      const linkDest = fs.readlinkSync(resolvedTarget);
+      const absDest = path.resolve(path.dirname(resolvedTarget), linkDest);
+      const linkRel = path.relative(realRoot, absDest);
+      if (!linkRel || linkRel === "." || linkRel.startsWith("..") || path.isAbsolute(linkRel)) {
+        throw new ExtensionCrudError("Symlink target escapes global extensions directory", 400);
+      }
+    }
+  } catch (err) {
+    if (err instanceof ExtensionCrudError) throw err;
+  }
+  const realNearest = resolveNearestExistingRealpath(resolvedTarget);
+  if (!realNearest) {
+    throw new ExtensionCrudError("Path escapes global extensions directory", 400);
+  }
+  const realRel = path.relative(realRoot, realNearest);
+  if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+    throw new ExtensionCrudError("Resolved path escapes global extensions directory", 400);
+  }
+}
+
+function serializeExtensionMarkdown(name: string, description: string, content: string): string {
+  const cleanDesc = description.replace(/\s+/g, " ").trim();
+  const lines = ["---", `name: ${name}`];
+  if (cleanDesc) {
+    lines.push(`description: ${JSON.stringify(cleanDesc)}`);
+  }
+  lines.push("---", "");
+  const body = content.replace(/^\uFEFF/, "").trimEnd();
+  if (body) {
+    lines.push(body);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function findGlobalSkillByName(name: string): InternalSkill | null {
+  const targetLower = name.trim().toLowerCase();
+  if (!targetLower) return null;
+  const list = scanGlobalSkillsDirectory(getGlobalSkillsDir());
+  return list.find((item) => item.name.toLowerCase() === targetLower) ?? null;
+}
+
+function findGlobalRuleByName(name: string): InternalRule | null {
+  const targetLower = name.trim().toLowerCase();
+  if (!targetLower) return null;
+  const list = scanGlobalRulesDirectory(getGlobalRulesDir());
+  return list.find((item) => item.name.toLowerCase() === targetLower) ?? null;
+}
+
+export interface GlobalSkillDetail {
+  name: string;
+  description: string;
+  content: string;
+  filePath: string;
+  enabled: boolean;
+}
+
+export interface GlobalRuleDetail {
+  name: string;
+  description: string;
+  content: string;
+  filePath: string;
+  enabled: boolean;
+  loadMode: ExtensionLoadMode;
+}
+
+export function readGlobalSkillDetail(
+  name: string,
+  stored: StoredConfig,
+): GlobalSkillDetail | null {
+  const skill = findGlobalSkillByName(name);
+  if (!skill) return null;
+  assertPathStrictlyInside(getGlobalSkillsDir(), skill.filePath);
+  const parsed = parseSkillFrontmatter(skill.rawContent, skill.name);
+  const pref = lookupSkillPref(stored.skillPrefs, skill, undefined);
+  return {
+    name: skill.name,
+    description: parsed.description,
+    content: parsed.body,
+    filePath: skill.filePath,
+    enabled: pref?.enabled ?? true,
+  };
+}
+
+export function upsertGlobalSkill(input: {
+  name: string;
+  originalName?: string;
+  description: string;
+  content: string;
+}): { name: string; filePath: string; renamedFrom?: string } {
+  const rootDir = getGlobalSkillsDir();
+  const nextName = input.name.trim();
+  if (!nextName) {
+    throw new ExtensionCrudError("Skill name is required", 400);
+  }
+  const markdown = serializeExtensionMarkdown(nextName, input.description, input.content);
+
+  if (input.originalName) {
+    const existing = findGlobalSkillByName(input.originalName);
+    if (!existing) {
+      throw new ExtensionCrudError(`Global skill not found: ${input.originalName}`, 404);
+    }
+    assertPathStrictlyInside(rootDir, existing.filePath);
+
+    if (existing.name.toLowerCase() === nextName.toLowerCase()) {
+      fs.writeFileSync(existing.filePath, markdown, "utf8");
+      return {
+        name: nextName,
+        filePath: existing.filePath,
+        renamedFrom: existing.name !== nextName ? existing.name : undefined,
+      };
+    }
+
+    if (findGlobalSkillByName(nextName)) {
+      throw new ExtensionCrudError(`Skill "${nextName}" already exists`, 409);
+    }
+
+    const isTopLevelDirSkill =
+      path.basename(existing.filePath).toLowerCase() === "skill.md" &&
+      path.resolve(existing.dirPath) !== path.resolve(rootDir) &&
+      path.resolve(path.dirname(existing.dirPath)) === path.resolve(rootDir);
+
+    if (isTopLevelDirSkill) {
+      const targetDir = path.join(rootDir, nextName);
+      assertPathStrictlyInside(rootDir, targetDir);
+      if (fs.existsSync(targetDir)) {
+        throw new ExtensionCrudError(`Target skill directory already exists: ${nextName}`, 409);
+      }
+      assertPathStrictlyInside(rootDir, existing.dirPath);
+      fs.renameSync(existing.dirPath, targetDir);
+      const targetFile = path.join(targetDir, path.basename(existing.filePath));
+      assertPathStrictlyInside(rootDir, targetFile);
+      fs.writeFileSync(targetFile, markdown, "utf8");
+      return { name: nextName, filePath: targetFile, renamedFrom: existing.name };
+    }
+
+    const targetDir = path.join(rootDir, nextName);
+    const targetFile = path.join(targetDir, "SKILL.md");
+    assertPathStrictlyInside(rootDir, targetFile);
+    if (fs.existsSync(targetFile)) {
+      throw new ExtensionCrudError(`Skill "${nextName}" already exists`, 409);
+    }
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(targetFile, markdown, "utf8");
+    fs.unlinkSync(existing.filePath);
+    return { name: nextName, filePath: targetFile, renamedFrom: existing.name };
+  }
+
+  if (findGlobalSkillByName(nextName)) {
+    throw new ExtensionCrudError(`Skill "${nextName}" already exists`, 409);
+  }
+  const targetDir = path.join(rootDir, nextName);
+  const targetFile = path.join(targetDir, "SKILL.md");
+  assertPathStrictlyInside(rootDir, targetFile);
+  if (fs.existsSync(targetFile)) {
+    throw new ExtensionCrudError(`Skill file already exists: ${nextName}/SKILL.md`, 409);
+  }
+  fs.mkdirSync(targetDir, { recursive: true });
+  fs.writeFileSync(targetFile, markdown, "utf8");
+  return { name: nextName, filePath: targetFile };
+}
+
+export function deleteGlobalSkill(name: string): { deletedName: string } {
+  const rootDir = getGlobalSkillsDir();
+  const existing = findGlobalSkillByName(name);
+  if (!existing) {
+    throw new ExtensionCrudError(`Global skill not found: ${name}`, 404);
+  }
+  assertPathStrictlyInside(rootDir, existing.filePath);
+  const isDirSkill =
+    path.basename(existing.filePath).toLowerCase() === "skill.md" &&
+    path.resolve(existing.dirPath) !== path.resolve(rootDir);
+
+  if (isDirSkill) {
+    assertPathStrictlyInside(rootDir, existing.dirPath);
+    fs.rmSync(existing.dirPath, { recursive: true, force: false });
+  } else {
+    fs.unlinkSync(existing.filePath);
+  }
+  return { deletedName: existing.name };
+}
+
+export function readGlobalRuleDetail(
+  name: string,
+  stored: StoredConfig,
+): GlobalRuleDetail | null {
+  const rule = findGlobalRuleByName(name);
+  if (!rule) return null;
+  assertPathStrictlyInside(getGlobalRulesDir(), rule.filePath);
+  const parsed = parseRuleFrontmatter(rule.rawContent, rule.name);
+  const pref = lookupRulePref(stored.rulePrefs, rule.name, "global", undefined);
+  return {
+    name: rule.name,
+    description: parsed.description,
+    content: parsed.body,
+    filePath: rule.filePath,
+    enabled: pref?.enabled ?? true,
+    loadMode: pref?.loadMode ?? rule.defaultLoadMode,
+  };
+}
+
+export function upsertGlobalRule(input: {
+  name: string;
+  originalName?: string;
+  description: string;
+  content: string;
+}): { name: string; filePath: string; renamedFrom?: string } {
+  const rootDir = getGlobalRulesDir();
+  const nextName = input.name.trim();
+  if (!nextName) {
+    throw new ExtensionCrudError("Rule name is required", 400);
+  }
+  const markdown = serializeExtensionMarkdown(nextName, input.description, input.content);
+
+  if (input.originalName) {
+    const existing = findGlobalRuleByName(input.originalName);
+    if (!existing) {
+      throw new ExtensionCrudError(`Global rule not found: ${input.originalName}`, 404);
+    }
+    assertPathStrictlyInside(rootDir, existing.filePath);
+
+    if (existing.name.toLowerCase() === nextName.toLowerCase()) {
+      fs.writeFileSync(existing.filePath, markdown, "utf8");
+      return {
+        name: nextName,
+        filePath: existing.filePath,
+        renamedFrom: existing.name !== nextName ? existing.name : undefined,
+      };
+    }
+
+    if (findGlobalRuleByName(nextName)) {
+      throw new ExtensionCrudError(`Rule "${nextName}" already exists`, 409);
+    }
+
+    const isTopLevelDirRule =
+      path.basename(existing.filePath).toLowerCase() === "rule.md" &&
+      path.resolve(existing.dirPath) !== path.resolve(rootDir) &&
+      path.resolve(path.dirname(existing.dirPath)) === path.resolve(rootDir);
+
+    if (isTopLevelDirRule) {
+      const targetDir = path.join(rootDir, nextName);
+      assertPathStrictlyInside(rootDir, targetDir);
+      if (fs.existsSync(targetDir)) {
+        throw new ExtensionCrudError(`Target rule directory already exists: ${nextName}`, 409);
+      }
+      assertPathStrictlyInside(rootDir, existing.dirPath);
+      fs.renameSync(existing.dirPath, targetDir);
+      const targetFile = path.join(targetDir, path.basename(existing.filePath));
+      assertPathStrictlyInside(rootDir, targetFile);
+      fs.writeFileSync(targetFile, markdown, "utf8");
+      return { name: nextName, filePath: targetFile, renamedFrom: existing.name };
+    }
+
+    const targetDir = path.dirname(existing.filePath);
+    const targetFile = path.join(targetDir, `${nextName}.md`);
+    assertPathStrictlyInside(rootDir, targetFile);
+    if (fs.existsSync(targetFile)) {
+      throw new ExtensionCrudError(`Rule "${nextName}" already exists`, 409);
+    }
+    fs.writeFileSync(targetFile, markdown, "utf8");
+    fs.unlinkSync(existing.filePath);
+    return { name: nextName, filePath: targetFile, renamedFrom: existing.name };
+  }
+
+  if (findGlobalRuleByName(nextName)) {
+    throw new ExtensionCrudError(`Rule "${nextName}" already exists`, 409);
+  }
+  const targetFile = path.join(rootDir, `${nextName}.md`);
+  assertPathStrictlyInside(rootDir, targetFile);
+  if (fs.existsSync(targetFile)) {
+    throw new ExtensionCrudError(`Rule file already exists: ${nextName}.md`, 409);
+  }
+  fs.mkdirSync(rootDir, { recursive: true });
+  fs.writeFileSync(targetFile, markdown, "utf8");
+  return { name: nextName, filePath: targetFile };
+}
+
+export function deleteGlobalRule(name: string): { deletedName: string } {
+  const rootDir = getGlobalRulesDir();
+  const existing = findGlobalRuleByName(name);
+  if (!existing) {
+    throw new ExtensionCrudError(`Global rule not found: ${name}`, 404);
+  }
+  assertPathStrictlyInside(rootDir, existing.filePath);
+  const isDirRule =
+    path.basename(existing.filePath).toLowerCase() === "rule.md" &&
+    path.resolve(existing.dirPath) !== path.resolve(rootDir);
+
+  if (isDirRule) {
+    assertPathStrictlyInside(rootDir, existing.dirPath);
+    fs.rmSync(existing.dirPath, { recursive: true, force: false });
+  } else {
+    fs.unlinkSync(existing.filePath);
+  }
+  return { deletedName: existing.name };
+}
+
 function escapeXmlAttr(val: string): string {
   return val
     .replace(/&/g, "&amp;")
@@ -1458,7 +1900,7 @@ export async function resolveTurnExtensions(params: {
     const isRemote = target?.kind === "remote";
     const indexLines: string[] = [
       "[WORKSPACE SKILLS & RULES]",
-      "To save context tokens, only names and locations of available skills and on-demand rules are listed below.",
+      "Available skills and on-demand rules are listed below with name, location, and a short summary.",
       isRemote
         ? "For project entries (.agents/...), read the referenced file on the remote node via `studio_node:node_read` ONLY when relevant to the user's request or requested directly. Do NOT read unrelated files up front."
         : "Read the referenced file ONLY when relevant to the user's request or requested directly. Do NOT read unrelated files up front.",
@@ -1467,10 +1909,12 @@ export async function resolveTurnExtensions(params: {
     if (enabledSkills.length > 0) {
       indexLines.push("", "Available skills (on-demand; user may also invoke directly via /<name>):");
       for (const s of enabledSkills) {
+        const shortDesc = formatShortIndexDescription(s.description);
+        const suffix = shortDesc ? ` — ${shortDesc}` : "";
         indexLines.push(
           isRemote && s.source === "global"
-            ? `- ${s.name} (global; user can invoke /${s.name})`
-            : `- ${s.name} (${s.filePath})`,
+            ? `- ${s.name} (global; invoke /${s.name})${suffix}`
+            : `- ${s.name} (${s.filePath})${suffix}`,
         );
       }
     }
@@ -1478,8 +1922,12 @@ export async function resolveTurnExtensions(params: {
     if (onDemandRules.length > 0) {
       indexLines.push("", "Available rules (on-demand — read when relevant to the task):");
       for (const r of onDemandRules) {
+        const shortDesc = formatShortIndexDescription(r.description);
+        const suffix = shortDesc ? ` — ${shortDesc}` : "";
         indexLines.push(
-          isRemote && r.source === "global" ? `- ${r.name} (global)` : `- ${r.name} (${r.filePath})`,
+          isRemote && r.source === "global"
+            ? `- ${r.name} (global)${suffix}`
+            : `- ${r.name} (${r.filePath})${suffix}`,
         );
       }
     }

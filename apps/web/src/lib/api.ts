@@ -590,11 +590,12 @@ export const api = {
   },
   updateSkillPref: (
     name: string,
-    payload: { enabled?: boolean },
+    payload: { enabled?: boolean; scope?: "global" | "project"; projectId?: string },
   ) =>
     requestJson<{
       ok: boolean;
       name: string;
+      key?: string;
       preference: { enabled: boolean; loadMode: ExtensionLoadMode };
     }>(`/api/extensions/skills/${encodeURIComponent(name)}`, {
       method: "PUT",
@@ -602,16 +603,80 @@ export const api = {
     }),
   updateRulePref: (
     name: string,
-    payload: { enabled?: boolean; loadMode?: ExtensionLoadMode },
+    payload: {
+      enabled?: boolean;
+      loadMode?: ExtensionLoadMode;
+      scope?: "global" | "project";
+      projectId?: string;
+    },
   ) =>
     requestJson<{
       ok: boolean;
       name: string;
+      key?: string;
       preference: { enabled: boolean; loadMode?: ExtensionLoadMode };
     }>(`/api/extensions/rules/${encodeURIComponent(name)}`, {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  getGlobalSkill: (name: string) =>
+    requestJson<{
+      skill: {
+        name: string;
+        description: string;
+        content: string;
+        filePath: string;
+        enabled: boolean;
+      };
+    }>(`/api/extensions/global/skills/${encodeURIComponent(name)}`),
+  saveGlobalSkill: (payload: {
+    name: string;
+    originalName?: string;
+    description: string;
+    content: string;
+  }) =>
+    requestJson<{ ok: boolean; name: string; filePath: string }>(
+      "/api/extensions/global/skills",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteGlobalSkill: (name: string) =>
+    requestJson<{ ok: boolean; name: string }>(
+      `/api/extensions/global/skills/${encodeURIComponent(name)}`,
+      { method: "DELETE" },
+    ),
+  getGlobalRule: (name: string) =>
+    requestJson<{
+      rule: {
+        name: string;
+        description: string;
+        content: string;
+        filePath: string;
+        enabled: boolean;
+        loadMode: ExtensionLoadMode;
+      };
+    }>(`/api/extensions/global/rules/${encodeURIComponent(name)}`),
+  saveGlobalRule: (payload: {
+    name: string;
+    originalName?: string;
+    description: string;
+    content: string;
+    loadMode: ExtensionLoadMode;
+  }) =>
+    requestJson<{ ok: boolean; name: string; filePath: string }>(
+      "/api/extensions/global/rules",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteGlobalRule: (name: string) =>
+    requestJson<{ ok: boolean; name: string }>(
+      `/api/extensions/global/rules/${encodeURIComponent(name)}`,
+      { method: "DELETE" },
+    ),
   upsertMcpServer: (payload: {
     name: string;
     transport: "stdio" | "http";

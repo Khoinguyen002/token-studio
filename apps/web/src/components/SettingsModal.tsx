@@ -48,12 +48,12 @@ const LogInspectorModal = lazy(() =>
   import("./LogInspectorModal").then((m) => ({ default: m.LogInspectorModal })),
 );
 
+export type SettingsDomainSubTab = "general" | "skills" | "rules";
+
 export type SettingsTab =
   | "global"
   | "projects"
   | "models"
-  | "skills"
-  | "rules"
   | "mcp"
   | "runtime"
   | "observability"
@@ -64,6 +64,7 @@ export type SettingsTab =
 interface SettingsModalProps {
   open: boolean;
   initialTab?: SettingsTab;
+  initialSubTab?: SettingsDomainSubTab;
   initialProjectId?: string | null;
   projects: ProjectRecord[];
   activeProjectId?: string | null;
@@ -77,6 +78,75 @@ interface SettingsModalProps {
   onClose: () => void;
   onSaved: () => Promise<void>;
   onToast: NotifyFn;
+}
+
+function DomainSubTabs({
+  value,
+  onChange,
+  skillsCount,
+  rulesCount,
+}: {
+  value: SettingsDomainSubTab;
+  onChange: (next: SettingsDomainSubTab) => void;
+  skillsCount: number;
+  rulesCount: number;
+}) {
+  const items: Array<{
+    id: SettingsDomainSubTab;
+    label: string;
+    icon: typeof SlidersHorizontal;
+    badge?: string;
+  }> = [
+    { id: "general", label: "General", icon: SlidersHorizontal },
+    {
+      id: "skills",
+      label: "Skills",
+      icon: BookOpen,
+      badge: skillsCount > 0 ? String(skillsCount) : undefined,
+    },
+    {
+      id: "rules",
+      label: "Rules",
+      icon: ListChecks,
+      badge: rulesCount > 0 ? String(rulesCount) : undefined,
+    },
+  ];
+
+  return (
+    <div
+      role="tablist"
+      aria-label="Domain sections"
+      className="inline-flex items-center gap-0.5 p-1 rounded-full bg-agy-sidebar border border-white/[0.06]"
+    >
+      {items.map((item) => {
+        const Icon = item.icon;
+        const active = value === item.id;
+        return (
+          <Button
+            key={item.id}
+            role="tab"
+            variant="bare"
+            size="auto"
+            aria-selected={active}
+            onClick={() => onChange(item.id)}
+            className={`min-h-8 sm:min-h-0 px-2.5 py-1 text-xs gap-1.5 ${
+              active
+                ? "bg-agy-elevated text-zinc-100 shadow-xs"
+                : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.03]"
+            }`}
+          >
+            <Icon className={`w-3.5 h-3.5 ${active ? "text-amber-400" : "text-zinc-500"}`} />
+            <span>{item.label}</span>
+            {item.badge && (
+              <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
+                {item.badge}
+              </span>
+            )}
+          </Button>
+        );
+      })}
+    </div>
+  );
 }
 
 /** Chip text color for a picked hue: keep it if readable on dark, lift if too dark. */
@@ -99,6 +169,7 @@ interface DropIndicator {
 export function SettingsModal({
   open,
   initialTab = "global",
+  initialSubTab = "general",
   initialProjectId = null,
   projects,
   activeProjectId = null,
@@ -114,6 +185,8 @@ export function SettingsModal({
   onToast,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [globalSubTab, setGlobalSubTab] = useState<SettingsDomainSubTab>("general");
+  const [projectSubTab, setProjectSubTab] = useState<SettingsDomainSubTab>("general");
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [globalSkills, setGlobalSkills] = useState<DiscoveredSkill[]>([]);
   const [globalSkillsDir, setGlobalSkillsDir] = useState("~/.agents/skills");
@@ -299,6 +372,8 @@ export function SettingsModal({
       return;
     }
     setActiveTab(initialTab);
+    setGlobalSubTab(initialTab === "global" ? initialSubTab : "general");
+    setProjectSubTab(initialTab === "projects" ? initialSubTab : "general");
     setLeftSearch("");
     void loadGlobalExtensionsRef.current(false);
 
@@ -342,7 +417,7 @@ export function SettingsModal({
       .catch((err) => {
         onToastRef.current(err instanceof Error ? err.message : "Failed to load settings", "error");
       });
-  }, [open, initialTab, initialProjectId]);
+  }, [open, initialTab, initialSubTab, initialProjectId]);
 
   const selectedProject = useMemo(
     () => projects.find((p) => p.id === selectedProjectId) ?? projects[0] ?? null,
@@ -596,18 +671,6 @@ export function SettingsModal({
       badge: `${selectedModels.length}/${models.length}`,
     },
     {
-      id: "skills",
-      label: "Global Skills",
-      icon: BookOpen,
-      badge: globalSkills.length > 0 ? String(globalSkills.length) : undefined,
-    },
-    {
-      id: "rules",
-      label: "Global Rules",
-      icon: ListChecks,
-      badge: globalRules.length > 0 ? String(globalRules.length) : undefined,
-    },
-    {
       id: "mcp",
       label: "MCP",
       icon: Plug,
@@ -729,165 +792,208 @@ export function SettingsModal({
         )}
         {/* TAB 1: GLOBAL */}
         {activeTab === "global" && (
-          <div className="space-y-5">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-200">
-                  Global Default Model
-                </label>
-                <select
-                  value={defaultModel}
-                  onChange={(e) => setDefaultModel(e.target.value)}
-                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                >
-                  {!models.some((m) => m.id === defaultModel) && defaultModel && (
-                    <option value={defaultModel} className="bg-agy-surface">
-                      {defaultModel}
-                    </option>
-                  )}
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id} className="bg-agy-surface">
-                      {m.label} ({m.tier})
-                    </option>
-                  ))}
-                </select>
-                <p className="text-[11px] text-zinc-500">
-                  Dùng mặc định cho mọi Conversation mới và mọi Project đang kế thừa Global.
-                </p>
-              </div>
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <DomainSubTabs
+                value={globalSubTab}
+                onChange={setGlobalSubTab}
+                skillsCount={globalSkills.length}
+                rulesCount={globalRules.length}
+              />
+            </div>
 
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-200">
-                  Inline Code Color (chat)
-                </label>
-                <select
-                  value={inlineCodeColor}
-                  onChange={(e) =>
-                    setInlineCodeColor(
-                      e.target.value as "coastal" | "amber" | "zinc" | "accent" | "custom",
-                    )
-                  }
-                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                >
-                  <option value="amber" className="bg-agy-surface">
-                    Champagne amber
-                  </option>
-                  <option value="accent" className="bg-agy-surface">
-                    Accent champagne (chữ màu nút Save)
-                  </option>
-                  <option value="coastal" className="bg-agy-surface">
-                    Coastal teal
-                  </option>
-                  <option value="zinc" className="bg-agy-surface">
-                    Zinc bright (neutral)
-                  </option>
-                  <option value="custom" className="bg-agy-surface">
-                    Custom… (tự chọn màu chữ)
-                  </option>
-                </select>
-                {inlineCodeColor === "custom" && (
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="color"
-                      value={
-                        /^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)
-                          ? inlineCodeCustomColor
-                          : "#cabca5"
-                      }
-                      onChange={(e) => setInlineCodeCustomColor(e.target.value)}
-                      aria-label="Custom inline code chip color"
-                      className="w-9 h-9 shrink-0 rounded-lg border border-white/[0.12] bg-agy-surface cursor-pointer p-0.5"
-                    />
-                    <input
-                      value={inlineCodeCustomColor}
-                      onChange={(e) => {
-                        const v = e.target.value.trim();
-                        if (/^#[0-9a-fA-F]{0,6}$/.test(v)) setInlineCodeCustomColor(v);
-                      }}
-                      onBlur={() => {
-                        if (!/^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)) {
-                          setInlineCodeCustomColor("#cabca5");
-                        }
-                      }}
-                      aria-label="Custom chip color hex"
-                      className="w-28 bg-agy-surface border border-white/[0.09] rounded-lg px-2 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                    />
+            {globalSubTab === "general" && (
+              <div className="space-y-5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-zinc-200">
+                      Global Default Model
+                    </label>
+                    <select
+                      value={defaultModel}
+                      onChange={(e) => setDefaultModel(e.target.value)}
+                      className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                    >
+                      {!models.some((m) => m.id === defaultModel) && defaultModel && (
+                        <option value={defaultModel} className="bg-agy-surface">
+                          {defaultModel}
+                        </option>
+                      )}
+                      {models.map((m) => (
+                        <option key={m.id} value={m.id} className="bg-agy-surface">
+                          {m.label} ({m.tier})
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[11px] text-zinc-500">
+                      Dùng mặc định cho mọi Conversation mới và mọi Project đang kế thừa Global.
+                    </p>
                   </div>
-                )}
-                <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500">
-                  <span>Màu chip inline code trong tin nhắn chat. Lưu cùng Global.</span>
-                  <span
-                    className={`px-1.5 py-[0.5px] rounded-[5px] font-mono text-[11.5px] shrink-0 ${
-                      inlineCodeColor === "coastal"
-                        ? "text-coastal-300 bg-coastal-500/12"
-                        : inlineCodeColor === "zinc"
-                          ? "text-zinc-200 bg-white/[0.06]"
-                          : inlineCodeColor === "amber"
-                            ? "text-agy-bronze bg-agy-bronze/10"
-                            : inlineCodeColor === "accent"
-                              ? "text-amber-300 bg-amber-300/12"
-                              : ""
-                    }`}
-                    style={
-                      inlineCodeColor === "custom"
-                        ? {
-                            color: chipFgFor(
-                              /^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)
-                                ? inlineCodeCustomColor
-                                : "#cabca5",
-                            ),
-                            backgroundColor: `${
-                              /^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)
-                                ? inlineCodeCustomColor
-                                : "#cabca5"
-                            }1f`,
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-zinc-200">
+                      Inline Code Color (chat)
+                    </label>
+                    <select
+                      value={inlineCodeColor}
+                      onChange={(e) =>
+                        setInlineCodeColor(
+                          e.target.value as "coastal" | "amber" | "zinc" | "accent" | "custom",
+                        )
+                      }
+                      className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                    >
+                      <option value="amber" className="bg-agy-surface">
+                        Champagne amber
+                      </option>
+                      <option value="accent" className="bg-agy-surface">
+                        Accent champagne (chữ màu nút Save)
+                      </option>
+                      <option value="coastal" className="bg-agy-surface">
+                        Coastal teal
+                      </option>
+                      <option value="zinc" className="bg-agy-surface">
+                        Zinc bright (neutral)
+                      </option>
+                      <option value="custom" className="bg-agy-surface">
+                        Custom… (tự chọn màu chữ)
+                      </option>
+                    </select>
+                    {inlineCodeColor === "custom" && (
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="color"
+                          value={
+                            /^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)
+                              ? inlineCodeCustomColor
+                              : "#cabca5"
                           }
-                        : undefined
-                    }
-                  >
-                    queue_updated
-                  </span>
+                          onChange={(e) => setInlineCodeCustomColor(e.target.value)}
+                          aria-label="Custom inline code chip color"
+                          className="w-9 h-9 shrink-0 rounded-lg border border-white/[0.12] bg-agy-surface cursor-pointer p-0.5"
+                        />
+                        <input
+                          value={inlineCodeCustomColor}
+                          onChange={(e) => {
+                            const v = e.target.value.trim();
+                            if (/^#[0-9a-fA-F]{0,6}$/.test(v)) setInlineCodeCustomColor(v);
+                          }}
+                          onBlur={() => {
+                            if (!/^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)) {
+                              setInlineCodeCustomColor("#cabca5");
+                            }
+                          }}
+                          aria-label="Custom chip color hex"
+                          className="w-28 bg-agy-surface border border-white/[0.09] rounded-lg px-2 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                        />
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+                      <span>Màu chip inline code trong tin nhắn chat. Lưu cùng Global.</span>
+                      <span
+                        className={`px-1.5 py-[0.5px] rounded-[5px] font-mono text-[11.5px] shrink-0 ${
+                          inlineCodeColor === "coastal"
+                            ? "text-coastal-300 bg-coastal-500/12"
+                            : inlineCodeColor === "zinc"
+                              ? "text-zinc-200 bg-white/[0.06]"
+                              : inlineCodeColor === "amber"
+                                ? "text-agy-bronze bg-agy-bronze/10"
+                                : inlineCodeColor === "accent"
+                                  ? "text-amber-300 bg-amber-300/12"
+                                  : ""
+                        }`}
+                        style={
+                          inlineCodeColor === "custom"
+                            ? {
+                                color: chipFgFor(
+                                  /^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)
+                                    ? inlineCodeCustomColor
+                                    : "#cabca5",
+                                ),
+                                backgroundColor: `${
+                                  /^#[0-9a-fA-F]{6}$/.test(inlineCodeCustomColor)
+                                    ? inlineCodeCustomColor
+                                    : "#cabca5"
+                                }1f`,
+                              }
+                            : undefined
+                        }
+                      >
+                        queue_updated
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-zinc-200">
+                      Max Concurrent Agents
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={16}
+                      value={maxConcurrent}
+                      onChange={(e) => setMaxConcurrent(Number(e.target.value))}
+                      className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                    />
+                    <p className="text-[11px] text-zinc-500">
+                      Lite: 1-2 · Essential: 2-3 · Standard: 3-4 · Pro: 6-8
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-zinc-200">
+                      Global System Prompt
+                    </label>
+                    <span className="text-[11px] font-mono text-zinc-500">
+                      {systemPrompt.length.toLocaleString()} chars
+                    </span>
+                  </div>
+                  <textarea
+                    rows={9}
+                    value={systemPrompt}
+                    onChange={(e) => setSystemPrompt(e.target.value)}
+                    placeholder="Ví dụ: Luôn trả lời ngắn gọn bằng tiếng Việt, ưu tiên kiểm chứng bằng test trước khi báo xong..."
+                    className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-xl px-3.5 py-2.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
+                  />
+                  <p className="text-[11px] text-zinc-500 leading-relaxed">
+                    Tự động nạp vào <code className="font-mono text-zinc-300">developer_instructions</code> (Codex) hoặc <code className="font-mono text-zinc-300">--append-system-prompt</code> (Claude Code) cho tất cả cuộc hội thoại và các Project chưa ghi đè riêng.
+                  </p>
                 </div>
               </div>
+            )}
 
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-200">
-                  Max Concurrent Agents
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={16}
-                  value={maxConcurrent}
-                  onChange={(e) => setMaxConcurrent(Number(e.target.value))}
-                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                />
-                <p className="text-[11px] text-zinc-500">
-                  Lite: 1-2 · Essential: 2-3 · Standard: 3-4 · Pro: 6-8
-                </p>
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <label className="text-xs font-medium text-zinc-200">
-                  Global System Prompt
-                </label>
-                <span className="text-[11px] font-mono text-zinc-500">
-                  {systemPrompt.length.toLocaleString()} chars
-                </span>
-              </div>
-              <textarea
-                rows={9}
-                value={systemPrompt}
-                onChange={(e) => setSystemPrompt(e.target.value)}
-                placeholder="Ví dụ: Luôn trả lời ngắn gọn bằng tiếng Việt, ưu tiên kiểm chứng bằng test trước khi báo xong..."
-                className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-xl px-3.5 py-2.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
+            {globalSubTab === "skills" && (
+              <SkillsSettingsTab
+                scope="global"
+                skills={globalSkills}
+                skillsDir={globalSkillsDir}
+                loading={loadingGlobalExtensions}
+                onRefresh={() => loadGlobalExtensions(true)}
+                onUpdated={async () => {
+                  await loadGlobalExtensions(true);
+                  onExtensionsChanged?.();
+                }}
+                onToast={onToast}
               />
-              <p className="text-[11px] text-zinc-500 leading-relaxed">
-                Tự động nạp vào <code className="font-mono text-zinc-300">developer_instructions</code> (Codex) hoặc <code className="font-mono text-zinc-300">--append-system-prompt</code> (Claude Code) cho tất cả cuộc hội thoại và các Project chưa ghi đè riêng.
-              </p>
-            </div>
+            )}
+
+            {globalSubTab === "rules" && (
+              <RulesSettingsTab
+                scope="global"
+                rules={globalRules}
+                rulesDir={globalRulesDir}
+                loading={loadingGlobalExtensions}
+                onRefresh={() => loadGlobalExtensions(true)}
+                onUpdated={async () => {
+                  await loadGlobalExtensions(true);
+                  onExtensionsChanged?.();
+                }}
+                onToast={onToast}
+              />
+            )}
           </div>
         )}
 
@@ -932,175 +1038,192 @@ export function SettingsModal({
 
                 {selectedProject && (
                   <div className="space-y-3">
-                    {/* Project Default Model */}
-                    <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07] space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-xs font-semibold text-zinc-200 shrink-0">
-                            Default Model
-                          </span>
-                          {projInheritModel ? (
-                            <span className="text-[11px] font-mono text-zinc-300 px-2 py-0.5 rounded-md bg-agy-code/80 border border-white/[0.06] truncate">
-                              {globalModelLabel}
-                            </span>
-                          ) : (
-                            <span className="text-[10px] font-mono px-2 py-0.5 rounded-full border bg-amber-500/15 border-amber-400/35 text-amber-300">
-                              Custom
-                            </span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <DomainSubTabs
+                        value={projectSubTab}
+                        onChange={setProjectSubTab}
+                        skillsCount={projectSkills.length}
+                        rulesCount={projectRules.length}
+                      />
+                    </div>
+
+                    {projectSubTab === "general" && (
+                      <>
+                        {/* Project Default Model */}
+                        <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07] space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="text-xs font-semibold text-zinc-200 shrink-0">
+                                Default Model
+                              </span>
+                              {projInheritModel ? (
+                                <span className="text-[11px] font-mono text-zinc-300 px-2 py-0.5 rounded-md bg-agy-code/80 border border-white/[0.06] truncate">
+                                  {globalModelLabel}
+                                </span>
+                              ) : (
+                                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full border bg-amber-500/15 border-amber-400/35 text-amber-300">
+                                  Custom
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full bg-agy-sidebar border border-white/[0.06] text-[11px]">
+                              <Button
+                                variant="bare"
+                                size="auto"
+                                aria-pressed={projInheritModel}
+                                onClick={() => setProjInheritModel(true)}
+                                className={`min-h-8 sm:min-h-0 px-2.5 py-1 ${
+                                  projInheritModel
+                                    ? "bg-agy-elevated text-zinc-100"
+                                    : "text-zinc-400 hover:text-zinc-200"
+                                }`}
+                              >
+                                Inherit
+                              </Button>
+                              <Button
+                                variant="bare"
+                                size="auto"
+                                aria-pressed={!projInheritModel}
+                                onClick={() => setProjInheritModel(false)}
+                                className={`min-h-8 sm:min-h-0 px-2.5 py-1 ${
+                                  !projInheritModel
+                                    ? "bg-agy-elevated text-zinc-100"
+                                    : "text-zinc-400 hover:text-zinc-200"
+                                }`}
+                              >
+                                Custom
+                              </Button>
+                            </div>
+                          </div>
+
+                          {!projInheritModel && (
+                            <select
+                              value={projModelOverride}
+                              onChange={(e) => setProjModelOverride(e.target.value)}
+                              className="w-full bg-agy-canvas border border-white/[0.09] rounded-lg px-2.5 py-2 sm:py-1.5 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                            >
+                              {!models.some((m) => m.id === projModelOverride) && projModelOverride && (
+                                <option value={projModelOverride} className="bg-agy-surface">
+                                  {projModelOverride}
+                                </option>
+                              )}
+                              {models.map((m) => (
+                                <option key={m.id} value={m.id} className="bg-agy-surface">
+                                  {m.label} ({m.tier})
+                                </option>
+                              ))}
+                            </select>
                           )}
                         </div>
 
-                        <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full bg-agy-sidebar border border-white/[0.06] text-[11px]">
-                          <Button
-                            variant="bare"
-                            size="auto"
-                            aria-pressed={projInheritModel}
-                            onClick={() => setProjInheritModel(true)}
-                            className={`min-h-8 sm:min-h-0 px-2.5 py-1 ${
-                              projInheritModel
-                                ? "bg-agy-elevated text-zinc-100"
-                                : "text-zinc-400 hover:text-zinc-200"
-                            }`}
-                          >
-                            Inherit
-                          </Button>
-                          <Button
-                            variant="bare"
-                            size="auto"
-                            aria-pressed={!projInheritModel}
-                            onClick={() => setProjInheritModel(false)}
-                            className={`min-h-8 sm:min-h-0 px-2.5 py-1 ${
-                              !projInheritModel
-                                ? "bg-agy-elevated text-zinc-100"
-                                : "text-zinc-400 hover:text-zinc-200"
-                            }`}
-                          >
-                            Custom
-                          </Button>
+                        {/* Project System Prompt */}
+                        <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07] space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <label className="flex items-center gap-2 cursor-pointer select-none">
+                                <input
+                                  type="checkbox"
+                                  checked={projInheritPrompt}
+                                  onChange={(e) => setProjInheritPrompt(e.target.checked)}
+                                  className="w-4 h-4 sm:w-3.5 sm:h-3.5 accent-amber-500 cursor-pointer"
+                                />
+                                <span className="text-xs font-semibold text-zinc-200">
+                                  Kế thừa Global System Prompt
+                                </span>
+                              </label>
+                              <span
+                                className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+                                  projComposedPrompt
+                                    ? projInheritPrompt && projPromptOverride.trim()
+                                      ? "bg-amber-500/15 border-amber-400/35 text-amber-300"
+                                      : projInheritPrompt
+                                        ? "bg-white/[0.04] border-white/[0.08] text-zinc-400"
+                                        : "bg-amber-500/15 border-amber-400/35 text-amber-300"
+                                    : "bg-rose-500/10 border-rose-400/30 text-rose-300"
+                                }`}
+                              >
+                                {projInheritPrompt
+                                  ? projPromptOverride.trim()
+                                    ? "Global + Project"
+                                    : "Chỉ Global"
+                                  : projPromptOverride.trim()
+                                    ? "Chỉ Project"
+                                    : "Không gửi prompt"}
+                              </span>
+                            </div>
+
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setProjPromptOverride("")}
+                              disabled={!projPromptOverride}
+                              className="h-7 px-2 gap-1 text-[11px]"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>Clear</span>
+                            </Button>
+                          </div>
+
+                          <textarea
+                            rows={4}
+                            value={projPromptOverride}
+                            onChange={(e) => setProjPromptOverride(e.target.value)}
+                            placeholder={`Prompt riêng cho ${selectedProject.name}...`}
+                            className="w-full resize-y bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
+                          />
+
+                          <div className="rounded-lg bg-agy-code/60 border border-white/[0.06] px-2.5 py-2">
+                            <div className="text-[10px] font-mono text-zinc-500 mb-0.5">
+                              Effective prompt ({projComposedPrompt.length.toLocaleString()} chars)
+                            </div>
+                            <pre className="text-[10.5px] font-mono text-zinc-400 whitespace-pre-wrap break-words max-h-24 overflow-y-auto">
+                              {projComposedPrompt || "(trống)"}
+                            </pre>
+                          </div>
                         </div>
+                      </>
+                    )}
+
+                    {projectSubTab === "skills" && (
+                      <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07]">
+                        <SkillsSettingsTab
+                          scope="project"
+                          projectId={selectedProject.id}
+                          embedded
+                          skills={projectSkills}
+                          skillsDir={projectSkillsDir}
+                          skillsError={projectSkillsError}
+                          loading={loadingProjectExtensions}
+                          onRefresh={() => loadProjectExtensions(selectedProject.id, true)}
+                          onUpdated={async () => {
+                            await loadProjectExtensions(selectedProject.id, true);
+                            onExtensionsChanged?.();
+                          }}
+                          onToast={onToast}
+                        />
                       </div>
+                    )}
 
-                      {!projInheritModel && (
-                        <select
-                          value={projModelOverride}
-                          onChange={(e) => setProjModelOverride(e.target.value)}
-                          className="w-full bg-agy-canvas border border-white/[0.09] rounded-lg px-2.5 py-2 sm:py-1.5 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                        >
-                          {!models.some((m) => m.id === projModelOverride) && projModelOverride && (
-                            <option value={projModelOverride} className="bg-agy-surface">
-                              {projModelOverride}
-                            </option>
-                          )}
-                          {models.map((m) => (
-                            <option key={m.id} value={m.id} className="bg-agy-surface">
-                              {m.label} ({m.tier})
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                    </div>
-
-                    {/* Project System Prompt */}
-                    <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07] space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <label className="flex items-center gap-2 cursor-pointer select-none">
-                            <input
-                              type="checkbox"
-                              checked={projInheritPrompt}
-                              onChange={(e) => setProjInheritPrompt(e.target.checked)}
-                              className="w-4 h-4 sm:w-3.5 sm:h-3.5 accent-amber-500 cursor-pointer"
-                            />
-                            <span className="text-xs font-semibold text-zinc-200">
-                              Kế thừa Global System Prompt
-                            </span>
-                          </label>
-                          <span
-                            className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
-                              projComposedPrompt
-                                ? projInheritPrompt && projPromptOverride.trim()
-                                  ? "bg-amber-500/15 border-amber-400/35 text-amber-300"
-                                  : projInheritPrompt
-                                    ? "bg-white/[0.04] border-white/[0.08] text-zinc-400"
-                                    : "bg-amber-500/15 border-amber-400/35 text-amber-300"
-                                : "bg-rose-500/10 border-rose-400/30 text-rose-300"
-                            }`}
-                          >
-                            {projInheritPrompt
-                              ? projPromptOverride.trim()
-                                ? "Global + Project"
-                                : "Chỉ Global"
-                              : projPromptOverride.trim()
-                                ? "Chỉ Project"
-                                : "Không gửi prompt"}
-                          </span>
-                        </div>
-
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => setProjPromptOverride("")}
-                          disabled={!projPromptOverride}
-                          className="h-7 px-2 gap-1 text-[11px]"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          <span>Clear</span>
-                        </Button>
+                    {projectSubTab === "rules" && (
+                      <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07]">
+                        <RulesSettingsTab
+                          scope="project"
+                          projectId={selectedProject.id}
+                          embedded
+                          rules={projectRules}
+                          rulesDir={projectRulesDir}
+                          rulesError={projectRulesError}
+                          loading={loadingProjectExtensions}
+                          onRefresh={() => loadProjectExtensions(selectedProject.id, true)}
+                          onUpdated={async () => {
+                            await loadProjectExtensions(selectedProject.id, true);
+                            onExtensionsChanged?.();
+                          }}
+                          onToast={onToast}
+                        />
                       </div>
-
-                      <textarea
-                        rows={4}
-                        value={projPromptOverride}
-                        onChange={(e) => setProjPromptOverride(e.target.value)}
-                        placeholder={`Prompt riêng cho ${selectedProject.name}...`}
-                        className="w-full resize-y bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
-                      />
-
-                      <div className="rounded-lg bg-agy-code/60 border border-white/[0.06] px-2.5 py-2">
-                        <div className="text-[10px] font-mono text-zinc-500 mb-0.5">
-                          Effective prompt ({projComposedPrompt.length.toLocaleString()} chars)
-                        </div>
-                        <pre className="text-[10.5px] font-mono text-zinc-400 whitespace-pre-wrap break-words max-h-24 overflow-y-auto">
-                          {projComposedPrompt || "(trống)"}
-                        </pre>
-                      </div>
-                    </div>
-
-                    {/* Project Skills (.agents) */}
-                    <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07]">
-                      <SkillsSettingsTab
-                        scope="project"
-                        embedded
-                        skills={projectSkills}
-                        skillsDir={projectSkillsDir}
-                        skillsError={projectSkillsError}
-                        loading={loadingProjectExtensions}
-                        onRefresh={() => loadProjectExtensions(selectedProject.id, true)}
-                        onUpdated={async () => {
-                          await loadProjectExtensions(selectedProject.id, true);
-                          onExtensionsChanged?.();
-                        }}
-                        onToast={onToast}
-                      />
-                    </div>
-
-                    {/* Project Rules (.agents/rules) */}
-                    <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07]">
-                      <RulesSettingsTab
-                        scope="project"
-                        embedded
-                        rules={projectRules}
-                        rulesDir={projectRulesDir}
-                        rulesError={projectRulesError}
-                        loading={loadingProjectExtensions}
-                        onRefresh={() => loadProjectExtensions(selectedProject.id, true)}
-                        onUpdated={async () => {
-                          await loadProjectExtensions(selectedProject.id, true);
-                          onExtensionsChanged?.();
-                        }}
-                        onToast={onToast}
-                      />
-                    </div>
+                    )}
                   </div>
                 )}
               </>
@@ -1393,38 +1516,6 @@ export function SettingsModal({
               </div>
             </div>
           </div>
-        )}
-
-        {/* TAB: GLOBAL SKILLS */}
-        {activeTab === "skills" && (
-          <SkillsSettingsTab
-            scope="global"
-            skills={globalSkills}
-            skillsDir={globalSkillsDir}
-            loading={loadingGlobalExtensions}
-            onRefresh={() => loadGlobalExtensions(true)}
-            onUpdated={async () => {
-              await loadGlobalExtensions(true);
-              onExtensionsChanged?.();
-            }}
-            onToast={onToast}
-          />
-        )}
-
-        {/* TAB: GLOBAL RULES */}
-        {activeTab === "rules" && (
-          <RulesSettingsTab
-            scope="global"
-            rules={globalRules}
-            rulesDir={globalRulesDir}
-            loading={loadingGlobalExtensions}
-            onRefresh={() => loadGlobalExtensions(true)}
-            onUpdated={async () => {
-              await loadGlobalExtensions(true);
-              onExtensionsChanged?.();
-            }}
-            onToast={onToast}
-          />
         )}
 
         {/* TAB: MCP */}
@@ -1752,32 +1843,38 @@ export function SettingsModal({
       <div className="px-4 sm:px-5 py-3.5 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 bg-agy-sidebar/50 shrink-0">
         <span className="text-[11px] text-zinc-500 truncate">
           {activeTab === "projects" && selectedProject
-            ? `Đang chỉnh sửa cấp Project: ${selectedProject.name}`
+            ? projectSubTab === "general"
+              ? `Đang chỉnh sửa cấp Project: ${selectedProject.name}`
+              : "Thay đổi ở Project Skills & Rules được lưu ngay lập tức"
             : activeTab === "nodes" && selectedNode
               ? `Đang chỉnh sửa cấp Node: ${selectedNode.name}`
-              : activeTab === "skills" || activeTab === "rules" || activeTab === "mcp"
-                ? "Thay đổi ở Global Skills, Rules & MCP được lưu ngay lập tức"
-                : activeTab === "observability"
-                  ? "Observability & LLM wire — chỉ đọc"
-                  : activeTab === "notifications" || activeTab === "mobile"
-                    ? "Thông báo & ứng dụng Android"
-                    : "Đang chỉnh sửa cấp Global"}
+              : activeTab === "global" && globalSubTab !== "general"
+                ? "Thay đổi ở Global Skills & Rules được lưu ngay lập tức"
+                : activeTab === "mcp"
+                  ? "Thay đổi ở MCP được lưu ngay lập tức"
+                  : activeTab === "observability"
+                    ? "Observability & LLM wire — chỉ đọc"
+                    : activeTab === "notifications" || activeTab === "mobile"
+                      ? "Thông báo & ứng dụng Android"
+                      : "Đang chỉnh sửa cấp Global"}
         </span>
         <div className="flex items-center gap-2 shrink-0 ml-auto">
           <Button variant="secondary" size="md" onClick={onClose}>
             Close
           </Button>
           {activeTab === "projects" ? (
-            <Button
-              variant="primary"
-              size="md"
-              disabled={saving || !selectedProject}
-              onClick={() => void handleSaveProject()}
-              className="gap-1.5 font-semibold"
-            >
-              <Save className="w-3.5 h-3.5" />
-              <span>{saving ? "Saving..." : "Save Project Settings"}</span>
-            </Button>
+            projectSubTab === "general" ? (
+              <Button
+                variant="primary"
+                size="md"
+                disabled={saving || !selectedProject}
+                onClick={() => void handleSaveProject()}
+                className="gap-1.5 font-semibold"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{saving ? "Saving..." : "Save Project Settings"}</span>
+              </Button>
+            ) : null
           ) : activeTab === "nodes" ? (
             <Button
               variant="primary"
@@ -1789,7 +1886,11 @@ export function SettingsModal({
               <Save className="w-3.5 h-3.5" />
               <span>{saving ? "Saving..." : "Save Node Settings"}</span>
             </Button>
-          ) : activeTab === "skills" || activeTab === "rules" || activeTab === "mcp" || activeTab === "observability" || activeTab === "notifications" || activeTab === "mobile" ? null : (
+          ) : (activeTab === "global" && globalSubTab !== "general") ||
+            activeTab === "mcp" ||
+            activeTab === "observability" ||
+            activeTab === "notifications" ||
+            activeTab === "mobile" ? null : (
             <Button
               variant="primary"
               size="md"

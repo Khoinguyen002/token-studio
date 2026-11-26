@@ -3,6 +3,20 @@ import { z } from "zod";
 export const ExtensionLoadModeSchema = z.enum(["always", "on-demand"]);
 export type ExtensionLoadMode = z.infer<typeof ExtensionLoadModeSchema>;
 
+export const ExtensionScopeSchema = z.enum(["global", "project"]);
+export type ExtensionScope = z.infer<typeof ExtensionScopeSchema>;
+
+export const ExtensionNameSchema = z
+  .string()
+  .trim()
+  .min(1, "Name is required")
+  .max(64, "Name must be at most 64 characters")
+  .regex(
+    /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/,
+    "Name must start with a letter or digit and use only letters, digits, hyphens, underscores, or dots",
+  )
+  .refine((v) => !v.includes(".."), "Name must not contain '..'");
+
 export const SkillPreferenceSchema = z.object({
   enabled: z.boolean().default(true),
   loadMode: ExtensionLoadModeSchema.optional().default("on-demand"),
@@ -119,11 +133,30 @@ export interface SlashCommandItem {
 export const UpdateSkillPrefBodySchema = z.object({
   enabled: z.boolean().optional(),
   loadMode: ExtensionLoadModeSchema.optional(),
+  scope: ExtensionScopeSchema.optional(),
+  projectId: z.string().trim().min(1).optional(),
 });
 
 export const UpdateRulePrefBodySchema = z.object({
   enabled: z.boolean().optional(),
   loadMode: ExtensionLoadModeSchema.optional(),
+  scope: ExtensionScopeSchema.optional(),
+  projectId: z.string().trim().min(1).optional(),
+});
+
+export const UpsertGlobalSkillBodySchema = z.object({
+  name: ExtensionNameSchema,
+  originalName: ExtensionNameSchema.optional(),
+  description: z.string().trim().max(500).default(""),
+  content: z.string().max(256_000).default(""),
+});
+
+export const UpsertGlobalRuleBodySchema = z.object({
+  name: ExtensionNameSchema,
+  originalName: ExtensionNameSchema.optional(),
+  description: z.string().trim().max(500).default(""),
+  content: z.string().max(256_000).default(""),
+  loadMode: ExtensionLoadModeSchema.default("on-demand"),
 });
 
 export const UpsertMcpServerBodySchema = z

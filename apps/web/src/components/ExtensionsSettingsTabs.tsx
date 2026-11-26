@@ -29,6 +29,7 @@ import type { NotifyFn } from "./ToastViewport";
 
 interface SkillsSettingsTabProps {
   scope: "global" | "project";
+  projectId?: string;
   skills: DiscoveredSkill[];
   skillsDir?: string;
   skillsError?: string;
@@ -39,8 +40,20 @@ interface SkillsSettingsTabProps {
   onToast: NotifyFn;
 }
 
+interface SkillFormState {
+  editingOriginalName: string | null;
+  name: string;
+  description: string;
+  content: string;
+}
+
+function createEmptySkillForm(): SkillFormState {
+  return { editingOriginalName: null, name: "", description: "", content: "" };
+}
+
 export function SkillsSettingsTab({
   scope,
+  projectId,
   skills,
   skillsDir,
   skillsError,
@@ -51,7 +64,12 @@ export function SkillsSettingsTab({
   onToast,
 }: SkillsSettingsTabProps) {
   const [busyName, setBusyName] = useState<string | null>(null);
+  const [form, setForm] = useState<SkillFormState | null>(null);
+  const [savingForm, setSavingForm] = useState(false);
+  const [loadingEditName, setLoadingEditName] = useState<string | null>(null);
+  const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
   const isProject = scope === "project";
+  const canCrud = !isProject;
 
   const patchSkill = async (
     skill: DiscoveredSkill,
@@ -59,10 +77,79 @@ export function SkillsSettingsTab({
   ) => {
     setBusyName(skill.name);
     try {
-      await api.updateSkillPref(skill.name, patch);
+      await api.updateSkillPref(skill.name, {
+        ...patch,
+        scope,
+        ...(isProject && projectId ? { projectId } : {}),
+      });
       await onUpdated();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to update skill", "error");
+    } finally {
+      setBusyName(null);
+    }
+  };
+
+  const handleOpenEdit = async (skillName: string) => {
+    setLoadingEditName(skillName);
+    setConfirmDeleteName(null);
+    try {
+      const { skill } = await api.getGlobalSkill(skillName);
+      setForm({
+        editingOriginalName: skill.name,
+        name: skill.name,
+        description: skill.description,
+        content: skill.content,
+      });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không đọc được nội dung skill", "error");
+    } finally {
+      setLoadingEditName(null);
+    }
+  };
+
+  const handleSaveForm = async () => {
+    if (!form) return;
+    const trimmedName = form.name.trim();
+    if (!trimmedName) {
+      onToast("Nhập tên skill trước đã.", "warning");
+      return;
+    }
+    setSavingForm(true);
+    try {
+      const res = await api.saveGlobalSkill({
+        name: trimmedName,
+        originalName: form.editingOriginalName ?? undefined,
+        description: form.description.trim(),
+        content: form.content,
+      });
+      setForm(null);
+      await onUpdated();
+      onToast(
+        form.editingOriginalName
+          ? `Đã cập nhật global skill "${res.name}".`
+          : `Đã tạo global skill "${res.name}".`,
+        "success",
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to save global skill", "error");
+    } finally {
+      setSavingForm(false);
+    }
+  };
+
+  const handleDelete = async (name: string) => {
+    setBusyName(name);
+    try {
+      await api.deleteGlobalSkill(name);
+      setConfirmDeleteName(null);
+      if (form?.editingOriginalName?.toLowerCase() === name.toLowerCase()) {
+        setForm(null);
+      }
+      await onUpdated();
+      onToast(`Đã xóa global skill "${name}".`, "info");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to delete global skill", "error");
     } finally {
       setBusyName(null);
     }
@@ -87,30 +174,115 @@ export function SkillsSettingsTab({
               Tự động quét <code className="font-mono text-zinc-300">.agents/skills/*/SKILL.md</code>{" "}
               (và <code className="font-mono text-zinc-300">.agents/skills/*.md</code>,{" "}
               <code className="font-mono text-zinc-300">.agents/*/SKILL.md</code>) của project này. Skills luôn chạy{" "}
-              <strong className="text-zinc-200 font-medium">On-demand</strong> — tên + đường dẫn được liệt kê gọn trong system prompt để agent tự đọc khi cần, hoặc gọi trực tiếp qua{" "}
-              <code className="font-mono text-amber-200/90">/tên-skill</code>. Project skill ghi đè Global skill nếu trùng tên.
+              <strong className="text-zinc-200 font-medium">On-demand</strong> — liệt kê tên + mô tả ngắn trong system prompt để agent tự đọc khi cần, hoặc gọi bằng{" "}
+              <code className="font-mono text-amber-200/90">/tên-skill</code>. Bật/tắt được lưu riêng cho từng project.
             </p>
           ) : (
             <p className="text-[11px] text-zinc-400 leading-relaxed">
-              Tự động quét chuẩn <code className="font-mono text-zinc-300">~/.agents/skills/*/SKILL.md</code>{" "}
-              (dùng chung cho mọi cuộc hội thoại và project). Skills luôn chạy{" "}
-              <strong className="text-zinc-200 font-medium">On-demand</strong> — tên skill được liệt kê gọn trong system prompt để agent tự nạp khi cần hoặc gọi trực tiếp bằng{" "}
+              Quản lý skill trong <code className="font-mono text-zinc-300">~/.agents/skills/*/SKILL.md</code>{" "}
+              (dùng chung cho mọi cuộc hội thoại). Skills luôn chạy{" "}
+              <strong className="text-zinc-200 font-medium">On-demand</strong> — liệt kê tên + mô tả ngắn trong system prompt hoặc gọi trực tiếp bằng{" "}
               <code className="font-mono text-amber-200/90">/tên-skill</code>.
             </p>
           )}
         </div>
-        <button
-          type="button"
-          disabled={loading}
-          onClick={() => void onRefresh()}
-          className={`px-2.5 py-1.5 rounded-lg border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100 hover:bg-agy-elevated flex items-center gap-1.5 shrink-0 transition-colors disabled:opacity-40 ${
-            embedded ? "bg-agy-canvas/80" : "bg-agy-surface"
-          }`}
-        >
-          <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
-          <span>Rescan</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void onRefresh()}
+            className={`px-2.5 py-1.5 rounded-lg border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100 hover:bg-agy-elevated flex items-center gap-1.5 shrink-0 transition-colors disabled:opacity-40 ${
+              embedded ? "bg-agy-canvas/80" : "bg-agy-surface"
+            }`}
+          >
+            <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
+            <span>Rescan</span>
+          </button>
+          {canCrud && !form && (
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmDeleteName(null);
+                setForm(createEmptySkillForm());
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add Skill</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {canCrud && form && (
+        <div className="p-4 rounded-xl bg-agy-sidebar border border-amber-200/25 space-y-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-zinc-100">
+              {form.editingOriginalName
+                ? `Chỉnh sửa skill: ${form.editingOriginalName}`
+                : "Thêm Global Skill mới"}
+            </span>
+            <button
+              type="button"
+              onClick={() => setForm(null)}
+              className="p-1 rounded-md text-zinc-500 hover:text-zinc-200"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-zinc-300">Skill Name (slug)</label>
+              <input
+                value={form.name}
+                onChange={(e) => setForm({ ...form, name: e.target.value })}
+                placeholder="gl-review / deploy-check"
+                className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-zinc-300">Short Description</label>
+              <input
+                value={form.description}
+                onChange={(e) => setForm({ ...form, description: e.target.value })}
+                placeholder="Mô tả ngắn gọn khi nào cần dùng skill..."
+                className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-200/45"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-[11px] font-medium text-zinc-300">SKILL.md Content (Markdown)</label>
+            <textarea
+              rows={7}
+              value={form.content}
+              onChange={(e) => setForm({ ...form, content: e.target.value })}
+              placeholder={"# Instructions\n- Step 1...\n- Step 2..."}
+              className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-lg px-3 py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-200/45 leading-relaxed"
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setForm(null)}
+              className="px-3 py-1.5 rounded-lg border border-white/[0.09] bg-agy-surface text-[11px] text-zinc-300 hover:text-zinc-100"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={savingForm}
+              onClick={() => void handleSaveForm()}
+              className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[11px] font-semibold flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Save className="w-3 h-3" />
+              <span>{savingForm ? "Saving..." : "Save Skill"}</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {skillsDir && (
         <div className="p-2.5 rounded-xl bg-agy-sidebar/70 border border-white/[0.06] text-[11px] font-mono text-zinc-400">
@@ -137,20 +309,27 @@ export function SkillsSettingsTab({
         <div className="p-5 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
           <Sparkles className="w-5 h-5 text-zinc-500 mx-auto" />
           <p className="text-xs text-zinc-300 font-medium">
-            {isProject ? "Chưa tìm thấy project skill nào" : "Chưa tìm thấy global skill nào"}
+            {isProject ? "Chưa tìm thấy project skill nào" : "Chưa có global skill nào"}
           </p>
           <p className="text-[11px] text-zinc-500">
-            Tạo thư mục kèm file <code className="font-mono">SKILL.md</code> trong{" "}
-            <code className="font-mono">
-              {isProject ? "<project>/.agents/skills/" : "~/.agents/skills/"}
-            </code>{" "}
-            rồi bấm Rescan.
+            {isProject ? (
+              <>
+                Tạo thư mục kèm file <code className="font-mono">SKILL.md</code> trong{" "}
+                <code className="font-mono">&lt;project&gt;/.agents/skills/</code> rồi bấm Rescan.
+              </>
+            ) : (
+              <>
+                Bấm <strong className="text-zinc-300">Add Skill</strong> để tạo trực tiếp hoặc thêm vào{" "}
+                <code className="font-mono">~/.agents/skills/</code>.
+              </>
+            )}
           </p>
         </div>
       ) : (
         <div className="space-y-2">
           {skills.map((skill) => {
-            const busy = busyName === skill.name;
+            const busy = busyName === skill.name || loadingEditName === skill.name;
+            const confirmingDelete = confirmDeleteName === skill.name;
             return (
               <div
                 key={skill.name}
@@ -183,6 +362,54 @@ export function SkillsSettingsTab({
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
+                    {canCrud && !confirmingDelete && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleOpenEdit(skill.name)}
+                          className="p-1.5 rounded-lg border border-white/[0.08] bg-agy-canvas/80 text-zinc-400 hover:text-zinc-100 transition-colors disabled:opacity-40"
+                          title="Chỉnh sửa skill"
+                        >
+                          {loadingEditName === skill.name ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Pencil className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setConfirmDeleteName(skill.name)}
+                          className="p-1.5 rounded-lg border border-white/[0.08] bg-agy-canvas/80 text-zinc-400 hover:text-rose-300 transition-colors disabled:opacity-40"
+                          title="Xóa skill"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+
+                    {canCrud && confirmingDelete && (
+                      <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-agy-sidebar border border-rose-400/30 text-[10.5px]">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleDelete(skill.name)}
+                          className="px-2 py-1 rounded-md bg-rose-500/20 text-rose-200 hover:bg-rose-500/30 font-medium transition-colors"
+                        >
+                          Xóa
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setConfirmDeleteName(null)}
+                          className="px-2 py-1 rounded-md text-zinc-400 hover:text-zinc-200 transition-colors"
+                        >
+                          Hủy
+                        </button>
+                      </div>
+                    )}
+
                     {/* Enable switch */}
                     <button
                       type="button"
@@ -213,6 +440,7 @@ export function SkillsSettingsTab({
 
 interface RulesSettingsTabProps {
   scope: "global" | "project";
+  projectId?: string;
   rules: DiscoveredRule[];
   rulesDir?: string;
   rulesError?: string;
@@ -223,8 +451,27 @@ interface RulesSettingsTabProps {
   onToast: NotifyFn;
 }
 
+interface RuleFormState {
+  editingOriginalName: string | null;
+  name: string;
+  description: string;
+  loadMode: ExtensionLoadMode;
+  content: string;
+}
+
+function createEmptyRuleForm(): RuleFormState {
+  return {
+    editingOriginalName: null,
+    name: "",
+    description: "",
+    loadMode: "on-demand",
+    content: "",
+  };
+}
+
 export function RulesSettingsTab({
   scope,
+  projectId,
   rules,
   rulesDir,
   rulesError,
@@ -235,7 +482,12 @@ export function RulesSettingsTab({
   onToast,
 }: RulesSettingsTabProps) {
   const [busyName, setBusyName] = useState<string | null>(null);
+  const [form, setForm] = useState<RuleFormState | null>(null);
+  const [savingForm, setSavingForm] = useState(false);
+  const [loadingEditName, setLoadingEditName] = useState<string | null>(null);
+  const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
   const isProject = scope === "project";
+  const canCrud = !isProject;
 
   const patchRule = async (
     rule: DiscoveredRule,
@@ -243,10 +495,81 @@ export function RulesSettingsTab({
   ) => {
     setBusyName(rule.name);
     try {
-      await api.updateRulePref(rule.name, patch);
+      await api.updateRulePref(rule.name, {
+        ...patch,
+        scope,
+        ...(isProject && projectId ? { projectId } : {}),
+      });
       await onUpdated();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to update rule", "error");
+    } finally {
+      setBusyName(null);
+    }
+  };
+
+  const handleOpenEdit = async (ruleName: string) => {
+    setLoadingEditName(ruleName);
+    setConfirmDeleteName(null);
+    try {
+      const { rule } = await api.getGlobalRule(ruleName);
+      setForm({
+        editingOriginalName: rule.name,
+        name: rule.name,
+        description: rule.description,
+        loadMode: rule.loadMode,
+        content: rule.content,
+      });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không đọc được nội dung rule", "error");
+    } finally {
+      setLoadingEditName(null);
+    }
+  };
+
+  const handleSaveForm = async () => {
+    if (!form) return;
+    const trimmedName = form.name.trim();
+    if (!trimmedName) {
+      onToast("Nhập tên rule trước đã.", "warning");
+      return;
+    }
+    setSavingForm(true);
+    try {
+      const res = await api.saveGlobalRule({
+        name: trimmedName,
+        originalName: form.editingOriginalName ?? undefined,
+        description: form.description.trim(),
+        content: form.content,
+        loadMode: form.loadMode,
+      });
+      setForm(null);
+      await onUpdated();
+      onToast(
+        form.editingOriginalName
+          ? `Đã cập nhật global rule "${res.name}".`
+          : `Đã tạo global rule "${res.name}".`,
+        "success",
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to save global rule", "error");
+    } finally {
+      setSavingForm(false);
+    }
+  };
+
+  const handleDelete = async (name: string) => {
+    setBusyName(name);
+    try {
+      await api.deleteGlobalRule(name);
+      setConfirmDeleteName(null);
+      if (form?.editingOriginalName?.toLowerCase() === name.toLowerCase()) {
+        setForm(null);
+      }
+      await onUpdated();
+      onToast(`Đã xóa global rule "${name}".`, "info");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to delete global rule", "error");
     } finally {
       setBusyName(null);
     }
@@ -269,31 +592,145 @@ export function RulesSettingsTab({
           {isProject ? (
             <p className="text-[11px] text-zinc-400 leading-relaxed">
               Tự động quét <code className="font-mono text-zinc-300">.agents/rules/*.md</code>{" "}
-              (và <code className="font-mono text-zinc-300">.agents/rules/*/RULE.md</code>) của project này. Project rule ghi đè Global rule nếu trùng tên. Chỉ rule đặt{" "}
-              <strong className="text-zinc-200 font-medium">Always</strong> mới chèn toàn bộ nội dung vào mọi turn; rule{" "}
-              <strong className="text-zinc-200 font-medium">On-demand</strong> chỉ liệt kê tên để agent tự đọc khi cần.
+              (và <code className="font-mono text-zinc-300">.agents/rules/*/RULE.md</code>) của project này.{" "}
+              <strong className="text-zinc-200 font-medium">On-demand</strong> liệt kê tên + mô tả ngắn để agent tự đọc khi liên quan;{" "}
+              <strong className="text-zinc-200 font-medium">Always</strong> chèn thẳng nội dung đầy đủ vào mọi turn. Bật/tắt & chế độ được lưu riêng cho từng project.
             </p>
           ) : (
             <p className="text-[11px] text-zinc-400 leading-relaxed">
-              Tự động quét <code className="font-mono text-zinc-300">~/.agents/rules/*.md</code>{" "}
-              (và <code className="font-mono text-zinc-300">~/.agents/rules/*/RULE.md</code>). Chỉ rule đặt{" "}
-              <strong className="text-zinc-200 font-medium">Always</strong> (bắt buộc) mới chèn chi tiết vào prompt; rule{" "}
-              <strong className="text-zinc-200 font-medium">On-demand</strong> chỉ liệt kê tên để tiết kiệm context.
+              Quản lý rule trong <code className="font-mono text-zinc-300">~/.agents/rules/*.md</code>{" "}
+              (và <code className="font-mono text-zinc-300">~/.agents/rules/*/RULE.md</code>).{" "}
+              <strong className="text-zinc-200 font-medium">On-demand</strong> liệt kê tên + mô tả ngắn để tiết kiệm context;{" "}
+              <strong className="text-zinc-200 font-medium">Always</strong> chèn thẳng nội dung đầy đủ vào mọi turn.
             </p>
           )}
         </div>
-        <button
-          type="button"
-          disabled={loading}
-          onClick={() => void onRefresh()}
-          className={`px-2.5 py-1.5 rounded-lg border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100 hover:bg-agy-elevated flex items-center gap-1.5 shrink-0 transition-colors disabled:opacity-40 ${
-            embedded ? "bg-agy-canvas/80" : "bg-agy-surface"
-          }`}
-        >
-          <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
-          <span>Rescan</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void onRefresh()}
+            className={`px-2.5 py-1.5 rounded-lg border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100 hover:bg-agy-elevated flex items-center gap-1.5 shrink-0 transition-colors disabled:opacity-40 ${
+              embedded ? "bg-agy-canvas/80" : "bg-agy-surface"
+            }`}
+          >
+            <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
+            <span>Rescan</span>
+          </button>
+          {canCrud && !form && (
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmDeleteName(null);
+                setForm(createEmptyRuleForm());
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add Rule</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {canCrud && form && (
+        <div className="p-4 rounded-xl bg-agy-sidebar border border-amber-200/25 space-y-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-zinc-100">
+              {form.editingOriginalName
+                ? `Chỉnh sửa rule: ${form.editingOriginalName}`
+                : "Thêm Global Rule mới"}
+            </span>
+            <button
+              type="button"
+              onClick={() => setForm(null)}
+              className="p-1 rounded-md text-zinc-500 hover:text-zinc-200"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-zinc-300">Rule Name (slug)</label>
+              <input
+                value={form.name}
+                onChange={(e) => setForm({ ...form, name: e.target.value })}
+                placeholder="strict-code-review"
+                className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-zinc-300">Mode</label>
+              <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-agy-surface border border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, loadMode: "on-demand" })}
+                  className={`py-1 rounded-md text-[11px] font-medium transition-colors ${
+                    form.loadMode === "on-demand"
+                      ? "bg-agy-elevated text-zinc-100"
+                      : "text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  On-demand
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, loadMode: "always" })}
+                  className={`py-1 rounded-md text-[11px] font-medium transition-colors ${
+                    form.loadMode === "always"
+                      ? "bg-agy-elevated text-amber-200"
+                      : "text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  Always
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-[11px] font-medium text-zinc-300">Short Description</label>
+              <input
+                value={form.description}
+                onChange={(e) => setForm({ ...form, description: e.target.value })}
+                placeholder="Mô tả ngắn khi nào áp dụng..."
+                className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-200/45"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-[11px] font-medium text-zinc-300">Rule Content (Markdown)</label>
+            <textarea
+              rows={7}
+              value={form.content}
+              onChange={(e) => setForm({ ...form, content: e.target.value })}
+              placeholder={"# Rules\n- Mandatory constraint 1...\n- Mandatory constraint 2..."}
+              className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-lg px-3 py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-200/45 leading-relaxed"
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setForm(null)}
+              className="px-3 py-1.5 rounded-lg border border-white/[0.09] bg-agy-surface text-[11px] text-zinc-300 hover:text-zinc-100"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={savingForm}
+              onClick={() => void handleSaveForm()}
+              className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[11px] font-semibold flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Save className="w-3 h-3" />
+              <span>{savingForm ? "Saving..." : "Save Rule"}</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {rulesDir && (
         <div className="p-2.5 rounded-xl bg-agy-sidebar/70 border border-white/[0.06] text-[11px] font-mono text-zinc-400">
@@ -320,20 +757,27 @@ export function RulesSettingsTab({
         <div className="p-5 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
           <ListChecks className="w-5 h-5 text-zinc-500 mx-auto" />
           <p className="text-xs text-zinc-300 font-medium">
-            {isProject ? "Chưa tìm thấy project rule nào" : "Chưa tìm thấy global rule nào"}
+            {isProject ? "Chưa tìm thấy project rule nào" : "Chưa có global rule nào"}
           </p>
           <p className="text-[11px] text-zinc-500">
-            Tạo file <code className="font-mono">.md</code> trong{" "}
-            <code className="font-mono">
-              {isProject ? "<project>/.agents/rules/" : "~/.agents/rules/"}
-            </code>{" "}
-            rồi bấm Rescan.
+            {isProject ? (
+              <>
+                Tạo file <code className="font-mono">.md</code> trong{" "}
+                <code className="font-mono">&lt;project&gt;/.agents/rules/</code> rồi bấm Rescan.
+              </>
+            ) : (
+              <>
+                Bấm <strong className="text-zinc-300">Add Rule</strong> để tạo trực tiếp hoặc thêm vào{" "}
+                <code className="font-mono">~/.agents/rules/</code>.
+              </>
+            )}
           </p>
         </div>
       ) : (
         <div className="space-y-2">
           {rules.map((rule) => {
-            const busy = busyName === rule.name;
+            const busy = busyName === rule.name || loadingEditName === rule.name;
+            const confirmingDelete = confirmDeleteName === rule.name;
             return (
               <div
                 key={rule.name}
@@ -351,11 +795,6 @@ export function RulesSettingsTab({
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-semibold text-zinc-100">{rule.name}</span>
-                      {rule.trigger && (
-                        <span className="text-[10.5px] font-mono px-1.5 py-px rounded bg-white/[0.05] border border-white/[0.08] text-zinc-400">
-                          trigger: {rule.trigger}
-                        </span>
-                      )}
                     </div>
                     {rule.description && (
                       <p className="text-[11.5px] text-zinc-400 leading-relaxed line-clamp-2">
@@ -368,13 +807,61 @@ export function RulesSettingsTab({
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
+                    {canCrud && !confirmingDelete && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleOpenEdit(rule.name)}
+                          className="p-1.5 rounded-lg border border-white/[0.08] bg-agy-canvas/80 text-zinc-400 hover:text-zinc-100 transition-colors disabled:opacity-40"
+                          title="Chỉnh sửa rule"
+                        >
+                          {loadingEditName === rule.name ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Pencil className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setConfirmDeleteName(rule.name)}
+                          className="p-1.5 rounded-lg border border-white/[0.08] bg-agy-canvas/80 text-zinc-400 hover:text-rose-300 transition-colors disabled:opacity-40"
+                          title="Xóa rule"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+
+                    {canCrud && confirmingDelete && (
+                      <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-agy-sidebar border border-rose-400/30 text-[10.5px]">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleDelete(rule.name)}
+                          className="px-2 py-1 rounded-md bg-rose-500/20 text-rose-200 hover:bg-rose-500/30 font-medium transition-colors"
+                        >
+                          Xóa
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setConfirmDeleteName(null)}
+                          className="px-2 py-1 rounded-md text-zinc-400 hover:text-zinc-200 transition-colors"
+                        >
+                          Hủy
+                        </button>
+                      </div>
+                    )}
+
                     {/* Load mode pill */}
                     <div className="inline-flex items-center p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.07] text-[10.5px]">
                       <button
                         type="button"
                         disabled={busy || !rule.enabled}
                         onClick={() => void patchRule(rule, { loadMode: "on-demand" })}
-                        title="Chỉ liệt kê tên trong system prompt; agent tự đọc khi liên quan"
+                        title="Liệt kê tên + mô tả ngắn trong system prompt; agent tự đọc khi liên quan"
                         className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
                           rule.loadMode === "on-demand"
                             ? "bg-agy-elevated text-zinc-100 font-medium"

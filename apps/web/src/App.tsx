@@ -15,7 +15,7 @@ import { ChatCanvas } from "./components/ChatCanvas";
 import type { OpenFileOptions } from "./components/chat/formatters";
 import type { LogInspectorTarget } from "./components/LogInspectorModal";
 import { ResizeHandle } from "./components/ResizeHandle";
-import type { SettingsTab } from "./components/SettingsModal";
+import type { SettingsDomainSubTab, SettingsTab } from "./components/SettingsModal";
 import { StudioSidebar } from "./components/StudioSidebar";
 import {
   ToastViewport,
@@ -431,6 +431,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [nodesOpen, setNodesOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("global");
+  const [settingsInitialSubTab, setSettingsInitialSubTab] =
+    useState<SettingsDomainSubTab>("general");
   const [settingsInitialProjectId, setSettingsInitialProjectId] = useState<string | null>(null);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
@@ -905,16 +907,19 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         onAbortSession={(id) => studio.abortSession(id)}
         onOpenProjectSettings={(projectId) => {
           setSettingsInitialTab("projects");
+          setSettingsInitialSubTab("general");
           setSettingsInitialProjectId(projectId);
           setSettingsOpen(true);
         }}
         onOpenSettings={() => {
           setSettingsInitialTab("global");
+          setSettingsInitialSubTab("general");
           setSettingsInitialProjectId(null);
           setSettingsOpen(true);
         }}
         onOpenLogs={() => {
           setSettingsInitialTab("observability");
+          setSettingsInitialSubTab("general");
           setSettingsInitialProjectId(null);
           setSettingsOpen(true);
         }}
@@ -1017,12 +1022,14 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         onOpenAddProject={() => setAddProjectOpen(true)}
         onOpenSettings={() => {
           setSettingsInitialTab("models");
+          setSettingsInitialSubTab("general");
           setSettingsInitialProjectId(null);
           setSettingsOpen(true);
         }}
         onOpenExtensionsSettings={() => {
           const projId = activeSession?.projectId ?? null;
-          setSettingsInitialTab(projId ? "projects" : "skills");
+          setSettingsInitialTab(projId ? "projects" : "global");
+          setSettingsInitialSubTab("skills");
           setSettingsInitialProjectId(projId);
           setSettingsOpen(true);
         }}
@@ -1051,6 +1058,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         onRevertTurn={studio.revertTurn}
         onOpenSessionLogs={() => {
           setSettingsInitialTab("observability");
+          setSettingsInitialSubTab("general");
           setSettingsInitialProjectId(null);
           setSettingsOpen(true);
         }}
@@ -1205,6 +1213,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           <SettingsModal
             open={settingsOpen}
             initialTab={settingsInitialTab}
+            initialSubTab={settingsInitialSubTab}
             initialProjectId={settingsInitialProjectId}
             projects={studio.projects}
             activeProjectId={activeSession?.projectId ?? null}

@@ -5,6 +5,8 @@ import {
   UpdateRulePrefBodySchema,
   UpdateSettingsSchema,
   UpdateSkillPrefBodySchema,
+  UpsertGlobalRuleBodySchema,
+  UpsertGlobalSkillBodySchema,
   UpsertMcpServerBodySchema,
   type McpServerConfig,
   type RulePreference,
@@ -12,13 +14,25 @@ import {
 import type { Hono } from "hono";
 import { loadStoredConfig, saveStoredConfig } from "../config.js";
 import {
+  buildScopedPrefKey,
+  deleteGlobalRule,
+  deleteGlobalSkill,
+  deleteScopedPref,
   discoverExtensions,
+  ExtensionCrudError,
+  findScopedPrefByKey,
   getGlobalRulesDir,
   getGlobalSkillsDir,
   listSlashCommands,
   mergeMcpEnvEntries,
+  readGlobalRuleDetail,
+  readGlobalSkillDetail,
+  renameScopedPref,
   testMcpServer,
   toPublicMcpServer,
+  upsertGlobalRule,
+  upsertGlobalSkill,
+  upsertScopedPref,
   type SkillProjectTarget,
 } from "../extensions/manager.js";
 import type { ServerDeps } from "./deps.js";
@@ -178,10 +192,11 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
         nodeId: proj.nodeId,
         projectPath: proj.path,
         nodeName: node?.name ?? proj.nodeId,
+        projectId: proj.id,
       };
     }
     if (proj.path && fs.existsSync(proj.path)) {
-      return { kind: "local", workDir: proj.path };
+      return { kind: "local", workDir: proj.path, projectId: proj.id };
     }
     return undefined;
   }
@@ -234,15 +249,24 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
 
+    const scope = parsed.data.scope ?? (parsed.data.projectId ? "project" : "global");
+    if (scope === "project" && !parsed.data.projectId) {
+      return c.json({ error: "projectId is required when scope is 'project'" }, 400);
+    }
+
     const stored = loadStoredConfig();
-    const nextPrefs = { ...(stored.skillPrefs ?? {}) };
-    const prev = nextPrefs[skillName] ?? { enabled: true, loadMode: "on-demand" as const };
-    nextPrefs[skillName] = {
-      enabled: parsed.data.enabled ?? prev.enabled,
-      loadMode: "on-demand",
+    const prefKey = buildScopedPrefKey(scope, skillName, parsed.data.projectId);
+    const prev = findScopedPrefByKey(stored.skillPrefs, prefKey, skillName) ?? {
+      enabled: true,
+      loadMode: "on-demand" as const,
     };
+    const nextPref = {
+      enabled: parsed.data.enabled ?? prev.enabled,
+      loadMode: "on-demand" as const,
+    };
+    const nextPrefs = upsertScopedPref(stored.skillPrefs, prefKey, nextPref);
     saveStoredConfig({ skillPrefs: nextPrefs });
-    return c.json({ ok: true, name: skillName, preference: nextPrefs[skillName] });
+    return c.json({ ok: true, name: skillName, key: prefKey, preference: nextPref });
   });
 
   app.put("/api/extensions/rules/:name", async (c) => {
@@ -254,9 +278,14 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
 
+    const scope = parsed.data.scope ?? (parsed.data.projectId ? "project" : "global");
+    if (scope === "project" && !parsed.data.projectId) {
+      return c.json({ error: "projectId is required when scope is 'project'" }, 400);
+    }
+
     const stored = loadStoredConfig();
-    const nextPrefs = { ...(stored.rulePrefs ?? {}) };
-    const prev = nextPrefs[ruleName];
+    const prefKey = buildScopedPrefKey(scope, ruleName, parsed.data.projectId);
+    const prev = findScopedPrefByKey(stored.rulePrefs, prefKey, ruleName);
     const nextPref: RulePreference = {
       enabled: parsed.data.enabled ?? prev?.enabled ?? true,
     };
@@ -264,9 +293,129 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
     if (nextLoadMode) {
       nextPref.loadMode = nextLoadMode;
     }
-    nextPrefs[ruleName] = nextPref;
+    const nextPrefs = upsertScopedPref(stored.rulePrefs, prefKey, nextPref);
     saveStoredConfig({ rulePrefs: nextPrefs });
-    return c.json({ ok: true, name: ruleName, preference: nextPref });
+    return c.json({ ok: true, name: ruleName, key: prefKey, preference: nextPref });
+  });
+
+  // ---- Global Skills & Rules CRUD (~/.agents/skills, ~/.agents/rules) ----
+
+  app.get("/api/extensions/global/skills/:name", (c) => {
+    const skillName = decodeURIComponent(c.req.param("name")).trim();
+    if (!skillName) return c.json({ error: "Missing skill name" }, 400);
+    try {
+      const detail = readGlobalSkillDetail(skillName, loadStoredConfig());
+      if (!detail) return c.json({ error: `Global skill not found: ${skillName}` }, 404);
+      return c.json({ skill: detail });
+    } catch (err) {
+      if (err instanceof ExtensionCrudError) {
+        return c.json({ error: err.message }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/extensions/global/skills", async (c) => {
+    const parsed = UpsertGlobalSkillBodySchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    try {
+      const result = upsertGlobalSkill(parsed.data);
+      const stored = loadStoredConfig();
+      if (result.renamedFrom) {
+        const nextPrefs = renameScopedPref(
+          stored.skillPrefs,
+          "global",
+          result.renamedFrom,
+          result.name,
+        );
+        saveStoredConfig({ skillPrefs: nextPrefs });
+      }
+      return c.json({ ok: true, name: result.name, filePath: result.filePath });
+    } catch (err) {
+      if (err instanceof ExtensionCrudError) {
+        return c.json({ error: err.message }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  app.delete("/api/extensions/global/skills/:name", (c) => {
+    const skillName = decodeURIComponent(c.req.param("name")).trim();
+    if (!skillName) return c.json({ error: "Missing skill name" }, 400);
+    try {
+      const { deletedName } = deleteGlobalSkill(skillName);
+      const stored = loadStoredConfig();
+      const nextPrefs = deleteScopedPref(stored.skillPrefs, "global", deletedName);
+      saveStoredConfig({ skillPrefs: nextPrefs });
+      return c.json({ ok: true, name: deletedName });
+    } catch (err) {
+      if (err instanceof ExtensionCrudError) {
+        return c.json({ error: err.message }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  app.get("/api/extensions/global/rules/:name", (c) => {
+    const ruleName = decodeURIComponent(c.req.param("name")).trim();
+    if (!ruleName) return c.json({ error: "Missing rule name" }, 400);
+    try {
+      const detail = readGlobalRuleDetail(ruleName, loadStoredConfig());
+      if (!detail) return c.json({ error: `Global rule not found: ${ruleName}` }, 404);
+      return c.json({ rule: detail });
+    } catch (err) {
+      if (err instanceof ExtensionCrudError) {
+        return c.json({ error: err.message }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  app.post("/api/extensions/global/rules", async (c) => {
+    const parsed = UpsertGlobalRuleBodySchema.safeParse(await c.req.json());
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    try {
+      const result = upsertGlobalRule(parsed.data);
+      const stored = loadStoredConfig();
+      let nextPrefs = stored.rulePrefs;
+      if (result.renamedFrom) {
+        nextPrefs = renameScopedPref(nextPrefs, "global", result.renamedFrom, result.name);
+      }
+      const prefKey = buildScopedPrefKey("global", result.name);
+      const prev = findScopedPrefByKey(nextPrefs, prefKey, result.name);
+      nextPrefs = upsertScopedPref(nextPrefs, prefKey, {
+        enabled: prev?.enabled ?? true,
+        loadMode: parsed.data.loadMode,
+      });
+      saveStoredConfig({ rulePrefs: nextPrefs });
+      return c.json({ ok: true, name: result.name, filePath: result.filePath });
+    } catch (err) {
+      if (err instanceof ExtensionCrudError) {
+        return c.json({ error: err.message }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  app.delete("/api/extensions/global/rules/:name", (c) => {
+    const ruleName = decodeURIComponent(c.req.param("name")).trim();
+    if (!ruleName) return c.json({ error: "Missing rule name" }, 400);
+    try {
+      const { deletedName } = deleteGlobalRule(ruleName);
+      const stored = loadStoredConfig();
+      const nextPrefs = deleteScopedPref(stored.rulePrefs, "global", deletedName);
+      saveStoredConfig({ rulePrefs: nextPrefs });
+      return c.json({ ok: true, name: deletedName });
+    } catch (err) {
+      if (err instanceof ExtensionCrudError) {
+        return c.json({ error: err.message }, err.status);
+      }
+      throw err;
+    }
   });
 
   app.post("/api/extensions/mcp", async (c) => {

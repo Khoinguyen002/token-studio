@@ -1443,11 +1443,12 @@ export class AgentSessionManager {
               nodeId: session.nodeId,
               projectPath: nodeProjectPath,
               nodeName: resolvedNodeName,
+              projectId: project.id,
             }
           : !session.nodeId && project?.path && fs.existsSync(project.path)
-            ? { kind: "local", workDir: project.path }
+            ? { kind: "local", workDir: project.path, projectId: project.id }
             : !session.nodeId && workDir && fs.existsSync(workDir)
-              ? { kind: "local", workDir }
+              ? { kind: "local", workDir, projectId: project?.id }
               : undefined;
 
       const resolvedExt = await resolveTurnExtensions({

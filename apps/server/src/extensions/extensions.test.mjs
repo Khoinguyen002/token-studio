@@ -4,17 +4,29 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  buildScopedPrefKey,
   clearProjectExtensionsCache,
   clearProjectSkillsCache,
   collectRuleCandidatesFromTree,
   collectSkillCandidatesFromTree,
+  deleteGlobalRule,
+  deleteGlobalSkill,
+  deleteScopedPref,
   discoverExtensions,
   discoverSkills,
+  ExtensionCrudError,
+  findScopedPrefByKey,
   listSlashCommands,
   normalizeSkillSlug,
   parseRuleFrontmatter,
   parseSkillFrontmatter,
+  readGlobalRuleDetail,
+  readGlobalSkillDetail,
+  renameScopedPref,
   resolveTurnExtensions,
+  upsertGlobalRule,
+  upsertGlobalSkill,
+  upsertScopedPref,
 } from "../../dist/extensions/manager.js";
 import { NodeOfflineError } from "../../dist/nodes/paths.js";
 
@@ -424,7 +436,7 @@ test("resolveTurnExtensions injects compact workspace index on plain prompts, fu
       },
     });
 
-    // 1) Plain prompt discovers enabled skills and emits compact name+path index in systemPromptAddition
+    // 1) Plain prompt discovers enabled skills and emits compact name+path+short-desc index in systemPromptAddition
     const plainRes = await resolveTurnExtensions({
       prompt: "Explain src/index.ts please",
       projectTarget: { kind: "remote", nodeId: "n1", projectPath: "proj" },
@@ -432,10 +444,10 @@ test("resolveTurnExtensions injects compact workspace index on plain prompts, fu
       sfClient,
     });
     assert.match(plainRes.systemPromptAddition, /\[WORKSPACE SKILLS & RULES\]/);
-    assert.match(plainRes.systemPromptAddition, /- my-skill \(\.agents\/skills\/my-skill\/SKILL\.md\)/);
-    assert.match(plainRes.systemPromptAddition, /- nice-skill \(\.agents\/skills\/custom-dir\/SKILL\.md\)/);
-    assert.match(plainRes.systemPromptAddition, /- always-rule \(global; user can invoke \/always-rule\)/);
-    assert.doesNotMatch(plainRes.systemPromptAddition, /SECRET_SKILL_DESC|SECRET_ALIAS_DESC|SECRET_GLOBAL_DESC/);
+    assert.match(plainRes.systemPromptAddition, /- my-skill \(\.agents\/skills\/my-skill\/SKILL\.md\) — SECRET_SKILL_DESC/);
+    assert.match(plainRes.systemPromptAddition, /- nice-skill \(\.agents\/skills\/custom-dir\/SKILL\.md\) — SECRET_ALIAS_DESC/);
+    assert.match(plainRes.systemPromptAddition, /- always-rule \(global; invoke \/always-rule\) — SECRET_GLOBAL_DESC/);
+    assert.doesNotMatch(plainRes.systemPromptAddition, /Run scripts\/check\.sh|Alias instructions|Always follow this skill/);
     assert.doesNotMatch(plainRes.systemPromptAddition, /\[MANDATORY RULES\]|\[ALWAYS-ACTIVE SKILLS\]/);
     assert.equal(plainRes.turnPromptPrefix, "");
     assert.deepEqual(plainRes.activatedSkills, []);
@@ -672,11 +684,12 @@ test("discoverExtensions unifies skills and rules in 1 remote tree RPC, handles 
   });
 });
 
-test("resolveTurnExtensions injects workspace index (names+paths only) and mandatory rule full details without duplication", async () => {
+test("resolveTurnExtensions injects workspace index (name + path + short desc) and mandatory rule full details without duplication", async () => {
   await withTempHome(async (tmpHome) => {
+    const longDesc = `  ${"Long summary line\nwith   extra spaces ".repeat(8)}END_TRUNC  `;
     writeSkillFile(
       path.join(tmpHome, ".agents", "skills", "global-skill", "SKILL.md"),
-      "---\nname: global-skill\ndescription: LONG_GLOBAL_SKILL_DESCRIPTION\n---\nSkill details",
+      `---\nname: global-skill\ndescription: ${JSON.stringify(longDesc)}\n---\nFULL_GLOBAL_SKILL_BODY_SHOULD_NOT_BE_IN_INDEX`,
     );
     writeSkillFile(
       path.join(tmpHome, ".agents", "rules", "global-mandatory.md"),
@@ -697,11 +710,11 @@ test("resolveTurnExtensions injects workspace index (names+paths only) and manda
       },
       filesByPath: {
         "proj/.agents/skills/proj-skill/SKILL.md":
-          "---\nname: proj-skill\ndescription: LONG_PROJ_SKILL_DESCRIPTION\n---\nSkill body",
+          "---\nname: proj-skill\ndescription: Concise project skill summary\n---\nFULL_PROJ_SKILL_BODY",
         "proj/.agents/skills/disabled-skill/SKILL.md":
           "---\nname: disabled-skill\ndescription: Disabled\n---\nShould not appear",
         "proj/.agents/rules/on-demand-rule.md":
-          "---\ntrigger: model_decision\ndescription: LONG_ONDEMAND_RULE_DESCRIPTION\n---\nOn-demand rule body.",
+          "---\ntrigger: model_decision\ndescription: Concise on-demand rule summary\n---\nFULL_ONDEMAND_RULE_BODY.",
         "proj/.agents/rules/proj-mandatory.md":
           "---\ntrigger: model_decision\ndescription: Promoted mandatory\n---\nMust verify release audit.",
         "proj/.agents/rules/disabled-rule.md":
@@ -711,14 +724,14 @@ test("resolveTurnExtensions injects workspace index (names+paths only) and manda
 
     const resolved = await resolveTurnExtensions({
       prompt: "Refactor component",
-      projectTarget: { kind: "remote", nodeId: "n1", projectPath: "proj" },
+      projectTarget: { kind: "remote", nodeId: "n1", projectPath: "proj", projectId: "p1" },
       stored: makeBaseConfig({
         skillPrefs: {
-          "disabled-skill": { enabled: false, loadMode: "on-demand" },
+          "project:p1:disabled-skill": { enabled: false, loadMode: "on-demand" },
         },
         rulePrefs: {
-          "proj-mandatory": { enabled: true, loadMode: "always" },
-          "disabled-rule": { enabled: false, loadMode: "always" },
+          "project:p1:proj-mandatory": { enabled: true, loadMode: "always" },
+          "project:p1:disabled-rule": { enabled: false, loadMode: "always" },
         },
       }),
       sfClient,
@@ -730,11 +743,21 @@ test("resolveTurnExtensions injects workspace index (names+paths only) and manda
 
     assert.match(resolved.systemPromptAddition, /\[WORKSPACE SKILLS & RULES\]/);
     assert.match(resolved.systemPromptAddition, /\[MANDATORY RULES\]/);
-    assert.match(resolved.systemPromptAddition, /- proj-skill \(\.agents\/skills\/proj-skill\/SKILL\.md\)/);
-    assert.match(resolved.systemPromptAddition, /- on-demand-rule \(\.agents\/rules\/on-demand-rule\.md\)/);
+    assert.match(
+      resolved.systemPromptAddition,
+      /- proj-skill \(\.agents\/skills\/proj-skill\/SKILL\.md\) — Concise project skill summary/,
+    );
+    assert.match(
+      resolved.systemPromptAddition,
+      /- global-skill \(global; invoke \/global-skill\) — Long summary line with extra spaces.*…/,
+    );
+    assert.match(
+      resolved.systemPromptAddition,
+      /- on-demand-rule \(\.agents\/rules\/on-demand-rule\.md\) — Concise on-demand rule summary/,
+    );
     assert.doesNotMatch(
       resolved.systemPromptAddition,
-      /LONG_GLOBAL_SKILL_DESCRIPTION|LONG_PROJ_SKILL_DESCRIPTION|LONG_ONDEMAND_RULE_DESCRIPTION|disabled-skill|disabled-rule/,
+      /FULL_GLOBAL_SKILL_BODY_SHOULD_NOT_BE_IN_INDEX|FULL_PROJ_SKILL_BODY|FULL_ONDEMAND_RULE_BODY|disabled-skill|disabled-rule|END_TRUNC/,
     );
     // Mandatory rules must not be listed in the on-demand index subsection
     const indexPart = resolved.systemPromptAddition.split("[MANDATORY RULES]")[0] ?? "";
@@ -748,6 +771,218 @@ test("resolveTurnExtensions injects workspace index (names+paths only) and manda
       /<mandatory_rule name="global-mandatory" source="global"[\s\S]*Always check global invariant\./,
     );
     assert.equal(resolved.turnPromptPrefix, "");
+  });
+});
+
+test("scoped preference keys isolate global vs project:<projectId> while keeping legacy fallback", async () => {
+  await withTempHome(async (tmpHome) => {
+    writeSkillFile(
+      path.join(tmpHome, ".agents", "skills", "shared-skill", "SKILL.md"),
+      "---\nname: shared-skill\ndescription: Global skill\n---\nGlobal skill body",
+    );
+    writeSkillFile(
+      path.join(tmpHome, ".agents", "rules", "shared-rule.md"),
+      "---\ndescription: Global rule\n---\nGlobal rule body",
+    );
+
+    const sfClient = createMockSfClient({
+      treeByPath: {
+        "proj-a/.agents": {
+          entries: [
+            { path: "skills/shared-skill/SKILL.md", name: "SKILL.md", type: "file" },
+            { path: "rules/shared-rule.md", name: "shared-rule.md", type: "file" },
+          ],
+        },
+        "proj-b/.agents": {
+          entries: [
+            { path: "skills/shared-skill/SKILL.md", name: "SKILL.md", type: "file" },
+            { path: "rules/shared-rule.md", name: "shared-rule.md", type: "file" },
+          ],
+        },
+      },
+      filesByPath: {
+        "proj-a/.agents/skills/shared-skill/SKILL.md":
+          "---\nname: shared-skill\ndescription: Proj A skill\n---\nBody A",
+        "proj-a/.agents/rules/shared-rule.md":
+          "---\ndescription: Proj A rule\n---\nRule A",
+        "proj-b/.agents/skills/shared-skill/SKILL.md":
+          "---\nname: shared-skill\ndescription: Proj B skill\n---\nBody B",
+        "proj-b/.agents/rules/shared-rule.md":
+          "---\ndescription: Proj B rule\n---\nRule B",
+      },
+    });
+
+    const stored = makeBaseConfig({
+      skillPrefs: {
+        // Legacy unscoped fallback -> disabled by default unless scoped override exists
+        "shared-skill": { enabled: false, loadMode: "on-demand" },
+        "project:proj-a:shared-skill": { enabled: false, loadMode: "on-demand" },
+        "project:proj-b:shared-skill": { enabled: true, loadMode: "on-demand" },
+      },
+      rulePrefs: {
+        "global:shared-rule": { enabled: true, loadMode: "on-demand" },
+        "project:proj-a:shared-rule": { enabled: false, loadMode: "on-demand" },
+        "project:proj-b:shared-rule": { enabled: true, loadMode: "always" },
+      },
+    });
+
+    const globalExt = await discoverExtensions(undefined, stored, { sfClient });
+    assert.equal(globalExt.skills.find((s) => s.name === "shared-skill")?.enabled, false);
+    assert.equal(globalExt.rules.find((r) => r.name === "shared-rule")?.enabled, true);
+    assert.equal(globalExt.rules.find((r) => r.name === "shared-rule")?.loadMode, "on-demand");
+
+    const projA = await discoverExtensions(
+      { kind: "remote", nodeId: "n1", projectPath: "proj-a", projectId: "proj-a" },
+      stored,
+      { sfClient },
+    );
+    assert.equal(projA.skills.find((s) => s.name === "shared-skill")?.enabled, false);
+    assert.equal(projA.rules.find((r) => r.name === "shared-rule")?.enabled, false);
+
+    const projB = await discoverExtensions(
+      { kind: "remote", nodeId: "n1", projectPath: "proj-b", projectId: "proj-b" },
+      stored,
+      { sfClient },
+    );
+    assert.equal(projB.skills.find((s) => s.name === "shared-skill")?.enabled, true);
+    assert.equal(projB.rules.find((r) => r.name === "shared-rule")?.enabled, true);
+    assert.equal(projB.rules.find((r) => r.name === "shared-rule")?.loadMode, "always");
+
+    // Unit-check scoped pref mutation helpers
+    const k1 = buildScopedPrefKey("project", "my-skill", "p-123");
+    assert.equal(k1, "project:p-123:my-skill");
+    let map = upsertScopedPref(undefined, "project:p-123:My-Skill", { enabled: false });
+    map = upsertScopedPref(map, k1, { enabled: true });
+    assert.deepEqual(Object.keys(map), ["project:p-123:my-skill"]);
+    assert.deepEqual(findScopedPrefByKey(map, k1), { enabled: true });
+    map = renameScopedPref(map, "project", "my-skill", "renamed-skill", "p-123");
+    assert.deepEqual(Object.keys(map), ["project:p-123:renamed-skill"]);
+    map = deleteScopedPref(map, "project", "renamed-skill", "p-123");
+    assert.deepEqual(map, {});
+  });
+});
+
+test("global Skills & Rules CRUD supports create, read, edit, rename, delete, conflict checks, and symlink containment", async () => {
+  await withTempHome(async (tmpHome) => {
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-ext-outside-"));
+    try {
+      // 1) Skill CRUD + sibling file preservation + quoted description round-trip
+      const createdSkill = upsertGlobalSkill({
+        name: "my-global-skill",
+        description: 'Review "strict" APIs',
+        content: "# Steps\n1. Inspect diff",
+      });
+      assert.equal(createdSkill.name, "my-global-skill");
+      assert.ok(fs.existsSync(path.join(tmpHome, ".agents", "skills", "my-global-skill", "SKILL.md")));
+
+      // Conflict on duplicate create
+      assert.throws(
+        () =>
+          upsertGlobalSkill({
+            name: "my-global-skill",
+            description: "Dup",
+            content: "Dup",
+          }),
+        (err) => err instanceof ExtensionCrudError && err.status === 409,
+      );
+
+      // Add sibling script then rename skill -> sibling script must be preserved
+      fs.mkdirSync(path.join(tmpHome, ".agents", "skills", "my-global-skill", "scripts"), {
+        recursive: true,
+      });
+      fs.writeFileSync(
+        path.join(tmpHome, ".agents", "skills", "my-global-skill", "scripts", "check.sh"),
+        "#!/bin/sh\necho ok\n",
+      );
+
+      const renamedSkill = upsertGlobalSkill({
+        originalName: "my-global-skill",
+        name: "renamed-skill",
+        description: 'Updated "strict" desc',
+        content: "# Updated\nRun scripts/check.sh",
+      });
+      assert.equal(renamedSkill.renamedFrom, "my-global-skill");
+      assert.ok(
+        fs.existsSync(path.join(tmpHome, ".agents", "skills", "renamed-skill", "scripts", "check.sh")),
+      );
+      assert.equal(
+        fs.existsSync(path.join(tmpHome, ".agents", "skills", "my-global-skill")),
+        false,
+      );
+
+      const readSkill = readGlobalSkillDetail(
+        "renamed-skill",
+        makeBaseConfig({ skillPrefs: { "global:renamed-skill": { enabled: false, loadMode: "on-demand" } } }),
+      );
+      assert.equal(readSkill?.description, 'Updated "strict" desc');
+      assert.equal(readSkill?.content, "# Updated\nRun scripts/check.sh");
+      assert.equal(readSkill?.enabled, false);
+
+      deleteGlobalSkill("renamed-skill");
+      assert.equal(readGlobalSkillDetail("renamed-skill", makeBaseConfig()), null);
+      assert.throws(
+        () => deleteGlobalSkill("renamed-skill"),
+        (err) => err instanceof ExtensionCrudError && err.status === 404,
+      );
+
+      // 2) Rule CRUD (flat .md + folder RULE.md rename + no native trigger written)
+      upsertGlobalRule({
+        name: "global-rule-one",
+        description: "Rule summary",
+        content: "Must keep types strict.",
+      });
+      const rawRuleFile = fs.readFileSync(
+        path.join(tmpHome, ".agents", "rules", "global-rule-one.md"),
+        "utf8",
+      );
+      assert.doesNotMatch(rawRuleFile, /^trigger:/m);
+
+      const readRule = readGlobalRuleDetail(
+        "global-rule-one",
+        makeBaseConfig({ rulePrefs: { "global:global-rule-one": { enabled: true, loadMode: "always" } } }),
+      );
+      assert.equal(readRule?.loadMode, "always");
+      assert.equal(readRule?.content, "Must keep types strict.");
+
+      const renamedRule = upsertGlobalRule({
+        originalName: "global-rule-one",
+        name: "global-rule-two",
+        description: "Renamed rule",
+        content: "New constraint.",
+      });
+      assert.equal(renamedRule.renamedFrom, "global-rule-one");
+      assert.equal(
+        fs.existsSync(path.join(tmpHome, ".agents", "rules", "global-rule-one.md")),
+        false,
+      );
+      assert.ok(fs.existsSync(path.join(tmpHome, ".agents", "rules", "global-rule-two.md")));
+
+      deleteGlobalRule("global-rule-two");
+      assert.equal(readGlobalRuleDetail("global-rule-two", makeBaseConfig()), null);
+
+      // 3) Symlink escaping global root must be rejected (cannot read/overwrite/delete outside files)
+      writeSkillFile(
+        path.join(outsideDir, "SKILL.md"),
+        "---\nname: outside-escape\ndescription: Escaped\n---\nOutside secret",
+      );
+      fs.mkdirSync(path.join(tmpHome, ".agents", "skills"), { recursive: true });
+      fs.symlinkSync(
+        outsideDir,
+        path.join(tmpHome, ".agents", "skills", "outside-escape"),
+        "dir",
+      );
+      assert.throws(
+        () => readGlobalSkillDetail("outside-escape", makeBaseConfig()),
+        (err) => err instanceof ExtensionCrudError && err.status === 400,
+      );
+      assert.throws(
+        () => deleteGlobalSkill("outside-escape"),
+        (err) => err instanceof ExtensionCrudError && err.status === 400,
+      );
+      assert.ok(fs.existsSync(path.join(outsideDir, "SKILL.md")));
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
   });
 });
 
