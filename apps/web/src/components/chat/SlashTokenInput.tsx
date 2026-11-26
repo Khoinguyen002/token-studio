@@ -7,12 +7,13 @@ import {
   useRef,
   useState,
   type ClipboardEvent as ReactClipboardEvent,
+  type FormEvent as ReactFormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
 } from "react";
 import { cn } from "../../lib/cn";
 import {
   buildSlashCommandLookup,
+  findChipForBackspace,
   getActiveSlashTriggerRange,
   joinSerializedParts,
   removeSlashTokenRange,
@@ -48,7 +49,7 @@ export interface SlashTokenInputProps {
   className?: string;
 }
 
-const ICON_PATHS: Record<SlashCommandItem["kind"] | "close", string[]> = {
+const ICON_PATHS: Record<SlashCommandItem["kind"], string[]> = {
   skill: [
     "M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z",
     "M20 3v4",
@@ -65,10 +66,9 @@ const ICON_PATHS: Record<SlashCommandItem["kind"] | "close", string[]> = {
   mcp_tool: [
     "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z",
   ],
-  close: ["M18 6 6 18", "m6 6 12 12"],
 };
 
-function createSvgIcon(kind: SlashCommandItem["kind"] | "close", className: string): SVGSVGElement {
+function createSvgIcon(kind: SlashCommandItem["kind"], className: string): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("fill", "none");
@@ -109,18 +109,8 @@ function createChipElement(
   span.appendChild(createSvgIcon(seg.item.kind, `w-3 h-3 shrink-0 ${iconColor}`));
 
   const label = document.createElement("span");
-  label.textContent = seg.text;
+  label.textContent = seg.item.kind === "skill" ? seg.text.replace(/^\//, "") : seg.text;
   span.appendChild(label);
-
-  const removeBtn = document.createElement("button");
-  removeBtn.type = "button";
-  removeBtn.tabIndex = -1;
-  removeBtn.dataset.slashRemove = "true";
-  removeBtn.setAttribute("aria-label", `Remove ${seg.text}`);
-  removeBtn.className =
-    "-mr-1 p-0.5 rounded text-amber-200/70 hover:text-white cursor-pointer inline-flex items-center justify-center";
-  removeBtn.appendChild(createSvgIcon("close", "w-3 h-3"));
-  span.appendChild(removeBtn);
 
   return span;
 }
@@ -150,7 +140,9 @@ function renderSegmentsToDom(root: HTMLDivElement, draft: string, segments: Draf
     const lines = text.split("\n");
     for (let i = 0; i < lines.length; i++) {
       if (i > 0) {
-        frag.appendChild(document.createElement("br"));
+        const br = document.createElement("br");
+        br.dataset.newline = "true";
+        frag.appendChild(br);
       }
       const line = lines[i]!;
       if (line.length > 0) {
@@ -211,14 +203,14 @@ function collectDomPartsAndOffsets(
   selEnd: number | null;
   hadBoundaryInsert: boolean;
 } {
-  const parts: SerializedDomPart[] = [];
+  const rawParts: Array<{ kind: "text" | "chip" | "tentative-br"; value: string }> = [];
   let logicalLen = 0;
   let foundStart: number | null = null;
   let foundEnd: number | null = null;
 
-  const pushPart = (kind: "text" | "chip", value: string) => {
+  const pushPart = (kind: "text" | "chip" | "tentative-br", value: string) => {
     if (!value) return;
-    parts.push({ kind, value });
+    rawParts.push({ kind, value });
     logicalLen += value.length;
   };
 
@@ -262,8 +254,15 @@ function collectDomPartsAndOffsets(
     }
 
     if (el.tagName === "BR") {
-      if (el.dataset.sentinel !== "true") {
+      if (el.dataset.sentinel === "true") {
+        return;
+      }
+      if (el.dataset.newline === "true") {
         pushPart("text", "\n");
+      } else {
+        // Browser-injected unmarked <br> (e.g. Chromium Backspace after non-editable chip)
+        // is ignored unless real content follows it.
+        pushPart("tentative-br", "\n");
       }
       return;
     }
@@ -275,10 +274,10 @@ function collectDomPartsAndOffsets(
       if (
         child.nodeType === Node.ELEMENT_NODE &&
         isBlockWrapperElement(child as HTMLElement) &&
-        parts.length > 0
+        rawParts.length > 0
       ) {
-        const prev = parts[parts.length - 1];
-        if (!prev || prev.kind !== "text" || !prev.value.endsWith("\n")) {
+        const prev = rawParts[rawParts.length - 1];
+        if (!prev || (prev.kind !== "tentative-br" && (prev.kind !== "text" || !prev.value.endsWith("\n")))) {
           pushPart("text", "\n");
         }
       }
@@ -288,6 +287,16 @@ function collectDomPartsAndOffsets(
   };
 
   walk(root);
+
+  // Strip trailing unmarked <br>s injected by contentEditable browsers.
+  let keepLimit = rawParts.length;
+  while (keepLimit > 0 && rawParts[keepLimit - 1]?.kind === "tentative-br") {
+    keepLimit--;
+  }
+  const parts: SerializedDomPart[] = rawParts.slice(0, keepLimit).map((p) => ({
+    kind: p.kind === "chip" ? "chip" : "text",
+    value: p.value,
+  }));
 
   // Compute joined draft and adjust offsets if joinSerializedParts inserted boundary spaces.
   let out = "";
@@ -636,9 +645,11 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
       const nextSegs = tokenizeDraftWithSlashCommands(nextDraft, lookup, nextEffectiveTrigger);
       const nextSig = chipSignature(nextSegs);
       const hasSentinel = el.querySelector('[data-sentinel="true"]') !== null;
+      const hasUnmarkedBr = el.querySelector("br:not([data-newline]):not([data-sentinel])") !== null;
       const needsDomNormalize =
         nextSig !== lastDomChipSigRef.current ||
         serialized.hadBoundaryInsert ||
+        hasUnmarkedBr ||
         el.querySelector("div, p") !== null ||
         hasSentinel !== nextDraft.endsWith("\n");
 
@@ -667,31 +678,47 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
       onCursorChange(sel.end, { onChipEdge: checkOnChipEdge(sel.end, segments) });
     };
 
-    const handleRootMouseDown = (e: ReactMouseEvent<HTMLDivElement>) => {
-      const removeBtn = (e.target as HTMLElement | null)?.closest('[data-slash-remove="true"]');
-      if (removeBtn) {
-        e.preventDefault();
-      }
+    const removeChipAt = (chip: Extract<DraftSegment, { type: "chip" }>) => {
+      const { nextDraft, nextCaret } = removeSlashTokenRange(value, chip.start, chip.end);
+      desiredCaretRef.current = nextCaret;
+      const nextSegs = tokenizeDraftWithSlashCommands(nextDraft, lookup, null);
+      onChange(nextDraft, nextCaret, { onChipEdge: checkOnChipEdge(nextCaret, nextSegs) });
     };
 
-    const handleRootClick = (e: ReactMouseEvent<HTMLDivElement>) => {
-      const targetEl = e.target as HTMLElement | null;
-      const removeBtn = targetEl?.closest('[data-slash-remove="true"]');
-      if (removeBtn) {
-        const chipEl = removeBtn.closest<HTMLElement>("[data-slash-cmd]");
-        if (chipEl) {
-          const start = Number(chipEl.dataset.slashStart);
-          const end = Number(chipEl.dataset.slashEnd);
-          if (Number.isFinite(start) && Number.isFinite(end)) {
-            const { nextDraft, nextCaret } = removeSlashTokenRange(value, start, end);
-            desiredCaretRef.current = nextCaret;
-            onChange(nextDraft, nextCaret, { onChipEdge: false });
-            editorRef.current?.focus();
-            return;
+    const handleRootBeforeInput = (e: ReactFormEvent<HTMLDivElement>) => {
+      if (isComposingRef.current) return;
+      const el = editorRef.current;
+      if (!el) return;
+      const inputType = (e.nativeEvent as InputEvent).inputType;
+
+      if (inputType === "deleteContentBackward") {
+        const sel = getSelectionOffsets(el);
+        if (sel && sel.collapsed) {
+          const targetChip = findChipForBackspace(sel.start, value, segments);
+          if (targetChip) {
+            e.preventDefault();
+            removeChipAt(targetChip);
           }
         }
+        return;
       }
-      reportSelectionCursor();
+
+      if (inputType === "insertParagraph" || inputType === "insertLineBreak") {
+        e.preventDefault();
+        if (!isMobile) {
+          onSubmit?.();
+          return;
+        }
+        const sel = getSelectionOffsets(el) ?? {
+          start: value.length,
+          end: value.length,
+          collapsed: true,
+        };
+        const nextDraft = `${value.slice(0, sel.start)}\n${value.slice(sel.end)}`;
+        const nextCaret = sel.start + 1;
+        desiredCaretRef.current = nextCaret;
+        onChange(nextDraft, nextCaret, { onChipEdge: false });
+      }
     };
 
     const handleRootKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -707,17 +734,14 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
         if (sel && sel.collapsed) {
           const targetChip =
             e.key === "Backspace"
-              ? segments.find((s): s is Extract<DraftSegment, { type: "chip" }> => s.type === "chip" && s.end === sel.start)
-              : segments.find((s): s is Extract<DraftSegment, { type: "chip" }> => s.type === "chip" && s.start === sel.start);
+              ? findChipForBackspace(sel.start, value, segments)
+              : segments.find(
+                  (s): s is Extract<DraftSegment, { type: "chip" }> =>
+                    s.type === "chip" && s.start === sel.start,
+                );
           if (targetChip) {
             e.preventDefault();
-            const { nextDraft, nextCaret } = removeSlashTokenRange(
-              value,
-              targetChip.start,
-              targetChip.end,
-            );
-            desiredCaretRef.current = nextCaret;
-            onChange(nextDraft, nextCaret, { onChipEdge: checkOnChipEdge(nextCaret, segments) });
+            removeChipAt(targetChip);
             return;
           }
         }
@@ -798,6 +822,7 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
           aria-label={placeholder}
           enterKeyHint={enterKeyHint}
           suppressContentEditableWarning
+          onBeforeInput={handleRootBeforeInput}
           onInput={syncFromDom}
           onCompositionStart={() => {
             isComposingRef.current = true;
@@ -806,8 +831,7 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
             isComposingRef.current = false;
             syncFromDom();
           }}
-          onMouseDown={handleRootMouseDown}
-          onClick={handleRootClick}
+          onClick={reportSelectionCursor}
           onKeyUp={reportSelectionCursor}
           onKeyDown={handleRootKeyDown}
           onPaste={handleRootPaste}

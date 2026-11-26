@@ -136,6 +136,18 @@ export function removeSlashTokenRange(
   };
 }
 
+export function findChipForBackspace(
+  caretOffset: number,
+  draft: string,
+  segments: DraftSegment[],
+): Extract<DraftSegment, { type: "chip" }> | undefined {
+  return segments.find(
+    (s): s is Extract<DraftSegment, { type: "chip" }> =>
+      s.type === "chip" &&
+      (s.end === caretOffset || (s.end + 1 === caretOffset && draft[s.end] === " ")),
+  );
+}
+
 export function joinSerializedParts(parts: SerializedDomPart[]): string {
   let out = "";
   let prevKind: "text" | "chip" | null = null;

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildSlashCommandLookup,
+  findChipForBackspace,
   getActiveSlashTriggerRange,
   joinSerializedParts,
   removeSlashTokenRange,
@@ -128,4 +129,46 @@ test("joinSerializedParts maintains valid whitespace around inline chips without
     ]),
     "/gl-review, check MR",
   );
+});
+
+test("findChipForBackspace matches chip edge and single auto-trailing space for 1-keypress deletion", () => {
+  const commands = [
+    {
+      id: "skill:sprint-release",
+      command: "/sprint-release",
+      label: "sprint-release",
+      kind: "skill",
+      description: "Sprint release audit",
+      source: "project",
+      loadMode: "on-demand",
+    },
+  ];
+  const lookup = buildSlashCommandLookup(commands);
+
+  const onlyBadge = "/sprint-release ";
+  const segs1 = tokenizeDraftWithSlashCommands(onlyBadge, lookup, null);
+  assert.equal(findChipForBackspace(15, onlyBadge, segs1)?.text, "/sprint-release");
+  const hit1 = findChipForBackspace(16, onlyBadge, segs1);
+  assert.equal(hit1?.text, "/sprint-release");
+  assert.deepEqual(removeSlashTokenRange(onlyBadge, hit1.start, hit1.end), {
+    nextDraft: "",
+    nextCaret: 0,
+  });
+
+  const withBody = "/sprint-release hello";
+  const segs2 = tokenizeDraftWithSlashCommands(withBody, lookup, null);
+  const hit2 = findChipForBackspace(16, withBody, segs2);
+  assert.equal(hit2?.text, "/sprint-release");
+  assert.deepEqual(removeSlashTokenRange(withBody, hit2.start, hit2.end), {
+    nextDraft: "hello",
+    nextCaret: 0,
+  });
+
+  const twoSpaces = "/sprint-release  ";
+  const segs3 = tokenizeDraftWithSlashCommands(twoSpaces, lookup, null);
+  assert.equal(findChipForBackspace(17, twoSpaces, segs3), undefined);
+
+  const afterText = "/sprint-release a";
+  const segs4 = tokenizeDraftWithSlashCommands(afterText, lookup, null);
+  assert.equal(findChipForBackspace(17, afterText, segs4), undefined);
 });
