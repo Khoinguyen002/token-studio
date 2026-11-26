@@ -1006,47 +1006,36 @@ export function SettingsModal({
               </div>
             ) : (
               <>
-                <div className="flex items-center gap-2.5 px-3 py-2 rounded-xl bg-agy-surface/70 border border-white/[0.07]">
-                  <FolderGit2 className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span className="text-xs font-medium text-zinc-300 shrink-0">Project</span>
-                  <select
-                    value={selectedProject?.id ?? ""}
-                    onChange={(e) => setSelectedProjectId(e.target.value)}
-                    title={selectedProject?.path}
-                    className="min-w-0 flex-1 sm:max-w-72 bg-agy-canvas border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-medium text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                  >
-                    {projects.map((p) => {
-                      const hasModelOverride = Boolean(p.defaultModel);
-                      const hasProjectPrompt = Boolean(p.systemPrompt && p.systemPrompt.trim());
-                      const inheritGlobal = p.appendToGlobalPrompt !== false;
-                      const promptLabel = hasProjectPrompt
-                        ? inheritGlobal
-                          ? "Global + Custom"
-                          : "Custom only"
-                        : inheritGlobal
-                          ? "Global"
-                          : "No prompt";
-                      return (
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="inline-flex items-center gap-2 min-w-0">
+                    <FolderGit2 className="w-4 h-4 text-amber-400 shrink-0" />
+                    <select
+                      aria-label="Project"
+                      value={selectedProject?.id ?? ""}
+                      onChange={(e) => setSelectedProjectId(e.target.value)}
+                      title={selectedProject?.path}
+                      className="min-w-0 max-w-64 sm:max-w-72 bg-agy-surface border border-white/[0.09] rounded-full px-3 py-1.5 text-base sm:text-xs font-medium text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                    >
+                      {projects.map((p) => (
                         <option key={p.id} value={p.id} className="bg-agy-surface">
-                          {p.name} • {promptLabel}
-                          {hasModelOverride ? " • Model" : ""}
+                          {p.name}
                         </option>
-                      );
-                    })}
-                  </select>
+                      ))}
+                    </select>
+                  </div>
+
+                  {selectedProject && (
+                    <DomainSubTabs
+                      value={projectSubTab}
+                      onChange={setProjectSubTab}
+                      skillsCount={projectSkills.length}
+                      rulesCount={projectRules.length}
+                    />
+                  )}
                 </div>
 
                 {selectedProject && (
                   <div className="space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <DomainSubTabs
-                        value={projectSubTab}
-                        onChange={setProjectSubTab}
-                        skillsCount={projectSkills.length}
-                        rulesCount={projectRules.length}
-                      />
-                    </div>
-
                     {projectSubTab === "general" && (
                       <>
                         {/* Project Default Model */}
