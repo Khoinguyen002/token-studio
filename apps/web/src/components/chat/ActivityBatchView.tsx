@@ -34,6 +34,7 @@ export const SmoothTextBlock = memo(function SmoothTextBlock({
   active,
   onStreamProgress,
   onOpenFileRef,
+  onOpenMediaRef,
   onPreviewImages,
 }: {
   blockKey: string;
@@ -41,6 +42,7 @@ export const SmoothTextBlock = memo(function SmoothTextBlock({
   active: boolean;
   onStreamProgress?: () => void;
   onOpenFileRef?: (ref: string) => void;
+  onOpenMediaRef?: (ref: string, alt?: string) => void;
   onPreviewImages?: (images: PreviewImageItem[], index: number) => void;
 }) {
   const { text: smoothText, isStreamingVisual } = useSmoothStream(text, active, blockKey);
@@ -57,6 +59,7 @@ export const SmoothTextBlock = memo(function SmoothTextBlock({
       content={smoothText}
       streaming={isStreamingVisual}
       onOpenFile={onOpenFileRef}
+      onOpenMediaRef={onOpenMediaRef}
       onPreviewImages={onPreviewImages}
     />
   );

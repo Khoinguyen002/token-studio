@@ -40,7 +40,8 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../hooks/useStudioSessions";
-import { api } from "../lib/api";
+import { api, buildApiAssetUrl } from "../lib/api";
+import { mediaBaseName, mediaKindFromMime, mediaKindFromName } from "../lib/media";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 import { cn } from "../lib/cn";
 import { ChatComposer, SANDBOX_MODES } from "./chat/ChatComposer";
@@ -125,6 +126,18 @@ interface ChatCanvasProps {
   onOpenTerminal?: () => void;
   onOpenMobileSidebar?: () => void;
   onNotify: NotifyFn;
+}
+
+/** Match `s9006.png` against attachment names (`s9006.png` or `hhh-s9006.png`). */
+function matchSessionMedia(items: PreviewImageItem[], ref: string): PreviewImageItem | null {
+  const base = mediaBaseName(ref).toLowerCase();
+  if (!base) return null;
+  return (
+    items.find((item) => {
+      const n = item.name.toLowerCase();
+      return n === base || n.endsWith(`-${base}`);
+    }) ?? null
+  );
 }
 
 function ChatTurnsSkeleton() {
@@ -222,11 +235,36 @@ export function ChatCanvas({
   const [showSummaryPreview, setShowSummaryPreview] = useState(false);
   const [imagePreview, setImagePreview] = useState<ImagePreviewState | null>(null);
   const [gitBranch, setGitBranch] = useState<string | null>(null);
+  const [sessionMediaCache, setSessionMediaCache] = useState<Record<string, PreviewImageItem[]>>(
+    {},
+  );
 
   const openImagePreview = useCallback((images: PreviewImageItem[], index: number) => {
     if (images.length === 0) return;
     setImagePreview({ images, index });
   }, []);
+
+  /** Load + cache the session attachment list so badges like `s9006.png` resolve to real files. */
+  const loadSessionMedia = useCallback(
+    async (sessionId: string, force = false): Promise<PreviewImageItem[]> => {
+      const cached = sessionMediaCache[sessionId];
+      if (cached && !force) return cached;
+      try {
+        const res = await api.listAttachments(sessionId);
+        const items: PreviewImageItem[] = res.attachments.map((a) => ({
+          src: buildApiAssetUrl(a.previewUrl),
+          name: a.name,
+          size: a.size,
+          kind: mediaKindFromMime(a.mimeType) ?? mediaKindFromName(a.name) ?? "image",
+        }));
+        setSessionMediaCache((prev) => ({ ...prev, [sessionId]: items }));
+        return items;
+      } catch {
+        return [];
+      }
+    },
+    [sessionMediaCache],
+  );
 
   const [prevSessionId, setPrevSessionId] = useState(session?.id);
   const [prevCompactedAt, setPrevCompactedAt] = useState(session?.compactedAt);
@@ -270,7 +308,90 @@ export function ChatCanvas({
     setRevertTarget(turn);
   }, []);
 
-  // Clickable file badges in markdown: paths open directly, bare names resolve via workspace tree
+  // Clickable file badges in markdown: paths open directly, bare names resolve via workspace tree.
+  // Media refs (image/video/audio) must never go to Monaco (binary read fails): resolve to a
+  // session attachment first, then to a workspace file streamed via /api/workspace/raw.
+  const findUploadedMedia = useCallback(
+    (ref: string): PreviewImageItem[] => {
+      const base = mediaBaseName(ref).toLowerCase();
+      if (!base) return [];
+      const hits: PreviewImageItem[] = [];
+      const seen = new Set<string>();
+      for (const turn of session?.turns ?? []) {
+        for (const ctx of turn.attachedContext ?? []) {
+          if (ctx.kind !== "upload" || !ctx.previewUrl || seen.has(ctx.previewUrl)) continue;
+          const name = (ctx.name ?? ctx.path.split(/[\\/]/).pop() ?? "").toLowerCase();
+          if (name !== base) continue;
+          const kind =
+            mediaKindFromMime(ctx.mimeType) ?? mediaKindFromName(ctx.name ?? base) ?? "image";
+          seen.add(ctx.previewUrl);
+          hits.push({
+            src: buildApiAssetUrl(ctx.previewUrl),
+            name: ctx.name ?? base,
+            size: ctx.size,
+            kind,
+          });
+        }
+      }
+      return hits;
+    },
+    [session?.turns],
+  );
+
+  const openWorkspaceMedia = useCallback(
+    (relPath: string) => {
+      const id = session?.id;
+      if (!id) return;
+      const name = relPath.split("/").pop() || relPath;
+      setImagePreview({
+        images: [
+          {
+            src: api.workspaceRawUrl(id, relPath),
+            name,
+            kind: mediaKindFromName(relPath) ?? "image",
+          },
+        ],
+        index: 0,
+      });
+    },
+    [session?.id],
+  );
+
+  /** Markdown `![](local-path)` → preview attachment/workspace media instead of a dead link. */
+  const handleOpenMediaRef = useCallback(
+    (ref: string, alt?: string) => {
+      const id = session?.id;
+      const kind = mediaKindFromName(ref);
+      if (!id || !kind) return;
+      void (async () => {
+        const uploaded = findUploadedMedia(ref);
+        if (uploaded.length > 0) {
+          openImagePreview(uploaded, 0);
+          return;
+        }
+        let hit = matchSessionMedia(await loadSessionMedia(id), ref);
+        if (!hit) hit = matchSessionMedia(await loadSessionMedia(id, true), ref);
+        if (hit) {
+          openImagePreview([hit], 0);
+          return;
+        }
+        const rel = ref.trim().replace(/^\.\//, "").replace(/^\/+/, "");
+        if (!rel) return;
+        openImagePreview(
+          [
+            {
+              src: api.workspaceRawUrl(id, rel),
+              name: alt?.trim() || rel.split("/").pop() || rel,
+              kind,
+            },
+          ],
+          0,
+        );
+      })();
+    },
+    [findUploadedMedia, loadSessionMedia, openImagePreview, session?.id],
+  );
+
   const handleOpenFileRef = useCallback(
     async (ref: string) => {
       const sessionId = session?.id;
@@ -283,15 +404,34 @@ export function ChatCanvas({
       const lineOpts: OpenFileOptions | undefined =
         startLine && Number.isFinite(startLine) ? { startLine, endLine } : undefined;
 
+      const mediaKind = mediaKindFromName(rawPath);
+      if (mediaKind) {
+        const uploaded = findUploadedMedia(rawPath);
+        if (uploaded.length > 0) {
+          openImagePreview(uploaded, 0);
+          return;
+        }
+        let hit = matchSessionMedia(await loadSessionMedia(sessionId), rawPath);
+        if (!hit) hit = matchSessionMedia(await loadSessionMedia(sessionId, true), rawPath);
+        if (hit) {
+          openImagePreview([hit], 0);
+          return;
+        }
+      }
+
       let rel = rawPath.replace(/^\.\//, "");
       const root = workDir.endsWith("/") ? workDir : `${workDir}/`;
       if (rel.startsWith(root)) rel = rel.slice(root.length);
+      const openResolved = (target: string) => {
+        if (mediaKind) openWorkspaceMedia(target);
+        else onOpenFileInDrawer(target, lineOpts);
+      };
       if (rel.includes("/")) {
         if (rel.startsWith("/")) {
           onNotify(`File nằm ngoài workspace: ${ref}`, "info");
           return;
         }
-        onOpenFileInDrawer(rel, lineOpts);
+        openResolved(rel);
         return;
       }
       try {
@@ -314,7 +454,7 @@ export function ChatCanvas({
         );
         const pick = candidates[0];
         if (pick) {
-          onOpenFileInDrawer(pick, lineOpts);
+          openResolved(pick);
         } else {
           // Fallback: breadth-first nodeList walk (works even when the tree
           // endpoint caps depth), bounded to 60 dirs / depth 7.
@@ -356,7 +496,12 @@ export function ChatCanvas({
             }
           }
           if (found) {
-            onOpenFileInDrawer(found, lineOpts);
+            openResolved(found);
+          } else if (mediaKind) {
+            onNotify(
+              `Không tìm thấy ảnh/video "${ref}" trong tệp đính kèm hoặc workspace`,
+              "info",
+            );
           } else {
             onNotify(`Không tìm thấy file khớp "${ref}" trong workspace`, "info");
           }
@@ -365,7 +510,19 @@ export function ChatCanvas({
         onNotify(err instanceof Error ? err.message : "Failed to resolve file", "error");
       }
     },
-    [session?.id, session?.workDir, session?.nodeId, session?.projectId, projects, onOpenFileInDrawer, onNotify],
+    [
+      session?.id,
+      session?.workDir,
+      session?.nodeId,
+      session?.projectId,
+      projects,
+      onOpenFileInDrawer,
+      onNotify,
+      findUploadedMedia,
+      openImagePreview,
+      openWorkspaceMedia,
+      loadSessionMedia,
+    ],
   );
 
   useEffect(() => {
@@ -1146,6 +1303,7 @@ export function ChatCanvas({
                     isHistorical={isHistorical}
                     onOpenFile={onOpenFileInDrawer}
                     onOpenFileRef={session ? handleOpenFileRef : undefined}
+                    onOpenMediaRef={handleOpenMediaRef}
                     onInspectTurn={onInspectTurn}
                     onResumeTurn={(stoppedTurn) => {
                       const resumePrompt = session.externalSessionId

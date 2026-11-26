@@ -15,7 +15,7 @@ import {
   SessionRevertError,
 } from "../agent/sessions.js";
 import { assertSafeNodeId } from "../nodes/paths.js";
-import { PathSecurityError } from "../workspace/fs.js";
+import { PathSecurityError, parseByteRange } from "../workspace/fs.js";
 import {
   ensureAttachmentsDir,
   ensureScratchDir,
@@ -83,7 +83,20 @@ function inferAttachmentMime(fileName: string, fallback?: string): string {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
     ".gif": "image/gif",
+    ".avif": "image/avif",
+    ".bmp": "image/bmp",
+    ".ico": "image/x-icon",
     ".svg": "image/svg+xml",
+    ".mp4": "video/mp4",
+    ".m4v": "video/x-m4v",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".ogv": "video/ogg",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
     ".pdf": "application/pdf",
     ".json": "application/json; charset=utf-8",
     ".txt": "text/plain; charset=utf-8",
@@ -586,6 +599,41 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
     }
   });
 
+  app.get("/api/sessions/:id/attachments", (c) => {
+    const sessionId = c.req.param("id");
+    const session = repo.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "Session not found" }, 404);
+    }
+    try {
+      const dir = ensureAttachmentsDir(sessionId);
+      const items = fs
+        .readdirSync(dir, { withFileTypes: true })
+        .filter((e) => e.isFile())
+        .map((e) => {
+          const storedName = e.name;
+          // Stored names are `<hash>-<original>` (see upload route).
+          const original = storedName.replace(/^[0-9a-f]{8}-/, "");
+          const st = fs.statSync(path.join(dir, storedName));
+          return {
+            name: original,
+            storedName,
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+            mimeType: inferAttachmentMime(original),
+            previewUrl: `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(storedName)}`,
+          };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      return c.json({ attachments: items });
+    } catch (err) {
+      if (err instanceof PathSecurityError) {
+        return c.json({ error: err.message }, 404);
+      }
+      return c.json({ error: "Failed to list attachments" }, 400);
+    }
+  });
+
   app.get("/api/sessions/:id/attachments/:file", (c) => {
     const sessionId = c.req.param("id");
     const fileName = c.req.param("file");
@@ -593,13 +641,21 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       const filePath = resolveAttachmentPath(sessionId, fileName);
       const buf = fs.readFileSync(filePath);
       const mime = inferAttachmentMime(fileName);
-      return new Response(buf, {
-        headers: {
-          "Content-Type": mime,
-          "X-Content-Type-Options": "nosniff",
-          "Cache-Control": "private, max-age=3600",
-        },
-      });
+      const total = buf.length;
+      const headers: Record<string, string> = {
+        "Content-Type": mime,
+        "X-Content-Type-Options": "nosniff",
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=3600",
+      };
+      const range = parseByteRange(c.req.header("range"), total);
+      if (range) {
+        headers["Content-Range"] = `bytes ${range.start}-${range.end}/${total}`;
+        headers["Content-Length"] = String(range.end - range.start + 1);
+        return new Response(buf.subarray(range.start, range.end + 1), { status: 206, headers });
+      }
+      headers["Content-Length"] = String(total);
+      return new Response(buf, { headers });
     } catch (err) {
       if (err instanceof PathSecurityError) {
         return c.json({ error: err.message }, 404);

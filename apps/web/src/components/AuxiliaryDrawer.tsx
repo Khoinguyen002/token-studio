@@ -13,6 +13,8 @@ import {
 } from "lucide-react";
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { api, getClientToken } from "../lib/api";
+import { mediaKindFromName } from "../lib/media";
+import { ImagePreviewModal, type ImagePreviewState } from "./chat/ImagePreviewModal";
 import { TabRail } from "./ui/TabRail";
 import type { OpenTab } from "./CodeWorkspace";
 import { FileExplorer } from "./FileExplorer";
@@ -94,6 +96,7 @@ export function AuxiliaryDrawer({
   const [gitEntries, setGitEntries] = useState<GitStatusEntry[]>([]);
   const [tabsByWorkDir, setTabsByWorkDir] = useState<Record<string, WorkDirTabCache>>({});
   const [drawerWidth, setDrawerWidth] = useState(540);
+  const [mediaPreview, setMediaPreview] = useState<ImagePreviewState | null>(null);
 
   const [lastTabNonce, setLastTabNonce] = useState<number | null>(null);
   if (visible && requestedTab && requestedTab.nonce !== lastTabNonce) {
@@ -237,6 +240,22 @@ export function AuxiliaryDrawer({
       setActiveTab("editor");
       if (window.innerWidth < 768) {
         setShowTree(false);
+      }
+      // Binary media can't be rendered by Monaco — preview it inline instead of
+      // failing with "Refusing to read binary file".
+      const mediaKind = mediaKindFromName(relPath);
+      if (mediaKind) {
+        setMediaPreview({
+          images: [
+            {
+              src: api.workspaceRawUrl(sessionIdRef.current, relPath),
+              name: relPath.split("/").pop() || relPath,
+              kind: mediaKind,
+            },
+          ],
+          index: 0,
+        });
+        return;
       }
       const existing = tabs.find((t) => t.path === relPath);
       if (existing) {
@@ -702,6 +721,16 @@ export function AuxiliaryDrawer({
           )}
         </div>
       </div>
+
+      {mediaPreview && (
+        <ImagePreviewModal
+          preview={mediaPreview}
+          onChangeIndex={(nextIndex) =>
+            setMediaPreview((prev) => (prev ? { ...prev, index: nextIndex } : null))
+          }
+          onClose={() => setMediaPreview(null)}
+        />
+      )}
     </aside>
   );
 }

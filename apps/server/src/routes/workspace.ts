@@ -7,7 +7,13 @@ import type { Context, Hono } from "hono";
 import { getNodeGitFileOriginal, getNodeGitLog, getNodeGitStatus } from "../nodes/git.js";
 import { isLikelyBinaryBuffer, resolveNodeScopedPath } from "../nodes/paths.js";
 import type { SfFsEntry } from "../nodes/sf-client.js";
-import { PathSecurityError, inferLanguage, sha256 } from "../workspace/fs.js";
+import {
+  PathSecurityError,
+  inferLanguage,
+  inferMediaMime,
+  parseByteRange,
+  sha256,
+} from "../workspace/fs.js";
 import { NODE_FS_TIMEOUT_MS, nodeRouteError, type ServerDeps } from "./deps.js";
 
 interface NodeWorkspaceScope {
@@ -165,6 +171,50 @@ export function registerWorkspaceRoutes(app: Hono, deps: ServerDeps): void {
         mtimeMs: r.mtime_ms ?? 0,
         language: inferLanguage(scoped.displayPath),
       });
+    } catch (err) {
+      return nodeRouteError(c, err);
+    }
+  });
+
+  // Raw byte stream for inline media preview (images/video/audio/PDF) of a
+  // node workspace file. Monaco can't render binary, so the UI previews media
+  // through this endpoint instead of /api/workspace/file.
+  app.get("/api/workspace/raw", async (c) => {
+    const relPath = c.req.query("path");
+    if (!relPath) return c.json({ error: "Missing ?path=" }, 400);
+    const scopeRes = requireNodeScope(c);
+    if (!scopeRes.ok) return scopeRes.res;
+    const nodeScope = scopeRes.scope;
+    const scoped = resolveNodeScopedPath(nodeScope.basePath, relPath, false);
+    if (!scoped.ok) return c.json({ error: scoped.error }, 400);
+    try {
+      const r = await sfClient.fsRequest(
+        nodeScope.nodeId,
+        { op: "read", path: scoped.nodePath, allow_binary: true },
+        NODE_FS_TIMEOUT_MS,
+      );
+      if (!r.ok) return c.json({ error: r.error || "read failed" }, 400);
+      const buf = Buffer.from(r.content_b64 ?? "", "base64");
+      const total = buf.length;
+      const fileName = scoped.displayPath.split("/").pop() || "file";
+      const headers: Record<string, string> = {
+        "Content-Type": inferMediaMime(scoped.displayPath),
+        "Content-Disposition": `inline; filename="${encodeURIComponent(fileName)}"`,
+        "X-Content-Type-Options": "nosniff",
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=300",
+      };
+      const range = parseByteRange(c.req.header("range"), total);
+      if (range) {
+        headers["Content-Range"] = `bytes ${range.start}-${range.end}/${total}`;
+        headers["Content-Length"] = String(range.end - range.start + 1);
+        return new Response(buf.subarray(range.start, range.end + 1), {
+          status: 206,
+          headers,
+        });
+      }
+      headers["Content-Length"] = String(total);
+      return new Response(buf, { headers });
     } catch (err) {
       return nodeRouteError(c, err);
     }

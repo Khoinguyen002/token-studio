@@ -32,6 +32,7 @@ export function registerApiAuthMiddleware(app: Hono, deps: ServerDeps): void {
     const isDirectAssetRead =
       method === "GET" &&
       (/^\/api\/sessions\/[^/]+\/attachments\/[^/]+$/.test(reqPath) ||
+        reqPath === "/api/workspace/raw" ||
         reqPath === "/api/android/download");
     const token =
       c.req.header("x-studio-token") ??

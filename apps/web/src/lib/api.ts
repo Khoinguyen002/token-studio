@@ -405,6 +405,22 @@ export const api = {
     requestJson<FileReadResult>(
       `/api/workspace/file?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(relPath)}`,
     ),
+  /** Byte URL for inline media preview (img/video/audio src, supports Range). */
+  listAttachments: (sessionId: string) =>
+    requestJson<{
+      attachments: Array<{
+        name: string;
+        storedName: string;
+        size?: number;
+        mtimeMs?: number;
+        mimeType?: string;
+        previewUrl: string;
+      }>;
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/attachments`),
+  workspaceRawUrl: (sessionId: string, relPath: string) =>
+    buildApiAssetUrl(
+      `/api/workspace/raw?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(relPath)}`,
+    ),
   saveFile: (
     sessionId: string,
     payload: {

@@ -1,6 +1,7 @@
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, Image as ImageIcon, Play } from "lucide-react";
 import { memo, useState, type ReactNode } from "react";
 import { buildApiAssetUrl } from "../lib/api";
+import { mediaKindFromName } from "../lib/media";
 import type { PreviewImageItem } from "./chat/ImagePreviewModal";
 import { Button } from "./ui/Button";
 
@@ -10,6 +11,8 @@ interface MarkdownViewProps {
   /** "thinking" renders reasoning prose: smaller, muted, mono, 6px paragraph rhythm. */
   variant?: "chat" | "thinking";
   onOpenFile?: (ref: string) => void;
+  /** Resolve local (non-URL) media paths against session attachments / workspace. */
+  onOpenMediaRef?: (ref: string, alt?: string) => void;
   onPreviewImages?: (images: PreviewImageItem[], index: number) => void;
 }
 
@@ -210,7 +213,7 @@ function renderInline(
     } else if (raw.startsWith("![")) {
       const imgAlt = (match[2] ?? "").trim();
       const imgUrl = match[3] ?? "";
-      if (isInternalAttachmentImageUrl(imgUrl)) {
+      if (isInternalAttachmentImageUrl(imgUrl) && mediaKindFromName(imgUrl) === null) {
         const resolved = buildApiAssetUrl(imgUrl);
         tokens.push(
           onOpenImage ? (
@@ -238,6 +241,20 @@ function renderInline(
             />
           ),
         );
+      } else if (isInternalAttachmentImageUrl(imgUrl)) {
+        const MediaIcon = mediaKindFromName(imgUrl) === "video" ? Play : ImageIcon;
+        tokens.push(
+          <button
+            key={`img-media-${tokenIdx}`}
+            type="button"
+            onClick={() => onOpenImage?.(imgUrl, imgAlt)}
+            title={`Xem ${imgUrl}`}
+            className={`my-1 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/[0.1] bg-agy-code/60 px-2 py-1 align-baseline font-mono text-[11.5px] text-coastal-200 transition-colors hover:border-amber-200/45 hover:text-zinc-100 cursor-pointer${fadeCls}`}
+          >
+            <MediaIcon className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{imgAlt || imgUrl.split("/").pop()}</span>
+          </button>,
+        );
       } else if (/^https?:\/\//i.test(imgUrl)) {
         tokens.push(
           <a
@@ -249,6 +266,20 @@ function renderInline(
           >
             {imgAlt || imgUrl}
           </a>,
+        );
+      } else if (onOpenImage && mediaKindFromName(imgUrl)) {
+        const MediaIcon = mediaKindFromName(imgUrl) === "image" ? ImageIcon : Play;
+        tokens.push(
+          <button
+            key={`img-local-${tokenIdx}`}
+            type="button"
+            onClick={() => onOpenImage(imgUrl, imgAlt)}
+            title={`Xem ${imgUrl}`}
+            className={`my-1 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/[0.1] bg-agy-code/60 px-2 py-1 align-baseline font-mono text-[11.5px] text-coastal-200 transition-colors hover:border-amber-200/45 hover:text-zinc-100 cursor-zoom-in${fadeCls}`}
+          >
+            <MediaIcon className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{imgAlt || imgUrl}</span>
+          </button>,
         );
       } else {
         tokens.push(raw);
@@ -443,6 +474,22 @@ function renderTextBlocks(
 
     if (block.kind === "image") {
       const resolvedSrc = buildApiAssetUrl(block.url);
+      const blockMediaKind = mediaKindFromName(block.url) ?? "image";
+      if (blockMediaKind !== "image") {
+        const MediaIcon = blockMediaKind === "video" ? Play : ImageIcon;
+        return (
+          <button
+            key={key}
+            type="button"
+            onClick={() => onOpenImage?.(block.url, block.alt)}
+            title={`Xem ${block.url}`}
+            className="my-1.5 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/[0.1] bg-agy-code/60 px-2.5 py-1.5 font-mono text-[11.5px] text-coastal-200 transition-colors hover:border-amber-200/45 hover:text-zinc-100 cursor-pointer"
+          >
+            <MediaIcon className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{block.alt || block.url.split("/").pop()}</span>
+          </button>
+        );
+      }
       const imageNode = (
         <img
           src={resolvedSrc}
@@ -740,6 +787,7 @@ export const MarkdownView = memo(function MarkdownView({
   streaming = false,
   variant = "chat",
   onOpenFile,
+  onOpenMediaRef,
   onPreviewImages,
 }: MarkdownViewProps) {
   if (!content) return null;
@@ -747,17 +795,25 @@ export const MarkdownView = memo(function MarkdownView({
   const thinking = variant === "thinking";
 
   const gallery = onPreviewImages ? extractMarkdownImages(content) : [];
-  const handleOpenImage = onPreviewImages
-    ? (url: string, alt: string) => {
-        const resolved = buildApiAssetUrl(url);
-        const idx = gallery.findIndex((item) => item.src === resolved);
-        if (idx >= 0) {
-          onPreviewImages(gallery, idx);
-        } else {
-          onPreviewImages([{ src: resolved, name: alt || url.split("/").pop() || "Image" }], 0);
+  const handleOpenImage =
+    onPreviewImages || onOpenMediaRef
+      ? (url: string, alt: string) => {
+          // Local path (e.g. `![](.../s9006.png)`) → let ChatCanvas resolve it
+          // against attachments / workspace instead of building a dead URL.
+          if (!isInternalAttachmentImageUrl(url) && !/^https?:\/\//i.test(url)) {
+            onOpenMediaRef?.(url, alt);
+            return;
+          }
+          if (!onPreviewImages) return;
+          const resolved = buildApiAssetUrl(url);
+          const idx = gallery.findIndex((item) => item.src === resolved);
+          if (idx >= 0) {
+            onPreviewImages(gallery, idx);
+          } else {
+            onPreviewImages([{ src: resolved, name: alt || url.split("/").pop() || "Image" }], 0);
+          }
         }
-      }
-    : undefined;
+      : undefined;
 
   const segments = thinking
     ? renderThinkingSegments(content, variant, onOpenFile, handleOpenImage)

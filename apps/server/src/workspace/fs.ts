@@ -111,6 +111,58 @@ export function inferLanguage(filePath: string): string {
   return map[ext] ?? "plaintext";
 }
 
+const MEDIA_MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+  ".bmp": "image/bmp",
+  ".ico": "image/x-icon",
+  ".svg": "image/svg+xml",
+  ".mp4": "video/mp4",
+  ".m4v": "video/x-m4v",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".ogv": "video/ogg",
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".oga": "audio/ogg",
+  ".flac": "audio/flac",
+  ".pdf": "application/pdf",
+};
+
+/** Best-effort media Content-Type for inline preview of node workspace files. */
+export function inferMediaMime(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  return MEDIA_MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+
+/** Parse a single `bytes=start-end` Range header (video/audio seeking). */
+export function parseByteRange(
+  header: string | undefined,
+  size: number,
+): { start: number; end: number } | null {
+  if (!header) return null;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!m) return null;
+  const rawStart = m[1] ? Number(m[1]) : NaN;
+  let end = m[2] ? Number(m[2]) : NaN;
+  let start = rawStart;
+  if (!Number.isFinite(start) && Number.isFinite(end)) {
+    // Suffix form: bytes=-N -> last N bytes.
+    start = Math.max(0, size - end);
+    end = size - 1;
+  }
+  if (!Number.isFinite(start)) return null;
+  if (!Number.isFinite(end) || end >= size) end = size - 1;
+  if (start < 0 || start >= size || end < start) return null;
+  return { start, end };
+}
+
 export class WorkspaceFsService {
   private readonly recentWrites = new Map<string, { hash: string; expiresAt: number }>();
 

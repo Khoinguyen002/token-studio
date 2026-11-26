@@ -11,6 +11,7 @@ import {
   FileText,
   Image as ImageIcon,
   Paperclip,
+  Play,
   RotateCw,
   ShieldAlert,
   Square,
@@ -19,6 +20,7 @@ import {
 import { memo, useState } from "react";
 import { useMinuteNow } from "../../hooks/useMinuteNow";
 import { buildApiAssetUrl } from "../../lib/api";
+import { mediaKindFromMime, mediaKindFromName } from "../../lib/media";
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
 import { ActivityBatchView, SmoothTextBlock } from "./ActivityBatchView";
@@ -47,6 +49,7 @@ export const TurnItem = memo(function TurnItem({
   hasExternalSession = false,
   onOpenFile,
   onOpenFileRef,
+  onOpenMediaRef,
   onInspectTurn,
   onResumeTurn,
   onPreviewImages,
@@ -63,6 +66,7 @@ export const TurnItem = memo(function TurnItem({
   hasExternalSession?: boolean;
   onOpenFile: (relPath: string, opts?: OpenFileOptions) => void;
   onOpenFileRef?: (ref: string) => void;
+  onOpenMediaRef?: (ref: string, alt?: string) => void;
   onInspectTurn: (turnId: string) => void;
   onResumeTurn?: (turn: StoredTurn) => void;
   onPreviewImages: (images: PreviewImageItem[], index: number) => void;
@@ -266,6 +270,7 @@ export const TurnItem = memo(function TurnItem({
                           src: buildApiAssetUrl(item.previewUrl!),
                           name: item.name ?? "Uploaded image",
                           size: item.size,
+                          kind: mediaKindFromMime(item.mimeType) ?? "image",
                         })),
                         idx,
                       )
@@ -286,8 +291,43 @@ export const TurnItem = memo(function TurnItem({
 
           {fileChips.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
-              {fileChips.map((c, idx) =>
-                c.kind === "upload" ? (
+              {fileChips.map((c, idx) => {
+                const uploadKind =
+                  c.kind === "upload" && c.previewUrl
+                    ? mediaKindFromMime(c.mimeType) ?? mediaKindFromName(c.name ?? c.path)
+                    : null;
+                if (uploadKind === "video" || uploadKind === "audio") {
+                  const src = buildApiAssetUrl(c.previewUrl!);
+                  return (
+                    <Button
+                      key={`${c.path}-${idx}`}
+                      variant="bare"
+                      size="auto"
+                      onClick={() =>
+                        onPreviewImages(
+                          [
+                            {
+                              src,
+                              name: c.name ?? c.path,
+                              size: c.size,
+                              kind: uploadKind,
+                            },
+                          ],
+                          0,
+                        )
+                      }
+                      title={`Xem ${c.name ?? c.path}`}
+                      className="gap-1.5 text-[11px] font-mono px-2 py-0.5 bg-white/[0.06] border border-white/[0.08] text-coastal-200 hover:bg-white/[0.1]"
+                    >
+                      <Play className="w-3 h-3 shrink-0" />
+                      <span className="truncate max-w-44">{c.name ?? c.path}</span>
+                      {c.size ? (
+                        <span className="text-[10px] text-zinc-500">{formatBytes(c.size)}</span>
+                      ) : null}
+                    </Button>
+                  );
+                }
+                return c.kind === "upload" ? (
                   <span
                     key={`${c.path}-${idx}`}
                     title={c.path}
@@ -311,8 +351,8 @@ export const TurnItem = memo(function TurnItem({
                     {c.path}
                     {c.startLine ? `:${c.startLine}-${c.endLine}` : ""}
                   </Button>
-                ),
-              )}
+                );
+              })}
             </div>
           )}
 
@@ -335,6 +375,7 @@ export const TurnItem = memo(function TurnItem({
                 active={isLive && isLastSegment}
                 onStreamProgress={onStreamProgress}
                 onOpenFileRef={onOpenFileRef}
+                onOpenMediaRef={onOpenMediaRef}
                 onPreviewImages={onPreviewImages}
               />
             );
