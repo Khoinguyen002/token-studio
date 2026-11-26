@@ -623,7 +623,7 @@ export const ChatComposer = memo(function ChatComposer({
           }`}
         >
           {canSwitchProject && (
-            <div className="relative px-1.5 sm:px-2 pt-0.5 pb-1 sm:pb-1.5 flex items-center">
+            <div className="relative p-1.5 sm:p-2 flex items-center">
               <div ref={projectMenuRef} className="min-w-0 flex sm:relative">
                 <Button
                   align="start"

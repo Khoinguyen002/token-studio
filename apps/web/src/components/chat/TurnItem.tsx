@@ -17,6 +17,7 @@ import {
   Undo2,
 } from "lucide-react";
 import { memo, useState } from "react";
+import { useMinuteNow } from "../../hooks/useMinuteNow";
 import { buildApiAssetUrl } from "../../lib/api";
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
@@ -25,10 +26,18 @@ import {
   buildTurnTimelineSegments,
   formatBytes,
   formatElapsed,
+  formatRelativeAgo,
   parseSystemWakeupPrompt,
   type OpenFileOptions,
 } from "./formatters";
 import type { PreviewImageItem } from "./ImagePreviewModal";
+
+/** Finished-at -> "5m ago"; subscribes to a shared minute ticker. */
+const FinishedAgo = memo(function FinishedAgo({ at }: { at: number }) {
+  const now = useMinuteNow();
+  const label = formatRelativeAgo(at, now);
+  return label ? <>{label}</> : null;
+});
 
 export const TurnItem = memo(function TurnItem({
   turn,
@@ -92,6 +101,8 @@ export const TurnItem = memo(function TurnItem({
   const wakeupDuration = wakeupInfo
     ? (wakeupInfo.durationLabel ?? formatElapsed(turn.durationMs))
     : null;
+  // Older rows predate `finishedAt`; derive it from start + duration.
+  const finishedAt = turn.finishedAt ?? turn.startedAt + (turn.durationMs ?? 0);
 
   return (
     <div className={isHistorical ? "space-y-3 agy-turn-virtual" : "space-y-3"}>
@@ -401,6 +412,14 @@ export const TurnItem = memo(function TurnItem({
             <>
               <span className="text-zinc-700">·</span>
               <span className="font-mono tabular-nums">{(turn.durationMs / 1000).toFixed(1)}s</span>
+            </>
+          )}
+          {!isLive && finishedAt > 0 && (
+            <>
+              <span className="text-zinc-700">·</span>
+              <span className="font-mono tabular-nums text-zinc-500/80">
+                <FinishedAgo at={finishedAt} />
+              </span>
             </>
           )}
           {turn.status === "aborted" && (

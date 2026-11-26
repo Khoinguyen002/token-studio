@@ -80,6 +80,19 @@ export function formatElapsed(ms?: number): string | null {
   return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
+/** Short "time since" label for finished turns: `just now`, `5m ago`, `3h ago`, `2d ago`. */
+export function formatRelativeAgo(ts?: number, now = Date.now()): string | null {
+  if (ts === undefined || !Number.isFinite(ts) || ts <= 0) return null;
+  const mins = Math.floor(Math.max(0, now - ts) / 60_000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d ago`;
+  return `${Math.floor(days / 30)}mo ago`;
+}
+
 /** Strip MCP server prefixes (`studio_node:`, `mcp__studio_node__`) to the bare tool name. */
 function toolBaseName(toolName: string): string {
   const lower = toolName.trim().toLowerCase();
