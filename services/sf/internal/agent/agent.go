@@ -15,7 +15,9 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -700,6 +702,116 @@ func buildExecCmd(command string) *exec.Cmd {
 	return cmd
 }
 
+var envVarRefRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+func expandEnvTemplate(val string, lookup func(string) (string, bool)) string {
+	return envVarRefRe.ReplaceAllStringFunc(val, func(match string) string {
+		name := match[2 : len(match)-1]
+		if resolved, ok := lookup(name); ok {
+			return resolved
+		}
+		return match
+	})
+}
+
+func mergeProcessEnv(base []string, extra map[string]string, expandKeys []string, caseInsensitive bool) []string {
+	type envKV struct {
+		key string
+		val string
+	}
+	normKey := func(k string) string {
+		if caseInsensitive {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+
+	entries := make([]envKV, 0, len(base)+len(extra))
+	indexByNorm := make(map[string]int, len(base)+len(extra))
+	for _, item := range base {
+		eq := strings.IndexByte(item, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := item[:eq]
+		v := item[eq+1:]
+		nk := normKey(k)
+		if idx, exists := indexByNorm[nk]; exists {
+			entries[idx] = envKV{key: k, val: v}
+		} else {
+			indexByNorm[nk] = len(entries)
+			entries = append(entries, envKV{key: k, val: v})
+		}
+	}
+
+	if len(extra) > 0 {
+		baseLookup := func(name string) (string, bool) {
+			if idx, ok := indexByNorm[normKey(name)]; ok {
+				return entries[idx].val, true
+			}
+			return "", false
+		}
+		expandSet := make(map[string]bool, len(expandKeys))
+		for _, k := range expandKeys {
+			expandSet[normKey(k)] = true
+		}
+
+		extraKeys := make([]string, 0, len(extra))
+		for k := range extra {
+			extraKeys = append(extraKeys, k)
+		}
+		sort.Strings(extraKeys)
+
+		for _, k := range extraKeys {
+			val := extra[k]
+			nk := normKey(k)
+			if expandSet[nk] {
+				val = expandEnvTemplate(val, baseLookup)
+			}
+			if idx, exists := indexByNorm[nk]; exists {
+				entries[idx] = envKV{key: k, val: val}
+			} else {
+				indexByNorm[nk] = len(entries)
+				entries = append(entries, envKV{key: k, val: val})
+			}
+		}
+	}
+
+	out := make([]string, 0, len(entries))
+	for _, kv := range entries {
+		out = append(out, kv.key+"="+kv.val)
+	}
+	return out
+}
+
+func buildExecCmdForRequest(req protocol.ExecStartRequest) *exec.Cmd {
+	if !req.Direct && len(req.Args) == 0 {
+		cmd := buildExecCmd(req.Command)
+		if len(req.Env) > 0 {
+			cmd.Env = mergeProcessEnv(os.Environ(), req.Env, req.ExpandEnvKeys, runtime.GOOS == "windows")
+		}
+		return cmd
+	}
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		if resolved, err := exec.LookPath(req.Command); err == nil {
+			ext := strings.ToLower(filepath.Ext(resolved))
+			if ext == ".cmd" || ext == ".bat" {
+				cmdArgs := make([]string, 0, 3+len(req.Args))
+				cmdArgs = append(cmdArgs, "/d", "/c", resolved)
+				cmdArgs = append(cmdArgs, req.Args...)
+				cmd = exec.Command("cmd.exe", cmdArgs...)
+			}
+		}
+	}
+	if cmd == nil {
+		cmd = exec.Command(req.Command, req.Args...)
+	}
+	cmd.Env = mergeProcessEnv(os.Environ(), req.Env, req.ExpandEnvKeys, runtime.GOOS == "windows")
+	return cmd
+}
+
 func (c *Client) handleOpenExecStream(ctx context.Context, sendFrame func(protocol.ControlFrame) error, streamID string) {
 	if streamID == "" {
 		return
@@ -771,7 +883,7 @@ func (c *Client) handleOpenExecStream(ctx context.Context, sendFrame func(protoc
 		waitClientClose()
 		return
 	}
-	cmd := buildExecCmd(req.Command)
+	cmd := buildExecCmdForRequest(req)
 	prepareExecCmd(cmd)
 	if dir != "" {
 		cmd.Dir = dir

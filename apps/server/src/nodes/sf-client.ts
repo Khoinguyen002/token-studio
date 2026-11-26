@@ -1428,7 +1428,14 @@ export class SfClient {
 
   openExecStream(
     nodeId: string,
-    opts: { command: string; dir?: string } & SfExecStreamCallbacks,
+    opts: {
+      command: string;
+      args?: string[];
+      env?: Record<string, string>;
+      expandEnvKeys?: string[];
+      dir?: string;
+      direct?: boolean;
+    } & SfExecStreamCallbacks,
   ): Promise<SfExecStream> {
     if (!this.isConfigured()) {
       return Promise.reject(
@@ -1448,10 +1455,16 @@ export class SfClient {
       return Promise.reject(new SfHubError(pathErr, 400));
     }
 
-    const startPayload = Buffer.from(
-      JSON.stringify(dir ? { command: opts.command, dir } : { command: opts.command }),
-      "utf8",
-    );
+    const reqObj: Record<string, unknown> = { command: opts.command };
+    if (dir) reqObj.dir = dir;
+    if (opts.args && opts.args.length > 0) reqObj.args = opts.args;
+    if (opts.env && Object.keys(opts.env).length > 0) reqObj.env = opts.env;
+    if (opts.expandEnvKeys && opts.expandEnvKeys.length > 0) {
+      reqObj.expand_env_keys = opts.expandEnvKeys;
+    }
+    if (opts.direct) reqObj.direct = true;
+
+    const startPayload = Buffer.from(JSON.stringify(reqObj), "utf8");
     const startFrame = encodeFrame(EXEC_FRAME_START, startPayload);
     const url = this.wsUrl("/tunnel/client-exec", { node_id: nodeId });
 

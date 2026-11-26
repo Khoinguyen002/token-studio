@@ -19,8 +19,12 @@ const (
 )
 
 type ExecStartRequest struct {
-	Command string `json:"command"`
-	Dir     string `json:"dir,omitempty"`
+	Command       string            `json:"command"`
+	Args          []string          `json:"args,omitempty"`
+	Env           map[string]string `json:"env,omitempty"`
+	ExpandEnvKeys []string          `json:"expand_env_keys,omitempty"`
+	Dir           string            `json:"dir,omitempty"`
+	Direct        bool              `json:"direct,omitempty"`
 }
 
 type ExecExitPayload struct {

@@ -4,7 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import type {
   InlineCodeColor,
+  McpPrefOverride,
   McpServerConfig,
+  McpTestCacheEntry,
   NodeConfigOverride,
   RulePreference,
   SkillPreference,
@@ -25,6 +27,11 @@ export interface StoredConfig {
   skillPrefs?: Record<string, SkillPreference>;
   rulePrefs?: Record<string, RulePreference>;
   mcpServers?: Record<string, McpServerConfig>;
+  nodeMcpServers?: Record<string, Record<string, McpServerConfig>>;
+  projectMcpServers?: Record<string, Record<string, McpServerConfig>>;
+  mcpPrefs?: Record<string, McpPrefOverride>;
+  mcpSecrets?: Record<string, Record<string, string>>;
+  mcpTestCache?: Record<string, McpTestCacheEntry>;
 }
 
 export type StudioAuthMode = "token" | "cf-access";

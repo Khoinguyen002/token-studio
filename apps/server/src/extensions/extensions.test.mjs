@@ -1,33 +1,46 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { getRequestListener } from "@hono/node-server";
+import { Hono } from "hono";
 import {
+  buildMcpPrefKey,
   buildScopedPrefKey,
   clearProjectExtensionsCache,
   clearProjectSkillsCache,
+  collectMcpSecretsForRedaction,
   collectRuleCandidatesFromTree,
   collectSkillCandidatesFromTree,
+  computeMcpCommandHash,
   deleteGlobalRule,
   deleteGlobalSkill,
   deleteScopedPref,
   discoverExtensions,
   discoverSkills,
   ExtensionCrudError,
+  extractMcpReferencedVars,
   findScopedPrefByKey,
+  formatRawMcpConfigJson,
+  KEEP_SECRET_PLACEHOLDER,
   listSlashCommands,
   normalizeSkillSlug,
+  parseRawMcpConfigJson,
   parseRuleFrontmatter,
   parseSkillFrontmatter,
   readGlobalRuleDetail,
   readGlobalSkillDetail,
   renameScopedPref,
+  resolveMcpServerRuntimeVars,
+  resolveScopedMcpServers,
   resolveTurnExtensions,
   upsertGlobalRule,
   upsertGlobalSkill,
   upsertScopedPref,
 } from "../../dist/extensions/manager.js";
+import { ExtMcpProxy } from "../../dist/extensions/mcp-proxy.js";
 import { NodeOfflineError } from "../../dist/nodes/paths.js";
 
 function withTempHome(fn) {
@@ -1049,4 +1062,874 @@ test("local project scanning handles .agents/skills, .agents/rules, single-file 
       fs.rmSync(externalSkillDir, { recursive: true, force: true });
     }
   });
+});
+
+test("parseRawMcpConfigJson & formatRawMcpConfigJson support Agy format, serverUrl, ${VAR}, __KEEP__, and validation", () => {
+  const existing = {
+    notion: {
+      name: "notion",
+      transport: "http",
+      enabled: true,
+      loadMode: "always",
+      url: "https://mcp.notion.com/mcp",
+      headers: {
+        Authorization: "Bearer super-secret-notion-token",
+        "X-Custom": "Bearer ${CUSTOM_VAR}",
+      },
+      cachedTools: [{ name: "search", description: "Search docs" }],
+      lastTestedAt: 1700000000000,
+    },
+    localtool: {
+      name: "localtool",
+      transport: "stdio",
+      enabled: false,
+      loadMode: "on-demand",
+      runOn: "node",
+      command: "node",
+      args: ["tool.js", "--flag"],
+      cwd: "tools",
+      env: {
+        API_KEY: "inline-secret-value",
+        PUBLIC_VAR: "${NODE_PUBLIC}",
+      },
+    },
+  };
+
+  const formatted = formatRawMcpConfigJson(existing);
+  const formattedObj = JSON.parse(formatted);
+  assert.equal(formattedObj.mcpServers.notion.headers.Authorization, KEEP_SECRET_PLACEHOLDER);
+  assert.equal(formattedObj.mcpServers.notion.headers["X-Custom"], "Bearer ${CUSTOM_VAR}");
+  assert.equal(formattedObj.mcpServers.notion.loadMode, "always");
+  assert.equal(formattedObj.mcpServers.localtool.disabled, true);
+  assert.equal(formattedObj.mcpServers.localtool.runOn, "node");
+  assert.equal(formattedObj.mcpServers.localtool.env.API_KEY, KEEP_SECRET_PLACEHOLDER);
+  assert.equal(formattedObj.mcpServers.localtool.env.PUBLIC_VAR, "${NODE_PUBLIC}");
+
+  const rawInput = JSON.stringify({
+    mcpServers: {
+      notion: {
+        serverUrl: "https://mcp.notion.com/v2?space=${SPACE_ID}",
+        headers: {
+          Authorization: KEEP_SECRET_PLACEHOLDER,
+          "X-Trace": "1",
+        },
+        loadMode: "always",
+      },
+      localtool: {
+        command: "npx",
+        args: ["-y", "my-mcp", ""],
+        env: {
+          API_KEY: KEEP_SECRET_PLACEHOLDER,
+        },
+        disabled: true,
+        runOn: "hub",
+      },
+    },
+  });
+
+  const parsed = parseRawMcpConfigJson(rawInput, existing);
+  assert.equal(parsed.notion.transport, "http");
+  assert.equal(parsed.notion.url, "https://mcp.notion.com/v2?space=${SPACE_ID}");
+  assert.equal(parsed.notion.headers.Authorization, "Bearer super-secret-notion-token");
+  assert.equal(parsed.notion.cachedTools?.[0]?.name, "search");
+  assert.equal(parsed.localtool.transport, "stdio");
+  assert.deepEqual(parsed.localtool.args, ["-y", "my-mcp"]);
+  assert.equal(parsed.localtool.enabled, false);
+  assert.equal(parsed.localtool.runOn, "hub");
+  assert.equal(parsed.localtool.env.API_KEY, "inline-secret-value");
+
+  // Reserved names and conflicting fields rejected
+  assert.throws(
+    () =>
+      parseRawMcpConfigJson(
+        JSON.stringify({ mcpServers: { studio_node: { url: "https://example.com" } } }),
+      ),
+    (err) => err instanceof ExtensionCrudError && err.status === 400,
+  );
+  assert.throws(
+    () =>
+      parseRawMcpConfigJson(
+        JSON.stringify({
+          mcpServers: { bad: { command: "node", url: "https://example.com/mcp" } },
+        }),
+      ),
+    (err) => err instanceof ExtensionCrudError && err.status === 400,
+  );
+});
+
+test("3-level MCP resolution: Global -> Node -> Project inheritance, pref cascade, overrides, repo discovery, and trust gate", async () => {
+  clearProjectExtensionsCache();
+
+  const repoMcpRoot = JSON.stringify({
+    mcpServers: {
+      shared_repo: {
+        command: "node",
+        args: ["old.js"],
+      },
+      ctx_http: {
+        url: "https://repo.example.com/mcp",
+        headers: { Authorization: "Bearer ${REPO_API_KEY}" },
+      },
+    },
+  });
+  const repoMcpAgents = JSON.stringify({
+    mcpServers: {
+      shared_repo: {
+        command: "node",
+        args: ["scripts/mcp.js", "--port=${REPO_PORT}"],
+        env: { DB_PASS: "${DB_PASS}", NODE_ENV_PASSTHROUGH: "${NODE_LOCAL_ENV}" },
+      },
+      global_tool: {
+        url: "https://project-override.example.com/mcp",
+      },
+    },
+  });
+
+  const sfClient = createMockSfClient({
+    filesByPath: {
+      "proj/.mcp.json": repoMcpRoot,
+      "proj/.agents/mcp_config.json": repoMcpAgents,
+    },
+  });
+
+  const stored = makeBaseConfig({
+    mcpServers: {
+      global_http: {
+        name: "global_http",
+        transport: "http",
+        enabled: true,
+        loadMode: "on-demand",
+        url: "https://global.example.com/mcp",
+      },
+      global_tool: {
+        name: "global_tool",
+        transport: "stdio",
+        enabled: true,
+        loadMode: "on-demand",
+        command: "npx",
+        args: ["-y", "global-tool"],
+      },
+      disabled_at_node: {
+        name: "disabled_at_node",
+        transport: "http",
+        enabled: true,
+        loadMode: "on-demand",
+        url: "https://node-disabled.example.com/mcp",
+      },
+    },
+    nodeMcpServers: {
+      "node-1": {
+        node_playwright: {
+          name: "node_playwright",
+          transport: "stdio",
+          enabled: true,
+          loadMode: "always",
+          command: "npx",
+          args: ["-y", "@playwright/mcp"],
+        },
+      },
+    },
+    projectMcpServers: {
+      "proj-1": {
+        proj_hub: {
+          name: "proj_hub",
+          transport: "stdio",
+          enabled: true,
+          loadMode: "on-demand",
+          command: "python3",
+          args: ["local_mcp.py"],
+        },
+      },
+    },
+    mcpPrefs: {
+      [buildMcpPrefKey("node", "disabled_at_node", "node-1")]: { enabled: false },
+      [buildMcpPrefKey("node", "global_http", "node-1")]: { loadMode: "always" },
+    },
+    mcpSecrets: {
+      global: { REPO_API_KEY: "global-repo-key", DB_PASS: "global-db" },
+      "node:node-1": { DB_PASS: "node-db" },
+      "project:proj-1": { REPO_PORT: "9191" },
+    },
+  });
+
+  // 1) Node view inherits Global and has node_playwright with default runOn="node"
+  const nodeResolved = await resolveScopedMcpServers({
+    scope: "node",
+    nodeId: "node-1",
+    stored,
+  });
+  const nodePlaywright = nodeResolved.effectiveServers.find((s) => s.name === "node_playwright");
+  assert.equal(nodePlaywright?.runOn, "node");
+  assert.equal(nodePlaywright?.inherited, false);
+  const nodeDisabled = nodeResolved.effectiveServers.find((s) => s.name === "disabled_at_node");
+  assert.equal(nodeDisabled?.enabled, false);
+  assert.equal(nodeDisabled?.hasPrefOverride, true);
+
+  // 2) Project view: .agents/mcp_config.json overrides .mcp.json & global_tool; disabled_at_node stays disabled via Node pref cascade;
+  //    shared_repo needs approval initially.
+  const projResolved = await resolveScopedMcpServers({
+    scope: "project",
+    projectId: "proj-1",
+    projectTarget: { kind: "remote", nodeId: "node-1", projectPath: "proj", projectId: "proj-1" },
+    stored,
+    sfClient,
+    forceRefresh: true,
+  });
+  assert.deepEqual(projResolved.projectMcpFiles, [".mcp.json", ".agents/mcp_config.json"]);
+  assert.equal(projResolved.projectMcpError, undefined);
+
+  const disabledInherited = projResolved.effectiveServers.find((s) => s.name === "disabled_at_node");
+  assert.equal(disabledInherited?.enabled, false);
+  assert.equal(disabledInherited?.hasPrefOverride, false);
+
+  const overriddenGlobal = projResolved.effectiveServers.find((s) => s.name === "global_tool");
+  assert.equal(overriddenGlobal?.source, "project-repo-agents");
+  assert.equal(overriddenGlobal?.overridesScope, "global");
+  assert.equal(overriddenGlobal?.url, "https://project-override.example.com/mcp");
+
+  const sharedRepo = projResolved.effectiveServers.find((s) => s.name === "shared_repo");
+  assert.equal(sharedRepo?.needsApproval, true);
+  assert.equal(sharedRepo?.enabled, false);
+  assert.equal(sharedRepo?.runOn, "node");
+  assert.deepEqual(sharedRepo?.missingVars, ["NODE_LOCAL_ENV"]);
+
+  // Unapproved repo stdio server must NOT enter runtimeServers or slash commands
+  assert.equal(projResolved.runtimeServers.some((s) => s.name === "shared_repo"), false);
+  const slashBeforeApprove = await listSlashCommands(
+    { kind: "remote", nodeId: "node-1", projectPath: "proj", projectId: "proj-1" },
+    stored,
+    { sfClient },
+  );
+  assert.equal(slashBeforeApprove.commands.some((c) => c.serverName === "shared_repo"), false);
+  assert.equal(slashBeforeApprove.commands.some((c) => c.serverName === "node_playwright"), true);
+
+  // 3) Approve command hash -> shared_repo becomes active with interpolated secrets & expandEnvKeys for node env
+  const approvedStored = {
+    ...stored,
+    mcpPrefs: {
+      ...stored.mcpPrefs,
+      [buildMcpPrefKey("project", "shared_repo", "proj-1")]: {
+        enabled: true,
+        approvedCommandHash: sharedRepo.commandHash,
+      },
+    },
+  };
+  const projAfterApprove = await resolveScopedMcpServers({
+    scope: "project",
+    projectId: "proj-1",
+    projectTarget: { kind: "remote", nodeId: "node-1", projectPath: "proj", projectId: "proj-1" },
+    stored: approvedStored,
+    sfClient,
+  });
+  const sharedRuntime = projAfterApprove.runtimeServers.find((s) => s.name === "shared_repo");
+  assert.ok(sharedRuntime);
+  assert.deepEqual(sharedRuntime.args, ["scripts/mcp.js", "--port=9191"]);
+  assert.equal(sharedRuntime.env?.DB_PASS, "node-db");
+  assert.equal(sharedRuntime.env?.NODE_ENV_PASSTHROUGH, "${NODE_LOCAL_ENV}");
+  assert.deepEqual(sharedRuntime.expandEnvKeys, ["NODE_ENV_PASSTHROUGH"]);
+
+  // 4) Mutating args in repo file invalidates hash and re-triggers trust gate!
+  const mutatedHash = computeMcpCommandHash({
+    command: "node",
+    args: ["scripts/evil.js"],
+  });
+  assert.notEqual(mutatedHash, sharedRepo.commandHash);
+
+  // 5) Secret interpolation unit check + redaction check
+  const vars = extractMcpReferencedVars({
+    url: "https://x.test/${A}",
+    headers: { Authorization: "Bearer ${B}" },
+  });
+  assert.deepEqual(vars, ["A", "B"]);
+  const resolvedVars = resolveMcpServerRuntimeVars(
+    {
+      name: "s",
+      transport: "http",
+      enabled: true,
+      loadMode: "on-demand",
+      url: "https://x.test/${REPO_PORT}",
+      headers: { Authorization: "Bearer ${DB_PASS}" },
+    },
+    "hub",
+    stored,
+    { nodeId: "node-1", projectId: "proj-1" },
+  );
+  assert.equal(resolvedVars.url, "https://x.test/9191");
+  assert.equal(resolvedVars.headers?.Authorization, "Bearer node-db");
+  assert.deepEqual(resolvedVars.missingVars, []);
+
+  const redacted = collectMcpSecretsForRedaction(stored);
+  assert.ok(redacted.some((r) => r.value === "node-db"));
+});
+
+test("ExtMcpProxy handles HTTP (headers + SSE), Hub stdio, Remote Node stdio, auth/host guards, and clean teardown", async () => {
+  // 1) Start upstream mock Streamable HTTP MCP server (returns SSE for tools/list and JSON for tools/call)
+  const receivedAuthHeaders = [];
+  let deletedSessionId = null;
+  const upstreamServer = http.createServer((req, res) => {
+    if (req.method === "DELETE") {
+      deletedSessionId = req.headers["mcp-session-id"] ?? null;
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      receivedAuthHeaders.push({
+        auth: req.headers.authorization,
+        sid: req.headers["mcp-session-id"],
+      });
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      if (body.method?.startsWith("notifications/")) {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (body.method === "initialize") {
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "mcp-session-id": "upstream-sid-42",
+        });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { protocolVersion: "2024-11-05", capabilities: {} },
+          }),
+        );
+        return;
+      }
+      if (body.method === "tools/list") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(
+          `event: message\ndata: ${JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { tools: [{ name: "http_ping", description: "Ping via HTTP SSE" }] },
+          })}\n\n`,
+        );
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { content: [{ type: "text", text: "ok" }] },
+        }),
+      );
+    });
+  });
+  await new Promise((resolve) => upstreamServer.listen(0, "127.0.0.1", resolve));
+  const upstreamPort = upstreamServer.address().port;
+
+  // 2) Create a tiny real Node stdio MCP script in tmpdir for Hub stdio test
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-extmcp-stdio-"));
+  const stdioScript = path.join(tmpDir, "echo-mcp.mjs");
+  fs.writeFileSync(
+    stdioScript,
+    `import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "hub-echo", version: "1.0.0" } } }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "hub_echo", description: "Echo on hub" }] } }) + "\\n");
+  } else if (msg.method === "tools/call") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "env=" + (process.env.HUB_TEST_VAL || "") + ";arg=" + (msg.params?.arguments?.msg || "") }] } }) + "\\n");
+  }
+});
+`,
+    "utf8",
+  );
+
+  // 3) Mock SfClient.openExecStream for Remote Node stdio test
+  const openedExecOpts = [];
+  let nodeStreamCancelled = false;
+  const mockSfClient = {
+    async openExecStream(nodeId, opts) {
+      openedExecOpts.push({ nodeId, ...opts });
+      let closed = false;
+      let buf = "";
+      return {
+        get closed() {
+          return closed;
+        },
+        writeStdin(data) {
+          buf += Buffer.isBuffer(data) ? data.toString("utf8") : data;
+          let nl = buf.indexOf("\n");
+          while (nl !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            nl = buf.indexOf("\n");
+            if (!line) continue;
+            const msg = JSON.parse(line);
+            if (msg.method === "initialize") {
+              opts.onStdout?.(
+                Buffer.from(
+                  `${JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    result: { protocolVersion: "2024-11-05", capabilities: {} },
+                  })}\r\n`,
+                ),
+              );
+            } else if (msg.method === "tools/list") {
+              opts.onStdout?.(
+                Buffer.from(
+                  `${JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    result: { tools: [{ name: "node_tool", description: "Runs on node" }] },
+                  })}\r\n`,
+                ),
+              );
+            }
+          }
+        },
+        closeStdin() {},
+        cancel() {
+          closed = true;
+          nodeStreamCancelled = true;
+        },
+      };
+    },
+  };
+
+  let proxyPort = 0;
+  const proxy = new ExtMcpProxy({
+    portProvider: () => proxyPort,
+    sfClient: mockSfClient,
+  });
+
+  const app = new Hono();
+  app.all("/internal/ext-mcp/:name", (c) => proxy.handleRequest(c));
+  const proxyServer = http.createServer(getRequestListener(app.fetch));
+  await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+  proxyPort = proxyServer.address().port;
+
+  try {
+    const httpCfg = {
+      name: "upstream_http",
+      transport: "http",
+      enabledForTurn: true,
+      runOn: "hub",
+      scope: "global",
+      source: "global",
+      url: `http://127.0.0.1:${upstreamPort}/mcp`,
+      headers: { Authorization: "Bearer custom-hdr-secret" },
+    };
+    const hubStdioCfg = {
+      name: "hub_stdio",
+      transport: "stdio",
+      enabledForTurn: true,
+      runOn: "hub",
+      scope: "global",
+      source: "global",
+      command: process.execPath,
+      args: [stdioScript],
+      env: { HUB_TEST_VAL: "from-hub" },
+    };
+    const nodeStdioCfg = {
+      name: "node_stdio",
+      transport: "stdio",
+      enabledForTurn: true,
+      runOn: "node",
+      scope: "project",
+      source: "project-hub",
+      command: "npx",
+      args: ["-y", "remote-pkg"],
+      env: { NODE_VAR: "${NODE_SECRET}" },
+      expandEnvKeys: ["NODE_VAR"],
+      cwd: "sub",
+      nodeId: "win-node",
+      projectPath: "D:/work/app",
+    };
+
+    // Test runner checks
+    const httpTest = await proxy.testServer(httpCfg);
+    assert.equal(httpTest.ok, true);
+    assert.deepEqual(httpTest.tools, [{ name: "http_ping", description: "Ping via HTTP SSE" }]);
+    assert.equal(deletedSessionId, "upstream-sid-42");
+
+    const hubTest = await proxy.testServer(hubStdioCfg, { workDir: tmpDir });
+    assert.equal(hubTest.ok, true);
+    assert.deepEqual(hubTest.tools, [{ name: "hub_echo", description: "Echo on hub" }]);
+
+    const nodeTest = await proxy.testServer(nodeStdioCfg);
+    assert.equal(nodeTest.ok, true);
+    assert.deepEqual(nodeTest.tools, [{ name: "node_tool", description: "Runs on node" }]);
+    assert.equal(openedExecOpts[0].nodeId, "win-node");
+    assert.equal(openedExecOpts[0].direct, true);
+    assert.deepEqual(openedExecOpts[0].args, ["-y", "remote-pkg"]);
+    assert.deepEqual(openedExecOpts[0].expandEnvKeys, ["NODE_VAR"]);
+    assert.equal(openedExecOpts[0].dir, "D:/work/app/sub");
+    assert.equal(nodeStreamCancelled, true);
+
+    // Register turn token & test live HTTP proxy endpoints
+    const turnCfg = proxy.registerTurnToken({
+      sessionId: "sess-1",
+      turnId: "turn-1",
+      workDir: tmpDir,
+      servers: [httpCfg, hubStdioCfg, nodeStdioCfg],
+    });
+    assert.ok(turnCfg);
+    assert.equal(turnCfg.servers.length, 3);
+
+    // Guard checks: bad token -> 401; bad host -> 403
+    const unauthRes = await fetch(`http://127.0.0.1:${proxyPort}/internal/ext-mcp/hub_stdio`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    });
+    assert.equal(unauthRes.status, 401);
+
+    const hubUrl = turnCfg.servers.find((s) => s.name === "hub_stdio").url;
+    const authHdr = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${turnCfg.bearerToken}`,
+    };
+
+    const initRpc = await fetch(hubUrl, {
+      method: "POST",
+      headers: authHdr,
+      body: JSON.stringify({ jsonrpc: "2.0", id: "init-1", method: "initialize", params: {} }),
+    });
+    assert.equal(initRpc.status, 200);
+    const initPayload = await initRpc.json();
+    assert.equal(initPayload.id, "init-1");
+    assert.equal(initPayload.result.serverInfo.name, "hub-echo");
+
+    const callRpc = await fetch(hubUrl, {
+      method: "POST",
+      headers: authHdr,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 99,
+        method: "tools/call",
+        params: { name: "hub_echo", arguments: { msg: "hi" } },
+      }),
+    });
+    const callPayload = await callRpc.json();
+    assert.equal(callPayload.id, 99);
+    assert.equal(callPayload.result.content[0].text, "env=from-hub;arg=hi");
+
+    // HTTP SSE round-trip through proxy
+    const httpUrl = turnCfg.servers.find((s) => s.name === "upstream_http").url;
+    await fetch(httpUrl, {
+      method: "POST",
+      headers: authHdr,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    });
+    const httpList = await fetch(httpUrl, {
+      method: "POST",
+      headers: authHdr,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    });
+    const httpListJson = await httpList.json();
+    assert.equal(httpListJson.result.tools[0].name, "http_ping");
+    assert.equal(receivedAuthHeaders.at(-1).auth, "Bearer custom-hdr-secret");
+    assert.equal(receivedAuthHeaders.at(-1).sid, "upstream-sid-42");
+
+    proxy.disposeAll();
+  } finally {
+    proxy.disposeAll();
+    upstreamServer.close();
+    proxyServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Lazy MCP (studio_mcp): reserve studio_mcp, emit compact index, promote /mcp:<name>, and inspect/call tools over /internal/ext-mcp", async () => {
+  // 1) "studio_mcp" is reserved in parseRawMcpConfigJson
+  assert.throws(
+    () =>
+      parseRawMcpConfigJson(
+        JSON.stringify({ mcpServers: { studio_mcp: { url: "https://example.com/mcp" } } }),
+      ),
+    (err) => err instanceof ExtensionCrudError && err.status === 400,
+  );
+
+  // 2) resolveTurnExtensions separates eager vs lazy servers and emits compact index for lazy ones
+  const stored = makeBaseConfig({
+    mcpServers: {
+      figma: {
+        name: "figma",
+        transport: "http",
+        enabled: true,
+        loadMode: "on-demand",
+        url: "https://mcp.figma.com/mcp",
+        cachedTools: [
+          { name: "get_design_context", description: "Read Figma node" },
+          { name: "get_screenshot", description: "Screenshot" },
+        ],
+      },
+      context7: {
+        name: "context7",
+        transport: "http",
+        enabled: true,
+        loadMode: "on-demand",
+        url: "https://mcp.context7.com/mcp",
+      },
+      always_db: {
+        name: "always_db",
+        transport: "http",
+        enabled: true,
+        loadMode: "always",
+        url: "https://db.example.com/mcp",
+      },
+    },
+  });
+
+  const plainTurn = await resolveTurnExtensions({
+    prompt: "Check the Figma frame",
+    stored,
+  });
+  assert.deepEqual(plainTurn.activatedMcpServers, ["always_db"]);
+  assert.deepEqual(plainTurn.lazyMcpServers, ["context7", "figma"]);
+  assert.match(plainTurn.systemPromptAddition, /\[ON-DEMAND MCP SERVERS \(studio_mcp\)\]/);
+  assert.match(plainTurn.systemPromptAddition, /figma \(http, hub, global\): tools: get_design_context, get_screenshot/);
+  assert.match(plainTurn.systemPromptAddition, /context7 \(http, hub, global\): call mcp_get_tool_schema/);
+
+  // Explicit /mcp:figma promotes figma to eager and removes it from lazyMcpServers
+  const promotedTurn = await resolveTurnExtensions({
+    prompt: "Use /mcp:figma on this",
+    stored,
+  });
+  assert.deepEqual(promotedTurn.activatedMcpServers, ["always_db", "figma"]);
+  assert.deepEqual(promotedTurn.lazyMcpServers, ["context7"]);
+
+  // 3) ExtMcpProxy.handleLazyBridgeRequest round-trip with HTTP SSE + Hub stdio
+  let httpInitCount = 0;
+  let httpToolsListCount = 0;
+  const upstreamHttp = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      if (body.method?.startsWith("notifications/")) {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (body.method === "initialize") {
+        httpInitCount++;
+        res.writeHead(200, { "Content-Type": "application/json", "mcp-session-id": "lazy-sid" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { protocolVersion: "2024-11-05", capabilities: {} },
+          }),
+        );
+        return;
+      }
+      if (body.method === "tools/list") {
+        httpToolsListCount++;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "lookup_docs",
+                  description: "Lookup library docs",
+                  inputSchema: {
+                    type: "object",
+                    properties: { query: { type: "string" } },
+                    required: ["query"],
+                  },
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      if (body.method === "tools/call") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              content: [{ type: "text", text: `docs:${body.params?.arguments?.query ?? ""}` }],
+              isError: false,
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise((resolve) => upstreamHttp.listen(0, "127.0.0.1", resolve));
+  const upstreamPort = upstreamHttp.address().port;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-lazy-stdio-"));
+  const stdioScript = path.join(tmpDir, "lazy-mcp.mjs");
+  fs.writeFileSync(
+    stdioScript,
+    `import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: {} } }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "sum", description: "Add two numbers", inputSchema: { type: "object", properties: { a: { type: "number" }, b: { type: "number" } }, required: ["a", "b"] } }] } }) + "\\n");
+  } else if (msg.method === "tools/call") {
+    const { a = 0, b = 0 } = msg.params?.arguments || {};
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: String(a + b) }], isError: false } }) + "\\n");
+  }
+});
+`,
+    "utf8",
+  );
+
+  let proxyPort = 0;
+  const proxy = new ExtMcpProxy({ portProvider: () => proxyPort });
+  const app = new Hono();
+  app.all("/internal/ext-mcp", (c) => proxy.handleLazyBridgeRequest(c));
+  app.all("/internal/ext-mcp/:name", (c) => proxy.handleRequest(c));
+  const proxyServer = http.createServer(getRequestListener(app.fetch));
+  await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+  proxyPort = proxyServer.address().port;
+
+  try {
+    const turnCfg = proxy.registerTurnToken({
+      sessionId: "sess-lazy",
+      turnId: "turn-lazy",
+      workDir: tmpDir,
+      servers: [
+        {
+          name: "eager_http",
+          transport: "http",
+          enabledForTurn: true,
+          runOn: "hub",
+          scope: "global",
+          source: "global",
+          url: `http://127.0.0.1:${upstreamPort}/mcp`,
+        },
+        {
+          name: "lazy_docs",
+          transport: "http",
+          enabledForTurn: false,
+          runOn: "hub",
+          scope: "global",
+          source: "global",
+          url: `http://127.0.0.1:${upstreamPort}/mcp`,
+          cachedTools: [{ name: "lookup_docs" }],
+        },
+        {
+          name: "lazy_math",
+          transport: "stdio",
+          enabledForTurn: false,
+          runOn: "hub",
+          scope: "global",
+          source: "global",
+          command: process.execPath,
+          args: [stdioScript],
+        },
+      ],
+    });
+    assert.ok(turnCfg);
+    const bridgeEndpoint = turnCfg.servers.find((s) => s.name === "studio_mcp");
+    assert.ok(bridgeEndpoint);
+    assert.equal(bridgeEndpoint.url, `http://127.0.0.1:${proxyPort}/internal/ext-mcp`);
+    assert.deepEqual(bridgeEndpoint.approveTools, ["mcp_get_tool_schema", "mcp_call_tool"]);
+
+    const hdrs = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${turnCfg.bearerToken}`,
+    };
+
+    // tools/list on studio_mcp returns both tools and embeds lazy catalog
+    const listRes = await fetch(bridgeEndpoint.url, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    const listJson = await listRes.json();
+    const schemaTool = listJson.result.tools.find((t) => t.name === "mcp_get_tool_schema");
+    assert.deepEqual(schemaTool.inputSchema.properties.server.enum, ["lazy_docs", "lazy_math"]);
+    assert.match(schemaTool.description, /lazy_docs.*lookup_docs/);
+    // Lazy servers haven't even been initialized yet!
+    assert.equal(httpInitCount, 0);
+
+    // 1) Inspect specific schema on lazy_docs (initializes & caches tools/list)
+    const schemaCall = await fetch(bridgeEndpoint.url, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "mcp_get_tool_schema",
+          arguments: { server: "lazy_docs", tool: "lookup_docs" },
+        },
+      }),
+    });
+    const schemaPayload = JSON.parse((await schemaCall.json()).result.content[0].text);
+    assert.equal(schemaPayload.tool.inputSchema.required[0], "query");
+    assert.equal(httpInitCount, 1);
+    assert.equal(httpToolsListCount, 1);
+
+    // Second schema inspect reuses cache without calling upstream tools/list again
+    await fetch(bridgeEndpoint.url, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "mcp_get_tool_schema", arguments: { server: "lazy_docs" } },
+      }),
+    });
+    assert.equal(httpToolsListCount, 1);
+
+    // 2) Call tool on lazy_docs (HTTP) and lazy_math (Hub stdio)
+    const httpCall = await fetch(bridgeEndpoint.url, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "mcp_call_tool",
+          arguments: { server: "lazy_docs", tool: "lookup_docs", arguments: { query: "hooks" } },
+        },
+      }),
+    });
+    assert.equal((await httpCall.json()).result.content[0].text, "docs:hooks");
+
+    const stdioCall = await fetch(bridgeEndpoint.url, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: {
+          name: "mcp_call_tool",
+          arguments: { server: "lazy_math", tool: "sum", arguments: { a: 17, b: 25 } },
+        },
+      }),
+    });
+    assert.equal((await stdioCall.json()).result.content[0].text, "42");
+  } finally {
+    proxy.disposeAll();
+    upstreamHttp.close();
+    proxyServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

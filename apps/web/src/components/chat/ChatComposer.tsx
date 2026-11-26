@@ -465,6 +465,11 @@ export const ChatComposer = memo(function ChatComposer({
                                 project
                               </span>
                             )}
+                            {item.source === "node" && (
+                              <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/25 text-amber-200">
+                                node
+                              </span>
+                            )}
                             {item.kind !== "skill" && (
                               <span
                                 className={

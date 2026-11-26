@@ -18,6 +18,9 @@ import type {
   LlmRequestDetail,
   LlmRequestSummary,
   LogsStatsResponse,
+  McpPrefOverride,
+  McpRunOn,
+  McpScope,
   McpToolSummary,
   NodePowerAction,
   NodePowerResult,
@@ -26,6 +29,7 @@ import type {
   NodeWolConfig,
   PermissionMode,
   ProjectRecord,
+  PublicMcpSecretEntry,
   PublicMcpServerConfig,
   QueuedMessage,
   RemoteDirEntry,
@@ -576,10 +580,15 @@ export const api = {
       method: "POST",
     }),
 
-  // Extensions: Skills & Rules (.agents) + MCP Servers
-  getExtensions: (projectId?: string | null, opts?: { refresh?: boolean }) => {
+  // Extensions: Skills & Rules (.agents) + 3-level MCP Servers
+  getExtensions: (opts?: {
+    projectId?: string | null;
+    nodeId?: string | null;
+    refresh?: boolean;
+  }) => {
     const params = new URLSearchParams();
-    if (projectId) params.set("projectId", projectId);
+    if (opts?.projectId) params.set("projectId", opts.projectId);
+    if (opts?.nodeId) params.set("nodeId", opts.nodeId);
     if (opts?.refresh) params.set("refresh", "1");
     const qs = params.toString() ? `?${params.toString()}` : "";
     return requestJson<{
@@ -592,11 +601,21 @@ export const api = {
       projectRulesError?: string;
       rules: DiscoveredRule[];
       mcpServers: PublicMcpServerConfig[];
+      mcpRawJson: string;
+      mcpSecrets: PublicMcpSecretEntry[];
+      mcpInheritedSecretKeys: Array<{ key: string; scope: McpScope }>;
+      projectMcpFiles?: string[];
+      projectMcpError?: string;
+      mcpScope: McpScope;
     }>(`/api/extensions${qs}`);
   },
-  getSlashCommands: (projectId?: string | null, opts?: { refresh?: boolean }) => {
+  getSlashCommands: (
+    projectId?: string | null,
+    opts?: { nodeId?: string | null; refresh?: boolean },
+  ) => {
     const params = new URLSearchParams();
     if (projectId) params.set("projectId", projectId);
+    if (opts?.nodeId) params.set("nodeId", opts.nodeId);
     if (opts?.refresh) params.set("refresh", "1");
     const qs = params.toString() ? `?${params.toString()}` : "";
     return requestJson<{
@@ -694,25 +713,77 @@ export const api = {
       { method: "DELETE" },
     ),
   upsertMcpServer: (payload: {
+    scope: McpScope;
+    nodeId?: string;
+    projectId?: string;
+    originalName?: string;
     name: string;
     transport: "stdio" | "http";
     enabled: boolean;
     loadMode: ExtensionLoadMode;
+    runOn?: McpRunOn;
     command?: string;
     args?: string[];
+    cwd?: string;
     envEntries?: Array<{ key: string; value: string }>;
     url?: string;
+    headerEntries?: Array<{ key: string; value: string }>;
     bearerTokenEnvVar?: string;
   }) =>
-    requestJson<{ ok: boolean; server: PublicMcpServerConfig }>("/api/extensions/mcp", {
+    requestJson<{ ok: boolean; server?: PublicMcpServerConfig }>("/api/extensions/mcp", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  deleteMcpServer: (name: string) =>
-    requestJson<{ ok: boolean }>(`/api/extensions/mcp/${encodeURIComponent(name)}`, {
-      method: "DELETE",
-    }),
-  testMcpServer: (name: string) =>
+  saveRawMcpConfig: (payload: {
+    scope: McpScope;
+    nodeId?: string;
+    projectId?: string;
+    rawJson: string;
+  }) =>
+    requestJson<{ ok: boolean; rawJson: string; servers: PublicMcpServerConfig[] }>(
+      "/api/extensions/mcp/raw",
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      },
+    ),
+  updateMcpPref: (
+    name: string,
+    payload: {
+      scope: McpScope;
+      nodeId?: string;
+      projectId?: string;
+      enabled?: boolean;
+      loadMode?: ExtensionLoadMode;
+      approveCommandHash?: string;
+      reset?: boolean;
+    },
+  ) =>
+    requestJson<{ ok: boolean; preference?: McpPrefOverride }>(
+      `/api/extensions/mcp/${encodeURIComponent(name)}/pref`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteMcpServer: (
+    name: string,
+    opts?: { scope?: McpScope; nodeId?: string; projectId?: string },
+  ) => {
+    const params = new URLSearchParams();
+    if (opts?.scope) params.set("scope", opts.scope);
+    if (opts?.nodeId) params.set("nodeId", opts.nodeId);
+    if (opts?.projectId) params.set("projectId", opts.projectId);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return requestJson<{ ok: boolean }>(
+      `/api/extensions/mcp/${encodeURIComponent(name)}${qs}`,
+      { method: "DELETE" },
+    );
+  },
+  testMcpServer: (
+    name: string,
+    opts?: { scope?: McpScope; nodeId?: string; projectId?: string },
+  ) =>
     requestJson<{
       ok: boolean;
       tools: McpToolSummary[];
@@ -721,7 +792,39 @@ export const api = {
       server: PublicMcpServerConfig;
     }>(`/api/extensions/mcp/${encodeURIComponent(name)}/test`, {
       method: "POST",
+      body: JSON.stringify({
+        scope: opts?.scope ?? "global",
+        ...(opts?.nodeId ? { nodeId: opts.nodeId } : {}),
+        ...(opts?.projectId ? { projectId: opts.projectId } : {}),
+      }),
     }),
+  replaceMcpSecrets: (payload: {
+    scope: McpScope;
+    nodeId?: string;
+    projectId?: string;
+    entries: Array<{ key: string; value: string }>;
+  }) =>
+    requestJson<{ ok: boolean; secrets: PublicMcpSecretEntry[] }>(
+      "/api/extensions/mcp/secrets",
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      },
+    ),
+  upsertMcpSecret: (payload: {
+    scope: McpScope;
+    nodeId?: string;
+    projectId?: string;
+    key: string;
+    value: string;
+  }) =>
+    requestJson<{ ok: boolean; secrets: PublicMcpSecretEntry[] }>(
+      "/api/extensions/mcp/secrets",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
 
   // Remote nodes (proxied to ssh-fleet / sf hub)
   listNodes: () =>

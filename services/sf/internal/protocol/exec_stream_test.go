@@ -12,7 +12,14 @@ import (
 func TestExecFrameRoundTrip(t *testing.T) {
 	var buf bytes.Buffer
 
-	startReq, _ := json.Marshal(ExecStartRequest{Command: "echo hi", Dir: "/tmp"})
+	startReq, _ := json.Marshal(ExecStartRequest{
+		Command:       "npx",
+		Args:          []string{"-y", "@modelcontextprotocol/server-filesystem", "/tmp/my dir"},
+		Env:           map[string]string{"FOO": "bar", "TOKEN": "${NODE_TOKEN}"},
+		ExpandEnvKeys: []string{"TOKEN"},
+		Dir:           "/tmp",
+		Direct:        true,
+	})
 	exitPayload, _ := json.Marshal(ExecExitPayload{Code: 7, Error: "boom"})
 
 	cases := []struct {

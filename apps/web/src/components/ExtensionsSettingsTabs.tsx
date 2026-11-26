@@ -2,19 +2,29 @@ import type {
   DiscoveredRule,
   DiscoveredSkill,
   ExtensionLoadMode,
+  McpRunOn,
+  McpScope,
+  McpSourceKind,
+  PublicMcpSecretEntry,
   PublicMcpServerConfig,
 } from "@studio/protocol";
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Code2,
+  KeyRound,
   ListChecks,
   Loader2,
   Pencil,
   Plug,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
+  Server,
+  ShieldAlert,
   Sparkles,
   Terminal,
   Trash2,
@@ -23,7 +33,7 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api } from "../lib/api";
 import type { NotifyFn } from "./ToastViewport";
 
@@ -914,7 +924,19 @@ export function RulesSettingsTab({
 }
 
 interface McpSettingsTabProps {
+  scope: McpScope;
+  nodeId?: string;
+  nodeName?: string;
+  projectId?: string;
+  embedded?: boolean;
   mcpServers: PublicMcpServerConfig[];
+  rawJson: string;
+  secrets: PublicMcpSecretEntry[];
+  inheritedSecretKeys: Array<{ key: string; scope: McpScope }>;
+  projectMcpFiles?: string[];
+  projectMcpError?: string;
+  loading?: boolean;
+  onRefresh?: () => Promise<void>;
   onUpdated: () => Promise<void>;
   onToast: NotifyFn;
 }
@@ -925,10 +947,13 @@ interface McpFormState {
   transport: "stdio" | "http";
   enabled: boolean;
   loadMode: ExtensionLoadMode;
+  runOn: "auto" | McpRunOn;
   command: string;
   argsText: string;
+  cwd: string;
   envEntries: Array<{ key: string; value: string; masked?: boolean }>;
   url: string;
+  headerEntries: Array<{ key: string; value: string; masked?: boolean }>;
   bearerTokenEnvVar: string;
 }
 
@@ -939,10 +964,13 @@ function createEmptyMcpForm(): McpFormState {
     transport: "stdio",
     enabled: true,
     loadMode: "on-demand",
+    runOn: "auto",
     command: "npx",
     argsText: "",
+    cwd: "",
     envEntries: [],
     url: "",
+    headerEntries: [],
     bearerTokenEnvVar: "",
   };
 }
@@ -957,26 +985,200 @@ function splitArgsString(raw: string): string[] {
   return out;
 }
 
-export function McpSettingsTab({ mcpServers, onUpdated, onToast }: McpSettingsTabProps) {
+function formatSourceLabel(source: McpSourceKind, sourceFile?: string): string {
+  switch (source) {
+    case "global":
+      return "Global";
+    case "node":
+      return "Node";
+    case "project-repo-root":
+      return sourceFile || ".mcp.json";
+    case "project-repo-agents":
+      return sourceFile || ".agents/mcp_config.json";
+    case "project-hub":
+      return "Project";
+  }
+}
+
+function formatScopeName(scope: McpScope): string {
+  return scope === "global" ? "Global" : scope === "node" ? "Node" : "Project";
+}
+
+function validateRawMcpJson(raw: string): { valid: boolean; error?: string; count?: number } {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { valid: false, error: "Root phải là JSON object" };
+    }
+    const mcpServers = (parsed as Record<string, unknown>).mcpServers;
+    if (!mcpServers || typeof mcpServers !== "object" || Array.isArray(mcpServers)) {
+      return { valid: false, error: 'Thiếu object "mcpServers"' };
+    }
+    return { valid: true, count: Object.keys(mcpServers as Record<string, unknown>).length };
+  } catch (err) {
+    return { valid: false, error: err instanceof Error ? err.message : "Invalid JSON" };
+  }
+}
+
+function KeyValueListEditor({
+  label,
+  addLabel,
+  entries,
+  keyPlaceholder,
+  valuePlaceholder,
+  maskedPlaceholder,
+  onChange,
+}: {
+  label: string;
+  addLabel: string;
+  entries: Array<{ key: string; value: string; masked?: boolean }>;
+  keyPlaceholder: string;
+  valuePlaceholder: string;
+  maskedPlaceholder: string;
+  onChange: (next: Array<{ key: string; value: string; masked?: boolean }>) => void;
+}) {
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between">
+        <label className="text-[11px] font-medium text-zinc-300">{label}</label>
+        <button
+          type="button"
+          onClick={() => onChange([...entries, { key: "", value: "" }])}
+          className="text-[11px] text-amber-200/90 hover:text-amber-100 flex items-center gap-1"
+        >
+          <Plus className="w-3 h-3" />
+          <span>{addLabel}</span>
+        </button>
+      </div>
+
+      {entries.map((entry, idx) => (
+        <div key={idx} className="flex items-center gap-2">
+          <input
+            value={entry.key}
+            onChange={(e) => {
+              const next = [...entries];
+              next[idx] = { ...entry, key: e.target.value };
+              onChange(next);
+            }}
+            placeholder={keyPlaceholder}
+            className="w-36 sm:w-44 bg-agy-surface border border-white/[0.09] rounded-lg px-2 py-1 text-base sm:text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+          />
+          <input
+            type={entry.masked ? "password" : "text"}
+            value={entry.value === "__KEEP__" ? "" : entry.value}
+            placeholder={entry.masked ? maskedPlaceholder : valuePlaceholder}
+            onChange={(e) => {
+              const next = [...entries];
+              next[idx] = { ...entry, value: e.target.value, masked: false };
+              onChange(next);
+            }}
+            className="flex-1 bg-agy-surface border border-white/[0.09] rounded-lg px-2 py-1 text-base sm:text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+          />
+          <button
+            type="button"
+            onClick={() => onChange(entries.filter((_, i) => i !== idx))}
+            className="p-1 rounded-md text-zinc-500 hover:text-rose-300"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function McpSettingsTab({
+  scope,
+  nodeId,
+  nodeName,
+  projectId,
+  embedded = false,
+  mcpServers,
+  rawJson,
+  secrets,
+  inheritedSecretKeys,
+  projectMcpFiles,
+  projectMcpError,
+  loading = false,
+  onRefresh,
+  onUpdated,
+  onToast,
+}: McpSettingsTabProps) {
+  const [viewMode, setViewMode] = useState<"cards" | "json">("cards");
   const [form, setForm] = useState<McpFormState | null>(null);
   const [saving, setSaving] = useState(false);
   const [testingName, setTestingName] = useState<string | null>(null);
   const [busyName, setBusyName] = useState<string | null>(null);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
 
-  const openEdit = (srv: PublicMcpServerConfig) => {
+  // Raw JSON editor state
+  const [rawDraft, setRawDraft] = useState(rawJson);
+  const [rawDirty, setRawDirty] = useState(false);
+  const [savingRaw, setSavingRaw] = useState(false);
+  const scopeKey = `${scope}:${nodeId ?? ""}:${projectId ?? ""}`;
+  const [prevScopeKey, setPrevScopeKey] = useState(scopeKey);
+  if (prevScopeKey !== scopeKey) {
+    setPrevScopeKey(scopeKey);
+    setForm(null);
+    setRawDraft(rawJson);
+    setRawDirty(false);
+  }
+  useEffect(() => {
+    if (!rawDirty) {
+      setRawDraft(rawJson);
+    }
+  }, [rawJson, rawDirty]);
+
+  // Inline missing-var quick-fill values: key = `${serverName}:${varName}`
+  const [quickSecretInputs, setQuickSecretInputs] = useState<Record<string, string>>({});
+  const [savingQuickSecretKey, setSavingQuickSecretKey] = useState<string | null>(null);
+
+  // Scoped secrets panel state
+  const [secretsOpen, setSecretsOpen] = useState(false);
+  const [secretDrafts, setSecretDrafts] = useState<
+    Array<{ key: string; value: string; masked?: boolean }>
+  >([]);
+  const [secretsDirty, setSecretsDirty] = useState(false);
+  const [savingSecrets, setSavingSecrets] = useState(false);
+  useEffect(() => {
+    if (!secretsDirty) {
+      setSecretDrafts(secrets.map((s) => ({ key: s.key, value: s.value, masked: s.masked })));
+    }
+  }, [secrets, secretsDirty]);
+
+  const scopeTarget = useMemo(
+    () => ({
+      scope,
+      ...(scope === "node" && nodeId ? { nodeId } : {}),
+      ...(scope === "project" && projectId ? { projectId } : {}),
+    }),
+    [scope, nodeId, projectId],
+  );
+
+  const rawValidation = useMemo(() => validateRawMcpJson(rawDraft), [rawDraft]);
+  const ownServers = useMemo(() => mcpServers.filter((s) => !s.inherited), [mcpServers]);
+  const inheritedServers = useMemo(() => mcpServers.filter((s) => Boolean(s.inherited)), [mcpServers]);
+
+  const autoRunOnLabel =
+    form?.transport === "http" ? "Hub" : scope === "global" ? "Hub" : "Node";
+
+  const openEditOrOverride = (srv: PublicMcpServerConfig, asOverride: boolean) => {
+    setViewMode("cards");
     setForm({
-      editingOriginalName: srv.name,
+      editingOriginalName: asOverride ? null : srv.name,
       name: srv.name,
       transport: srv.transport,
       enabled: srv.enabled,
       loadMode: srv.loadMode,
+      runOn: srv.explicitRunOn ?? "auto",
       command: srv.command ?? "",
       argsText: (srv.args ?? [])
         .map((a) => (/\s/.test(a) ? JSON.stringify(a) : a))
         .join(" "),
+      cwd: srv.cwd ?? "",
       envEntries: srv.envEntries.map((e) => ({ ...e })),
       url: srv.url ?? "",
+      headerEntries: (srv.headerEntries ?? []).map((e) => ({ ...e })),
       bearerTokenEnvVar: srv.bearerTokenEnvVar ?? "",
     });
   };
@@ -991,12 +1193,16 @@ export function McpSettingsTab({ mcpServers, onUpdated, onToast }: McpSettingsTa
     setSaving(true);
     try {
       await api.upsertMcpServer({
+        ...scopeTarget,
+        originalName: form.editingOriginalName ?? undefined,
         name: trimmedName,
         transport: form.transport,
         enabled: form.enabled,
         loadMode: form.loadMode,
+        runOn: form.runOn === "auto" ? undefined : form.runOn,
         command: form.transport === "stdio" ? form.command.trim() : undefined,
         args: form.transport === "stdio" ? splitArgsString(form.argsText) : undefined,
+        cwd: form.transport === "stdio" && form.cwd.trim() ? form.cwd.trim() : undefined,
         envEntries:
           form.transport === "stdio"
             ? form.envEntries
@@ -1004,16 +1210,19 @@ export function McpSettingsTab({ mcpServers, onUpdated, onToast }: McpSettingsTa
                 .filter((e) => e.key.length > 0)
             : undefined,
         url: form.transport === "http" ? form.url.trim() : undefined,
+        headerEntries:
+          form.transport === "http"
+            ? form.headerEntries
+                .map((e) => ({ key: e.key.trim(), value: e.value }))
+                .filter((e) => e.key.length > 0)
+            : undefined,
         bearerTokenEnvVar:
           form.transport === "http" && form.bearerTokenEnvVar.trim()
             ? form.bearerTokenEnvVar.trim()
             : undefined,
       });
-      // If renamed while editing, remove old name cleanly
-      if (form.editingOriginalName && form.editingOriginalName !== trimmedName) {
-        await api.deleteMcpServer(form.editingOriginalName).catch(() => {});
-      }
       setForm(null);
+      setRawDirty(false);
       await onUpdated();
       onToast(`Đã lưu MCP server "${trimmedName}".`, "success");
     } catch (err) {
@@ -1023,23 +1232,58 @@ export function McpSettingsTab({ mcpServers, onUpdated, onToast }: McpSettingsTa
     }
   };
 
+  const handleSaveRawJson = async () => {
+    if (!rawValidation.valid) {
+      onToast(rawValidation.error || "JSON chưa hợp lệ", "warning");
+      return;
+    }
+    setSavingRaw(true);
+    try {
+      const res = await api.saveRawMcpConfig({
+        ...scopeTarget,
+        rawJson: rawDraft,
+      });
+      setRawDraft(res.rawJson);
+      setRawDirty(false);
+      await onUpdated();
+      onToast(`Đã lưu ${formatScopeName(scope)} mcp_config.json.`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to save raw mcp_config.json", "error");
+    } finally {
+      setSavingRaw(false);
+    }
+  };
+
   const handleQuickPatch = async (
     srv: PublicMcpServerConfig,
     patch: { enabled?: boolean; loadMode?: ExtensionLoadMode },
   ) => {
     setBusyName(srv.name);
     try {
-      await api.upsertMcpServer({
-        name: srv.name,
-        transport: srv.transport,
-        enabled: patch.enabled ?? srv.enabled,
-        loadMode: patch.loadMode ?? srv.loadMode,
-        command: srv.command,
-        args: srv.args,
-        envEntries: srv.envEntries.map((e) => ({ key: e.key, value: e.value })),
-        url: srv.url,
-        bearerTokenEnvVar: srv.bearerTokenEnvVar,
-      });
+      if (srv.editable) {
+        await api.upsertMcpServer({
+          ...scopeTarget,
+          originalName: srv.name,
+          name: srv.name,
+          transport: srv.transport,
+          enabled: patch.enabled ?? srv.enabled,
+          loadMode: patch.loadMode ?? srv.loadMode,
+          runOn: srv.explicitRunOn,
+          command: srv.command,
+          args: srv.args,
+          cwd: srv.cwd,
+          envEntries: srv.envEntries.map((e) => ({ key: e.key, value: e.value })),
+          url: srv.url,
+          headerEntries: (srv.headerEntries ?? []).map((e) => ({ key: e.key, value: e.value })),
+          bearerTokenEnvVar: srv.bearerTokenEnvVar,
+        });
+      } else {
+        await api.updateMcpPref(srv.name, {
+          ...scopeTarget,
+          ...patch,
+        });
+      }
+      setRawDirty(false);
       await onUpdated();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to update MCP server", "error");
@@ -1048,10 +1292,43 @@ export function McpSettingsTab({ mcpServers, onUpdated, onToast }: McpSettingsTa
     }
   };
 
+  const handleApproveRepoMcp = async (srv: PublicMcpServerConfig) => {
+    if (!srv.commandHash || scope !== "project" || !projectId) return;
+    setBusyName(srv.name);
+    try {
+      await api.updateMcpPref(srv.name, {
+        scope: "project",
+        projectId,
+        enabled: true,
+        approveCommandHash: srv.commandHash,
+      });
+      await onUpdated();
+      onToast(`Đã duyệt và bật MCP "${srv.name}" từ repo.`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to approve MCP server", "error");
+    } finally {
+      setBusyName(null);
+    }
+  };
+
+  const handleResetPref = async (srv: PublicMcpServerConfig) => {
+    setBusyName(srv.name);
+    try {
+      await api.updateMcpPref(srv.name, { ...scopeTarget, reset: true });
+      await onUpdated();
+      onToast(`Đã khôi phục kế thừa mặc định cho "${srv.name}".`, "info");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to reset override", "error");
+    } finally {
+      setBusyName(null);
+    }
+  };
+
   const handleDelete = async (name: string) => {
     setBusyName(name);
     try {
-      await api.deleteMcpServer(name);
+      await api.deleteMcpServer(name, scopeTarget);
+      setRawDirty(false);
       await onUpdated();
       onToast(`Đã xóa MCP server "${name}".`, "info");
     } catch (err) {
@@ -1064,7 +1341,7 @@ export function McpSettingsTab({ mcpServers, onUpdated, onToast }: McpSettingsTa
   const handleTest = async (name: string) => {
     setTestingName(name);
     try {
-      const res = await api.testMcpServer(name);
+      const res = await api.testMcpServer(name, scopeTarget);
       await onUpdated();
       if (res.ok) {
         setExpandedTools((prev) => ({ ...prev, [name]: true }));
@@ -1082,428 +1359,895 @@ export function McpSettingsTab({ mcpServers, onUpdated, onToast }: McpSettingsTa
     }
   };
 
-  return (
-    <div className="space-y-4">
-      <div className="flex items-start justify-between gap-3">
-        <div className="space-y-1">
-          <div className="text-xs font-semibold text-zinc-100">
-            MCP Servers ({mcpServers.length})
-          </div>
-          <p className="text-[11px] text-zinc-400 leading-relaxed">
-            Chọn <strong className="text-zinc-200 font-medium">On-demand</strong> để không tốn token tool schema ở turn thường — chỉ kích hoạt khi gõ{" "}
-            <code className="font-mono text-amber-200/90">/mcp:&lt;tên&gt;</code> trong chat. Bấm{" "}
-            <strong className="text-zinc-200 font-medium">Test</strong> để nạp sẵn danh sách tool cho autocomplete.
-          </p>
-        </div>
-        {!form && (
-          <button
-            type="button"
-            onClick={() => setForm(createEmptyMcpForm())}
-            className="px-2.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Add MCP</span>
-          </button>
-        )}
-      </div>
+  const handleSaveQuickSecret = async (serverName: string, varName: string) => {
+    const inputKey = `${serverName}:${varName}`;
+    const value = quickSecretInputs[inputKey] ?? "";
+    if (!value) {
+      onToast(`Nhập giá trị cho ${varName} trước đã.`, "warning");
+      return;
+    }
+    setSavingQuickSecretKey(inputKey);
+    try {
+      await api.upsertMcpSecret({
+        ...scopeTarget,
+        key: varName,
+        value,
+      });
+      setQuickSecretInputs((prev) => {
+        const next = { ...prev };
+        delete next[inputKey];
+        return next;
+      });
+      setSecretsDirty(false);
+      await onUpdated();
+      onToast(`Đã lưu secret ${varName} ở cấp ${formatScopeName(scope)}.`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to save secret", "error");
+    } finally {
+      setSavingQuickSecretKey(null);
+    }
+  };
 
-      {/* Inline Add / Edit Form */}
-      {form && (
-        <div className="p-4 rounded-xl bg-agy-sidebar border border-amber-200/25 space-y-3.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-zinc-100">
-              {form.editingOriginalName
-                ? `Chỉnh sửa MCP: ${form.editingOriginalName}`
-                : "Thêm MCP Server mới"}
-            </span>
+  const handleSaveSecrets = async () => {
+    setSavingSecrets(true);
+    try {
+      const cleaned = secretDrafts
+        .map((e) => ({ key: e.key.trim(), value: e.value }))
+        .filter((e) => e.key.length > 0);
+      await api.replaceMcpSecrets({ ...scopeTarget, entries: cleaned });
+      setSecretsDirty(false);
+      await onUpdated();
+      onToast(`Đã lưu secrets cấp ${formatScopeName(scope)}.`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to save secrets", "error");
+    } finally {
+      setSavingSecrets(false);
+    }
+  };
+
+  const renderServerCard = (srv: PublicMcpServerConfig) => {
+    const busy = busyName === srv.name;
+    const testing = testingName === srv.name;
+    const toolsOpen = Boolean(expandedTools[srv.name]);
+    const endpointSummary =
+      srv.transport === "stdio"
+        ? [srv.command, ...(srv.args ?? [])].filter(Boolean).join(" ")
+        : srv.url ?? "";
+
+    return (
+      <div
+        key={`${srv.source}:${srv.name}`}
+        className={`p-3 rounded-xl border transition-colors space-y-2.5 ${
+          srv.needsApproval
+            ? "bg-amber-950/25 border-amber-400/30"
+            : srv.enabled
+              ? "bg-agy-surface/75 border-white/[0.08]"
+              : "bg-agy-surface/35 border-white/[0.05] opacity-70"
+        }`}
+      >
+        <div className="flex flex-wrap items-start justify-between gap-2.5">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {srv.transport === "stdio" ? (
+                <Terminal className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+              ) : (
+                <Plug className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+              )}
+              <span className="text-xs font-semibold text-zinc-100">{srv.name}</span>
+              <code className="text-[11px] font-mono px-1.5 py-px rounded bg-white/[0.05] border border-amber-200/[0.14] text-amber-100/85">
+                /mcp:{srv.name}
+              </code>
+              <span className="text-[10px] font-mono text-zinc-500 uppercase">
+                {srv.transport}
+              </span>
+              <span
+                className={`text-[10px] font-mono px-1.5 py-px rounded-full border ${
+                  srv.runOn === "node"
+                    ? "bg-amber-500/12 border-amber-400/30 text-amber-200"
+                    : "bg-coastal-900/80 border-coastal-400/25 text-coastal-300"
+                }`}
+                title={
+                  srv.runOn === "node"
+                    ? "Chạy trực tiếp trên máy Node qua ssh-fleet"
+                    : "Chạy trên VPS Hub"
+                }
+              >
+                {srv.runOn === "node" ? "Node" : "Hub"}
+              </span>
+              <span
+                className={`text-[10px] font-mono px-1.5 py-px rounded-full border ${
+                  srv.source === "project-hub"
+                    ? "bg-amber-500/12 border-amber-400/25 text-amber-200"
+                    : srv.source === "global"
+                      ? "bg-white/[0.05] border-white/[0.09] text-zinc-300"
+                      : "bg-coastal-900/60 border-coastal-400/20 text-coastal-300"
+                }`}
+              >
+                {formatSourceLabel(srv.source, srv.sourceFile)}
+              </span>
+              {srv.overridesScope && (
+                <span className="text-[10px] font-mono px-1.5 py-px rounded-full border bg-amber-500/12 border-amber-400/30 text-amber-200">
+                  Overrides {formatScopeName(srv.overridesScope)}
+                </span>
+              )}
+              {srv.hasPrefOverride && (
+                <span className="text-[10px] font-mono px-1.5 py-px rounded-full border bg-coastal-900/70 border-coastal-400/25 text-coastal-300">
+                  Pref overridden
+                </span>
+              )}
+            </div>
+            <div className="text-[11px] font-mono text-zinc-500 truncate" title={endpointSummary}>
+              {endpointSummary}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.07] text-[10.5px]">
+              <button
+                type="button"
+                disabled={busy || !srv.enabled || srv.needsApproval}
+                onClick={() => void handleQuickPatch(srv, { loadMode: "on-demand" })}
+                title="Chỉ gắn vào turn khi gọi /mcp:..."
+                className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
+                  srv.loadMode === "on-demand"
+                    ? "bg-agy-elevated text-amber-200 font-medium"
+                    : "text-zinc-500 hover:text-zinc-300"
+                }`}
+              >
+                On-demand
+              </button>
+              <button
+                type="button"
+                disabled={busy || !srv.enabled || srv.needsApproval}
+                onClick={() => void handleQuickPatch(srv, { loadMode: "always" })}
+                title="Nạp sẵn vào mọi turn"
+                className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
+                  srv.loadMode === "always"
+                    ? "bg-agy-elevated text-zinc-100 font-medium"
+                    : "text-zinc-500 hover:text-zinc-300"
+                }`}
+              >
+                Always
+              </button>
+            </div>
+
             <button
               type="button"
-              onClick={() => setForm(null)}
-              className="p-1 rounded-md text-zinc-500 hover:text-zinc-200"
+              disabled={testing || busy || srv.needsApproval}
+              onClick={() => void handleTest(srv.name)}
+              title="Kiểm tra kết nối và lấy danh sách tools"
+              className="px-2 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-zinc-200 flex items-center gap-1 transition-colors disabled:opacity-40"
             >
-              <X className="w-3.5 h-3.5" />
+              {testing ? (
+                <Loader2 className="w-3 h-3 animate-spin text-amber-300" />
+              ) : (
+                <Zap className="w-3 h-3 text-amber-300/90" />
+              )}
+              <span>Test</span>
+            </button>
+
+            {srv.editable ? (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => openEditOrOverride(srv, false)}
+                  title="Edit MCP server"
+                  className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleDelete(srv.name)}
+                  title="Delete MCP server"
+                  className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-300 hover:bg-rose-500/15 transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => openEditOrOverride(srv, true)}
+                  title={`Tạo override đầy đủ ở cấp ${formatScopeName(scope)}`}
+                  className="px-2 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100 transition-colors"
+                >
+                  Override
+                </button>
+                {srv.hasPrefOverride && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleResetPref(srv)}
+                    title="Khôi phục trạng thái kế thừa mặc định"
+                    className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </>
+            )}
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={srv.enabled}
+              disabled={busy || srv.needsApproval}
+              onClick={() => void handleQuickPatch(srv, { enabled: !srv.enabled })}
+              className={`relative w-8 h-4.5 rounded-full transition-colors ml-0.5 disabled:opacity-40 ${
+                srv.enabled ? "bg-amber-400/85" : "bg-white/[0.12]"
+              }`}
+            >
+              <span
+                className={`block w-3.5 h-3.5 rounded-full bg-zinc-950 transition-transform ${
+                  srv.enabled ? "translate-x-4" : "translate-x-0.5"
+                }`}
+              />
             </button>
           </div>
+        </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="space-y-1">
-              <label className="text-[11px] font-medium text-zinc-300">Server Name</label>
-              <input
-                value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
-                placeholder="memory / github / jira"
-                className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-[11px] font-medium text-zinc-300">Transport</label>
-              <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-agy-surface border border-white/[0.08]">
-                {(["stdio", "http"] as const).map((t) => (
-                  <button
-                    key={t}
-                    type="button"
-                    onClick={() => setForm({ ...form, transport: t })}
-                    className={`py-1 rounded-md text-[11px] font-medium transition-colors ${
-                      form.transport === t
-                        ? "bg-agy-elevated text-zinc-100"
-                        : "text-zinc-500 hover:text-zinc-300"
-                    }`}
-                  >
-                    {t === "stdio" ? "stdio" : "HTTP / URL"}
-                  </button>
-                ))}
+        {/* Repo stdio Trust Gate */}
+        {srv.needsApproval && (
+          <div className="p-2.5 rounded-lg bg-amber-950/50 border border-amber-400/30 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-medium text-amber-100">
+                  Cần duyệt trước khi chạy lệnh stdio từ repo
+                </div>
+                <div className="font-mono text-[10.5px] text-amber-200/80 break-all">
+                  {endpointSummary}
+                </div>
               </div>
             </div>
-
-            <div className="space-y-1">
-              <label className="text-[11px] font-medium text-zinc-300">Load Mode</label>
-              <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-agy-surface border border-white/[0.08]">
-                <button
-                  type="button"
-                  onClick={() => setForm({ ...form, loadMode: "on-demand" })}
-                  className={`py-1 rounded-md text-[11px] font-medium transition-colors ${
-                    form.loadMode === "on-demand"
-                      ? "bg-agy-elevated text-amber-200"
-                      : "text-zinc-500 hover:text-zinc-300"
-                  }`}
-                >
-                  On-demand
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setForm({ ...form, loadMode: "always" })}
-                  className={`py-1 rounded-md text-[11px] font-medium transition-colors ${
-                    form.loadMode === "always"
-                      ? "bg-agy-elevated text-zinc-100"
-                      : "text-zinc-500 hover:text-zinc-300"
-                  }`}
-                >
-                  Always
-                </button>
-              </div>
-            </div>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleApproveRepoMcp(srv)}
+              className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 font-semibold text-[11px] shrink-0 disabled:opacity-50"
+            >
+              Approve &amp; Enable
+            </button>
           </div>
+        )}
 
-          {form.transport === "stdio" ? (
-            <div className="space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-zinc-300">Command</label>
-                  <input
-                    value={form.command}
-                    onChange={(e) => setForm({ ...form, command: e.target.value })}
-                    placeholder="npx / uvx / node"
-                    className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
-                  />
-                </div>
-                <div className="sm:col-span-2 space-y-1">
-                  <label className="text-[11px] font-medium text-zinc-300">Args</label>
-                  <input
-                    value={form.argsText}
-                    onChange={(e) => setForm({ ...form, argsText: e.target.value })}
-                    placeholder="-y @modelcontextprotocol/server-memory"
-                    className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-[11px] font-medium text-zinc-300">
-                    Environment Variables (optional)
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setForm({
-                        ...form,
-                        envEntries: [...form.envEntries, { key: "", value: "" }],
-                      })
-                    }
-                    className="text-[11px] text-amber-200/90 hover:text-amber-100 flex items-center gap-1"
-                  >
-                    <Plus className="w-3 h-3" />
-                    <span>Add env</span>
-                  </button>
-                </div>
-
-                {form.envEntries.map((entry, idx) => (
-                  <div key={idx} className="flex items-center gap-2">
+        {/* Missing ${VAR} inline quick-fill */}
+        {srv.missingVars.length > 0 && (
+          <div className="p-2.5 rounded-lg bg-amber-950/35 border border-amber-400/25 space-y-2 text-[11px]">
+            <div className="flex items-center gap-1.5 text-amber-200 font-medium">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              <span>
+                Thiếu biến:{" "}
+                {srv.missingVars.map((v, i) => (
+                  <span key={v}>
+                    {i > 0 ? ", " : ""}
+                    <code className="font-mono text-amber-100">${`{${v}}`}</code>
+                  </span>
+                ))}
+              </span>
+              {srv.runOn === "node" && (
+                <span className="text-[10px] text-amber-200/70 font-normal ml-auto">
+                  (hoặc dùng env có sẵn trên node)
+                </span>
+              )}
+            </div>
+            <div className="space-y-1.5">
+              {srv.missingVars.map((varName) => {
+                const inputKey = `${srv.name}:${varName}`;
+                const savingThis = savingQuickSecretKey === inputKey;
+                return (
+                  <div key={varName} className="flex items-center gap-2">
+                    <code className="w-36 sm:w-44 font-mono text-[10.5px] text-zinc-200 truncate">
+                      {varName}
+                    </code>
                     <input
-                      value={entry.key}
-                      onChange={(e) => {
-                        const next = [...form.envEntries];
-                        next[idx] = { ...entry, key: e.target.value };
-                        setForm({ ...form, envEntries: next });
-                      }}
-                      placeholder="API_KEY"
-                      className="w-40 bg-agy-surface border border-white/[0.09] rounded-lg px-2 py-1 text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
-                    />
-                    <input
-                      type={entry.masked ? "password" : "text"}
-                      value={entry.value === "__KEEP__" ? "" : entry.value}
-                      placeholder={entry.masked ? "Giữ nguyên secret đã lưu (gõ mới để đổi)" : "value"}
-                      onChange={(e) => {
-                        const next = [...form.envEntries];
-                        next[idx] = { ...entry, value: e.target.value, masked: false };
-                        setForm({ ...form, envEntries: next });
-                      }}
-                      className="flex-1 bg-agy-surface border border-white/[0.09] rounded-lg px-2 py-1 text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                      type="password"
+                      value={quickSecretInputs[inputKey] ?? ""}
+                      onChange={(e) =>
+                        setQuickSecretInputs((prev) => ({
+                          ...prev,
+                          [inputKey]: e.target.value,
+                        }))
+                      }
+                      placeholder={`Điền vào ${formatScopeName(scope)} Secrets...`}
+                      className="flex-1 bg-agy-canvas border border-white/[0.09] rounded-lg px-2 py-1 text-base sm:text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-300/50"
                     />
                     <button
                       type="button"
-                      onClick={() =>
-                        setForm({
-                          ...form,
-                          envEntries: form.envEntries.filter((_, i) => i !== idx),
-                        })
-                      }
-                      className="p-1 rounded-md text-zinc-500 hover:text-rose-300"
+                      disabled={savingThis}
+                      onClick={() => void handleSaveQuickSecret(srv.name, varName)}
+                      className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 font-semibold text-[11px] shrink-0 disabled:opacity-50"
                     >
-                      <X className="w-3.5 h-3.5" />
+                      {savingThis ? "..." : "Save"}
                     </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Discovered Tools / Test Status Row */}
+        {(srv.cachedTools.length > 0 || srv.lastTestError) && (
+          <div className="pt-1.5 border-t border-white/[0.06] space-y-1.5">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              {srv.lastTestError ? (
+                <span className="flex items-center gap-1.5 text-rose-300 truncate">
+                  <XCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate" title={srv.lastTestError}>
+                    {srv.lastTestError}
+                  </span>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setExpandedTools((prev) => ({ ...prev, [srv.name]: !toolsOpen }))
+                  }
+                  className="inline-flex items-center gap-1.5 text-zinc-300 hover:text-zinc-100 transition-colors"
+                >
+                  {toolsOpen ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+                  )}
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400/85" />
+                  <span>{srv.cachedTools.length} tools đã khám phá</span>
+                </button>
+              )}
+            </div>
+
+            {toolsOpen && srv.cachedTools.length > 0 && (
+              <div className="max-h-40 overflow-y-auto rounded-lg bg-agy-code/80 border border-white/[0.06] divide-y divide-white/[0.04]">
+                {srv.cachedTools.map((t) => (
+                  <div
+                    key={t.name}
+                    className="px-2.5 py-1.5 flex items-start gap-2 text-[11px]"
+                  >
+                    <Wrench className="w-3 h-3 text-zinc-500 mt-0.5 shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-mono text-zinc-200 truncate">
+                        /mcp:{srv.name}:{t.name}
+                      </div>
+                      {t.description && (
+                        <div className="text-zinc-500 line-clamp-1">{t.description}</div>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div className={embedded ? "space-y-3" : "space-y-4"}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-zinc-100">
+              {scope === "global"
+                ? `Global MCP (${mcpServers.length})`
+                : scope === "node"
+                  ? `Node MCP${nodeName ? ` · ${nodeName}` : ""} (${mcpServers.length})`
+                  : `Project MCP (${mcpServers.length})`}
+            </span>
+            {embedded && (
+              <span className="text-[10px] font-mono text-zinc-500">Lưu ngay</span>
+            )}
+          </div>
+          <p className="text-[11px] text-zinc-400 leading-relaxed">
+            Kế thừa theo thứ tự <strong className="text-zinc-200 font-medium">Global → Node → Project</strong>.{" "}
+            {scope === "project" && (
+              <>
+                Tự quét <code className="font-mono text-zinc-300">.mcp.json</code> và{" "}
+                <code className="font-mono text-zinc-300">.agents/mcp_config.json</code>.{" "}
+              </>
+            )}
+            Chọn <strong className="text-zinc-200 font-medium">On-demand</strong> để tự nạp danh mục gọn qua{" "}
+            <code className="font-mono text-zinc-200">studio_mcp</code> (agent tự soi schema &amp; gọi khi cần, không tốn token schema ở turn thường) hoặc gõ{" "}
+            <code className="font-mono text-amber-200/90">/mcp:&lt;tên&gt;</code> để gắn trực tiếp.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="inline-flex items-center p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.08] text-[11px]">
+            <button
+              type="button"
+              onClick={() => setViewMode("cards")}
+              className={`px-2 py-1 rounded-md flex items-center gap-1 transition-colors ${
+                viewMode === "cards"
+                  ? "bg-agy-elevated text-zinc-100 font-medium"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Plug className="w-3 h-3" />
+              <span>Cards</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setForm(null);
+                setViewMode("json");
+              }}
+              className={`px-2 py-1 rounded-md flex items-center gap-1 transition-colors ${
+                viewMode === "json"
+                  ? "bg-agy-elevated text-zinc-100 font-medium"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Code2 className="w-3 h-3" />
+              <span>Raw JSON</span>
+            </button>
+          </div>
+
+          {onRefresh && (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void onRefresh()}
+              className={`px-2.5 py-1.5 rounded-lg border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100 hover:bg-agy-elevated flex items-center gap-1.5 transition-colors disabled:opacity-40 ${
+                embedded ? "bg-agy-canvas/80" : "bg-agy-surface"
+              }`}
+            >
+              <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
+              <span>Rescan</span>
+            </button>
+          )}
+
+          {viewMode === "cards" && !form && (
+            <button
+              type="button"
+              onClick={() => setForm(createEmptyMcpForm())}
+              className="px-2.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[11px] font-semibold flex items-center gap-1 transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add MCP</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {scope === "project" && projectMcpFiles && projectMcpFiles.length > 0 && (
+        <div className="px-2.5 py-2 rounded-xl bg-agy-sidebar/70 border border-white/[0.06] flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span className="text-zinc-500">Repo config đã quét:</span>
+          {projectMcpFiles.map((f) => (
+            <code
+              key={f}
+              className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-coastal-900/60 border border-coastal-400/20 text-coastal-300"
+            >
+              {f}
+            </code>
+          ))}
+        </div>
+      )}
+
+      {projectMcpError && (
+        <div className="p-2.5 rounded-xl bg-amber-950/45 border border-amber-400/25 text-[11px] text-amber-200/90 leading-relaxed">
+          Lỗi đọc file MCP của project: {projectMcpError}
+        </div>
+      )}
+
+      {viewMode === "json" ? (
+        <div className="p-3.5 rounded-xl bg-agy-sidebar border border-white/[0.08] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="text-zinc-400">
+              Chuẩn <code className="font-mono text-zinc-200">mcp_config.json</code> (tương thích Agy — paste trực tiếp block{" "}
+              <code className="font-mono text-zinc-200">{"{ \"mcpServers\": ... }"}</code>, dùng{" "}
+              <code className="font-mono text-amber-200/90">${`{VAR_NAME}`}</code> cho secrets).
+              {scope === "project" && (
+                <span className="text-zinc-500">
+                  {" "}Phần JSON này lưu override trên Hub (file trong repo Git vẫn được tự quét riêng).
+                </span>
+              )}
             </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="sm:col-span-2 space-y-1">
-                <label className="text-[11px] font-medium text-zinc-300">Streamable HTTP URL</label>
-                <input
-                  value={form.url}
-                  onChange={(e) => setForm({ ...form, url: e.target.value })}
-                  placeholder="https://example.com/mcp"
-                  className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
-                />
+            {rawValidation.valid ? (
+              <span className="text-[10.5px] font-mono text-emerald-400/90 shrink-0">
+                Valid ({rawValidation.count} servers)
+              </span>
+            ) : (
+              <span className="text-[10.5px] font-mono text-rose-300 shrink-0">
+                {rawValidation.error}
+              </span>
+            )}
+          </div>
+
+          <textarea
+            rows={14}
+            spellCheck={false}
+            value={rawDraft}
+            onChange={(e) => {
+              setRawDraft(e.target.value);
+              setRawDirty(true);
+            }}
+            className="w-full resize-y bg-agy-canvas border border-white/[0.09] rounded-xl px-3 py-2.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45 leading-relaxed"
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    const formatted = `${JSON.stringify(JSON.parse(rawDraft), null, 2)}\n`;
+                    setRawDraft(formatted);
+                    setRawDirty(true);
+                  } catch {
+                    onToast("JSON chưa hợp lệ nên chưa format được.", "warning");
+                  }
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-agy-surface border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100"
+              >
+                Format
+              </button>
+              <button
+                type="button"
+                disabled={!rawDirty}
+                onClick={() => {
+                  setRawDraft(rawJson);
+                  setRawDirty(false);
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-agy-surface border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100 disabled:opacity-40"
+              >
+                Reset
+              </button>
+            </div>
+            <button
+              type="button"
+              disabled={savingRaw || !rawValidation.valid}
+              onClick={() => void handleSaveRawJson()}
+              className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-xs font-semibold text-zinc-950 flex items-center gap-1.5"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{savingRaw ? "Saving..." : "Save JSON"}</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Inline Add / Edit Form */}
+          {form && (
+            <div className="p-4 rounded-xl bg-agy-sidebar border border-amber-200/25 space-y-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-zinc-100">
+                  {form.editingOriginalName
+                    ? `Chỉnh sửa MCP: ${form.editingOriginalName}`
+                    : `Thêm / Override MCP ở cấp ${formatScopeName(scope)}`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setForm(null)}
+                  className="p-1 rounded-md text-zinc-500 hover:text-zinc-200"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
-              <div className="space-y-1">
-                <label className="text-[11px] font-medium text-zinc-300">
-                  Bearer Token Env Var
-                </label>
-                <input
-                  value={form.bearerTokenEnvVar}
-                  onChange={(e) => setForm({ ...form, bearerTokenEnvVar: e.target.value })}
-                  placeholder="NOTION_TOKEN"
-                  className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
-                />
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-zinc-300">Server Name</label>
+                  <input
+                    value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                    placeholder="memory / github / jira"
+                    className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-zinc-300">Transport</label>
+                  <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-agy-surface border border-white/[0.08]">
+                    {(["stdio", "http"] as const).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => setForm({ ...form, transport: t })}
+                        className={`py-1 rounded-md text-[11px] font-medium transition-colors ${
+                          form.transport === t
+                            ? "bg-agy-elevated text-zinc-100"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        {t === "stdio" ? "stdio" : "HTTP / URL"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-zinc-300">Load Mode</label>
+                  <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-agy-surface border border-white/[0.08]">
+                    <button
+                      type="button"
+                      onClick={() => setForm({ ...form, loadMode: "on-demand" })}
+                      className={`py-1 rounded-md text-[11px] font-medium transition-colors ${
+                        form.loadMode === "on-demand"
+                          ? "bg-agy-elevated text-amber-200"
+                          : "text-zinc-500 hover:text-zinc-300"
+                      }`}
+                    >
+                      On-demand
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setForm({ ...form, loadMode: "always" })}
+                      className={`py-1 rounded-md text-[11px] font-medium transition-colors ${
+                        form.loadMode === "always"
+                          ? "bg-agy-elevated text-zinc-100"
+                          : "text-zinc-500 hover:text-zinc-300"
+                      }`}
+                    >
+                      Always
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-zinc-300">Run Target</label>
+                  <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-agy-surface border border-white/[0.08]">
+                    {(["auto", "hub", "node"] as const).map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        disabled={r === "node" && form.transport === "http"}
+                        onClick={() => setForm({ ...form, runOn: r })}
+                        className={`py-1 rounded-md text-[11px] font-medium transition-colors disabled:opacity-35 ${
+                          form.runOn === r
+                            ? "bg-agy-elevated text-zinc-100"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        {r === "auto" ? `Auto (${autoRunOnLabel})` : r === "hub" ? "Hub" : "Node"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {form.transport === "stdio" ? (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-zinc-300">Command</label>
+                      <input
+                        value={form.command}
+                        onChange={(e) => setForm({ ...form, command: e.target.value })}
+                        placeholder="npx / uvx / node"
+                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-zinc-300">Args</label>
+                      <input
+                        value={form.argsText}
+                        onChange={(e) => setForm({ ...form, argsText: e.target.value })}
+                        placeholder="-y @modelcontextprotocol/server-memory"
+                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-zinc-300">
+                        Working Dir (optional)
+                      </label>
+                      <input
+                        value={form.cwd}
+                        onChange={(e) => setForm({ ...form, cwd: e.target.value })}
+                        placeholder=". (mặc định theo scope)"
+                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                      />
+                    </div>
+                  </div>
+
+                  <KeyValueListEditor
+                    label="Environment Variables (hỗ trợ ${VAR_NAME})"
+                    addLabel="Add env"
+                    entries={form.envEntries}
+                    keyPlaceholder="API_KEY"
+                    valuePlaceholder="value hoặc ${SECRET_VAR}"
+                    maskedPlaceholder="Giữ nguyên secret đã lưu (gõ mới để đổi)"
+                    onChange={(envEntries) => setForm({ ...form, envEntries })}
+                  />
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="sm:col-span-2 space-y-1">
+                      <label className="text-[11px] font-medium text-zinc-300">
+                        Streamable HTTP URL
+                      </label>
+                      <input
+                        value={form.url}
+                        onChange={(e) => setForm({ ...form, url: e.target.value })}
+                        placeholder="https://example.com/mcp"
+                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-zinc-300">
+                        Bearer Token Env Var (optional)
+                      </label>
+                      <input
+                        value={form.bearerTokenEnvVar}
+                        onChange={(e) => setForm({ ...form, bearerTokenEnvVar: e.target.value })}
+                        placeholder="NOTION_TOKEN"
+                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                      />
+                    </div>
+                  </div>
+
+                  <KeyValueListEditor
+                    label="HTTP Headers (hỗ trợ Bearer ${VAR_NAME})"
+                    addLabel="Add header"
+                    entries={form.headerEntries}
+                    keyPlaceholder="Authorization"
+                    valuePlaceholder="Bearer ${API_TOKEN}"
+                    maskedPlaceholder="Giữ nguyên header secret đã lưu"
+                    onChange={(headerEntries) => setForm({ ...form, headerEntries })}
+                  />
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setForm(null)}
+                  className="px-3 py-1.5 rounded-lg bg-agy-surface border border-white/[0.08] text-xs text-zinc-300 hover:bg-agy-elevated"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleSaveForm()}
+                  className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-xs font-semibold text-zinc-950 flex items-center gap-1.5"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{saving ? "Saving..." : "Save MCP Server"}</span>
+                </button>
               </div>
             </div>
           )}
 
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => setForm(null)}
-              className="px-3 py-1.5 rounded-lg bg-agy-surface border border-white/[0.08] text-xs text-zinc-300 hover:bg-agy-elevated"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={saving}
-              onClick={() => void handleSaveForm()}
-              className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-xs font-semibold text-zinc-950 flex items-center gap-1.5"
-            >
-              <Save className="w-3.5 h-3.5" />
-              <span>{saving ? "Saving..." : "Save MCP Server"}</span>
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Configured Servers List */}
-      {mcpServers.length === 0 && !form ? (
-        <div className="p-6 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
-          <Plug className="w-5 h-5 text-zinc-500 mx-auto" />
-          <p className="text-xs text-zinc-300 font-medium">Chưa có MCP server nào</p>
-          <p className="text-[11px] text-zinc-500">
-            Bấm <strong className="text-zinc-300">Add MCP</strong> để gắn thêm server stdio (npx/uvx/node) hoặc HTTP/URL.
-          </p>
-        </div>
-      ) : (
-        <div className="space-y-2">
-          {mcpServers.map((srv) => {
-            const busy = busyName === srv.name;
-            const testing = testingName === srv.name;
-            const toolsOpen = Boolean(expandedTools[srv.name]);
-            const endpointSummary =
-              srv.transport === "stdio"
-                ? [srv.command, ...(srv.args ?? [])].filter(Boolean).join(" ")
-                : srv.url ?? "";
-
-            return (
-              <div
-                key={srv.name}
-                className={`p-3 rounded-xl border transition-colors space-y-2.5 ${
-                  srv.enabled
-                    ? "bg-agy-surface/75 border-white/[0.08]"
-                    : "bg-agy-surface/35 border-white/[0.05] opacity-65"
-                }`}
-              >
-                <div className="flex flex-wrap items-start justify-between gap-2.5">
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      {srv.transport === "stdio" ? (
-                        <Terminal className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                      ) : (
-                        <Plug className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                      )}
-                      <span className="text-xs font-semibold text-zinc-100">{srv.name}</span>
-                      <code className="text-[11px] font-mono px-1.5 py-px rounded bg-white/[0.05] border border-amber-200/[0.14] text-amber-100/85">
-                        /mcp:{srv.name}
-                      </code>
-                      <span className="text-[10px] font-mono text-zinc-500 uppercase">
-                        {srv.transport}
-                      </span>
+          {/* Configured Servers List */}
+          {mcpServers.length === 0 && !form ? (
+            <div className="p-6 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
+              <Plug className="w-5 h-5 text-zinc-500 mx-auto" />
+              <p className="text-xs text-zinc-300 font-medium">
+                Chưa có MCP server nào ở cấp {formatScopeName(scope)}
+              </p>
+              <p className="text-[11px] text-zinc-500">
+                Bấm <strong className="text-zinc-300">Add MCP</strong> hoặc chuyển sang{" "}
+                <strong className="text-zinc-300">Raw JSON</strong> để paste cấu hình Agy.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {ownServers.length > 0 && (
+                <div className="space-y-2">
+                  {inheritedServers.length > 0 && (
+                    <div className="text-[10.5px] font-mono uppercase tracking-wider text-zinc-500">
+                      Định nghĩa tại {formatScopeName(scope)} ({ownServers.length})
                     </div>
-                    <div className="text-[11px] font-mono text-zinc-500 truncate" title={endpointSummary}>
-                      {endpointSummary}
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <div className="inline-flex items-center p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.07] text-[10.5px]">
-                      <button
-                        type="button"
-                        disabled={busy || !srv.enabled}
-                        onClick={() => void handleQuickPatch(srv, { loadMode: "on-demand" })}
-                        title="Chỉ gắn vào turn khi gọi /mcp:..."
-                        className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
-                          srv.loadMode === "on-demand"
-                            ? "bg-agy-elevated text-amber-200 font-medium"
-                            : "text-zinc-500 hover:text-zinc-300"
-                        }`}
-                      >
-                        On-demand
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy || !srv.enabled}
-                        onClick={() => void handleQuickPatch(srv, { loadMode: "always" })}
-                        title="Nạp sẵn vào mọi turn"
-                        className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
-                          srv.loadMode === "always"
-                            ? "bg-agy-elevated text-zinc-100 font-medium"
-                            : "text-zinc-500 hover:text-zinc-300"
-                        }`}
-                      >
-                        Always
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={testing || busy}
-                      onClick={() => void handleTest(srv.name)}
-                      title="Kiểm tra kết nối và lấy danh sách tools"
-                      className="px-2 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-zinc-200 flex items-center gap-1 transition-colors disabled:opacity-40"
-                    >
-                      {testing ? (
-                        <Loader2 className="w-3 h-3 animate-spin text-amber-300" />
-                      ) : (
-                        <Zap className="w-3 h-3 text-amber-300/90" />
-                      )}
-                      <span>Test</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => openEdit(srv)}
-                      title="Edit MCP server"
-                      className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors"
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleDelete(srv.name)}
-                      title="Delete MCP server"
-                      className="p-1.5 rounded-lg text-zinc-400 hover:text-rose-300 hover:bg-rose-500/15 transition-colors"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={srv.enabled}
-                      disabled={busy}
-                      onClick={() => void handleQuickPatch(srv, { enabled: !srv.enabled })}
-                      className={`relative w-8 h-4.5 rounded-full transition-colors ml-0.5 ${
-                        srv.enabled ? "bg-amber-400/85" : "bg-white/[0.12]"
-                      }`}
-                    >
-                      <span
-                        className={`block w-3.5 h-3.5 rounded-full bg-zinc-950 transition-transform ${
-                          srv.enabled ? "translate-x-4" : "translate-x-0.5"
-                        }`}
-                      />
-                    </button>
-                  </div>
+                  )}
+                  {ownServers.map(renderServerCard)}
                 </div>
+              )}
 
-                {/* Discovered Tools / Test Status Row */}
-                {(srv.cachedTools.length > 0 || srv.lastTestError) && (
-                  <div className="pt-1.5 border-t border-white/[0.06] space-y-1.5">
-                    <div className="flex items-center justify-between gap-2 text-[11px]">
-                      {srv.lastTestError ? (
-                        <span className="flex items-center gap-1.5 text-rose-300 truncate">
-                          <XCircle className="w-3.5 h-3.5 shrink-0" />
-                          <span className="truncate" title={srv.lastTestError}>
-                            {srv.lastTestError}
-                          </span>
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedTools((prev) => ({ ...prev, [srv.name]: !toolsOpen }))
-                          }
-                          className="inline-flex items-center gap-1.5 text-zinc-300 hover:text-zinc-100 transition-colors"
-                        >
-                          {toolsOpen ? (
-                            <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
-                          ) : (
-                            <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
-                          )}
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400/85" />
-                          <span>{srv.cachedTools.length} tools đã khám phá</span>
-                        </button>
-                      )}
-                    </div>
-
-                    {toolsOpen && srv.cachedTools.length > 0 && (
-                      <div className="max-h-40 overflow-y-auto rounded-lg bg-agy-code/80 border border-white/[0.06] divide-y divide-white/[0.04]">
-                        {srv.cachedTools.map((t) => (
-                          <div
-                            key={t.name}
-                            className="px-2.5 py-1.5 flex items-start gap-2 text-[11px]"
-                          >
-                            <Wrench className="w-3 h-3 text-zinc-500 mt-0.5 shrink-0" />
-                            <div className="min-w-0 flex-1">
-                              <div className="font-mono text-zinc-200 truncate">
-                                /mcp:{srv.name}:{t.name}
-                              </div>
-                              {t.description && (
-                                <div className="text-zinc-500 line-clamp-1">{t.description}</div>
-                              )}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+              {inheritedServers.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center gap-1.5 text-[10.5px] font-mono uppercase tracking-wider text-zinc-500">
+                    <Server className="w-3 h-3" />
+                    <span>Kế thừa từ tầng trên ({inheritedServers.length})</span>
                   </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
+                  {inheritedServers.map(renderServerCard)}
+                </div>
+              )}
+            </div>
+          )}
+        </>
       )}
+
+      {/* Scoped Secrets (${VAR_NAME}) Panel */}
+      <div className="rounded-xl bg-agy-sidebar/70 border border-white/[0.07] overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setSecretsOpen((v) => !v)}
+          className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-white/[0.025] transition-colors"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <KeyRound className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="text-xs font-medium text-zinc-200">
+              {formatScopeName(scope)} Secrets (<code className="font-mono">${"{VAR}"}</code>)
+            </span>
+            <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
+              {secrets.length}
+            </span>
+            {inheritedSecretKeys.length > 0 && (
+              <span className="text-[10.5px] text-zinc-500 truncate">
+                + {inheritedSecretKeys.length} kế thừa
+              </span>
+            )}
+          </div>
+          {secretsOpen ? (
+            <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+          )}
+        </button>
+
+        {secretsOpen && (
+          <div className="px-3 pb-3 pt-1.5 border-t border-white/[0.06] space-y-3">
+            <p className="text-[11px] text-zinc-400 leading-relaxed">
+              Dùng để giải biến <code className="font-mono text-zinc-200">${`{TEN_BIEN}`}</code> trong{" "}
+              <code className="font-mono text-zinc-200">mcp_config.json</code> hoặc repo{" "}
+              <code className="font-mono text-zinc-200">.mcp.json</code> mà không lộ secret lên Git. Ưu tiên:{" "}
+              <strong className="text-zinc-200 font-medium">Project → Node → Global → Node env</strong>.
+            </p>
+
+            {inheritedSecretKeys.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                <span className="text-zinc-500">Đang kế thừa:</span>
+                {inheritedSecretKeys.map((item) => (
+                  <span
+                    key={`${item.scope}:${item.key}`}
+                    className="font-mono px-1.5 py-0.5 rounded bg-agy-surface border border-white/[0.07] text-zinc-300"
+                  >
+                    {item.key}{" "}
+                    <span className="text-zinc-500">({formatScopeName(item.scope)})</span>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <KeyValueListEditor
+              label={`Secrets lưu tại ${formatScopeName(scope)}`}
+              addLabel="Add secret"
+              entries={secretDrafts}
+              keyPlaceholder="NOTION_API_KEY"
+              valuePlaceholder="secret value"
+              maskedPlaceholder="Giữ nguyên secret đã lưu (gõ mới để đổi)"
+              onChange={(next) => {
+                setSecretDrafts(next);
+                setSecretsDirty(true);
+              }}
+            />
+
+            <div className="flex items-center justify-end gap-2">
+              {secretsDirty && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSecretDrafts(
+                      secrets.map((s) => ({ key: s.key, value: s.value, masked: s.masked })),
+                    );
+                    setSecretsDirty(false);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-agy-surface border border-white/[0.08] text-[11px] text-zinc-300 hover:text-zinc-100"
+                >
+                  Reset
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={savingSecrets || !secretsDirty}
+                onClick={() => void handleSaveSecrets()}
+                className="px-3 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-[11px] font-semibold text-zinc-950 flex items-center gap-1"
+              >
+                <Save className="w-3 h-3" />
+                <span>{savingSecrets ? "Saving..." : "Save Secrets"}</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
