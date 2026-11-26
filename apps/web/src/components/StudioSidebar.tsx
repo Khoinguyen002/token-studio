@@ -320,17 +320,9 @@ export function StudioSidebar({
     [openMenu, projects],
   );
 
-  useEffect(() => {
-    if (collapsed && openMenu) {
-      setOpenMenu(null);
-    }
-  }, [collapsed, openMenu]);
-
-  useEffect(() => {
-    if (openMenu && !menuSession && !menuProject) {
-      setOpenMenu(null);
-    }
-  }, [openMenu, menuSession, menuProject]);
+  if (openMenu && (collapsed || (!menuSession && !menuProject))) {
+    setOpenMenu(null);
+  }
 
   useEffect(() => {
     if (!openMenu) return;
@@ -471,22 +463,26 @@ export function StudioSidebar({
 
   // If the user jumps to a session hidden behind "Show more" (deep link,
   // search, new chat below 5+ pinned rows), reveal it instead of stranding it.
-  useEffect(() => {
-    if (!activeSessionId) return;
-    const active = sessions.find((x) => x.id === activeSessionId);
-    if (!active) return;
-    if (active.kind === "conversation") {
-      const idx = conversationSessions.findIndex((x) => x.id === activeSessionId);
-      if (idx >= SESSION_PREVIEW_COUNT) setShowAllConversations(true);
-    } else if (active.kind === "project" && active.projectId) {
-      const pid = active.projectId;
+  const [lastRevealedSessionId, setLastRevealedSessionId] = useState<string | null>(null);
+  const activeRevealTarget = activeSessionId
+    ? (sessions.find((x) => x.id === activeSessionId) ?? null)
+    : null;
+  if (activeRevealTarget && lastRevealedSessionId !== activeRevealTarget.id) {
+    setLastRevealedSessionId(activeRevealTarget.id);
+    if (activeRevealTarget.kind === "conversation") {
+      const idx = conversationSessions.findIndex((x) => x.id === activeRevealTarget.id);
+      if (idx >= SESSION_PREVIEW_COUNT && !showAllConversations) {
+        setShowAllConversations(true);
+      }
+    } else if (activeRevealTarget.kind === "project" && activeRevealTarget.projectId) {
+      const pid = activeRevealTarget.projectId;
       const list = sessionsByProject.get(pid) ?? [];
-      const idx = list.findIndex((x) => x.id === activeSessionId);
-      if (idx >= SESSION_PREVIEW_COUNT) {
-        setShowAllProjectSessions((prev) => (prev[pid] ? prev : { ...prev, [pid]: true }));
+      const idx = list.findIndex((x) => x.id === activeRevealTarget.id);
+      if (idx >= SESSION_PREVIEW_COUNT && !showAllProjectSessions[pid]) {
+        setShowAllProjectSessions((prev) => ({ ...prev, [pid]: true }));
       }
     }
-  }, [activeSessionId, sessions, conversationSessions, sessionsByProject]);
+  }
 
   const startRename = (s: SessionSummary, rowKey: string) => {
     setEditingKey(rowKey);

@@ -49,10 +49,10 @@ const TasksDrawer = lazy(() =>
 
 function useOpenedOnce(open: boolean): boolean {
   const [mounted, setMounted] = useState(open);
-  useEffect(() => {
-    if (open) setMounted(true);
-  }, [open]);
-  return mounted;
+  if (open && !mounted) {
+    setMounted(true);
+  }
+  return mounted || open;
 }
 
 const LAST_NODE_STORAGE_KEY = "token_studio_last_node";
@@ -554,10 +554,6 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     const timer = window.setInterval(() => void refreshNodes(), 30_000);
     return () => window.clearInterval(timer);
   }, [refreshNodes]);
-  useEffect(() => {
-    // Nodes may have been created/deleted inside the modal.
-    if (!nodesOpen) void refreshNodes();
-  }, [nodesOpen, refreshNodes]);
 
   const handleSelectWorkspace = useCallback(
     (nodeId: string) => {
@@ -617,13 +613,6 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     },
     [studio.activeSession?.id],
   );
-
-  // A pending "open this file" request belongs to one session only; drop it when
-  // the user switches project/session so it can never be replayed against a
-  // different workDir.
-  useEffect(() => {
-    setRequestedFile(null);
-  }, [studio.activeSession?.id]);
 
   const handleResizeLeft = useCallback(
     (deltaX: number) => {
@@ -1123,7 +1112,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
                   visible={drawerOpenVisual}
                   refreshNonce={studio.workspaceRefreshNonce}
                   requestedTab={drawerTabRequest}
-                  requestedFile={requestedFile}
+                  requestedFile={
+                    requestedFile?.sessionId === activeSession.id ? requestedFile : null
+                  }
                   onAttachContext={(ctx) => studio.addAttachedContext(activeSession.id, ctx)}
                   onClose={() => setShowDrawer(false)}
                   onToast={showToast}
@@ -1156,7 +1147,10 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         <Suspense fallback={null}>
           <NodesModal
             open={nodesOpen}
-            onClose={() => setNodesOpen(false)}
+            onClose={() => {
+              setNodesOpen(false);
+              void refreshNodes();
+            }}
             onToast={showToast}
             onSelectWorkspace={(nid) => handleSelectWorkspace(nid)}
             onNodesChanged={() => void refreshNodes()}

@@ -222,13 +222,19 @@ export function ChatCanvas({
     setImagePreview({ images, index });
   }, []);
 
-  useEffect(() => {
+  const [prevSessionId, setPrevSessionId] = useState(session?.id);
+  const [prevCompactedAt, setPrevCompactedAt] = useState(session?.compactedAt);
+  if (prevSessionId !== session?.id) {
+    setPrevSessionId(session?.id);
+    setPrevCompactedAt(session?.compactedAt);
     setImagePreview(null);
-  }, [session?.id]);
-
-  useEffect(() => {
     setShowSummaryPreview(false);
-  }, [session?.id, session?.compactedAt]);
+    setHeaderMenuOpen(false);
+    setEditingTitle(false);
+  } else if (prevCompactedAt !== session?.compactedAt) {
+    setPrevCompactedAt(session?.compactedAt);
+    setShowSummaryPreview(false);
+  }
 
   // Branch hiện tại của workspace để hiển thị cạnh tên project ở header.
   useEffect(() => {
@@ -383,10 +389,6 @@ export function ChatCanvas({
     };
   }, [headerMenuOpen]);
 
-  useEffect(() => {
-    setHeaderMenuOpen(false);
-  }, [session?.id]);
-
   const headerRef = useRef<HTMLElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
@@ -472,7 +474,6 @@ export function ChatCanvas({
 
   useEffect(() => {
     isNearBottomRef.current = true;
-    setEditingTitle(false);
     if (session && !session.workDirExists) {
       onNotify(`Thư mục làm việc không còn tồn tại trên đĩa: ${session.workDir}`, "error");
     }

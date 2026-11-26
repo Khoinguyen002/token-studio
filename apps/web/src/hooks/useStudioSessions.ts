@@ -223,14 +223,6 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   const activityRef = useRef<Record<string, number>>({});
   const lastActivityFlushRef = useRef(0);
   const activityFlushTimerRef = useRef<number | null>(null);
-  useEffect(() => {
-    return () => {
-      if (activityFlushTimerRef.current !== null) {
-        window.clearTimeout(activityFlushTimerRef.current);
-        activityFlushTimerRef.current = null;
-      }
-    };
-  }, []);
   const [concurrency, setConcurrency] = useState({ active: 0, queued: 0, max: 2 });
   const [wsConnected, setWsConnected] = useState(false);
 
@@ -260,14 +252,6 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
       setWorkspaceRefreshNonce((n) => n + 1);
     }, 400);
   }, []);
-  useEffect(() => {
-    return () => {
-      if (workspaceRefreshTimerRef.current !== null) {
-        window.clearTimeout(workspaceRefreshTimerRef.current);
-        workspaceRefreshTimerRef.current = null;
-      }
-    };
-  }, []);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   const explicitSelectionRef = useRef(false);
   const activeSessionRef = useRef<SessionDetail | null>(activeSession);
@@ -294,9 +278,17 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     [allSessions, workspaceNodeId],
   );
 
-  // Revoke any remaining blob preview URLs on unmount
+  // Clean up pending timers and blob preview URLs on unmount
   useEffect(() => {
     return () => {
+      if (activityFlushTimerRef.current !== null) {
+        window.clearTimeout(activityFlushTimerRef.current);
+        activityFlushTimerRef.current = null;
+      }
+      if (workspaceRefreshTimerRef.current !== null) {
+        window.clearTimeout(workspaceRefreshTimerRef.current);
+        workspaceRefreshTimerRef.current = null;
+      }
       for (const list of Object.values(pendingFilesRef.current)) {
         for (const item of list) {
           if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);

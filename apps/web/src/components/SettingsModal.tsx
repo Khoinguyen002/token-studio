@@ -302,56 +302,43 @@ export function SettingsModal({
       });
   }, [open, initialTab, initialProjectId]);
 
-  // If nodes/projects finish loading after open and nothing is selected yet, pick the first item.
-  useEffect(() => {
-    if (!open) return;
-    setSelectedNodeId((prev) =>
-      prev && nodes.some((n) => n.id === prev) ? prev : (nodes[0]?.id ?? ""),
-    );
-  }, [open, nodes]);
-
-  useEffect(() => {
-    if (!open) return;
-    setSelectedProjectId((prev) =>
-      prev && projects.some((p) => p.id === prev) ? prev : (projects[0]?.id ?? ""),
-    );
-  }, [open, projects]);
-
   const selectedProject = useMemo(
-    () => projects.find((p) => p.id === selectedProjectId) ?? null,
+    () => projects.find((p) => p.id === selectedProjectId) ?? projects[0] ?? null,
     [projects, selectedProjectId],
   );
 
   const selectedNode = useMemo(
-    () => nodes.find((n) => n.id === selectedNodeId) ?? null,
+    () => nodes.find((n) => n.id === selectedNodeId) ?? nodes[0] ?? null,
     [nodes, selectedNodeId],
   );
 
   // Hydrate project override fields whenever the selected project changes
-  useEffect(() => {
-    if (!selectedProject) return;
+  const projSyncKey = selectedProject
+    ? `${selectedProject.id}|${selectedProject.defaultModel ?? ""}|${selectedProject.systemPrompt ?? ""}|${selectedProject.appendToGlobalPrompt !== false}`
+    : "";
+  const [prevProjSyncKey, setPrevProjSyncKey] = useState("");
+  if (selectedProject && prevProjSyncKey !== projSyncKey) {
+    setPrevProjSyncKey(projSyncKey);
     const hasModelOverride = Boolean(selectedProject.defaultModel);
     setProjInheritModel(!hasModelOverride);
     setProjModelOverride(selectedProject.defaultModel ?? defaultModel);
-
     setProjInheritPrompt(selectedProject.appendToGlobalPrompt !== false);
     setProjPromptOverride(selectedProject.systemPrompt ?? "");
-  }, [
-    selectedProject?.id,
-    selectedProject?.defaultModel,
-    selectedProject?.systemPrompt,
-    selectedProject?.appendToGlobalPrompt,
-  ]);
+  }
 
   // Hydrate node override fields whenever the selected node (or saved overrides) change
-  useEffect(() => {
-    if (!selectedNode) return;
-    const ov = nodeOverrides[selectedNode.id];
-    setNodeInheritModel(!ov?.defaultModel);
-    setNodeModelOverride(ov?.defaultModel ?? defaultModel);
-    setNodeInheritPrompt(ov?.appendToGlobalPrompt !== false);
-    setNodePromptOverride(ov?.systemPrompt ?? "");
-  }, [selectedNode?.id, nodeOverrides]);
+  const selectedNodeOv = selectedNode ? nodeOverrides[selectedNode.id] : undefined;
+  const nodeSyncKey = selectedNode
+    ? `${selectedNode.id}|${selectedNodeOv?.defaultModel ?? ""}|${selectedNodeOv?.systemPrompt ?? ""}|${selectedNodeOv?.appendToGlobalPrompt !== false}`
+    : "";
+  const [prevNodeSyncKey, setPrevNodeSyncKey] = useState("");
+  if (selectedNode && prevNodeSyncKey !== nodeSyncKey) {
+    setPrevNodeSyncKey(nodeSyncKey);
+    setNodeInheritModel(!selectedNodeOv?.defaultModel);
+    setNodeModelOverride(selectedNodeOv?.defaultModel ?? defaultModel);
+    setNodeInheritPrompt(selectedNodeOv?.appendToGlobalPrompt !== false);
+    setNodePromptOverride(selectedNodeOv?.systemPrompt ?? "");
+  }
 
   // Exactly what the server composes for this project (kept in one place, mirrors sessions.ts):
   // global > node > project, each layer appending unless it opts to replace.
@@ -856,7 +843,7 @@ export function SettingsModal({
                   <FolderGit2 className="w-4 h-4 text-amber-400 shrink-0" />
                   <span className="text-xs font-medium text-zinc-300 shrink-0">Project</span>
                   <select
-                    value={selectedProjectId}
+                    value={selectedProject?.id ?? ""}
                     onChange={(e) => setSelectedProjectId(e.target.value)}
                     title={selectedProject?.path}
                     className="min-w-0 flex-1 sm:max-w-72 bg-agy-canvas border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-medium text-zinc-100 focus:outline-none focus:border-amber-400/50"
@@ -1346,7 +1333,7 @@ export function SettingsModal({
               <Server className="w-4 h-4 text-amber-400 shrink-0" />
               <span className="text-xs font-medium text-zinc-300 shrink-0">Node</span>
               <select
-                value={selectedNodeId}
+                value={selectedNode?.id ?? ""}
                 onChange={(e) => setSelectedNodeId(e.target.value)}
                 className="min-w-0 flex-1 sm:max-w-72 bg-agy-canvas border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-medium text-zinc-100 focus:outline-none focus:border-amber-400/50"
               >

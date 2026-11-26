@@ -188,10 +188,15 @@ export const ChatComposer = memo(function ChatComposer({
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
+  const [prevSessionSync, setPrevSessionSync] = useState(
+    `${session.id}:${session.model}:${session.permissionMode}`,
+  );
+  const nextSessionSync = `${session.id}:${session.model}:${session.permissionMode}`;
+  if (prevSessionSync !== nextSessionSync) {
+    setPrevSessionSync(nextSessionSync);
     setModel(session.model);
     setPermissionMode(session.permissionMode);
-  }, [session.id, session.model, session.permissionMode]);
+  }
 
   // Auto-resize textarea smoothly (1 line up to 120px on mobile, 200px on desktop)
   useEffect(() => {
@@ -337,10 +342,12 @@ export const ChatComposer = memo(function ChatComposer({
   }, [slashCommands, slashTrigger]);
 
   const slashMenuOpen = Boolean(slashTrigger);
-
-  useEffect(() => {
-    setSlashHighlightIdx(0);
-  }, [slashTrigger?.query, slashMenuOpen]);
+  const slashResetKey = `${slashMenuOpen}:${slashTrigger?.query ?? ""}`;
+  const [prevSlashResetKey, setPrevSlashResetKey] = useState(slashResetKey);
+  if (prevSlashResetKey !== slashResetKey) {
+    setPrevSlashResetKey(slashResetKey);
+    if (slashHighlightIdx !== 0) setSlashHighlightIdx(0);
+  }
 
   // Close slash menu on outside click
   useEffect(() => {

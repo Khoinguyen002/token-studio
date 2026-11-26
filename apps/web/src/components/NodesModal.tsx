@@ -712,17 +712,19 @@ export function NodesModal({
     return () => window.clearInterval(timer);
   }, [open, wakingNodeId, refreshAll, loadDir, onToast, onNodesChanged]);
 
-  // Keep WoL edit draft synced when toggling open or changing selection.
-  useEffect(() => {
-    if (!selectedNode) {
-      setWolOpen(false);
-      return;
-    }
-    setWolMac(selectedNode.wol?.mac || selectedNode.macAddrs?.[0] || "");
-    setWolBroadcast(selectedNode.wol?.broadcastIp || selectedNode.broadcastIp || "");
-    setWolPort(String(selectedNode.wol?.port || 9));
-    setWolRelayId(selectedNode.wol?.wakeRelayId || wakeRelays[0]?.id || "");
-  }, [selectedNode?.id, wolOpen]);
+  const toggleWolPanel = useCallback(() => {
+    if (!selectedNode) return;
+    setWolOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setWolMac(selectedNode.wol?.mac || selectedNode.macAddrs?.[0] || "");
+        setWolBroadcast(selectedNode.wol?.broadcastIp || selectedNode.broadcastIp || "");
+        setWolPort(String(selectedNode.wol?.port || 9));
+        setWolRelayId(selectedNode.wol?.wakeRelayId || wakeRelays[0]?.id || "");
+      }
+      return next;
+    });
+  }, [selectedNode, wakeRelays]);
 
   const selectNode = useCallback(
     (node: RemoteNodeSummary | null) => {
@@ -1838,7 +1840,7 @@ export function NodesModal({
                       <Button
                         size="sm"
                         variant="subtle"
-                        onClick={() => setWolOpen((v) => !v)}
+                        onClick={toggleWolPanel}
                         className="sm:ml-auto"
                       >
                         <Wifi className="w-3.5 h-3.5 text-amber-300" />

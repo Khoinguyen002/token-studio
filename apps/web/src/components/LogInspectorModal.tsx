@@ -23,7 +23,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, buildWsUrl } from "../lib/api";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
@@ -433,15 +433,64 @@ export function LogInspectorModal({
   const [traceData, setTraceData] = useState<TurnTraceResponse | null>(null);
   const [loadingTrace, setLoadingTrace] = useState(false);
 
+  const selectedLlmIdRef = useRef<string | null>(null);
+  const llmReqSeqRef = useRef(0);
+  const traceReqSeqRef = useRef(0);
+
+  const selectLlm = useCallback((id: string | null) => {
+    selectedLlmIdRef.current = id;
+    setSelectedLlmId(id);
+    const seq = ++llmReqSeqRef.current;
+    if (!id) {
+      setSelectedDetail(null);
+      setLoadingDetail(false);
+      return;
+    }
+    setLoadingDetail(true);
+    void api
+      .getLlmRequestDetail(id)
+      .then((res) => {
+        if (llmReqSeqRef.current === seq) setSelectedDetail(res.request);
+      })
+      .catch(() => {
+        if (llmReqSeqRef.current === seq) setSelectedDetail(null);
+      })
+      .finally(() => {
+        if (llmReqSeqRef.current === seq) setLoadingDetail(false);
+      });
+  }, []);
+
+  const selectTurnTrace = useCallback(
+    (turnId: string, nextTab: "llm" | "events" | "trace" = "trace") => {
+      setTraceTurnId(turnId);
+      setTab(nextTab);
+      const seq = ++traceReqSeqRef.current;
+      setLoadingTrace(true);
+      void api
+        .getTurnTrace(turnId)
+        .then((res) => {
+          if (traceReqSeqRef.current === seq) setTraceData(res.trace);
+        })
+        .catch((err) => {
+          if (traceReqSeqRef.current === seq) {
+            onToast(err instanceof Error ? err.message : "Failed to load turn trace");
+          }
+        })
+        .finally(() => {
+          if (traceReqSeqRef.current === seq) setLoadingTrace(false);
+        });
+    },
+    [onToast],
+  );
+
   useEffect(() => {
     if (!open) return;
     if (target?.turnId) {
-      setTraceTurnId(target.turnId);
-      setTab(target.tab ?? "trace");
+      selectTurnTrace(target.turnId, target.tab ?? "trace");
     } else if (target?.tab) {
       setTab(target.tab);
     }
-  }, [open, target]);
+  }, [open, target, selectTurnTrace]);
 
   const loadStatsAndLists = useCallback(async () => {
     const sid =
@@ -468,11 +517,15 @@ export function LogInspectorModal({
     setStats(statsRes.stats);
     setLlmList(llmRes.requests);
     setEvents(evRes.entries);
-    setSelectedLlmId((prev) => {
-      if (prev && llmRes.requests.some((r) => r.id === prev)) return prev;
-      return llmRes.requests[0]?.id ?? null;
-    });
-  }, [scopeCurrentSession, activeSessionId, filterSub, filterLvl, searchQ, corrFilter]);
+    const prev = selectedLlmIdRef.current;
+    const next =
+      prev && llmRes.requests.some((r) => r.id === prev)
+        ? prev
+        : (llmRes.requests[0]?.id ?? null);
+    if (next !== prev) {
+      selectLlm(next);
+    }
+  }, [scopeCurrentSession, activeSessionId, filterSub, filterLvl, searchQ, corrFilter, selectLlm]);
 
   useEffect(() => {
     if (!open) return;
@@ -480,51 +533,6 @@ export function LogInspectorModal({
       onToast(err instanceof Error ? err.message : "Failed to load logs");
     });
   }, [open, loadStatsAndLists, onToast]);
-
-  // Lazy-load full LLM request detail from compressed blobs
-  useEffect(() => {
-    if (!open || !selectedLlmId) {
-      setSelectedDetail(null);
-      return;
-    }
-    let cancelled = false;
-    setLoadingDetail(true);
-    void api
-      .getLlmRequestDetail(selectedLlmId)
-      .then((res) => {
-        if (!cancelled) setSelectedDetail(res.request);
-      })
-      .catch(() => {
-        if (!cancelled) setSelectedDetail(null);
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingDetail(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, selectedLlmId]);
-
-  // Load turn trace when traceTurnId changes
-  useEffect(() => {
-    if (!open || !traceTurnId) return;
-    let cancelled = false;
-    setLoadingTrace(true);
-    void api
-      .getTurnTrace(traceTurnId)
-      .then((res) => {
-        if (!cancelled) setTraceData(res.trace);
-      })
-      .catch((err) => {
-        if (!cancelled) onToast(err instanceof Error ? err.message : "Failed to load turn trace");
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingTrace(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, traceTurnId, onToast]);
 
   // Live tail over /ws/logs
   useEffect(() => {
@@ -723,8 +731,8 @@ export function LogInspectorModal({
                   void api
                     .clearLogs()
                     .then(() => {
-                      setSelectedLlmId(null);
-                      setSelectedDetail(null);
+                      selectLlm(null);
+                      setTraceTurnId(null);
                       setTraceData(null);
                       void loadStatsAndLists();
                       onToast("Đã xóa toàn bộ logs.", "success");
@@ -788,7 +796,7 @@ export function LogInspectorModal({
                   return (
                     <div
                       key={r.id}
-                      onClick={() => setSelectedLlmId(r.id)}
+                      onClick={() => selectLlm(r.id)}
                       className={`p-3 cursor-pointer space-y-1 transition-colors ${
                         selected ? "bg-amber-500/15" : "hover:bg-agy-surface/80"
                       }`}
@@ -858,7 +866,7 @@ export function LogInspectorModal({
                       <Button
                         variant="bare"
                         size="sm"
-                        onClick={() => setSelectedLlmId(null)}
+                        onClick={() => selectLlm(null)}
                         className="md:hidden bg-white/[0.07] text-zinc-300 hover:text-white shrink-0"
                       >
                         ← Back
@@ -1276,7 +1284,7 @@ export function LogInspectorModal({
                               variant="bare"
                               size="auto"
                               onClick={() => {
-                                setSelectedLlmId(ev.llmRequestId!);
+                                selectLlm(ev.llmRequestId!);
                                 setTab("llm");
                               }}
                               className="min-h-8 sm:min-h-0 px-1.5 py-1 sm:p-0 text-[10px] text-amber-400 hover:underline ml-1"
@@ -1289,10 +1297,7 @@ export function LogInspectorModal({
                             <Button
                               variant="bare"
                               size="auto"
-                              onClick={() => {
-                                setTraceTurnId(ev.turnId!);
-                                setTab("trace");
-                              }}
+                              onClick={() => selectTurnTrace(ev.turnId!)}
                               className="min-h-8 sm:min-h-0 px-1.5 py-1 sm:p-0 text-[10px] text-zinc-400 hover:text-amber-300 hover:underline ml-1"
                             >
                               turn trace →
@@ -1333,7 +1338,7 @@ export function LogInspectorModal({
                         <div
                           key={r.id}
                           onClick={() => {
-                            setSelectedLlmId(r.id);
+                            selectLlm(r.id);
                             setTab("llm");
                           }}
                           className="p-2.5 rounded-lg bg-agy-surface/80 hover:bg-white/[0.05] border border-white/[0.08] cursor-pointer flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3 text-xs font-mono"

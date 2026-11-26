@@ -117,42 +117,81 @@ export function TasksDrawer({
     [tasks, selectedTaskId],
   );
 
-  // Auto-select first task when drawer opens or session changes
-  useEffect(() => {
-    if (!open) return;
-    // Mobile uses a two-page flow (list -> log); don't auto-jump into a log.
-    if (typeof window !== "undefined" && !window.matchMedia("(min-width: 768px)").matches) return;
-    if (selectedTaskId && tasks.some((t) => t.id === selectedTaskId)) return;
-    const first = tasks.find((t) => t.status === "running") ?? tasks[0] ?? null;
-    setSelectedTaskId(first?.id ?? null);
-  }, [open, sessionId, tasks, selectedTaskId]);
-
-  // Explicit focus (chat header menu) beats auto-select and works on mobile too,
-  // where the drawer normally stays on the list page.
-  useEffect(() => {
-    if (!open || !initialTaskId) return;
-    if (!tasks.some((t) => t.id === initialTaskId)) return;
-    setSelectedTaskId(initialTaskId);
-  }, [open, initialTaskId, tasks]);
+  const logReqSeqRef = useRef(0);
+  const selectedTaskIdRef = useRef<string | null>(null);
+  const appliedInitialRef = useRef<string | null>(null);
 
   const loadInitialLog = useCallback(
     async (taskId: string) => {
+      const seq = ++logReqSeqRef.current;
       loadedTaskIdRef.current = null;
       setLogLoading(true);
       try {
         const res = await api.readTaskLog(taskId, { tailBytes: 16384 });
+        if (logReqSeqRef.current !== seq) return;
         loadedTaskIdRef.current = taskId;
         setLogText(res.output);
         nextOffsetRef.current = res.nextOffset;
         stickBottomRef.current = true;
       } catch (err) {
-        onToast(err instanceof Error ? err.message : "Failed to load task log", "error");
+        if (logReqSeqRef.current === seq) {
+          onToast(err instanceof Error ? err.message : "Failed to load task log", "error");
+        }
       } finally {
-        setLogLoading(false);
+        if (logReqSeqRef.current === seq) setLogLoading(false);
       }
     },
     [onToast],
   );
+
+  const selectTask = useCallback(
+    (taskId: string | null) => {
+      selectedTaskIdRef.current = taskId;
+      setSelectedTaskId(taskId);
+      if (!taskId) {
+        logReqSeqRef.current += 1;
+        loadedTaskIdRef.current = null;
+        setLogText("");
+        setLogLoading(false);
+        nextOffsetRef.current = 0;
+        return;
+      }
+      void loadInitialLog(taskId);
+    },
+    [loadInitialLog],
+  );
+
+  // Sync initial selection / cleanup when drawer opens, closes, or session changes
+  useEffect(() => {
+    if (!open) {
+      appliedInitialRef.current = null;
+      if (selectedTaskIdRef.current !== null || loadedTaskIdRef.current !== null) {
+        selectTask(null);
+      }
+      return;
+    }
+    if (
+      initialTaskId &&
+      appliedInitialRef.current !== initialTaskId &&
+      tasks.some((t) => t.id === initialTaskId)
+    ) {
+      appliedInitialRef.current = initialTaskId;
+      selectTask(initialTaskId);
+      return;
+    }
+    const cur = selectedTaskIdRef.current;
+    if (cur && tasks.some((t) => t.id === cur)) {
+      if (loadedTaskIdRef.current !== cur) void loadInitialLog(cur);
+      return;
+    }
+    // Mobile uses a two-page flow (list -> log); don't auto-jump into a log.
+    if (typeof window !== "undefined" && !window.matchMedia("(min-width: 768px)").matches) {
+      if (cur !== null) selectTask(null);
+      return;
+    }
+    const first = tasks.find((t) => t.status === "running") ?? tasks[0] ?? null;
+    selectTask(first?.id ?? null);
+  }, [open, sessionId, initialTaskId, tasks, selectTask, loadInitialLog]);
 
   const fetchIncrementalLog = useCallback(
     async (taskId: string) => {
@@ -185,16 +224,6 @@ export function TasksDrawer({
     },
     [loadInitialLog],
   );
-
-  useEffect(() => {
-    if (!open || !selectedTaskId) {
-      loadedTaskIdRef.current = null;
-      setLogText("");
-      nextOffsetRef.current = 0;
-      return;
-    }
-    void loadInitialLog(selectedTaskId);
-  }, [open, selectedTaskId, loadInitialLog]);
 
   // Incremental poll while running + final catch-up when transitioning out of running
   useEffect(() => {
@@ -363,7 +392,7 @@ export function TasksDrawer({
                       <div className="flex items-center justify-between gap-2">
                         <button
                           type="button"
-                          onClick={() => setSelectedTaskId(t.id)}
+                          onClick={() => selectTask(t.id)}
                           className="flex-1 flex items-center gap-1.5 min-w-0 text-left cursor-pointer"
                         >
                           <span
@@ -407,7 +436,7 @@ export function TasksDrawer({
                       </div>
                       <button
                         type="button"
-                        onClick={() => setSelectedTaskId(t.id)}
+                        onClick={() => selectTask(t.id)}
                         className="w-full text-left space-y-1 cursor-pointer"
                       >
                         <div className="text-xs font-medium text-zinc-100 truncate">
@@ -535,7 +564,7 @@ export function TasksDrawer({
                   <Button
                     variant="ghost"
                     size="icon-sm"
-                    onClick={() => setSelectedTaskId(null)}
+                    onClick={() => selectTask(null)}
                     aria-label="Back to task list"
                     className="md:hidden text-zinc-400 hover:text-zinc-100 shrink-0 -ml-1"
                   >

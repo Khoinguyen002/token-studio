@@ -95,16 +95,13 @@ export function AuxiliaryDrawer({
   const [tabsByWorkDir, setTabsByWorkDir] = useState<Record<string, WorkDirTabCache>>({});
   const [drawerWidth, setDrawerWidth] = useState(540);
 
-  useEffect(() => {
-    if (activeTab === "terminal") setTerminalMounted(true);
-    if (activeTab === "git") setGitMounted(true);
-  }, [activeTab]);
-
-  // External tab request (chat header shortcut) — nonce makes repeat clicks work.
-  useEffect(() => {
-    if (!requestedTab || !visible) return;
+  const [lastTabNonce, setLastTabNonce] = useState<number | null>(null);
+  if (visible && requestedTab && requestedTab.nonce !== lastTabNonce) {
+    setLastTabNonce(requestedTab.nonce);
     setActiveTab(requestedTab.tab);
-  }, [requestedTab, visible]);
+  }
+  if (activeTab === "terminal" && !terminalMounted) setTerminalMounted(true);
+  if (activeTab === "git" && !gitMounted) setGitMounted(true);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sessionIdRef = useRef(sessionId);
@@ -196,22 +193,16 @@ export function AuxiliaryDrawer({
 
   // Refresh remote workspace when agent file/command tools finish (deferred until visible)
   useEffect(() => {
-    if (!refreshNonce || refreshNonce === lastAppliedRefreshNonceRef.current) return;
-    pendingRefreshNonceRef.current = refreshNonce;
-    if (!visible) return;
-    lastAppliedRefreshNonceRef.current = refreshNonce;
-    void refreshWorkspace();
-    void refreshOpenTabs();
-  }, [refreshNonce, visible, refreshWorkspace, refreshOpenTabs]);
-
-  useEffect(() => {
+    if (refreshNonce && refreshNonce > pendingRefreshNonceRef.current) {
+      pendingRefreshNonceRef.current = refreshNonce;
+    }
     if (!visible) return;
     if (pendingRefreshNonceRef.current > lastAppliedRefreshNonceRef.current) {
       lastAppliedRefreshNonceRef.current = pendingRefreshNonceRef.current;
       void refreshWorkspace();
       void refreshOpenTabs();
     }
-  }, [visible, refreshWorkspace, refreshOpenTabs]);
+  }, [refreshNonce, visible, refreshWorkspace, refreshOpenTabs]);
 
   // Chat links and the file tree can hand us the same file as "apps/x.ts",
   // "./apps/x.ts" or "/home/.../apps/x.ts"; canonicalise to one relative path so
