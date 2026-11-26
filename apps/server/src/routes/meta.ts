@@ -12,16 +12,16 @@ import { loadStoredConfig, saveStoredConfig } from "../config.js";
 import {
   discoverSkills,
   getGlobalSkillsDir,
-  getProjectSkillsDir,
   listSlashCommands,
   mergeMcpEnvEntries,
   testMcpServer,
   toPublicMcpServer,
+  type SkillProjectTarget,
 } from "../extensions/manager.js";
 import type { ServerDeps } from "./deps.js";
 
 export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
-  const { config, repo, registry, modelCatalog, sessionManager } = deps;
+  const { config, repo, registry, modelCatalog, sessionManager, sfClient } = deps;
 
   app.get("/api/health", (c) => {
     return c.json({
@@ -157,37 +157,65 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
     });
   });
 
-  // ---- Extensions: Skills (.agents/skills/*/SKILL.md) & MCP Servers ----
+  // ---- Extensions: Skills (.agents) & MCP Servers ----
 
-  function resolveOptionalProjectWorkDir(projectId?: string | null): string | undefined {
+  async function resolveOptionalProjectTarget(
+    projectId?: string | null,
+  ): Promise<SkillProjectTarget | undefined> {
     const pid = projectId?.trim();
     if (!pid) return undefined;
     const proj = repo.getProject(pid);
-    if (!proj || !fs.existsSync(proj.path)) return undefined;
-    return proj.path;
+    if (!proj) return undefined;
+    if (proj.nodeId) {
+      const node = sfClient.isConfigured()
+        ? await sfClient.getNode(proj.nodeId).catch(() => null)
+        : null;
+      return {
+        kind: "remote",
+        nodeId: proj.nodeId,
+        projectPath: proj.path,
+        nodeName: node?.name ?? proj.nodeId,
+      };
+    }
+    if (proj.path && fs.existsSync(proj.path)) {
+      return { kind: "local", workDir: proj.path };
+    }
+    return undefined;
   }
 
-  app.get("/api/extensions", (c) => {
-    const workDir = resolveOptionalProjectWorkDir(c.req.query("projectId"));
+  app.get("/api/extensions", async (c) => {
+    const forceRefresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const target = await resolveOptionalProjectTarget(c.req.query("projectId"));
     const stored = loadStoredConfig();
-    const skills = discoverSkills(workDir, stored.skillPrefs);
+    const discovered = await discoverSkills(target, stored.skillPrefs, {
+      sfClient,
+      forceRefresh,
+    });
     const mcpServers = Object.values(stored.mcpServers ?? {})
       .sort((a, b) => a.name.localeCompare(b.name))
       .map(toPublicMcpServer);
 
     return c.json({
       globalSkillsDir: getGlobalSkillsDir(),
-      projectSkillsDir: workDir ? getProjectSkillsDir(workDir) : undefined,
-      skills,
+      projectSkillsDir: discovered.projectSkillsDir,
+      projectSkillsError: discovered.projectSkillsError,
+      skills: discovered.skills,
       mcpServers,
     });
   });
 
-  app.get("/api/extensions/slash-commands", (c) => {
-    const workDir = resolveOptionalProjectWorkDir(c.req.query("projectId"));
+  app.get("/api/extensions/slash-commands", async (c) => {
+    const forceRefresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const target = await resolveOptionalProjectTarget(c.req.query("projectId"));
     const stored = loadStoredConfig();
-    const commands = listSlashCommands(workDir, stored);
-    return c.json({ commands });
+    const result = await listSlashCommands(target, stored, {
+      sfClient,
+      forceRefresh,
+    });
+    return c.json({
+      commands: result.commands,
+      projectSkillsError: result.projectSkillsError,
+    });
   });
 
   app.put("/api/extensions/skills/:name", async (c) => {

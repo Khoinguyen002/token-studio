@@ -30,7 +30,7 @@ import {
 import { requestSessionTitle } from "./title.js";
 import { loadStoredConfig } from "../config.js";
 import type { StudioRepository } from "../db/repository.js";
-import { resolveTurnExtensions } from "../extensions/manager.js";
+import { resolveTurnExtensions, type SkillProjectTarget } from "../extensions/manager.js";
 import type { LoggerBus } from "../logging/bus.js";
 import type { LlmProxyLiveEvent, LlmProxyManager } from "../logging/llm-proxy.js";
 import type { LogStore } from "../logging/store.js";
@@ -1436,20 +1436,55 @@ export class AgentSessionManager {
         });
       }
 
-      const resolvedExt = resolveTurnExtensions({
+      const projectTarget: SkillProjectTarget | undefined =
+        session.nodeId && project && project.nodeId === session.nodeId
+          ? {
+              kind: "remote",
+              nodeId: session.nodeId,
+              projectPath: nodeProjectPath,
+              nodeName: resolvedNodeName,
+            }
+          : !session.nodeId && project?.path && fs.existsSync(project.path)
+            ? { kind: "local", workDir: project.path }
+            : !session.nodeId && workDir && fs.existsSync(workDir)
+              ? { kind: "local", workDir }
+              : undefined;
+
+      const resolvedExt = await resolveTurnExtensions({
         prompt: params.prompt,
-        workDir,
+        projectTarget,
         stored: loadStoredConfig(),
+        sfClient: this.taskServices?.sfClient,
+        signal: rt.abortController.signal,
       });
 
       const effectiveSystemPrompt = [
         baseSystemPrompt,
         taskMcp ? backgroundTasksPromptBlock(Boolean(session.nodeId)) : "",
         nodeMcp ? nodeWorkPromptBlock(nodeMcp.nodeName, nodeProjectPath, nodeRecord?.platform) : "",
-        resolvedExt.extensionsPromptAddition.trim(),
+        resolvedExt.systemPromptAddition.trim(),
       ]
         .filter(Boolean)
         .join("\n\n");
+
+      if (resolvedExt.projectSkillsError) {
+        this.obs?.bus.warn(
+          "agent",
+          "extensions.skills_scan_failed",
+          `Failed to scan project .agents skills: ${resolvedExt.projectSkillsError}`,
+          {
+            traceId,
+            sessionId: session.id,
+            turnId,
+            adapterId: params.adapterId,
+            data: {
+              nodeId: session.nodeId ?? null,
+              projectPath: nodeProjectPath || null,
+              error: resolvedExt.projectSkillsError,
+            },
+          },
+        );
+      }
 
       if (
         resolvedExt.activatedSkills.length > 0 ||
@@ -1466,6 +1501,7 @@ export class AgentSessionManager {
             adapterId: params.adapterId,
             data: {
               activatedSkills: resolvedExt.activatedSkills,
+              explicitlyInvokedSkills: resolvedExt.explicitlyInvokedSkills,
               activatedMcpServers: resolvedExt.activatedMcpServers,
               requestedMcpTools: resolvedExt.requestedMcpTools,
             },
@@ -1479,7 +1515,11 @@ export class AgentSessionManager {
           : null;
 
       const compaction = this.repo.getSessionCompactionState(session.id);
-      let adapterPrompt = absorbedWakeup ? `${absorbedWakeup}\n\n${params.prompt}` : params.prompt;
+      const turnExtensionPrefix = resolvedExt.turnPromptPrefix.trim();
+      const userTurnPrompt = turnExtensionPrefix
+        ? `${turnExtensionPrefix}\n\n[USER MESSAGE]\n${params.prompt}`
+        : params.prompt;
+      let adapterPrompt = absorbedWakeup ? `${absorbedWakeup}\n\n${userTurnPrompt}` : userTurnPrompt;
       if (!externalSessionId && compaction?.summary) {
         usedPendingCompaction = true;
         // Revert handovers must not point the agent at the archive of deleted turns.

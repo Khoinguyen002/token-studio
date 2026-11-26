@@ -17,6 +17,8 @@ export interface DiscoveredSkill {
   dirPath: string;
   enabled: boolean;
   loadMode: ExtensionLoadMode;
+  aliases?: string[];
+  nodeId?: string;
 }
 
 export const McpToolSummarySchema = z.object({
@@ -90,6 +92,7 @@ export interface SlashCommandItem {
   description: string;
   source?: "global" | "project";
   loadMode: ExtensionLoadMode;
+  aliases?: string[];
   serverName?: string;
   toolName?: string;
 }

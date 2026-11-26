@@ -559,19 +559,29 @@ export const api = {
       method: "POST",
     }),
 
-  // Extensions: Skills (.agents/skills) & MCP Servers
-  getExtensions: (projectId?: string | null) => {
-    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : "";
+  // Extensions: Skills (.agents) & MCP Servers
+  getExtensions: (projectId?: string | null, opts?: { refresh?: boolean }) => {
+    const params = new URLSearchParams();
+    if (projectId) params.set("projectId", projectId);
+    if (opts?.refresh) params.set("refresh", "1");
+    const qs = params.toString() ? `?${params.toString()}` : "";
     return requestJson<{
       globalSkillsDir: string;
       projectSkillsDir?: string;
+      projectSkillsError?: string;
       skills: DiscoveredSkill[];
       mcpServers: PublicMcpServerConfig[];
     }>(`/api/extensions${qs}`);
   },
-  getSlashCommands: (projectId?: string | null) => {
-    const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : "";
-    return requestJson<{ commands: SlashCommandItem[] }>(`/api/extensions/slash-commands${qs}`);
+  getSlashCommands: (projectId?: string | null, opts?: { refresh?: boolean }) => {
+    const params = new URLSearchParams();
+    if (projectId) params.set("projectId", projectId);
+    if (opts?.refresh) params.set("refresh", "1");
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return requestJson<{
+      commands: SlashCommandItem[];
+      projectSkillsError?: string;
+    }>(`/api/extensions/slash-commands${qs}`);
   },
   updateSkillPref: (
     name: string,

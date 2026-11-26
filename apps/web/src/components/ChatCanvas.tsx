@@ -102,6 +102,9 @@ interface ChatCanvasProps {
   onOpenSettings: () => void;
   onOpenExtensionsSettings?: () => void;
   slashCommands?: SlashCommandItem[];
+  slashCommandsLoading?: boolean;
+  slashCommandsError?: string;
+  onSlashPaletteOpen?: () => void;
   turnLlmCounts: Record<string, number>;
   contextStats?: SessionContextStats | null;
   isCompacting?: boolean;
@@ -189,6 +192,9 @@ export function ChatCanvas({
   onOpenSettings,
   onOpenExtensionsSettings,
   slashCommands = [],
+  slashCommandsLoading = false,
+  slashCommandsError,
+  onSlashPaletteOpen,
   turnLlmCounts = {},
   contextStats,
   isCompacting = false,
@@ -1194,6 +1200,9 @@ export function ChatCanvas({
         onOpenSettings={onOpenSettings}
         onOpenExtensionsSettings={onOpenExtensionsSettings}
         slashCommands={slashCommands}
+        slashCommandsLoading={slashCommandsLoading}
+        slashCommandsError={slashCommandsError}
+        onSlashPaletteOpen={onSlashPaletteOpen}
         onPreviewImages={openImagePreview}
         onNotify={onNotify}
       />

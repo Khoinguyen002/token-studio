@@ -84,6 +84,9 @@ export interface ChatComposerProps {
   onOpenSettings: () => void;
   onOpenExtensionsSettings?: () => void;
   slashCommands?: SlashCommandItem[];
+  slashCommandsLoading?: boolean;
+  slashCommandsError?: string;
+  onSlashPaletteOpen?: () => void;
   onPreviewImages: (images: PreviewImageItem[], index: number) => void;
   onNotify: NotifyFn;
 }
@@ -146,6 +149,9 @@ export const ChatComposer = memo(function ChatComposer({
   onOpenSettings,
   onOpenExtensionsSettings,
   slashCommands = [],
+  slashCommandsLoading = false,
+  slashCommandsError,
+  onSlashPaletteOpen,
   onPreviewImages,
   onNotify,
 }: ChatComposerProps) {
@@ -322,26 +328,38 @@ export const ChatComposer = memo(function ChatComposer({
   const filteredSlashCommands = useMemo(() => {
     if (!slashTrigger) return [];
     const q = slashTrigger.query;
-    if (!q) return slashCommands.slice(0, 18);
+    if (!q) return slashCommands.slice(0, 24);
     const scored = slashCommands
       .map((item) => {
         const cmd = item.command.slice(1).toLowerCase();
         const label = item.label.toLowerCase();
         const desc = (item.description ?? "").toLowerCase();
+        const aliases = (item.aliases ?? []).map((a) => a.toLowerCase());
         let score = 0;
-        if (cmd === q) score = 100;
-        else if (cmd.startsWith(q)) score = 80;
+        if (cmd === q || aliases.includes(q)) score = 100;
+        else if (cmd.startsWith(q) || aliases.some((a) => a.startsWith(q))) score = 80;
         else if (label.startsWith(q)) score = 60;
-        else if (cmd.includes(q)) score = 40;
+        else if (cmd.includes(q) || aliases.some((a) => a.includes(q))) score = 40;
         else if (label.includes(q) || desc.includes(q)) score = 20;
+        if (score > 0 && item.kind === "skill" && item.source === "project") {
+          score += 5;
+        }
         return { item, score };
       })
       .filter((x) => x.score > 0)
       .sort((a, b) => b.score - a.score || a.item.command.localeCompare(b.item.command));
-    return scored.slice(0, 18).map((x) => x.item);
+    return scored.slice(0, 24).map((x) => x.item);
   }, [slashCommands, slashTrigger]);
 
   const slashMenuOpen = Boolean(slashTrigger);
+  const wasSlashOpenRef = useRef(false);
+  useEffect(() => {
+    if (slashMenuOpen && !wasSlashOpenRef.current) {
+      onSlashPaletteOpen?.();
+    }
+    wasSlashOpenRef.current = slashMenuOpen;
+  }, [slashMenuOpen, onSlashPaletteOpen]);
+
   const slashResetKey = `${slashMenuOpen}:${slashTrigger?.query ?? ""}`;
   const [prevSlashResetKey, setPrevSlashResetKey] = useState(slashResetKey);
   if (prevSlashResetKey !== slashResetKey) {
@@ -389,7 +407,16 @@ export const ChatComposer = memo(function ChatComposer({
   // Detect already-inserted valid slash commands in the draft so user sees active Skill / MCP pills
   const activeSlashChips = useMemo(() => {
     if (!draft || slashCommands.length === 0) return [];
-    const byCmd = new Map(slashCommands.map((c) => [c.command.toLowerCase(), c]));
+    const byCmd = new Map<string, SlashCommandItem>();
+    for (const c of slashCommands) {
+      byCmd.set(c.command.toLowerCase(), c);
+      for (const alias of c.aliases ?? []) {
+        const aliasCmd = `/${alias.toLowerCase()}`;
+        if (!byCmd.has(aliasCmd)) {
+          byCmd.set(aliasCmd, c);
+        }
+      }
+    }
     const found: SlashCommandItem[] = [];
     const seen = new Set<string>();
     const re = /(?:^|\s)(\/[a-zA-Z0-9_.:-]+)(?=\s|$|[.,!?;:])/g;
@@ -404,12 +431,14 @@ export const ChatComposer = memo(function ChatComposer({
     return found;
   }, [draft, slashCommands]);
 
-  const removeSlashCommandFromDraft = (cmd: string) => {
-    const escaped = cmd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const next = draft
-      .replace(new RegExp(`(^|\\s)${escaped}(?=\\s|$|[.,!?;:])`, "gi"), "$1")
-      .replace(/[ \t]{2,}/g, " ")
-      .replace(/^\s+/, "");
+  const removeSlashCommandFromDraft = (item: SlashCommandItem) => {
+    const cmds = [item.command, ...(item.aliases ?? []).map((a) => `/${a}`)];
+    let next = draft;
+    for (const cmd of cmds) {
+      const escaped = cmd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      next = next.replace(new RegExp(`(^|\\s)${escaped}(?=\\s|$|[.,!?;:])`, "gi"), "$1");
+    }
+    next = next.replace(/[ \t]{2,}/g, " ").replace(/^\s+/, "");
     onDraftChange(next);
   };
 
@@ -423,21 +452,37 @@ export const ChatComposer = memo(function ChatComposer({
             className="agy-pop-in absolute left-0 right-0 bottom-full mb-2 rounded-2xl bg-agy-canvas/[0.98] backdrop-blur-xl border border-white/[0.12] shadow-[0_20px_56px_rgba(0,0,0,0.72)] overflow-hidden z-50"
           >
             <div className="px-3 py-1.5 border-b border-white/[0.06] flex items-center justify-between text-[10.5px] text-zinc-500">
-              <span className="font-medium text-zinc-400">
-                Skills &amp; MCP Commands
-                {slashTrigger?.query ? ` · /${slashTrigger.query}` : ""}
+              <span className="font-medium text-zinc-400 flex items-center gap-1.5">
+                <span>
+                  Skills &amp; MCP Commands
+                  {slashTrigger?.query ? ` · /${slashTrigger.query}` : ""}
+                </span>
+                {slashCommandsLoading && (
+                  <Loader2 className="w-3 h-3 animate-spin text-amber-300/80" />
+                )}
               </span>
               <span className="hidden sm:inline font-mono">
                 ↑↓ · Enter/Tab · Esc
               </span>
             </div>
 
+            {slashCommandsError && (
+              <div
+                title={slashCommandsError}
+                className="px-3 py-1.5 border-b border-white/[0.06] bg-amber-950/35 text-[11px] text-amber-300/85 truncate"
+              >
+                Không thể quét project skills: {slashCommandsError}
+              </div>
+            )}
+
             {filteredSlashCommands.length === 0 ? (
               <div className="px-3.5 py-3 text-xs text-zinc-500 flex items-center justify-between gap-2">
                 <span>
-                  {slashCommands.length === 0
-                    ? "Chưa có skill (.agents/skills) hoặc MCP server nào được bật."
-                    : `Không khớp lệnh nào với "/${slashTrigger?.query ?? ""}".`}
+                  {slashCommandsLoading && slashCommands.length === 0
+                    ? "Đang quét skills trong .agents của project..."
+                    : slashCommands.length === 0
+                      ? "Chưa có skill (.agents/skills) hoặc MCP server nào được bật."
+                      : `Không khớp lệnh nào với "/${slashTrigger?.query ?? ""}".`}
                 </span>
                 <button
                   type="button"
@@ -463,10 +508,8 @@ export const ChatComposer = memo(function ChatComposer({
                       key={item.id}
                       type="button"
                       onMouseEnter={() => setSlashHighlightIdx(idx)}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        applySlashCommand(item);
-                      }}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => applySlashCommand(item)}
                       className={`w-full px-2.5 py-1.5 rounded-xl text-left flex items-start gap-2.5 transition-colors ${
                         highlighted
                           ? "bg-white/[0.08] text-zinc-50"
@@ -489,7 +532,9 @@ export const ChatComposer = memo(function ChatComposer({
                           </span>
                           <span className="flex items-center gap-1.5 shrink-0 text-[10px] font-mono">
                             {item.source === "project" && (
-                              <span className="text-zinc-400">project</span>
+                              <span className="px-1.5 py-px rounded bg-coastal-900/70 border border-coastal-400/20 text-coastal-300">
+                                project
+                              </span>
                             )}
                             <span
                               className={
@@ -816,7 +861,7 @@ export const ChatComposer = memo(function ChatComposer({
                   <Button
                     variant="ghost"
                     size="icon-xs"
-                    onClick={() => removeSlashCommandFromDraft(chip.command)}
+                    onClick={() => removeSlashCommandFromDraft(chip)}
                     aria-label={`Remove ${chip.command}`}
                     className="-mr-1 text-amber-200/70 hover:text-white"
                   >

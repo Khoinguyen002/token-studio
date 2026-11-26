@@ -115,6 +115,7 @@ export function SettingsModal({
   const [skills, setSkills] = useState<DiscoveredSkill[]>([]);
   const [globalSkillsDir, setGlobalSkillsDir] = useState("~/.agents/skills");
   const [projectSkillsDir, setProjectSkillsDir] = useState<string | undefined>(undefined);
+  const [projectSkillsError, setProjectSkillsError] = useState<string | undefined>(undefined);
   const [mcpServers, setMcpServers] = useState<PublicMcpServerConfig[]>([]);
   const [loadingExtensions, setLoadingExtensions] = useState(false);
 
@@ -223,13 +224,14 @@ export function SettingsModal({
 
   const modelById = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
 
-  const loadExtensions = useCallback(async () => {
+  const loadExtensions = useCallback(async (refresh = false) => {
     setLoadingExtensions(true);
     try {
-      const ext = await api.getExtensions(activeProjectId ?? initialProjectId ?? null);
+      const ext = await api.getExtensions(activeProjectId ?? initialProjectId ?? null, { refresh });
       setSkills(ext.skills);
       setGlobalSkillsDir(ext.globalSkillsDir);
       setProjectSkillsDir(ext.projectSkillsDir);
+      setProjectSkillsError(ext.projectSkillsError);
       setMcpServers(ext.mcpServers);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to load skills & MCP", "error");
@@ -1304,10 +1306,11 @@ export function SettingsModal({
             skills={skills}
             globalSkillsDir={globalSkillsDir}
             projectSkillsDir={projectSkillsDir}
+            projectSkillsError={projectSkillsError}
             loading={loadingExtensions}
-            onRefresh={loadExtensions}
+            onRefresh={() => loadExtensions(true)}
             onUpdated={async () => {
-              await loadExtensions();
+              await loadExtensions(true);
               onExtensionsChanged?.();
             }}
             onToast={onToast}

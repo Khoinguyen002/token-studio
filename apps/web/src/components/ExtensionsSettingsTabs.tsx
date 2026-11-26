@@ -29,6 +29,7 @@ interface SkillsSettingsTabProps {
   skills: DiscoveredSkill[];
   globalSkillsDir: string;
   projectSkillsDir?: string;
+  projectSkillsError?: string;
   loading: boolean;
   onRefresh: () => Promise<void>;
   onUpdated: () => Promise<void>;
@@ -39,6 +40,7 @@ export function SkillsSettingsTab({
   skills,
   globalSkillsDir,
   projectSkillsDir,
+  projectSkillsError,
   loading,
   onRefresh,
   onUpdated,
@@ -69,7 +71,9 @@ export function SkillsSettingsTab({
             Auto-discovered Skills ({skills.length})
           </div>
           <p className="text-[11px] text-zinc-400 leading-relaxed">
-            Tự động quét chuẩn <code className="font-mono text-zinc-300">.agents/skills/*/SKILL.md</code>.
+            Tự động quét chuẩn <code className="font-mono text-zinc-300">.agents/skills/*/SKILL.md</code>{" "}
+            (cũng hỗ trợ <code className="font-mono text-zinc-300">.agents/skills/*.md</code> và{" "}
+            <code className="font-mono text-zinc-300">.agents/*/SKILL.md</code>) trong project.
             Chọn <strong className="text-zinc-200 font-medium">On-demand</strong> để tiết kiệm token (chỉ nạp vào turn khi mày gõ{" "}
             <code className="font-mono text-amber-200/90">/tên-skill</code> trong khung chat).
           </p>
@@ -95,6 +99,12 @@ export function SkillsSettingsTab({
           </div>
         )}
       </div>
+
+      {projectSkillsError && (
+        <div className="p-2.5 rounded-xl bg-amber-950/50 border border-amber-400/25 text-[11px] text-amber-200/90 leading-relaxed">
+          Không quét được thư mục <code className="font-mono">.agents</code> của project: {projectSkillsError}
+        </div>
+      )}
 
       {skills.length === 0 ? (
         <div className="p-6 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
@@ -126,7 +136,13 @@ export function SkillsSettingsTab({
                       <code className="text-[11px] font-mono px-1.5 py-px rounded bg-white/[0.05] border border-amber-200/[0.14] text-amber-100/85">
                         /{skill.name}
                       </code>
-                      <span className="text-[10px] font-mono text-zinc-500">
+                      <span
+                        className={`text-[10px] font-mono ${
+                          skill.source === "project"
+                            ? "px-1.5 py-px rounded bg-coastal-900/70 border border-coastal-400/20 text-coastal-300"
+                            : "text-zinc-500"
+                        }`}
+                      >
                         {skill.source === "project" ? "Project" : "Global"}
                       </span>
                     </div>
@@ -135,6 +151,9 @@ export function SkillsSettingsTab({
                         {skill.description}
                       </p>
                     )}
+                    <div className="text-[10.5px] font-mono text-zinc-500 truncate" title={skill.filePath}>
+                      {skill.filePath}
+                    </div>
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">

@@ -445,7 +445,13 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const [turnLlmCounts, setTurnLlmCounts] = useState<Record<string, number>>({});
   const [sessionContextStats, setSessionContextStats] = useState<SessionContextStats | null>(null);
   const [slashCommands, setSlashCommands] = useState<SlashCommandItem[]>([]);
+  const [slashCommandsLoading, setSlashCommandsLoading] = useState(false);
+  const [slashCommandsError, setSlashCommandsError] = useState<string | undefined>(undefined);
   const [extensionsRevision, setExtensionsRevision] = useState(0);
+  const slashReqSeqRef = useRef(0);
+  const slashLastFetchedAtRef = useRef(0);
+  const slashFetchedProjectRef = useRef<string | null | undefined>(undefined);
+  const prevWorkspaceRefreshNonceRef = useRef(0);
   const { toasts, showToast, dismissToast } = useToastQueue();
   const warnedMissingKeyRef = useRef(false);
 
@@ -731,20 +737,52 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     };
   }, [activeSession?.id, completedTurnKey, activeSession?.compactedAt]);
 
-  useEffect(() => {
-    let cancelled = false;
-    void api
-      .getSlashCommands(activeSession?.projectId ?? null)
-      .then((res) => {
-        if (!cancelled) setSlashCommands(res.commands);
-      })
-      .catch(() => {
+  const fetchSlashCommands = useCallback(
+    async (
+      projectId: string | null,
+      opts?: { refresh?: boolean; clearProjectCommands?: boolean },
+    ) => {
+      const seq = ++slashReqSeqRef.current;
+      slashFetchedProjectRef.current = projectId;
+      if (opts?.clearProjectCommands) {
+        setSlashCommands((prev) => prev.filter((item) => item.source !== "project"));
+      }
+      setSlashCommandsLoading(true);
+      try {
+        const res = await api.getSlashCommands(projectId, { refresh: opts?.refresh });
+        if (seq !== slashReqSeqRef.current) return;
+        setSlashCommands(res.commands);
+        setSlashCommandsError(res.projectSkillsError);
+        slashLastFetchedAtRef.current = Date.now();
+      } catch {
         // ignore transient slash-command lookup errors
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeSession?.projectId, extensionsRevision]);
+      } finally {
+        if (seq === slashReqSeqRef.current) {
+          setSlashCommandsLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const activeSessionProjectId = activeSession?.projectId ?? null;
+  useEffect(() => {
+    const projectChanged = slashFetchedProjectRef.current !== activeSessionProjectId;
+    const workspaceRefreshed =
+      studio.workspaceRefreshNonce !== prevWorkspaceRefreshNonceRef.current;
+    prevWorkspaceRefreshNonceRef.current = studio.workspaceRefreshNonce;
+
+    void fetchSlashCommands(activeSessionProjectId, {
+      refresh: workspaceRefreshed || extensionsRevision > 0,
+      clearProjectCommands: projectChanged,
+    });
+  }, [activeSessionProjectId, extensionsRevision, studio.workspaceRefreshNonce, fetchSlashCommands]);
+
+  const handleSlashPaletteOpen = useCallback(() => {
+    if (!slashCommandsLoading && Date.now() - slashLastFetchedAtRef.current > 10_000) {
+      void fetchSlashCommands(activeSessionProjectId, { refresh: true });
+    }
+  }, [activeSessionProjectId, slashCommandsLoading, fetchSlashCommands]);
 
   const canShowDrawer = Boolean(
     showDrawer &&
@@ -988,6 +1026,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           setSettingsOpen(true);
         }}
         slashCommands={slashCommands}
+        slashCommandsLoading={slashCommandsLoading}
+        slashCommandsError={slashCommandsError}
+        onSlashPaletteOpen={handleSlashPaletteOpen}
         turnLlmCounts={turnLlmCounts}
         contextStats={sessionContextStats}
         isCompacting={Boolean(activeSession && studio.compactingSessionId === activeSession.id)}
