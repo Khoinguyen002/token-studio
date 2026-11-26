@@ -524,7 +524,7 @@ export class NodeMcpServer {
       {
         name: "node_read",
         description:
-          `Read a UTF-8 text file (<=4MB) on the remote node; rejects binary files (use node_read_image for images). Supports optional 1-based startLine/endLine slicing and returns sha256 hash for node_edit. Batch independent file reads in parallel.${winDriveHint}`,
+          `Read a UTF-8 text file (<=4MB) on the remote node; rejects binary files (use node_read_image for images). Supports optional 1-based startLine/endLine slicing and returns 1-based line-numbered content (\`N: text\`) plus sha256 hash for node_edit. Batch independent file reads in parallel.${winDriveHint}`,
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
@@ -560,13 +560,13 @@ export class NodeMcpServer {
       {
         name: "node_edit",
         description:
-          `Targeted search-and-replace edit in a text file on the remote node. ALWAYS batch multiple changes to the same file into \`edits[]\` (atomic, up to 50 ops in one call) instead of calling node_edit repeatedly on the same file. Pass expectedHash from node_read to avoid overwriting concurrent changes.${winDriveHint}`,
+          `Targeted search-and-replace edit in a text file on the remote node. Match raw file text in oldString (exclude the \`N: \` line-number prefix from node_read). ALWAYS batch multiple changes to the same file into \`edits[]\` (atomic, up to 50 ops in one call) instead of calling node_edit repeatedly on the same file. Pass expectedHash from node_read to avoid overwriting concurrent changes.${winDriveHint}`,
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
           properties: {
             path: { type: "string", description: `Relative file path${winPathHint}` },
-            oldString: { type: "string", description: "Exact text to find and replace (omit if using edits[])" },
+            oldString: { type: "string", description: "Exact raw text to find and replace without line-number prefixes (omit if using edits[])" },
             newString: { type: "string", description: "Replacement text (omit if using edits[])" },
             replaceAll: {
               type: "boolean",
@@ -828,17 +828,25 @@ export class NodeMcpServer {
           }
           return r;
         }
+        const formatNumbered = (text: string, startLine: number): string => {
+          if (text.length === 0) return "";
+          return text
+            .split(/\r?\n/)
+            .map((line, idx) => `${startLine + idx}: ${line}`)
+            .join("\n");
+        };
         if (r.sliced === true && typeof r.sha256 === "string" && r.sha256.length > 0) {
           const sliceText = Buffer.from(r.content_b64 ?? "", "base64").toString("utf8");
+          const startLine = r.start_line ?? 1;
           return mcpToolOk({
             path: scoped.displayPath,
             hash: r.sha256,
             size: r.size ?? 0,
             mtimeMs: r.mtime_ms ?? 0,
             totalLines: r.total_lines ?? 0,
-            startLine: r.start_line ?? 1,
+            startLine,
             endLine: r.end_line ?? 0,
-            content: sliceText,
+            content: formatNumbered(sliceText, startLine),
           });
         }
         const buf = Buffer.from(r.content_b64 ?? "", "base64");
@@ -858,7 +866,13 @@ export class NodeMcpServer {
         if (parsed.data.startLine !== undefined || parsed.data.endLine !== undefined) {
           const from = Math.max(1, parsed.data.startLine ?? 1);
           const to = Math.min(totalLines, parsed.data.endLine ?? totalLines);
-          const slice = totalLines === 0 || from > to ? "" : lines.slice(from - 1, to).join("\n");
+          const slice =
+            totalLines === 0 || from > to
+              ? ""
+              : lines
+                  .slice(from - 1, to)
+                  .map((line, idx) => `${from + idx}: ${line}`)
+                  .join("\n");
           return mcpToolOk({
             path: scoped.displayPath,
             hash,
@@ -876,7 +890,7 @@ export class NodeMcpServer {
           size: buf.length,
           mtimeMs: r.mtime_ms ?? 0,
           totalLines,
-          content: fullText,
+          content: formatNumbered(fullText, 1),
         });
       }
       case "node_read_image": {

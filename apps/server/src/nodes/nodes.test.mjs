@@ -680,7 +680,7 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
       endLine: 3,
     });
     assert.equal(readSlice.isError, false);
-    assert.equal(readSlice.data.content, "line two\nline three");
+    assert.equal(readSlice.data.content, "2: line two\n3: line three");
 
     const binRead = await callTool(editToken.bearerToken, "node_read", { path: "apps/binary.dat" });
     assert.equal(binRead.isError, true);
@@ -795,7 +795,8 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     });
     assert.equal(sliceRead.data.hash, fullReadCheck.data.hash);
     assert.equal(sliceRead.data.totalLines, fullReadCheck.data.totalLines);
-    assert.equal(sliceRead.data.content, "const x = 10;\nconst b = 2;\nconst x = 20;");
+    assert.equal(sliceRead.data.content, "2: const x = 10;\n3: const b = 2;\n4: const x = 20;");
+    assert.match(fullReadCheck.data.content, /^1: const a = 99;\n2: const x = 10;/);
 
     const slicedHashEdit = await callTool(editToken.bearerToken, "node_edit", {
       path: "apps/new-file.ts",
