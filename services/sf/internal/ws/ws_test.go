@@ -454,3 +454,93 @@ func TestCloseWriteWithCodeAndCoalescedWrite(t *testing.T) {
 		t.Fatalf("unexpected close payload c2: %x (%q)", closePayload2, string(closePayload2))
 	}
 }
+
+func TestWritePingAndLastReadTime(t *testing.T) {
+	srvConnCh := make(chan *Conn, 1)
+	srvDone := make(chan error, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := UpgradeServer(w, r)
+		if err != nil {
+			srvDone <- err
+			return
+		}
+		defer conn.Close()
+		srvConnCh <- conn
+
+		if err := conn.WriteBinary([]byte("ready")); err != nil {
+			srvDone <- err
+			return
+		}
+		for {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				srvDone <- err
+				return
+			}
+			if string(msg) == "bye" {
+				srvDone <- nil
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	client, err := DialClient(context.Background(), srv.URL, "/", "tok", nil)
+	if err != nil {
+		t.Fatalf("DialClient: %v", err)
+	}
+	defer client.Close()
+
+	srvConn := <-srvConnCh
+
+	if err := client.WritePing(make([]byte, 126)); err == nil {
+		t.Fatalf("expected error for oversized ping payload")
+	}
+
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	op, msg, err := client.ReadMessage()
+	if err != nil || op != 0x2 || string(msg) != "ready" {
+		t.Fatalf("expected ready message, got op=%d msg=%q err=%v", op, msg, err)
+	}
+
+	tClient0 := client.LastReadTime()
+	tSrv0 := srvConn.LastReadTime()
+	if tClient0.IsZero() || tSrv0.IsZero() {
+		t.Fatalf("expected non-zero initial LastReadTime, got client=%v srv=%v", tClient0, tSrv0)
+	}
+
+	time.Sleep(25 * time.Millisecond)
+	if err := client.WritePing([]byte("hb1")); err != nil {
+		t.Fatalf("WritePing: %v", err)
+	}
+
+	// Read briefly with a short deadline so client processes the server's auto-Pong (0xA)
+	// without any data frame being sent back.
+	_ = client.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+	_, _, rErr := client.ReadMessage()
+	if rErr == nil {
+		t.Fatalf("expected timeout after reading pong with no data frame")
+	}
+	_ = client.SetReadDeadline(time.Time{})
+
+	tClient1 := client.LastReadTime()
+	tSrv1 := srvConn.LastReadTime()
+	if !tClient1.After(tClient0) {
+		t.Fatalf("expected client LastReadTime to advance on Pong (t0=%v, t1=%v)", tClient0, tClient1)
+	}
+	if !tSrv1.After(tSrv0) {
+		t.Fatalf("expected server LastReadTime to advance on Ping (t0=%v, t1=%v)", tSrv0, tSrv1)
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	if err := client.WriteBinary([]byte("bye")); err != nil {
+		t.Fatalf("WriteBinary bye: %v", err)
+	}
+	if err := <-srvDone; err != nil {
+		t.Fatalf("server loop failed: %v", err)
+	}
+	if !srvConn.LastReadTime().After(tSrv1) {
+		t.Fatalf("expected server LastReadTime to advance on data frame")
+	}
+}

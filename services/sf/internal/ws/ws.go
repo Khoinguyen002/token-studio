@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -61,6 +62,8 @@ type Conn struct {
 	writeM        sync.Mutex
 	writeDeadline time.Time
 	closed        bool
+
+	lastReadUnixNano atomic.Int64
 }
 
 // UpgradeServer performs the server-side RFC 6455 WebSocket handshake.
@@ -111,11 +114,13 @@ func UpgradeServerWithOptions(w http.ResponseWriter, r *http.Request, opts Upgra
 		return nil, err
 	}
 
-	return &Conn{
+	c := &Conn{
 		raw:      conn,
 		r:        rw.Reader,
 		isClient: false,
-	}, nil
+	}
+	c.lastReadUnixNano.Store(time.Now().UnixNano())
+	return c, nil
 }
 
 func hasCRLFOrNul(s string) bool {
@@ -306,11 +311,13 @@ func DialClient(ctx context.Context, baseURL, pathWithQuery, token string, extra
 	}
 	_ = conn.SetDeadline(time.Time{})
 
-	return &Conn{
+	c := &Conn{
 		raw:      conn,
 		r:        br,
 		isClient: true,
-	}, nil
+	}
+	c.lastReadUnixNano.Store(time.Now().UnixNano())
+	return c, nil
 }
 
 func (c *Conn) ReadMessage() (byte, []byte, error) {
@@ -385,9 +392,11 @@ func (c *Conn) readMessageLocked() (byte, []byte, error) {
 				_ = c.replyCloseFrame()
 				return opcode, payload, io.EOF
 			case 0x9: // Ping
+				c.lastReadUnixNano.Store(time.Now().UnixNano())
 				_ = c.writeControlFrame(0xA, payload)
 				continue
 			case 0xA: // Pong
+				c.lastReadUnixNano.Store(time.Now().UnixNano())
 				continue
 			default:
 				_ = c.writeControlFrame(0x8, []byte{0x03, 0xEA})
@@ -403,6 +412,7 @@ func (c *Conn) readMessageLocked() (byte, []byte, error) {
 			if uint64(len(fragBuf))+payloadLen > maxMessageBytes {
 				return 0, nil, errors.New("websocket fragmented message too large")
 			}
+			c.lastReadUnixNano.Store(time.Now().UnixNano())
 			fragBuf = append(fragBuf, payload...)
 			if fin {
 				return fragOpcode, fragBuf, nil
@@ -420,6 +430,7 @@ func (c *Conn) readMessageLocked() (byte, []byte, error) {
 			return 0, nil, errors.New("unexpected non-continuation data frame during fragmented message")
 		}
 
+		c.lastReadUnixNano.Store(time.Now().UnixNano())
 		if fin {
 			return opcode, payload, nil
 		}
@@ -475,6 +486,23 @@ func (c *Conn) WriteText(s string) error {
 
 func (c *Conn) WriteBinary(b []byte) error {
 	return c.writeFrame(0x2, b)
+}
+
+// WritePing sends an RFC 6455 Ping control frame (payload <= 125 bytes).
+func (c *Conn) WritePing(payload []byte) error {
+	if len(payload) > 125 {
+		return errors.New("websocket ping payload too large")
+	}
+	return c.writeControlFrame(0x9, payload)
+}
+
+// LastReadTime returns the last time any non-close frame (data, Ping, or Pong) was received.
+func (c *Conn) LastReadTime() time.Time {
+	ns := c.lastReadUnixNano.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 func (c *Conn) writeFrame(opcode byte, payload []byte) error {

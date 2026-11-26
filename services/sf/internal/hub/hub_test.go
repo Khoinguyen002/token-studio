@@ -3366,3 +3366,113 @@ func TestExecStreamStaysOpenUntilClientCloses(t *testing.T) {
 	}
 	_ = conn.Close()
 }
+
+func TestFSStreamKeepaliveClosesUnresponsiveAgent(t *testing.T) {
+	const adminTok = "fs-ka-admin-tok"
+	srv, err := NewServerWithOptions(Options{
+		Token:              adminTok,
+		DataDir:            t.TempDir(),
+		StreamPingInterval: 40 * time.Millisecond,
+		StreamReadTimeout:  120 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewServerWithOptions err: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer func() {
+		_ = srv.Close()
+		ts.Close()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ctrlConn, err := ws.DialClient(ctx, ts.URL, "/tunnel/control", adminTok, nil)
+	if err != nil {
+		t.Fatalf("DialClient /tunnel/control err: %v", err)
+	}
+	defer ctrlConn.Close()
+
+	regFrame, _ := json.Marshal(protocol.ControlFrame{
+		Type: "register",
+		Node: &protocol.NodeInfo{
+			NodeID:     "blackhole-fs-node",
+			Name:       "Blackhole FS",
+			OS:         "linux",
+			Arch:       "amd64",
+			PowerState: protocol.PowerActive,
+		},
+	})
+	if err := ctrlConn.WriteBinary(append(regFrame, '\n')); err != nil {
+		t.Fatalf("write register: %v", err)
+	}
+	waitForNodeOnline(t, srv, "blackhole-fs-node", true, 2*time.Second)
+
+	streamConnected := make(chan *ws.Conn, 1)
+	ctrlDone := make(chan struct{})
+	go func() {
+		defer close(ctrlDone)
+		for {
+			_, msg, rErr := ctrlConn.ReadMessage()
+			if rErr != nil {
+				return
+			}
+			for _, line := range bytes.Split(msg, []byte{'\n'}) {
+				line = bytes.TrimSpace(line)
+				if len(line) == 0 {
+					continue
+				}
+				var cf protocol.ControlFrame
+				if json.Unmarshal(line, &cf) != nil {
+					continue
+				}
+				if cf.Type == "open-fs-stream" && cf.StreamID != "" {
+					// Connect /tunnel/agent-stream and deliberately never Read() so Hub Pings are never Ponged,
+					// reproducing a half-open proxy blackhole where TCP remains open without agent activity.
+					sConn, dErr := ws.DialClient(ctx, ts.URL, "/tunnel/agent-stream?stream_id="+url.QueryEscape(cf.StreamID), adminTok, nil)
+					if dErr != nil {
+						t.Errorf("DialClient /tunnel/agent-stream err: %v", dErr)
+						return
+					}
+					t.Cleanup(func() { _ = sConn.Close() })
+					select {
+					case streamConnected <- sConn:
+					default:
+						_ = sConn.Close()
+					}
+				}
+			}
+		}
+	}()
+	defer func() {
+		_ = ctrlConn.Close()
+		<-ctrlDone
+	}()
+
+	fsConn, err := ws.DialClient(ctx, ts.URL, "/tunnel/client-fs?node_id=blackhole-fs-node", adminTok, nil)
+	if err != nil {
+		t.Fatalf("DialClient /tunnel/client-fs err: %v", err)
+	}
+	defer fsConn.Close()
+
+	select {
+	case <-streamConnected:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for fake agent to open /tunnel/agent-stream")
+	}
+
+	rawReq, _ := json.Marshal(protocol.FSRequest{ID: "req-1", Op: "read", Path: "a.txt"})
+	if wErr := protocol.WriteFSFrame(fsConn, protocol.FSFrameRequest, rawReq); wErr != nil {
+		t.Fatalf("WriteFSFrame err: %v", wErr)
+	}
+
+	start := time.Now()
+	_ = fsConn.SetReadDeadline(start.Add(2 * time.Second))
+	_, _, rErr := protocol.ReadFSFrame(fsConn)
+	if !errors.Is(rErr, io.EOF) {
+		t.Fatalf("expected Hub keepalive to close client stream with io.EOF, got err=%v (elapsed=%s)", rErr, time.Since(start))
+	}
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("expected Hub keepalive closure well under 1.5s, took %s", elapsed)
+	}
+}

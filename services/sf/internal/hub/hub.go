@@ -104,6 +104,8 @@ type Options struct {
 	ESP32ReadTimeout   time.Duration
 	SoftWakeTimeout    time.Duration
 	KeyringUnlockTTL   time.Duration
+	StreamPingInterval time.Duration
+	StreamReadTimeout  time.Duration
 }
 
 type authRole int
@@ -157,6 +159,8 @@ type Server struct {
 	esp32ReadTimeout      time.Duration
 	softWakeTimeout       time.Duration
 	keyringUnlockTTL      time.Duration
+	streamPingInterval    time.Duration
+	streamReadTimeout     time.Duration
 	wakeReg               *WakeRelayRegistry
 	joinTokens            *JoinTokenStore
 	nodeCreds             *NodeCredStore
@@ -198,6 +202,15 @@ func NewServerWithOptions(opts Options) (*Server, error) {
 	if opts.KeyringUnlockTTL <= 0 {
 		opts.KeyringUnlockTTL = 5 * time.Minute
 	}
+	if opts.StreamPingInterval <= 0 {
+		opts.StreamPingInterval = 25 * time.Second
+	}
+	if opts.StreamReadTimeout <= 0 {
+		opts.StreamReadTimeout = 65 * time.Second
+	}
+	if opts.StreamReadTimeout < opts.StreamPingInterval*2 {
+		opts.StreamReadTimeout = opts.StreamPingInterval * 2
+	}
 	cfVerifier, err := newCFAccessVerifier(opts.CFAccessTeamDomain, opts.CFAccessAUD, opts.CFAccessJWKSURL)
 	if err != nil {
 		return nil, err
@@ -229,6 +242,8 @@ func NewServerWithOptions(opts Options) (*Server, error) {
 		esp32ReadTimeout:      opts.ESP32ReadTimeout,
 		softWakeTimeout:       opts.SoftWakeTimeout,
 		keyringUnlockTTL:      opts.KeyringUnlockTTL,
+		streamPingInterval:    opts.StreamPingInterval,
+		streamReadTimeout:     opts.StreamReadTimeout,
 		wakeReg:               NewWakeRelayRegistry(opts.DataDir),
 		joinTokens:            NewJoinTokenStore(),
 		nodeCreds:             NewNodeCredStore(opts.DataDir),
@@ -1821,7 +1836,7 @@ func (s *Server) handleClientTunnel(w http.ResponseWriter, r *http.Request, fram
 		_ = agentConn.Close()
 		return
 	}
-	spliceConns(wrappedClient, agentConn)
+	s.spliceTunnelConns(wrappedClient, agentConn, nodeID, streamID, proto)
 }
 
 func (s *Server) handleESP32WakeTunnel(w http.ResponseWriter, r *http.Request) {
@@ -1966,6 +1981,54 @@ func (s *Server) sendESP32Wake(relay *esp32WakeRelay, mac, broadcastIP string, p
 	case <-relay.closed:
 		return errors.New("esp32 wake relay disconnected")
 	}
+}
+
+func (s *Server) spliceTunnelConns(clientConn, agentConn net.Conn, nodeID, streamID, proto string) {
+	stopKeepalive := make(chan struct{})
+	keepaliveDone := make(chan struct{})
+	if agentWS, ok := agentConn.(*ws.Conn); ok && s.streamPingInterval > 0 {
+		go func() {
+			defer close(keepaliveDone)
+			ticker := time.NewTicker(s.streamPingInterval)
+			defer ticker.Stop()
+			closeBoth := func(reason string) {
+				if clientWS, ok := clientConn.(*ws.Conn); ok {
+					_ = clientWS.CloseWriteWithCode(1011, reason)
+					_ = clientWS.SetReadDeadline(time.Now().Add(2 * time.Second))
+				} else {
+					_ = clientConn.Close()
+				}
+				_ = agentWS.Close()
+			}
+			for {
+				select {
+				case <-stopKeepalive:
+					return
+				case <-ticker.C:
+					if s.streamReadTimeout > 0 && time.Since(agentWS.LastReadTime()) > s.streamReadTimeout {
+						fmt.Fprintf(os.Stderr, "[sf-hub] tunnel %s (node=%s, stream=%s) agent unresponsive for >%s, closing\n",
+							proto, nodeID, streamID, s.streamReadTimeout)
+						closeBoth("agent stream unresponsive")
+						return
+					}
+					if pErr := agentWS.WritePing([]byte("sf-hb")); pErr != nil {
+						if !errors.Is(pErr, net.ErrClosed) {
+							fmt.Fprintf(os.Stderr, "[sf-hub] tunnel %s (node=%s, stream=%s) ping failed: %v\n",
+								proto, nodeID, streamID, pErr)
+							closeBoth("agent stream ping failed")
+						}
+						return
+					}
+				}
+			}
+		}()
+	} else {
+		close(keepaliveDone)
+	}
+
+	spliceConns(clientConn, agentConn)
+	close(stopKeepalive)
+	<-keepaliveDone
 }
 
 func spliceConns(a, b net.Conn) {

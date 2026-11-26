@@ -381,7 +381,7 @@ function escapeDoubleQuotedPowerShell(val: string): string {
 
 type FsAttemptResult =
   | { ok: true; response: SfFsResponse }
-  | { ok: false; error: Error; bytesSent: boolean };
+  | { ok: false; error: Error; bytesSent: boolean; channelSilent?: boolean };
 
 interface OpenFsWaiter {
   resolve: () => void;
@@ -405,6 +405,7 @@ class FsChannel {
   private idleTimer: NodeJS.Timeout | null = null;
   private connectTimer: NodeJS.Timeout | null = null;
   private closeErr: Error | null = null;
+  private responseSeq = 0;
 
   constructor(
     _nodeId: string,
@@ -459,6 +460,7 @@ class FsChannel {
         for (const frame of this.fb.drain(MAX_FS_FRAME_BYTES)) {
           if (frame.type !== FS_FRAME_RESPONSE) continue;
           const parsed = JSON.parse(frame.payload.toString("utf8")) as SfFsResponse;
+          this.responseSeq += 1;
           if (parsed.id) {
             const waiter = this.pending.get(parsed.id);
             if (waiter) {
@@ -500,6 +502,10 @@ class FsChannel {
 
   dispose(): void {
     this.failAll(new SfHubError("SfClient disposed", 503));
+  }
+
+  evictAsStale(reason: string): void {
+    this.failAll(new SfHubError(reason, 502));
   }
 
   private clearTimers(): void {
@@ -625,6 +631,7 @@ class FsChannel {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<FsAttemptResult> {
+    const startResponseSeq = this.responseSeq;
     const deadlineMs = Date.now() + timeoutMs;
     this.clearIdleTimer();
 
@@ -632,10 +639,12 @@ class FsChannel {
       try {
         await this.waitForOpen(deadlineMs, op, signal);
       } catch (err) {
+        const wrapped = err instanceof Error ? err : new SfHubError(String(err), 502);
         return {
           ok: false,
-          error: err instanceof Error ? err : new SfHubError(String(err), 502),
+          error: wrapped,
           bytesSent: false,
+          channelSilent: wrapped instanceof NodeTimeoutError,
         };
       }
     }
@@ -653,7 +662,12 @@ class FsChannel {
     const remaining = deadlineMs - Date.now();
     if (remaining <= 0) {
       this.armIdleIfEmpty();
-      return { ok: false, error: new NodeTimeoutError(op, timeoutMs), bytesSent: false };
+      return {
+        ok: false,
+        error: new NodeTimeoutError(op, timeoutMs),
+        bytesSent: false,
+        channelSilent: true,
+      };
     }
 
     return new Promise<FsAttemptResult>((resolve) => {
@@ -674,7 +688,13 @@ class FsChannel {
       };
 
       const timer = setTimeout(() => {
-        finish({ ok: false, error: new NodeTimeoutError(op, timeoutMs), bytesSent });
+        const channelSilent = this.responseSeq === startResponseSeq;
+        finish({
+          ok: false,
+          error: new NodeTimeoutError(op, timeoutMs),
+          bytesSent,
+          channelSilent,
+        });
       }, remaining);
       timer.unref?.();
 
@@ -1194,6 +1214,20 @@ export class SfClient {
       return channel.request(req.op, reqId, frameBuf, timeoutMs, signal);
     };
 
+    const evictIfSilentTimeout = (
+      ch: FsChannel,
+      res: Extract<FsAttemptResult, { ok: false }>,
+    ): boolean => {
+      if (res.error instanceof NodeTimeoutError && res.channelSilent === true) {
+        if (this.fsPool.get(nodeId) === ch) {
+          this.fsPool.delete(nodeId);
+        }
+        ch.evictAsStale(`FS stream timed out on "${req.op}" without agent response`);
+        return true;
+      }
+      return false;
+    };
+
     const { channel, reused } = this.getOrCreateFsChannel(nodeId);
     const attempt = await runOnce(channel);
     if (attempt.ok) {
@@ -1201,25 +1235,29 @@ export class SfClient {
     }
     const err = attempt.error;
     const isTransport502 = err instanceof SfHubError && err.status === 502;
+    const evictedSilent = evictIfSilentTimeout(channel, attempt);
     const canRetry =
       reused &&
-      isTransport502 &&
+      (isTransport502 || evictedSilent) &&
       !signal?.aborted &&
       (!attempt.bytesSent || READ_ONLY_FS_OPS.has(req.op));
     if (!canRetry) {
       throw err;
     }
 
-    if (this.fsPool.get(nodeId) === channel) {
-      this.fsPool.delete(nodeId);
+    if (!evictedSilent) {
+      if (this.fsPool.get(nodeId) === channel) {
+        this.fsPool.delete(nodeId);
+      }
+      channel.dispose();
     }
-    channel.dispose();
 
     const { channel: freshChannel } = this.getOrCreateFsChannel(nodeId);
     const retry = await runOnce(freshChannel);
     if (retry.ok) {
       return retry.response;
     }
+    evictIfSilentTimeout(freshChannel, retry);
     throw retry.error;
   }
 

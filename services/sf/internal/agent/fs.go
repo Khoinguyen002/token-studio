@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,10 +19,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"ssh-fleet/internal/protocol"
+	"ssh-fleet/internal/ws"
 )
 
 const (
@@ -35,6 +38,9 @@ const (
 	maxGlobResultsCap  = 500
 	defaultGrepResults = 100
 	maxGrepResultsCap  = 200
+
+	defaultFSStreamPingInterval = 25 * time.Second
+	defaultFSStreamReadTimeout  = 65 * time.Second
 )
 
 var ignoredFSDirs = map[string]bool{
@@ -1475,12 +1481,28 @@ func applySingleFSEdit(content string, op protocol.FSEditOp, displayPath string)
 	return nextContent, reps, hunk, nil
 }
 
+func (c *Client) fsStreamKeepaliveConfig() (time.Duration, time.Duration) {
+	pingInterval := c.opts.FSStreamPingInterval
+	if pingInterval <= 0 {
+		pingInterval = defaultFSStreamPingInterval
+	}
+	readTimeout := c.opts.FSStreamReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultFSStreamReadTimeout
+	}
+	if readTimeout < pingInterval*2 {
+		readTimeout = pingInterval * 2
+	}
+	return pingInterval, readTimeout
+}
+
 func (c *Client) handleOpenFSStream(ctx context.Context, sendFrame func(protocol.ControlFrame) error, streamID string) {
 	if streamID == "" {
 		return
 	}
 	remoteConn, br, err := DialUpgradeWithHeaders(ctx, c.opts.HubURL, "/tunnel/agent-stream?stream_id="+url.QueryEscape(streamID), c.opts.Token, "ssh-fleet-stream", c.cfHeaders())
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "[sf-agent] fs stream %s dial failed: %v\n", streamID, err)
 		_ = sendFrame(protocol.ControlFrame{
 			Type:     "stream-error",
 			StreamID: streamID,
@@ -1489,21 +1511,59 @@ func (c *Client) handleOpenFSStream(ctx context.Context, sendFrame func(protocol
 		return
 	}
 
+	startedAt := time.Now()
+	var reqCount atomic.Int64
+	done := make(chan struct{})
+	var auxWG sync.WaitGroup
 	var reqWG sync.WaitGroup
 	defer func() {
+		close(done)
 		_ = remoteConn.Close()
+		auxWG.Wait()
 		reqWG.Wait()
 	}()
 
-	done := make(chan struct{})
-	defer close(done)
+	auxWG.Add(1)
 	go func() {
+		defer auxWG.Done()
 		select {
 		case <-ctx.Done():
 			_ = remoteConn.Close()
 		case <-done:
 		}
 	}()
+
+	pingInterval, readTimeout := c.fsStreamKeepaliveConfig()
+	if wsConn, ok := remoteConn.(*ws.Conn); ok && pingInterval > 0 {
+		auxWG.Add(1)
+		go func() {
+			defer auxWG.Done()
+			ticker := time.NewTicker(pingInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if time.Since(wsConn.LastReadTime()) > readTimeout {
+						fmt.Fprintf(os.Stderr, "[sf-agent] fs stream %s unresponsive for >%s (reqs=%d, age=%s), closing\n",
+							streamID, readTimeout, reqCount.Load(), time.Since(startedAt).Round(time.Millisecond))
+						_ = wsConn.Close()
+						return
+					}
+					if pErr := wsConn.WritePing([]byte("sf-fs")); pErr != nil {
+						if ctx.Err() == nil && !errors.Is(pErr, net.ErrClosed) {
+							fmt.Fprintf(os.Stderr, "[sf-agent] fs stream %s ping failed: %v\n", streamID, pErr)
+						}
+						_ = wsConn.Close()
+						return
+					}
+				}
+			}
+		}()
+	}
 
 	var writeM sync.Mutex
 	writeResponse := func(resp protocol.FSResponse) error {
@@ -1521,9 +1581,14 @@ func (c *Client) handleOpenFSStream(ctx context.Context, sendFrame func(protocol
 	for {
 		ft, payload, rErr := protocol.ReadFSFrame(br)
 		if rErr != nil {
+			if ctx.Err() == nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, net.ErrClosed) {
+				fmt.Fprintf(os.Stderr, "[sf-agent] fs stream %s read error (reqs=%d, age=%s): %v\n",
+					streamID, reqCount.Load(), time.Since(startedAt).Round(time.Millisecond), rErr)
+			}
 			return
 		}
 		if ft != protocol.FSFrameRequest {
+			fmt.Fprintf(os.Stderr, "[sf-agent] fs stream %s unexpected frame type 0x%02x\n", streamID, ft)
 			_ = writeResponse(protocol.FSResponse{
 				OK:    false,
 				Error: fmt.Sprintf("expected fs request frame, got 0x%02x", ft),
@@ -1538,6 +1603,7 @@ func (c *Client) handleOpenFSStream(ctx context.Context, sendFrame func(protocol
 			})
 			continue
 		}
+		reqCount.Add(1)
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
@@ -1551,6 +1617,9 @@ func (c *Client) handleOpenFSStream(ctx context.Context, sendFrame func(protocol
 			}()
 			resp := executeFSRequestWithConfig(cfg, r)
 			if err := writeResponse(resp); err != nil {
+				if ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+					fmt.Fprintf(os.Stderr, "[sf-agent] fs stream %s write response error (op=%s): %v\n", streamID, r.Op, err)
+				}
 				_ = remoteConn.Close()
 			}
 		}(req)

@@ -31,6 +31,7 @@ import {
   isLikelyBinaryBuffer,
   NodeAbortedError,
   nodePathError,
+  NodeTimeoutError,
   resolveNodeScopedPath,
 } from "../../dist/nodes/paths.js";
 import { SfClient } from "../../dist/nodes/sf-client.js";
@@ -1831,6 +1832,127 @@ test("SfClient.openExecStream drains buffered exit frame and surfaces wsCode on 
     assert.match(res2.error, /Remote exec stream disconnected unexpectedly \(wsCode=1011, reason=upstream drop\)/);
   } finally {
     sf.dispose();
+    wss.close();
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("SfClient evicts silent/zombie FS channel on timeout, recovers read-only calls, and preserves healthy channels", async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let fsConnections = 0;
+  const blackholeConnections = new Set();
+  const sockets = [];
+
+  wss.on("connection", (ws, req) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname !== "/tunnel/client-fs") return;
+
+    const connIdx = ++fsConnections;
+    const entry = { connIdx, ws, closed: false };
+    sockets.push(entry);
+    ws.on("close", () => {
+      entry.closed = true;
+    });
+
+    let buf = Buffer.alloc(0);
+    ws.on("message", (raw) => {
+      buf = Buffer.concat([buf, Buffer.isBuffer(raw) ? raw : Buffer.from(raw)]);
+      while (buf.length >= 5) {
+        const len = buf.readUInt32BE(1);
+        if (buf.length < 5 + len) break;
+        const payload = buf.subarray(5, 5 + len);
+        buf = buf.subarray(5 + len);
+        const msg = JSON.parse(payload.toString("utf8"));
+        if (blackholeConnections.has(connIdx)) {
+          // Simulate half-open proxy blackhole: WS stays OPEN and auto-pongs, never sends FS_FRAME_RESPONSE.
+          continue;
+        }
+        const delayMs = msg.path === "slow.txt" ? 260 : msg.path === "sibling.txt" ? 15 : 5;
+        setTimeout(() => {
+          if (ws.readyState === ws.OPEN) {
+            ws.send(
+              encodeBinaryFrame(0x11, {
+                id: msg.id,
+                ok: true,
+                content_b64: Buffer.from(msg.path ?? msg.op ?? "").toString("base64"),
+              }),
+            );
+          }
+        }, delayMs).unref();
+      }
+    });
+  });
+
+  server.on("upgrade", (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const sf = new SfClient({ url: `http://127.0.0.1:${port}`, token: "tok" });
+
+  try {
+    // 1. Warm up pooled channel #1
+    const warm = await sf.fsRequest("n1", { op: "read", path: "warm.txt" }, 1000);
+    assert.equal(warm.ok, true);
+    assert.equal(fsConnections, 1);
+
+    // 2. Blackhole reused channel #1 -> silent timeout evicts it and transparent retry succeeds on #2
+    blackholeConnections.add(1);
+    const rec1 = await sf.fsRequest("n1", { op: "read", path: "recover1.txt" }, 120);
+    assert.equal(Buffer.from(rec1.content_b64, "base64").toString("utf8"), "recover1.txt");
+    assert.equal(fsConnections, 2);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sockets[0].closed, true);
+
+    // 3. Concurrent read-only requests on blackhole channel #2: both recover quickly on #3
+    blackholeConnections.add(2);
+    const tStart = Date.now();
+    const [fastRes, sibReadRes] = await Promise.all([
+      sf.fsRequest("n1", { op: "read", path: "fast.txt" }, 120),
+      sf.fsRequest("n1", { op: "read", path: "sibling-read.txt" }, 5000),
+    ]);
+    assert.equal(Buffer.from(fastRes.content_b64, "base64").toString("utf8"), "fast.txt");
+    assert.equal(Buffer.from(sibReadRes.content_b64, "base64").toString("utf8"), "sibling-read.txt");
+    assert.ok(Date.now() - tStart < 1500, "sibling read should evict & recover without waiting 5s");
+    assert.equal(fsConnections, 3);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sockets[1].closed, true);
+
+    // 4. Mutating edit on blackhole channel #3 rejects with NodeTimeoutError (no duplicate retry),
+    //    yet still evicts #3 so the very next read opens #4 and succeeds.
+    blackholeConnections.add(3);
+    await assert.rejects(
+      sf.fsRequest(
+        "n1",
+        { op: "edit", path: "file.txt", edits: [{ old_string: "a", new_string: "b" }] },
+        120,
+      ),
+      (err) => err instanceof NodeTimeoutError,
+    );
+    assert.equal(fsConnections, 3);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sockets[2].closed, true);
+
+    const afterEdit = await sf.fsRequest("n1", { op: "read", path: "after-edit.txt" }, 1000);
+    assert.equal(Buffer.from(afterEdit.content_b64, "base64").toString("utf8"), "after-edit.txt");
+    assert.equal(fsConnections, 4);
+
+    // 5. Slow call timing out on healthy channel #4 while sibling succeeds must NOT evict #4
+    const slowP = sf.fsRequest("n1", { op: "read", path: "slow.txt" }, 100);
+    const healthySibP = sf.fsRequest("n1", { op: "read", path: "sibling.txt" }, 1000);
+    const healthySib = await healthySibP;
+    assert.equal(Buffer.from(healthySib.content_b64, "base64").toString("utf8"), "sibling.txt");
+    await assert.rejects(slowP, (err) => err instanceof NodeTimeoutError);
+    assert.equal(fsConnections, 4);
+    assert.equal(sockets[3].closed, false);
+
+    // Allow slow.txt server timer to settle before closing
+    await new Promise((r) => setTimeout(r, 200));
+  } finally {
+    sf.dispose();
+    for (const entry of sockets) entry.ws.terminate();
     wss.close();
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(() => resolve()));

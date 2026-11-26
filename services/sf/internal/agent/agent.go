@@ -48,10 +48,12 @@ type Options struct {
 	NetworkInfoFn     func() ([]wol.NetInterfaceInfo, error)
 	UpdateFn          func(context.Context) (updater.Result, error)
 	OnUpdated         func(string)
-	PingInterval      time.Duration
-	ReconnectDelay    time.Duration
-	MaxReconnectDelay time.Duration
-	AuthBackoffDelay  time.Duration
+	PingInterval         time.Duration
+	FSStreamPingInterval time.Duration
+	FSStreamReadTimeout  time.Duration
+	ReconnectDelay       time.Duration
+	MaxReconnectDelay    time.Duration
+	AuthBackoffDelay     time.Duration
 }
 
 type Client struct {
