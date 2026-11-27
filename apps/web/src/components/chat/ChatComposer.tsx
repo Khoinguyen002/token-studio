@@ -628,14 +628,14 @@ export const ChatComposer = memo(function ChatComposer({
           }`}
         >
           {canSwitchProject && (
-            <div className="relative p-1.5 sm:p-2 flex items-center">
+            <div className="relative p-1 sm:p-1.5 flex items-center">
               <div ref={projectMenuRef} className="min-w-0 flex sm:relative">
                 <Button
                   align="start"
                   variant="ghost"
                   size="md"
                   onClick={() => setOpenMenu((m) => (m === "project" ? null : "project"))}
-                  className={cn("max-w-full gap-1.5 sm:gap-2", openMenu === "project" && "bg-white/[0.07] text-zinc-100")}
+                  className={cn("-ml-1 max-w-full gap-1.5 sm:gap-2", openMenu === "project" && "bg-white/[0.07] text-zinc-100")}
                 >
                   {session.kind === "project" ? (
                     <Folder className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
