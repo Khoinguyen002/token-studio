@@ -9,6 +9,7 @@ import {
   type PermissionMode,
   type ProjectRecord,
   type QueuedMessage,
+  type ScheduledJobSummary,
   type SessionContextStats,
   type SessionDetail,
   type SessionSummary,
@@ -19,8 +20,11 @@ import {
 import {
   Activity,
   Check,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Download,
+  ExternalLink,
   FileCode2,
   FileText,
   Folder,
@@ -130,6 +134,9 @@ interface ChatCanvasProps {
   activeScheduleCount?: number;
   wakeupPaused?: boolean;
   tasks?: BackgroundTaskSummary[];
+  schedules?: ScheduledJobSummary[];
+  onRefreshTasks?: () => void;
+  onCancelSchedule?: (jobId: string) => Promise<void>;
   onOpenTasks?: (taskId?: string) => void;
   /** Open the workspace drawer on the Terminal tab. */
   onOpenTerminal?: () => void;
@@ -241,6 +248,9 @@ export function ChatCanvas({
   activeScheduleCount = 0,
   wakeupPaused = false,
   tasks = [],
+  schedules = [],
+  onRefreshTasks,
+  onCancelSchedule,
   onOpenTasks,
   onOpenTerminal,
   onOpenMobileSidebar,
@@ -256,6 +266,19 @@ export function ChatCanvas({
   const [sessionAttachments, setSessionAttachments] = useState<SessionAttachmentItem[]>([]);
   const [attachmentsLoading, setAttachmentsLoading] = useState(false);
   const [attachmentsError, setAttachmentsError] = useState<string | null>(null);
+  const [menuSections, setMenuSections] = useState<{
+    tasks: boolean;
+    schedules: boolean;
+    attachments: boolean;
+  }>({ tasks: false, schedules: false, attachments: false });
+  const [cancellingScheduleId, setCancellingScheduleId] = useState<string | null>(null);
+  const onRefreshTasksRef = useRef(onRefreshTasks);
+  useEffect(() => {
+    onRefreshTasksRef.current = onRefreshTasks;
+  }, [onRefreshTasks]);
+  const toggleMenuSection = useCallback((key: "tasks" | "schedules" | "attachments") => {
+    setMenuSections((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
   const sessionMediaCacheRef = useRef<Map<string, PreviewImageItem[]>>(new Map());
   const resolvingFileRefsRef = useRef<Set<string>>(new Set());
 
@@ -301,6 +324,8 @@ export function ChatCanvas({
     setSessionAttachments([]);
     setAttachmentsLoading(false);
     setAttachmentsError(null);
+    setMenuSections({ tasks: false, schedules: false, attachments: false });
+    setCancellingScheduleId(null);
   } else if (prevCompactedAt !== session?.compactedAt) {
     setPrevCompactedAt(session?.compactedAt);
     setShowSummaryPreview(false);
@@ -312,6 +337,7 @@ export function ChatCanvas({
       return;
     }
     let cancelled = false;
+    onRefreshTasksRef.current?.();
     setAttachmentsLoading(true);
     setAttachmentsError(null);
     void api
@@ -942,12 +968,17 @@ export function ChatCanvas({
                   )}
                 >
                   <MoreVertical className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                  {runningTaskCount > 0 && (
+                  {runningTaskCount > 0 ? (
                     <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full overflow-hidden border border-amber-400/45 bg-amber-500/25 flex items-center justify-center">
                       <span className="absolute inset-0 bg-[linear-gradient(105deg,transparent_35%,rgba(255,255,255,0.6)_50%,transparent_65%)] bg-[length:300%_100%] animate-[agy-shimmer_2.6s_linear_infinite]" />
                       <Activity className="relative w-2.5 h-2.5 text-amber-200" />
                     </span>
-                  )}
+                  ) : activeScheduleCount > 0 ? (
+                    <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full overflow-hidden border border-amber-400/45 bg-amber-500/25 flex items-center justify-center">
+                      <span className="absolute inset-0 bg-[linear-gradient(105deg,transparent_35%,rgba(255,255,255,0.6)_50%,transparent_65%)] bg-[length:300%_100%] animate-[agy-shimmer_2.6s_linear_infinite]" />
+                      <Clock className="relative w-2.5 h-2.5 text-amber-200" />
+                    </span>
+                  ) : null}
                   {isColdResumeRisk && (
                     <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
                   )}
@@ -1132,104 +1163,18 @@ export function ChatCanvas({
                       </pre>
                     )}
 
-                    {tasks.length > 0 && (
-                      <div className="mt-1 pt-1 border-t border-white/[0.07]">
-                        <Button
-                          variant="bare"
-                          size="auto"
-                          fullWidth
-                          align="start"
-                          onClick={() => {
-                            setHeaderMenuOpen(false);
-                            onOpenTasks?.();
-                          }}
-                          className="rounded-lg px-2.5 py-1.5 gap-2 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
-                        >
-                          <Activity className="w-3.5 h-3.5 shrink-0 text-amber-300" />
-                          <span className="flex-1 min-w-0 text-left text-xs font-medium">
-                            Background Tasks
-                          </span>
-                          {activeScheduleCount > 0 && (
-                            <span className="text-[10px] font-mono text-zinc-500">
-                              {activeScheduleCount} sched
-                            </span>
-                          )}
-                          {wakeupPaused && (
-                            <span
-                              title="Wakeups paused"
-                              className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0"
-                            />
-                          )}
-                          <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
-                            {tasks.length}
-                          </span>
-                        </Button>
-                        {tasks.slice(0, 5).map((t) => (
-                          <Button
-                            key={t.id}
-                            variant="bare"
-                            size="auto"
-                            fullWidth
-                            align="start"
-                            onClick={() => {
-                              setHeaderMenuOpen(false);
-                              onOpenTasks?.(t.id);
-                            }}
-                            className="rounded-lg px-2.5 py-1 gap-2 text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
-                          >
-                            <span
-                              className={cn(
-                                "w-1.5 h-1.5 rounded-full shrink-0 mt-[5px]",
-                                t.status === "running"
-                                  ? "bg-emerald-400 animate-pulse"
-                                  : t.status === "failed"
-                                    ? "bg-rose-400"
-                                    : t.status === "completed"
-                                      ? "bg-zinc-500"
-                                      : "bg-amber-400",
-                              )}
-                            />
-                            <span className="flex-1 min-w-0 text-left flex flex-col gap-0.5">
-                              <span
-                                className={cn(
-                                  "truncate text-[11.5px] leading-tight",
-                                  t.status === "running"
-                                    ? "agy-shimmer-text font-medium"
-                                    : "text-zinc-300",
-                                )}
-                              >
-                                {t.summary}
-                              </span>
-                              <span className="text-[10px] font-mono leading-tight text-zinc-500">
-                                {t.status === "running" ? (
-                                  <span className="text-emerald-300">running</span>
-                                ) : (
-                                  t.status
-                                )}
-                                {typeof t.exitCode === "number" ? ` · exit ${t.exitCode}` : ""}
-                              </span>
-                            </span>
-                          </Button>
-                        ))}
-                        {tasks.length > 5 && (
-                          <Button
-                            variant="bare"
-                            size="auto"
-                            fullWidth
-                            align="start"
-                            onClick={() => {
-                              setHeaderMenuOpen(false);
-                              onOpenTasks?.();
-                            }}
-                            className="rounded-lg px-2.5 py-1 text-[11px] text-zinc-500 hover:bg-white/[0.05] hover:text-zinc-200"
-                          >
-                            <span className="flex-1 text-left">+{tasks.length - 5} more…</span>
-                          </Button>
-                        )}
-                      </div>
-                    )}
-
                     {!isDraftSession && (() => {
+                      const sortedSchedules = [...schedules].sort((a, b) => {
+                        if (a.status === "active" && b.status !== "active") return -1;
+                        if (a.status !== "active" && b.status === "active") return 1;
+                        return b.createdAt - a.createdAt;
+                      });
+                      const schedCountText =
+                        activeScheduleCount > 0 && activeScheduleCount < schedules.length
+                          ? `${activeScheduleCount}/${schedules.length}`
+                          : activeScheduleCount > 0 && schedules.length === 0
+                            ? String(activeScheduleCount)
+                            : String(schedules.length);
                       const menuMediaEntries = sessionAttachments.flatMap((item) => {
                         const kind =
                           mediaKindFromMime(item.mimeType) ?? mediaKindFromName(item.name);
@@ -1248,119 +1193,415 @@ export function ChatCanvas({
                       );
 
                       return (
-                        <div className="mt-1 pt-1 border-t border-white/[0.07]">
-                          <div className="px-2.5 py-1.5 flex items-center gap-2 text-zinc-300">
-                            <Paperclip className="w-3.5 h-3.5 shrink-0 text-amber-300" />
-                            <span className="flex-1 min-w-0 text-left text-xs font-medium">
-                              Attachments
-                            </span>
-                            {attachmentsLoading ? (
-                              <Loader2 className="w-3 h-3 animate-spin text-zinc-500 shrink-0" />
-                            ) : (
-                              <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
-                                {sessionAttachments.length}
-                              </span>
+                        <>
+                          {/* Background Tasks Section */}
+                          <div className="mt-1 pt-1 border-t border-white/[0.07]">
+                            <div className="flex items-center gap-1 pr-0.5">
+                              <button
+                                type="button"
+                                aria-expanded={menuSections.tasks}
+                                onClick={() => toggleMenuSection("tasks")}
+                                className="flex-1 min-w-0 flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
+                              >
+                                {menuSections.tasks ? (
+                                  <ChevronDown className="w-3 h-3 text-zinc-500 shrink-0" />
+                                ) : (
+                                  <ChevronRight className="w-3 h-3 text-zinc-500 shrink-0" />
+                                )}
+                                <Activity
+                                  className={cn(
+                                    "w-3.5 h-3.5 shrink-0",
+                                    tasks.length > 0 ? "text-amber-300" : "text-zinc-500",
+                                  )}
+                                />
+                                <span
+                                  className={cn(
+                                    "flex-1 min-w-0 truncate text-xs font-medium",
+                                    tasks.length === 0 && "text-zinc-500",
+                                  )}
+                                >
+                                  Background Tasks
+                                </span>
+                                {runningTaskCount > 0 && (
+                                  <span
+                                    title={`${runningTaskCount} running`}
+                                    className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0"
+                                  />
+                                )}
+                                {wakeupPaused && (
+                                  <span
+                                    title="Wakeups paused"
+                                    className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0"
+                                  />
+                                )}
+                                <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
+                                  {tasks.length}
+                                </span>
+                              </button>
+                              {onOpenTasks && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setHeaderMenuOpen(false);
+                                    onOpenTasks();
+                                  }}
+                                  title="Mở Tasks & Schedules drawer"
+                                  aria-label="Open tasks drawer"
+                                  className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                            {menuSections.tasks && (
+                              tasks.length === 0 ? (
+                                <div className="px-2.5 pb-1.5 text-[11px] text-zinc-500">
+                                  Chưa có task nào
+                                </div>
+                              ) : (
+                                <div className="max-h-48 overflow-y-auto space-y-0.5">
+                                  {tasks.map((t) => (
+                                    <Button
+                                      key={t.id}
+                                      variant="bare"
+                                      size="auto"
+                                      fullWidth
+                                      align="start"
+                                      onClick={() => {
+                                        setHeaderMenuOpen(false);
+                                        onOpenTasks?.(t.id);
+                                      }}
+                                      className="rounded-lg px-2.5 py-1 gap-2 text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+                                    >
+                                      <span
+                                        className={cn(
+                                          "w-1.5 h-1.5 rounded-full shrink-0 mt-[5px]",
+                                          t.status === "running"
+                                            ? "bg-emerald-400 animate-pulse"
+                                            : t.status === "failed"
+                                              ? "bg-rose-400"
+                                              : t.status === "completed"
+                                                ? "bg-zinc-500"
+                                                : "bg-amber-400",
+                                        )}
+                                      />
+                                      <span className="flex-1 min-w-0 text-left flex flex-col gap-0.5">
+                                        <span
+                                          className={cn(
+                                            "truncate text-[11.5px] leading-tight",
+                                            t.status === "running"
+                                              ? "agy-shimmer-text font-medium"
+                                              : "text-zinc-300",
+                                          )}
+                                        >
+                                          {t.summary}
+                                        </span>
+                                        <span className="text-[10px] font-mono leading-tight text-zinc-500">
+                                          {t.status === "running" ? (
+                                            <span className="text-emerald-300">running</span>
+                                          ) : (
+                                            t.status
+                                          )}
+                                          {typeof t.exitCode === "number" ? ` · exit ${t.exitCode}` : ""}
+                                        </span>
+                                      </span>
+                                    </Button>
+                                  ))}
+                                </div>
+                              )
                             )}
                           </div>
-                          {attachmentsError ? (
-                            <div className="px-2.5 pb-1.5 text-[11px] text-rose-300">
-                              {attachmentsError}
-                            </div>
-                          ) : !attachmentsLoading && sessionAttachments.length === 0 ? (
-                            <div className="px-2.5 pb-1.5 text-[11px] text-zinc-500">
-                              Chưa có tệp nào
-                            </div>
-                          ) : (
-                            <div className="max-h-52 overflow-y-auto space-y-0.5">
-                              {sessionAttachments.map((item) => {
-                                const assetUrl = buildApiAssetUrl(item.previewUrl);
-                                const kind =
-                                  mediaKindFromMime(item.mimeType) ?? mediaKindFromName(item.name);
-                                const mediaIdx = mediaIdxByStoredName.get(item.storedName);
-                                const metaText = [
-                                  formatBytes(item.size),
-                                  formatRelativeAgo(item.mtimeMs, nowMs),
-                                ]
-                                  .filter(Boolean)
-                                  .join(" · ");
-                                const thumb =
-                                  kind === "image" ? (
-                                    <img
-                                      src={assetUrl}
-                                      alt={item.name}
-                                      loading="lazy"
-                                      className="w-7 h-7 rounded-md object-cover border border-white/[0.1] bg-agy-code shrink-0"
-                                    />
-                                  ) : kind === "video" || kind === "audio" ? (
-                                    <span className="w-7 h-7 rounded-md bg-coastal-900/70 border border-coastal-400/20 flex items-center justify-center shrink-0">
-                                      <Play className="w-3 h-3 text-coastal-300" />
-                                    </span>
-                                  ) : (
-                                    <span className="w-7 h-7 rounded-md bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shrink-0">
-                                      <FileText className="w-3.5 h-3.5 text-amber-300" />
-                                    </span>
-                                  );
-                                const body = (
-                                  <>
-                                    {thumb}
-                                    <span className="flex-1 min-w-0 flex flex-col gap-0.5 text-left">
-                                      <span
-                                        className="truncate text-[11.5px] leading-tight text-zinc-200"
-                                        title={item.name}
-                                      >
-                                        {item.name}
-                                      </span>
-                                      {metaText && (
-                                        <span className="text-[10px] font-mono leading-tight text-zinc-500">
-                                          {metaText}
-                                        </span>
-                                      )}
-                                    </span>
-                                  </>
-                                );
 
-                                return (
-                                  <div
-                                    key={item.storedName}
-                                    className="flex items-center gap-1 rounded-lg hover:bg-white/[0.05] pr-1 transition-colors"
-                                  >
-                                    {mediaIdx !== undefined ? (
+                          {/* Schedules Section */}
+                          <div className="mt-1 pt-1 border-t border-white/[0.07]">
+                            <div className="flex items-center gap-1 pr-0.5">
+                              <button
+                                type="button"
+                                aria-expanded={menuSections.schedules}
+                                onClick={() => toggleMenuSection("schedules")}
+                                className="flex-1 min-w-0 flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
+                              >
+                                {menuSections.schedules ? (
+                                  <ChevronDown className="w-3 h-3 text-zinc-500 shrink-0" />
+                                ) : (
+                                  <ChevronRight className="w-3 h-3 text-zinc-500 shrink-0" />
+                                )}
+                                <Clock
+                                  className={cn(
+                                    "w-3.5 h-3.5 shrink-0",
+                                    schedules.length > 0 || activeScheduleCount > 0
+                                      ? "text-amber-300"
+                                      : "text-zinc-500",
+                                  )}
+                                />
+                                <span
+                                  className={cn(
+                                    "flex-1 min-w-0 truncate text-xs font-medium",
+                                    schedules.length === 0 &&
+                                      activeScheduleCount === 0 &&
+                                      "text-zinc-500",
+                                  )}
+                                >
+                                  Schedules
+                                </span>
+                                {activeScheduleCount > 0 && (
+                                  <span
+                                    title={`${activeScheduleCount} active`}
+                                    className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0"
+                                  />
+                                )}
+                                <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
+                                  {schedCountText}
+                                </span>
+                              </button>
+                              {onOpenTasks && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setHeaderMenuOpen(false);
+                                    onOpenTasks();
+                                  }}
+                                  title="Mở Tasks & Schedules drawer"
+                                  aria-label="Open schedules in tasks drawer"
+                                  className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                            {menuSections.schedules && (
+                              sortedSchedules.length === 0 ? (
+                                <div className="px-2.5 pb-1.5 text-[11px] text-zinc-500">
+                                  Chưa có lịch hẹn nào
+                                </div>
+                              ) : (
+                                <div className="max-h-48 overflow-y-auto space-y-0.5">
+                                  {sortedSchedules.map((j) => (
+                                    <div
+                                      key={j.id}
+                                      className="flex items-center gap-1 rounded-lg hover:bg-white/[0.05] pr-1 transition-colors"
+                                    >
                                       <button
                                         type="button"
                                         onClick={() => {
                                           setHeaderMenuOpen(false);
-                                          openImagePreview(menuMediaItems, mediaIdx);
+                                          onOpenTasks?.();
                                         }}
-                                        className="flex-1 min-w-0 flex items-center gap-2 px-2 py-1.5 text-left"
+                                        className="flex-1 min-w-0 flex items-start gap-2 px-2.5 py-1.5 text-left"
                                       >
-                                        {body}
+                                        <span
+                                          className={cn(
+                                            "w-1.5 h-1.5 rounded-full shrink-0 mt-[5px]",
+                                            j.status === "active"
+                                              ? "bg-emerald-400 animate-pulse"
+                                              : j.status === "cancelled"
+                                                ? "bg-rose-400"
+                                                : "bg-zinc-500",
+                                          )}
+                                        />
+                                        <span className="flex-1 min-w-0 flex flex-col gap-0.5">
+                                          <span
+                                            className={cn(
+                                              "truncate text-[11.5px] leading-tight",
+                                              j.status === "active"
+                                                ? "text-zinc-200 font-medium"
+                                                : "text-zinc-400",
+                                            )}
+                                            title={j.prompt}
+                                          >
+                                            {j.prompt}
+                                          </span>
+                                          <span className="text-[10px] font-mono leading-tight text-zinc-500 truncate">
+                                            {j.status === "active" ? (
+                                              <span className="text-emerald-300">active</span>
+                                            ) : (
+                                              j.status
+                                            )}
+                                            {" · "}
+                                            {j.kind === "cron" && j.cronExpr ? j.cronExpr : j.kind}
+                                            {j.status === "active" && j.fireAt
+                                              ? ` · ${new Date(j.fireAt).toLocaleTimeString([], {
+                                                  hour: "2-digit",
+                                                  minute: "2-digit",
+                                                  second: "2-digit",
+                                                })}`
+                                              : j.firedCount > 0
+                                                ? ` · fired ${j.firedCount}x`
+                                                : ""}
+                                          </span>
+                                        </span>
                                       </button>
-                                    ) : (
-                                      <a
-                                        href={assetUrl}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        onClick={() => setHeaderMenuOpen(false)}
-                                        className="flex-1 min-w-0 flex items-center gap-2 px-2 py-1.5 text-left"
+                                      {j.status === "active" && onCancelSchedule && (
+                                        <button
+                                          type="button"
+                                          disabled={cancellingScheduleId === j.id}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            if (cancellingScheduleId === j.id) return;
+                                            setCancellingScheduleId(j.id);
+                                            void onCancelSchedule(j.id).finally(() => {
+                                              setCancellingScheduleId((cur) =>
+                                                cur === j.id ? null : cur,
+                                              );
+                                            });
+                                          }}
+                                          title="Huỷ schedule"
+                                          aria-label={`Cancel schedule ${j.id}`}
+                                          className="p-1.5 rounded-md text-zinc-500 hover:text-rose-200 hover:bg-rose-500/20 shrink-0 transition-colors disabled:opacity-50"
+                                        >
+                                          {cancellingScheduleId === j.id ? (
+                                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                          ) : (
+                                            <X className="w-3.5 h-3.5" />
+                                          )}
+                                        </button>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              )
+                            )}
+                          </div>
+
+                          {/* Attachments Section */}
+                          <div className="mt-1 pt-1 border-t border-white/[0.07]">
+                            <button
+                              type="button"
+                              aria-expanded={menuSections.attachments}
+                              onClick={() => toggleMenuSection("attachments")}
+                              className="w-full flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
+                            >
+                              {menuSections.attachments ? (
+                                <ChevronDown className="w-3 h-3 text-zinc-500 shrink-0" />
+                              ) : (
+                                <ChevronRight className="w-3 h-3 text-zinc-500 shrink-0" />
+                              )}
+                              <Paperclip
+                                className={cn(
+                                  "w-3.5 h-3.5 shrink-0",
+                                  sessionAttachments.length > 0 ? "text-amber-300" : "text-zinc-500",
+                                )}
+                              />
+                              <span
+                                className={cn(
+                                  "flex-1 min-w-0 truncate text-xs font-medium",
+                                  !attachmentsLoading &&
+                                    sessionAttachments.length === 0 &&
+                                    "text-zinc-500",
+                                )}
+                              >
+                                Attachments
+                              </span>
+                              {attachmentsLoading ? (
+                                <Loader2 className="w-3 h-3 animate-spin text-zinc-500 shrink-0" />
+                              ) : (
+                                <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
+                                  {sessionAttachments.length}
+                                </span>
+                              )}
+                            </button>
+                            {menuSections.attachments && (
+                              attachmentsError ? (
+                                <div className="px-2.5 pb-1.5 text-[11px] text-rose-300">
+                                  {attachmentsError}
+                                </div>
+                              ) : !attachmentsLoading && sessionAttachments.length === 0 ? (
+                                <div className="px-2.5 pb-1.5 text-[11px] text-zinc-500">
+                                  Chưa có tệp nào
+                                </div>
+                              ) : (
+                                <div className="max-h-52 overflow-y-auto space-y-0.5">
+                                  {sessionAttachments.map((item) => {
+                                    const assetUrl = buildApiAssetUrl(item.previewUrl);
+                                    const kind =
+                                      mediaKindFromMime(item.mimeType) ?? mediaKindFromName(item.name);
+                                    const mediaIdx = mediaIdxByStoredName.get(item.storedName);
+                                    const metaText = [
+                                      formatBytes(item.size),
+                                      formatRelativeAgo(item.mtimeMs, nowMs),
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · ");
+                                    const thumb =
+                                      kind === "image" ? (
+                                        <img
+                                          src={assetUrl}
+                                          alt={item.name}
+                                          loading="lazy"
+                                          className="w-7 h-7 rounded-md object-cover border border-white/[0.1] bg-agy-code shrink-0"
+                                        />
+                                      ) : kind === "video" || kind === "audio" ? (
+                                        <span className="w-7 h-7 rounded-md bg-coastal-900/70 border border-coastal-400/20 flex items-center justify-center shrink-0">
+                                          <Play className="w-3 h-3 text-coastal-300" />
+                                        </span>
+                                      ) : (
+                                        <span className="w-7 h-7 rounded-md bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shrink-0">
+                                          <FileText className="w-3.5 h-3.5 text-amber-300" />
+                                        </span>
+                                      );
+                                    const body = (
+                                      <>
+                                        {thumb}
+                                        <span className="flex-1 min-w-0 flex flex-col gap-0.5 text-left">
+                                          <span
+                                            className="truncate text-[11.5px] leading-tight text-zinc-200"
+                                            title={item.name}
+                                          >
+                                            {item.name}
+                                          </span>
+                                          {metaText && (
+                                            <span className="text-[10px] font-mono leading-tight text-zinc-500">
+                                              {metaText}
+                                            </span>
+                                          )}
+                                        </span>
+                                      </>
+                                    );
+
+                                    return (
+                                      <div
+                                        key={item.storedName}
+                                        className="flex items-center gap-1 rounded-lg hover:bg-white/[0.05] pr-1 transition-colors"
                                       >
-                                        {body}
-                                      </a>
-                                    )}
-                                    <a
-                                      href={assetUrl}
-                                      download={item.name}
-                                      title="Tải xuống"
-                                      aria-label={`Download ${item.name}`}
-                                      className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors"
-                                    >
-                                      <Download className="w-3.5 h-3.5" />
-                                    </a>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
+                                        {mediaIdx !== undefined ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setHeaderMenuOpen(false);
+                                              openImagePreview(menuMediaItems, mediaIdx);
+                                            }}
+                                            className="flex-1 min-w-0 flex items-center gap-2 px-2 py-1.5 text-left"
+                                          >
+                                            {body}
+                                          </button>
+                                        ) : (
+                                          <a
+                                            href={assetUrl}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            onClick={() => setHeaderMenuOpen(false)}
+                                            className="flex-1 min-w-0 flex items-center gap-2 px-2 py-1.5 text-left"
+                                          >
+                                            {body}
+                                          </a>
+                                        )}
+                                        <a
+                                          href={assetUrl}
+                                          download={item.name}
+                                          title="Tải xuống"
+                                          aria-label={`Download ${item.name}`}
+                                          className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors"
+                                        >
+                                          <Download className="w-3.5 h-3.5" />
+                                        </a>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )
+                            )}
+                          </div>
+                        </>
                       );
                     })()}
                   </div>

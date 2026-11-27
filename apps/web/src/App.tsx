@@ -1088,6 +1088,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             ? (studio.tasksBySession[activeSession.id] ?? [])
             : []
         }
+        schedules={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (studio.schedulesBySession[activeSession.id] ?? [])
+            : []
+        }
         activeScheduleCount={
           activeSession && activeSession.id !== DRAFT_SESSION_ID
             ? (studio.schedulesBySession[activeSession.id]?.filter((j) => j.status === "active").length ??
@@ -1100,6 +1105,19 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             activeSession.id !== DRAFT_SESSION_ID &&
             studio.wakeupPausedBySession[activeSession.id],
         )}
+        onRefreshTasks={() => {
+          if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+            void studio.refreshSessionTasks(activeSession.id);
+          }
+        }}
+        onCancelSchedule={async (jobId) => {
+          if (!activeSession || activeSession.id === DRAFT_SESSION_ID) return;
+          try {
+            await studio.cancelScheduledJob(activeSession.id, jobId);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : "Failed to cancel schedule", "error");
+          }
+        }}
         onOpenTasks={(taskId) => {
           if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
             void studio.refreshSessionTasks(activeSession.id);
