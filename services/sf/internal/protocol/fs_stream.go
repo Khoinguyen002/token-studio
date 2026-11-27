@@ -10,8 +10,9 @@ const (
 	FSFrameRequest  byte = 0x10 // Client -> Agent: JSON FSRequest
 	FSFrameResponse byte = 0x11 // Agent -> Client: JSON FSResponse
 
-	MaxFSFrameBytes = 8 * 1024 * 1024 // 8 MiB per frame (fits 4 MiB base64 payload)
-	MaxFSFileBytes  = 4 * 1024 * 1024 // 4 MiB raw file read/write limit
+	MaxFSFrameBytes = 16 * 1024 * 1024 // 16 MiB per frame (fits 10 MiB base64 payload + JSON overhead)
+	MaxFSFileBytes  = 4 * 1024 * 1024  // 4 MiB raw file read/edit limit
+	MaxFSWriteBytes = 10 * 1024 * 1024 // 10 MiB raw file write limit (matches chat attachment cap)
 )
 
 type FSEditOp struct {
@@ -88,6 +89,7 @@ type FSResponse struct {
 	Sliced       bool               `json:"sliced,omitempty"`
 	Replacements int                `json:"replacements,omitempty"`
 	Created      bool               `json:"created,omitempty"`
+	AbsPath      string             `json:"abs_path,omitempty"`
 	Diff         *FSLineDiffSummary `json:"diff,omitempty"`
 }
 

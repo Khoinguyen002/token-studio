@@ -1065,8 +1065,8 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 		if err != nil {
 			return fail("invalid base64 content")
 		}
-		if len(data) > protocol.MaxFSFileBytes {
-			return fail(fmt.Sprintf("content exceeds %d bytes limit", protocol.MaxFSFileBytes))
+		if len(data) > protocol.MaxFSWriteBytes {
+			return fail(fmt.Sprintf("content exceeds %d bytes limit", protocol.MaxFSWriteBytes))
 		}
 		fsWriteMu.Lock()
 		defer fsWriteMu.Unlock()
@@ -1122,6 +1122,7 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 		resp.Size = int64(len(data))
 		resp.MtimeMs = mtime
 		resp.Created = created
+		resp.AbsPath = target
 		resp.Diff = diffPtr
 		return resp
 

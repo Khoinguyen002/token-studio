@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { NodeMcpConfig, PermissionMode, RemoteDirEntry } from "@studio/protocol";
-import { ensureAttachmentsDir } from "../workspace/security.js";
+import { ensureAttachmentsDir, getAttachmentsDirIfExists, isInsideRoot } from "../workspace/security.js";
 import type { Context } from "hono";
 import { z } from "zod";
 import {
@@ -21,6 +21,9 @@ const MCP_TOKEN_ENV_VAR = "STUDIO_NODE_MCP_TOKEN";
 const FS_TIMEOUT_MS = 30_000;
 const EXEC_TIMEOUT_MS = 120_000;
 const EDIT_FALLBACK_TTL_MS = 5 * 60_000;
+const MAX_PUSH_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const LEGACY_SF_WRITE_LIMIT_BYTES = 4 * 1024 * 1024;
+const PUSH_ATTACHMENT_TIMEOUT_MS = 60_000;
 
 interface NodeMcpTurnContext {
   token: string;
@@ -121,6 +124,79 @@ const WriteArgs = z.object({
   path: z.string().min(1).max(4096),
   content: z.string().max(4 * 1024 * 1024),
 });
+const PushAttachmentArgs = z.object({
+  attachment: z.string().trim().min(1).max(512).optional(),
+  destPath: z.string().trim().min(1).max(4096).optional(),
+  list: z.boolean().optional(),
+});
+
+interface SessionAttachmentFile {
+  storedName: string;
+  name: string;
+  diskPath: string;
+  size: number;
+  mtimeMs: number;
+}
+
+function listSessionAttachmentFiles(dir: string): SessionAttachmentFile[] {
+  if (!fs.existsSync(dir)) return [];
+  const realDir = fs.realpathSync(dir);
+  const out: SessionAttachmentFile[] = [];
+  for (const entry of fs.readdirSync(realDir, { withFileTypes: true })) {
+    let realPath: string;
+    try {
+      realPath = fs.realpathSync(path.join(realDir, entry.name));
+    } catch {
+      continue;
+    }
+    if (!isInsideRoot(realDir, realPath) || realPath === realDir) continue;
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(realPath);
+    } catch {
+      continue;
+    }
+    if (!st.isFile()) continue;
+    out.push({
+      storedName: entry.name,
+      name: entry.name.replace(/^[0-9a-f]{8}-/, ""),
+      diskPath: realPath,
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+    });
+  }
+  out.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return out;
+}
+
+function matchSessionAttachment(
+  entries: SessionAttachmentFile[],
+  rawQuery: string,
+): SessionAttachmentFile | null {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return null;
+  if (trimmed.split(/[\\/]/).includes("..")) return null;
+  let candidate = trimmed;
+  if (/[\\/]/.test(trimmed)) {
+    const segs = trimmed.split(/[\\/]/).filter(Boolean);
+    const last = segs[segs.length - 1] ?? "";
+    if (!last) return null;
+    try {
+      candidate = decodeURIComponent(last);
+    } catch {
+      candidate = last;
+    }
+  }
+  if (candidate === "." || candidate === ".." || /[\\/]/.test(candidate)) return null;
+  const candidateLower = candidate.toLowerCase();
+  return (
+    entries.find((e) => e.storedName === candidate) ??
+    entries.find((e) => e.name === candidate) ??
+    entries.find((e) => e.storedName.toLowerCase() === candidateLower) ??
+    entries.find((e) => e.name.toLowerCase() === candidateLower) ??
+    null
+  );
+}
 const ExecArgs = z.object({
   command: z.string().min(1).max(20_000),
   cwd: z.string().max(4096).optional(),
@@ -622,6 +698,30 @@ export class NodeMcpServer {
         },
       },
       {
+        name: "node_push_attachment",
+        description:
+          `Transfer a chat attachment (<=10MB, binary or text) from this session on the Hub to the remote node, or list available attachments in this session (list: true). Defaults to "${isWindows ? ".studio-attachments/<name>" : "/tmp/studio-attachments/<name>"}" on the node and returns \`path\` and \`absPath\` (ready for CDP DOM.setFileInputFiles or shell commands).${posixNoSlashRule}${winDriveHint}`,
+        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+        inputSchema: {
+          type: "object",
+          properties: {
+            attachment: {
+              type: "string",
+              description:
+                'Session attachment `storedName` or original filename (e.g. "banve.pdf" or "a1b2c3d4-banve.pdf"). Omit or set `list: true` to list available attachments.',
+            },
+            destPath: {
+              type: "string",
+              description: `Optional destination path on the remote node${winPathHint} (defaults to "${isWindows ? ".studio-attachments/<name>" : "/tmp/studio-attachments/<name>"}")`,
+            },
+            list: {
+              type: "boolean",
+              description: "List available attachments in this session without transferring",
+            },
+          },
+        },
+      },
+      {
         name: "node_mkdir",
         description: `Create a directory (recursive) on the remote node.${winDriveHint}`,
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
@@ -679,12 +779,13 @@ export class NodeMcpServer {
     ctx: NodeMcpTurnContext,
     req: Omit<SfFsRequest, "id">,
     reqSignal?: AbortSignal,
+    timeoutMs = FS_TIMEOUT_MS,
   ): Promise<SfFsResponse | ReturnType<typeof mcpToolErr>> {
     try {
       const res = await this.sf.fsRequest(
         ctx.nodeId,
         req,
-        FS_TIMEOUT_MS,
+        timeoutMs,
         combineSignals(ctx.abortSignal, reqSignal),
       );
       if (!res.ok) return mcpToolErr(res.error || `${req.op} failed on node`);
@@ -1154,6 +1255,114 @@ export class NodeMcpServer {
             startLine: 1,
             endLine: Math.max(1, newLinesCount),
           },
+        });
+      }
+      case "node_push_attachment": {
+        if (ctx.permissionMode === "plan") return mcpToolErr("plan mode: writes are disabled");
+        const parsed = PushAttachmentArgs.safeParse(a);
+        if (!parsed.success) {
+          return mcpToolErr(
+            `Invalid args: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+          );
+        }
+        let dir: string | null;
+        try {
+          dir =
+            this.attachmentsDirResolver === ensureAttachmentsDir
+              ? getAttachmentsDirIfExists(ctx.sessionId)
+              : this.attachmentsDirResolver(ctx.sessionId);
+        } catch (err) {
+          return mcpToolErr(err instanceof Error ? err.message : String(err));
+        }
+        const entries = dir ? listSessionAttachmentFiles(dir) : [];
+        if (parsed.data.list === true || !parsed.data.attachment) {
+          return mcpToolOk({
+            count: entries.length,
+            attachments: entries.map(({ storedName, name, size, mtimeMs }) => ({
+              storedName,
+              name,
+              size,
+              mtimeMs,
+            })),
+          });
+        }
+        const entry = matchSessionAttachment(entries, parsed.data.attachment);
+        if (!entry) {
+          if (entries.length === 0) {
+            return mcpToolErr("No attachments found in this session.");
+          }
+          const available = entries
+            .slice(0, 15)
+            .map((e) => `${e.storedName} (${e.name})`)
+            .join(", ");
+          return mcpToolErr(
+            `Attachment not found: ${parsed.data.attachment}. Available: ${available}`,
+          );
+        }
+        if (entry.size > MAX_PUSH_ATTACHMENT_BYTES) {
+          return mcpToolErr(
+            `Attachment "${entry.name}" (${entry.size} bytes) exceeds 10 MB transfer limit.`,
+          );
+        }
+        const isWindows = /^win/i.test(ctx.nodePlatform?.trim() || "");
+        let rawDestPath = parsed.data.destPath;
+        if (!rawDestPath) {
+          const cleaned = entry.name
+            .replace(/[^a-zA-Z0-9._-]/g, "_")
+            .replace(/^\.+/, "")
+            .slice(0, 100);
+          const safeName = cleaned || "attachment";
+          rawDestPath = isWindows
+            ? `.studio-attachments/${safeName}`
+            : `/tmp/studio-attachments/${safeName}`;
+        }
+        const scoped = resolveNodeScopedPath(ctx.projectPath, rawDestPath, false, {
+          allowTmp: !isWindows,
+        });
+        if (!scoped.ok) return mcpToolErr(scoped.error);
+
+        const bytes = fs.readFileSync(entry.diskPath);
+        if (bytes.length > MAX_PUSH_ATTACHMENT_BYTES) {
+          return mcpToolErr(
+            `Attachment "${entry.name}" (${bytes.length} bytes) exceeds 10 MB transfer limit.`,
+          );
+        }
+        const r = await this.runFs(
+          ctx,
+          {
+            op: "write",
+            path: scoped.nodePath,
+            content_b64: bytes.toString("base64"),
+          },
+          reqSignal,
+          PUSH_ATTACHMENT_TIMEOUT_MS,
+        );
+        if ("isError" in r) {
+          const first = r.content?.[0];
+          const errText = first && "text" in first ? first.text : "";
+          if (
+            bytes.length > LEGACY_SF_WRITE_LIMIT_BYTES &&
+            /exceeds|frame payload too large|FS stream closed/i.test(errText)
+          ) {
+            return mcpToolErr(
+              `${errText}. Remote sf agent may be older than v1.5.3 (4 MiB write cap) — update sf on that node via Nodes UI or "sf update".`,
+            );
+          }
+          return r;
+        }
+        const absPath =
+          r.abs_path ||
+          (scoped.displayPath.startsWith("/tmp/") || /^[A-Za-z]:\//.test(scoped.displayPath)
+            ? scoped.displayPath
+            : undefined);
+        return mcpToolOk({
+          ok: true,
+          attachment: entry.storedName,
+          name: entry.name,
+          path: scoped.displayPath,
+          ...(absPath ? { absPath } : {}),
+          size: bytes.length,
+          sha256: r.sha256 || sha256(bytes),
         });
       }
       case "node_mkdir": {

@@ -690,7 +690,7 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     };
 
     const listedTools = await callMcp(editToken.bearerToken, "tools/list");
-    assert.equal(listedTools.result.tools.length, 11);
+    assert.equal(listedTools.result.tools.length, 12);
 
     // node_list & node_tree
     const listRes = await callTool(editToken.bearerToken, "node_list", { path: "apps" });
@@ -745,6 +745,18 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     assert.match(e2eImgMeta.markdown, /^!\[E2E Logo\]\(\/api\/sessions\/sess-1\/attachments\//);
     const savedE2ePath = path.join(e2eAttachRoot, "sess-1", e2eImgMeta.url.split("/").pop());
     assert.equal(Buffer.compare(fs.readFileSync(savedE2ePath), e2ePngBytes), 0);
+
+    // node_push_attachment pushes that session attachment back onto the live sf node and returns absPath
+    const e2ePushRes = await callTool(editToken.bearerToken, "node_push_attachment", {
+      attachment: e2eImgMeta.url.split("/").pop(),
+      destPath: "apps/pushed-logo.png",
+    });
+    assert.equal(e2ePushRes.isError, false);
+    assert.equal(e2ePushRes.data.ok, true);
+    assert.equal(e2ePushRes.data.path, "apps/pushed-logo.png");
+    assert.equal(e2ePushRes.data.size, e2ePngBytes.length);
+    assert.ok(e2ePushRes.data.absPath);
+    assert.equal(Buffer.compare(fs.readFileSync(e2ePushRes.data.absPath), e2ePngBytes), 0);
 
     const escapeRead = await callTool(editToken.bearerToken, "node_read", {
       path: "apps/escape-link.txt",
@@ -1508,14 +1520,18 @@ test("NodeMcpServer node_read_image persists attachment, checks magic bytes, and
   mcpPort = srv.address().port;
 
   try {
-    const callTool = async (bearer, name, args) => {
+    const callMcp = async (bearer, method, params) => {
       const res = await fetch(`http://127.0.0.1:${mcpPort}/internal/node-mcp`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
       });
       assert.equal(res.status, 200);
-      return (await res.json()).result;
+      return await res.json();
+    };
+    const callTool = async (bearer, name, args) => {
+      const rpc = await callMcp(bearer, "tools/call", { name, arguments: args });
+      return rpc.result;
     };
 
     const tokVision = nodeMcp.registerTurnToken({
@@ -1582,6 +1598,213 @@ test("NodeMcpServer node_read_image persists attachment, checks magic bytes, and
     assert.equal(noVisRes.isError, false);
     assert.equal(noVisRes.content.length, 1);
     assert.equal(JSON.parse(noVisRes.content[0].text).visionIncluded, false);
+  } finally {
+    nodeMcp.disposeAll();
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("NodeMcpServer node_push_attachment lists, pushes binary <=10MB, hints legacy sf, and enforces security", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ts-node-push-"));
+  const attachmentsRoot = path.join(tmp, "attachments");
+  const sessionDir = path.join(attachmentsRoot, "sess-push");
+  const outsideFile = path.join(tmp, "secret.txt");
+  fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(outsideFile, "top-secret", "utf8");
+
+  const pdfBytes = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x00, 0x01, 0x02, 0xff]);
+  const big5Mb = Buffer.alloc(5 * 1024 * 1024, 0xab);
+  big5Mb[0] = 0x00;
+  const over10Mb = Buffer.alloc(10 * 1024 * 1024 + 1, 0xcd);
+
+  const storedOld = "11111111-banve.pdf";
+  const storedNew = "22222222-banve.pdf";
+  const storedBig = "33333333-big.bin";
+  const storedHuge = "44444444-huge.bin";
+  fs.writeFileSync(path.join(sessionDir, storedOld), Buffer.from("older"));
+  fs.utimesSync(path.join(sessionDir, storedOld), new Date(1000), new Date(1000));
+  fs.writeFileSync(path.join(sessionDir, storedNew), pdfBytes);
+  fs.utimesSync(path.join(sessionDir, storedNew), new Date(2000), new Date(2000));
+  fs.writeFileSync(path.join(sessionDir, storedBig), big5Mb);
+  fs.utimesSync(path.join(sessionDir, storedBig), new Date(3000), new Date(3000));
+  fs.writeFileSync(path.join(sessionDir, storedHuge), over10Mb);
+  fs.utimesSync(path.join(sessionDir, storedHuge), new Date(4000), new Date(4000));
+  try {
+    fs.symlinkSync(outsideFile, path.join(sessionDir, "55555555-leak.txt"));
+  } catch {
+    // ignore if symlinks unavailable
+  }
+
+  let rejectLargeAsLegacy = false;
+  const writes = [];
+  const fakeSf = {
+    async fsRequest(_nodeId, req) {
+      if (req.op !== "write") return { id: "1", ok: false, error: "unsupported" };
+      const buf = Buffer.from(req.content_b64 ?? "", "base64");
+      if (rejectLargeAsLegacy && buf.length > 4 * 1024 * 1024) {
+        return { id: "1", ok: false, error: "content exceeds 4194304 bytes limit" };
+      }
+      writes.push({ path: req.path, includeDiff: req.include_diff, bytes: buf });
+      return {
+        id: "1",
+        ok: true,
+        size: buf.length,
+        sha256: crypto.createHash("sha256").update(buf).digest("hex"),
+        abs_path: req.path.startsWith("/") ? req.path : `C:/Work/${req.path}`,
+      };
+    },
+  };
+
+  let mcpPort = 0;
+  const nodeMcp = new NodeMcpServer({
+    portProvider: () => mcpPort,
+    sf: fakeSf,
+    attachmentsDirResolver: (sessionId) => path.join(attachmentsRoot, sessionId),
+  });
+  const app = new Hono();
+  app.all("/internal/node-mcp", (c) => nodeMcp.handleRequest(c));
+  const srv = http.createServer(getRequestListener(app.fetch));
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  mcpPort = srv.address().port;
+
+  try {
+    const callMcp = async (bearer, method, params) => {
+      const res = await fetch(`http://127.0.0.1:${mcpPort}/internal/node-mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      assert.equal(res.status, 200);
+      return await res.json();
+    };
+    const callTool = async (bearer, name, args) => {
+      const rpc = await callMcp(bearer, "tools/call", { name, arguments: args });
+      return rpc.result;
+    };
+
+    const tokLinux = nodeMcp.registerTurnToken({
+      sessionId: "sess-push",
+      turnId: "t1",
+      nodeId: "n-linux",
+      nodeName: "LinuxBox",
+      nodePlatform: "linux/amd64",
+      projectPath: "repo",
+      permissionMode: "acceptEdits",
+    });
+
+    // 1. Listing via list:true and empty args returns newest-first and excludes escaping symlinks
+    const listRes = await callTool(tokLinux.bearerToken, "node_push_attachment", { list: true });
+    assert.equal(listRes.isError, false);
+    const listData = JSON.parse(listRes.content[0].text);
+    assert.equal(listData.count, 4);
+    assert.deepEqual(
+      listData.attachments.map((x) => x.storedName),
+      [storedHuge, storedBig, storedNew, storedOld],
+    );
+    const emptyRes = await callTool(tokLinux.bearerToken, "node_push_attachment", {});
+    assert.equal(emptyRes.isError, false);
+    assert.equal(JSON.parse(emptyRes.content[0].text).count, 4);
+
+    // 2. Push by original filename picks newest match (storedNew) and defaults to /tmp/studio-attachments/...
+    const pushByName = await callTool(tokLinux.bearerToken, "node_push_attachment", {
+      attachment: "banve.pdf",
+    });
+    assert.equal(pushByName.isError, false);
+    const pushNameMeta = JSON.parse(pushByName.content[0].text);
+    assert.equal(pushNameMeta.attachment, storedNew);
+    assert.equal(pushNameMeta.path, "/tmp/studio-attachments/banve.pdf");
+    assert.equal(pushNameMeta.absPath, "/tmp/studio-attachments/banve.pdf");
+    assert.equal(Buffer.compare(writes[0].bytes, pdfBytes), 0);
+    assert.equal(writes[0].includeDiff, undefined);
+
+    // 3. Push older one explicitly by storedName
+    const pushByStored = await callTool(tokLinux.bearerToken, "node_push_attachment", {
+      attachment: storedOld,
+      destPath: "/tmp/custom.pdf",
+    });
+    assert.equal(pushByStored.isError, false);
+    assert.equal(JSON.parse(pushByStored.content[0].text).attachment, storedOld);
+    assert.equal(writes[1].path, "/tmp/custom.pdf");
+
+    // 4. Push 5 MiB binary succeeds and returns absPath; legacy sf error includes v1.5.3 upgrade hint
+    const push5Mb = await callTool(tokLinux.bearerToken, "node_push_attachment", {
+      attachment: "big.bin",
+    });
+    assert.equal(push5Mb.isError, false);
+    assert.equal(JSON.parse(push5Mb.content[0].text).size, big5Mb.length);
+    assert.equal(Buffer.compare(writes[2].bytes, big5Mb), 0);
+
+    rejectLargeAsLegacy = true;
+    const legacyFail = await callTool(tokLinux.bearerToken, "node_push_attachment", {
+      attachment: "big.bin",
+    });
+    assert.equal(legacyFail.isError, true);
+    assert.match(legacyFail.content[0].text, /older than v1\.5\.3/);
+    rejectLargeAsLegacy = false;
+
+    // 5. Windows node defaults to .studio-attachments/<name> inside project scope
+    const tokWin = nodeMcp.registerTurnToken({
+      sessionId: "sess-push",
+      turnId: "t2",
+      nodeId: "n-win",
+      nodeName: "WinBox",
+      nodePlatform: "windows/amd64",
+      projectPath: "D:/Projects/demo",
+      permissionMode: "acceptEdits",
+    });
+    const winPush = await callTool(tokWin.bearerToken, "node_push_attachment", {
+      attachment: storedNew,
+    });
+    assert.equal(winPush.isError, false);
+    const winMeta = JSON.parse(winPush.content[0].text);
+    assert.equal(winMeta.path, ".studio-attachments/banve.pdf");
+    assert.equal(writes[3].path, "D:/Projects/demo/.studio-attachments/banve.pdf");
+
+    // 6. Rejects >10 MiB, missing attachments, path traversal, escaping symlink, and plan mode
+    const overErr = await callTool(tokLinux.bearerToken, "node_push_attachment", {
+      attachment: "huge.bin",
+    });
+    assert.equal(overErr.isError, true);
+    assert.match(overErr.content[0].text, /10 MB/);
+
+    const missingErr = await callTool(tokLinux.bearerToken, "node_push_attachment", {
+      attachment: "nope.pdf",
+    });
+    assert.equal(missingErr.isError, true);
+    assert.match(missingErr.content[0].text, /Available:/);
+
+    const travAttach = await callTool(tokLinux.bearerToken, "node_push_attachment", {
+      attachment: "../secret.txt",
+    });
+    assert.equal(travAttach.isError, true);
+
+    const travDest = await callTool(tokLinux.bearerToken, "node_push_attachment", {
+      attachment: "banve.pdf",
+      destPath: "../outside.pdf",
+    });
+    assert.equal(travDest.isError, true);
+
+    const leakErr = await callTool(tokLinux.bearerToken, "node_push_attachment", {
+      attachment: "leak.txt",
+    });
+    assert.equal(leakErr.isError, true);
+
+    const tokPlan = nodeMcp.registerTurnToken({
+      sessionId: "sess-push",
+      turnId: "t3",
+      nodeId: "n-linux",
+      nodeName: "LinuxBox",
+      permissionMode: "plan",
+    });
+    const planTools = await callMcp(tokPlan.bearerToken, "tools/list");
+    assert.equal(planTools.result.tools.some((t) => t.name === "node_push_attachment"), false);
+    const planRes = await callTool(tokPlan.bearerToken, "node_push_attachment", {
+      attachment: "banve.pdf",
+    });
+    assert.equal(planRes.isError, true);
+    assert.match(planRes.content[0].text, /plan mode/);
   } finally {
     nodeMcp.disposeAll();
     srv.closeAllConnections?.();

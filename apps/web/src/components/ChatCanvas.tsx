@@ -20,6 +20,7 @@ import {
   Activity,
   Check,
   Clock,
+  Download,
   FileCode2,
   FileText,
   Folder,
@@ -32,6 +33,8 @@ import {
   MoreVertical,
   PanelLeft,
   PanelRight,
+  Paperclip,
+  Play,
   RotateCw,
   SquarePen,
   Terminal,
@@ -45,7 +48,13 @@ import { mediaBaseName, mediaKindFromMime, mediaKindFromName } from "../lib/medi
 import { guardClickAfterDismiss } from "../lib/click-guard";
 import { cn } from "../lib/cn";
 import { ChatComposer, SANDBOX_MODES } from "./chat/ChatComposer";
-import { formatCompactTokens, formatIdleDuration, type OpenFileOptions } from "./chat/formatters";
+import {
+  formatBytes,
+  formatCompactTokens,
+  formatIdleDuration,
+  formatRelativeAgo,
+  type OpenFileOptions,
+} from "./chat/formatters";
 import {
   ImagePreviewModal,
   type ImagePreviewState,
@@ -126,6 +135,15 @@ interface ChatCanvasProps {
   onOpenTerminal?: () => void;
   onOpenMobileSidebar?: () => void;
   onNotify: NotifyFn;
+}
+
+interface SessionAttachmentItem {
+  name: string;
+  storedName: string;
+  size?: number;
+  mtimeMs?: number;
+  mimeType?: string;
+  previewUrl: string;
 }
 
 /** Match `s9006.png` against attachment names (`s9006.png` or `hhh-s9006.png`). */
@@ -235,6 +253,9 @@ export function ChatCanvas({
   const [showSummaryPreview, setShowSummaryPreview] = useState(false);
   const [imagePreview, setImagePreview] = useState<ImagePreviewState | null>(null);
   const [gitBranch, setGitBranch] = useState<string | null>(null);
+  const [sessionAttachments, setSessionAttachments] = useState<SessionAttachmentItem[]>([]);
+  const [attachmentsLoading, setAttachmentsLoading] = useState(false);
+  const [attachmentsError, setAttachmentsError] = useState<string | null>(null);
   const sessionMediaCacheRef = useRef<Map<string, PreviewImageItem[]>>(new Map());
   const resolvingFileRefsRef = useRef<Set<string>>(new Set());
 
@@ -277,10 +298,49 @@ export function ChatCanvas({
     setShowSummaryPreview(false);
     setHeaderMenuOpen(false);
     setEditingTitle(false);
+    setSessionAttachments([]);
+    setAttachmentsLoading(false);
+    setAttachmentsError(null);
   } else if (prevCompactedAt !== session?.compactedAt) {
     setPrevCompactedAt(session?.compactedAt);
     setShowSummaryPreview(false);
   }
+
+  useEffect(() => {
+    const id = session?.id;
+    if (!headerMenuOpen || !id || id === DRAFT_SESSION_ID) {
+      return;
+    }
+    let cancelled = false;
+    setAttachmentsLoading(true);
+    setAttachmentsError(null);
+    void api
+      .listAttachments(id)
+      .then((res) => {
+        if (cancelled) return;
+        const list = res.attachments ?? [];
+        setSessionAttachments(list);
+        const mediaItems: PreviewImageItem[] = list.map((a) => ({
+          src: buildApiAssetUrl(a.previewUrl),
+          name: a.name,
+          size: a.size,
+          kind: mediaKindFromMime(a.mimeType) ?? mediaKindFromName(a.name) ?? "image",
+        }));
+        sessionMediaCacheRef.current.set(id, mediaItems);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setAttachmentsError(
+          err instanceof Error ? err.message : "Không tải được danh sách tệp.",
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setAttachmentsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [headerMenuOpen, session?.id]);
 
   // Branch hiện tại của workspace để hiển thị cạnh tên project ở header.
   useEffect(() => {
@@ -894,7 +954,7 @@ export function ChatCanvas({
                 </Button>
 
                 {headerMenuOpen && (
-                  <div className="agy-pop-in absolute right-0 top-full mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-40 space-y-0.5">
+                  <div className="agy-pop-in absolute right-0 top-full mt-1.5 w-72 max-w-[calc(100vw-1.5rem)] max-h-[calc(100dvh-5rem)] overflow-y-auto rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-40 space-y-0.5">
                     {/* Icon-only quick actions */}
                     <div className="flex items-center gap-1 px-1 pt-0.5 pb-1">
                       <Button
@@ -1168,6 +1228,141 @@ export function ChatCanvas({
                         )}
                       </div>
                     )}
+
+                    {!isDraftSession && (() => {
+                      const menuMediaEntries = sessionAttachments.flatMap((item) => {
+                        const kind =
+                          mediaKindFromMime(item.mimeType) ?? mediaKindFromName(item.name);
+                        if (!kind) return [];
+                        const preview: PreviewImageItem = {
+                          src: buildApiAssetUrl(item.previewUrl),
+                          name: item.name,
+                          size: item.size,
+                          kind,
+                        };
+                        return [{ storedName: item.storedName, preview }];
+                      });
+                      const menuMediaItems = menuMediaEntries.map((x) => x.preview);
+                      const mediaIdxByStoredName = new Map(
+                        menuMediaEntries.map((x, idx) => [x.storedName, idx]),
+                      );
+
+                      return (
+                        <div className="mt-1 pt-1 border-t border-white/[0.07]">
+                          <div className="px-2.5 py-1.5 flex items-center gap-2 text-zinc-300">
+                            <Paperclip className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+                            <span className="flex-1 min-w-0 text-left text-xs font-medium">
+                              Attachments
+                            </span>
+                            {attachmentsLoading ? (
+                              <Loader2 className="w-3 h-3 animate-spin text-zinc-500 shrink-0" />
+                            ) : (
+                              <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
+                                {sessionAttachments.length}
+                              </span>
+                            )}
+                          </div>
+                          {attachmentsError ? (
+                            <div className="px-2.5 pb-1.5 text-[11px] text-rose-300">
+                              {attachmentsError}
+                            </div>
+                          ) : !attachmentsLoading && sessionAttachments.length === 0 ? (
+                            <div className="px-2.5 pb-1.5 text-[11px] text-zinc-500">
+                              Chưa có tệp nào
+                            </div>
+                          ) : (
+                            <div className="max-h-52 overflow-y-auto space-y-0.5">
+                              {sessionAttachments.map((item) => {
+                                const assetUrl = buildApiAssetUrl(item.previewUrl);
+                                const kind =
+                                  mediaKindFromMime(item.mimeType) ?? mediaKindFromName(item.name);
+                                const mediaIdx = mediaIdxByStoredName.get(item.storedName);
+                                const metaText = [
+                                  formatBytes(item.size),
+                                  formatRelativeAgo(item.mtimeMs, nowMs),
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ");
+                                const thumb =
+                                  kind === "image" ? (
+                                    <img
+                                      src={assetUrl}
+                                      alt={item.name}
+                                      loading="lazy"
+                                      className="w-7 h-7 rounded-md object-cover border border-white/[0.1] bg-agy-code shrink-0"
+                                    />
+                                  ) : kind === "video" || kind === "audio" ? (
+                                    <span className="w-7 h-7 rounded-md bg-coastal-900/70 border border-coastal-400/20 flex items-center justify-center shrink-0">
+                                      <Play className="w-3 h-3 text-coastal-300" />
+                                    </span>
+                                  ) : (
+                                    <span className="w-7 h-7 rounded-md bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shrink-0">
+                                      <FileText className="w-3.5 h-3.5 text-amber-300" />
+                                    </span>
+                                  );
+                                const body = (
+                                  <>
+                                    {thumb}
+                                    <span className="flex-1 min-w-0 flex flex-col gap-0.5 text-left">
+                                      <span
+                                        className="truncate text-[11.5px] leading-tight text-zinc-200"
+                                        title={item.name}
+                                      >
+                                        {item.name}
+                                      </span>
+                                      {metaText && (
+                                        <span className="text-[10px] font-mono leading-tight text-zinc-500">
+                                          {metaText}
+                                        </span>
+                                      )}
+                                    </span>
+                                  </>
+                                );
+
+                                return (
+                                  <div
+                                    key={item.storedName}
+                                    className="flex items-center gap-1 rounded-lg hover:bg-white/[0.05] pr-1 transition-colors"
+                                  >
+                                    {mediaIdx !== undefined ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setHeaderMenuOpen(false);
+                                          openImagePreview(menuMediaItems, mediaIdx);
+                                        }}
+                                        className="flex-1 min-w-0 flex items-center gap-2 px-2 py-1.5 text-left"
+                                      >
+                                        {body}
+                                      </button>
+                                    ) : (
+                                      <a
+                                        href={assetUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={() => setHeaderMenuOpen(false)}
+                                        className="flex-1 min-w-0 flex items-center gap-2 px-2 py-1.5 text-left"
+                                      >
+                                        {body}
+                                      </a>
+                                    )}
+                                    <a
+                                      href={assetUrl}
+                                      download={item.name}
+                                      title="Tải xuống"
+                                      aria-label={`Download ${item.name}`}
+                                      className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors"
+                                    >
+                                      <Download className="w-3.5 h-3.5" />
+                                    </a>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
               </div>

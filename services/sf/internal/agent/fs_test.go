@@ -531,3 +531,66 @@ func TestExecuteFSRequestPosixTmpScopeAndSecurity(t *testing.T) {
 		t.Fatalf("expected non-/tmp absolute path to fail")
 	}
 }
+
+func TestHandleFSRequestWriteBinaryUpTo10MiB(t *testing.T) {
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		realRoot = root
+	}
+
+	const payloadSize = 5 * 1024 * 1024
+	payload := make([]byte, payloadSize)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	payload[0] = 0x00
+	payload[1] = 0x25 // %PDF-like NUL + binary bytes
+	payload[2] = 'P'
+	payload[3] = 'D'
+	payload[4] = 'F'
+
+	wr := executeFSRequest(root, protocol.FSRequest{
+		ID:          "bin-5mb",
+		Op:          "write",
+		Path:        "bin/big.dat",
+		ContentB64:  base64.StdEncoding.EncodeToString(payload),
+		IncludeDiff: false,
+	})
+	if !wr.OK {
+		t.Fatalf("expected 5 MiB binary write to succeed: %s", wr.Error)
+	}
+	if wr.Size != payloadSize {
+		t.Fatalf("unexpected size: got %d want %d", wr.Size, payloadSize)
+	}
+	expectedPath := filepath.Join(realRoot, "bin", "big.dat")
+	if wr.AbsPath != expectedPath {
+		t.Fatalf("unexpected abs_path: got %q want %q", wr.AbsPath, expectedPath)
+	}
+	sum := sha256.Sum256(payload)
+	expectedHash := hex.EncodeToString(sum[:])
+	if wr.SHA256 != expectedHash {
+		t.Fatalf("unexpected sha256: got %q want %q", wr.SHA256, expectedHash)
+	}
+	diskBytes, err := os.ReadFile(expectedPath)
+	if err != nil {
+		t.Fatalf("read written file: %v", err)
+	}
+	if !bytes.Equal(diskBytes, payload) {
+		t.Fatalf("written bytes mismatch")
+	}
+
+	tooBig := make([]byte, protocol.MaxFSWriteBytes+1)
+	over := executeFSRequest(root, protocol.FSRequest{
+		ID:         "bin-over",
+		Op:         "write",
+		Path:       "bin/too-big.dat",
+		ContentB64: base64.StdEncoding.EncodeToString(tooBig),
+	})
+	if over.OK {
+		t.Fatalf("expected >10 MiB write to fail")
+	}
+	if !strings.Contains(over.Error, "exceeds") {
+		t.Fatalf("expected exceeds error, got %q", over.Error)
+	}
+}

@@ -144,7 +144,9 @@ export class OpenCodeAdapter implements AgentEngine {
         throw new Error(`OpenCode SSE connection failed: HTTP ${sseRes.status}`);
       }
 
-      const promptText = formatPromptWithContext(input.prompt, input.attachedContext);
+      const promptText = formatPromptWithContext(input.prompt, input.attachedContext, {
+        remoteNode: Boolean(input.nodeMcp),
+      });
 
       // Kick off prompt asynchronously while consuming SSE stream; fail-fast on HTTP error
       const promptPromise = fetch(

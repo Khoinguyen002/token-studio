@@ -252,6 +252,7 @@ export class CodexAdapter implements AgentEngine {
       : [];
     const promptText = formatPromptWithContext(input.prompt, input.attachedContext, {
       nativeImages: imageAttachments.length > 0,
+      remoteNode: Boolean(input.nodeMcp),
     });
     // Node sessions work on the remote machine via studio_node MCP; keep the
     // VPS-side Codex process read-only so native tools never write/bypass on VPS.

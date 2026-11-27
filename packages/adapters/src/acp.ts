@@ -308,7 +308,9 @@ export class AcpAdapter implements AgentEngine {
       });
       acpSessionId = String(sessionRes.sessionId ?? acpSessionId ?? input.sessionId);
 
-      const promptText = formatPromptWithContext(input.prompt, input.attachedContext);
+      const promptText = formatPromptWithContext(input.prompt, input.attachedContext, {
+        remoteNode: Boolean(input.nodeMcp),
+      });
       await sendRequest("session/prompt", {
         sessionId: acpSessionId,
         prompt: [{ type: "text", text: promptText }],

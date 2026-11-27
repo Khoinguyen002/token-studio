@@ -71,17 +71,27 @@ export function killProcessTree(child: ChildProcess, graceMs = 1500): void {
 export function formatPromptWithContext(
   prompt: string,
   attachedContext?: AttachedContext[],
-  options?: { nativeImages?: boolean },
+  options?: { nativeImages?: boolean; remoteNode?: boolean },
 ): string {
   if (!attachedContext || attachedContext.length === 0) return prompt;
 
   const blocks = attachedContext.map((ctx) => {
     if (ctx.kind === "upload") {
       const displayName = ctx.name || path.basename(ctx.path);
+      const isImage = ctx.mimeType?.startsWith("image/");
+      if (options?.remoteNode) {
+        const storedName = path.basename(ctx.path);
+        if (ctx.selection) {
+          return `[Uploaded file: ${displayName} (attachment: ${storedName})]\n\`\`\`\n${ctx.selection}\n\`\`\``;
+        }
+        if (isImage && options?.nativeImages) {
+          return `[Uploaded image: ${displayName} (${ctx.mimeType}, attachment: ${storedName}) — attached natively to this message; use node_push_attachment if you need to transfer this file to the remote node.]`;
+        }
+        return `[Uploaded ${isImage ? "image" : "file"}: ${displayName} (${ctx.mimeType ?? "application/octet-stream"}, attachment: ${storedName}) — stored on hub; use node_push_attachment to transfer it to the remote node.]`;
+      }
       if (ctx.selection) {
         return `[Uploaded file: ${displayName}]\n\`\`\`\n${ctx.selection}\n\`\`\``;
       }
-      const isImage = ctx.mimeType?.startsWith("image/");
       if (isImage && options?.nativeImages) {
         return `[Uploaded image: ${displayName} (${ctx.mimeType}) — attached natively to this message; it is already visible to you.]`;
       }

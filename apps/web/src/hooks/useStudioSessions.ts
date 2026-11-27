@@ -850,7 +850,11 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         }
 
         if (event.type === "tool_call") {
-          if (/(node_write|node_edit|node_mkdir|node_delete|node_exec)/i.test(event.toolName)) {
+          if (
+            /(node_write|node_edit|node_mkdir|node_delete|node_exec|node_push_attachment)/i.test(
+              event.toolName,
+            )
+          ) {
             if (mutatingToolCallIdsRef.current.size > 200) {
               mutatingToolCallIdsRef.current.clear();
             }
@@ -860,7 +864,9 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           const tracked = mutatingToolCallIdsRef.current.delete(event.toolCallId);
           if (
             tracked ||
-            /(node_write|node_edit|node_mkdir|node_delete|node_exec)/i.test(event.toolName ?? "")
+            /(node_write|node_edit|node_mkdir|node_delete|node_exec|node_push_attachment)/i.test(
+              event.toolName ?? "",
+            )
           ) {
             scheduleWorkspaceRefresh();
           }

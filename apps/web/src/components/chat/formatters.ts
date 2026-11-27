@@ -70,6 +70,8 @@ export function extractToolRawFileName(
       (typeof rec.file_path === "string" && rec.file_path) ||
       (typeof rec.path === "string" && rec.path) ||
       (typeof rec.target_file === "string" && rec.target_file) ||
+      (typeof rec.destPath === "string" && rec.destPath) ||
+      (typeof rec.attachment === "string" && rec.attachment) ||
       null;
     if (!raw) return null;
     const cleaned = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
@@ -143,7 +145,8 @@ export function getToolCategory(toolName: string): "read" | "edit" | "command" |
     lower === "write_file" ||
     lower === "filechange" ||
     lower === "node_edit" ||
-    lower === "node_write"
+    lower === "node_write" ||
+    lower === "node_push_attachment"
   ) {
     return "edit";
   }

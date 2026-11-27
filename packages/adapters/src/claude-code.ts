@@ -107,7 +107,9 @@ export class ClaudeCodeAdapter implements AgentEngine {
       );
     }
 
-    const promptText = formatPromptWithContext(input.prompt, input.attachedContext);
+    const promptText = formatPromptWithContext(input.prompt, input.attachedContext, {
+      remoteNode: Boolean(input.nodeMcp),
+    });
 
     const args = [
       "-p",

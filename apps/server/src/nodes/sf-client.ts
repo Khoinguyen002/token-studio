@@ -25,7 +25,7 @@ import {
 
 const FS_FRAME_REQUEST = 0x10;
 const FS_FRAME_RESPONSE = 0x11;
-const MAX_FS_FRAME_BYTES = 8 * 1024 * 1024;
+const MAX_FS_FRAME_BYTES = 16 * 1024 * 1024;
 const FS_STREAM_KEEPALIVE_MS = 25_000;
 const FS_STREAM_IDLE_MS = 300_000;
 const FS_TRANSFER_MAX_MULTIPLIER = 4;
@@ -143,6 +143,7 @@ export interface SfFsResponse {
   sliced?: boolean;
   replacements?: number;
   created?: boolean;
+  abs_path?: string;
   diff?: SfFsLineDiffSummary;
 }
 
