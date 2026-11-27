@@ -380,6 +380,11 @@ app.get("*", (c) => {
 
 const requestListener = getRequestListener(app.fetch);
 const server = http.createServer(requestListener);
+// Keep loopback HTTP/1.1 keep-alive sockets open longer than codex/rmcp client idle timeout (90s)
+// to prevent Node's default 5s keepAliveTimeout half-close race on /internal/*-mcp calls.
+server.keepAliveTimeout = 120_000;
+server.headersTimeout = 125_000;
+server.requestTimeout = 0;
 const wsHandler = attachWebSocketHandler(server, deps);
 
 server.listen(config.port, "127.0.0.1", () => {

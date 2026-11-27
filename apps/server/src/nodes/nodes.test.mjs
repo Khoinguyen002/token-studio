@@ -330,6 +330,47 @@ test("node path jail, node ID checks, and binary heuristic", () => {
   assert.equal(resolveNodeScopedPath("D:/Projects/demo", "C:/Windows/win.ini", false).ok, false);
   assert.equal(resolveNodeScopedPath("apps/web", "D:/secret.txt", false).ok, false);
 
+  // /tmp is rejected by default (web API jail), allowed only when opts.allowTmp is enabled (NodeMcpServer)
+  assert.ok(nodePathError("/tmp/cdp.mjs", false));
+  assert.equal(resolveNodeScopedPath("token-studio", "/tmp/cdp.mjs", false).ok, false);
+  assert.equal(nodePathError("/tmp/cdp.mjs", false, { allowTmp: true }), null);
+  assert.equal(nodePathError("/tmp", true, { allowTmp: true }), null);
+  assert.ok(nodePathError("/tmp", false, { allowTmp: true }));
+  assert.ok(nodePathError("/tmp/../etc/passwd", false, { allowTmp: true }));
+  assert.ok(nodePathError("/etc/passwd", false, { allowTmp: true }));
+  assert.deepEqual(resolveNodeScopedPath("token-studio", "/tmp/cdp.mjs", false, { allowTmp: true }), {
+    ok: true,
+    nodePath: "/tmp/cdp.mjs",
+    displayPath: "/tmp/cdp.mjs",
+  });
+  assert.deepEqual(resolveNodeScopedPath("", "/private/tmp//sub/./a.png", false, { allowTmp: true }), {
+    ok: true,
+    nodePath: "/tmp/sub/a.png",
+    displayPath: "/tmp/sub/a.png",
+  });
+  assert.equal(resolveNodeScopedPath("", "/tmp/../etc/passwd", false, { allowTmp: true }).ok, false);
+  assert.equal(resolveNodeScopedPath("token-studio", "/etc/passwd", false, { allowTmp: true }).ok, false);
+  assert.deepEqual(
+    resolveNodeScopedPath("token-studio", "/home/admin/token-studio/apps/web/a.ts", false, { allowTmp: true }),
+    {
+      ok: true,
+      nodePath: "token-studio/apps/web/a.ts",
+      displayPath: "apps/web/a.ts",
+    },
+  );
+  assert.deepEqual(
+    resolveNodeScopedPath("token-studio", "/home/admin/token-studio/", true, { allowTmp: true }),
+    {
+      ok: true,
+      nodePath: "token-studio",
+      displayPath: "",
+    },
+  );
+  assert.equal(
+    resolveNodeScopedPath("token-studio", "/home/admin/token-studio-other/a.ts", false, { allowTmp: true }).ok,
+    false,
+  );
+
   assert.equal(isLikelyBinaryBuffer(Buffer.from("hello world\n")), false);
   assert.equal(isLikelyBinaryBuffer(Buffer.from([0x41, 0x00, 0x42])), true);
 });

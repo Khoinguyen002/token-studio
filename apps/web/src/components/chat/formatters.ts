@@ -58,6 +58,27 @@ export function extractRelativeToolFile(input: unknown, workDir: string): string
   return null;
 }
 
+/** Extract the bare filename from a tool's path argument even when outside workDir (e.g. `/tmp/cdp.mjs`). */
+export function extractToolRawFileName(
+  input: unknown,
+  outputObj?: Record<string, unknown> | null,
+): string | null {
+  const pick = (obj: unknown): string | null => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+    const rec = obj as Record<string, unknown>;
+    const raw =
+      (typeof rec.file_path === "string" && rec.file_path) ||
+      (typeof rec.path === "string" && rec.path) ||
+      (typeof rec.target_file === "string" && rec.target_file) ||
+      null;
+    if (!raw) return null;
+    const cleaned = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!cleaned) return null;
+    return baseFileName(cleaned);
+  };
+  return pick(input) ?? pick(outputObj);
+}
+
 export function summarizeToolHint(toolName: string, input: unknown): string | null {
   if (!input || typeof input !== "object") return null;
   const obj = input as Record<string, unknown>;
@@ -410,7 +431,8 @@ export function parseToolEditInfo(tool: StoredToolTrace, workDir: string): ToolE
     (typeof outputObj?.path === "string" ? extractRelativeToolFile({ path: outputObj.path }, workDir) : null);
 
   const hint = summarizeToolHint(tool.name, tool.input);
-  const fileName = relFile ? baseFileName(relFile) : hint || "file";
+  const rawFile = extractToolRawFileName(inputObj ?? tool.input, outputObj);
+  const fileName = relFile ? baseFileName(relFile) : rawFile || hint || "file";
 
   const hunksPreview: ToolEditHunkPreview[] = [];
   let fallbackAdded = 0;
@@ -656,16 +678,17 @@ export function describeSingleToolRow(tool: StoredToolTrace, workDir: string, is
   const isRunningTool = isLive && !finished;
   const cat = getToolCategory(tool.name);
   const relFile = extractRelativeToolFile(tool.input, workDir);
+  const rawFile = extractToolRawFileName(tool.input);
   const hint = summarizeToolHint(tool.name, tool.input);
 
   if (cat === "read") {
-    return `${isRunningTool ? "Reading" : "Read"} ${relFile ? baseFileName(relFile) : hint || "file"}`;
+    return `${isRunningTool ? "Reading" : "Read"} ${relFile ? baseFileName(relFile) : rawFile || hint || "file"}`;
   }
   if (cat === "edit") {
     const info = parseToolEditInfo(tool, workDir);
     const isCreate = info?.isCreate ?? tool.name.toLowerCase().includes("write");
     const verb = isCreate ? (isRunningTool ? "Creating" : "Created") : isRunningTool ? "Editing" : "Edited";
-    return `${verb} ${relFile ? baseFileName(relFile) : hint || "file"}`;
+    return `${verb} ${relFile ? baseFileName(relFile) : rawFile || hint || "file"}`;
   }
   if (toolBaseName(tool.name) === "run_background_command") {
     const inObj =
@@ -774,11 +797,12 @@ export function summarizeActivityBatch(
     }
     const cat = getToolCategory(t.name);
     const rel = extractRelativeToolFile(t.input, workDir);
+    const rawFile = extractToolRawFileName(t.input);
     const hint = summarizeToolHint(t.name, t.input);
     if (cat === "read") {
-      readFiles.push(rel ? baseFileName(rel) : hint ? compactText(hint, 28) : "file");
+      readFiles.push(rel ? baseFileName(rel) : rawFile || (hint ? compactText(hint, 28) : "file"));
     } else if (cat === "edit") {
-      editFiles.push(rel ? baseFileName(rel) : hint ? compactText(hint, 28) : "file");
+      editFiles.push(rel ? baseFileName(rel) : rawFile || (hint ? compactText(hint, 28) : "file"));
     } else if (cat === "command") {
       if (toolBaseName(t.name) === "run_background_command") {
         const inObj =

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -71,6 +72,14 @@ type fsConfig struct {
 	DefaultRoot string
 	MultiDrive  bool
 	ListDrives  func() []driveRoot
+	TmpRoot     string
+}
+
+func defaultPosixTmpRoot() string {
+	if runtime.GOOS == "windows" {
+		return ""
+	}
+	return "/tmp"
 }
 
 func (c *Client) fsRoot() string {
@@ -94,6 +103,7 @@ func (c *Client) fsConfig() fsConfig {
 		DefaultRoot: c.fsRoot(),
 		MultiDrive:  defaultMultiDriveMode(c.opts.FSRoot),
 		ListDrives:  enumerateWindowsDrives,
+		TmpRoot:     defaultPosixTmpRoot(),
 	}
 }
 
@@ -270,6 +280,34 @@ func resolveCandidateInsideRoots(allowedRoots []string, baseRealRoot string, seg
 	return candidate, nil
 }
 
+func parsePosixTmpPath(rel string) (segs []string, isTmp bool, err error) {
+	var rest string
+	switch {
+	case rel == "/tmp":
+		return nil, true, nil
+	case strings.HasPrefix(rel, "/tmp/"):
+		rest = rel[len("/tmp/"):]
+	case runtime.GOOS == "darwin" && rel == "/private/tmp":
+		return nil, true, nil
+	case runtime.GOOS == "darwin" && strings.HasPrefix(rel, "/private/tmp/"):
+		rest = rel[len("/private/tmp/"):]
+	default:
+		return nil, false, nil
+	}
+	rawSegs := strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == '\\' })
+	segs = make([]string, 0, len(rawSegs))
+	for _, s := range rawSegs {
+		if s == ".." {
+			return nil, true, errors.New("path must stay inside /tmp")
+		}
+		if s == "" || s == "." {
+			continue
+		}
+		segs = append(segs, s)
+	}
+	return segs, true, nil
+}
+
 func resolveFSPathWithConfig(cfg fsConfig, rel string, allowRoot bool) ([]string, string, string, bool, error) {
 	if strings.ContainsRune(rel, '\x00') {
 		return nil, "", "", false, errors.New("invalid path")
@@ -317,6 +355,29 @@ func resolveFSPathWithConfig(cfg fsConfig, rel string, allowRoot bool) ([]string
 				return nil, "", "", false, err
 			}
 			return allowedRoots, matchedRoot, target, false, nil
+		}
+	}
+
+	if cfg.TmpRoot != "" {
+		if segs, isTmp, err := parsePosixTmpPath(trimmed); isTmp {
+			if err != nil {
+				return nil, "", "", false, err
+			}
+			realTmp, err := canonicalRootPath(cfg.TmpRoot)
+			if err != nil {
+				return nil, "", "", false, err
+			}
+			if len(segs) == 0 {
+				if !allowRoot {
+					return nil, "", "", false, errors.New("cannot operate directly on /tmp")
+				}
+				return []string{realTmp}, realTmp, realTmp, false, nil
+			}
+			target, err := resolveCandidateInsideRoots([]string{realTmp}, realTmp, segs)
+			if err != nil {
+				return nil, "", "", false, err
+			}
+			return []string{realTmp}, realTmp, target, false, nil
 		}
 	}
 

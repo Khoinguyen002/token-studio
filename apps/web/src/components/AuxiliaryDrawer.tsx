@@ -11,8 +11,9 @@ import {
   Terminal as TerminalIcon,
   X,
 } from "lucide-react";
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { api, getClientToken } from "../lib/api";
+import { lazyWithRetry } from "../lib/lazyWithRetry";
 import { mediaKindFromName } from "../lib/media";
 import { ImagePreviewModal, type ImagePreviewState } from "./chat/ImagePreviewModal";
 import { TabRail } from "./ui/TabRail";
@@ -22,13 +23,13 @@ import type { NotifyFn } from "./ToastViewport";
 import { cn } from "../lib/cn";
 import { Button, TOOLBAR_BTN } from "./ui/Button";
 
-const CodeWorkspace = lazy(() =>
+const CodeWorkspace = lazyWithRetry(() =>
   import("./CodeWorkspace").then((m) => ({ default: m.CodeWorkspace })),
 );
-const TerminalDrawer = lazy(() =>
+const TerminalDrawer = lazyWithRetry(() =>
   import("./TerminalDrawer").then((m) => ({ default: m.TerminalDrawer })),
 );
-const GitGraphView = lazy(() =>
+const GitGraphView = lazyWithRetry(() =>
   import("./GitGraph").then((m) => ({ default: m.GitGraph })),
 );
 

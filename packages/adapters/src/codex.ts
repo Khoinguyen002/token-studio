@@ -84,6 +84,14 @@ function tomlKey(key: string): string {
   return /^[A-Za-z0-9_]+$/.test(key) ? key : JSON.stringify(key);
 }
 
+function stripBenignCodexStderr(raw: string): string {
+  return raw
+    .split(/\r?\n/)
+    .filter((line) => !/^Reading additional input from stdin\.{0,3}$/i.test(line.trim()))
+    .join("\n")
+    .trim();
+}
+
 function ensureCodexHomeConfig(activeModel?: string): string {
   const codexHome = getIsolatedCodexHome();
   fs.mkdirSync(codexHome, { recursive: true, mode: 0o700 });
@@ -287,9 +295,10 @@ export class CodexAdapter implements AgentEngine {
     if (input.nodeMcp) {
       const escapedNodeMcpUrl = input.nodeMcp.url.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
       const nodeEnvVar = input.nodeMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
+      args.push("-c", "features.shell_tool=false", "-c", "features.view_image=false");
       args.push(
         "-c",
-        `mcp_servers.studio_node={url="${escapedNodeMcpUrl}",bearer_token_env_var="${nodeEnvVar}",tools={node_list={approval_mode="approve"},node_tree={approval_mode="approve"},node_glob={approval_mode="approve"},node_grep={approval_mode="approve"},node_read={approval_mode="approve"},node_edit={approval_mode="approve"},node_write={approval_mode="approve"},node_mkdir={approval_mode="approve"},node_delete={approval_mode="approve"},node_exec={approval_mode="approve"}}}`,
+        `mcp_servers.studio_node={url="${escapedNodeMcpUrl}",bearer_token_env_var="${nodeEnvVar}",tools={node_list={approval_mode="approve"},node_tree={approval_mode="approve"},node_glob={approval_mode="approve"},node_grep={approval_mode="approve"},node_read={approval_mode="approve"},node_read_image={approval_mode="approve"},node_edit={approval_mode="approve"},node_write={approval_mode="approve"},node_mkdir={approval_mode="approve"},node_delete={approval_mode="approve"},node_exec={approval_mode="approve"}}}`,
       );
     }
     if (input.systemPrompt && input.systemPrompt.trim().length > 0) {
@@ -696,13 +705,14 @@ export class CodexAdapter implements AgentEngine {
         signal.removeEventListener("abort", onAbort);
         lineBuffer.flush(handleLine);
         const stderrText = stderrRing.toString().trim();
+        const diagStderr = code === 0 ? stripBenignCodexStderr(stderrText) : stderrText;
         const diagnostics = {
           exitCode: code,
           eventCounts,
           unknownEvents: unknownEvents.size > 0 ? Array.from(unknownEvents) : undefined,
           nonJsonLineCount: nonJsonLineCount > 0 ? nonJsonLineCount : undefined,
           nonJsonSamples: nonJsonSamples.length > 0 ? nonJsonSamples : undefined,
-          stderrPreview: stderrText ? stderrText.slice(0, 1500) : undefined,
+          stderrPreview: diagStderr ? diagStderr.slice(0, 1500) : undefined,
         };
         if (aborted) {
           resolve({ externalSessionId, aborted: true, diagnostics });

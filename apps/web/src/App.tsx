@@ -8,7 +8,7 @@ import {
   type TokenPlanModel,
 } from "@studio/protocol";
 import { Laptop, RefreshCw, Server } from "lucide-react";
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Navigate, Route, Routes, useNavigate, useParams } from "react-router-dom";
 import type { DrawerTab } from "./components/AuxiliaryDrawer";
 import { ChatCanvas } from "./components/ChatCanvas";
@@ -27,23 +27,24 @@ import { Button } from "./components/ui/Button";
 import { DRAFT_SESSION_ID, useStudioSessions } from "./hooks/useStudioSessions";
 import { useVisualViewport } from "./hooks/useVisualViewport";
 import { api, initClientToken, type HealthResponse } from "./lib/api";
+import { lazyWithRetry } from "./lib/lazyWithRetry";
 
-const AddProjectModal = lazy(() =>
+const AddProjectModal = lazyWithRetry(() =>
   import("./components/AddProjectModal").then((m) => ({ default: m.AddProjectModal })),
 );
-const AuxiliaryDrawer = lazy(() =>
+const AuxiliaryDrawer = lazyWithRetry(() =>
   import("./components/AuxiliaryDrawer").then((m) => ({ default: m.AuxiliaryDrawer })),
 );
-const LogInspectorModal = lazy(() =>
+const LogInspectorModal = lazyWithRetry(() =>
   import("./components/LogInspectorModal").then((m) => ({ default: m.LogInspectorModal })),
 );
-const NodesModal = lazy(() =>
+const NodesModal = lazyWithRetry(() =>
   import("./components/NodesModal").then((m) => ({ default: m.NodesModal })),
 );
-const SettingsModal = lazy(() =>
+const SettingsModal = lazyWithRetry(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })),
 );
-const TasksDrawer = lazy(() =>
+const TasksDrawer = lazyWithRetry(() =>
   import("./components/TasksDrawer").then((m) => ({ default: m.TasksDrawer })),
 );
 

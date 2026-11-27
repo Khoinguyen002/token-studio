@@ -7,7 +7,7 @@ import {
   Save,
   X,
 } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { cn } from "../lib/cn";
 import { TabRail } from "./ui/TabRail";
 import { Button } from "./ui/Button";
@@ -100,6 +100,10 @@ export function CodeWorkspace({
   const lastRevealedNonceRef = useRef<number>(0);
   const activeTab = tabs.find((t) => t.path === activePath) ?? null;
   const lastExternalHashRef = useRef<string | null>(null);
+  const instanceId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const diffOrigPath = `diff-orig://${instanceId}`;
+  const diffModPath = `diff-mod://${instanceId}`;
+  const isMountedRef = useRef(true);
 
   const applyRevealToEditor = (
     editor: MonacoEditorInstance,
@@ -143,12 +147,28 @@ export function CodeWorkspace({
   };
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       if (clearHighlightTimerRef.current !== null) {
         window.clearTimeout(clearHighlightTimerRef.current);
       }
+      // Dispose diff models after DiffEditor unmounts to avoid "TextModel got disposed before DiffEditorWidget model got reset".
+      queueMicrotask(() => {
+        if (isMountedRef.current) return;
+        const monaco = monacoRef.current;
+        if (!monaco) return;
+        monaco.editor.getModel(monaco.Uri.parse(diffOrigPath))?.dispose();
+        monaco.editor.getModel(monaco.Uri.parse(diffModPath))?.dispose();
+      });
     };
-  }, []);
+  }, [diffOrigPath, diffModPath]);
+
+  useEffect(() => {
+    if (!activeTab?.showDiff) {
+      diffEditorRef.current = null;
+    }
+  }, [activeTab?.showDiff]);
 
   // Sync clean reloads via executeEdits so Monaco preserves Cmd+Z Undo stack
   useEffect(() => {
@@ -338,9 +358,27 @@ export function CodeWorkspace({
               language={activeTab.language}
               original={activeTab.diffOriginal ?? ""}
               modified={activeTab.content}
+              originalModelPath={diffOrigPath}
+              modifiedModelPath={diffModPath}
+              keepCurrentOriginalModel
+              keepCurrentModifiedModel
               onMount={(diffEditor, monaco) => {
                 monacoRef.current = monaco;
                 diffEditorRef.current = diffEditor;
+                const diffModels = diffEditor.getModel();
+                const nextOrig = activeTab.diffOriginal ?? "";
+                if (diffModels?.original) {
+                  if (diffModels.original.getValue() !== nextOrig) {
+                    diffModels.original.setValue(nextOrig);
+                  }
+                  monaco.editor.setModelLanguage(diffModels.original, activeTab.language);
+                }
+                if (diffModels?.modified) {
+                  if (diffModels.modified.getValue() !== activeTab.content) {
+                    diffModels.modified.setValue(activeTab.content);
+                  }
+                  monaco.editor.setModelLanguage(diffModels.modified, activeTab.language);
+                }
                 if (activeTab.revealTarget) {
                   applyRevealToEditor(diffEditor.getModifiedEditor(), activeTab.revealTarget);
                 }

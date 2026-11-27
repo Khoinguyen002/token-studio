@@ -1,5 +1,6 @@
 import { AlertTriangle, RotateCcw } from "lucide-react";
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { isChunkLoadError, tryChunkReloadOnce } from "../lib/lazyWithRetry";
 import { reportClientLog } from "../lib/telemetry";
 import { Button } from "./ui/Button";
 
@@ -23,6 +24,14 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
+    if (isChunkLoadError(error) && tryChunkReloadOnce()) {
+      reportClientLog({
+        level: "info",
+        event: "ui.chunk_reload",
+        summary: error?.message || "Reloading stale FE chunk after deploy",
+      });
+      return;
+    }
     reportClientLog({
       level: "error",
       event: "ui.react_crash",

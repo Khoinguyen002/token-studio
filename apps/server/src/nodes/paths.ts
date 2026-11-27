@@ -55,6 +55,37 @@ export function isLikelyBinaryBuffer(buf: Buffer): boolean {
 
 const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:(?:$|[/\\])/;
 
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function parsePosixTmpPath(
+  trimmed: string,
+): { ok: true; segments: string[] } | { ok: false; error: string } | null {
+  let rest: string;
+  if (trimmed === "/tmp" || trimmed === "/private/tmp") {
+    return { ok: true, segments: [] };
+  }
+  if (trimmed.startsWith("/tmp/")) {
+    rest = trimmed.slice("/tmp/".length);
+  } else if (trimmed.startsWith("/private/tmp/")) {
+    rest = trimmed.slice("/private/tmp/".length);
+  } else {
+    return null;
+  }
+  const rawSegs = rest.split(/[\\/]/);
+  const segments: string[] = [];
+  for (const s of rawSegs) {
+    if (s === "..") {
+      return { ok: false, error: "Path must stay inside /tmp" };
+    }
+    if (s.length > 0 && s !== ".") {
+      segments.push(s);
+    }
+  }
+  return { ok: true, segments };
+}
+
 /**
  * Normalize a validated node path to forward slashes, uppercased Windows drive letter
  * (if present), no duplicate slashes, and no trailing slash (so `d:\Projects\` -> `D:/Projects`,
@@ -63,6 +94,10 @@ const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:(?:$|[/\\])/;
 export function normalizeNodePath(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
+  const tmpParsed = parsePosixTmpPath(trimmed);
+  if (tmpParsed?.ok) {
+    return tmpParsed.segments.length > 0 ? `/tmp/${tmpParsed.segments.join("/")}` : "/tmp";
+  }
   if (WINDOWS_DRIVE_PREFIX_RE.test(trimmed)) {
     const drive = `${trimmed[0]!.toUpperCase()}:`;
     const rest = trimmed
@@ -81,12 +116,26 @@ export function normalizeNodePath(raw: string): string {
 export function nodePathError(
   p: string,
   allowEmpty: boolean,
-  opts?: { allowDrive?: boolean },
+  opts?: { allowDrive?: boolean; allowTmp?: boolean },
 ): string | null {
   if (p.includes("\0")) return "Invalid path";
   const trimmed = p.trim();
   if (!trimmed) return allowEmpty ? null : "Missing path";
-  if (/^[\\/]/.test(trimmed)) return "Absolute paths are not allowed on a node";
+  if (opts?.allowTmp) {
+    const tmpParsed = parsePosixTmpPath(trimmed);
+    if (tmpParsed) {
+      if (!tmpParsed.ok) return tmpParsed.error;
+      if (tmpParsed.segments.length === 0 && !allowEmpty) {
+        return "Direct operation on /tmp root is not allowed";
+      }
+      return null;
+    }
+  }
+  if (/^[\\/]/.test(trimmed)) {
+    return opts?.allowTmp
+      ? 'Absolute paths outside /tmp are not allowed on a node. Use a path relative to the active project/node root (no leading "/"), use /tmp/... for temporary files, or use node_exec.'
+      : "Absolute paths are not allowed on a node";
+  }
 
   if (/^[A-Za-z]:/.test(trimmed)) {
     if (opts?.allowDrive === false) {
@@ -120,17 +169,48 @@ export function resolveNodeScopedPath(
   baseRel: string,
   subRel: string,
   allowEmpty: boolean,
+  opts?: { allowTmp?: boolean },
 ): { ok: true; nodePath: string; displayPath: string } | { ok: false; error: string } {
   const baseTrimmed = baseRel.trim();
   if (baseTrimmed) {
     const baseErr = nodePathError(baseTrimmed, true);
     if (baseErr) return { ok: false, error: baseErr };
   }
-  const subErr = nodePathError(subRel, allowEmpty, { allowDrive: !baseTrimmed });
+  const baseNorm = normalizeNodePath(baseTrimmed);
+  const subTrimmed = subRel.trim();
+  const allowTmp = opts?.allowTmp === true;
+
+  if (allowTmp) {
+    const tmpParsed = parsePosixTmpPath(subTrimmed);
+    if (tmpParsed) {
+      const tmpErr = nodePathError(subTrimmed, allowEmpty, { allowTmp: true });
+      if (tmpErr) return { ok: false, error: tmpErr };
+      const normTmp = normalizeNodePath(subTrimmed);
+      return { ok: true, nodePath: normTmp, displayPath: normTmp };
+    }
+  }
+
+  let effectiveSubRel = subRel;
+  if (
+    allowTmp &&
+    baseNorm &&
+    !WINDOWS_DRIVE_PREFIX_RE.test(baseNorm) &&
+    !subTrimmed.split(/[\\/]/).includes("..")
+  ) {
+    const homeBaseRe = new RegExp(`^/(?:home|Users)/[^/]+/${escapeRegExp(baseNorm)}(?:/(.*))?$`);
+    const matched = homeBaseRe.exec(subTrimmed);
+    if (matched) {
+      effectiveSubRel = matched[1] ?? "";
+    }
+  }
+
+  const subErr = nodePathError(effectiveSubRel, allowEmpty, {
+    allowDrive: !baseTrimmed,
+    allowTmp,
+  });
   if (subErr) return { ok: false, error: subErr };
 
-  const baseNorm = normalizeNodePath(baseTrimmed);
-  const subNorm = normalizeNodePath(subRel);
+  const subNorm = normalizeNodePath(effectiveSubRel);
 
   const nodePath = baseNorm && subNorm ? `${baseNorm}/${subNorm}` : baseNorm || subNorm;
   return { ok: true, nodePath, displayPath: subNorm };

@@ -429,3 +429,105 @@ func TestExecuteFSRequestSlicedReadWriteDiffAndAtomicEdit(t *testing.T) {
 	}
 }
 
+
+func TestExecuteFSRequestPosixTmpScopeAndSecurity(t *testing.T) {
+	root := t.TempDir()
+	tmpDir := t.TempDir()
+	outsideDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(outsideDir, "secret.txt"), []byte("topsecret"), 0644)
+
+	cfg := fsConfig{
+		DefaultRoot: root,
+		TmpRoot:     tmpDir,
+	}
+
+	// Write, read, edit, list, and delete under /tmp/... succeed inside TmpRoot.
+	wr := executeFSRequestWithConfig(cfg, protocol.FSRequest{
+		Op:         "write",
+		Path:       "/tmp/sub/cdp.mjs",
+		ContentB64: base64.StdEncoding.EncodeToString([]byte("console.log('hi')\n")),
+	})
+	if !wr.OK {
+		t.Fatalf("expected /tmp write to succeed: %s", wr.Error)
+	}
+
+	rd := executeFSRequestWithConfig(cfg, protocol.FSRequest{
+		Op:   "read",
+		Path: "/tmp/sub/cdp.mjs",
+	})
+	if !rd.OK {
+		t.Fatalf("expected /tmp read to succeed: %s", rd.Error)
+	}
+	gotBytes, _ := base64.StdEncoding.DecodeString(rd.ContentB64)
+	if string(gotBytes) != "console.log('hi')\n" {
+		t.Fatalf("unexpected /tmp read content: %q", string(gotBytes))
+	}
+
+	ed := executeFSRequestWithConfig(cfg, protocol.FSRequest{
+		Op:   "edit",
+		Path: "/tmp/sub/cdp.mjs",
+		Edits: []protocol.FSEditOp{
+			{OldString: "'hi'", NewString: "'ok'"},
+		},
+	})
+	if !ed.OK {
+		t.Fatalf("expected /tmp edit to succeed: %s", ed.Error)
+	}
+	editedBytes, _ := os.ReadFile(filepath.Join(tmpDir, "sub/cdp.mjs"))
+	if string(editedBytes) != "console.log('ok')\n" {
+		t.Fatalf("unexpected edited /tmp file content: %q", string(editedBytes))
+	}
+
+	ls := executeFSRequestWithConfig(cfg, protocol.FSRequest{
+		Op:   "list",
+		Path: "/tmp/sub",
+	})
+	if !ls.OK || len(ls.Entries) != 1 || ls.Entries[0].Name != "cdp.mjs" {
+		t.Fatalf("expected /tmp/sub list to return cdp.mjs, got %+v", ls)
+	}
+
+	del := executeFSRequestWithConfig(cfg, protocol.FSRequest{
+		Op:   "delete",
+		Path: "/tmp/sub/cdp.mjs",
+	})
+	if !del.OK {
+		t.Fatalf("expected /tmp delete to succeed: %s", del.Error)
+	}
+
+	// Reject direct write/delete on /tmp root.
+	if wRoot := executeFSRequestWithConfig(cfg, protocol.FSRequest{
+		Op:         "write",
+		Path:       "/tmp",
+		ContentB64: base64.StdEncoding.EncodeToString([]byte("bad")),
+	}); wRoot.OK {
+		t.Fatalf("expected direct write on /tmp to fail")
+	}
+	if dRoot := executeFSRequestWithConfig(cfg, protocol.FSRequest{
+		Op:   "delete",
+		Path: "/tmp",
+	}); dRoot.OK {
+		t.Fatalf("expected direct delete on /tmp to fail")
+	}
+
+	// Reject traversal out of /tmp, escaping symlinks, and non-/tmp absolute paths.
+	if trav := executeFSRequestWithConfig(cfg, protocol.FSRequest{
+		Op:   "read",
+		Path: "/tmp/../outside.txt",
+	}); trav.OK {
+		t.Fatalf("expected traversal out of /tmp to fail")
+	}
+	if sErr := os.Symlink(filepath.Join(outsideDir, "secret.txt"), filepath.Join(tmpDir, "leak.txt")); sErr == nil {
+		if sym := executeFSRequestWithConfig(cfg, protocol.FSRequest{
+			Op:   "read",
+			Path: "/tmp/leak.txt",
+		}); sym.OK {
+			t.Fatalf("expected symlink escaping /tmp to fail")
+		}
+	}
+	if etc := executeFSRequestWithConfig(cfg, protocol.FSRequest{
+		Op:   "read",
+		Path: "/etc/passwd",
+	}); etc.OK {
+		t.Fatalf("expected non-/tmp absolute path to fail")
+	}
+}

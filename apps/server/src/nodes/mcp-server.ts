@@ -437,15 +437,19 @@ export class NodeMcpServer {
       isWindows && !ctx.projectPath
         ? ' On Windows nodes without a project scope, "" lists mounted drives (C:, D:, ...) and drive-rooted paths like "D:/Projects" or "A:/Work" are supported across all node_* tools.'
         : "";
+    const posixTmpHint = !isWindows ? ' (or "/tmp/..." for temporary files)' : "";
     const winPathHint =
       isWindows && !ctx.projectPath
         ? ' (or Windows drive path like "D:/Projects/file.ts")'
-        : "";
+        : posixTmpHint;
+    const posixNoSlashRule = isWindows
+      ? ""
+      : ' Paths must be relative to the scope root (no leading "/"), except temporary files under "/tmp/...". Use node_exec to access paths outside scope.';
     const tools: Array<Record<string, unknown>> = [
       {
         name: "node_list",
         description:
-          `List a directory on the remote node. Paths are relative to the active project directory (or node root); "" = current scope root.${winDriveHint}`,
+          `List a directory on the remote node. Paths are relative to the active project directory (or node root); "" = current scope root.${posixNoSlashRule}${winDriveHint}`,
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
@@ -454,7 +458,7 @@ export class NodeMcpServer {
               type: "string",
               description: isWindows && !ctx.projectPath
                 ? 'Relative path or Windows drive path ("" lists drives like C:, D:; e.g. "D:/Projects")'
-                : 'Relative directory path ("" for scope root)',
+                : `Relative directory path${posixTmpHint} ("" for scope root)`,
             },
           },
           required: ["path"],
@@ -524,7 +528,7 @@ export class NodeMcpServer {
       {
         name: "node_read",
         description:
-          `Read a UTF-8 text file (<=4MB) on the remote node; rejects binary files (use node_read_image for images). Supports optional 1-based startLine/endLine slicing and returns 1-based line-numbered content (\`N: text\`) plus sha256 hash for node_edit. Batch independent file reads in parallel.${winDriveHint}`,
+          `Read a UTF-8 text file (<=4MB) on the remote node; rejects binary files (use node_read_image for images). Supports optional 1-based startLine/endLine slicing and returns 1-based line-numbered content (\`N: text\`) plus sha256 hash for node_edit. Batch independent file reads in parallel.${posixNoSlashRule}${winDriveHint}`,
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
@@ -539,7 +543,7 @@ export class NodeMcpServer {
       {
         name: "node_read_image",
         description:
-          `Read an image file (<=4MB; PNG, JPEG, WebP, GIF) from the remote node, persist a session attachment URL, and optionally pass it as visual context. Embed the returned \`markdown\` string (\`![caption](/api/sessions/...)\`) in your reply to display the image inline in chat.${winDriveHint}`,
+          `Read an image file (<=4MB; PNG, JPEG, WebP, GIF) from the remote node, persist a session attachment URL, and optionally pass it as visual context. Embed the returned \`markdown\` string (\`![caption](/api/sessions/...)\`) in your reply to display the image inline in chat.${posixNoSlashRule}${winDriveHint}`,
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
@@ -560,7 +564,7 @@ export class NodeMcpServer {
       {
         name: "node_edit",
         description:
-          `Targeted search-and-replace edit in a text file on the remote node. Match raw file text in oldString (exclude the \`N: \` line-number prefix from node_read). ALWAYS batch multiple changes to the same file into \`edits[]\` (atomic, up to 50 ops in one call) instead of calling node_edit repeatedly on the same file. Pass expectedHash from node_read to avoid overwriting concurrent changes.${winDriveHint}`,
+          `Targeted search-and-replace edit in a text file on the remote node. Match raw file text in oldString (exclude the \`N: \` line-number prefix from node_read). ALWAYS batch multiple changes to the same file into \`edits[]\` (atomic, up to 50 ops in one call) instead of calling node_edit repeatedly on the same file. Pass expectedHash from node_read to avoid overwriting concurrent changes.${posixNoSlashRule}${winDriveHint}`,
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
@@ -606,7 +610,7 @@ export class NodeMcpServer {
       {
         name: "node_write",
         description:
-          `Write/overwrite a full text file on the remote node (creates parent dirs). Prefer node_edit (with edits[]) for existing files; use node_write for new files or full rewrites.${winDriveHint}`,
+          `Write/overwrite a full text file on the remote node (creates parent dirs). Prefer node_edit (with edits[]) for existing files; use node_write for new files or full rewrites.${posixNoSlashRule}${winDriveHint}`,
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
@@ -641,7 +645,7 @@ export class NodeMcpServer {
       {
         name: "node_exec",
         description:
-          `Run a shell command ON REMOTE NODE ${targetLabel} via ${execShellDesc}. Prefer node_read/node_grep/node_glob/node_list/node_tree over shell commands for file inspection.${isWindows ? " UTF-8 output encoding is already enabled automatically — do not prepend [Console]::OutputEncoding boilerplate." : ""} Use for quick shell work (<5s) on the node (use studio_tasks:run_background_command for longer jobs). Output capped at 1MB; server timeout 120s.`,
+          `Run a shell command ON REMOTE NODE ${targetLabel} via ${execShellDesc}. Prefer node_read/node_grep/node_glob/node_list/node_tree over shell commands for file inspection.${isWindows ? " UTF-8 output encoding is already enabled automatically — do not prepend [Console]::OutputEncoding boilerplate." : ""} Never run blocking, GUI, daemon, or >60s commands in node_exec (hard 120s timeout) — use studio_tasks:run_background_command instead. Output capped at 1MB.`,
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
@@ -701,7 +705,7 @@ export class NodeMcpServer {
       case "node_list": {
         const parsed = PathArgs.safeParse(a);
         if (!parsed.success) return mcpToolErr("Invalid args: path required");
-        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, true);
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, true, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const r = await this.runFs(ctx, { op: "list", path: scoped.nodePath }, reqSignal);
         if ("isError" in r) return r;
@@ -720,7 +724,7 @@ export class NodeMcpServer {
       case "node_tree": {
         const parsed = TreeArgs.safeParse(a);
         if (!parsed.success) return mcpToolErr("Invalid args for node_tree");
-        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path ?? "", true);
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path ?? "", true, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const maxEntries = parsed.data.maxEntries ?? 500;
         const r = await this.runFs(
@@ -745,7 +749,7 @@ export class NodeMcpServer {
       case "node_glob": {
         const parsed = GlobArgs.safeParse(a);
         if (!parsed.success) return mcpToolErr("Invalid args: pattern required");
-        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path ?? "", true);
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path ?? "", true, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const maxResults = parsed.data.maxResults ?? 200;
         const r = await this.runFs(
@@ -772,7 +776,7 @@ export class NodeMcpServer {
       case "node_grep": {
         const parsed = GrepArgs.safeParse(a);
         if (!parsed.success) return mcpToolErr("Invalid args: pattern required");
-        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path ?? "", true);
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path ?? "", true, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const maxResults = parsed.data.maxResults ?? 100;
         const r = await this.runFs(
@@ -805,7 +809,7 @@ export class NodeMcpServer {
         if (parsed.data.startLine && parsed.data.endLine && parsed.data.endLine < parsed.data.startLine) {
           return mcpToolErr("Invalid args: endLine must be >= startLine");
         }
-        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const r = await this.runFs(
           ctx,
@@ -896,7 +900,7 @@ export class NodeMcpServer {
       case "node_read_image": {
         const parsed = ReadImageArgs.safeParse(a);
         if (!parsed.success) return mcpToolErr("Invalid args: path required");
-        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const r = await this.runFs(
           ctx,
@@ -983,7 +987,7 @@ export class NodeMcpServer {
         if (!parsed.success) {
           return mcpToolErr("Invalid args: path + (oldString & newString, or edits[]) required");
         }
-        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const ops =
           parsed.data.edits && parsed.data.edits.length > 0
@@ -1104,7 +1108,7 @@ export class NodeMcpServer {
         if (ctx.permissionMode === "plan") return mcpToolErr("plan mode: writes are disabled");
         const parsed = WriteArgs.safeParse(a);
         if (!parsed.success) return mcpToolErr("Invalid args: path + content required");
-        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
 
         const bytes = Buffer.from(parsed.data.content, "utf8");
@@ -1156,7 +1160,7 @@ export class NodeMcpServer {
         if (ctx.permissionMode === "plan") return mcpToolErr("plan mode: writes are disabled");
         const parsed = PathArgs.safeParse(a);
         if (!parsed.success) return mcpToolErr("Invalid args: path required");
-        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const r = await this.runFs(ctx, { op: "mkdir", path: scoped.nodePath }, reqSignal);
         if ("isError" in r) return r;
@@ -1166,7 +1170,7 @@ export class NodeMcpServer {
         if (ctx.permissionMode === "plan") return mcpToolErr("plan mode: deletes are disabled");
         const parsed = PathArgs.safeParse(a);
         if (!parsed.success) return mcpToolErr("Invalid args: path required");
-        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false);
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const r = await this.runFs(ctx, { op: "delete", path: scoped.nodePath }, reqSignal);
         if ("isError" in r) return r;
@@ -1176,7 +1180,7 @@ export class NodeMcpServer {
         if (ctx.permissionMode === "plan") return mcpToolErr("plan mode: exec is disabled");
         const parsed = ExecArgs.safeParse(a);
         if (!parsed.success) return mcpToolErr("Invalid args: command required");
-        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.cwd ?? "", true);
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.cwd ?? "", true, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
         try {
           const r = await this.sf.exec(

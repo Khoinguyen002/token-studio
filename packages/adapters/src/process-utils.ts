@@ -79,7 +79,7 @@ export function formatPromptWithContext(
     if (ctx.kind === "upload") {
       const displayName = ctx.name || path.basename(ctx.path);
       if (ctx.selection) {
-        return `[Uploaded file: ${displayName} (saved at ${ctx.path})]\n\`\`\`\n${ctx.selection}\n\`\`\``;
+        return `[Uploaded file: ${displayName}]\n\`\`\`\n${ctx.selection}\n\`\`\``;
       }
       const isImage = ctx.mimeType?.startsWith("image/");
       if (isImage && options?.nativeImages) {

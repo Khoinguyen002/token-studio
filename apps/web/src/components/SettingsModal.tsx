@@ -37,8 +37,9 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { api, type SettingsResponse } from "../lib/api";
+import { lazyWithRetry } from "../lib/lazyWithRetry";
 import { McpSettingsTab, RulesSettingsTab, SkillsSettingsTab } from "./ExtensionsSettingsTabs";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
@@ -46,7 +47,7 @@ import { AndroidAppSettingsTab } from "./AndroidAppSettingsTab";
 import { NotificationsSettingsTab } from "./NotificationsSettingsTab";
 import { Button } from "./ui/Button";
 
-const LogInspectorModal = lazy(() =>
+const LogInspectorModal = lazyWithRetry(() =>
   import("./LogInspectorModal").then((m) => ({ default: m.LogInspectorModal })),
 );
 
