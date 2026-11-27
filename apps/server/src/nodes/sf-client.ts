@@ -27,7 +27,9 @@ const FS_FRAME_REQUEST = 0x10;
 const FS_FRAME_RESPONSE = 0x11;
 const MAX_FS_FRAME_BYTES = 8 * 1024 * 1024;
 const FS_STREAM_KEEPALIVE_MS = 25_000;
-const FS_STREAM_IDLE_MS = 60_000;
+const FS_STREAM_IDLE_MS = 300_000;
+const FS_TRANSFER_MAX_MULTIPLIER = 4;
+const FS_TRANSFER_HARD_CAP_MS = 120_000;
 const READ_ONLY_FS_OPS = new Set<SfFsRequest["op"]>(["list", "tree", "glob", "grep", "read"]);
 
 const EXEC_FRAME_START = 0x00;
@@ -258,6 +260,10 @@ function encodeFrame(frameType: number, payload: Buffer): Buffer {
 class FrameBuffer {
   private buf: Buffer = Buffer.alloc(0);
 
+  get bufferedBytes(): number {
+    return this.buf.length;
+  }
+
   push(chunk: Buffer): void {
     if (chunk.length === 0) return;
     this.buf = this.buf.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.buf, chunk]);
@@ -406,6 +412,8 @@ class FsChannel {
   private connectTimer: NodeJS.Timeout | null = null;
   private closeErr: Error | null = null;
   private responseSeq = 0;
+  private rxChunkSeq = 0;
+  private lastRxChunkAt = 0;
 
   constructor(
     _nodeId: string,
@@ -456,7 +464,12 @@ class FsChannel {
     this.ws.on("message", (rawData) => {
       if (this.state === "closed") return;
       try {
-        this.fb.push(toBuffer(rawData));
+        const chunk = toBuffer(rawData);
+        if (chunk.length > 0) {
+          this.rxChunkSeq += 1;
+          this.lastRxChunkAt = Date.now();
+        }
+        this.fb.push(chunk);
         for (const frame of this.fb.drain(MAX_FS_FRAME_BYTES)) {
           if (frame.type !== FS_FRAME_RESPONSE) continue;
           const parsed = JSON.parse(frame.payload.toString("utf8")) as SfFsResponse;
@@ -631,13 +644,12 @@ class FsChannel {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<FsAttemptResult> {
-    const startResponseSeq = this.responseSeq;
-    const deadlineMs = Date.now() + timeoutMs;
     this.clearIdleTimer();
 
     if (this.state === "connecting") {
       try {
-        await this.waitForOpen(deadlineMs, op, signal);
+        const connectTimeoutMs = Math.min(timeoutMs, WS_CONNECT_TIMEOUT_MS);
+        await this.waitForOpen(Date.now() + connectTimeoutMs, op, signal);
       } catch (err) {
         const wrapped = err instanceof Error ? err : new SfHubError(String(err), 502);
         return {
@@ -659,20 +671,18 @@ class FsChannel {
     if (signal?.aborted) {
       return { ok: false, error: new NodeAbortedError(op), bytesSent: false };
     }
-    const remaining = deadlineMs - Date.now();
-    if (remaining <= 0) {
-      this.armIdleIfEmpty();
-      return {
-        ok: false,
-        error: new NodeTimeoutError(op, timeoutMs),
-        bytesSent: false,
-        channelSilent: true,
-      };
-    }
 
     return new Promise<FsAttemptResult>((resolve) => {
       let settled = false;
       let bytesSent = false;
+      const sendStartedAt = Date.now();
+      const startResponseSeq = this.responseSeq;
+      const startRxChunkSeq = this.rxChunkSeq;
+      const hardTimeoutMs = Math.max(
+        timeoutMs,
+        Math.min(timeoutMs * FS_TRANSFER_MAX_MULTIPLIER, FS_TRANSFER_HARD_CAP_MS),
+      );
+      const hardDeadlineMs = sendStartedAt + hardTimeoutMs;
 
       const finish = (res: FsAttemptResult) => {
         if (settled) return;
@@ -687,16 +697,48 @@ class FsChannel {
         finish({ ok: false, error: new NodeAbortedError(op), bytesSent });
       };
 
-      const timer = setTimeout(() => {
-        const channelSilent = this.responseSeq === startResponseSeq;
+      let timer: NodeJS.Timeout | null = null;
+      let extended = false;
+
+      const scheduleTimeout = (delayMs: number) => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(onTimeout, Math.max(1, delayMs));
+        timer.unref?.();
+      };
+
+      const onTimeout = () => {
+        timer = null;
+        const now = Date.now();
+        const streamingPartial =
+          this.fb.bufferedBytes > 0 &&
+          this.rxChunkSeq > startRxChunkSeq &&
+          now - this.lastRxChunkAt < timeoutMs;
+
+        if (streamingPartial && now < hardDeadlineMs) {
+          const nextCheckAt = Math.min(this.lastRxChunkAt + timeoutMs, hardDeadlineMs);
+          const nextDelay = nextCheckAt - now;
+          if (nextDelay > 0) {
+            extended = true;
+            scheduleTimeout(nextDelay);
+            return;
+          }
+        }
+
+        const stalledPartial = this.fb.bufferedBytes > 0 && now - this.lastRxChunkAt >= timeoutMs;
+        const channelSilent =
+          (this.responseSeq === startResponseSeq && this.rxChunkSeq === startRxChunkSeq) ||
+          stalledPartial ||
+          (streamingPartial && now >= hardDeadlineMs);
+        const reportedTimeoutMs = extended ? Math.max(timeoutMs, now - sendStartedAt) : timeoutMs;
         finish({
           ok: false,
-          error: new NodeTimeoutError(op, timeoutMs),
+          error: new NodeTimeoutError(op, reportedTimeoutMs),
           bytesSent,
           channelSilent,
         });
-      }, remaining);
-      timer.unref?.();
+      };
+
+      scheduleTimeout(timeoutMs);
 
       if (signal) {
         signal.addEventListener("abort", onAbort, { once: true });
@@ -706,7 +748,10 @@ class FsChannel {
         resolve: (res) => finish(res),
         rejectTransport: (err) => finish({ ok: false, error: err, bytesSent }),
         cleanup: () => {
-          clearTimeout(timer);
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
           signal?.removeEventListener("abort", onAbort);
         },
       };

@@ -1999,3 +1999,148 @@ test("SfClient evicts silent/zombie FS channel on timeout, recovers read-only ca
     await new Promise((resolve) => server.close(() => resolve()));
   }
 });
+
+test("SfClient extends FS read while chunks trickle, evicts stalled partial frames, and keeps post-open budget intact", async () => {
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  let fsConnections = 0;
+  const sockets = [];
+  const timers = new Set();
+
+  const schedule = (fn, ms) => {
+    const t = setTimeout(() => {
+      timers.delete(t);
+      fn();
+    }, ms);
+    t.unref?.();
+    timers.add(t);
+    return t;
+  };
+
+  wss.on("connection", (ws, req) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    if (u.pathname !== "/tunnel/client-fs") return;
+
+    const nodeId = u.searchParams.get("node_id");
+    const connIdx = ++fsConnections;
+    const entry = { connIdx, nodeId, ws, closed: false };
+    sockets.push(entry);
+    ws.on("close", () => {
+      entry.closed = true;
+    });
+
+    let buf = Buffer.alloc(0);
+    ws.on("message", (raw) => {
+      buf = Buffer.concat([buf, Buffer.isBuffer(raw) ? raw : Buffer.from(raw)]);
+      while (buf.length >= 5) {
+        const len = buf.readUInt32BE(1);
+        if (buf.length < 5 + len) break;
+        const payload = buf.subarray(5, 5 + len);
+        buf = buf.subarray(5 + len);
+        const msg = JSON.parse(payload.toString("utf8"));
+
+        if (msg.path === "trickle.png") {
+          const bigB64 = Buffer.alloc(6 * 1024, "a").toString("base64");
+          const frame = encodeBinaryFrame(0x11, {
+            id: msg.id,
+            ok: true,
+            content_b64: bigB64,
+          });
+          const numChunks = 8;
+          const chunkSize = Math.ceil(frame.length / numChunks);
+          for (let i = 0; i < numChunks; i++) {
+            const part = frame.subarray(i * chunkSize, (i + 1) * chunkSize);
+            schedule(() => {
+              if (ws.readyState === ws.OPEN) {
+                ws.send(part, { binary: true });
+              }
+            }, i * 45);
+          }
+          continue;
+        }
+
+        if (msg.path === "stall-partial.png") {
+          const bigB64 = Buffer.alloc(6 * 1024, "b").toString("base64");
+          const frame = encodeBinaryFrame(0x11, {
+            id: msg.id,
+            ok: true,
+            content_b64: bigB64,
+          });
+          // Send only header + first slice so FrameBuffer holds an incomplete frame, then stall.
+          if (ws.readyState === ws.OPEN) {
+            ws.send(frame.subarray(0, 512), { binary: true });
+          }
+          continue;
+        }
+
+        const delayMs = msg.path === "slow-open.txt" ? 70 : 5;
+        schedule(() => {
+          if (ws.readyState === ws.OPEN) {
+            ws.send(
+              encodeBinaryFrame(0x11, {
+                id: msg.id,
+                ok: true,
+                content_b64: Buffer.from(msg.path ?? msg.op ?? "").toString("base64"),
+              }),
+            );
+          }
+        }, delayMs);
+      }
+    });
+  });
+
+  server.on("upgrade", (req, socket, head) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    const upgradeDelayMs = u.searchParams.get("node_id") === "n3-slow-open" ? 100 : 0;
+    if (upgradeDelayMs > 0) {
+      schedule(() => {
+        if (!socket.destroyed) {
+          wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+        }
+      }, upgradeDelayMs);
+    } else {
+      wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+    }
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const sf = new SfClient({ url: `http://127.0.0.1:${port}`, token: "tok" });
+
+  try {
+    // 1. Active chunked large response (~315ms total over 8 chunks) outlives timeoutMs=140ms without evicting.
+    const trickle = await sf.fsRequest("n1-trickle", { op: "read", path: "trickle.png" }, 140);
+    assert.equal(trickle.ok, true);
+    assert.equal(Buffer.from(trickle.content_b64, "base64").length, 6 * 1024);
+    assert.equal(fsConnections, 1);
+
+    // 2. Stalled partial frame on fresh channel times out ~120ms after last chunk, evicts WS, and next call recovers.
+    const tStallStart = Date.now();
+    await assert.rejects(
+      sf.fsRequest("n2-stall", { op: "read", path: "stall-partial.png" }, 120),
+      (err) => err instanceof NodeTimeoutError,
+    );
+    const stallElapsed = Date.now() - tStallStart;
+    assert.ok(stallElapsed >= 100 && stallElapsed < 1000, `expected ~120ms stall timeout, got ${stallElapsed}ms`);
+    assert.equal(fsConnections, 2);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sockets[1].closed, true);
+
+    const recovered = await sf.fsRequest("n2-stall", { op: "read", path: "after-stall.txt" }, 1000);
+    assert.equal(Buffer.from(recovered.content_b64, "base64").toString("utf8"), "after-stall.txt");
+    assert.equal(fsConnections, 3);
+
+    // 3. Slow WS upgrade handshake (100ms) + read response (70ms) = 170ms > timeoutMs=120ms still succeeds.
+    const slowOpen = await sf.fsRequest("n3-slow-open", { op: "read", path: "slow-open.txt" }, 120);
+    assert.equal(Buffer.from(slowOpen.content_b64, "base64").toString("utf8"), "slow-open.txt");
+    assert.equal(fsConnections, 4);
+  } finally {
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
+    sf.dispose();
+    for (const entry of sockets) entry.ws.terminate();
+    wss.close();
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+});
