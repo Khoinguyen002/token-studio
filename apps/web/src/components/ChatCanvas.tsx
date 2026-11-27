@@ -21,7 +21,6 @@ import {
   Activity,
   Check,
   ChevronDown,
-  ChevronRight,
   Clock,
   Download,
   ExternalLink,
@@ -45,7 +44,15 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../hooks/useStudioSessions";
 import { api, buildApiAssetUrl } from "../lib/api";
 import { mediaBaseName, mediaKindFromMime, mediaKindFromName } from "../lib/media";
@@ -142,6 +149,29 @@ interface ChatCanvasProps {
   onOpenTerminal?: () => void;
   onOpenMobileSidebar?: () => void;
   onNotify: NotifyFn;
+}
+
+function MenuCollapse({ open, children }: { open: boolean; children: ReactNode }) {
+  return (
+    <div
+      aria-hidden={!open}
+      className={cn(
+        "grid transition-[grid-template-rows] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+        open ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
+      )}
+    >
+      <div className="min-h-0 overflow-hidden">
+        <div
+          className={cn(
+            "transition-[opacity,visibility] duration-200",
+            open ? "visible opacity-100" : "invisible opacity-0",
+          )}
+        >
+          {children}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 interface SessionAttachmentItem {
@@ -1128,39 +1158,47 @@ export function ChatCanvas({
                       </div>
                     </div>
                     {session.hasCompactedSummary && session.compactedSummary && (
-                      <Button
-                        variant="bare"
-                        size="auto"
-                        fullWidth
-                        align="start"
-                        aria-expanded={showSummaryPreview}
-                        onClick={() => setShowSummaryPreview((v) => !v)}
-                        className="rounded-lg px-2.5 py-1.5 text-left gap-2 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
-                      >
-                        <FileText className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-amber-300" />
-                        <div className="flex-1 min-w-0 whitespace-normal">
-                          <div className="text-xs font-medium leading-tight">
-                            {session.handoverKind === "revert"
-                              ? showSummaryPreview
-                                ? "Ẩn context sau revert"
-                                : "Xem context sau revert"
-                              : showSummaryPreview
-                                ? "Ẩn tóm tắt đã nén"
-                                : "Xem tóm tắt đã nén"}
+                      <div>
+                        <Button
+                          variant="bare"
+                          size="auto"
+                          fullWidth
+                          align="start"
+                          aria-expanded={showSummaryPreview}
+                          onClick={() => setShowSummaryPreview((v) => !v)}
+                          className="rounded-lg px-2.5 py-1.5 text-left gap-2 text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100"
+                        >
+                          <FileText className="w-3.5 h-3.5 mt-0.5 self-start shrink-0 text-amber-300" />
+                          <div className="flex-1 min-w-0 whitespace-normal">
+                            <div className="text-xs font-medium leading-tight">
+                              {session.handoverKind === "revert"
+                                ? showSummaryPreview
+                                  ? "Ẩn context sau revert"
+                                  : "Xem context sau revert"
+                                : showSummaryPreview
+                                  ? "Ẩn tóm tắt đã nén"
+                                  : "Xem tóm tắt đã nén"}
+                            </div>
+                            <div className="text-[10px] text-zinc-500 mt-0.5 leading-snug">
+                              {session.handoverKind === "revert" ? "Revert lúc" : "Bản nén lúc"}{" "}
+                              {session.compactedAt
+                                ? new Date(session.compactedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                                : "—"}
+                            </div>
                           </div>
-                          <div className="text-[10px] text-zinc-500 mt-0.5 leading-snug">
-                            {session.handoverKind === "revert" ? "Revert lúc" : "Bản nén lúc"}{" "}
-                            {session.compactedAt
-                              ? new Date(session.compactedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-                              : "—"}
-                          </div>
-                        </div>
-                      </Button>
-                    )}
-                    {showSummaryPreview && session.compactedSummary && (
-                      <pre className="mx-1 mb-1 max-h-48 overflow-y-auto whitespace-pre-wrap text-[10px] font-mono text-zinc-300 bg-black/30 border border-white/[0.06] rounded-lg p-2 leading-relaxed">
-                        {session.compactedSummary}
-                      </pre>
+                          <ChevronDown
+                            className={cn(
+                              "w-3 h-3 mt-1 self-start text-zinc-500 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                              !showSummaryPreview && "-rotate-90",
+                            )}
+                          />
+                        </Button>
+                        <MenuCollapse open={showSummaryPreview}>
+                          <pre className="mx-1 mb-1 max-h-48 overflow-y-auto whitespace-pre-wrap text-[10px] font-mono text-zinc-300 bg-black/30 border border-white/[0.06] rounded-lg p-2 leading-relaxed">
+                            {session.compactedSummary}
+                          </pre>
+                        </MenuCollapse>
+                      </div>
                     )}
 
                     {!isDraftSession && (() => {
@@ -1203,11 +1241,12 @@ export function ChatCanvas({
                                 onClick={() => toggleMenuSection("tasks")}
                                 className="flex-1 min-w-0 flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
                               >
-                                {menuSections.tasks ? (
-                                  <ChevronDown className="w-3 h-3 text-zinc-500 shrink-0" />
-                                ) : (
-                                  <ChevronRight className="w-3 h-3 text-zinc-500 shrink-0" />
-                                )}
+                                <ChevronDown
+                                  className={cn(
+                                    "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                                    !menuSections.tasks && "-rotate-90",
+                                  )}
+                                />
                                 <Activity
                                   className={cn(
                                     "w-3.5 h-3.5 shrink-0",
@@ -1253,8 +1292,8 @@ export function ChatCanvas({
                                 </button>
                               )}
                             </div>
-                            {menuSections.tasks && (
-                              tasks.length === 0 ? (
+                            <MenuCollapse open={menuSections.tasks}>
+                              {tasks.length === 0 ? (
                                 <div className="px-2.5 pb-1.5 text-[11px] text-zinc-500">
                                   Chưa có task nào
                                 </div>
@@ -1308,8 +1347,8 @@ export function ChatCanvas({
                                     </Button>
                                   ))}
                                 </div>
-                              )
-                            )}
+                              )}
+                            </MenuCollapse>
                           </div>
 
                           {/* Schedules Section */}
@@ -1321,11 +1360,12 @@ export function ChatCanvas({
                                 onClick={() => toggleMenuSection("schedules")}
                                 className="flex-1 min-w-0 flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
                               >
-                                {menuSections.schedules ? (
-                                  <ChevronDown className="w-3 h-3 text-zinc-500 shrink-0" />
-                                ) : (
-                                  <ChevronRight className="w-3 h-3 text-zinc-500 shrink-0" />
-                                )}
+                                <ChevronDown
+                                  className={cn(
+                                    "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                                    !menuSections.schedules && "-rotate-90",
+                                  )}
+                                />
                                 <Clock
                                   className={cn(
                                     "w-3.5 h-3.5 shrink-0",
@@ -1369,8 +1409,8 @@ export function ChatCanvas({
                                 </button>
                               )}
                             </div>
-                            {menuSections.schedules && (
-                              sortedSchedules.length === 0 ? (
+                            <MenuCollapse open={menuSections.schedules}>
+                              {sortedSchedules.length === 0 ? (
                                 <div className="px-2.5 pb-1.5 text-[11px] text-zinc-500">
                                   Chưa có lịch hẹn nào
                                 </div>
@@ -1459,8 +1499,8 @@ export function ChatCanvas({
                                     </div>
                                   ))}
                                 </div>
-                              )
-                            )}
+                              )}
+                            </MenuCollapse>
                           </div>
 
                           {/* Attachments Section */}
@@ -1471,11 +1511,12 @@ export function ChatCanvas({
                               onClick={() => toggleMenuSection("attachments")}
                               className="w-full flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
                             >
-                              {menuSections.attachments ? (
-                                <ChevronDown className="w-3 h-3 text-zinc-500 shrink-0" />
-                              ) : (
-                                <ChevronRight className="w-3 h-3 text-zinc-500 shrink-0" />
-                              )}
+                              <ChevronDown
+                                className={cn(
+                                  "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                                  !menuSections.attachments && "-rotate-90",
+                                )}
+                              />
                               <Paperclip
                                 className={cn(
                                   "w-3.5 h-3.5 shrink-0",
@@ -1500,8 +1541,8 @@ export function ChatCanvas({
                                 </span>
                               )}
                             </button>
-                            {menuSections.attachments && (
-                              attachmentsError ? (
+                            <MenuCollapse open={menuSections.attachments}>
+                              {attachmentsError ? (
                                 <div className="px-2.5 pb-1.5 text-[11px] text-rose-300">
                                   {attachmentsError}
                                 </div>
@@ -1598,8 +1639,8 @@ export function ChatCanvas({
                                     );
                                   })}
                                 </div>
-                              )
-                            )}
+                              )}
+                            </MenuCollapse>
                           </div>
                         </>
                       );

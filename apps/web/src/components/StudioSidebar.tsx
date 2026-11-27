@@ -235,6 +235,7 @@ export function StudioSidebar({
   onWakeNode,
   onToast,
 }: StudioSidebarProps) {
+  const [pinnedOpen, setPinnedOpen] = useState(true);
   const [recentOpen, setRecentOpen] = useState(true);
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [showAllConversations, setShowAllConversations] = useState(false);
@@ -416,8 +417,13 @@ export function StudioSidebar({
     return set;
   }, [sessions, runningMap]);
 
+  const pinnedSessions = useMemo(
+    () => sortLive(sessions.filter((s) => s.pinned)),
+    [sessions, sortLive],
+  );
+
   const recentSessions = useMemo(
-    () => sortLive(sessions).slice(0, 5),
+    () => sortLive(sessions.filter((s) => !s.pinned)).slice(0, 5),
     [sessions, sortLive],
   );
 
@@ -518,7 +524,7 @@ export function StudioSidebar({
 
   const renderSessionRow = (
     s: SessionSummary,
-    options: { sectionKey: string; showOriginBadge?: boolean },
+    options: { sectionKey: string; showOriginBadge?: boolean; hidePinIcon?: boolean },
   ) => {
     const rowKey = `${options.sectionKey}:${s.id}`;
     const isActive = s.id === activeSessionId;
@@ -595,7 +601,10 @@ export function StudioSidebar({
         }`}
       >
         <div className="flex-1 min-w-0">
-          <div className="text-[13px] md:text-[13.5px] leading-snug flex items-center min-w-0">
+          <div className="text-[13px] md:text-[13.5px] leading-snug flex items-center gap-1.5 min-w-0">
+            {s.pinned && !options.hidePinIcon && (
+              <Pin className="w-3 h-3 text-amber-300/80 shrink-0" aria-label="Pinned" />
+            )}
             <span className={`truncate ${rt ? "agy-shimmer-text max-w-full" : ""}`}>
               {s.title}
             </span>
@@ -994,6 +1003,42 @@ export function StudioSidebar({
           </div>
         ) : (
           <>
+        {/* Pinned Chats (Collapsible) */}
+        {pinnedSessions.length > 0 && (
+          <section className="space-y-0.5">
+            <Button
+              align="between"
+              variant="ghost"
+              size="sm"
+              fullWidth
+              onClick={() => setPinnedOpen((v) => !v)}
+              className="font-medium text-zinc-500 hover:text-zinc-300"
+            >
+              <span className="flex items-center gap-1.5">
+                <Pin className="w-3 h-3 text-amber-300/90" />
+                <span>Pinned ({pinnedSessions.length})</span>
+              </span>
+              <ChevronDown
+                className={cn(
+                  "w-3 h-3 transition-transform duration-200",
+                  !pinnedOpen && "-rotate-90",
+                )}
+              />
+            </Button>
+            <Collapse open={pinnedOpen}>
+              <div className="space-y-0.5">
+                {pinnedSessions.map((s) =>
+                  renderSessionRow(s, {
+                    sectionKey: "pinned",
+                    showOriginBadge: true,
+                    hidePinIcon: true,
+                  }),
+                )}
+              </div>
+            </Collapse>
+          </section>
+        )}
+
         {/* Recent Chats (Collapsible) — running chats sort to the top live */}
         {recentSessions.length > 0 && (
           <section className="space-y-0.5">

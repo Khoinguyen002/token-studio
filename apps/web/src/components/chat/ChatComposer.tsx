@@ -460,6 +460,11 @@ export const ChatComposer = memo(function ChatComposer({
                             {item.command}
                           </span>
                           <span className="flex items-center gap-1.5 shrink-0 text-[10px] font-mono">
+                            {item.source === "global" && (
+                              <span className="px-1.5 py-px rounded bg-white/[0.06] border border-white/[0.1] text-zinc-400">
+                                global
+                              </span>
+                            )}
                             {item.source === "project" && (
                               <span className="px-1.5 py-px rounded bg-coastal-900/70 border border-coastal-400/20 text-coastal-300">
                                 project
