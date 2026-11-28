@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { NodeMcpConfig, PermissionMode, RemoteDirEntry } from "@studio/protocol";
-import { ensureAttachmentsDir, getAttachmentsDirIfExists, isInsideRoot } from "../workspace/security.js";
+import { ensureAttachmentsDir, getAttachmentsDirIfExists, inferAttachmentMime, isInsideRoot } from "../workspace/security.js";
 import type { Context } from "hono";
 import { z } from "zod";
 import {
@@ -22,8 +22,11 @@ const FS_TIMEOUT_MS = 30_000;
 const EXEC_TIMEOUT_MS = 120_000;
 const EDIT_FALLBACK_TTL_MS = 5 * 60_000;
 const MAX_PUSH_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_PULL_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const LEGACY_SF_WRITE_LIMIT_BYTES = 4 * 1024 * 1024;
+const LEGACY_SF_READ_LIMIT_BYTES = 4 * 1024 * 1024;
 const PUSH_ATTACHMENT_TIMEOUT_MS = 60_000;
+const PULL_ATTACHMENT_TIMEOUT_MS = 60_000;
 
 interface NodeMcpTurnContext {
   token: string;
@@ -71,6 +74,11 @@ const ReadImageArgs = z.object({
   path: z.string().min(1).max(4096),
   caption: z.string().max(300).optional(),
   includeImage: z.boolean().optional(),
+});
+const PullAttachmentArgs = z.object({
+  path: z.string().min(1).max(4096),
+  name: z.string().trim().min(1).max(160).optional(),
+  label: z.string().trim().min(1).max(200).optional(),
 });
 
 const IMAGE_ATTACHMENT_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
@@ -634,6 +642,21 @@ export class NodeMcpServer {
           required: ["path"],
         },
       },
+      {
+        name: "node_pull_attachment",
+        description:
+          `Pull any file (<=10MB; HTML, PDF, XLSX, ZIP, CSV, JSON, logs, binaries, etc.) from the remote node into this session's Hub attachments and return a downloadable chat URL and markdown link (\`[label](/api/sessions/.../attachments/...)\`). Include the returned \`markdown\` string verbatim in your reply so the user can download the file directly in chat (and find it in the conversation Attachments menu). For images that should display inline or be inspected visually, prefer \`node_read_image\`.${posixNoSlashRule}${winDriveHint}`,
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+        inputSchema: {
+          type: "object",
+          properties: {
+            path: { type: "string", description: `Relative file path${winPathHint}` },
+            name: { type: "string", description: "Optional download filename override" },
+            label: { type: "string", description: "Optional display label for the markdown link" },
+          },
+          required: ["path"],
+        },
+      },
     ];
     if (readOnly) return tools;
     tools.push(
@@ -926,9 +949,11 @@ export class NodeMcpServer {
           const first = r.content?.[0];
           const errText = first && "text" in first ? first.text : "";
           const ext = path.extname(scoped.displayPath).toLowerCase();
-          if (errText.toLowerCase().includes("binary") && IMAGE_ATTACHMENT_EXTS.has(ext)) {
+          if (errText.toLowerCase().includes("binary")) {
             return mcpToolErr(
-              `${errText}. Use node_read_image to inspect or display image files.`,
+              IMAGE_ATTACHMENT_EXTS.has(ext)
+                ? `${errText}. Use node_read_image to inspect or display image files.`
+                : `${errText}. Use node_pull_attachment to share binary files as downloadable chat attachments.`,
             );
           }
           return r;
@@ -957,11 +982,11 @@ export class NodeMcpServer {
         const buf = Buffer.from(r.content_b64 ?? "", "base64");
         if (isLikelyBinaryBuffer(buf)) {
           const ext = path.extname(scoped.displayPath).toLowerCase();
-          const imgHint = IMAGE_ATTACHMENT_EXTS.has(ext)
+          const hint = IMAGE_ATTACHMENT_EXTS.has(ext)
             ? ". Use node_read_image to inspect or display image files."
-            : "";
+            : ". Use node_pull_attachment to share this file as a downloadable chat attachment.";
           return mcpToolErr(
-            `Refusing to read binary file: ${scoped.displayPath} (${buf.length} bytes)${imgHint}`,
+            `Refusing to read binary file: ${scoped.displayPath} (${buf.length} bytes)${hint}`,
           );
         }
         const hash = sha256(buf);
@@ -1081,6 +1106,90 @@ export class NodeMcpServer {
           });
         }
         return { content, isError: false };
+      }
+      case "node_pull_attachment": {
+        const parsed = PullAttachmentArgs.safeParse(a);
+        if (!parsed.success) {
+          return mcpToolErr(
+            `Invalid args: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+          );
+        }
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false, { allowTmp: true });
+        if (!scoped.ok) return mcpToolErr(scoped.error);
+        const r = await this.runFs(
+          ctx,
+          { op: "read", path: scoped.nodePath, allow_binary: true },
+          reqSignal,
+          PULL_ATTACHMENT_TIMEOUT_MS,
+        );
+        if ("isError" in r) {
+          const first = r.content?.[0];
+          const errText = first && "text" in first ? first.text : "";
+          if (errText.toLowerCase().includes("binary")) {
+            return mcpToolErr(
+              `${errText}. Remote sf agent is older than v1.4.5 and does not support binary reads — update sf on that node via Nodes UI or "sf update".`,
+            );
+          }
+          if (
+            /4194304|frame payload too large|FS stream closed/i.test(errText) ||
+            (errText.includes("exceeds") && errText.includes(String(LEGACY_SF_READ_LIMIT_BYTES)))
+          ) {
+            return mcpToolErr(
+              `${errText}. Remote sf agent may be older than v1.5.4 (4 MiB binary read cap) — update sf on that node via Nodes UI or "sf update", or compress/split the file under 4 MB.`,
+            );
+          }
+          if (errText.includes("exceeds") && errText.includes("limit")) {
+            return mcpToolErr(
+              `${errText}. File exceeds the 10 MB attachment transfer limit — compress or split it under 10 MB on the node first.`,
+            );
+          }
+          return r;
+        }
+        const buf = Buffer.from(r.content_b64 ?? "", "base64");
+        if (buf.byteLength > MAX_PULL_ATTACHMENT_BYTES) {
+          return mcpToolErr(
+            `File "${scoped.displayPath}" (${buf.byteLength} bytes) exceeds 10 MB transfer limit.`,
+          );
+        }
+        let dir: string;
+        try {
+          dir = this.attachmentsDirResolver(ctx.sessionId);
+          fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        } catch (err) {
+          return mcpToolErr(err instanceof Error ? err.message : String(err));
+        }
+        const rawName = parsed.data.name
+          ? path.basename(parsed.data.name.replace(/\\/g, "/"))
+          : path.basename(scoped.displayPath.replace(/\\/g, "/"));
+        const safeBase =
+          (rawName || "file")
+            .replace(/[^a-zA-Z0-9._-]/g, "_")
+            .replace(/^\.+/, "")
+            .slice(0, 80) || "file";
+        const storedName = `${crypto.randomBytes(4).toString("hex")}-${safeBase}`;
+        fs.writeFileSync(path.join(dir, storedName), buf, { mode: 0o600 });
+
+        const mimeType = inferAttachmentMime(safeBase);
+        const url = `/api/sessions/${encodeURIComponent(ctx.sessionId)}/attachments/${encodeURIComponent(storedName)}`;
+        const rawLabel = (parsed.data.label ?? rawName ?? safeBase)
+          .replace(/[\r\n\[\]()]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 200);
+        const label = rawLabel || safeBase;
+        const markdown = `[${label}](${url})`;
+        return mcpToolOk({
+          ok: true,
+          path: scoped.displayPath,
+          storedName,
+          name: safeBase,
+          mimeType,
+          size: buf.byteLength,
+          sha256: r.sha256 || sha256(buf),
+          url,
+          markdown,
+          note: "Embed the exact `markdown` link verbatim in your reply so the user can download this file directly in chat (it also appears in the conversation Attachments menu).",
+        });
       }
       case "node_edit": {
         if (ctx.permissionMode === "plan") return mcpToolErr("plan mode: edits are disabled");

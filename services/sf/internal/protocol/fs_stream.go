@@ -10,9 +10,10 @@ const (
 	FSFrameRequest  byte = 0x10 // Client -> Agent: JSON FSRequest
 	FSFrameResponse byte = 0x11 // Agent -> Client: JSON FSResponse
 
-	MaxFSFrameBytes = 16 * 1024 * 1024 // 16 MiB per frame (fits 10 MiB base64 payload + JSON overhead)
-	MaxFSFileBytes  = 4 * 1024 * 1024  // 4 MiB raw file read/edit limit
-	MaxFSWriteBytes = 10 * 1024 * 1024 // 10 MiB raw file write limit (matches chat attachment cap)
+	MaxFSFrameBytes  = 16 * 1024 * 1024 // 16 MiB per frame (fits 10 MiB base64 payload + JSON overhead)
+	MaxFSFileBytes   = 4 * 1024 * 1024  // 4 MiB raw text file read/edit limit
+	MaxFSWriteBytes  = 10 * 1024 * 1024 // 10 MiB raw file write limit (matches chat attachment cap)
+	MaxFSBinaryBytes = 10 * 1024 * 1024 // 10 MiB raw binary read limit (matches chat attachment cap)
 )
 
 type FSEditOp struct {

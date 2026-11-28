@@ -17,10 +17,13 @@ import {
 import { assertSafeNodeId } from "../nodes/paths.js";
 import { PathSecurityError, parseByteRange } from "../workspace/fs.js";
 import {
+  buildAttachmentDisposition,
   ensureAttachmentsDir,
   ensureScratchDir,
   getAttachmentsDirIfExists,
+  inferAttachmentMime,
   resolveAttachmentPath,
+  shouldForceDownloadAttachment,
 } from "../workspace/security.js";
 import { nodeRouteError, type ServerDeps } from "./deps.js";
 
@@ -75,41 +78,6 @@ const TEXT_ATTACHMENT_EXTS = new Set([
   ".graphql",
   ".env",
 ]);
-
-function inferAttachmentMime(fileName: string, fallback?: string): string {
-  const ext = path.extname(fileName).toLowerCase();
-  const byExt: Record<string, string> = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-    ".avif": "image/avif",
-    ".bmp": "image/bmp",
-    ".ico": "image/x-icon",
-    ".svg": "image/svg+xml",
-    ".mp4": "video/mp4",
-    ".m4v": "video/x-m4v",
-    ".webm": "video/webm",
-    ".mov": "video/quicktime",
-    ".ogv": "video/ogg",
-    ".mkv": "video/x-matroska",
-    ".mp3": "audio/mpeg",
-    ".m4a": "audio/mp4",
-    ".wav": "audio/wav",
-    ".ogg": "audio/ogg",
-    ".oga": "audio/ogg",
-    ".flac": "audio/flac",
-    ".aac": "audio/aac",
-    ".pdf": "application/pdf",
-    ".json": "application/json; charset=utf-8",
-    ".txt": "text/plain; charset=utf-8",
-    ".md": "text/markdown; charset=utf-8",
-    ".log": "text/plain; charset=utf-8",
-    ".csv": "text/csv; charset=utf-8",
-  };
-  return byExt[ext] ?? (fallback || "application/octet-stream");
-}
 
 function isLikelyTextAttachment(fileName: string, mimeType: string, buf: Buffer): boolean {
   if (buf.byteLength > MAX_INLINE_TEXT_BYTES) return false;
@@ -648,13 +616,22 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       const filePath = resolveAttachmentPath(sessionId, fileName);
       const mime = inferAttachmentMime(fileName);
       const total = fs.statSync(filePath).size;
+      const forceDownload = shouldForceDownloadAttachment(fileName);
+      const downloadParam = c.req.query("download");
+      const wantsDownload = forceDownload || downloadParam === "1" || downloadParam === "true";
       const headers: Record<string, string> = {
         "Content-Type": mime,
         "X-Content-Type-Options": "nosniff",
         "Accept-Ranges": "bytes",
         "Cache-Control": "private, max-age=3600",
       };
-      if (mime === "image/svg+xml") {
+      if (wantsDownload) {
+        headers["Content-Disposition"] = buildAttachmentDisposition(fileName);
+      }
+      if (forceDownload) {
+        // Active documents (HTML/JS/XML) are forced to download and sandboxed against same-origin XSS.
+        headers["Content-Security-Policy"] = "default-src 'none'; sandbox";
+      } else if (mime === "image/svg+xml") {
         // Isolate scripts inside inline-viewed SVG attachments from the main app origin.
         headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
       }

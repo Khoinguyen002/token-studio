@@ -1627,7 +1627,7 @@ export function ChatCanvas({
                                           </a>
                                         )}
                                         <a
-                                          href={assetUrl}
+                                          href={buildApiAssetUrl(`${item.previewUrl}${item.previewUrl.includes("?") ? "&" : "?"}download=1`)}
                                           download={item.name}
                                           title="Tải xuống"
                                           aria-label={`Download ${item.name}`}

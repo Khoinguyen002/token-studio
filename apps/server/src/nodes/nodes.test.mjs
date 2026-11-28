@@ -35,6 +35,11 @@ import {
   resolveNodeScopedPath,
 } from "../../dist/nodes/paths.js";
 import { SfClient } from "../../dist/nodes/sf-client.js";
+import {
+  buildAttachmentDisposition,
+  inferAttachmentMime,
+  shouldForceDownloadAttachment,
+} from "../../dist/workspace/security.js";
 import { TaskMcpServer } from "../../dist/tasks/mcp-server.js";
 import { ScheduleManager } from "../../dist/tasks/schedule-manager.js";
 import { BackgroundTaskManager } from "../../dist/tasks/task-manager.js";
@@ -690,7 +695,7 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     };
 
     const listedTools = await callMcp(editToken.bearerToken, "tools/list");
-    assert.equal(listedTools.result.tools.length, 12);
+    assert.equal(listedTools.result.tools.length, 13);
 
     // node_list & node_tree
     const listRes = await callTool(editToken.bearerToken, "node_list", { path: "apps" });
@@ -889,7 +894,7 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
       permissionMode: "plan",
     });
     const planTools = await callMcp(planToken.bearerToken, "tools/list");
-    assert.equal(planTools.result.tools.length, 6);
+    assert.equal(planTools.result.tools.length, 7);
     const planWrite = await callTool(planToken.bearerToken, "node_write", {
       path: "apps/blocked.txt",
       content: "nope",
@@ -2365,5 +2370,208 @@ test("SfClient extends FS read while chunks trickle, evicts stalled partial fram
     wss.close();
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("NodeMcpServer node_pull_attachment pulls files <=10MB, works in plan mode, hints legacy sf, and enforces safe download headers", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ts-node-pull-"));
+  const attachmentsRoot = path.join(tmp, "attachments");
+  const htmlBytes = Buffer.from("<!doctype html><html><body><h1>Baseline MDM</h1></body></html>", "utf8");
+  const bin5Mb = Buffer.alloc(5 * 1024 * 1024, 0xcd);
+  bin5Mb[0] = 0x50;
+  bin5Mb[1] = 0x4b; // PK zip header
+  bin5Mb[2] = 0x03;
+  bin5Mb[3] = 0x04;
+  bin5Mb[4] = 0x00;
+  const over10Mb = Buffer.alloc(10 * 1024 * 1024 + 1, 0xef);
+
+  let readMode = "normal";
+  const readCalls = [];
+  const fakeSf = {
+    async fsRequest(_nodeId, req) {
+      readCalls.push({ op: req.op, path: req.path, allowBinary: req.allow_binary });
+      if (req.op !== "read") return { id: "1", ok: false, error: "unsupported" };
+      if (readMode === "legacy-binary") {
+        return { id: "1", ok: false, error: "refusing to read binary file" };
+      }
+      if (readMode === "legacy-4mb") {
+        return { id: "1", ok: false, error: "file exceeds 4194304 bytes limit" };
+      }
+      if (req.path === "reports/Baseline_FRM-MDM_Dashboard.html") {
+        return {
+          id: "1",
+          ok: true,
+          size: htmlBytes.length,
+          sha256: crypto.createHash("sha256").update(htmlBytes).digest("hex"),
+          content_b64: htmlBytes.toString("base64"),
+        };
+      }
+      if (req.path === "reports/big.zip") {
+        return {
+          id: "1",
+          ok: true,
+          size: bin5Mb.length,
+          content_b64: bin5Mb.toString("base64"),
+        };
+      }
+      if (req.path === "reports/huge.zip") {
+        return {
+          id: "1",
+          ok: true,
+          size: over10Mb.length,
+          content_b64: over10Mb.toString("base64"),
+        };
+      }
+      return { id: "1", ok: false, error: "no such file" };
+    },
+  };
+
+  let mcpPort = 0;
+  const nodeMcp = new NodeMcpServer({
+    portProvider: () => mcpPort,
+    sf: fakeSf,
+    attachmentsDirResolver: (sessionId) => {
+      const dir = path.join(attachmentsRoot, sessionId);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      return dir;
+    },
+  });
+  const app = new Hono();
+  app.all("/internal/node-mcp", (c) => nodeMcp.handleRequest(c));
+  const srv = http.createServer(getRequestListener(app.fetch));
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  mcpPort = srv.address().port;
+
+  try {
+    const callMcp = async (bearer, method, params) => {
+      const res = await fetch(`http://127.0.0.1:${mcpPort}/internal/node-mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      assert.equal(res.status, 200);
+      return await res.json();
+    };
+    const callTool = async (bearer, name, args) => {
+      const rpc = await callMcp(bearer, "tools/call", { name, arguments: args });
+      return rpc.result;
+    };
+
+    const tok = nodeMcp.registerTurnToken({
+      sessionId: "sess-pull",
+      turnId: "t1",
+      nodeId: "n-win",
+      nodeName: "WinBox",
+      nodePlatform: "windows/amd64",
+      projectPath: "",
+      permissionMode: "acceptEdits",
+    });
+
+    // 1. Pull HTML file -> stored on Hub and returns markdown link
+    const htmlRes = await callTool(tok.bearerToken, "node_pull_attachment", {
+      path: "reports/Baseline_FRM-MDM_Dashboard.html",
+    });
+    assert.equal(htmlRes.isError, false);
+    assert.equal(readCalls[0].allowBinary, true);
+    const htmlMeta = JSON.parse(htmlRes.content[0].text);
+    assert.equal(htmlMeta.ok, true);
+    assert.equal(htmlMeta.mimeType, "text/html; charset=utf-8");
+    assert.equal(htmlMeta.size, htmlBytes.length);
+    assert.match(
+      htmlMeta.url,
+      /^\/api\/sessions\/sess-pull\/attachments\/[0-9a-f]{8}-Baseline_FRM-MDM_Dashboard\.html$/,
+    );
+    assert.equal(htmlMeta.markdown, `[Baseline_FRM-MDM_Dashboard.html](${htmlMeta.url})`);
+    const diskHtml = path.join(attachmentsRoot, "sess-pull", htmlMeta.storedName);
+    assert.equal(Buffer.compare(fs.readFileSync(diskHtml), htmlBytes), 0);
+
+    // 2. Pull 5 MiB binary with custom name traversal + unsafe label chars -> sanitized
+    const binRes = await callTool(tok.bearerToken, "node_pull_attachment", {
+      path: "reports/big.zip",
+      name: "../evil/out.zip",
+      label: "Archive [5MB]\nReady (zip)",
+    });
+    assert.equal(binRes.isError, false);
+    const binMeta = JSON.parse(binRes.content[0].text);
+    assert.equal(binMeta.name, "out.zip");
+    assert.equal(binMeta.size, bin5Mb.length);
+    assert.equal(binMeta.mimeType, "application/zip");
+    assert.equal(binMeta.markdown, `[Archive 5MB Ready zip](${binMeta.url})`);
+    assert.equal(
+      Buffer.compare(fs.readFileSync(path.join(attachmentsRoot, "sess-pull", binMeta.storedName)), bin5Mb),
+      0,
+    );
+
+    // 3. Works in plan mode (read-only on node)
+    const tokPlan = nodeMcp.registerTurnToken({
+      sessionId: "sess-pull",
+      turnId: "t2",
+      nodeId: "n-win",
+      nodeName: "WinBox",
+      permissionMode: "plan",
+    });
+    const planTools = await callMcp(tokPlan.bearerToken, "tools/list");
+    assert.equal(planTools.result.tools.some((t) => t.name === "node_pull_attachment"), true);
+    const planPull = await callTool(tokPlan.bearerToken, "node_pull_attachment", {
+      path: "reports/Baseline_FRM-MDM_Dashboard.html",
+    });
+    assert.equal(planPull.isError, false);
+
+    // 4. Legacy sf <= v1.5.3 4 MiB cap error hint
+    readMode = "legacy-4mb";
+    const leg4Err = await callTool(tok.bearerToken, "node_pull_attachment", {
+      path: "reports/big.zip",
+    });
+    assert.equal(leg4Err.isError, true);
+    assert.match(leg4Err.content[0].text, /older than v1\.5\.4/);
+
+    // 5. Legacy sf < v1.4.5 binary error hint
+    readMode = "legacy-binary";
+    const legBinErr = await callTool(tok.bearerToken, "node_pull_attachment", {
+      path: "reports/big.zip",
+    });
+    assert.equal(legBinErr.isError, true);
+    assert.match(legBinErr.content[0].text, /older than v1\.4\.5/);
+    readMode = "normal";
+
+    // 6. >10 MB payload rejected
+    const overErr = await callTool(tok.bearerToken, "node_pull_attachment", {
+      path: "reports/huge.zip",
+    });
+    assert.equal(overErr.isError, true);
+    assert.match(overErr.content[0].text, /10 MB/);
+
+    // 7. Path traversal rejected
+    const travErr = await callTool(tok.bearerToken, "node_pull_attachment", {
+      path: "../secret.html",
+    });
+    assert.equal(travErr.isError, true);
+
+    // 8. node_read on non-image binary .zip hints node_pull_attachment
+    const readZipErr = await callTool(tok.bearerToken, "node_read", {
+      path: "reports/big.zip",
+    });
+    assert.equal(readZipErr.isError, true);
+    assert.match(readZipErr.content[0].text, /node_pull_attachment/);
+
+    // 9. Safe download headers & MIME helpers
+    assert.equal(inferAttachmentMime("Dashboard.html"), "text/html; charset=utf-8");
+    assert.equal(inferAttachmentMime("report.xlsx"), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    assert.equal(shouldForceDownloadAttachment("a1b2c3d4-Dashboard.html"), true);
+    assert.equal(shouldForceDownloadAttachment("page.htm"), true);
+    assert.equal(shouldForceDownloadAttachment("feed.xml"), true);
+    assert.equal(shouldForceDownloadAttachment("app.js"), true);
+    assert.equal(shouldForceDownloadAttachment("shot.png"), false);
+    assert.equal(shouldForceDownloadAttachment("doc.pdf"), false);
+    assert.equal(shouldForceDownloadAttachment("notes.txt"), false);
+    assert.equal(
+      buildAttachmentDisposition("a1b2c3d4-Dashboard.html"),
+      `attachment; filename="Dashboard.html"; filename*=UTF-8''Dashboard.html`,
+    );
+  } finally {
+    nodeMcp.disposeAll();
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

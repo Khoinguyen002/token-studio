@@ -327,3 +327,78 @@ export async function browseDirectoriesInHome(requestedPath?: string): Promise<B
     truncated,
   };
 }
+
+const ATTACHMENT_FORCE_DOWNLOAD_EXTS = new Set([
+  ".html",
+  ".htm",
+  ".xhtml",
+  ".mhtml",
+  ".mht",
+  ".xml",
+  ".js",
+  ".mjs",
+  ".cjs",
+]);
+
+export function inferAttachmentMime(fileName: string, fallback?: string): string {
+  const ext = path.extname(fileName).toLowerCase();
+  const byExt: Record<string, string> = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".avif": "image/avif",
+    ".bmp": "image/bmp",
+    ".ico": "image/x-icon",
+    ".svg": "image/svg+xml",
+    ".mp4": "video/mp4",
+    ".m4v": "video/x-m4v",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".ogv": "video/ogg",
+    ".mkv": "video/x-matroska",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+    ".pdf": "application/pdf",
+    ".json": "application/json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".xhtml": "application/xhtml+xml; charset=utf-8",
+    ".xml": "application/xml; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".cjs": "text/javascript; charset=utf-8",
+    ".zip": "application/zip",
+    ".gz": "application/gzip",
+    ".tar": "application/x-tar",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  };
+  return byExt[ext] ?? (fallback || "application/octet-stream");
+}
+
+export function shouldForceDownloadAttachment(fileName: string): boolean {
+  return ATTACHMENT_FORCE_DOWNLOAD_EXTS.has(path.extname(fileName).toLowerCase());
+}
+
+export function buildAttachmentDisposition(storedOrOriginalName: string): string {
+  const stripped = storedOrOriginalName.replace(/^[0-9a-f]{8}-/i, "");
+  const cleanOriginal = stripped.replace(/[\r\n/\\]+/g, "_").trim() || "attachment";
+  const ascii =
+    cleanOriginal
+      .replace(/["\\]/g, "_")
+      .replace(/[^\x20-\x7E]/g, "_") || "attachment";
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(cleanOriginal)}`;
+}

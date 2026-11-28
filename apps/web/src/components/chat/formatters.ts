@@ -136,7 +136,7 @@ export function friendlyToolName(toolName: string): string {
 
 export function getToolCategory(toolName: string): "read" | "edit" | "command" | "search" | "other" {
   const lower = toolBaseName(toolName);
-  if (lower === "read" || lower === "read_file" || lower === "node_read" || lower === "node_read_image") return "read";
+  if (lower === "read" || lower === "read_file" || lower === "node_read" || lower === "node_read_image" || lower === "node_pull_attachment") return "read";
   if (
     lower === "edit" ||
     lower === "multiedit" ||

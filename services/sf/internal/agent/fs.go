@@ -1017,8 +1017,12 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 		if st.IsDir() {
 			return fail("cannot read a directory")
 		}
-		if st.Size() > protocol.MaxFSFileBytes {
-			return fail(fmt.Sprintf("file exceeds %d bytes limit", protocol.MaxFSFileBytes))
+		maxBytes := int64(protocol.MaxFSFileBytes)
+		if req.AllowBinary {
+			maxBytes = int64(protocol.MaxFSBinaryBytes)
+		}
+		if st.Size() > maxBytes {
+			return fail(fmt.Sprintf("file exceeds %d bytes limit", maxBytes))
 		}
 		data, err := os.ReadFile(target)
 		if err != nil {

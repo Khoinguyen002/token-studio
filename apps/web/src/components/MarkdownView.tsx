@@ -1,4 +1,4 @@
-import { Check, Copy, Image as ImageIcon, Play } from "lucide-react";
+import { Check, Copy, Download, Image as ImageIcon, Play } from "lucide-react";
 import { memo, useState, type ReactNode } from "react";
 import { buildApiAssetUrl } from "../lib/api";
 import { mediaKindFromName } from "../lib/media";
@@ -112,6 +112,13 @@ function isInternalAttachmentImageUrl(raw: string): boolean {
   return !raw.includes("..") && INTERNAL_ATTACHMENT_IMG_RE.test(raw);
 }
 
+const INTERNAL_ATTACHMENT_LINK_RE =
+  /^\/api\/sessions\/[A-Za-z0-9_-]+\/attachments\/[A-Za-z0-9._%-]+(?:\?download=1)?$/;
+
+function isInternalAttachmentLinkUrl(raw: string): boolean {
+  return !raw.includes("..") && INTERNAL_ATTACHMENT_LINK_RE.test(raw);
+}
+
 function extractMarkdownImages(content: string): PreviewImageItem[] {
   const out: PreviewImageItem[] = [];
   const seen = new Set<string>();
@@ -144,7 +151,7 @@ function renderInline(
 ): ReactNode[] {
   const tokens: ReactNode[] = [];
   const regex =
-    /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|!\[([^\]]*)\]\(([^\s)]+)\)|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+    /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|!\[([^\]]*)\]\(([^\s)]+)\)|\[([^\]]+)\]\(((?:https?:\/\/|\/api\/sessions\/[A-Za-z0-9_-]+\/attachments\/)[^\s)]+)\))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -290,17 +297,44 @@ function renderInline(
         tokens.push(raw);
       }
     } else if (match[4] && match[5]) {
-      tokens.push(
-        <a
-          key={`a-${tokenIdx}`}
-          href={match[5]}
-          target="_blank"
-          rel="noopener noreferrer"
-          className={`text-amber-200/90 hover:text-amber-100 underline decoration-amber-200/35 underline-offset-2 transition-colors${fadeCls}`}
-        >
-          {match[4]}
-        </a>,
-      );
+      if (isInternalAttachmentLinkUrl(match[5])) {
+        const rawUrl = match[5];
+        const pathOnly = rawUrl.split("?")[0] ?? rawUrl;
+        let storedName = pathOnly.split("/").pop() ?? "file";
+        try {
+          storedName = decodeURIComponent(storedName);
+        } catch {
+          // keep raw basename if percent-encoding is malformed
+        }
+        const downloadName = storedName.replace(/^[0-9a-f]{8}-/, "") || storedName;
+        const resolvedHref = buildApiAssetUrl(
+          rawUrl.includes("?") ? rawUrl : `${rawUrl}?download=1`,
+        );
+        tokens.push(
+          <a
+            key={`att-${tokenIdx}`}
+            href={resolvedHref}
+            download={downloadName}
+            title={`Tải xuống ${downloadName}`}
+            className={`my-0.5 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/[0.1] bg-agy-code/60 px-2 py-0.5 align-baseline font-mono text-[11.5px] text-zinc-200 no-underline transition-colors hover:border-amber-200/45 hover:text-zinc-100${fadeCls}`}
+          >
+            <Download className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+            <span className="truncate">{match[4]}</span>
+          </a>,
+        );
+      } else {
+        tokens.push(
+          <a
+            key={`a-${tokenIdx}`}
+            href={match[5]}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={`text-amber-200/90 hover:text-amber-100 underline decoration-amber-200/35 underline-offset-2 transition-colors${fadeCls}`}
+          >
+            {match[4]}
+          </a>,
+        );
+      }
     }
     lastIndex = regex.lastIndex;
   }

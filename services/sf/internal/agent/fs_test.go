@@ -594,3 +594,85 @@ func TestHandleFSRequestWriteBinaryUpTo10MiB(t *testing.T) {
 		t.Fatalf("expected exceeds error, got %q", over.Error)
 	}
 }
+
+func TestHandleFSRequestReadBinaryUpTo10MiB(t *testing.T) {
+	root := t.TempDir()
+
+	const payloadSize = 5 * 1024 * 1024
+	payload := make([]byte, payloadSize)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	payload[0] = 0x00
+	payload[1] = 0x25
+	payload[2] = 'P'
+	payload[3] = 'D'
+	payload[4] = 'F'
+
+	binPath := filepath.Join(root, "bin", "big.dat")
+	if err := os.MkdirAll(filepath.Dir(binPath), 0755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.WriteFile(binPath, payload, 0600); err != nil {
+		t.Fatalf("write binary file: %v", err)
+	}
+
+	rd := executeFSRequest(root, protocol.FSRequest{
+		ID:          "bin-read-5mb",
+		Op:          "read",
+		Path:        "bin/big.dat",
+		AllowBinary: true,
+	})
+	if !rd.OK {
+		t.Fatalf("expected 5 MiB binary read to succeed: %s", rd.Error)
+	}
+	if rd.Size != payloadSize {
+		t.Fatalf("unexpected size: got %d want %d", rd.Size, payloadSize)
+	}
+	sum := sha256.Sum256(payload)
+	expectedHash := hex.EncodeToString(sum[:])
+	if rd.SHA256 != expectedHash {
+		t.Fatalf("unexpected sha256: got %q want %q", rd.SHA256, expectedHash)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(rd.ContentB64)
+	if err != nil {
+		t.Fatalf("decode content_b64: %v", err)
+	}
+	if !bytes.Equal(decoded, payload) {
+		t.Fatalf("read bytes mismatch")
+	}
+
+	txtPath := filepath.Join(root, "big.txt")
+	if err := os.WriteFile(txtPath, bytes.Repeat([]byte("a"), payloadSize), 0600); err != nil {
+		t.Fatalf("write 5 MiB text file: %v", err)
+	}
+	txtDenied := executeFSRequest(root, protocol.FSRequest{
+		ID:          "txt-read-5mb",
+		Op:          "read",
+		Path:        "big.txt",
+		AllowBinary: false,
+	})
+	if txtDenied.OK {
+		t.Fatalf("expected 5 MiB non-binary read to fail")
+	}
+	if !strings.Contains(txtDenied.Error, "exceeds") {
+		t.Fatalf("expected exceeds error for text read, got %q", txtDenied.Error)
+	}
+
+	tooBigPath := filepath.Join(root, "too-big.bin")
+	if err := os.WriteFile(tooBigPath, make([]byte, protocol.MaxFSBinaryBytes+1), 0600); err != nil {
+		t.Fatalf("write >10 MiB file: %v", err)
+	}
+	over := executeFSRequest(root, protocol.FSRequest{
+		ID:          "bin-read-over",
+		Op:          "read",
+		Path:        "too-big.bin",
+		AllowBinary: true,
+	})
+	if over.OK {
+		t.Fatalf("expected >10 MiB binary read to fail")
+	}
+	if !strings.Contains(over.Error, "exceeds") {
+		t.Fatalf("expected exceeds error for >10 MiB binary read, got %q", over.Error)
+	}
+}
