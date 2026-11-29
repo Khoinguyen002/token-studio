@@ -13,7 +13,6 @@ import {
   Paperclip,
   Play,
   RotateCw,
-  ShieldAlert,
   Square,
   Undo2,
 } from "lucide-react";
@@ -24,6 +23,7 @@ import { mediaKindFromMime, mediaKindFromName } from "../../lib/media";
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
 import { ActivityBatchView, SmoothTextBlock } from "./ActivityBatchView";
+import { AgyPermissionCard } from "./AgyPanels";
 import {
   buildTurnTimelineSegments,
   formatBytes,
@@ -56,6 +56,7 @@ export const TurnItem = memo(function TurnItem({
   onStreamProgress,
   onNotify,
   onRevertTurn,
+  onRespondPermission,
   revertDisabled = false,
   isHistorical = false,
 }: {
@@ -73,6 +74,7 @@ export const TurnItem = memo(function TurnItem({
   onStreamProgress?: () => void;
   onNotify: NotifyFn;
   onRevertTurn?: (turn: StoredTurn) => void;
+  onRespondPermission?: (requestId: string, optionId: string, allow: boolean) => void;
   revertDisabled?: boolean;
   isHistorical?: boolean;
 }) {
@@ -110,7 +112,12 @@ export const TurnItem = memo(function TurnItem({
 
   return (
     <div className={isHistorical ? "space-y-3 agy-turn-virtual" : "space-y-3"}>
-      {isSystemTrigger && wakeupInfo ? (
+      {isSystemTrigger && turn.adapterId === "agy-acp" && !turn.prompt.trim() ? (
+        <div className="flex items-center gap-1.5 text-[11.5px] text-coastal-300/90 py-0.5">
+          <Activity className="w-3.5 h-3.5 shrink-0" />
+          <span className="font-medium">Antigravity · native wakeup</span>
+        </div>
+      ) : isSystemTrigger && wakeupInfo ? (
         <div className="group/prompt space-y-1">
           {(() => {
             const firstItem = wakeupInfo.items[0];
@@ -395,17 +402,15 @@ export const TurnItem = memo(function TurnItem({
           );
         })}
 
-        {/* Permission badges */}
+        {/* Interactive permission cards & resolved permission badges */}
         {turn.permissions.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap gap-2">
             {turn.permissions.map((p) => (
-              <span
+              <AgyPermissionCard
                 key={p.requestId}
-                className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-400/25 text-amber-300"
-              >
-                <ShieldAlert className="w-3 h-3" />
-                {p.toolName}: {p.decision}
-              </span>
+                permission={p}
+                onRespond={onRespondPermission}
+              />
             ))}
           </div>
         )}
@@ -442,7 +447,10 @@ export const TurnItem = memo(function TurnItem({
             </Button>
           )}
 
-          <span className="font-mono text-zinc-500">{turn.model}</span>
+          <span className="font-mono text-zinc-500">
+            {turn.model}
+            {turn.thinkingLevel ? ` · ${turn.thinkingLevel}` : ""}
+          </span>
           {segments.length > 0 && turn.status === "queued" && (
             <span className="agy-shimmer-text font-medium">Queued</span>
           )}

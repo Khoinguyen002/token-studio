@@ -18,6 +18,7 @@ import {
   nodePathError,
   normalizeNodePath,
 } from "../nodes/paths.js";
+import type { AgyAcpRuntimeManager } from "../agy/runtime-manager.js";
 import type { AndroidReleaseService } from "../android/release-service.js";
 import type { ExtMcpProxy } from "../extensions/mcp-proxy.js";
 import type { NotificationService } from "../notifications/service.js";
@@ -35,6 +36,7 @@ export interface ServerDeps {
   config: StudioRuntimeConfig;
   repo: StudioRepository;
   sfClient: SfClient;
+  agyManager: AgyAcpRuntimeManager;
   registry: AdapterRegistry;
   logStore: LogStore;
   loggerBus: LoggerBus;

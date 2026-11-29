@@ -1,0 +1,1507 @@
+import path from "node:path";
+import type {
+  AcpConfigOption,
+  AgyAvailableCommand,
+  AgyNativeArtifact,
+  AgyNativeSubagent,
+  AgyNativeTask,
+  AgyNodeModelOption,
+  AgyNodeStatus,
+  AgyPendingElicitation,
+  AgyRemoteSessionSummary,
+  AgySessionRuntimeState,
+  AttachedContext,
+  PermissionMode,
+  PermissionOption,
+  RunTurnResult,
+  StudioEvent,
+  UsageMetrics,
+} from "@studio/protocol";
+import type { LoggerBus } from "../logging/bus.js";
+import type { SfClient } from "../nodes/sf-client.js";
+import {
+  buildThinClientPromptBlocks,
+  classifyArtifactPath,
+  extractArtifactPathsFromTool,
+  extractBackgroundTaskId,
+  findConfigOption,
+  formatAcpToolOutput,
+  isCommandToolName,
+  isScheduleToolName,
+  isSubagentToolName,
+  isVersionAtLeast,
+  normalizeAvailableCommands,
+  normalizeConfigOptions,
+  normalizePermissionOptions,
+  parseElicitationFields,
+  pickAcpModeValue,
+} from "./helpers.js";
+import {
+  AcpJsonRpcError,
+  createSfAcpSpawner,
+  JsonRpcAcpConnection,
+  type AcpStreamSpawner,
+} from "./transport.js";
+
+const PROBE_CACHE_TTL_MS = 10 * 60_000;
+const SESSION_IDLE_TTL_MS = 20 * 60_000;
+const IDLE_SWEEP_INTERVAL_MS = 60_000;
+const INIT_TIMEOUT_MS = 25_000;
+const AUTONOMOUS_SETTLE_IDLE_MS = 3_500;
+
+interface PendingPermissionEntry {
+  requestId: string;
+  rpcId: number | string;
+  turnId: string;
+  toolName: string;
+  options: PermissionOption[];
+  resolve: (result: { optionId: string; allow: boolean; cancelled?: boolean }) => void;
+}
+
+interface PendingElicitationEntry {
+  requestId: string;
+  rpcId: number | string;
+  turnId: string;
+  elicitation: AgyPendingElicitation;
+  resolve: (result: { action: "accept" | "decline" | "cancel"; content?: Record<string, unknown> }) => void;
+}
+
+interface AgySessionSlot {
+  sessionId: string;
+  nodeId: string;
+  projectPath: string;
+  absCwd: string;
+  binary: string;
+  conn: JsonRpcAcpConnection;
+  externalSessionId?: string;
+  supportsResume: boolean;
+  supportsClose: boolean;
+  supportsListSessions: boolean;
+  configOptions: AcpConfigOption[];
+  availableCommands: AgyAvailableCommand[];
+  tasks: Map<string, AgyNativeTask>;
+  subagents: Map<string, AgyNativeSubagent>;
+  artifacts: Map<string, AgyNativeArtifact>;
+  pendingPermissions: Map<string, PendingPermissionEntry>;
+  pendingElicitations: Map<string, PendingElicitationEntry>;
+  toolMetaByCallId: Map<string, { name: string; input: unknown; startedAt: number }>;
+  activeTurn: {
+    turnId: string;
+    emit: (ev: StudioEvent) => void;
+    aborted: boolean;
+  } | null;
+  autonomousWakeupActive: boolean;
+  autonomousOpenTools: Set<string>;
+  autonomousSettleTimer: NodeJS.Timeout | null;
+  lastActivityAt: number;
+}
+
+export interface AgyRuntimeManagerCallbacks {
+  onRuntimeUpdated?: (sessionId: string, state: AgySessionRuntimeState) => void;
+  onSessionTitleUpdated?: (sessionId: string, title: string) => void;
+  onAutonomousEvent?: (sessionId: string, event: StudioEvent) => void;
+  onAutonomousSettled?: (sessionId: string) => void;
+}
+
+export interface AgyRuntimeManagerOptions {
+  sfClient?: SfClient;
+  loggerBus?: LoggerBus;
+  getNodeBinary?: (nodeId: string) => string | undefined;
+  /** Optional overrides for testing without a live sf hub. */
+  spawner?: AcpStreamSpawner;
+  resolveNodeAbsCwd?: (nodeId: string, projectPath: string) => Promise<string>;
+  execVersionCheck?: (nodeId: string, binary: string) => Promise<{ installed: boolean; version?: string; binaryPath?: string; error?: string }>;
+  isNodeOnline?: (nodeId: string) => Promise<{ online: boolean; platform?: string | null }>;
+  callbacks?: AgyRuntimeManagerCallbacks;
+}
+
+export interface AgyRunTurnParams {
+  sessionId: string;
+  turnId: string;
+  nodeId: string;
+  projectPath: string;
+  prompt: string;
+  model: string;
+  thinkingLevel?: string;
+  permissionMode: PermissionMode;
+  externalSessionId?: string;
+  attachedContext?: AttachedContext[];
+  onExternalSessionId?: (externalSessionId: string) => void;
+  emit: (event: StudioEvent) => void;
+  signal: AbortSignal;
+}
+
+function isAuthRequiredError(err: unknown): boolean {
+  if (err instanceof AcpJsonRpcError && err.code === -32000) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /authentication required|not authenticated|sign in|login required|-32000/i.test(msg);
+}
+
+export class AgyAcpRuntimeManager {
+  private readonly sfClient?: SfClient;
+  private readonly loggerBus?: LoggerBus;
+  private readonly getNodeBinary?: (nodeId: string) => string | undefined;
+  private readonly spawner?: AcpStreamSpawner;
+  private readonly customResolveAbsCwd?: AgyRuntimeManagerOptions["resolveNodeAbsCwd"];
+  private readonly customExecVersionCheck?: AgyRuntimeManagerOptions["execVersionCheck"];
+  private readonly customIsNodeOnline?: AgyRuntimeManagerOptions["isNodeOnline"];
+  private callbacks: AgyRuntimeManagerCallbacks;
+
+  private readonly slots = new Map<string, AgySessionSlot>();
+  private readonly absCwdCache = new Map<string, string>();
+  private readonly probeCache = new Map<string, { expiresAt: number; status: AgyNodeStatus }>();
+  private readonly probeInFlight = new Map<string, Promise<AgyNodeStatus>>();
+  private readonly idleSweepTimer: NodeJS.Timeout;
+
+  constructor(opts: AgyRuntimeManagerOptions = {}) {
+    this.sfClient = opts.sfClient;
+    this.loggerBus = opts.loggerBus;
+    this.getNodeBinary = opts.getNodeBinary;
+    this.spawner = opts.spawner ?? (opts.sfClient ? createSfAcpSpawner(opts.sfClient) : undefined);
+    this.customResolveAbsCwd = opts.resolveNodeAbsCwd;
+    this.customExecVersionCheck = opts.execVersionCheck;
+    this.customIsNodeOnline = opts.isNodeOnline;
+    this.callbacks = opts.callbacks ?? {};
+
+    this.idleSweepTimer = setInterval(() => {
+      this.sweepIdleSlots();
+    }, IDLE_SWEEP_INTERVAL_MS);
+    this.idleSweepTimer.unref?.();
+  }
+
+  setCallbacks(callbacks: AgyRuntimeManagerCallbacks): void {
+    this.callbacks = callbacks;
+  }
+
+  getRuntimeState(sessionId: string): AgySessionRuntimeState | null {
+    const slot = this.slots.get(sessionId);
+    if (!slot) return null;
+    return this.buildRuntimeSnapshot(slot);
+  }
+
+  hasActiveBackgroundWork(sessionId: string): boolean {
+    const slot = this.slots.get(sessionId);
+    if (!slot) return false;
+    return this.slotHasActiveWork(slot);
+  }
+
+  private slotHasActiveWork(slot: AgySessionSlot): boolean {
+    if (slot.activeTurn !== null) return true;
+    if (slot.autonomousWakeupActive) return true;
+    if (slot.pendingPermissions.size > 0 || slot.pendingElicitations.size > 0) return true;
+    for (const t of slot.tasks.values()) {
+      if (t.status === "running") return true;
+    }
+    for (const s of slot.subagents.values()) {
+      if (s.status === "running") return true;
+    }
+    return false;
+  }
+
+  private buildRuntimeSnapshot(slot: AgySessionSlot): AgySessionRuntimeState {
+    const modelOpt = findConfigOption(slot.configOptions, "model", ["model"]);
+    const thoughtOpt = findConfigOption(slot.configOptions, "thought_level", [
+      "thought_level",
+      "thinking_level",
+      "reasoning",
+      "effort",
+    ]);
+    const modeOpt = findConfigOption(slot.configOptions, "mode", ["mode", "permission_mode"]);
+
+    return {
+      sessionId: slot.sessionId,
+      nodeId: slot.nodeId,
+      connected: !slot.conn.isClosed,
+      externalSessionId: slot.externalSessionId,
+      activeModel: typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue : undefined,
+      activeThinkingLevel:
+        typeof thoughtOpt?.currentValue === "string" ? thoughtOpt.currentValue : undefined,
+      activeMode: typeof modeOpt?.currentValue === "string" ? modeOpt.currentValue : undefined,
+      configOptions: slot.configOptions,
+      availableCommands: slot.availableCommands,
+      tasks: [...slot.tasks.values()].sort((a, b) => b.startedAt - a.startedAt),
+      subagents: [...slot.subagents.values()].sort((a, b) => b.startedAt - a.startedAt),
+      artifacts: [...slot.artifacts.values()].sort((a, b) => b.updatedAt - a.updatedAt),
+      pendingElicitations: [...slot.pendingElicitations.values()].map((e) => e.elicitation),
+      autonomousWakeupActive: slot.autonomousWakeupActive,
+      updatedAt: Date.now(),
+    };
+  }
+
+  private emitRuntimeState(slot: AgySessionSlot): void {
+    this.callbacks.onRuntimeUpdated?.(slot.sessionId, this.buildRuntimeSnapshot(slot));
+  }
+
+  private resolveBinaryForNode(nodeId: string): string {
+    return this.getNodeBinary?.(nodeId)?.trim() || "agy";
+  }
+
+  private async checkNodeOnline(nodeId: string): Promise<{ online: boolean; platform?: string | null }> {
+    if (this.customIsNodeOnline) {
+      return this.customIsNodeOnline(nodeId);
+    }
+    if (!this.sfClient?.isConfigured()) {
+      return { online: false };
+    }
+    const node = await this.sfClient.getNode(nodeId).catch(() => null);
+    if (!node) return { online: false };
+    return { online: Boolean(node.online), platform: node.platform ?? node.os ?? null };
+  }
+
+  async resolveNodeAbsCwd(
+    nodeId: string,
+    projectPath: string,
+    platform?: string | null,
+  ): Promise<string> {
+    if (this.customResolveAbsCwd) {
+      return this.customResolveAbsCwd(nodeId, projectPath);
+    }
+    const cacheKey = `${nodeId}::${projectPath}`;
+    const cached = this.absCwdCache.get(cacheKey);
+    if (cached) return cached;
+
+    if (!this.sfClient?.isConfigured()) {
+      throw new Error("sfClient is not configured.");
+    }
+    const isWindows = /^win/i.test(platform?.trim() || "");
+    const cmd = isWindows ? "(Get-Location).Path" : "pwd";
+    const res = await this.sfClient.exec(nodeId, cmd, projectPath, 12_000);
+    const resolved = res.output.replace(/\r/g, "").trim().split("\n").pop()?.trim() ?? "";
+    if (res.exitCode !== 0 || !resolved) {
+      throw new Error(
+        `Failed to resolve absolute working directory on node ${nodeId}: ${res.output.trim() || `exit ${res.exitCode}`}`,
+      );
+    }
+    this.absCwdCache.set(cacheKey, resolved);
+    return resolved;
+  }
+
+  private async checkAgyVersionOnNode(
+    nodeId: string,
+    binary: string,
+    platform?: string | null,
+  ): Promise<{ installed: boolean; version?: string; binaryPath?: string; error?: string }> {
+    if (this.customExecVersionCheck) {
+      return this.customExecVersionCheck(nodeId, binary);
+    }
+    if (!this.sfClient?.isConfigured()) {
+      return { installed: false, error: "ssh-fleet is not configured." };
+    }
+    try {
+      const isWindows = /^win/i.test(platform?.trim() || "");
+      const escaped = isWindows
+        ? `'${binary.replace(/'/g, "''")}'`
+        : `'${binary.replace(/'/g, `'\\''`)}'`;
+      const cmd = isWindows
+        ? `$c = Get-Command ${escaped} -ErrorAction Stop; Write-Output ("BIN=" + $c.Source); & $c.Source --version`
+        : `BIN=$(command -v ${escaped}) && echo "BIN=$BIN" && "$BIN" --version`;
+      const res = await this.sfClient.exec(nodeId, cmd, "", 12_000);
+      const lines = res.output
+        .replace(/\r/g, "")
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const binLine = lines.find((l) => l.startsWith("BIN="));
+      const binaryPath = binLine ? binLine.slice(4).trim() : undefined;
+      const versionLines = lines.filter((l) => !l.startsWith("BIN="));
+      const version = versionLines[0] || undefined;
+      if (res.exitCode !== 0 && !version) {
+        return {
+          installed: false,
+          error: res.output.replace(/\r/g, "").trim() || `\`${binary}\` not found in PATH on this node.`,
+        };
+      }
+      return { installed: true, version, binaryPath };
+    } catch (err) {
+      return {
+        installed: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  private async spawnAcpConnection(
+    nodeId: string,
+    projectPath: string,
+    binary: string,
+  ): Promise<JsonRpcAcpConnection> {
+    if (!this.spawner) {
+      throw new Error("ACP node spawner is not available.");
+    }
+    let connRef: JsonRpcAcpConnection | null = null;
+    const stream = await this.spawner(
+      {
+        nodeId,
+        command: binary,
+        args: ["acp"],
+        dir: projectPath,
+      },
+      {
+        onStdout: (chunk) => connRef?.feedStdout(chunk),
+        onStderr: (chunk) => connRef?.feedStderr(chunk),
+        onExit: (code, error) => connRef?.notifyExit(code, error),
+        onError: (err) => connRef?.notifyExit(-1, err.message),
+      },
+    );
+    connRef = new JsonRpcAcpConnection({ stream });
+    return connRef;
+  }
+
+  /**
+   * Probe a remote node for Antigravity CLI (`agy acp`), version, native sign-in status,
+   * available Gemini models, thinking levels, and session modes.
+   */
+  async probeNode(nodeId: string, force = false): Promise<AgyNodeStatus> {
+    const now = Date.now();
+    const cached = this.probeCache.get(nodeId);
+    if (!force && cached && now < cached.expiresAt) {
+      return cached.status;
+    }
+    const existingInFlight = this.probeInFlight.get(nodeId);
+    if (existingInFlight) return existingInFlight;
+
+    const promise = this.runProbeNode(nodeId).finally(() => {
+      this.probeInFlight.delete(nodeId);
+    });
+    this.probeInFlight.set(nodeId, promise);
+    return promise;
+  }
+
+  private async runProbeNode(nodeId: string): Promise<AgyNodeStatus> {
+    const fetchedAt = Date.now();
+    const { online, platform } = await this.checkNodeOnline(nodeId);
+    if (!online) {
+      return {
+        nodeId,
+        online: false,
+        installed: false,
+        versionSupported: true,
+        authenticated: false,
+        models: [],
+        thinkingLevels: [],
+        modes: [],
+        supportsListSessions: false,
+        fetchedAt,
+        error: "Node is offline.",
+      };
+    }
+
+    const binary = this.resolveBinaryForNode(nodeId);
+    const verInfo = await this.checkAgyVersionOnNode(nodeId, binary, platform);
+    if (!verInfo.installed) {
+      const status: AgyNodeStatus = {
+        nodeId,
+        online: true,
+        installed: false,
+        versionSupported: true,
+        authenticated: false,
+        authHint: "Install Antigravity CLI (>= 1.5.10) on this machine and sign in with `agy`.",
+        models: [],
+        thinkingLevels: [],
+        modes: [],
+        supportsListSessions: false,
+        fetchedAt,
+        error: verInfo.error,
+      };
+      this.probeCache.set(nodeId, { expiresAt: fetchedAt + 60_000, status });
+      return status;
+    }
+
+    const versionSupported = isVersionAtLeast(verInfo.version);
+    const versionWarning = versionSupported
+      ? undefined
+      : `Detected ${verInfo.version ?? "older agy"}. Upgrade to >= 1.5.10 for reliable background task & subagent wakeup streaming.`;
+
+    let conn: JsonRpcAcpConnection | null = null;
+    try {
+      const absCwd = await this.resolveNodeAbsCwd(nodeId, "", platform);
+      conn = await this.spawnAcpConnection(nodeId, "", binary);
+
+      const initRes = await conn.sendRequest(
+        "initialize",
+        {
+          protocolVersion: 1,
+          clientCapabilities: {},
+          clientInfo: { name: "token-studio", version: "0.1.0" },
+        },
+        INIT_TIMEOUT_MS,
+      );
+
+      const agentCaps = (initRes.agentCapabilities ?? {}) as Record<string, unknown>;
+      const sessionCaps = (agentCaps.sessionCapabilities ?? {}) as Record<string, unknown>;
+      const supportsListSessions = Boolean(sessionCaps.list);
+      const supportsClose = Boolean(sessionCaps.close);
+
+      const sessionRes = await conn.sendRequest(
+        "session/new",
+        {
+          cwd: absCwd,
+          mcpServers: [],
+        },
+        INIT_TIMEOUT_MS,
+      );
+
+      const probeSessionId =
+        typeof sessionRes.sessionId === "string" ? sessionRes.sessionId : undefined;
+      const configOptions = normalizeConfigOptions(sessionRes.configOptions);
+
+      if (probeSessionId && supportsClose) {
+        await conn
+          .sendRequest("session/close", { sessionId: probeSessionId }, 5_000)
+          .catch(() => {});
+      }
+
+      const modelOpt = findConfigOption(configOptions, "model", ["model"]);
+      const thoughtOpt = findConfigOption(configOptions, "thought_level", [
+        "thought_level",
+        "thinking_level",
+        "reasoning",
+        "effort",
+      ]);
+      const modeOpt = findConfigOption(configOptions, "mode", ["mode", "permission_mode"]);
+
+      const models: AgyNodeModelOption[] = (modelOpt?.options ?? []).map((o) => ({
+        id: o.value,
+        label: o.name,
+        description: o.description,
+      }));
+      const defaultModel =
+        typeof modelOpt?.currentValue === "string" && modelOpt.currentValue
+          ? modelOpt.currentValue
+          : models[0]?.id;
+      const thinkingLevels = thoughtOpt?.options ?? [];
+      const defaultThinkingLevel =
+        typeof thoughtOpt?.currentValue === "string" && thoughtOpt.currentValue
+          ? thoughtOpt.currentValue
+          : thinkingLevels[0]?.value;
+      const modes = modeOpt?.options ?? [];
+
+      const status: AgyNodeStatus = {
+        nodeId,
+        online: true,
+        installed: true,
+        binaryPath: verInfo.binaryPath,
+        version: verInfo.version,
+        versionSupported,
+        versionWarning,
+        authenticated: true,
+        models,
+        defaultModel,
+        thinkingLevels,
+        defaultThinkingLevel,
+        modes,
+        supportsListSessions,
+        fetchedAt,
+      };
+      this.probeCache.set(nodeId, { expiresAt: fetchedAt + PROBE_CACHE_TTL_MS, status });
+      return status;
+    } catch (err) {
+      const authMissing = isAuthRequiredError(err);
+      const msg = err instanceof Error ? err.message : String(err);
+      const status: AgyNodeStatus = {
+        nodeId,
+        online: true,
+        installed: true,
+        binaryPath: verInfo.binaryPath,
+        version: verInfo.version,
+        versionSupported,
+        versionWarning,
+        authenticated: !authMissing,
+        authHint: authMissing
+          ? "Not signed in on this node. Run `agy` or `agy acp --login` directly on this machine, then refresh."
+          : undefined,
+        models: [],
+        thinkingLevels: [],
+        modes: [],
+        supportsListSessions: false,
+        fetchedAt,
+        error: authMissing ? "Authentication required on node." : msg,
+      };
+      this.probeCache.set(nodeId, { expiresAt: fetchedAt + 30_000, status });
+      return status;
+    } finally {
+      conn?.close();
+    }
+  }
+
+  /**
+   * Read-only discovery of existing native `agy` conversations on a node via ACP `session/list`.
+   */
+  async listRemoteSessions(
+    nodeId: string,
+    projectPath = "",
+  ): Promise<AgyRemoteSessionSummary[]> {
+    const { online, platform } = await this.checkNodeOnline(nodeId);
+    if (!online) return [];
+    const binary = this.resolveBinaryForNode(nodeId);
+    let conn: JsonRpcAcpConnection | null = null;
+    try {
+      const absCwd = await this.resolveNodeAbsCwd(nodeId, projectPath, platform);
+      conn = await this.spawnAcpConnection(nodeId, projectPath, binary);
+      const initRes = await conn.sendRequest(
+        "initialize",
+        {
+          protocolVersion: 1,
+          clientCapabilities: {},
+          clientInfo: { name: "token-studio", version: "0.1.0" },
+        },
+        INIT_TIMEOUT_MS,
+      );
+      const agentCaps = (initRes.agentCapabilities ?? {}) as Record<string, unknown>;
+      const sessionCaps = (agentCaps.sessionCapabilities ?? {}) as Record<string, unknown>;
+      if (!sessionCaps.list) return [];
+
+      const res = await conn.sendRequest("session/list", { cwd: absCwd }, 15_000);
+      const rawList = Array.isArray(res.sessions) ? res.sessions : [];
+      const out: AgyRemoteSessionSummary[] = [];
+      for (const item of rawList) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const sid = typeof rec.sessionId === "string" ? rec.sessionId : "";
+        if (!sid) continue;
+        const updatedAtRaw = rec.updatedAt;
+        const updatedAt =
+          typeof updatedAtRaw === "number"
+            ? updatedAtRaw
+            : typeof updatedAtRaw === "string"
+              ? Date.parse(updatedAtRaw) || undefined
+              : undefined;
+        out.push({
+          externalSessionId: sid,
+          cwd: typeof rec.cwd === "string" ? rec.cwd : undefined,
+          title: typeof rec.title === "string" ? rec.title : undefined,
+          updatedAt,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    } finally {
+      conn?.close();
+    }
+  }
+
+  private async ensureSessionSlot(params: {
+    sessionId: string;
+    nodeId: string;
+    projectPath: string;
+    externalSessionId?: string;
+    onExternalSessionId?: (id: string) => void;
+  }): Promise<AgySessionSlot> {
+    const existing = this.slots.get(params.sessionId);
+    if (
+      existing &&
+      !existing.conn.isClosed &&
+      existing.nodeId === params.nodeId &&
+      existing.projectPath === params.projectPath
+    ) {
+      existing.lastActivityAt = Date.now();
+      return existing;
+    }
+
+    if (existing) {
+      await this.closeSession(params.sessionId);
+    }
+
+    const { online, platform } = await this.checkNodeOnline(params.nodeId);
+    if (!online) {
+      throw new Error(`Node ${params.nodeId} is offline. Connect the node first.`);
+    }
+
+    const binary = this.resolveBinaryForNode(params.nodeId);
+    const absCwd = await this.resolveNodeAbsCwd(params.nodeId, params.projectPath, platform);
+    const conn = await this.spawnAcpConnection(params.nodeId, params.projectPath, binary);
+
+    const slot: AgySessionSlot = {
+      sessionId: params.sessionId,
+      nodeId: params.nodeId,
+      projectPath: params.projectPath,
+      absCwd,
+      binary,
+      conn,
+      externalSessionId: params.externalSessionId,
+      supportsResume: false,
+      supportsClose: false,
+      supportsListSessions: false,
+      configOptions: [],
+      availableCommands: [],
+      tasks: new Map(),
+      subagents: new Map(),
+      artifacts: new Map(),
+      pendingPermissions: new Map(),
+      pendingElicitations: new Map(),
+      toolMetaByCallId: new Map(),
+      activeTurn: null,
+      autonomousWakeupActive: false,
+      autonomousOpenTools: new Set(),
+      autonomousSettleTimer: null,
+      lastActivityAt: Date.now(),
+    };
+
+    conn.setHandlers({
+      onServerRequest: (id, method, reqParams) => this.handleServerRequest(slot, id, method, reqParams),
+      onNotification: (method, notifParams) => this.handleNotification(slot, method, notifParams),
+      onClose: (info) => this.handleSlotClosed(slot, info),
+    });
+
+    try {
+      const initRes = await conn.sendRequest(
+        "initialize",
+        {
+          protocolVersion: 1,
+          clientCapabilities: {},
+          clientInfo: { name: "token-studio", version: "0.1.0" },
+        },
+        INIT_TIMEOUT_MS,
+      );
+
+      const agentCaps = (initRes.agentCapabilities ?? {}) as Record<string, unknown>;
+      const sessionCaps = (agentCaps.sessionCapabilities ?? {}) as Record<string, unknown>;
+      slot.supportsResume = Boolean(sessionCaps.resume);
+      slot.supportsClose = Boolean(sessionCaps.close);
+      slot.supportsListSessions = Boolean(sessionCaps.list);
+
+      // Strict Thin Client: NEVER pass mcpServers, NEVER pass systemPrompt, NEVER replay history.
+      if (params.externalSessionId && slot.supportsResume) {
+        try {
+          const resumeRes = await conn.sendRequest(
+            "session/resume",
+            {
+              sessionId: params.externalSessionId,
+              cwd: absCwd,
+              mcpServers: [],
+            },
+            INIT_TIMEOUT_MS,
+          );
+          slot.externalSessionId = params.externalSessionId;
+          if (resumeRes.configOptions) {
+            slot.configOptions = normalizeConfigOptions(resumeRes.configOptions);
+          }
+        } catch (resumeErr) {
+          if (isAuthRequiredError(resumeErr)) throw resumeErr;
+          throw new Error(
+            `Could not resume native Antigravity session (${params.externalSessionId}) on this node. Start a new session instead. (${resumeErr instanceof Error ? resumeErr.message : String(resumeErr)})`,
+          );
+        }
+      } else if (params.externalSessionId && !slot.supportsResume) {
+        throw new Error(
+          "This version of `agy acp` does not advertise `session/resume`. Start a new session instead.",
+        );
+      } else {
+        const newRes = await conn.sendRequest(
+          "session/new",
+          {
+            cwd: absCwd,
+            mcpServers: [],
+          },
+          INIT_TIMEOUT_MS,
+        );
+        const sid = typeof newRes.sessionId === "string" ? newRes.sessionId : "";
+        if (!sid) {
+          throw new Error("`agy acp` did not return a sessionId from session/new.");
+        }
+        slot.externalSessionId = sid;
+        if (newRes.configOptions) {
+          slot.configOptions = normalizeConfigOptions(newRes.configOptions);
+        }
+        params.onExternalSessionId?.(sid);
+      }
+
+      this.slots.set(params.sessionId, slot);
+      this.emitRuntimeState(slot);
+      return slot;
+    } catch (err) {
+      conn.close();
+      if (isAuthRequiredError(err)) {
+        throw new Error(
+          "Antigravity CLI is not signed in on this node. Run `agy` or `agy acp --login` directly on that machine and try again.",
+        );
+      }
+      throw err;
+    }
+  }
+
+  private async applySessionConfigOptions(
+    slot: AgySessionSlot,
+    desired: { model?: string; thinkingLevel?: string; permissionMode: PermissionMode },
+  ): Promise<void> {
+    if (!slot.externalSessionId || slot.configOptions.length === 0) return;
+
+    const trySet = async (opt: AcpConfigOption | undefined, value: string | undefined) => {
+      if (!opt || !value) return;
+      if (opt.currentValue === value) return;
+      if (opt.options && opt.options.length > 0 && !opt.options.some((o) => o.value === value)) {
+        return;
+      }
+      try {
+        const res = await slot.conn.sendRequest(
+          "session/set_config_option",
+          {
+            sessionId: slot.externalSessionId,
+            configId: opt.id,
+            value,
+          },
+          10_000,
+        );
+        const nextOptions = res.configOptions ? normalizeConfigOptions(res.configOptions) : [];
+        if (nextOptions.length > 0) {
+          slot.configOptions = nextOptions;
+        } else {
+          opt.currentValue = value;
+        }
+      } catch (err) {
+        this.loggerBus?.warn(
+          "agent",
+          "agy.config_option_failed",
+          `Failed to set ACP config option ${opt.id}=${value}: ${err instanceof Error ? err.message : String(err)}`,
+          { sessionId: slot.sessionId },
+        );
+      }
+    };
+
+    const modelOpt = findConfigOption(slot.configOptions, "model", ["model"]);
+    await trySet(modelOpt, desired.model);
+
+    // Re-lookup after model change because available thought levels can depend on model
+    const thoughtOpt = findConfigOption(slot.configOptions, "thought_level", [
+      "thought_level",
+      "thinking_level",
+      "reasoning",
+      "effort",
+    ]);
+    await trySet(thoughtOpt, desired.thinkingLevel);
+
+    const modeOpt = findConfigOption(slot.configOptions, "mode", ["mode", "permission_mode"]);
+    const targetMode = pickAcpModeValue(desired.permissionMode, modeOpt);
+    await trySet(modeOpt, targetMode);
+  }
+
+  async runTurn(params: AgyRunTurnParams): Promise<RunTurnResult> {
+    const slot = await this.ensureSessionSlot({
+      sessionId: params.sessionId,
+      nodeId: params.nodeId,
+      projectPath: params.projectPath,
+      externalSessionId: params.externalSessionId,
+      onExternalSessionId: params.onExternalSessionId,
+    });
+
+    if (slot.activeTurn) {
+      throw new Error("Antigravity ACP session already has an active turn.");
+    }
+
+    // If an autonomous wakeup turn was streaming, settle it cleanly before user turn starts
+    if (slot.autonomousWakeupActive) {
+      this.settleAutonomousWakeup(slot);
+    }
+
+    await this.applySessionConfigOptions(slot, {
+      model: params.model,
+      thinkingLevel: params.thinkingLevel,
+      permissionMode: params.permissionMode,
+    });
+    this.emitRuntimeState(slot);
+
+    slot.activeTurn = {
+      turnId: params.turnId,
+      emit: params.emit,
+      aborted: false,
+    };
+    slot.lastActivityAt = Date.now();
+
+    const onAbort = () => {
+      if (slot.activeTurn) {
+        slot.activeTurn.aborted = true;
+      }
+      if (slot.externalSessionId && !slot.conn.isClosed) {
+        slot.conn.sendNotification("session/cancel", {
+          sessionId: slot.externalSessionId,
+        });
+      }
+      this.cancelAllPendingInteractions(slot);
+    };
+    params.signal.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      const promptBlocks = buildThinClientPromptBlocks(params.prompt, params.attachedContext);
+      const res = await slot.conn.sendRequest("session/prompt", {
+        sessionId: slot.externalSessionId,
+        prompt: promptBlocks,
+      });
+
+      const usage = this.extractUsageMetrics(res);
+      if (usage) {
+        params.emit({
+          type: "usage",
+          sessionId: params.sessionId,
+          turnId: params.turnId,
+          usage,
+        });
+      }
+
+      const stopReason = typeof res.stopReason === "string" ? res.stopReason : undefined;
+      const aborted = Boolean(slot.activeTurn?.aborted || stopReason === "cancelled");
+
+      return {
+        externalSessionId: slot.externalSessionId,
+        aborted,
+      };
+    } catch (err) {
+      if (slot.activeTurn?.aborted) {
+        return {
+          externalSessionId: slot.externalSessionId,
+          aborted: true,
+        };
+      }
+      throw err;
+    } finally {
+      params.signal.removeEventListener("abort", onAbort);
+      slot.activeTurn = null;
+      slot.lastActivityAt = Date.now();
+      this.emitRuntimeState(slot);
+    }
+  }
+
+  resolvePermission(
+    sessionId: string,
+    requestId: string,
+    optionId: string,
+    allow: boolean,
+  ): boolean {
+    const slot = this.slots.get(sessionId);
+    if (!slot) return false;
+    const entry = slot.pendingPermissions.get(requestId);
+    if (!entry) return false;
+    slot.pendingPermissions.delete(requestId);
+    entry.resolve({ optionId, allow });
+    this.emitRuntimeState(slot);
+    return true;
+  }
+
+  resolveElicitation(
+    sessionId: string,
+    requestId: string,
+    action: "accept" | "decline" | "cancel",
+    content?: Record<string, unknown>,
+  ): boolean {
+    const slot = this.slots.get(sessionId);
+    if (!slot) return false;
+    const entry = slot.pendingElicitations.get(requestId);
+    if (!entry) return false;
+    slot.pendingElicitations.delete(requestId);
+    entry.resolve({ action, content });
+    this.emitRuntimeState(slot);
+    return true;
+  }
+
+  private cancelAllPendingInteractions(slot: AgySessionSlot): void {
+    for (const [reqId, entry] of slot.pendingPermissions) {
+      slot.pendingPermissions.delete(reqId);
+      entry.resolve({ optionId: "reject_once", allow: false, cancelled: true });
+    }
+    for (const [reqId, entry] of slot.pendingElicitations) {
+      slot.pendingElicitations.delete(reqId);
+      entry.resolve({ action: "cancel" });
+    }
+  }
+
+  private handleServerRequest(
+    slot: AgySessionSlot,
+    rpcId: number | string,
+    method: string,
+    params: Record<string, unknown>,
+  ): void {
+    slot.lastActivityAt = Date.now();
+    const turnId = slot.activeTurn?.turnId ?? `agy-wakeup-${Date.now()}`;
+    const emitTarget = (ev: StudioEvent) => {
+      if (slot.activeTurn) {
+        slot.activeTurn.emit(ev);
+      } else {
+        this.emitAutonomousEvent(slot, ev);
+      }
+    };
+
+    if (method === "session/request_permission") {
+      const requestId = `acp-perm-${String(rpcId)}-${Date.now()}`;
+      const options = normalizePermissionOptions(params.options);
+      const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
+      const toolName = String(toolCall.title ?? toolCall.kind ?? "agy_tool");
+      const rawSummary =
+        toolCall.rawInput !== undefined
+          ? JSON.stringify(toolCall.rawInput)
+          : JSON.stringify(toolCall);
+      const summary = rawSummary.slice(0, 600);
+
+      emitTarget({
+        type: "permission_request",
+        sessionId: slot.sessionId,
+        turnId,
+        requestId,
+        toolName,
+        summary,
+        decision: "pending",
+        options,
+      });
+
+      const entry: PendingPermissionEntry = {
+        requestId,
+        rpcId,
+        turnId,
+        toolName,
+        options,
+        resolve: ({ optionId, allow, cancelled }) => {
+          if (cancelled) {
+            slot.conn.replyResult(rpcId, {
+              outcome: { outcome: "cancelled" },
+            });
+          } else {
+            slot.conn.replyResult(rpcId, {
+              outcome: { outcome: "selected", optionId },
+            });
+          }
+          emitTarget({
+            type: "permission_resolved",
+            sessionId: slot.sessionId,
+            turnId,
+            requestId,
+            decision: allow && !cancelled ? "allowed" : "denied",
+            optionId,
+          });
+        },
+      };
+      slot.pendingPermissions.set(requestId, entry);
+      this.emitRuntimeState(slot);
+      return;
+    }
+
+    if (method === "elicitation/create") {
+      const requestId = `acp-elicit-${String(rpcId)}-${Date.now()}`;
+      const message =
+        typeof params.message === "string" && params.message.trim()
+          ? params.message.trim()
+          : "Antigravity is requesting additional information:";
+      const mode = params.mode === "url" ? "url" : "form";
+      const url = typeof params.url === "string" ? params.url : undefined;
+      const fields = parseElicitationFields(params.requestedSchema);
+
+      const elicitation: AgyPendingElicitation = {
+        requestId,
+        sessionId: slot.sessionId,
+        turnId,
+        message,
+        mode,
+        url,
+        fields,
+        createdAt: Date.now(),
+        status: "pending",
+      };
+
+      emitTarget({
+        type: "elicitation_request",
+        sessionId: slot.sessionId,
+        turnId,
+        elicitation,
+      });
+
+      const entry: PendingElicitationEntry = {
+        requestId,
+        rpcId,
+        turnId,
+        elicitation,
+        resolve: ({ action, content }) => {
+          slot.conn.replyResult(rpcId, {
+            action,
+            ...(action === "accept" && content ? { content } : {}),
+          });
+          emitTarget({
+            type: "elicitation_resolved",
+            sessionId: slot.sessionId,
+            turnId,
+            requestId,
+            status:
+              action === "accept"
+                ? "accepted"
+                : action === "decline"
+                  ? "declined"
+                  : "cancelled",
+          });
+        },
+      };
+      slot.pendingElicitations.set(requestId, entry);
+      this.emitRuntimeState(slot);
+      return;
+    }
+
+    slot.conn.replyError(rpcId, -32601, `Method ${method} not supported by thin client`);
+  }
+
+  private emitAutonomousEvent(slot: AgySessionSlot, ev: StudioEvent): void {
+    if (!slot.autonomousWakeupActive) {
+      slot.autonomousWakeupActive = true;
+      this.emitRuntimeState(slot);
+    }
+    this.callbacks.onAutonomousEvent?.(slot.sessionId, ev);
+    this.scheduleAutonomousSettle(slot);
+  }
+
+  private scheduleAutonomousSettle(slot: AgySessionSlot): void {
+    if (slot.autonomousSettleTimer) {
+      clearTimeout(slot.autonomousSettleTimer);
+      slot.autonomousSettleTimer = null;
+    }
+    // Keep autonomous wakeup turn open while tools or interactions are still active
+    if (
+      slot.autonomousOpenTools.size > 0 ||
+      slot.pendingPermissions.size > 0 ||
+      slot.pendingElicitations.size > 0
+    ) {
+      return;
+    }
+    slot.autonomousSettleTimer = setTimeout(() => {
+      this.settleAutonomousWakeup(slot);
+    }, AUTONOMOUS_SETTLE_IDLE_MS);
+    slot.autonomousSettleTimer.unref?.();
+  }
+
+  private settleAutonomousWakeup(slot: AgySessionSlot): void {
+    if (slot.autonomousSettleTimer) {
+      clearTimeout(slot.autonomousSettleTimer);
+      slot.autonomousSettleTimer = null;
+    }
+    if (!slot.autonomousWakeupActive) return;
+    slot.autonomousWakeupActive = false;
+    slot.autonomousOpenTools.clear();
+    this.callbacks.onAutonomousSettled?.(slot.sessionId);
+    this.emitRuntimeState(slot);
+  }
+
+  private handleNotification(
+    slot: AgySessionSlot,
+    method: string,
+    params: Record<string, unknown>,
+  ): void {
+    if (method !== "session/update") return;
+    slot.lastActivityAt = Date.now();
+
+    const update = (params.update ?? params) as Record<string, unknown>;
+    const updateType = String(update.sessionUpdate ?? update.type ?? "");
+
+    // Non-turn metadata notifications (always processed even when idle)
+    if (updateType === "config_option_update") {
+      slot.configOptions = normalizeConfigOptions(update.configOptions);
+      this.emitRuntimeState(slot);
+      return;
+    }
+    if (updateType === "available_commands_update") {
+      slot.availableCommands = normalizeAvailableCommands(update.availableCommands);
+      this.emitRuntimeState(slot);
+      return;
+    }
+    if (updateType === "session_info_update") {
+      const title = typeof update.title === "string" ? update.title.trim() : "";
+      if (title) {
+        this.callbacks.onSessionTitleUpdated?.(slot.sessionId, title);
+      }
+      return;
+    }
+
+    const turnId = slot.activeTurn?.turnId ?? "autonomous";
+    const emit = (ev: StudioEvent) => {
+      if (slot.activeTurn) {
+        slot.activeTurn.emit(ev);
+      } else {
+        this.emitAutonomousEvent(slot, ev);
+      }
+    };
+
+    const content = update.content as { type?: string; text?: string } | undefined;
+
+    if (updateType === "agent_thought_chunk" && typeof content?.text === "string" && content.text) {
+      emit({
+        type: "thinking_delta",
+        sessionId: slot.sessionId,
+        turnId,
+        delta: content.text,
+        blockId: typeof update.messageId === "string" ? `think-${update.messageId}` : undefined,
+      });
+      return;
+    }
+
+    if (updateType === "agent_message_chunk" && typeof content?.text === "string" && content.text) {
+      emit({
+        type: "text_delta",
+        sessionId: slot.sessionId,
+        turnId,
+        delta: content.text,
+        blockId: typeof update.messageId === "string" ? `msg-${update.messageId}` : undefined,
+      });
+      return;
+    }
+
+    if (updateType === "tool_call") {
+      const toolCallId = String(update.toolCallId ?? `acp-tool-${Date.now()}`);
+      const rawTitle = String(update.title ?? update.name ?? update.kind ?? "tool");
+      const rawInput = update.rawInput ?? {};
+      const now = Date.now();
+      slot.toolMetaByCallId.set(toolCallId, { name: rawTitle, input: rawInput, startedAt: now });
+      if (!slot.activeTurn) {
+        slot.autonomousOpenTools.add(toolCallId);
+      }
+
+      this.trackToolStart(slot, toolCallId, rawTitle, rawInput, update.locations, now);
+      emit({
+        type: "tool_call",
+        sessionId: slot.sessionId,
+        turnId,
+        toolCallId,
+        toolName: rawTitle,
+        input: rawInput,
+      });
+      return;
+    }
+
+    if (updateType === "tool_call_update") {
+      const toolCallId = String(update.toolCallId ?? "");
+      if (!toolCallId) return;
+      const status = String(update.status ?? "");
+      const meta = slot.toolMetaByCallId.get(toolCallId);
+      const toolName = String(update.title ?? meta?.name ?? update.kind ?? "tool");
+      const rawInput = update.rawInput ?? meta?.input ?? {};
+
+      // Check for newly discovered artifact paths on in_progress or completed updates
+      this.trackArtifactLocations(slot, toolName, rawInput, update.locations);
+
+      if (status === "completed" || status === "failed" || status === "cancelled") {
+        const output = formatAcpToolOutput(update.rawOutput, update.content);
+        const isError = status === "failed";
+        this.trackToolCompletion(slot, toolCallId, toolName, rawInput, output, status);
+        slot.autonomousOpenTools.delete(toolCallId);
+        emit({
+          type: "tool_result",
+          sessionId: slot.sessionId,
+          turnId,
+          toolCallId,
+          toolName,
+          output,
+          isError,
+        });
+      }
+      return;
+    }
+
+    if (updateType === "usage_update" || updateType === "usage") {
+      const usage = this.extractUsageMetrics(update);
+      if (usage) {
+        emit({
+          type: "usage",
+          sessionId: slot.sessionId,
+          turnId,
+          usage,
+        });
+      }
+      return;
+    }
+
+    if (updateType === "plan") {
+      // Agent plan update (e.g. step checklist) — emit as concise status note
+      const entries = Array.isArray(update.entries) ? update.entries : [];
+      const activeStep = entries.find(
+        (e) => e && typeof e === "object" && (e as Record<string, unknown>).status === "in_progress",
+      ) as Record<string, unknown> | undefined;
+      if (activeStep && typeof activeStep.content === "string") {
+        emit({
+          type: "status",
+          sessionId: slot.sessionId,
+          turnId,
+          message: activeStep.content.slice(0, 140),
+        });
+      }
+    }
+  }
+
+  private trackArtifactLocations(
+    slot: AgySessionSlot,
+    toolName: string,
+    rawInput: unknown,
+    locations: unknown,
+  ): void {
+    const foundPaths = extractArtifactPathsFromTool(toolName, rawInput, locations);
+    if (foundPaths.length === 0) return;
+    let changed = false;
+    const now = Date.now();
+    for (const p of foundPaths) {
+      const kind = classifyArtifactPath(p);
+      if (!kind) continue;
+      const norm = p.replace(/\\/g, "/");
+      const name = path.posix.basename(norm) || norm;
+      slot.artifacts.set(norm, {
+        id: norm,
+        path: p,
+        name,
+        kind,
+        updatedAt: now,
+      });
+      changed = true;
+    }
+    if (changed) this.emitRuntimeState(slot);
+  }
+
+  private trackToolStart(
+    slot: AgySessionSlot,
+    toolCallId: string,
+    toolName: string,
+    rawInput: unknown,
+    locations: unknown,
+    now: number,
+  ): void {
+    let changed = false;
+
+    if (isSubagentToolName(toolName)) {
+      const rec =
+        rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+          ? (rawInput as Record<string, unknown>)
+          : {};
+      const subagentsList = Array.isArray(rec.Subagents) ? rec.Subagents : null;
+      if (subagentsList && subagentsList.length > 0) {
+        subagentsList.forEach((entry, idx) => {
+          const item = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+          const id = `${toolCallId}:${idx}`;
+          slot.subagents.set(id, {
+            id,
+            toolCallId,
+            role: String(item.Role ?? item.role ?? item.TypeName ?? "Subagent"),
+            typeName: typeof item.TypeName === "string" ? item.TypeName : undefined,
+            model: typeof item.Model === "string" ? item.Model : undefined,
+            promptPreview:
+              typeof item.Prompt === "string" ? item.Prompt.slice(0, 160) : undefined,
+            status: "running",
+            startedAt: now,
+          });
+        });
+      } else {
+        slot.subagents.set(toolCallId, {
+          id: toolCallId,
+          toolCallId,
+          role: String(rec.Role ?? rec.role ?? rec.name ?? toolName),
+          typeName: typeof rec.TypeName === "string" ? rec.TypeName : undefined,
+          model: typeof rec.Model === "string" ? rec.Model : undefined,
+          promptPreview:
+            typeof rec.Prompt === "string"
+              ? rec.Prompt.slice(0, 160)
+              : typeof rec.prompt === "string"
+                ? rec.prompt.slice(0, 160)
+                : undefined,
+          status: "running",
+          startedAt: now,
+        });
+      }
+      changed = true;
+    } else if (isScheduleToolName(toolName)) {
+      const rec =
+        rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+          ? (rawInput as Record<string, unknown>)
+          : {};
+      slot.tasks.set(toolCallId, {
+        id: toolCallId,
+        toolCallId,
+        kind: "timer",
+        title: String(rec.summary ?? rec.prompt ?? toolName).slice(0, 120),
+        status: "running",
+        startedAt: now,
+      });
+      changed = true;
+    }
+
+    this.trackArtifactLocations(slot, toolName, rawInput, locations);
+    if (changed) this.emitRuntimeState(slot);
+  }
+
+  private trackToolCompletion(
+    slot: AgySessionSlot,
+    toolCallId: string,
+    toolName: string,
+    rawInput: unknown,
+    output: string,
+    status: string,
+  ): void {
+    const now = Date.now();
+    let changed = false;
+    const isError = status === "failed";
+    const isCancelled = status === "cancelled";
+
+    // Check if a run_command transitioned into a native Antigravity background task
+    if (isCommandToolName(toolName)) {
+      const bgTaskId = extractBackgroundTaskId(output);
+      if (bgTaskId) {
+        const rec =
+          rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+            ? (rawInput as Record<string, unknown>)
+            : {};
+        const cmd =
+          typeof rec.CommandLine === "string"
+            ? rec.CommandLine
+            : typeof rec.command === "string"
+              ? rec.command
+              : toolName;
+        slot.tasks.set(bgTaskId, {
+          id: bgTaskId,
+          toolCallId,
+          kind: "command",
+          title: cmd.slice(0, 100),
+          command: cmd,
+          status: "running",
+          startedAt: now,
+        });
+        changed = true;
+      }
+    }
+
+    // If manage_task killed or reported a background task finished, update its state
+    if (toolName.toLowerCase().includes("manage_task")) {
+      const rec =
+        rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+          ? (rawInput as Record<string, unknown>)
+          : {};
+      const taskId = typeof rec.TaskId === "string" ? rec.TaskId : undefined;
+      const action = typeof rec.Action === "string" ? rec.Action : undefined;
+      if (taskId && slot.tasks.has(taskId)) {
+        const task = slot.tasks.get(taskId)!;
+        if (action === "kill") {
+          task.status = "cancelled";
+          task.finishedAt = now;
+          changed = true;
+        } else if (/exited|completed|finished|failed/i.test(output)) {
+          task.status = /failed|exit code [1-9]/i.test(output) ? "failed" : "completed";
+          task.finishedAt = now;
+          changed = true;
+        }
+      }
+    }
+
+    // Update tracked subagents
+    for (const sub of slot.subagents.values()) {
+      if (sub.toolCallId === toolCallId) {
+        // invoke_subagent returns immediately while subagent runs in background if output mentions conversationID/running
+        const stillBackground =
+          !isError &&
+          !isCancelled &&
+          /running in the background|conversation.?id/i.test(output) &&
+          !/completed|finished/i.test(output);
+        if (!stillBackground) {
+          sub.status = isCancelled ? "cancelled" : isError ? "failed" : "completed";
+          sub.finishedAt = now;
+          sub.summary = output.slice(0, 240);
+          changed = true;
+        }
+      }
+    }
+
+    // Check output for generated image/artifact paths
+    const pathMatches = output.match(
+      /(?:\/[^\s"'`]+|[A-Za-z]:\\[^\s"'`]+)\.(?:md|html|htm|png|jpe?g|webp|gif|svg)/gi,
+    );
+    if (pathMatches) {
+      for (const candidate of pathMatches) {
+        const kind = classifyArtifactPath(candidate);
+        if (!kind) continue;
+        const norm = candidate.replace(/\\/g, "/");
+        slot.artifacts.set(norm, {
+          id: norm,
+          path: candidate,
+          name: path.posix.basename(norm) || norm,
+          kind,
+          updatedAt: now,
+        });
+        changed = true;
+      }
+    }
+
+    if (changed) this.emitRuntimeState(slot);
+  }
+
+  private extractUsageMetrics(payload: Record<string, unknown>): UsageMetrics | null {
+    const raw = (payload.usage ?? payload._meta) as Record<string, unknown> | undefined;
+    if (!raw || typeof raw !== "object") return null;
+    const inputTokens =
+      typeof raw.inputTokens === "number"
+        ? raw.inputTokens
+        : typeof raw.input_tokens === "number"
+          ? raw.input_tokens
+          : undefined;
+    const outputTokens =
+      typeof raw.outputTokens === "number"
+        ? raw.outputTokens
+        : typeof raw.output_tokens === "number"
+          ? raw.output_tokens
+          : undefined;
+    const cachedTokens =
+      typeof raw.cachedReadTokens === "number"
+        ? raw.cachedReadTokens
+        : typeof raw.cachedTokens === "number"
+          ? raw.cachedTokens
+          : typeof raw.cached_tokens === "number"
+            ? raw.cached_tokens
+            : undefined;
+    if (inputTokens === undefined && outputTokens === undefined && cachedTokens === undefined) {
+      return null;
+    }
+    return {
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      totalCostNote: "Antigravity ACP (native)",
+    };
+  }
+
+  private handleSlotClosed(
+    slot: AgySessionSlot,
+    info: { exitCode?: number; error?: string; stderr: string },
+  ): void {
+    this.cancelAllPendingInteractions(slot);
+    if (slot.autonomousWakeupActive) {
+      this.settleAutonomousWakeup(slot);
+    }
+    // Only delete if still the active slot for this session
+    if (this.slots.get(slot.sessionId) === slot) {
+      this.slots.delete(slot.sessionId);
+    }
+    this.loggerBus?.info(
+      "agent",
+      "agy.slot_closed",
+      `Antigravity ACP process closed for session ${slot.sessionId} (node=${slot.nodeId}, code=${String(info.exitCode ?? -1)})`,
+      { sessionId: slot.sessionId, data: { error: info.error } },
+    );
+    this.emitRuntimeState(slot);
+  }
+
+  private sweepIdleSlots(): void {
+    const now = Date.now();
+    for (const [sessionId, slot] of this.slots) {
+      if (this.slotHasActiveWork(slot)) continue;
+      if (now - slot.lastActivityAt < SESSION_IDLE_TTL_MS) continue;
+      void this.closeSession(sessionId);
+    }
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    const slot = this.slots.get(sessionId);
+    if (!slot) return;
+    this.slots.delete(sessionId);
+    this.cancelAllPendingInteractions(slot);
+    if (slot.autonomousSettleTimer) {
+      clearTimeout(slot.autonomousSettleTimer);
+      slot.autonomousSettleTimer = null;
+    }
+    if (slot.externalSessionId && slot.supportsClose && !slot.conn.isClosed) {
+      await slot.conn
+        .sendRequest("session/close", { sessionId: slot.externalSessionId }, 3_000)
+        .catch(() => {});
+    }
+    slot.conn.close();
+  }
+
+  async shutdownAll(): Promise<void> {
+    clearInterval(this.idleSweepTimer);
+    const ids = [...this.slots.keys()];
+    await Promise.all(ids.map((id) => this.closeSession(id)));
+  }
+}

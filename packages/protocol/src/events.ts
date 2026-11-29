@@ -1,11 +1,17 @@
 import { z } from "zod";
 import {
+  AgyPendingElicitationSchema,
+  AgySessionRuntimeStateSchema,
+  PermissionDecisionSchema,
+  PermissionOptionSchema,
+} from "./agy.js";
+import {
   BackgroundTaskSummarySchema,
   ScheduledJobSummarySchema,
   TurnTriggerSchema,
 } from "./tasks.js";
 
-export const AdapterIdSchema = z.enum(["claude-code", "codex", "opencode", "acp"]);
+export const AdapterIdSchema = z.enum(["claude-code", "codex", "opencode", "acp", "agy-acp"]);
 export type AdapterId = z.infer<typeof AdapterIdSchema>;
 
 export const PermissionModeSchema = z.enum([
@@ -116,7 +122,32 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     requestId: z.string(),
     toolName: z.string(),
     summary: z.string(),
-    decision: z.enum(["pending", "auto_allowed", "auto_denied"]),
+    decision: PermissionDecisionSchema,
+    options: z.array(PermissionOptionSchema).optional(),
+    eventSeq: z.number().int().positive().optional(),
+  }),
+  z.object({
+    type: z.literal("permission_resolved"),
+    sessionId: z.string(),
+    turnId: z.string(),
+    requestId: z.string(),
+    decision: z.enum(["allowed", "denied"]),
+    optionId: z.string().optional(),
+    eventSeq: z.number().int().positive().optional(),
+  }),
+  z.object({
+    type: z.literal("elicitation_request"),
+    sessionId: z.string(),
+    turnId: z.string(),
+    elicitation: AgyPendingElicitationSchema,
+    eventSeq: z.number().int().positive().optional(),
+  }),
+  z.object({
+    type: z.literal("elicitation_resolved"),
+    sessionId: z.string(),
+    turnId: z.string(),
+    requestId: z.string(),
+    status: z.enum(["accepted", "declined", "cancelled"]),
     eventSeq: z.number().int().positive().optional(),
   }),
   z.object({
@@ -192,6 +223,11 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     sessionId: z.string(),
     reason: z.string(),
     pendingCount: z.number().int().nonnegative(),
+  }),
+  z.object({
+    type: z.literal("agy_runtime_updated"),
+    sessionId: z.string(),
+    runtime: AgySessionRuntimeStateSchema,
   }),
 ]);
 

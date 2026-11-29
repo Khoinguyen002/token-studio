@@ -54,6 +54,7 @@ interface RawSessionRow {
   title: string;
   adapter_id: AdapterId;
   model: string;
+  thinking_level?: string | null;
   permission_mode: PermissionMode;
   external_session_id: string | null;
   compacted_summary?: string | null;
@@ -80,6 +81,7 @@ interface RawTurnRow {
   attached_context_json: string | null;
   adapter_id: AdapterId;
   model: string;
+  thinking_level?: string | null;
   permission_mode: PermissionMode;
   thinking: string;
   text: string;
@@ -147,6 +149,7 @@ function mapSessionRow(row: RawSessionRow): SessionSummary {
     title: String(row.title),
     adapterId: row.adapter_id as AdapterId,
     model: String(row.model),
+    thinkingLevel: row.thinking_level ? String(row.thinking_level) : undefined,
     permissionMode: row.permission_mode as PermissionMode,
     externalSessionId: row.external_session_id ? String(row.external_session_id) : undefined,
     compactedAt: row.compacted_at != null ? Number(row.compacted_at) : undefined,
@@ -213,6 +216,7 @@ function mapTurnRow(row: RawTurnRow): StoredTurn {
     ),
     adapterId: row.adapter_id as AdapterId,
     model: String(row.model),
+    thinkingLevel: row.thinking_level ? String(row.thinking_level) : undefined,
     permissionMode: row.permission_mode as PermissionMode,
     thinking: String(row.thinking ?? ""),
     text: String(row.text ?? ""),
@@ -663,8 +667,10 @@ export class StudioRepository {
     title: string;
     adapterId: AdapterId;
     model: string;
+    thinkingLevel?: string | null;
     permissionMode: PermissionMode;
     nodeId?: string | null;
+    externalSessionId?: string | null;
   }): SessionSummary {
     const id = input.id ?? crypto.randomUUID();
     const now = Date.now();
@@ -674,9 +680,9 @@ export class StudioRepository {
         .prepare(
           `INSERT INTO sessions (
              id, kind, project_id, work_dir, is_scratch, node_id, title,
-             adapter_id, model, permission_mode, external_session_id,
+             adapter_id, model, thinking_level, permission_mode, external_session_id,
              pinned, archived, created_at, updated_at, last_message_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
         )
         .run(
           id,
@@ -688,7 +694,9 @@ export class StudioRepository {
           input.title,
           input.adapterId,
           input.model,
+          input.thinkingLevel ?? null,
           input.permissionMode,
+          input.externalSessionId ?? null,
           now,
           now,
           now,
@@ -712,6 +720,7 @@ export class StudioRepository {
       archived?: boolean;
       adapterId?: AdapterId;
       model?: string;
+      thinkingLevel?: string | null;
       permissionMode?: PermissionMode;
       externalSessionId?: string | null;
       kind?: SessionKind;
@@ -744,6 +753,10 @@ export class StudioRepository {
         : resetResume
           ? null
           : (current.externalSessionId ?? null);
+    const nextThinkingLevel =
+      patch.thinkingLevel !== undefined
+        ? patch.thinkingLevel
+        : (current.thinkingLevel ?? null);
 
     this.db
       .prepare(
@@ -756,6 +769,7 @@ export class StudioRepository {
              title = ?,
              adapter_id = ?,
              model = ?,
+             thinking_level = ?,
              permission_mode = ?,
              external_session_id = ?,
              pinned = ?,
@@ -773,6 +787,7 @@ export class StudioRepository {
         patch.title !== undefined ? patch.title : current.title,
         nextAdapterId,
         patch.model ?? current.model,
+        nextThinkingLevel,
         patch.permissionMode ?? current.permissionMode,
         nextExternalSessionId ?? null,
         patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : current.pinned ? 1 : 0,
@@ -849,6 +864,7 @@ export class StudioRepository {
     attachedContext?: AttachedContext[];
     adapterId: AdapterId;
     model: string;
+    thinkingLevel?: string | null;
     permissionMode: PermissionMode;
     status: TurnStatus;
     startedAt: number;
@@ -863,10 +879,10 @@ export class StudioRepository {
         .prepare(
           `INSERT INTO turns (
              id, session_id, seq, trigger, prompt, attached_context_json,
-             adapter_id, model, permission_mode,
+             adapter_id, model, thinking_level, permission_mode,
              thinking, text, tools_json, blocks_json, permissions_json,
              usage_json, error, status, started_at, finished_at, duration_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '[]', '[]', '[]', NULL, NULL, ?, ?, NULL, NULL)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '[]', '[]', '[]', NULL, NULL, ?, ?, NULL, NULL)`,
         )
         .run(
           input.id,
@@ -879,6 +895,7 @@ export class StudioRepository {
             : null,
           input.adapterId,
           input.model,
+          input.thinkingLevel ?? null,
           input.permissionMode,
           input.status,
           input.startedAt,
@@ -887,12 +904,13 @@ export class StudioRepository {
       this.db
         .prepare(
           `UPDATE sessions
-           SET adapter_id = ?, model = ?, permission_mode = ?, updated_at = ?, last_message_at = ?
+           SET adapter_id = ?, model = ?, thinking_level = COALESCE(?, thinking_level), permission_mode = ?, updated_at = ?, last_message_at = ?
            WHERE id = ?`,
         )
         .run(
           input.adapterId,
           input.model,
+          input.thinkingLevel ?? null,
           input.permissionMode,
           input.startedAt,
           input.startedAt,

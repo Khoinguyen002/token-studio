@@ -65,6 +65,7 @@ export interface RunTurnInput {
   prompt: string;
   workspaceRoot: string;
   model: string;
+  thinkingLevel?: string;
   apiKey: string;
   permissionMode: PermissionMode;
   systemPrompt?: string;

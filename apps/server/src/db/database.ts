@@ -3,7 +3,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 14;
+const CURRENT_SCHEMA_VERSION = 15;
+
+function ensureThinkingLevelColumns(db: DatabaseSync): void {
+  const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
+  if (!new Set(sessionCols.map((c) => String(c.name ?? ""))).has("thinking_level")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN thinking_level TEXT;");
+  }
+  const turnCols = db.prepare("PRAGMA table_info(turns)").all() as Array<{ name?: string }>;
+  if (!new Set(turnCols.map((c) => String(c.name ?? ""))).has("thinking_level")) {
+    db.exec("ALTER TABLE turns ADD COLUMN thinking_level TEXT;");
+  }
+}
 
 function ensureSessionCompactionColumns(db: DatabaseSync): void {
   const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
@@ -507,6 +518,10 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         migrateDropRemoteNodesTable(db);
       }
 
+      if (currentVersion < 15) {
+        ensureThinkingLevelColumns(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -527,6 +542,7 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureScheduledJobsTable(db);
   ensureSessionNodeColumn(db);
   ensureProjectNodeIdColumn(db);
+  ensureThinkingLevelColumns(db);
   repairLocalProjectScratchWorkDirs(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;

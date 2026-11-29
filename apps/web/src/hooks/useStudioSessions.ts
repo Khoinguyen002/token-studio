@@ -3,6 +3,7 @@ import {
   appendTurnToolBlock,
   type ActiveSessionRuntimeSummary,
   type AdapterId,
+  type AgySessionRuntimeState,
   type BackgroundTaskSummary,
   type ScheduledJobSummary,
   type WakeupPausedState,
@@ -167,8 +168,19 @@ function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTurn {
             toolName: event.toolName,
             summary: event.summary,
             decision: event.decision,
+            options: event.options,
           },
         ],
+        liveEventSeq: nextSeq,
+      };
+    case "permission_resolved":
+      return {
+        ...turn,
+        permissions: turn.permissions.map((p) =>
+          p.requestId === event.requestId
+            ? { ...p, decision: event.decision, resolvedOptionId: event.optionId }
+            : p,
+        ),
         liveEventSeq: nextSeq,
       };
     case "usage":
@@ -239,6 +251,9 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   const [schedulesBySession, setSchedulesBySession] = useState<Record<string, ScheduledJobSummary[]>>({});
   const [wakeupPausedBySession, setWakeupPausedBySession] = useState<
     Record<string, WakeupPausedState | null>
+  >({});
+  const [agyRuntimeBySession, setAgyRuntimeBySession] = useState<
+    Record<string, AgySessionRuntimeState | null>
   >({});
   const [workspaceRefreshNonce, setWorkspaceRefreshNonce] = useState(0);
 
@@ -375,6 +390,10 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
       try {
         const res = await api.getSession(sessionId, ac.signal, { turnLimit: INITIAL_TURN_LIMIT });
         if (ac.signal.aborted || activeSessionIdRef.current !== sessionId) return;
+
+        if (res.agyRuntime !== undefined) {
+          setAgyRuntimeBySession((prev) => ({ ...prev, [sessionId]: res.agyRuntime ?? null }));
+        }
 
         // Replay any buffered WS events with eventSeq strictly > liveEventSeq
         let hydrated = res.session;
@@ -723,6 +742,14 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           return;
         }
 
+        if (event.type === "agy_runtime_updated") {
+          setAgyRuntimeBySession((prev) => ({
+            ...prev,
+            [event.sessionId]: event.runtime,
+          }));
+          return;
+        }
+
         if (event.type === "turns_reverted") {
           setAllSessions((prev) =>
             prev.map((s) =>
@@ -851,7 +878,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
 
         if (event.type === "tool_call") {
           if (
-            /(node_write|node_edit|node_mkdir|node_delete|node_exec|node_push_attachment)/i.test(
+            /(node_write|node_edit|node_mkdir|node_delete|node_exec|node_push_attachment|write_to_file|replace_file_content|multi_replace_file_content|run_command|\bEdit\b|\bWrite\b|\bBash\b)/i.test(
               event.toolName,
             )
           ) {
@@ -864,7 +891,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           const tracked = mutatingToolCallIdsRef.current.delete(event.toolCallId);
           if (
             tracked ||
-            /(node_write|node_edit|node_mkdir|node_delete|node_exec|node_push_attachment)/i.test(
+            /(node_write|node_edit|node_mkdir|node_delete|node_exec|node_push_attachment|write_to_file|replace_file_content|multi_replace_file_content|run_command|\bEdit\b|\bWrite\b|\bBash\b)/i.test(
               event.toolName ?? "",
             )
           ) {
@@ -1047,6 +1074,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         title: opts.title ?? (project ? "New Project Chat" : "New Conversation"),
         adapterId: opts.adapterId ?? currentActive?.adapterId ?? "codex",
         model: opts.model ?? currentActive?.model ?? "glm-5.3",
+        thinkingLevel: currentActive?.thinkingLevel,
         permissionMode: opts.permissionMode ?? currentActive?.permissionMode ?? "acceptEdits",
         pinned: false,
         archived: false,
@@ -1167,6 +1195,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         archived?: boolean;
         adapterId?: AdapterId;
         model?: string;
+        thinkingLevel?: string | null;
         permissionMode?: PermissionMode;
         workDir?: string;
         projectId?: string | null;
@@ -1181,6 +1210,10 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             title: patch.title ?? prev.title,
             adapterId: patch.adapterId ?? prev.adapterId,
             model: patch.model ?? prev.model,
+            thinkingLevel:
+              patch.thinkingLevel !== undefined
+                ? (patch.thinkingLevel ?? undefined)
+                : prev.thinkingLevel,
             permissionMode: patch.permissionMode ?? prev.permissionMode,
           };
           if (patch.projectId !== undefined) {
@@ -1340,6 +1373,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
       opts: {
         adapterId: AdapterId;
         model: string;
+        thinkingLevel?: string;
         permissionMode: PermissionMode;
         attachedContext?: AttachedContext[];
       },
@@ -1398,10 +1432,6 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
       try {
         if (isDraft) {
           const draftMeta = activeSessionRef.current;
-          // Only pass a genuinely custom draft name. Otherwise let the server own
-          // naming: it sets the truncated-prompt placeholder, then async-generates
-          // an LLM label (agent/title.ts). Deriving the title here would make the
-          // server's auto-title trigger skip the session entirely.
           const customTitle =
             draftMeta?.title &&
             draftMeta.title !== "New Conversation" &&
@@ -1416,6 +1446,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             title: customTitle,
             adapterId: opts.adapterId,
             model: opts.model,
+            thinkingLevel: opts.thinkingLevel ?? draftMeta?.thinkingLevel,
             permissionMode: opts.permissionMode,
           });
           createdSession = session;
@@ -1459,6 +1490,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           attachedContext: mergedContext.length > 0 ? mergedContext : undefined,
           adapterId: opts.adapterId,
           model: opts.model,
+          thinkingLevel: opts.thinkingLevel,
           permissionMode: opts.permissionMode,
           thinking: "",
           text: "",
@@ -1509,6 +1541,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             prompt: effectivePrompt,
             adapterId: opts.adapterId,
             model: opts.model,
+            thinkingLevel: opts.thinkingLevel,
             permissionMode: opts.permissionMode,
             attachedContext: mergedContext.length > 0 ? mergedContext : undefined,
           }),
@@ -1522,7 +1555,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         setSubmittingSessionId(null);
       }
     },
-    [runningMap, submittingSessionId, onToast, clearPendingFilesFor],
+    [runningMap, submittingSessionId, onToast, clearPendingFilesFor, workspaceNodeId, storageKey],
   );
 
   const abortSession = useCallback((sessionId: string) => {
@@ -1533,6 +1566,51 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
       void api.abortSession(sessionId);
     }
   }, []);
+
+  const respondPermission = useCallback(
+    (sessionId: string, requestId: string, optionId: string, allow: boolean) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        onToast("WebSocket đang mất kết nối — không thể gửi phản hồi quyền.", "warning");
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          type: "permission_response",
+          sessionId,
+          requestId,
+          optionId,
+          allow,
+        }),
+      );
+    },
+    [onToast],
+  );
+
+  const respondElicitation = useCallback(
+    (
+      sessionId: string,
+      requestId: string,
+      action: "accept" | "decline" | "cancel",
+      content?: Record<string, unknown>,
+    ) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        onToast("WebSocket đang mất kết nối — không thể gửi phản hồi.", "warning");
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          type: "elicitation_response",
+          sessionId,
+          requestId,
+          action,
+          ...(content ? { content } : {}),
+        }),
+      );
+    },
+    [onToast],
+  );
 
   const compactSession = useCallback(
     async (sessionId: string, model?: string): Promise<CompactSessionResult | null> => {
@@ -1793,6 +1871,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     tasksBySession,
     schedulesBySession,
     wakeupPausedBySession,
+    agyRuntimeBySession,
     workspaceRefreshNonce,
     refreshLists,
     refreshSessionTasks,
@@ -1812,6 +1891,8 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     compactSession,
     sendPrompt,
     abortSession,
+    respondPermission,
+    respondElicitation,
     sendQueuedNow,
     removeQueuedMessage,
     editQueuedMessage,

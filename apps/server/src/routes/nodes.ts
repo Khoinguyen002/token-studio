@@ -337,4 +337,114 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
       return nodeRouteError(c, err);
     }
   });
+
+  // ---- Antigravity ACP (Node-side Strict Thin Client) ----
+
+  app.get("/api/nodes/:id/agy/status", async (c) => {
+    const id = c.req.param("id") ?? "";
+    if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
+    const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    try {
+      const status = await deps.agyManager.probeNode(id, force);
+      return c.json({ status });
+    } catch (err) {
+      return nodeRouteError(c, err);
+    }
+  });
+
+  app.get("/api/nodes/:id/agy/sessions", async (c) => {
+    const id = c.req.param("id") ?? "";
+    if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
+    const projectPath = c.req.query("projectPath") ?? "";
+    const pathErr = nodePathError(projectPath, true);
+    if (pathErr) return c.json({ error: pathErr }, 400);
+    try {
+      const sessions = await deps.agyManager.listRemoteSessions(id, normalizeNodePath(projectPath));
+      return c.json({ sessions });
+    } catch (err) {
+      return nodeRouteError(c, err);
+    }
+  });
+
+  app.get("/api/nodes/:id/agy/artifact", async (c) => {
+    const id = c.req.param("id") ?? "";
+    if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
+    const rawPath = (c.req.query("path") ?? "").trim();
+    if (!rawPath) return c.json({ error: "path query parameter is required" }, 400);
+
+    try {
+      // Convert absolute node path into a path relative to the node's fs_root when possible
+      let nodeRelPath = rawPath.replace(/\\/g, "/");
+      if (nodeRelPath.startsWith("/") || /^[A-Za-z]:\//.test(nodeRelPath)) {
+        const node = await sfClient.getNode(id).catch(() => null);
+        const absRoot = (
+          await deps.agyManager.resolveNodeAbsCwd(id, "", node?.platform ?? node?.os ?? null)
+        )
+          .replace(/\\/g, "/")
+          .replace(/\/+$/, "");
+        const lowerPath = nodeRelPath.toLowerCase();
+        const lowerRoot = absRoot.toLowerCase();
+        if (lowerPath.startsWith(`${lowerRoot}/`)) {
+          nodeRelPath = nodeRelPath.slice(absRoot.length + 1);
+        } else if (!/^[A-Za-z]:\//.test(nodeRelPath)) {
+          return c.json(
+            {
+              error: `Artifact path is outside this node's fs_root (${absRoot}).`,
+            },
+            403,
+          );
+        }
+      }
+
+      const pathErr = nodePathError(nodeRelPath, false);
+      if (pathErr) return c.json({ error: pathErr }, 400);
+      const normPath = normalizeNodePath(nodeRelPath);
+
+      const res = await sfClient.fsRequest(
+        id,
+        { op: "read", path: normPath },
+        NODE_FS_TIMEOUT_MS,
+        c.req.raw.signal,
+      );
+      if (!res.ok) return c.json({ error: res.error || "Failed to read artifact" }, 404);
+      const buf = Buffer.from(res.content_b64 ?? "", "base64");
+      if (buf.length > 5 * 1024 * 1024) {
+        return c.json({ error: "Artifact exceeds 5 MB preview limit." }, 413);
+      }
+
+      const ext = normPath.split(".").pop()?.toLowerCase() ?? "";
+      const imageMimes: Record<string, string> = {
+        png: "image/png",
+        jpg: "image/jpeg",
+        jpeg: "image/jpeg",
+        webp: "image/webp",
+        gif: "image/gif",
+        svg: "image/svg+xml",
+      };
+      if (ext in imageMimes) {
+        return c.json({
+          path: rawPath,
+          kind: "image",
+          mimeType: imageMimes[ext],
+          dataUrl: `data:${imageMimes[ext]};base64,${buf.toString("base64")}`,
+          size: buf.length,
+        });
+      }
+
+      if (isLikelyBinaryBuffer(buf)) {
+        return c.json({ error: "Binary artifact cannot be previewed as text." }, 415);
+      }
+
+      return c.json({
+        path: rawPath,
+        kind: ext === "html" || ext === "htm" ? "html" : ext === "md" || ext === "markdown" ? "markdown" : "text",
+        language: inferLanguage(normPath),
+        content: buf.toString("utf8"),
+        hash: sha256(buf),
+        size: buf.length,
+      });
+    } catch (err) {
+      return nodeRouteError(c, err);
+    }
+  });
 }

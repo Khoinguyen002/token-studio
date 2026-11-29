@@ -2,6 +2,9 @@ import type {
   ActiveSessionRuntimeSummary,
   AdapterId,
   AdapterStatus,
+  AgyNodeStatus,
+  AgyRemoteSessionSummary,
+  AgySessionRuntimeState,
   AttachedContext,
   BackgroundTaskSummary,
   CompactSessionResult,
@@ -289,8 +292,10 @@ export const api = {
     title?: string;
     adapterId?: AdapterId;
     model?: string;
+    thinkingLevel?: string;
     permissionMode?: PermissionMode;
     nodeId?: string | null;
+    externalSessionId?: string;
   }) =>
     requestJson<{ session: SessionSummary }>("/api/sessions", {
       method: "POST",
@@ -302,7 +307,7 @@ export const api = {
       qs.set("turnLimit", String(options.turnLimit));
     }
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return requestJson<{ session: SessionDetail }>(
+    return requestJson<{ session: SessionDetail; agyRuntime?: AgySessionRuntimeState | null }>(
       `/api/sessions/${encodeURIComponent(id)}${suffix}`,
       { signal },
     );
@@ -320,6 +325,7 @@ export const api = {
       archived?: boolean;
       adapterId?: AdapterId;
       model?: string;
+      thinkingLevel?: string | null;
       permissionMode?: PermissionMode;
       workDir?: string;
       projectId?: string | null;
@@ -980,4 +986,28 @@ export const api = {
       currentIp: string;
       currentEmail: string | null;
     }>("/api/notifications/access-ips"),
+
+  // Antigravity ACP (Node-side Strict Thin Client)
+  getNodeAgyStatus: (nodeId: string, refresh = false) =>
+    requestJson<{ status: AgyNodeStatus }>(
+      `/api/nodes/${encodeURIComponent(nodeId)}/agy/status${refresh ? "?refresh=1" : ""}`,
+    ),
+  listNodeAgySessions: (nodeId: string, projectPath = "") =>
+    requestJson<{ sessions: AgyRemoteSessionSummary[] }>(
+      `/api/nodes/${encodeURIComponent(nodeId)}/agy/sessions${projectPath ? `?projectPath=${encodeURIComponent(projectPath)}` : ""}`,
+    ),
+  readNodeAgyArtifact: (nodeId: string, artifactPath: string) =>
+    requestJson<
+      | { path: string; kind: "image"; mimeType: string; dataUrl: string; size: number }
+      | {
+          path: string;
+          kind: "markdown" | "html" | "text";
+          language: string;
+          content: string;
+          hash: string;
+          size: number;
+        }
+    >(
+      `/api/nodes/${encodeURIComponent(nodeId)}/agy/artifact?path=${encodeURIComponent(artifactPath)}`,
+    ),
 };

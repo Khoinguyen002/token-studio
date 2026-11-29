@@ -1,6 +1,7 @@
 import {
   isNightDiscountActive,
   type AdapterStatus,
+  type AgyNodeStatus,
   type FleetHubInfo,
   type SessionContextStats,
   type RemoteNodeSummary,
@@ -564,6 +565,29 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     return () => window.clearInterval(timer);
   }, [refreshNodes]);
 
+  const [agyStatusByNode, setAgyStatusByNode] = useState<Record<string, AgyNodeStatus | null>>({});
+  const [agyStatusLoading, setAgyStatusLoading] = useState(false);
+  const refreshAgyNodeStatus = useCallback(
+    async (force = false) => {
+      if (!workspaceNodeId) return;
+      setAgyStatusLoading(true);
+      try {
+        const res = await api.getNodeAgyStatus(workspaceNodeId, force);
+        setAgyStatusByNode((prev) => ({ ...prev, [workspaceNodeId]: res.status }));
+      } catch {
+        // leave previous status intact on transient probe error
+      } finally {
+        setAgyStatusLoading(false);
+      }
+    },
+    [workspaceNodeId],
+  );
+  useEffect(() => {
+    if (!workspaceNodeId) return;
+    void refreshAgyNodeStatus(false);
+  }, [workspaceNodeId, refreshAgyNodeStatus]);
+  const activeAgyNodeStatus = agyStatusByNode[workspaceNodeId] ?? null;
+
   const handleSelectWorkspace = useCallback(
     (nodeId: string) => {
       navigate(`/node/${encodeURIComponent(nodeId)}`);
@@ -967,6 +991,14 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         projects={studio.projects}
         adapters={adapters}
         models={visibleModels}
+        agyNodeStatus={activeAgyNodeStatus}
+        agyNodeStatusLoading={agyStatusLoading}
+        onRefreshAgyStatus={() => void refreshAgyNodeStatus(true)}
+        agyRuntime={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (studio.agyRuntimeBySession[activeSession.id] ?? null)
+            : null
+        }
         nightDiscountActive={nightDiscountActive}
         runningMap={studio.runningMap}
         draft={activeDraft}
@@ -1019,6 +1051,16 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         onAbort={() => {
           if (activeSession) studio.abortSession(activeSession.id);
         }}
+        onRespondPermission={(requestId, optionId, allow) => {
+          if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+            studio.respondPermission(activeSession.id, requestId, optionId, allow);
+          }
+        }}
+        onRespondElicitation={(requestId, action, content) => {
+          if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+            studio.respondElicitation(activeSession.id, requestId, action, content);
+          }
+        }}
         onCreateConversation={async () => {
           try {
             await studio.createConversation({ model: defaultNewModel });
@@ -1043,10 +1085,31 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           setSettingsInitialProjectId(projId);
           setSettingsOpen(true);
         }}
-        slashCommands={slashCommands}
-        slashCommandsLoading={slashCommandsLoading}
-        slashCommandsError={slashCommandsError}
-        onSlashPaletteOpen={handleSlashPaletteOpen}
+        slashCommands={
+          activeSession?.adapterId === "agy-acp"
+            ? (
+                (activeSession.id !== DRAFT_SESSION_ID
+                  ? studio.agyRuntimeBySession[activeSession.id]?.availableCommands
+                  : undefined) ?? []
+              ).map((cmd) => {
+                const normalized = cmd.name.startsWith("/") ? cmd.name : `/${cmd.name}`;
+                return {
+                  id: `agy:${cmd.name}`,
+                  command: normalized,
+                  label: normalized,
+                  kind: "skill" as const,
+                  description:
+                    cmd.description ||
+                    (cmd.inputHint ? `Input: ${cmd.inputHint}` : "Antigravity native command"),
+                  source: "node" as const,
+                  loadMode: "on-demand" as const,
+                };
+              })
+            : slashCommands
+        }
+        slashCommandsLoading={activeSession?.adapterId === "agy-acp" ? false : slashCommandsLoading}
+        slashCommandsError={activeSession?.adapterId === "agy-acp" ? undefined : slashCommandsError}
+        onSlashPaletteOpen={activeSession?.adapterId === "agy-acp" ? undefined : handleSlashPaletteOpen}
         turnLlmCounts={turnLlmCounts}
         contextStats={sessionContextStats}
         isCompacting={Boolean(activeSession && studio.compactingSessionId === activeSession.id)}

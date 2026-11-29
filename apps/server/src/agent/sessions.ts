@@ -62,6 +62,7 @@ export interface SessionTaskServices {
   nodeMcpServer?: import("../nodes/mcp-server.js").NodeMcpServer;
   extMcpProxy?: import("../extensions/mcp-proxy.js").ExtMcpProxy;
   sfClient?: import("../nodes/sf-client.js").SfClient;
+  agyManager?: import("../agy/runtime-manager.js").AgyAcpRuntimeManager;
 }
 
 function backgroundTasksPromptBlock(isRemoteNode: boolean): string {
@@ -298,6 +299,7 @@ interface ActiveTurnRuntime {
 
 export class AgentSessionManager {
   private readonly activeTurns = new Map<string, ActiveTurnRuntime>();
+  private readonly autonomousTurns = new Map<string, ActiveTurnRuntime>();
   private readonly compactingSessions = new Set<string>();
   private readonly titlingSessions = new Set<string>();
   private readonly deletingSessions = new Set<string>();
@@ -337,6 +339,265 @@ export class AgentSessionManager {
 
   setTaskServices(services: SessionTaskServices): void {
     this.taskServices = services;
+    services.agyManager?.setCallbacks({
+      onRuntimeUpdated: (sessionId, runtime) => {
+        this.broadcast({
+          type: "agy_runtime_updated",
+          sessionId,
+          runtime,
+        });
+      },
+      onSessionTitleUpdated: (sessionId, title) => {
+        if (this.deletingSessions.has(sessionId)) return;
+        const session = this.repo.getSession(sessionId);
+        if (!session || session.title === title) return;
+        const now = Date.now();
+        this.repo.updateSession(sessionId, { title });
+        this.broadcast({
+          type: "session_updated",
+          sessionId,
+          title,
+          updatedAt: now,
+          lastMessageAt: session.lastMessageAt,
+        });
+      },
+      onAutonomousEvent: (sessionId, event) => {
+        this.handleAgyAutonomousEvent(sessionId, event);
+      },
+      onAutonomousSettled: (sessionId) => {
+        this.settleAgyAutonomousTurn(sessionId);
+      },
+    });
+  }
+
+  resolvePermission(
+    sessionId: string,
+    requestId: string,
+    optionId: string,
+    allow: boolean,
+  ): boolean {
+    return this.taskServices?.agyManager?.resolvePermission(sessionId, requestId, optionId, allow) ?? false;
+  }
+
+  resolveElicitation(
+    sessionId: string,
+    requestId: string,
+    action: "accept" | "decline" | "cancel",
+    content?: Record<string, unknown>,
+  ): boolean {
+    return (
+      this.taskServices?.agyManager?.resolveElicitation(sessionId, requestId, action, content) ??
+      false
+    );
+  }
+
+  getAgyRuntimeState(sessionId: string) {
+    return this.taskServices?.agyManager?.getRuntimeState(sessionId) ?? null;
+  }
+
+  private handleAgyAutonomousEvent(sessionId: string, event: StudioEvent): void {
+    if (this.shuttingDown || this.deletingSessions.has(sessionId)) return;
+    if (this.activeTurns.has(sessionId)) return;
+
+    let rt = this.autonomousTurns.get(sessionId);
+    if (!rt) {
+      const session = this.repo.getSession(sessionId);
+      if (!session) return;
+      const turnId = crypto.randomUUID();
+      const startedAt = Date.now();
+      const storedTurn = this.repo.createTurn({
+        id: turnId,
+        sessionId,
+        trigger: "wakeup",
+        prompt: "",
+        adapterId: "agy-acp",
+        model: session.model,
+        thinkingLevel: session.thinkingLevel ?? null,
+        permissionMode: session.permissionMode,
+        status: "running",
+        startedAt,
+      });
+      rt = {
+        sessionId,
+        turnId,
+        seq: storedTurn.seq,
+        workDir: session.workDir,
+        permissionMode: session.permissionMode,
+        status: "running",
+        abortController: new AbortController(),
+        startedAt,
+        eventSeq: 0,
+        thinking: "",
+        text: "",
+        tools: [],
+        blocks: [],
+        permissions: [],
+        dirty: false,
+        flushTimer: null,
+        donePromise: Promise.resolve(),
+        thinkingDeltaCount: 0,
+        textDeltaCount: 0,
+        maxTextDeltaChars: 0,
+        maxTextDeltaGapMs: 0,
+      };
+      this.autonomousTurns.set(sessionId, rt);
+      rt.eventSeq += 1;
+      this.broadcast({
+        type: "turn_start",
+        sessionId,
+        turnId,
+        trigger: "wakeup",
+        seq: storedTurn.seq,
+        prompt: "",
+        adapterId: "agy-acp",
+        model: session.model,
+        permissionMode: session.permissionMode,
+        status: "running",
+        timestamp: startedAt,
+        eventSeq: rt.eventSeq,
+      });
+    }
+
+    rt.eventSeq += 1;
+    const stamped = {
+      ...event,
+      ...("turnId" in event ? { turnId: rt.turnId } : {}),
+      eventSeq: rt.eventSeq,
+    } as StudioEvent;
+    this.applyEventToRuntime(rt, stamped);
+    this.broadcast(stamped);
+  }
+
+  private settleAgyAutonomousTurn(sessionId: string): void {
+    const rt = this.autonomousTurns.get(sessionId);
+    if (!rt) return;
+    this.autonomousTurns.delete(sessionId);
+    if (rt.flushTimer) {
+      clearTimeout(rt.flushTimer);
+      rt.flushTimer = null;
+    }
+    const finishedAt = Date.now();
+    const durationMs = Math.max(0, finishedAt - rt.startedAt);
+    rt.blocks = rt.blocks.map((b) =>
+      b.type === "thinking" && b.finishedAt === undefined ? { ...b, finishedAt } : b,
+    );
+    const finalStatus: TurnStatus = rt.error ? "error" : "completed";
+    if (!this.deletingSessions.has(sessionId)) {
+      try {
+        this.repo.finishTurn(rt.turnId, {
+          thinking: rt.thinking,
+          text: rt.text,
+          tools: rt.tools,
+          blocks: rt.blocks,
+          permissions: rt.permissions,
+          usage: rt.usage,
+          error: rt.error,
+          status: finalStatus,
+          finishedAt,
+          durationMs,
+        });
+      } catch {
+        // ignore if session deleted concurrently
+      }
+      rt.eventSeq += 1;
+      this.broadcast({
+        type: "turn_done",
+        sessionId,
+        turnId: rt.turnId,
+        status: finalStatus,
+        durationMs,
+        eventSeq: rt.eventSeq,
+      });
+    }
+  }
+
+  private applyEventToRuntime(rt: ActiveTurnRuntime, stamped: StudioEvent): void {
+    switch (stamped.type) {
+      case "thinking_delta": {
+        const now = Date.now();
+        const res = appendTurnBlockDelta(rt.blocks, "thinking", stamped.delta, stamped.blockId, now);
+        rt.blocks = res.blocks;
+        const sep =
+          res.startedNewBlock &&
+          rt.thinking.length > 0 &&
+          !rt.thinking.endsWith("\n") &&
+          !stamped.delta.startsWith("\n")
+            ? "\n\n"
+            : "";
+        rt.thinking += sep + stamped.delta;
+        this.scheduleFlush(rt, false);
+        break;
+      }
+      case "text_delta": {
+        const now = Date.now();
+        const res = appendTurnBlockDelta(rt.blocks, "text", stamped.delta, stamped.blockId, now);
+        rt.blocks = res.blocks;
+        const sep =
+          res.startedNewBlock &&
+          rt.text.length > 0 &&
+          !rt.text.endsWith("\n") &&
+          !stamped.delta.startsWith("\n")
+            ? "\n\n"
+            : "";
+        rt.text += sep + stamped.delta;
+        this.scheduleFlush(rt, false);
+        break;
+      }
+      case "tool_call": {
+        const now = Date.now();
+        const existingTool = rt.tools.find((t) => t.id === stamped.toolCallId);
+        if (existingTool) {
+          existingTool.input = stamped.input;
+        } else {
+          rt.tools.push({
+            id: stamped.toolCallId,
+            name: stamped.toolName,
+            input: stamped.input,
+            startedAt: now,
+          });
+          rt.blocks = appendTurnToolBlock(rt.blocks, stamped.toolCallId, now);
+        }
+        this.scheduleFlush(rt, true);
+        break;
+      }
+      case "tool_result": {
+        const existing = rt.tools.find((t) => t.id === stamped.toolCallId);
+        if (existing) {
+          existing.output = stamped.output;
+          existing.isError = stamped.isError;
+          existing.finishedAt = Date.now();
+        }
+        this.scheduleFlush(rt, true);
+        break;
+      }
+      case "permission_request":
+        rt.permissions.push({
+          requestId: stamped.requestId,
+          toolName: stamped.toolName,
+          summary: stamped.summary,
+          decision: stamped.decision,
+          options: stamped.options,
+        });
+        this.scheduleFlush(rt, true);
+        break;
+      case "permission_resolved": {
+        const perm = rt.permissions.find((p) => p.requestId === stamped.requestId);
+        if (perm) {
+          perm.decision = stamped.decision;
+          perm.resolvedOptionId = stamped.optionId;
+          this.scheduleFlush(rt, true);
+        }
+        break;
+      }
+      case "usage":
+        rt.usage = stamped.usage;
+        this.scheduleFlush(rt, true);
+        break;
+      case "error":
+        rt.error = stamped.message;
+        this.scheduleFlush(rt, true);
+        break;
+    }
   }
 
   broadcastEvent(event: StudioEvent): void {
@@ -425,7 +686,7 @@ export class AgentSessionManager {
   ): SessionDetail | null {
     const detail = this.repo.getSessionWithTurns(sessionId, options);
     if (!detail) return null;
-    const rt = this.activeTurns.get(sessionId);
+    const rt = this.activeTurns.get(sessionId) ?? this.autonomousTurns.get(sessionId);
     if (!rt) return detail;
 
     const turns = detail.turns.map((t) =>
@@ -503,7 +764,9 @@ export class AgentSessionManager {
     // Leave messages queued (visible in UI) when the workdir is gone; runTurn would reject them.
     if (!session.isScratch && !fs.existsSync(session.workDir)) return;
     const defaults = this.getRuntimeDefaults?.();
-    if (!defaults?.apiKey) return;
+    const peek = this.repo.listQueuedMessages(sessionId)[0];
+    if (!peek) return;
+    if (peek.adapterId !== "agy-acp" && !defaults?.apiKey) return;
     const next = this.repo.popNextQueuedMessage(sessionId);
     if (!next) return;
     this.broadcastQueueUpdated(sessionId);
@@ -513,10 +776,11 @@ export class AgentSessionManager {
         prompt: next.prompt,
         adapterId: next.adapterId,
         model: next.model,
+        thinkingLevel: session.thinkingLevel,
         permissionMode: next.permissionMode,
         trigger: next.trigger ?? "user",
-        apiKey: defaults.apiKey,
-        globalSystemPrompt: defaults.globalSystemPrompt,
+        apiKey: defaults?.apiKey ?? "",
+        globalSystemPrompt: defaults?.globalSystemPrompt,
         attachedContext: next.attachedContext,
       },
       { fromQueue: true },
@@ -578,7 +842,7 @@ export class AgentSessionManager {
       throw new SessionQueueError("Session đang compact context — chờ xong rồi gửi ngay.", 409);
     }
     const defaults = this.getRuntimeDefaults?.();
-    if (!defaults?.apiKey) {
+    if (msg.adapterId !== "agy-acp" && !defaults?.apiKey) {
       throw new SessionQueueError("Missing Alibaba Token Plan API Key. Configure it in Settings first.", 400);
     }
 
@@ -609,9 +873,10 @@ export class AgentSessionManager {
       prompt: taken.prompt,
       adapterId: taken.adapterId,
       model: taken.model,
+      thinkingLevel: session.thinkingLevel,
       permissionMode: taken.permissionMode,
-      apiKey: defaults.apiKey,
-      globalSystemPrompt: defaults.globalSystemPrompt,
+      apiKey: defaults?.apiKey ?? "",
+      globalSystemPrompt: defaults?.globalSystemPrompt,
       attachedContext: taken.attachedContext,
     });
     return { ok: true, abortedActive: wasActive };
@@ -638,6 +903,12 @@ export class AgentSessionManager {
     }
     const detail = this.repo.getSessionWithTurns(sessionId);
     if (!detail) throw new SessionRevertError("Session not found.", 404);
+    if (detail.adapterId === "agy-acp") {
+      throw new SessionRevertError(
+        "Phiên Antigravity ACP (Thin Client) giữ lịch sử native trên máy node nên không hỗ trợ revert/replay. Hãy tạo phiên mới.",
+        400,
+      );
+    }
     const target = detail.turns.find((t) => t.id === turnId);
     if (!target) throw new SessionRevertError("Turn not found in this session.", 404);
 
@@ -748,6 +1019,8 @@ export class AgentSessionManager {
     this.deletingSessions.add(sessionId);
     try {
       await this.abortAndWait(sessionId, 3000);
+      this.settleAgyAutonomousTurn(sessionId);
+      await this.taskServices?.agyManager?.closeSession(sessionId);
       await this.taskServices?.taskManager.killSessionTasks(sessionId);
       this.taskServices?.scheduleManager.cancelSessionJobs(sessionId);
       this.taskServices?.wakeupDispatcher.clearSession(sessionId);
@@ -772,6 +1045,10 @@ export class AgentSessionManager {
     this.shuttingDown = true;
     const ids = [...this.activeTurns.keys()];
     await Promise.all(ids.map((id) => this.abortAndWait(id, timeoutMs)));
+    for (const sid of [...this.autonomousTurns.keys()]) {
+      this.settleAgyAutonomousTurn(sid);
+    }
+    await this.taskServices?.agyManager?.shutdownAll();
   }
 
   private scheduleFlush(rt: ActiveTurnRuntime, immediate = false): void {
@@ -817,12 +1094,14 @@ export class AgentSessionManager {
     prompt: string;
     adapterId: AdapterId;
     model: string;
+    thinkingLevel?: string;
     permissionMode: PermissionMode;
     apiKey: string;
     globalSystemPrompt?: string;
     attachedContext?: AttachedContext[];
   }, opts?: { fromQueue?: boolean }): Promise<void> {
     const trigger: TurnTrigger = params.trigger ?? "user";
+    const isAgyAcp = params.adapterId === "agy-acp";
     // An explicit send (user or Send-now) resumes queue auto-drain after a manual Stop.
     if (trigger === "user" && !opts?.fromQueue) this.queuePaused.delete(params.sessionId);
     if (this.shuttingDown) {
@@ -881,20 +1160,53 @@ export class AgentSessionManager {
       return;
     }
 
-    if (session.nodeId && params.adapterId !== "codex") {
+    if (session.nodeId && params.adapterId !== "codex" && params.adapterId !== "agy-acp") {
       this.broadcast({
         type: "error",
         sessionId: params.sessionId,
         turnId: "unsupported-adapter",
         code: "NODE_ADAPTER_UNSUPPORTED",
-        message: `Remote node workspaces currently require the Codex adapter (selected: ${params.adapterId}). Switch adapter to Codex to work on this node.`,
+        message: `Remote node workspaces support Codex or Antigravity ACP (selected: ${params.adapterId}).`,
       });
       return;
     }
 
+    // Strict Thin Client boundary: never mix or replay cross-model history between Codex and Antigravity ACP.
+    if (
+      session.turnCount > 0 &&
+      (session.adapterId === "agy-acp") !== isAgyAcp
+    ) {
+      this.broadcast({
+        type: "error",
+        sessionId: params.sessionId,
+        turnId: "engine-locked",
+        code: "ENGINE_SWITCH_BLOCKED",
+        message:
+          "Cannot switch between Antigravity ACP and Codex in an existing conversation. Start a new session to switch engine.",
+      });
+      return;
+    }
+
+    if (isAgyAcp && trigger !== "user") {
+      this.broadcast({
+        type: "error",
+        sessionId: params.sessionId,
+        turnId: "thin-client-only",
+        code: "THIN_CLIENT_INTERACTIVE_ONLY",
+        message:
+          "Antigravity ACP (Strict Thin Client) only runs interactive human-typed prompts.",
+      });
+      return;
+    }
+
+    // Settle any autonomous native wakeup turn before starting the new user turn
+    if (isAgyAcp && this.autonomousTurns.has(params.sessionId)) {
+      this.settleAgyAutonomousTurn(params.sessionId);
+    }
+
     // Ensure working directory exists (auto-create scratch dir if needed; reject deleted project folder)
     // Node sessions: the agent's native tools run in a server-side scratch dir;
-    // real work happens on the node through the studio_node MCP tools.
+    // real work happens on the node through the studio_node MCP tools (Codex) or directly on the node (agy-acp).
     let workDir = session.workDir;
     if (session.nodeId) {
       workDir = ensureScratchDir(session.id);
@@ -912,7 +1224,7 @@ export class AgentSessionManager {
       return;
     }
 
-    // Reset externalSessionId if adapter changed
+    // Reset externalSessionId if adapter changed (only reachable when turnCount === 0)
     let externalSessionId = session.externalSessionId;
     if (session.adapterId !== params.adapterId) {
       externalSessionId = undefined;
@@ -926,7 +1238,9 @@ export class AgentSessionManager {
     const startedAt = Date.now();
     const statsBefore = this.registry.semaphore.stats();
     const initialStatus: "queued" | "running" =
-      statsBefore.active >= statsBefore.max ? "queued" : "running";
+      !isAgyAcp && statsBefore.active >= statsBefore.max ? "queued" : "running";
+
+    const resolvedThinkingLevel = params.thinkingLevel ?? session.thinkingLevel;
 
     const storedTurn = this.repo.createTurn({
       id: turnId,
@@ -936,6 +1250,7 @@ export class AgentSessionManager {
       attachedContext: params.attachedContext,
       adapterId: params.adapterId,
       model: params.model,
+      thinkingLevel: resolvedThinkingLevel ?? null,
       permissionMode: params.permissionMode,
       status: initialStatus,
       startedAt,
@@ -952,8 +1267,6 @@ export class AgentSessionManager {
       session.title.startsWith("Session ") ||
       (truncatedPrompt.length > 0 && session.title === truncatedPrompt);
     if (trigger === "user" && storedTurn.seq === 1 && titleIsAuto) {
-      // Empty prompt + attachments only: keep current title as placeholder; the
-      // LLM label can still be generated from the attachments.
       const autoTitle = truncatedPrompt || session.title;
       this.repo.updateSession(session.id, { title: autoTitle, lastMessageAt: startedAt });
       this.broadcast({
@@ -963,15 +1276,17 @@ export class AgentSessionManager {
         updatedAt: startedAt,
         lastMessageAt: startedAt,
       });
-      // Async LLM label replaces the placeholder when ready; never blocks the turn.
-      this.maybeGenerateTitle({
-        sessionId: session.id,
-        placeholderTitle: autoTitle,
-        prompt: params.prompt,
-        attachedContext: params.attachedContext,
-        apiKey: params.apiKey,
-        sessionModel: session.model,
-      });
+      // For agy-acp, let Antigravity emit its own native session_info_update title instead of calling Alibaba LLM
+      if (!isAgyAcp) {
+        this.maybeGenerateTitle({
+          sessionId: session.id,
+          placeholderTitle: autoTitle,
+          prompt: params.prompt,
+          attachedContext: params.attachedContext,
+          apiKey: params.apiKey,
+          sessionModel: session.model,
+        });
+      }
     } else {
       this.broadcast({
         type: "session_updated",
@@ -1143,6 +1458,7 @@ export class AgentSessionManager {
             toolName: stamped.toolName,
             summary: stamped.summary,
             decision: stamped.decision,
+            options: stamped.options,
           });
           this.obs?.bus.info(
             "agent",
@@ -1157,6 +1473,15 @@ export class AgentSessionManager {
           );
           this.scheduleFlush(rt, true);
           break;
+        case "permission_resolved": {
+          const existingPerm = rt.permissions.find((p) => p.requestId === stamped.requestId);
+          if (existingPerm) {
+            existingPerm.decision = stamped.decision;
+            existingPerm.resolvedOptionId = stamped.optionId;
+            this.scheduleFlush(rt, true);
+          }
+          break;
+        }
         case "usage":
           rt.usage = stamped.usage;
           this.scheduleFlush(rt, true);
@@ -1350,7 +1675,7 @@ export class AgentSessionManager {
     let nodeMcp: import("@studio/protocol").NodeMcpConfig | undefined;
     let extMcp: import("@studio/protocol").ExtMcpTurnConfig | undefined;
     const proxyConfig =
-      this.obs && params.apiKey
+      !isAgyAcp && this.obs && params.apiKey
         ? this.obs.proxy.issueTurnProxyConfig({
             sessionId: session.id,
             turnId,
@@ -1363,6 +1688,44 @@ export class AgentSessionManager {
         : undefined;
 
     try {
+      if (isAgyAcp) {
+        const agyManager = this.taskServices?.agyManager;
+        if (!agyManager) {
+          throw new Error("Antigravity ACP runtime manager is not initialized.");
+        }
+        const project = session.projectId ? this.repo.getProject(session.projectId) : null;
+        const nodeProjectPath =
+          session.nodeId && project && project.nodeId === session.nodeId ? project.path : "";
+        const result = await agyManager.runTurn({
+          sessionId: session.id,
+          turnId,
+          nodeId: session.nodeId!,
+          projectPath: nodeProjectPath,
+          prompt: params.prompt,
+          model: params.model,
+          thinkingLevel: resolvedThinkingLevel,
+          permissionMode: params.permissionMode,
+          externalSessionId,
+          attachedContext: params.attachedContext,
+          onExternalSessionId: (extId) => {
+            if (!extId || extId === nextExternalSessionId) return;
+            nextExternalSessionId = extId;
+            if (!this.deletingSessions.has(session.id)) {
+              try {
+                this.repo.updateSession(session.id, { externalSessionId: extId });
+              } catch {
+                // ignore if session removed concurrently
+              }
+            }
+          },
+          emit: adapterEmit,
+          signal: abortController.signal,
+        });
+        aborted = Boolean(result.aborted) || abortController.signal.aborted;
+        if (result.externalSessionId) {
+          nextExternalSessionId = result.externalSessionId;
+        }
+      } else {
       release = await this.registry.semaphore.acquire(abortController.signal);
 
       if (rt.status !== "running") {
@@ -1658,6 +2021,7 @@ export class AgentSessionManager {
       if (adapter.supportsResume && result.externalSessionId) {
         nextExternalSessionId = result.externalSessionId;
       }
+      }
     } catch (err) {
       if (abortController.signal.aborted) {
         aborted = true;
@@ -1910,7 +2274,7 @@ export class AgentSessionManager {
       });
 
       this.scheduleQueueDrain(session.id);
-      this.taskServices?.wakeupDispatcher.onTurnFinished(session.id);
+      this.taskServices?.wakeupDispatcher?.onTurnFinished(session.id);
       resolveDone();
     }
   }
@@ -2001,6 +2365,12 @@ export class AgentSessionManager {
     const session = this.repo.getSessionWithTurns(params.sessionId);
     if (!session) {
       throw new SessionCompactionError("Session not found.", 404);
+    }
+    if (session.adapterId === "agy-acp") {
+      throw new SessionCompactionError(
+        "Phiên Antigravity ACP (Thin Client) dùng context compaction native của `agy` (không dùng summary handover của Token Studio).",
+        400,
+      );
     }
     if (session.turns.length === 0) {
       throw new SessionCompactionError("Session has no turns to compact.", 400);

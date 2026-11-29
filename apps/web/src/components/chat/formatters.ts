@@ -44,6 +44,8 @@ export function extractRelativeToolFile(input: unknown, workDir: string): string
     (typeof obj.file_path === "string" && obj.file_path) ||
     (typeof obj.path === "string" && obj.path) ||
     (typeof obj.target_file === "string" && obj.target_file) ||
+    (typeof obj.TargetFile === "string" && obj.TargetFile) ||
+    (typeof obj.AbsolutePath === "string" && obj.AbsolutePath) ||
     null;
   if (!raw) return null;
   if (workDir) {
@@ -70,6 +72,8 @@ export function extractToolRawFileName(
       (typeof rec.file_path === "string" && rec.file_path) ||
       (typeof rec.path === "string" && rec.path) ||
       (typeof rec.target_file === "string" && rec.target_file) ||
+      (typeof rec.TargetFile === "string" && rec.TargetFile) ||
+      (typeof rec.AbsolutePath === "string" && rec.AbsolutePath) ||
       (typeof rec.destPath === "string" && rec.destPath) ||
       (typeof rec.attachment === "string" && rec.attachment) ||
       null;
@@ -86,6 +90,7 @@ export function summarizeToolHint(toolName: string, input: unknown): string | nu
   const obj = input as Record<string, unknown>;
   if (typeof obj.cmd === "string") return cleanShellCommand(obj.cmd);
   if (typeof obj.command === "string") return cleanShellCommand(obj.command);
+  if (typeof obj.CommandLine === "string") return cleanShellCommand(obj.CommandLine);
   if (typeof obj.query === "string") return obj.query;
   if (typeof obj.url === "string") return obj.url;
   if (typeof obj.pattern === "string") return obj.pattern;
@@ -136,13 +141,25 @@ export function friendlyToolName(toolName: string): string {
 
 export function getToolCategory(toolName: string): "read" | "edit" | "command" | "search" | "other" {
   const lower = toolBaseName(toolName);
-  if (lower === "read" || lower === "read_file" || lower === "node_read" || lower === "node_read_image" || lower === "node_pull_attachment") return "read";
+  if (
+    lower === "read" ||
+    lower === "read_file" ||
+    lower === "view_file" ||
+    lower === "node_read" ||
+    lower === "node_read_image" ||
+    lower === "node_pull_attachment"
+  ) {
+    return "read";
+  }
   if (
     lower === "edit" ||
     lower === "multiedit" ||
     lower === "edit_file" ||
     lower === "write" ||
     lower === "write_file" ||
+    lower === "write_to_file" ||
+    lower === "replace_file_content" ||
+    lower === "multi_replace_file_content" ||
     lower === "filechange" ||
     lower === "node_edit" ||
     lower === "node_write" ||
@@ -153,6 +170,7 @@ export function getToolCategory(toolName: string): "read" | "edit" | "command" |
   if (
     lower === "bash" ||
     lower === "exec_command" ||
+    lower === "run_command" ||
     lower === "shell" ||
     lower === "node_exec" ||
     lower === "run_background_command"
@@ -161,11 +179,15 @@ export function getToolCategory(toolName: string): "read" | "edit" | "command" |
   }
   if (
     lower === "grep" ||
+    lower === "grep_search" ||
     lower === "glob" ||
+    lower === "find_by_name" ||
     lower === "search" ||
     lower === "websearch" ||
     lower === "web_search" ||
+    lower === "google_search" ||
     lower === "webfetch" ||
+    lower === "browse" ||
     lower === "node_grep" ||
     lower === "node_glob"
   ) {

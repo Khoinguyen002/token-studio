@@ -62,9 +62,10 @@ export const AgentPromptRequestSchema = z.object({
   type: z.literal("run_turn"),
   sessionId: z.string().min(1),
   clientTurnId: z.string().min(1).optional(),
-  prompt: z.string().min(1),
+  prompt: z.string(),
   adapterId: AdapterIdSchema,
   model: z.string().min(1),
+  thinkingLevel: z.string().min(1).optional(),
   permissionMode: PermissionModeSchema.default("acceptEdits"),
   attachedContext: z.array(AttachedContextSchema).optional(),
 });
@@ -74,9 +75,27 @@ export const AgentAbortRequestSchema = z.object({
   sessionId: z.string().min(1),
 });
 
+export const AgentPermissionResponseSchema = z.object({
+  type: z.literal("permission_response"),
+  sessionId: z.string().min(1),
+  requestId: z.string().min(1),
+  optionId: z.string().min(1),
+  allow: z.boolean(),
+});
+
+export const AgentElicitationResponseSchema = z.object({
+  type: z.literal("elicitation_response"),
+  sessionId: z.string().min(1),
+  requestId: z.string().min(1),
+  action: z.enum(["accept", "decline", "cancel"]),
+  content: z.record(z.string(), z.unknown()).optional(),
+});
+
 export const AgentClientMessageSchema = z.discriminatedUnion("type", [
   AgentPromptRequestSchema,
   AgentAbortRequestSchema,
+  AgentPermissionResponseSchema,
+  AgentElicitationResponseSchema,
 ]);
 
 export const TerminalClientMessageSchema = z.discriminatedUnion("type", [
@@ -93,6 +112,8 @@ export const NodeConfigOverrideSchema = z.object({
   systemPrompt: z.string().max(32_000).nullable().optional(),
   /** true (default) = append after inherited layers; false = replace them. */
   appendToGlobalPrompt: z.boolean().optional(),
+  /** Optional custom path to the `agy` binary on this node (default: `agy` on PATH). */
+  agyAcpBinary: z.string().trim().min(1).max(512).nullable().optional(),
 });
 export type NodeConfigOverride = z.infer<typeof NodeConfigOverrideSchema>;
 

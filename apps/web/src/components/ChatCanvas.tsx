@@ -3,6 +3,8 @@ import {
   type ActiveSessionRuntimeSummary,
   type AdapterId,
   type AdapterStatus,
+  type AgyNodeStatus,
+  type AgySessionRuntimeState,
   type AttachedContext,
   type BackgroundTaskSummary,
   type FileNode,
@@ -58,6 +60,7 @@ import { api, buildApiAssetUrl } from "../lib/api";
 import { mediaBaseName, mediaKindFromMime, mediaKindFromName } from "../lib/media";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 import { cn } from "../lib/cn";
+import { AgyRuntimeStrip } from "./chat/AgyPanels";
 import { ChatComposer, SANDBOX_MODES } from "./chat/ChatComposer";
 import {
   formatBytes,
@@ -89,6 +92,10 @@ interface ChatCanvasProps {
   projects: ProjectRecord[];
   adapters: AdapterStatus[];
   models: TokenPlanModel[];
+  agyNodeStatus?: AgyNodeStatus | null;
+  agyNodeStatusLoading?: boolean;
+  onRefreshAgyStatus?: () => void;
+  agyRuntime?: AgySessionRuntimeState | null;
   nightDiscountActive: boolean;
   runningMap: Record<string, ActiveSessionRuntimeSummary>;
   draft: string;
@@ -106,6 +113,7 @@ interface ChatCanvasProps {
   onUpdateSessionPrefs: (patch: {
     adapterId?: AdapterId;
     model?: string;
+    thinkingLevel?: string | null;
     permissionMode?: PermissionMode;
     projectId?: string | null;
   }) => Promise<void>;
@@ -114,10 +122,17 @@ interface ChatCanvasProps {
     opts: {
       adapterId: AdapterId;
       model: string;
+      thinkingLevel?: string;
       permissionMode: PermissionMode;
     },
   ) => void;
   onAbort: () => void;
+  onRespondPermission?: (requestId: string, optionId: string, allow: boolean) => void;
+  onRespondElicitation?: (
+    requestId: string,
+    action: "accept" | "decline" | "cancel",
+    content?: Record<string, unknown>,
+  ) => void;
   onCreateConversation: () => Promise<void>;
   onOpenAddProject: () => void;
   onOpenSettings: () => void;
@@ -238,6 +253,10 @@ export function ChatCanvas({
   projects,
   adapters,
   models,
+  agyNodeStatus,
+  agyNodeStatusLoading = false,
+  onRefreshAgyStatus,
+  agyRuntime,
   nightDiscountActive,
   runningMap,
   draft,
@@ -255,6 +274,8 @@ export function ChatCanvas({
   onUpdateSessionPrefs,
   onSendPrompt,
   onAbort,
+  onRespondPermission,
+  onRespondElicitation,
   onCreateConversation,
   onOpenAddProject,
   onOpenSettings,
@@ -1049,7 +1070,7 @@ export function ChatCanvas({
                           <Hash className="w-4 h-4" />
                         </Button>
                       )}
-                      {onCompactSession && (
+                      {onCompactSession && session.adapterId !== "agy-acp" && (
                         <Button
                           variant="bare"
                           size="icon-md"
@@ -1735,7 +1756,9 @@ export function ChatCanvas({
                 const isLastTurn = idx === session.turns.length - 1;
                 const isHistorical =
                   !isLastTurn && turn.status !== "running" && turn.status !== "queued";
+                const isAgyTurnSession = session.adapterId === "agy-acp";
                 const canResume =
+                  !isAgyTurnSession &&
                   isLastTurn &&
                   !isRunning &&
                   !isSubmitting &&
@@ -1761,15 +1784,19 @@ export function ChatCanvas({
                         ? "Continue from where you stopped and finish answering my previous request."
                         : stoppedTurn.prompt;
                       onSendPrompt(resumePrompt, {
-                        adapterId: "codex",
+                        adapterId: session.adapterId,
                         model: session.model || stoppedTurn.model,
+                        thinkingLevel: session.thinkingLevel,
                         permissionMode: session.permissionMode ?? stoppedTurn.permissionMode,
                       });
                     }}
                     onPreviewImages={openImagePreview}
                     onStreamProgress={scrollToBottomIfNear}
                     onNotify={onNotify}
-                    onRevertTurn={onRevertTurn ? handleRevertTurn : undefined}
+                    onRevertTurn={
+                      onRevertTurn && !isAgyTurnSession ? handleRevertTurn : undefined
+                    }
+                    onRespondPermission={onRespondPermission}
                     revertDisabled={isRunning || isCompacting}
                   />
                 );
@@ -1780,6 +1807,15 @@ export function ChatCanvas({
       </div>
       <PullToRefresh scrollRef={scrollRef} headerRef={headerRef} />
 
+      {/* Antigravity Native Runtime Strip (bg tasks, timers, subagents, artifacts, elicitations) */}
+      {session.adapterId === "agy-acp" && (
+        <AgyRuntimeStrip
+          runtime={agyRuntime}
+          nodeId={session.nodeId}
+          onRespondElicitation={onRespondElicitation}
+        />
+      )}
+
       {/* Floating Composer */}
       <ChatComposer
         session={session}
@@ -1787,6 +1823,10 @@ export function ChatCanvas({
         projects={projects}
         adapters={adapters}
         models={models}
+        agyNodeStatus={agyNodeStatus}
+        agyNodeStatusLoading={agyNodeStatusLoading}
+        onRefreshAgyStatus={onRefreshAgyStatus}
+        agyRuntime={agyRuntime}
         nightDiscountActive={nightDiscountActive}
         isRunning={isRunning}
         isSubmitting={isSubmitting}

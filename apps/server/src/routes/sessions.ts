@@ -172,7 +172,9 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
             project.defaultModel ??
             (project.nodeId ? config.nodeOverrides[project.nodeId]?.defaultModel : undefined) ??
             config.defaultModel,
+          thinkingLevel: d.thinkingLevel ?? null,
           permissionMode: d.permissionMode,
+          externalSessionId: d.externalSessionId ?? null,
         });
         return c.json({ session }, 201);
       }
@@ -198,7 +200,9 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         title: d.title ?? "New Conversation",
         adapterId: d.adapterId,
         model: d.model ?? config.nodeOverrides[d.nodeId]?.defaultModel ?? config.defaultModel,
+        thinkingLevel: d.thinkingLevel ?? null,
         permissionMode: d.permissionMode,
+        externalSessionId: d.externalSessionId ?? null,
       });
       return c.json({ session }, 201);
     } catch (err) {
@@ -216,11 +220,13 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       turnLimitNum !== undefined && Number.isFinite(turnLimitNum) && turnLimitNum > 0
         ? Math.min(Math.max(Math.floor(turnLimitNum), 1), 200)
         : undefined;
-    const detail = sessionManager.getSessionWithLiveState(c.req.param("id"), { turnLimit });
+    const sessionId = c.req.param("id");
+    const detail = sessionManager.getSessionWithLiveState(sessionId, { turnLimit });
     if (!detail) {
       return c.json({ error: "Session not found" }, 404);
     }
-    return c.json({ session: detail });
+    const agyRuntime = sessionManager.getAgyRuntimeState(sessionId);
+    return c.json({ session: detail, agyRuntime });
   });
 
   app.get("/api/sessions/:id/turns", (c) => {
@@ -336,6 +342,20 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           return c.json({ error: "nodeId does not match the project's node." }, 400);
         }
       }
+      if (
+        d.adapterId !== undefined &&
+        current.turnCount > 0 &&
+        (current.adapterId === "agy-acp") !== (d.adapterId === "agy-acp")
+      ) {
+        return c.json(
+          {
+            error:
+              "Cannot switch between Antigravity ACP and Codex in an existing conversation. Start a new session instead.",
+          },
+          400,
+        );
+      }
+
       const nextWorkDir = ensureScratchDir(current.id);
       const nextIsScratch = true;
 
@@ -345,6 +365,7 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         archived: d.archived,
         adapterId: d.adapterId,
         model: d.model,
+        thinkingLevel: d.thinkingLevel,
         permissionMode: d.permissionMode,
         kind: nextKind,
         projectId: nextProjectId,

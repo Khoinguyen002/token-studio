@@ -433,12 +433,33 @@ export function attachWebSocketHandler(
                 return;
               }
 
+              if (parsed.data.type === "permission_response") {
+                sessionManager.resolvePermission(
+                  parsed.data.sessionId,
+                  parsed.data.requestId,
+                  parsed.data.optionId,
+                  parsed.data.allow,
+                );
+                return;
+              }
+
+              if (parsed.data.type === "elicitation_response") {
+                sessionManager.resolveElicitation(
+                  parsed.data.sessionId,
+                  parsed.data.requestId,
+                  parsed.data.action,
+                  parsed.data.content,
+                );
+                return;
+              }
+
               void sessionManager.runTurn({
                 sessionId: parsed.data.sessionId,
                 clientTurnId: parsed.data.clientTurnId,
                 prompt: parsed.data.prompt,
                 adapterId: parsed.data.adapterId,
                 model: parsed.data.model,
+                thinkingLevel: parsed.data.thinkingLevel,
                 permissionMode: parsed.data.permissionMode,
                 apiKey: config.tokenPlanApiKey,
                 globalSystemPrompt: config.systemPrompt,

@@ -332,7 +332,12 @@ export function SettingsModal({
   const [nodeOverrides, setNodeOverrides] = useState<
     Record<
       string,
-      { defaultModel?: string | null; systemPrompt?: string | null; appendToGlobalPrompt?: boolean }
+      {
+        defaultModel?: string | null;
+        systemPrompt?: string | null;
+        appendToGlobalPrompt?: boolean;
+        agyAcpBinary?: string | null;
+      }
     >
   >({});
   const [selectedNodeId, setSelectedNodeId] = useState("");
@@ -340,6 +345,7 @@ export function SettingsModal({
   const [nodeModelOverride, setNodeModelOverride] = useState("");
   const [nodeInheritPrompt, setNodeInheritPrompt] = useState(true);
   const [nodePromptOverride, setNodePromptOverride] = useState("");
+  const [nodeAgyBinary, setNodeAgyBinary] = useState("");
   const [inlineCodeColor, setInlineCodeColor] = useState<
     "coastal" | "amber" | "zinc" | "accent" | "custom"
   >("amber");
@@ -546,7 +552,7 @@ export function SettingsModal({
   // Hydrate node override fields whenever the selected node (or saved overrides) change
   const selectedNodeOv = selectedNode ? nodeOverrides[selectedNode.id] : undefined;
   const nodeSyncKey = selectedNode
-    ? `${selectedNode.id}|${selectedNodeOv?.defaultModel ?? ""}|${selectedNodeOv?.systemPrompt ?? ""}|${selectedNodeOv?.appendToGlobalPrompt !== false}`
+    ? `${selectedNode.id}|${selectedNodeOv?.defaultModel ?? ""}|${selectedNodeOv?.systemPrompt ?? ""}|${selectedNodeOv?.appendToGlobalPrompt !== false}|${selectedNodeOv?.agyAcpBinary ?? ""}`
     : "";
   const [prevNodeSyncKey, setPrevNodeSyncKey] = useState("");
   if (selectedNode && prevNodeSyncKey !== nodeSyncKey) {
@@ -555,6 +561,7 @@ export function SettingsModal({
     setNodeModelOverride(selectedNodeOv?.defaultModel ?? defaultModel);
     setNodeInheritPrompt(selectedNodeOv?.appendToGlobalPrompt !== false);
     setNodePromptOverride(selectedNodeOv?.systemPrompt ?? "");
+    setNodeAgyBinary(selectedNodeOv?.agyAcpBinary ?? "");
   }
 
   // Exactly what the server composes for this project (kept in one place, mirrors sessions.ts):
@@ -719,6 +726,7 @@ export function SettingsModal({
           defaultModel: nodeInheritModel ? null : nodeModelOverride,
           systemPrompt: nodePromptOverride.trim() ? nodePromptOverride : null,
           appendToGlobalPrompt: nodeInheritPrompt,
+          agyAcpBinary: nodeAgyBinary.trim() ? nodeAgyBinary.trim() : null,
         },
       };
       await api.updateSettings({ nodeOverrides: next });
@@ -1839,6 +1847,27 @@ export function SettingsModal({
                       {nodeComposedPrompt || "(trống)"}
                     </pre>
                   </div>
+                </div>
+
+                {/* Per-node Antigravity CLI (agy acp) binary override */}
+                <div className="p-3 rounded-xl bg-agy-surface/60 border border-white/[0.07] space-y-2">
+                  <div>
+                    <div className="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-agy-secondary" />
+                      <span>Antigravity CLI binary (`agy acp`)</span>
+                    </div>
+                    <p className="text-[11px] text-zinc-500 mt-0.5">
+                      Tuỳ chọn đường dẫn binary <code className="font-mono text-zinc-300">agy</code> trên node này (để trống = dùng{" "}
+                      <code className="font-mono text-zinc-300">agy</code> trên PATH). Antigravity chạy native trên máy này (Strict Thin Client — không inject system prompt hay MCP từ Hub).
+                    </p>
+                  </div>
+                  <input
+                    type="text"
+                    value={nodeAgyBinary}
+                    onChange={(e) => setNodeAgyBinary(e.target.value)}
+                    placeholder="agy (mặc định theo PATH của node)"
+                    className="w-full bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-agy-accent/50"
+                  />
                 </div>
               </div>
             )}

@@ -203,7 +203,7 @@ test("DB migration v13 -> v14 drops remote_nodes, removes node FK constraints, a
     const db14 = openStudioDatabase(dbPath);
     try {
       const ver = db14.prepare("PRAGMA user_version").get();
-      assert.equal(ver.user_version, 14);
+      assert.ok(ver.user_version >= 14, `Expected schema version >= 14, got ${ver.user_version}`);
 
       const legacyTbl = db14
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'remote_nodes'")

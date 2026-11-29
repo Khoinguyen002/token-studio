@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { PermissionDecision, PermissionOption } from "./agy.js";
 import {
   AdapterIdSchema,
   AttachedContextSchema,
@@ -55,7 +56,9 @@ export interface StoredPermissionEvent {
   requestId: string;
   toolName: string;
   summary: string;
-  decision: "pending" | "auto_allowed" | "auto_denied";
+  decision: PermissionDecision;
+  options?: PermissionOption[];
+  resolvedOptionId?: string;
 }
 
 export type StoredTurnBlock =
@@ -123,6 +126,7 @@ export interface StoredTurn {
   attachedContext?: AttachedContext[];
   adapterId: z.infer<typeof AdapterIdSchema>;
   model: string;
+  thinkingLevel?: string;
   permissionMode: z.infer<typeof PermissionModeSchema>;
   thinking: string;
   text: string;
@@ -151,6 +155,7 @@ export interface SessionSummary {
   title: string;
   adapterId: z.infer<typeof AdapterIdSchema>;
   model: string;
+  thinkingLevel?: string;
   permissionMode: z.infer<typeof PermissionModeSchema>;
   externalSessionId?: string;
   compactedAt?: number;
@@ -236,8 +241,10 @@ export const CreateSessionSchema = z.object({
   title: z.string().trim().min(1).max(160).optional(),
   adapterId: AdapterIdSchema.default("codex"),
   model: z.string().min(1).optional(),
+  thinkingLevel: z.string().trim().min(1).max(60).optional(),
   permissionMode: PermissionModeSchema.default("acceptEdits"),
   nodeId: z.string().min(1).nullable().optional(),
+  externalSessionId: z.string().trim().min(1).max(200).optional(),
 });
 
 export const UpdateSessionSchema = z.object({
@@ -246,6 +253,7 @@ export const UpdateSessionSchema = z.object({
   archived: z.boolean().optional(),
   adapterId: AdapterIdSchema.optional(),
   model: z.string().min(1).optional(),
+  thinkingLevel: z.string().trim().min(1).max(60).nullable().optional(),
   permissionMode: PermissionModeSchema.optional(),
   workDir: z.string().min(1).optional(),
   projectId: z.string().min(1).nullable().optional(),

@@ -1,5 +1,6 @@
 import type { AdapterId, AdapterStatus, AgentEngine } from "@studio/protocol";
 import { AcpAdapter, type AcpAdapterOptions } from "./acp.js";
+import { AgyAcpAdapter } from "./agy-acp.js";
 import { ClaudeCodeAdapter } from "./claude-code.js";
 import { CodexAdapter } from "./codex.js";
 import { OpenCodeAdapter, type OpenCodeAdapterOptions } from "./opencode.js";
@@ -22,6 +23,7 @@ export class AdapterRegistry {
       ["codex", new CodexAdapter()],
       ["opencode", new OpenCodeAdapter(options.opencode)],
       ["acp", new AcpAdapter(options.acp)],
+      ["agy-acp", new AgyAcpAdapter()],
     ]);
   }
 

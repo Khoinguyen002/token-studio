@@ -6,6 +6,7 @@ import { getRequestListener } from "@hono/node-server";
 import { AdapterRegistry } from "@studio/adapters";
 import { Hono } from "hono";
 import { AgentSessionManager } from "./agent/sessions.js";
+import { AgyAcpRuntimeManager } from "./agy/runtime-manager.js";
 import { CloudflareAccessVerifier } from "./auth/cf-access.js";
 import {
   CONVERSATIONS_ROOT,
@@ -262,6 +263,12 @@ const extMcpProxy = new ExtMcpProxy({
 });
 extMcpRef = extMcpProxy;
 
+const agyManager = new AgyAcpRuntimeManager({
+  sfClient,
+  loggerBus,
+  getNodeBinary: (nodeId) => config.nodeOverrides[nodeId]?.agyAcpBinary ?? undefined,
+});
+
 sessionManager.setTaskServices({
   taskManager,
   scheduleManager,
@@ -270,6 +277,7 @@ sessionManager.setTaskServices({
   nodeMcpServer,
   extMcpProxy,
   sfClient,
+  agyManager,
 });
 
 const allowedHostSet = new Set(config.allowedHosts);
@@ -299,6 +307,7 @@ const deps: ServerDeps = {
   config,
   repo,
   sfClient,
+  agyManager,
   registry,
   logStore,
   loggerBus,

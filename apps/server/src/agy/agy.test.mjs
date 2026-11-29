@@ -1,0 +1,883 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { AdapterRegistry } from "@studio/adapters";
+import {
+  buildThinClientPromptBlocks,
+  classifyArtifactPath,
+  isVersionAtLeast,
+  normalizeConfigOptions,
+  pickAcpModeValue,
+} from "../../dist/agy/helpers.js";
+import { AgyAcpRuntimeManager } from "../../dist/agy/runtime-manager.js";
+import { AgentSessionManager, SessionCompactionError } from "../../dist/agent/sessions.js";
+import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
+import { StudioRepository } from "../../dist/db/repository.js";
+
+/**
+ * Create an in-memory mock ACP JSON-RPC 2.0 server stream compatible with `AcpStreamSpawner`.
+ */
+function createMockAcpHarness(handler) {
+  const spawns = [];
+
+  const spawner = async (opts, callbacks) => {
+    let closed = false;
+    let buf = "";
+    const received = [];
+
+    const sendLine = (obj) => {
+      if (closed) return;
+      callbacks.onStdout(Buffer.from(`${JSON.stringify(obj)}\n`, "utf8"));
+    };
+
+    const instance = {
+      opts,
+      received,
+      sendNotification(method, params) {
+        sendLine({ jsonrpc: "2.0", method, params });
+      },
+      sendRequest(id, method, params) {
+        sendLine({ jsonrpc: "2.0", id, method, params });
+      },
+      sendResponse(id, result) {
+        sendLine({ jsonrpc: "2.0", id, result });
+      },
+      sendError(id, code, message, data) {
+        sendLine({ jsonrpc: "2.0", id, error: { code, message, data } });
+      },
+      terminate(exitCode = 0) {
+        if (closed) return;
+        closed = true;
+        callbacks.onExit(exitCode);
+      },
+      get closed() {
+        return closed;
+      },
+    };
+    spawns.push(instance);
+
+    const stream = {
+      get closed() {
+        return closed;
+      },
+      writeStdin(data) {
+        if (closed) return;
+        buf += Buffer.isBuffer(data) ? data.toString("utf8") : String(data);
+        let idx;
+        while ((idx = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          received.push(msg);
+          Promise.resolve(handler(msg, instance)).catch((err) => {
+            if (msg.id !== undefined) {
+              instance.sendError(msg.id, -32603, err instanceof Error ? err.message : String(err));
+            }
+          });
+        }
+      },
+      closeStdin() {
+        // noop
+      },
+      cancel() {
+        instance.terminate(0);
+      },
+    };
+
+    return stream;
+  };
+
+  return { spawner, spawns };
+}
+
+async function waitUntil(fn, timeoutMs = 4000, intervalMs = 20) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await fn();
+    if (res) return res;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms`);
+}
+
+test("helpers: semver, configOptions grouping, safe mode selection, artifact classification & thin prompt blocks", () => {
+  assert.equal(isVersionAtLeast("1.5.10", [1, 5, 10]), true);
+  assert.equal(isVersionAtLeast("v1.6.0-beta.1", [1, 5, 10]), true);
+  assert.equal(isVersionAtLeast("1.5.9", [1, 5, 10]), false);
+  // Unknown / custom version string does not false-warn
+  assert.equal(isVersionAtLeast(undefined, [1, 5, 10]), true);
+
+  const normalized = normalizeConfigOptions([
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      currentValue: "gemini-3.1-pro-high",
+      options: [
+        {
+          group: "Gemini 3",
+          name: "Gemini 3",
+          options: [
+            { value: "gemini-3.1-pro-high", name: "Gemini 3.1 Pro (High)" },
+            { value: "gemini-3-flash", name: "Gemini 3 Flash" },
+          ],
+        },
+      ],
+    },
+    {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      currentValue: "default",
+      options: [
+        { value: "default", name: "Default" },
+        { value: "auto_edit", name: "Accept Edits" },
+        { value: "plan", name: "Plan" },
+        { value: "yolo", name: "YOLO" },
+      ],
+    },
+  ]);
+
+  assert.equal(normalized.length, 2);
+  assert.equal(normalized[0].options.length, 2);
+  assert.equal(normalized[0].options[0].value, "gemini-3.1-pro-high");
+
+  // Strict thin-client invariant: bypassPermissions MUST NOT pick "yolo".
+  const modeOpt = normalized[1];
+  assert.equal(pickAcpModeValue("plan", modeOpt), "plan");
+  assert.equal(pickAcpModeValue("acceptEdits", modeOpt), "auto_edit");
+  assert.equal(pickAcpModeValue("default", modeOpt), "default");
+  const bypassPicked = pickAcpModeValue("bypassPermissions", modeOpt);
+  assert.notEqual(bypassPicked, "yolo");
+
+  // Artifact path classification
+  assert.equal(
+    classifyArtifactPath("/home/user/.gemini/antigravity-cli/brain/s1/implementation_plan.md"),
+    "plan",
+  );
+  assert.equal(
+    classifyArtifactPath("/home/user/.gemini/antigravity-cli/brain/s1/task.md"),
+    "markdown",
+  );
+  assert.equal(
+    classifyArtifactPath("/home/user/.gemini/antigravity-cli/brain/s1/walkthrough.md"),
+    "walkthrough",
+  );
+  assert.equal(
+    classifyArtifactPath("/home/user/.gemini/antigravity-cli/brain/s1/mockup.png"),
+    "image",
+  );
+  assert.equal(classifyArtifactPath("/home/user/project/src/index.ts"), null);
+
+  // Thin-client prompt blocks (with a tiny PNG attachment + workspace selection)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-img-"));
+  try {
+    const imgPath = path.join(tmpDir, "dot.png");
+    fs.writeFileSync(imgPath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    const blocks = buildThinClientPromptBlocks("hello agy", [
+      { kind: "workspace", path: "src/app.ts", selection: "const x = 1;", startLine: 1, endLine: 1 },
+      { kind: "upload", path: imgPath, name: "dot.png", mimeType: "image/png" },
+    ]);
+    assert.equal(blocks.some((b) => b.type === "image" && b.mimeType === "image/png"), true);
+    const allText = blocks
+      .filter((b) => b.type === "text")
+      .map((b) => b.text)
+      .join("\n");
+    assert.ok(allText.includes("hello agy"));
+    assert.ok(allText.includes("src/app.ts"));
+    assert.ok(allText.includes("const x = 1;"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("AgyAcpRuntimeManager.probeNode: discovers live Gemini models, thinking levels, version warning & auth errors", async () => {
+  const { spawner } = createMockAcpHarness((msg, srv) => {
+    if (msg.method === "initialize") {
+      srv.sendResponse(msg.id, {
+        protocolVersion: 1,
+        agentInfo: { name: "Antigravity", version: "1.5.12" },
+        agentCapabilities: {
+          sessionCapabilities: { list: {}, resume: {}, close: {} },
+        },
+      });
+    } else if (msg.method === "session/new") {
+      srv.sendResponse(msg.id, {
+        sessionId: "acp-probe-1",
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            currentValue: "gemini-3.1-pro",
+            options: [
+              { value: "gemini-3.1-pro", name: "Gemini 3.1 Pro", description: "Best reasoning" },
+              { value: "gemini-3-flash", name: "Gemini 3 Flash" },
+            ],
+          },
+          {
+            id: "thought_level",
+            name: "Thinking Level",
+            category: "thought_level",
+            currentValue: "medium",
+            options: [
+              { value: "low", name: "Low" },
+              { value: "medium", name: "Medium" },
+              { value: "high", name: "High" },
+            ],
+          },
+          {
+            id: "mode",
+            name: "Mode",
+            category: "mode",
+            currentValue: "default",
+            options: [
+              { value: "default", name: "Default" },
+              { value: "plan", name: "Plan" },
+            ],
+          },
+        ],
+      });
+    } else if (msg.method === "session/close") {
+      srv.sendResponse(msg.id, {});
+    }
+  });
+
+  // 1) Supported version >= 1.5.10
+  const mgr = new AgyAcpRuntimeManager({
+    spawner,
+    isNodeOnline: async () => ({ online: true, platform: "linux" }),
+    resolveNodeAbsCwd: async () => "/home/dev/project",
+    execVersionCheck: async () => ({ installed: true, version: "1.5.12", binaryPath: "/usr/local/bin/agy" }),
+  });
+
+  try {
+    const status = await mgr.probeNode("node-a", true);
+    assert.equal(status.online, true);
+    assert.equal(status.installed, true);
+    assert.equal(status.version, "1.5.12");
+    assert.equal(status.versionSupported, true);
+    assert.equal(status.versionWarning, undefined);
+    assert.equal(status.authenticated, true);
+    assert.equal(status.supportsListSessions, true);
+    assert.deepEqual(
+      status.models.map((m) => m.id),
+      ["gemini-3.1-pro", "gemini-3-flash"],
+    );
+    assert.deepEqual(
+      status.thinkingLevels.map((t) => t.value),
+      ["low", "medium", "high"],
+    );
+    assert.equal(status.defaultModel, "gemini-3.1-pro");
+    assert.equal(status.defaultThinkingLevel, "medium");
+  } finally {
+    await mgr.shutdownAll();
+  }
+
+  // 2) Old version < 1.5.10 emits warning + unauthenticated (-32000)
+  const authHarness = createMockAcpHarness((msg, srv) => {
+    if (msg.method === "initialize") {
+      srv.sendResponse(msg.id, { protocolVersion: 1, agentCapabilities: {} });
+    } else if (msg.method === "session/new") {
+      srv.sendError(msg.id, -32000, "Authentication required: run agy to sign in");
+    }
+  });
+
+  const mgrOld = new AgyAcpRuntimeManager({
+    spawner: authHarness.spawner,
+    isNodeOnline: async () => ({ online: true, platform: "darwin" }),
+    resolveNodeAbsCwd: async () => "/Users/dev/project",
+    execVersionCheck: async () => ({ installed: true, version: "1.5.4", binaryPath: "agy" }),
+  });
+
+  try {
+    const status = await mgrOld.probeNode("node-old", true);
+    assert.equal(status.installed, true);
+    assert.equal(status.versionSupported, false);
+    assert.ok(status.versionWarning?.includes("1.5.10"));
+    assert.equal(status.authenticated, false);
+    assert.ok(status.authHint?.includes("agy"));
+    assert.ok(status.error?.toLowerCase().includes("authentication"));
+  } finally {
+    await mgrOld.shutdownAll();
+  }
+});
+
+test("AgyAcpRuntimeManager.runTurn: Strict Thin Client boundaries, interactive permission & elicitation, warm pool, bg tasks/subagents/artifacts, autonomous wakeup, and session/resume", async () => {
+  let permReply = null;
+  let elicitReply = null;
+  const configCalls = [];
+  const initPayloads = [];
+  const newSessionPayloads = [];
+  const resumeSessionPayloads = [];
+  const closeSessionPayloads = [];
+  let activeSrv = null;
+
+  const { spawner, spawns } = createMockAcpHarness(async (msg, srv) => {
+    activeSrv = srv;
+    if (msg.method === "initialize") {
+      initPayloads.push(msg.params);
+      srv.sendResponse(msg.id, {
+        protocolVersion: 1,
+        agentCapabilities: {
+          sessionCapabilities: { resume: {}, close: {}, list: {} },
+        },
+      });
+      return;
+    }
+
+    if (msg.method === "session/new") {
+      newSessionPayloads.push(msg.params);
+      srv.sendResponse(msg.id, {
+        sessionId: "acp-sess-42",
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            currentValue: "gemini-3.1-pro",
+            options: [
+              { value: "gemini-3.1-pro", name: "Gemini 3.1 Pro" },
+              { value: "gemini-3-flash", name: "Gemini 3 Flash" },
+            ],
+          },
+          {
+            id: "thought_level",
+            name: "Thinking Level",
+            category: "thought_level",
+            currentValue: "medium",
+            options: [
+              { value: "low", name: "Low" },
+              { value: "medium", name: "Medium" },
+              { value: "high", name: "High" },
+            ],
+          },
+          {
+            id: "mode",
+            name: "Mode",
+            category: "mode",
+            currentValue: "default",
+            options: [
+              { value: "default", name: "Default" },
+              { value: "auto_edit", name: "Accept Edits" },
+              { value: "yolo", name: "YOLO" },
+            ],
+          },
+        ],
+      });
+      return;
+    }
+
+    if (msg.method === "session/resume") {
+      resumeSessionPayloads.push(msg.params);
+      srv.sendResponse(msg.id, {
+        sessionId: msg.params.sessionId,
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            currentValue: "gemini-3-flash",
+            options: [{ value: "gemini-3-flash", name: "Gemini 3 Flash" }],
+          },
+        ],
+      });
+      return;
+    }
+
+    if (msg.method === "session/set_config_option") {
+      configCalls.push(msg.params);
+      srv.sendResponse(msg.id, { configOptions: [] });
+      return;
+    }
+
+    if (msg.method === "session/close") {
+      closeSessionPayloads.push(msg.params);
+      srv.sendResponse(msg.id, {});
+      return;
+    }
+
+    // Responses from client to server-initiated requests (permission & elicitation)
+    if (msg.id === "perm-rpc-1" && msg.result) {
+      permReply = msg.result;
+      return;
+    }
+    if (msg.id === "elicit-rpc-1" && msg.result) {
+      elicitReply = msg.result;
+      return;
+    }
+
+    if (msg.method === "session/prompt") {
+      const promptText = msg.params?.prompt?.[0]?.text ?? "";
+
+      if (promptText.includes("TURN_ONE")) {
+        // Native slash commands + title update
+        srv.sendNotification("session/update", {
+          sessionId: "acp-sess-42",
+          update: {
+            sessionUpdate: "available_commands_update",
+            availableCommands: [
+              { name: "plan", description: "Create a plan" },
+              { name: "swarm", description: "Launch subagents" },
+            ],
+          },
+        });
+        srv.sendNotification("session/update", {
+          sessionId: "acp-sess-42",
+          update: {
+            sessionUpdate: "session_info_update",
+            title: "Antigravity Native Title",
+          },
+        });
+
+        // Reasoning + interactive permission request
+        srv.sendNotification("session/update", {
+          sessionId: "acp-sess-42",
+          update: {
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text: "Planning background test..." },
+          },
+        });
+
+        srv.sendRequest("perm-rpc-1", "session/request_permission", {
+          sessionId: "acp-sess-42",
+          toolCall: {
+            toolCallId: "tc-run-1",
+            title: "run_command",
+            rawInput: { CommandLine: "npm run dev" },
+          },
+          options: [
+            { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+            { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+          ],
+        });
+
+        await waitUntil(() => permReply !== null);
+
+        // Elicitation form request
+        srv.sendRequest("elicit-rpc-1", "elicitation/create", {
+          sessionId: "acp-sess-42",
+          message: "Pick target environment",
+          requestedSchema: {
+            type: "object",
+            required: ["env"],
+            properties: {
+              env: { type: "string", enum: ["staging", "prod"], description: "Deploy target" },
+            },
+          },
+        });
+
+        await waitUntil(() => elicitReply !== null);
+
+        // Native background task tool call
+        srv.sendNotification("session/update", {
+          sessionId: "acp-sess-42",
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-run-1",
+            title: "run_command",
+            kind: "execute",
+            status: "in_progress",
+            rawInput: { CommandLine: "npm run dev", IsDaemon: true },
+          },
+        });
+        srv.sendNotification("session/update", {
+          sessionId: "acp-sess-42",
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-run-1",
+            status: "completed",
+            rawOutput: { taskId: "bg-task-99", text: "Started background task bg-task-99" },
+          },
+        });
+
+        // Native subagent call (still running across turn boundary)
+        srv.sendNotification("session/update", {
+          sessionId: "acp-sess-42",
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-sub-1",
+            title: "invoke_subagent",
+            status: "in_progress",
+            rawInput: { Role: "Codebase Researcher", TypeName: "research", Prompt: "Scan routes" },
+          },
+        });
+
+        // Native artifact write
+        srv.sendNotification("session/update", {
+          sessionId: "acp-sess-42",
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-art-1",
+            title: "write_to_file",
+            status: "completed",
+            rawInput: {
+              TargetFile: "/home/dev/.gemini/antigravity-cli/brain/s42/implementation_plan.md",
+            },
+            rawOutput: "Wrote artifact",
+          },
+        });
+
+        // Assistant text + usage
+        srv.sendNotification("session/update", {
+          sessionId: "acp-sess-42",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Started background dev server and researcher subagent." },
+          },
+        });
+        srv.sendNotification("session/update", {
+          sessionId: "acp-sess-42",
+          update: {
+            sessionUpdate: "usage_update",
+            used: 1200,
+            size: 1_000_000,
+          },
+        });
+
+        srv.sendResponse(msg.id, {
+          stopReason: "end_turn",
+          usage: { inputTokens: 900, outputTokens: 300, cachedReadTokens: 200 },
+        });
+        return;
+      }
+
+      // Turn 2 or resumed turn
+      srv.sendNotification("session/update", {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `Echo: ${promptText}` },
+        },
+      });
+      srv.sendResponse(msg.id, { stopReason: "end_turn" });
+    }
+  });
+
+  const runtimeUpdates = [];
+  const titles = [];
+  const autonomousEvents = [];
+  let autonomousSettledCount = 0;
+
+  const mgr = new AgyAcpRuntimeManager({
+    spawner,
+    isNodeOnline: async () => ({ online: true, platform: "linux" }),
+    resolveNodeAbsCwd: async () => "/home/dev/project",
+    callbacks: {
+      onRuntimeUpdated: (sid, st) => runtimeUpdates.push({ sid, st }),
+      onSessionTitleUpdated: (sid, title) => titles.push({ sid, title }),
+      onAutonomousEvent: (sid, ev) => autonomousEvents.push({ sid, ev }),
+      onAutonomousSettled: () => {
+        autonomousSettledCount += 1;
+      },
+    },
+  });
+
+  try {
+    const turn1Events = [];
+    const ac = new AbortController();
+
+    const turn1Promise = mgr.runTurn({
+      sessionId: "studio-s1",
+      turnId: "turn-1",
+      nodeId: "node-pc",
+      projectPath: "my-repo",
+      prompt: "TURN_ONE",
+      model: "gemini-3-flash",
+      thinkingLevel: "high",
+      // Deliberately pass bypassPermissions to verify Strict Thin Client NEVER escalates to yolo
+      permissionMode: "bypassPermissions",
+      emit: (ev) => {
+        turn1Events.push(ev);
+        if (ev.type === "permission_request") {
+          setTimeout(() => {
+            mgr.resolvePermission("studio-s1", ev.requestId, "allow_once", true);
+          }, 15);
+        }
+        if (ev.type === "elicitation_request") {
+          setTimeout(() => {
+            mgr.resolveElicitation("studio-s1", ev.elicitation.requestId, "accept", {
+              env: "staging",
+            });
+          }, 15);
+        }
+      },
+      signal: ac.signal,
+    });
+
+    const result1 = await turn1Promise;
+
+    // 1. Strict Thin Client invariants
+    assert.equal(initPayloads.length, 1);
+    assert.deepEqual(initPayloads[0].clientCapabilities, {});
+    assert.equal(newSessionPayloads.length, 1);
+    assert.deepEqual(newSessionPayloads[0].mcpServers, []);
+    assert.equal(newSessionPayloads[0].cwd, "/home/dev/project");
+    assert.equal("systemPrompt" in newSessionPayloads[0], false);
+
+    // Config options applied: model, thinkingLevel, and mode MUST NOT be "yolo"
+    assert.equal(
+      configCalls.some((c) => c.configId === "model" && c.value === "gemini-3-flash"),
+      true,
+    );
+    assert.equal(
+      configCalls.some((c) => c.configId === "thought_level" && c.value === "high"),
+      true,
+    );
+    assert.equal(
+      configCalls.some((c) => c.configId === "mode" && c.value === "yolo"),
+      false,
+    );
+
+    // 2. Interactive permission & elicitation round-trip
+    assert.deepEqual(permReply, { outcome: { outcome: "selected", optionId: "allow_once" } });
+    assert.deepEqual(elicitReply, { action: "accept", content: { env: "staging" } });
+    assert.equal(
+      turn1Events.some((e) => e.type === "permission_resolved" && e.decision === "allowed"),
+      true,
+    );
+    assert.equal(
+      turn1Events.some((e) => e.type === "elicitation_resolved" && e.status === "accepted"),
+      true,
+    );
+
+    // 3. Result, usage, title, and warm state (bg tasks, subagents, artifacts)
+    assert.equal(result1.externalSessionId, "acp-sess-42");
+    const usageEvent = turn1Events.find((e) => e.type === "usage");
+    assert.ok(usageEvent);
+    assert.equal(usageEvent.usage.inputTokens, 900);
+    assert.equal(usageEvent.usage.outputTokens, 300);
+    assert.equal(titles[0]?.title, "Antigravity Native Title");
+
+    const rt = mgr.getRuntimeState("studio-s1");
+    assert.ok(rt);
+    assert.equal(rt.connected, true);
+    assert.equal(rt.availableCommands.length, 2);
+    assert.equal(rt.tasks.some((t) => t.id === "bg-task-99" && t.status === "running"), true);
+    assert.equal(
+      rt.subagents.some((s) => s.role === "Codebase Researcher" && s.status === "running"),
+      true,
+    );
+    assert.equal(
+      rt.artifacts.some((a) => a.name === "implementation_plan.md" && a.kind === "plan"),
+      true,
+    );
+    assert.equal(mgr.hasActiveBackgroundWork("studio-s1"), true);
+
+    // 4. Reactive post-turn autonomous wakeup (bg task / subagent completion)
+    activeSrv.sendNotification("session/update", {
+      sessionId: "acp-sess-42",
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-sub-1",
+        status: "completed",
+        rawOutput: "Found 12 routes",
+      },
+    });
+    activeSrv.sendNotification("session/update", {
+      sessionId: "acp-sess-42",
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Subagent finished scanning routes." },
+      },
+    });
+
+    await waitUntil(() => autonomousEvents.some((e) => e.ev.type === "text_delta"));
+    assert.equal(
+      autonomousEvents.some(
+        (e) =>
+          e.ev.type === "text_delta" && e.ev.delta.includes("Subagent finished scanning routes"),
+      ),
+      true,
+    );
+
+    // 5. Turn 2 reuses the exact same warm process (spawns.length stays 1, no extra session/new)
+    const turn2Events = [];
+    const result2 = await mgr.runTurn({
+      sessionId: "studio-s1",
+      turnId: "turn-2",
+      nodeId: "node-pc",
+      projectPath: "my-repo",
+      prompt: "TURN_TWO",
+      model: "gemini-3-flash",
+      permissionMode: "default",
+      externalSessionId: "acp-sess-42",
+      emit: (ev) => turn2Events.push(ev),
+      signal: new AbortController().signal,
+    });
+    assert.equal(spawns.length, 1);
+    assert.equal(newSessionPayloads.length, 1);
+    assert.equal(result2.externalSessionId, "acp-sess-42");
+    assert.equal(
+      turn2Events.some((e) => e.type === "text_delta" && e.delta.includes("TURN_TWO")),
+      true,
+    );
+
+    // 6. closeSession sends session/close; next turn spawns fresh and uses session/resume
+    await mgr.closeSession("studio-s1");
+    assert.equal(closeSessionPayloads.length, 1);
+    assert.equal(mgr.getRuntimeState("studio-s1"), null);
+
+    await mgr.runTurn({
+      sessionId: "studio-s1",
+      turnId: "turn-3",
+      nodeId: "node-pc",
+      projectPath: "my-repo",
+      prompt: "TURN_THREE_RESUMED",
+      model: "gemini-3-flash",
+      permissionMode: "default",
+      externalSessionId: "acp-sess-42",
+      emit: () => {},
+      signal: new AbortController().signal,
+    });
+    assert.equal(spawns.length, 2);
+    assert.equal(resumeSessionPayloads.length, 1);
+    assert.equal(resumeSessionPayloads[0].sessionId, "acp-sess-42");
+    assert.deepEqual(resumeSessionPayloads[0].mcpServers, []);
+    // Verify autonomous settle counter was touched (either via timer or Turn 2 start)
+    assert.ok(autonomousSettledCount >= 1);
+  } finally {
+    await mgr.shutdownAll();
+  }
+});
+
+test("AgentSessionManager + DB v15: agy-acp works without Alibaba API key, persists thinkingLevel, and enforces thin-client guards", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-mgr-"));
+  const dbPath = path.join(tmpDir, "studio.db");
+  const db = openStudioDatabase(dbPath);
+  const repo = new StudioRepository(db);
+
+  const { spawner } = createMockAcpHarness((msg, srv) => {
+    if (msg.method === "initialize") {
+      srv.sendResponse(msg.id, { protocolVersion: 1, agentCapabilities: {} });
+    } else if (msg.method === "session/new") {
+      srv.sendResponse(msg.id, { sessionId: "acp-int-1", configOptions: [] });
+    } else if (msg.method === "session/prompt") {
+      srv.sendNotification("session/update", {
+        sessionId: "acp-int-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Hello from Antigravity ACP!" },
+        },
+      });
+      srv.sendResponse(msg.id, { stopReason: "end_turn" });
+    } else if (msg.method === "session/close") {
+      srv.sendResponse(msg.id, {});
+    }
+  });
+
+  const agyManager = new AgyAcpRuntimeManager({
+    spawner,
+    isNodeOnline: async () => ({ online: true, platform: "linux" }),
+    resolveNodeAbsCwd: async () => "/home/dev/app",
+  });
+
+  const registry = new AdapterRegistry({
+    maxConcurrentAgents: 4,
+    opencode: { serverUrl: "" },
+    acp: { command: "" },
+  });
+  const manager = new AgentSessionManager(
+    registry,
+    repo,
+    undefined,
+    undefined,
+    // Deliberately omit Alibaba API key — agy-acp MUST NOT require it
+    () => ({
+      apiKey: "",
+      globalSystemPrompt: "DO NOT INJECT THIS INTO AGY",
+    }),
+  );
+  manager.setTaskServices({ agyManager });
+
+  try {
+    // Verify DB schema v15
+    const ver = db.prepare("PRAGMA user_version").get().user_version;
+    assert.equal(ver, 15);
+
+    const session = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: "",
+      isScratch: true,
+      title: "New Chat",
+      nodeId: "node-pc",
+      adapterId: "agy-acp",
+      model: "gemini-3.1-pro",
+      thinkingLevel: "high",
+      permissionMode: "default",
+    });
+    assert.equal(session.adapterId, "agy-acp");
+    assert.equal(session.thinkingLevel, "high");
+
+    const receivedEvents = [];
+    const unsubscribe = manager.subscribe((ev) => {
+      if ("sessionId" in ev && ev.sessionId === session.id) {
+        receivedEvents.push(ev);
+      }
+    });
+
+    await manager.runTurn({
+      sessionId: session.id,
+      prompt: "Say hello",
+      adapterId: "agy-acp",
+      model: "gemini-3.1-pro",
+      thinkingLevel: "high",
+      permissionMode: "default",
+      apiKey: "",
+    });
+    unsubscribe();
+
+    const detail = repo.getSessionWithTurns(session.id);
+    assert.ok(detail);
+    assert.equal(detail.turns.length, 1);
+    const completedTurn = detail.turns[0];
+    assert.equal(completedTurn.status, "completed");
+    assert.equal(completedTurn.adapterId, "agy-acp");
+    assert.equal(completedTurn.thinkingLevel, "high");
+    assert.equal(completedTurn.text, "Hello from Antigravity ACP!");
+    assert.equal(detail.externalSessionId, "acp-int-1");
+
+    // Guard 1: Cross-engine switch after Turn #1 emits error event and does NOT create a turn
+    const switchEvents = [];
+    const unsubSwitch = manager.subscribe((ev) => switchEvents.push(ev));
+    await manager.runTurn({
+      sessionId: session.id,
+      prompt: "Switch to codex",
+      adapterId: "codex",
+      model: "glm-5.3",
+      permissionMode: "default",
+      apiKey: "dummy-key",
+    });
+    unsubSwitch();
+    assert.equal(
+      switchEvents.some((e) => e.type === "error" && /engine|agy-acp/i.test(e.message)),
+      true,
+    );
+    assert.equal(repo.getSessionWithTurns(session.id)?.turns.length, 1);
+
+    // Guard 2: Hub compaction is blocked for agy-acp
+    await assert.rejects(
+      () => manager.compactSession({ sessionId: session.id, apiKey: "dummy" }),
+      (err) => err instanceof SessionCompactionError,
+    );
+
+    // Guard 3: Hub revert/replay is blocked for agy-acp
+    await assert.rejects(
+      () => manager.revertToTurn(session.id, completedTurn.id),
+      /Antigravity|agy-acp|revert/i,
+    );
+
+    assert.equal(
+      receivedEvents.some((e) => e.type === "turn_done" && e.status === "completed"),
+      true,
+    );
+  } finally {
+    await manager.abortAllAndShutdown();
+    closeStudioDatabase(db);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
