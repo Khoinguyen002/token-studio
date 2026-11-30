@@ -263,9 +263,34 @@ export function derivePerModelThinkingLevels(
 
 export interface ParsedAgyUsageResult {
   ok: boolean;
+  accountEmail?: string;
   description?: string;
   groups: AgyQuotaGroup[];
   error?: string;
+}
+
+const BASIC_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/**
+ * Extract signed-in Antigravity email from our stdout marker or CLI log lines (`applyAuthResult: email=...`).
+ */
+export function extractAgyAccountEmail(raw: string): string | undefined {
+  const cleaned = raw
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\r/g, "\n");
+  for (const line of cleaned.split("\n")) {
+    const studioMatch = line.match(/__STUDIO_EMAIL__\s*=\s*([^\s,]+)/);
+    if (studioMatch?.[1]) {
+      const email = studioMatch[1].trim();
+      if (BASIC_EMAIL_RE.test(email)) return email;
+    }
+    const authMatch = line.match(/applyAuthResult:[^\n]*?\bemail=([^\s,]+)/);
+    if (authMatch?.[1]) {
+      const email = authMatch[1].trim();
+      if (BASIC_EMAIL_RE.test(email)) return email;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -279,6 +304,7 @@ export function parseAgyUsageOutput(rawOutput: string): ParsedAgyUsageResult {
   if (!cleaned) {
     return { ok: false, groups: [], error: "Empty output from `agy -p /usage`." };
   }
+  const accountEmail = extractAgyAccountEmail(cleaned);
 
   let parsed: Record<string, unknown> | null = null;
   const lines = cleaned
@@ -315,15 +341,26 @@ export function parseAgyUsageOutput(rawOutput: string): ParsedAgyUsageResult {
   }
 
   if (!parsed) {
-    return { ok: false, groups: [], error: "Could not parse JSON from `agy -p /usage`." };
+    return {
+      ok: false,
+      ...(accountEmail ? { accountEmail } : {}),
+      groups: [],
+      error: "Could not parse JSON from `agy -p /usage`.",
+    };
   }
 
   if (typeof parsed.error === "string" && parsed.error.trim()) {
-    return { ok: false, groups: [], error: parsed.error.trim() };
+    return {
+      ok: false,
+      ...(accountEmail ? { accountEmail } : {}),
+      groups: [],
+      error: parsed.error.trim(),
+    };
   }
   if (typeof parsed.status === "string" && parsed.status !== "SUCCESS") {
     return {
       ok: false,
+      ...(accountEmail ? { accountEmail } : {}),
       groups: [],
       error: `agy /usage returned status ${parsed.status}`,
     };
@@ -332,7 +369,12 @@ export function parseAgyUsageOutput(rawOutput: string): ParsedAgyUsageResult {
   const command = parsed.command as Record<string, unknown> | undefined;
   const data = (command?.data ?? parsed.data) as Record<string, unknown> | undefined;
   if (!data || typeof data !== "object") {
-    return { ok: false, groups: [], error: "Missing `command.data` in `agy -p /usage` output." };
+    return {
+      ok: false,
+      ...(accountEmail ? { accountEmail } : {}),
+      groups: [],
+      error: "Missing `command.data` in `agy -p /usage` output.",
+    };
   }
 
   const rawGroups = Array.isArray(data.groups) ? data.groups : [];
@@ -381,6 +423,7 @@ export function parseAgyUsageOutput(rawOutput: string): ParsedAgyUsageResult {
 
   return {
     ok: true,
+    ...(accountEmail ? { accountEmail } : {}),
     description: typeof data.description === "string" ? data.description : undefined,
     groups,
   };

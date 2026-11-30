@@ -1680,6 +1680,15 @@ export const ChatComposer = memo(function ChatComposer({
                             )}
                           </div>
 
+                          {(agyQuota?.accountEmail ?? agyNodeStatus?.accountEmail) && (
+                            <div
+                              className="px-1 -mt-1 text-[10.5px] font-mono text-zinc-400 truncate"
+                              title={agyQuota?.accountEmail ?? agyNodeStatus?.accountEmail}
+                            >
+                              {agyQuota?.accountEmail ?? agyNodeStatus?.accountEmail}
+                            </div>
+                          )}
+
                           {agyQuotaLoading && !agyQuota ? (
                             <div className="px-1 py-1.5 text-[11px] text-zinc-500 flex items-center gap-1.5">
                               <Loader2 className="w-3 h-3 animate-spin shrink-0" />

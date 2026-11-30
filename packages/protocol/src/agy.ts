@@ -145,6 +145,7 @@ export const AgyNodeStatusSchema = z.object({
   versionWarning: z.string().optional(),
   authenticated: z.boolean(),
   authHint: z.string().optional(),
+  accountEmail: z.string().optional(),
   tier: AgyAccountTierSchema.optional(),
   models: z.array(AgyNodeModelOptionSchema).default([]),
   defaultModel: z.string().optional(),
@@ -178,6 +179,7 @@ export type AgyQuotaGroup = z.infer<typeof AgyQuotaGroupSchema>;
 export const AgyNodeQuotaSchema = z.object({
   nodeId: z.string(),
   available: z.boolean(),
+  accountEmail: z.string().optional(),
   tier: AgyAccountTierSchema.optional(),
   description: z.string().optional(),
   groups: z.array(AgyQuotaGroupSchema).default([]),

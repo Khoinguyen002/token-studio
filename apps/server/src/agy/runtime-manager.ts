@@ -25,6 +25,7 @@ import {
   buildThinClientPromptBlocks,
   classifyArtifactPath,
   derivePerModelThinkingLevels,
+  extractAgyAccountEmail,
   extractArtifactPathsFromTool,
   extractBackgroundTaskId,
   findConfigOption,
@@ -167,6 +168,8 @@ export class AgyAcpRuntimeManager {
   private readonly discoveredBinary = new Map<string, string>();
   /** Login-shell PATH discovered on a POSIX node so `agy acp` and its MCP servers find `npx`/`node`. */
   private readonly discoveredPath = new Map<string, string>();
+  /** Signed-in Antigravity account email discovered via `agy --log-file`, per node. */
+  private readonly discoveredEmail = new Map<string, string>();
   private readonly idleSweepTimer: NodeJS.Timeout;
 
   constructor(opts: AgyRuntimeManagerOptions = {}) {
@@ -576,6 +579,7 @@ export class AgyAcpRuntimeManager {
         versionSupported,
         versionWarning,
         authenticated: true,
+        accountEmail: this.discoveredEmail.get(nodeId),
         tier,
         models,
         defaultModel,
@@ -643,10 +647,12 @@ export class AgyAcpRuntimeManager {
     const fetchedAt = Date.now();
     const { online, platform } = await this.checkNodeOnline(nodeId);
     const cachedTier = this.probeCache.get(nodeId)?.status.tier;
+    const cachedEmail = this.discoveredEmail.get(nodeId);
     if (!online) {
       return {
         nodeId,
         available: false,
+        accountEmail: cachedEmail,
         tier: cachedTier,
         groups: [],
         fetchedAt,
@@ -663,6 +669,7 @@ export class AgyAcpRuntimeManager {
         return {
           nodeId,
           available: false,
+          accountEmail: cachedEmail,
           tier: cachedTier,
           groups: [],
           fetchedAt,
@@ -673,14 +680,15 @@ export class AgyAcpRuntimeManager {
         const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
         const nodePath = this.discoveredPath.get(nodeId);
         const cmd = isWindows
-          ? `& '${binary.replace(/'/g, "''")}' -p '/usage' --output-format json --print-timeout 15s`
-          : `${nodePath ? `export PATH=${shellQuote(nodePath)}; ` : `export PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; `}${shellQuote(binary)} -p '/usage' --output-format json --print-timeout 15s`;
+          ? `$tmp = [System.IO.Path]::GetTempFileName(); try { & '${binary.replace(/'/g, "''")}' -p '/usage' --output-format json --print-timeout 15s --log-file $tmp; $rc = $LASTEXITCODE; $m = Select-String -Path $tmp -Pattern 'applyAuthResult:.*email=([^,\\s]+)' | Select-Object -First 1; if ($m) { Write-Output ('__STUDIO_EMAIL__=' + $m.Matches[0].Groups[1].Value) }; exit $rc } finally { Remove-Item -Force -ErrorAction SilentlyContinue $tmp }`
+          : `${nodePath ? `export PATH=${shellQuote(nodePath)}; ` : `export PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; `}TMP=$(mktemp "\${TMPDIR:-/tmp}/agy-usage.XXXXXX" 2>/dev/null || echo "/tmp/agy-usage-$$.log"); ${shellQuote(binary)} -p '/usage' --output-format json --print-timeout 15s --log-file "$TMP"; RC=$?; EMAIL=$(sed -n 's/.*applyAuthResult:.*email=\\([^,[:space:]]*\\).*/\\1/p' "$TMP" 2>/dev/null | head -n 1); rm -f "$TMP"; [ -n "$EMAIL" ] && printf '\\n__STUDIO_EMAIL__=%s\\n' "$EMAIL"; exit $RC`;
         execOut = await this.sfClient.exec(nodeId, cmd, "", 20_000);
       }
     } catch (err) {
       const quota: AgyNodeQuota = {
         nodeId,
         available: false,
+        accountEmail: cachedEmail,
         tier: cachedTier,
         groups: [],
         fetchedAt,
@@ -691,10 +699,12 @@ export class AgyAcpRuntimeManager {
     }
 
     const parsed = parseAgyUsageOutput(execOut.output);
+    const accountEmail = parsed.accountEmail ?? extractAgyAccountEmail(execOut.output);
     if (!parsed.ok) {
       const quota: AgyNodeQuota = {
         nodeId,
         available: false,
+        accountEmail: accountEmail ?? cachedEmail,
         tier: cachedTier,
         groups: [],
         fetchedAt,
@@ -704,9 +714,24 @@ export class AgyAcpRuntimeManager {
       return quota;
     }
 
+    if (accountEmail) {
+      this.discoveredEmail.set(nodeId, accountEmail);
+      const cachedProbe = this.probeCache.get(nodeId);
+      if (cachedProbe) {
+        cachedProbe.status.accountEmail = accountEmail;
+      }
+    } else {
+      this.discoveredEmail.delete(nodeId);
+      const cachedProbe = this.probeCache.get(nodeId);
+      if (cachedProbe) {
+        delete cachedProbe.status.accountEmail;
+      }
+    }
+
     const quota: AgyNodeQuota = {
       nodeId,
       available: true,
+      accountEmail,
       tier: cachedTier,
       description: parsed.description,
       groups: parsed.groups,

@@ -8,6 +8,7 @@ import {
   buildThinClientPromptBlocks,
   classifyArtifactPath,
   derivePerModelThinkingLevels,
+  extractAgyAccountEmail,
   formatAcpPermissionSummary,
   isVersionAtLeast,
   normalizeConfigOptions,
@@ -986,12 +987,23 @@ test("helpers: per-model thinking levels, usage quota parsing, tool normalizatio
       },
     },
   })}`;
-  const parsedQuota = parseAgyUsageOutput(usageRaw);
+  const parsedQuota = parseAgyUsageOutput(`${usageRaw}\n__STUDIO_EMAIL__=khoivnguyen2002@gmail.com\n`);
   assert.equal(parsedQuota.ok, true);
+  assert.equal(parsedQuota.accountEmail, "khoivnguyen2002@gmail.com");
   assert.equal(parsedQuota.groups.length, 2);
   assert.equal(parsedQuota.groups[0].buckets[0].remainingFraction, 0.95);
   assert.equal(parsedQuota.groups[1].buckets[0].disabled, true);
   assert.equal(parseAgyUsageOutput("not json").ok, false);
+
+  assert.equal(extractAgyAccountEmail("__STUDIO_EMAIL__=khoivnguyen2002@gmail.com"), "khoivnguyen2002@gmail.com");
+  assert.equal(
+    extractAgyAccountEmail(
+      "I1130 14:27:10.642440 1 server_oauth.go:221] applyAuthResult: email=khoivnguyen2002@gmail.com, authMethod=consumer, quotaProject=",
+    ),
+    "khoivnguyen2002@gmail.com",
+  );
+  assert.equal(extractAgyAccountEmail(""), undefined);
+  assert.equal(extractAgyAccountEmail("applyAuthResult: email=not-an-email, authMethod=consumer"), undefined);
 
   assert.equal(
     resolveAcpToolName({
@@ -1128,7 +1140,7 @@ test("AgyAcpRuntimeManager: per-model probe + tier, quota caching/invalidation, 
       quotaCalls += 1;
       return {
         exitCode: 0,
-        output: JSON.stringify({
+        output: `${JSON.stringify({
           status: "SUCCESS",
           command: {
             name: "usage",
@@ -1141,7 +1153,7 @@ test("AgyAcpRuntimeManager: per-model probe + tier, quota caching/invalidation, 
               ],
             },
           },
-        }),
+        })}\n__STUDIO_EMAIL__=dev@example.com\n`,
       };
     },
   });
@@ -1161,9 +1173,12 @@ test("AgyAcpRuntimeManager: per-model probe + tier, quota caching/invalidation, 
     const q1 = await mgr.getNodeQuota("node-mac", false);
     const q2 = await mgr.getNodeQuota("node-mac", false);
     assert.equal(q1.available, true);
+    assert.equal(q1.accountEmail, "dev@example.com");
     assert.equal(q1.tier?.name, "Google AI Ultra");
     assert.equal(quotaCalls, 1); // cached
     assert.equal(q2.groups[0].buckets[0].remainingFraction, 0.8);
+    const cachedProbeStatus = await mgr.probeNode("node-mac", false);
+    assert.equal(cachedProbeStatus.accountEmail, "dev@example.com");
 
     // Non-Turbo turn -> spawns ["acp"]
     const ev1 = [];
@@ -1209,6 +1224,9 @@ test("AgyAcpRuntimeManager: per-model probe + tier, quota caching/invalidation, 
       ev2.some((e) => e.type === "permission_request" && e.decision === "auto_allowed"),
       true,
     );
+
+    const freshProbeStatus = await mgr.probeNode("node-mac", true);
+    assert.equal(freshProbeStatus.accountEmail, "dev@example.com");
   } finally {
     await mgr.shutdownAll();
   }
