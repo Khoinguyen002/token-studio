@@ -151,6 +151,8 @@ export class AgyAcpRuntimeManager {
   private readonly absCwdCache = new Map<string, string>();
   private readonly probeCache = new Map<string, { expiresAt: number; status: AgyNodeStatus }>();
   private readonly probeInFlight = new Map<string, Promise<AgyNodeStatus>>();
+  /** Absolute `agy` path discovered on a node (no override set), per node. */
+  private readonly discoveredBinary = new Map<string, string>();
   private readonly idleSweepTimer: NodeJS.Timeout;
 
   constructor(opts: AgyRuntimeManagerOptions = {}) {
@@ -233,7 +235,22 @@ export class AgyAcpRuntimeManager {
   }
 
   private resolveBinaryForNode(nodeId: string): string {
-    return this.getNodeBinary?.(nodeId)?.trim() || "agy";
+    return this.getNodeBinary?.(nodeId)?.trim() || this.discoveredBinary.get(nodeId) || "agy";
+  }
+
+  /**
+   * Resolve `agy` for a node, discovering it once when no per-node override is set.
+   * `sf exec` inherits the agent's non-login PATH (on macOS usually just
+   * /usr/bin:/bin:/usr/sbin:/sbin), so a bare `agy` miss must fall back to a login
+   * shell or the usual user install dirs before we declare the CLI missing.
+   */
+  private async ensureBinaryResolved(nodeId: string, platform?: string | null): Promise<string> {
+    const override = this.getNodeBinary?.(nodeId)?.trim();
+    if (override) return override;
+    const cached = this.discoveredBinary.get(nodeId);
+    if (cached) return cached;
+    const info = await this.checkAgyVersionOnNode(nodeId, "agy", platform);
+    return info.installed && info.binaryPath ? info.binaryPath : "agy";
   }
 
   private async checkNodeOnline(nodeId: string): Promise<{ online: boolean; platform?: string | null }> {
@@ -289,28 +306,43 @@ export class AgyAcpRuntimeManager {
     }
     try {
       const isWindows = /^win/i.test(platform?.trim() || "");
-      const escaped = isWindows
-        ? `'${binary.replace(/'/g, "''")}'`
-        : `'${binary.replace(/'/g, `'\\''`)}'`;
+      const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+      const quotedBinary = isWindows ? `'${binary.replace(/'/g, "''")}'` : shellQuote(binary);
+      const baseName = path.basename(binary);
+      // 1) normal PATH, 2) login-shell (zsh/bash) PATH, 3) common user install dirs.
+      const posixProbe = [
+        `BIN=$(command -v ${quotedBinary} 2>/dev/null || true)`,
+        `if [ -z "$BIN" ]; then for sh in zsh bash; do command -v "$sh" >/dev/null 2>&1 || continue; BIN=$("$sh" -lc ${shellQuote(`command -v ${binary}`)} 2>/dev/null | tail -n 1); [ -n "$BIN" ] && break; done; fi`,
+        `if [ -z "$BIN" ]; then for d in "$HOME/.local/bin" "$HOME/bin" /opt/homebrew/bin /usr/local/bin; do if [ -x "$d/${baseName}" ]; then BIN="$d/${baseName}"; break; fi; done; fi`,
+        `if [ -z "$BIN" ]; then echo "NOT_FOUND: ${binary} not in PATH on this node (PATH=$PATH)"; exit 127; fi`,
+        `echo "BIN=$BIN"`,
+        `"$BIN" --version 2>&1`,
+      ].join("; ");
       const cmd = isWindows
-        ? `$c = Get-Command ${escaped} -ErrorAction Stop; Write-Output ("BIN=" + $c.Source); & $c.Source --version`
-        : `BIN=$(command -v ${escaped}) && echo "BIN=$BIN" && "$BIN" --version`;
+        ? `$c = Get-Command ${quotedBinary} -ErrorAction Stop; Write-Output ("BIN=" + $c.Source); & $c.Source --version`
+        : posixProbe;
       const res = await this.sfClient.exec(nodeId, cmd, "", 12_000);
-      const lines = res.output
-        .replace(/\r/g, "")
+      const output = res.output.replace(/\r/g, "");
+      const lines = output
         .split("\n")
         .map((l) => l.trim())
         .filter(Boolean);
       const binLine = lines.find((l) => l.startsWith("BIN="));
       const binaryPath = binLine ? binLine.slice(4).trim() : undefined;
-      const versionLines = lines.filter((l) => !l.startsWith("BIN="));
-      const version = versionLines[0] || undefined;
-      if (res.exitCode !== 0 && !version) {
+      const versionLines = lines.filter(
+        (l) => !l.startsWith("BIN=") && !l.startsWith("NOT_FOUND:"),
+      );
+      const version = versionLines.find((l) => /\d+\.\d+/.test(l)) || versionLines[0] || undefined;
+      if ((res.exitCode !== 0 && !version) || !binaryPath) {
+        this.discoveredBinary.delete(nodeId);
         return {
           installed: false,
-          error: res.output.replace(/\r/g, "").trim() || `\`${binary}\` not found in PATH on this node.`,
+          error:
+            output.trim().replace(/^NOT_FOUND:\s*/, "") ||
+            `\`${binary}\` not found in PATH on this node.`,
         };
       }
+      this.discoveredBinary.set(nodeId, binaryPath);
       return { installed: true, version, binaryPath };
     } catch (err) {
       return {
@@ -415,7 +447,7 @@ export class AgyAcpRuntimeManager {
     let conn: JsonRpcAcpConnection | null = null;
     try {
       const absCwd = await this.resolveNodeAbsCwd(nodeId, "", platform);
-      conn = await this.spawnAcpConnection(nodeId, "", binary);
+      conn = await this.spawnAcpConnection(nodeId, "", this.resolveBinaryForNode(nodeId));
 
       const initRes = await conn.sendRequest(
         "initialize",
@@ -533,7 +565,7 @@ export class AgyAcpRuntimeManager {
   ): Promise<AgyRemoteSessionSummary[]> {
     const { online, platform } = await this.checkNodeOnline(nodeId);
     if (!online) return [];
-    const binary = this.resolveBinaryForNode(nodeId);
+    const binary = await this.ensureBinaryResolved(nodeId, platform);
     let conn: JsonRpcAcpConnection | null = null;
     try {
       const absCwd = await this.resolveNodeAbsCwd(nodeId, projectPath, platform);
@@ -608,7 +640,7 @@ export class AgyAcpRuntimeManager {
       throw new Error(`Node ${params.nodeId} is offline. Connect the node first.`);
     }
 
-    const binary = this.resolveBinaryForNode(params.nodeId);
+    const binary = await this.ensureBinaryResolved(params.nodeId, platform);
     const absCwd = await this.resolveNodeAbsCwd(params.nodeId, params.projectPath, platform);
     const conn = await this.spawnAcpConnection(params.nodeId, params.projectPath, binary);
 

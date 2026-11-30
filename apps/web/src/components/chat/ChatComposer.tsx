@@ -1253,8 +1253,12 @@ export const ChatComposer = memo(function ChatComposer({
                       ) : (
                         <div className="mx-1.5 mb-1 px-2.5 py-2 rounded-lg bg-agy-surface border border-white/[0.06] text-[11px] text-zinc-400 leading-snug">
                           {agyNodeStatus?.authHint ||
-                            agyNodeStatus?.error ||
                             "Cài `agy` (>= 1.5.10) và đăng nhập trực tiếp trên node để dùng Antigravity ACP."}
+                          {agyNodeStatus?.error && (
+                            <div className="mt-1 font-mono text-[10px] text-amber-300/80 break-words">
+                              {agyNodeStatus.error}
+                            </div>
+                          )}
                         </div>
                       )}
 
