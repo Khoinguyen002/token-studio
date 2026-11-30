@@ -707,7 +707,7 @@ export const ChatComposer = memo(function ChatComposer({
         >
           {canSwitchProject && (
             <div className="relative p-1 sm:p-1.5 flex items-center">
-              <div ref={projectMenuRef} className="min-w-0 flex sm:relative">
+              <div ref={projectMenuRef} className="min-w-0 flex-1 flex sm:relative">
                 <Button
                   align="start"
                   variant="ghost"
@@ -720,7 +720,10 @@ export const ChatComposer = memo(function ChatComposer({
                   ) : (
                     <MessageSquare className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400 shrink-0" />
                   )}
-                  <span className="truncate font-medium">
+                  <span
+                    className="truncate font-medium"
+                    title={session.kind === "project" ? session.projectName : undefined}
+                  >
                     {session.kind === "project" ? (session.projectName ?? "Project") : "Conversation"}
                   </span>
                   <ChevronDown
