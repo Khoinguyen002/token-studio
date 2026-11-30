@@ -352,6 +352,18 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
     }
   });
 
+  app.get("/api/nodes/:id/agy/quota", async (c) => {
+    const id = c.req.param("id") ?? "";
+    if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
+    const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    try {
+      const quota = await deps.agyManager.getNodeQuota(id, force);
+      return c.json({ quota });
+    } catch (err) {
+      return nodeRouteError(c, err);
+    }
+  });
+
   app.get("/api/nodes/:id/agy/sessions", async (c) => {
     const id = c.req.param("id") ?? "";
     if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);

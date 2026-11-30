@@ -111,6 +111,11 @@ export class ClaudeCodeAdapter implements AgentEngine {
       remoteNode: Boolean(input.nodeMcp),
     });
 
+    const claudePermissionMode =
+      input.permissionMode === "default" || input.permissionMode === "auto"
+        ? "acceptEdits"
+        : input.permissionMode;
+
     const args = [
       "-p",
       promptText,
@@ -119,7 +124,7 @@ export class ClaudeCodeAdapter implements AgentEngine {
       "--verbose",
       "--include-partial-messages",
       "--permission-mode",
-      input.permissionMode,
+      claudePermissionMode,
       "--permission-prompts",
       "none",
       "--model",

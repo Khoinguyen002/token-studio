@@ -1,6 +1,9 @@
 import type {
+  AcpConfigSelectOption,
   AdapterId,
   AdapterStatus,
+  AgyNodeModelOption,
+  AgyNodeQuota,
   AgyNodeStatus,
   AgySessionRuntimeState,
   AttachedContext,
@@ -14,9 +17,9 @@ import type {
 import {
   ArrowRight,
   ArrowUp,
-  Brain,
   Check,
   ChevronDown,
+  ChevronRight,
   FileCode2,
   FileText,
   Folder,
@@ -39,6 +42,7 @@ import {
   Trash2,
   Wrench,
   X,
+  Zap,
 } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../../hooks/useStudioSessions";
@@ -62,6 +66,9 @@ export interface ChatComposerProps {
   agyNodeStatus?: AgyNodeStatus | null;
   agyNodeStatusLoading?: boolean;
   onRefreshAgyStatus?: () => void;
+  agyQuota?: AgyNodeQuota | null;
+  agyQuotaLoading?: boolean;
+  onRefreshAgyQuota?: (force?: boolean) => void;
   agyRuntime?: AgySessionRuntimeState | null;
   nightDiscountActive: boolean;
   isRunning: boolean;
@@ -90,7 +97,7 @@ export interface ChatComposerProps {
     opts: {
       adapterId: AdapterId;
       model: string;
-      thinkingLevel?: string;
+      thinkingLevel?: string | null;
       permissionMode: PermissionMode;
     },
   ) => void;
@@ -136,6 +143,79 @@ export const SANDBOX_MODES: Array<{
   },
 ];
 
+export const AGY_PERMISSION_MODES: Array<{
+  id: PermissionMode;
+  acpValue?: string;
+  label: string;
+  desc: string;
+  icon: typeof Shield;
+  tone: string;
+}> = [
+  {
+    id: "plan",
+    acpValue: "plan",
+    label: "Plan",
+    desc: "Phân tích & lập kế hoạch trước khi sửa code hoặc chạy lệnh",
+    icon: Lock,
+    tone: "text-zinc-300",
+  },
+  {
+    id: "default",
+    acpValue: "default",
+    label: "Default",
+    desc: "Hỏi xác nhận trước khi sửa file & chạy lệnh theo cấu hình",
+    icon: Shield,
+    tone: "text-zinc-300",
+  },
+  {
+    id: "acceptEdits",
+    acpValue: "accept-edits",
+    label: "Accept edits",
+    desc: "Tự động duyệt sửa file trong workspace, hỏi khi chạy lệnh",
+    icon: Pencil,
+    tone: "text-coastal-300",
+  },
+  {
+    id: "auto",
+    acpValue: "auto",
+    label: "Auto",
+    desc: "Tự động duyệt sửa file & lệnh an toàn (sandbox); hỏi trước hành động rủi ro",
+    icon: Sparkles,
+    tone: "text-amber-200/90",
+  },
+  {
+    id: "bypassPermissions",
+    label: "Turbo",
+    desc: "Tự động chạy mọi lệnh & sửa file không hỏi xác nhận (không sandbox)",
+    icon: Zap,
+    tone: "text-amber-300",
+  },
+];
+
+function formatQuotaReset(resetTime?: string): string | null {
+  if (!resetTime) return null;
+  const targetMs = Date.parse(resetTime);
+  if (!Number.isFinite(targetMs)) return null;
+  const diffMs = targetMs - Date.now();
+  if (diffMs <= 0) return "soon";
+  const mins = Math.round(diffMs / 60_000);
+  if (mins < 60) return `in ${Math.max(1, mins)}m`;
+  const hours = Math.floor(diffMs / 3_600_000);
+  const remMins = Math.floor((diffMs % 3_600_000) / 60_000);
+  if (hours < 24) return remMins > 0 ? `in ${hours}h ${remMins}m` : `in ${hours}h`;
+  const days = Math.floor(diffMs / 86_400_000);
+  const remHours = Math.floor((diffMs % 86_400_000) / 3_600_000);
+  return remHours > 0 ? `in ${days}d ${remHours}h` : `in ${days}d`;
+}
+
+function shortQuotaWindowLabel(bucket: { id: string; name: string; window?: string }): string {
+  const win = (bucket.window ?? "").toLowerCase();
+  const combined = `${bucket.id} ${bucket.name}`.toLowerCase();
+  if (win === "5h" || combined.includes("5h") || combined.includes("five hour")) return "5h";
+  if (win === "weekly" || combined.includes("weekly")) return "Weekly";
+  return bucket.window || bucket.name;
+}
+
 export const ChatComposer = memo(function ChatComposer({
   session,
   isMobile = false,
@@ -145,6 +225,9 @@ export const ChatComposer = memo(function ChatComposer({
   agyNodeStatus,
   agyNodeStatusLoading = false,
   onRefreshAgyStatus,
+  agyQuota,
+  agyQuotaLoading = false,
+  onRefreshAgyQuota,
   agyRuntime,
   nightDiscountActive,
   isRunning,
@@ -180,7 +263,8 @@ export const ChatComposer = memo(function ChatComposer({
   const [model, setModel] = useState<string>(session.model);
   const [thinkingLevel, setThinkingLevel] = useState<string | undefined>(session.thinkingLevel);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
-  const [openMenu, setOpenMenu] = useState<"model" | "thinking" | "mode" | "project" | "attach" | null>(null);
+  const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | null>(null);
+  const [inspectedAgyModelId, setInspectedAgyModelId] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -213,7 +297,6 @@ export const ChatComposer = memo(function ChatComposer({
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
   const projectMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
-  const thinkingMenuRef = useRef<HTMLDivElement | null>(null);
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -239,11 +322,9 @@ export const ChatComposer = memo(function ChatComposer({
           ? projectMenuRef.current
           : openMenu === "model"
             ? modelMenuRef.current
-            : openMenu === "thinking"
-              ? thinkingMenuRef.current
-              : openMenu === "attach"
-                ? attachMenuRef.current
-                : modeMenuRef.current;
+            : openMenu === "attach"
+              ? attachMenuRef.current
+              : modeMenuRef.current;
       if (target && (!activeContainer || !activeContainer.contains(target))) {
         guardClickAfterDismiss();
         setOpenMenu(null);
@@ -262,51 +343,135 @@ export const ChatComposer = memo(function ChatComposer({
 
   const isAgyAcp = adapterId === "agy-acp";
   const engineLocked = session.turnCount > 0;
-  const agyModels = useMemo(() => {
-    const liveOpt = agyRuntime?.configOptions.find(
+  const agyModels: AgyNodeModelOption[] = useMemo(() => {
+    const statusById = new Map((agyNodeStatus?.models ?? []).map((m) => [m.id, m]));
+    const liveModelOpt = agyRuntime?.configOptions.find(
       (o) => o.category === "model" || o.id.toLowerCase() === "model",
     );
-    if (liveOpt?.options && liveOpt.options.length > 0) {
-      return liveOpt.options.map((o) => ({ id: o.value, label: o.name, description: o.description }));
-    }
-    return agyNodeStatus?.models ?? [];
-  }, [agyRuntime?.configOptions, agyNodeStatus?.models]);
-
-  const agyThinkingLevels = useMemo(() => {
-    const liveOpt = agyRuntime?.configOptions.find(
+    const liveThoughtOpt = agyRuntime?.configOptions.find(
       (o) =>
         o.category === "thought_level" ||
         ["thought_level", "thinking_level", "reasoning", "effort"].includes(o.id.toLowerCase()),
     );
-    if (liveOpt?.options && liveOpt.options.length > 0) {
-      return liveOpt.options;
+    if (liveModelOpt?.options && liveModelOpt.options.length > 0) {
+      return liveModelOpt.options.map((o) => {
+        const statusMeta = statusById.get(o.value);
+        const isLiveActive =
+          agyRuntime?.activeModel === o.value &&
+          liveThoughtOpt?.options &&
+          liveThoughtOpt.options.length > 0;
+        return {
+          id: o.value,
+          label: o.name,
+          description: o.description ?? statusMeta?.description,
+          thinkingLevels: isLiveActive
+            ? liveThoughtOpt!.options!
+            : statusMeta?.thinkingLevels,
+          defaultThinkingLevel: isLiveActive
+            ? (typeof liveThoughtOpt?.currentValue === "string"
+                ? liveThoughtOpt.currentValue
+                : statusMeta?.defaultThinkingLevel)
+            : statusMeta?.defaultThinkingLevel,
+        };
+      });
     }
-    return agyNodeStatus?.thinkingLevels ?? [];
-  }, [agyRuntime?.configOptions, agyNodeStatus?.thinkingLevels]);
+    return agyNodeStatus?.models ?? [];
+  }, [agyRuntime?.configOptions, agyRuntime?.activeModel, agyNodeStatus?.models]);
 
-  const activeThinkingValue =
+  const getModelThinkingLevels = (m?: AgyNodeModelOption | null): AcpConfigSelectOption[] => {
+    if (!m) return [];
+    if (Array.isArray(m.thinkingLevels)) return m.thinkingLevels;
+    return agyNodeStatus?.thinkingLevels ?? [];
+  };
+
+  const activeAgyModelMeta = agyModels.find((m) => m.id === model);
+  const activeModelThinkingLevels = isAgyAcp ? getModelThinkingLevels(activeAgyModelMeta) : [];
+  const rawThinkingValue =
     thinkingLevel ??
-    agyRuntime?.activeThinkingLevel ??
+    (agyRuntime?.activeModel === model ? agyRuntime?.activeThinkingLevel : undefined) ??
+    activeAgyModelMeta?.defaultThinkingLevel ??
     agyNodeStatus?.defaultThinkingLevel ??
-    agyThinkingLevels[0]?.value;
-  const activeThinkingLabel =
-    agyThinkingLevels.find((t) => t.value === activeThinkingValue)?.name ?? activeThinkingValue;
+    activeModelThinkingLevels[0]?.value;
+  const activeThinkingValue =
+    activeModelThinkingLevels.length > 0
+      ? (activeModelThinkingLevels.find((t) => t.value === rawThinkingValue)?.value ??
+         activeAgyModelMeta?.defaultThinkingLevel ??
+         activeModelThinkingLevels[0]?.value)
+      : undefined;
+  const activeThinkingLabel = activeThinkingValue
+    ? (activeModelThinkingLevels.find((t) => t.value === activeThinkingValue)?.name ??
+       activeThinkingValue)
+    : undefined;
+
+  const inspectedAgyModel =
+    agyModels.find((m) => m.id === inspectedAgyModelId) ??
+    (isAgyAcp ? activeAgyModelMeta : undefined) ??
+    agyModels.find((m) => getModelThinkingLevels(m).length > 0) ??
+    agyModels[0];
+  const inspectedThinkingLevels = getModelThinkingLevels(inspectedAgyModel);
+  const showAgySidePanel = agyModels.length > 0 || Boolean(agyQuota) || agyQuotaLoading;
+
+  const selectAgyModel = (targetModel: AgyNodeModelOption, chosenThinking?: string) => {
+    const levels = getModelThinkingLevels(targetModel);
+    const nextThinking =
+      levels.length === 0
+        ? null
+        : (chosenThinking && levels.some((l) => l.value === chosenThinking)
+            ? chosenThinking
+            : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
+                ? thinkingLevel
+                : (targetModel.defaultThinkingLevel ??
+                   levels.find((l) => l.value === "high")?.value ??
+                   levels[0]?.value))) ?? null;
+    setAdapterId("agy-acp");
+    setModel(targetModel.id);
+    setThinkingLevel(nextThinking ?? undefined);
+    onUpdatePrefs({
+      adapterId: "agy-acp",
+      model: targetModel.id,
+      thinkingLevel: nextThinking,
+    });
+    setOpenMenu(null);
+  };
 
   const selectedAdapter = adapters.find((a) => a.id === adapterId);
   const normalizedMode: PermissionMode =
     permissionMode === "dontAsk"
       ? "acceptEdits"
-      : isAgyAcp && permissionMode === "bypassPermissions"
+      : !isAgyAcp && (permissionMode === "default" || permissionMode === "auto")
         ? "acceptEdits"
         : permissionMode;
-  const visibleModes = isAgyAcp
-    ? SANDBOX_MODES.filter((m) => m.id !== "bypassPermissions")
-    : SANDBOX_MODES;
+
+  const advertisedAgyModes = useMemo(() => {
+    const liveModeOpt = agyRuntime?.configOptions.find(
+      (o) => o.category === "mode" || ["mode", "permission_mode"].includes(o.id.toLowerCase()),
+    );
+    return liveModeOpt?.options && liveModeOpt.options.length > 0
+      ? liveModeOpt.options
+      : (agyNodeStatus?.modes ?? []);
+  }, [agyRuntime?.configOptions, agyNodeStatus?.modes]);
+
+  const visibleModes = useMemo(() => {
+    if (!isAgyAcp) return SANDBOX_MODES;
+    const normKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+    const advertisedByKey = new Map(advertisedAgyModes.map((o) => [normKey(o.value), o]));
+    return AGY_PERMISSION_MODES.filter((item) => {
+      if (item.id === "bypassPermissions") return true;
+      if (advertisedAgyModes.length === 0) return true;
+      return item.acpValue ? advertisedByKey.has(normKey(item.acpValue)) : true;
+    }).map((item) => {
+      const adv = item.acpValue ? advertisedByKey.get(normKey(item.acpValue)) : undefined;
+      return adv?.description ? { ...item, desc: adv.description } : item;
+    });
+  }, [isAgyAcp, advertisedAgyModes]);
+
   const activeModeMeta =
-    visibleModes.find((m) => m.id === normalizedMode) ?? visibleModes[1] ?? SANDBOX_MODES[1]!;
+    visibleModes.find((m) => m.id === normalizedMode) ??
+    visibleModes.find((m) => m.id === "acceptEdits") ??
+    visibleModes[0] ??
+    SANDBOX_MODES[1]!;
   const ActiveModeIcon = activeModeMeta.icon;
   const activeModelMeta = models.find((m) => m.id === model);
-  const activeAgyModelMeta = agyModels.find((m) => m.id === model);
   const activeModelLabel = isAgyAcp
     ? (activeAgyModelMeta?.label ?? model)
     : (activeModelMeta?.label ?? model);
@@ -332,7 +497,7 @@ export const ChatComposer = memo(function ChatComposer({
     onSend(trimmed, {
       adapterId,
       model,
-      thinkingLevel: isAgyAcp ? activeThinkingValue : undefined,
+      thinkingLevel: isAgyAcp ? (activeThinkingValue ?? null) : undefined,
       permissionMode: normalizedMode,
     });
   };
@@ -1142,7 +1307,7 @@ export const ChatComposer = memo(function ChatComposer({
                 )}
               </div>
 
-              {/* Custom Model Selector Popover (Unified Token Plan + Antigravity ACP) */}
+              {/* Custom Model Selector Popover (Unified Antigravity ACP + Thinking Effort + Quota + Token Plan) */}
               <div ref={modelMenuRef} className="min-w-0 flex sm:relative">
                 <Button
                   align="start"
@@ -1150,7 +1315,27 @@ export const ChatComposer = memo(function ChatComposer({
                   size="md"
                   aria-haspopup="listbox"
                   aria-expanded={openMenu === "model"}
-                  onClick={() => setOpenMenu((m) => (m === "model" ? null : "model"))}
+                  onClick={() => {
+                    const opening = openMenu !== "model";
+                    setOpenMenu(opening ? "model" : null);
+                    if (opening) {
+                      setInspectedAgyModelId(
+                        isAgyAcp
+                          ? model
+                          : (agyModels.find((m) => getModelThinkingLevels(m).length > 0)?.id ??
+                             agyModels[0]?.id ??
+                             null),
+                      );
+                      if (
+                        agyNodeStatus?.installed &&
+                        agyNodeStatus?.authenticated &&
+                        !agyQuota &&
+                        !agyQuotaLoading
+                      ) {
+                        onRefreshAgyQuota?.(false);
+                      }
+                    }
+                  }}
                   className={cn(
                     "max-w-full gap-1.5 font-medium sm:px-2.5 bg-white/[0.09] text-zinc-200 hover:bg-white/[0.12] hover:text-zinc-100",
                     openMenu === "model" && "text-zinc-100 ring-2 ring-agy-accent/40",
@@ -1160,243 +1345,456 @@ export const ChatComposer = memo(function ChatComposer({
                     <Sparkles className="w-3.5 h-3.5 text-agy-accent shrink-0" />
                   )}
                   <span className="truncate">{activeModelLabel}</span>
+                  {isAgyAcp && activeThinkingLabel && (
+                    <span className="text-[11px] font-normal text-coastal-300/90 shrink-0">
+                      {activeThinkingLabel}
+                    </span>
+                  )}
                   {!isAgyAcp && nightDiscountActive && activeModelMeta?.nightDiscountPercent && (
                     <span className="text-[10px] font-mono text-amber-300/90 shrink-0">
                       -{activeModelMeta.nightDiscountPercent}%
                     </span>
                   )}
+                  <ChevronDown
+                    className={cn(
+                      "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-150",
+                      openMenu === "model" && "rotate-180 text-zinc-300",
+                    )}
+                  />
                 </Button>
 
                 {openMenu === "model" && (
-                  <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-80 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-40">
-                    <div className="max-h-72 overflow-y-auto space-y-px">
-                      {/* Group 1: Antigravity ACP (Node-side Strict Thin Client) */}
-                      <div className="flex items-center justify-between px-2 pt-1.5 pb-1">
-                        <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-agy-accent">
-                          <Sparkles className="w-3 h-3" />
-                          Antigravity (agy acp · Node)
-                        </span>
-                        {onRefreshAgyStatus && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onRefreshAgyStatus();
-                            }}
-                            disabled={agyNodeStatusLoading}
-                            title="Kiểm tra lại agy acp trên node"
-                            className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
-                          >
-                            <RefreshCw
-                              className={cn("w-3 h-3", agyNodeStatusLoading && "animate-spin")}
-                            />
-                          </button>
-                        )}
-                      </div>
-
-                      {agyNodeStatusLoading && agyModels.length === 0 ? (
-                        <div className="px-2.5 py-2 text-[11px] text-zinc-500 flex items-center gap-1.5">
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                          <span>Đang kiểm tra agy acp trên node...</span>
-                        </div>
-                      ) : agyModels.length > 0 ? (
-                        <>
-                          {agyNodeStatus && !agyNodeStatus.versionSupported && agyNodeStatus.versionWarning && (
-                            <div className="mx-1.5 mb-1 px-2 py-1 rounded-lg bg-amber-500/10 border border-amber-400/20 text-[10.5px] text-amber-200/90 leading-snug">
-                              {agyNodeStatus.versionWarning}
-                            </div>
-                          )}
-                          {agyModels.map((m) => {
-                            const selected = isAgyAcp && m.id === model;
-                            const disabled = engineLocked && !isAgyAcp;
-                            return (
-                              <Button
-                                align="between"
-                                key={`agy:${m.id}`}
-                                variant="ghost"
-                                size="sm"
-                                fullWidth
-                                disabled={disabled}
-                                title={
-                                  disabled
-                                    ? "Tạo phiên mới để chuyển sang Antigravity ACP (Strict Thin Client)"
-                                    : m.description
-                                }
-                                onClick={() => {
-                                  const nextThinking =
-                                    thinkingLevel ?? agyNodeStatus?.defaultThinkingLevel;
-                                  setAdapterId("agy-acp");
-                                  setModel(m.id);
-                                  if (nextThinking) setThinkingLevel(nextThinking);
-                                  onUpdatePrefs({
-                                    adapterId: "agy-acp",
-                                    model: m.id,
-                                    thinkingLevel: nextThinking ?? null,
-                                  });
-                                  setOpenMenu(null);
-                                }}
-                                className={cn(
-                                  "gap-2",
-                                  selected
-                                    ? "bg-white/[0.08] text-zinc-50 font-medium"
-                                    : "text-zinc-300 hover:text-zinc-100",
-                                )}
-                              >
-                                <span className="truncate">{m.label}</span>
-                                <span className="flex items-center gap-1.5 shrink-0">
-                                  {selected && <Check className="w-3.5 h-3.5 text-amber-400" />}
-                                </span>
-                              </Button>
-                            );
-                          })}
-                        </>
-                      ) : (
-                        <div className="mx-1.5 mb-1 px-2.5 py-2 rounded-lg bg-agy-surface border border-white/[0.06] text-[11px] text-zinc-400 leading-snug">
-                          {agyNodeStatus?.authHint ||
-                            "Cài `agy` (>= 1.5.10) và đăng nhập trực tiếp trên node để dùng Antigravity ACP."}
-                          {agyNodeStatus?.error && (
-                            <div className="mt-1 font-mono text-[10px] text-amber-300/80 break-words">
-                              {agyNodeStatus.error}
-                            </div>
-                          )}
-                        </div>
+                  <div
+                    className={cn(
+                      "agy-pop-in absolute left-2 bottom-full mb-2 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] overflow-hidden z-40",
+                      showAgySidePanel
+                        ? "w-[min(548px,calc(100%-1rem))] sm:w-[min(548px,calc(100vw-2rem))] flex flex-col sm:flex-row"
+                        : "w-80 p-1",
+                    )}
+                  >
+                    {/* Left Column: Model Selector */}
+                    <div
+                      className={cn(
+                        "min-w-0 flex flex-col",
+                        showAgySidePanel && "sm:w-[292px] p-1",
                       )}
+                    >
+                      <div className="max-h-56 sm:max-h-80 overflow-y-auto space-y-px">
+                        {/* Group 1: Antigravity */}
+                        <div className="flex items-center justify-between px-2 pt-1.5 pb-1">
+                          <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-agy-accent">
+                            <Sparkles className="w-3 h-3" />
+                            Antigravity
+                          </span>
+                          {onRefreshAgyStatus && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onRefreshAgyStatus();
+                              }}
+                              disabled={agyNodeStatusLoading}
+                              title="Kiểm tra lại trạng thái & model trên node"
+                              className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
+                            >
+                              <RefreshCw
+                                className={cn("w-3 h-3", agyNodeStatusLoading && "animate-spin")}
+                              />
+                            </button>
+                          )}
+                        </div>
 
-                      {/* Group 2: Token Plan (Codex) */}
-                      <div className="px-2 pt-2.5 pb-1 mt-1 border-t border-white/[0.06]">
-                        <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                          Token Plan (Codex)
-                        </span>
+                        {agyNodeStatusLoading && agyModels.length === 0 ? (
+                          <div className="px-2.5 py-2 text-[11px] text-zinc-500 flex items-center gap-1.5">
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            <span>Đang kiểm tra Antigravity trên node...</span>
+                          </div>
+                        ) : agyModels.length > 0 ? (
+                          <>
+                            {agyNodeStatus && !agyNodeStatus.versionSupported && agyNodeStatus.versionWarning && (
+                              <div className="mx-1.5 mb-1 px-2 py-1 rounded-lg bg-amber-500/10 border border-amber-400/20 text-[10.5px] text-amber-200/90 leading-snug">
+                                {agyNodeStatus.versionWarning}
+                              </div>
+                            )}
+                            {agyModels.map((m) => {
+                              const selected = isAgyAcp && m.id === model;
+                              const inspected = inspectedAgyModel?.id === m.id;
+                              const disabled = engineLocked && !isAgyAcp;
+                              const levels = getModelThinkingLevels(m);
+                              const rowEffort =
+                                levels.length > 0
+                                  ? selected
+                                    ? activeThinkingLabel
+                                    : (levels.find(
+                                        (l) =>
+                                          l.value ===
+                                          (thinkingLevel && levels.some((x) => x.value === thinkingLevel)
+                                            ? thinkingLevel
+                                            : m.defaultThinkingLevel),
+                                      )?.name ?? levels[0]?.name)
+                                  : null;
+                              return (
+                                <Button
+                                  align="between"
+                                  key={`agy:${m.id}`}
+                                  variant="ghost"
+                                  size="sm"
+                                  fullWidth
+                                  disabled={disabled}
+                                  onMouseEnter={() => setInspectedAgyModelId(m.id)}
+                                  onFocus={() => setInspectedAgyModelId(m.id)}
+                                  title={
+                                    disabled
+                                      ? "Tạo phiên mới để chuyển sang Antigravity"
+                                      : m.description
+                                  }
+                                  onClick={() => selectAgyModel(m)}
+                                  className={cn(
+                                    "gap-2",
+                                    selected
+                                      ? "bg-white/[0.08] text-zinc-50 font-medium"
+                                      : inspected
+                                        ? "bg-white/[0.045] text-zinc-100"
+                                        : "text-zinc-300 hover:text-zinc-100",
+                                  )}
+                                >
+                                  <span className="truncate">{m.label}</span>
+                                  <span className="flex items-center gap-1.5 shrink-0">
+                                    {rowEffort && (
+                                      <span
+                                        className={cn(
+                                          "text-[10.5px]",
+                                          selected ? "text-coastal-300" : "text-zinc-500",
+                                        )}
+                                      >
+                                        {rowEffort}
+                                      </span>
+                                    )}
+                                    {selected && <Check className="w-3.5 h-3.5 text-amber-400" />}
+                                    {levels.length > 0 && (
+                                      <ChevronRight className="w-3 h-3 text-zinc-500" />
+                                    )}
+                                  </span>
+                                </Button>
+                              );
+                            })}
+                          </>
+                        ) : (
+                          <div className="mx-1.5 mb-1 px-2.5 py-2 rounded-lg bg-agy-surface border border-white/[0.06] text-[11px] text-zinc-400 leading-snug">
+                            {agyNodeStatus?.authHint ||
+                              "Cài `agy` (>= 1.5.10) và đăng nhập trực tiếp trên node để dùng Antigravity."}
+                            {agyNodeStatus?.error && (
+                              <div className="mt-1 font-mono text-[10px] text-amber-300/80 break-words">
+                                {agyNodeStatus.error}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Group 2: Token Plan (Codex) */}
+                        <div className="px-2 pt-2.5 pb-1 mt-1 border-t border-white/[0.06]">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                            Token Plan (Codex)
+                          </span>
+                        </div>
+
+                        {!isAgyAcp && !models.some((m) => m.id === model) && model && (
+                          <Button
+                            align="between"
+                            variant="ghost"
+                            size="sm"
+                            fullWidth
+                            onClick={() => setOpenMenu(null)}
+                            className="gap-2 bg-white/[0.07] text-zinc-200"
+                          >
+                            <span className="truncate">{model} (hidden)</span>
+                            <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          </Button>
+                        )}
+                        {models.map((m) => {
+                          const selected = !isAgyAcp && m.id === model;
+                          const disabled = engineLocked && isAgyAcp;
+                          return (
+                            <Button
+                              align="between"
+                              key={m.id}
+                              variant="ghost"
+                              size="sm"
+                              fullWidth
+                              disabled={disabled}
+                              title={
+                                disabled
+                                  ? "Tạo phiên mới để chuyển sang Token Plan (Codex)"
+                                  : undefined
+                              }
+                              onClick={() => {
+                                const nextPerm =
+                                  permissionMode === "default" ||
+                                  permissionMode === "auto" ||
+                                  permissionMode === "dontAsk"
+                                    ? "acceptEdits"
+                                    : undefined;
+                                setAdapterId("codex");
+                                setModel(m.id);
+                                if (nextPerm) setPermissionMode(nextPerm);
+                                onUpdatePrefs({
+                                  adapterId: "codex",
+                                  model: m.id,
+                                  ...(nextPerm ? { permissionMode: nextPerm } : {}),
+                                });
+                                setOpenMenu(null);
+                              }}
+                              className={cn(
+                                "gap-2",
+                                selected
+                                  ? "bg-white/[0.08] text-zinc-50 font-medium"
+                                  : "text-zinc-300 hover:text-zinc-100",
+                              )}
+                            >
+                              <span className="truncate">{m.label}</span>
+                              <span className="flex items-center gap-1.5 shrink-0">
+                                {nightDiscountActive && m.nightDiscountPercent && (
+                                  <span className="text-[10px] font-mono px-1.5 py-px rounded bg-amber-500/15 text-amber-300">
+                                    -{m.nightDiscountPercent}%
+                                  </span>
+                                )}
+                                {selected && <Check className="w-3.5 h-3.5 text-amber-400" />}
+                              </span>
+                            </Button>
+                          );
+                        })}
                       </div>
-
-                      {!isAgyAcp && !models.some((m) => m.id === model) && model && (
+                      <div className="mt-1 pt-1 border-t border-white/[0.07]">
                         <Button
-                          align="between"
+                          align="start"
                           variant="ghost"
                           size="sm"
                           fullWidth
-                          onClick={() => setOpenMenu(null)}
-                          className="gap-2 bg-white/[0.07] text-zinc-200"
+                          onClick={() => {
+                            setOpenMenu(null);
+                            onOpenSettings();
+                          }}
+                          className="gap-2"
                         >
-                          <span className="truncate">{model} (hidden)</span>
-                          <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <SlidersHorizontal className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                          <span>Manage visible models...</span>
                         </Button>
-                      )}
-                      {models.map((m) => {
-                        const selected = !isAgyAcp && m.id === model;
-                        const disabled = engineLocked && isAgyAcp;
-                        return (
-                          <Button
-                            align="between"
-                            key={m.id}
-                            variant="ghost"
-                            size="sm"
-                            fullWidth
-                            disabled={disabled}
-                            title={
-                              disabled
-                                ? "Tạo phiên mới để chuyển sang Token Plan (Codex)"
-                                : undefined
-                            }
-                            onClick={() => {
-                              setAdapterId("codex");
-                              setModel(m.id);
-                              onUpdatePrefs({ adapterId: "codex", model: m.id });
-                              setOpenMenu(null);
-                            }}
-                            className={cn(
-                              "gap-2",
-                              selected
-                                ? "bg-white/[0.08] text-zinc-50 font-medium"
-                                : "text-zinc-300 hover:text-zinc-100",
+                      </div>
+                    </div>
+
+                    {/* Right Column: Thinking Effort + Antigravity Quota */}
+                    {showAgySidePanel && (
+                      <div className="sm:w-[256px] shrink-0 border-t sm:border-t-0 sm:border-l border-white/[0.08] bg-agy-sidebar/55 p-2 flex flex-col justify-between gap-2.5">
+                        {/* Section A: Thinking effort for hovered/active Antigravity model */}
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2 px-1.5 pt-0.5">
+                            <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                              Thinking effort
+                            </span>
+                            {inspectedAgyModel && (
+                              <span
+                                className="text-[10.5px] text-zinc-400 truncate max-w-[130px]"
+                                title={inspectedAgyModel.label}
+                              >
+                                {inspectedAgyModel.label}
+                              </span>
                             )}
-                          >
-                            <span className="truncate">{m.label}</span>
-                            <span className="flex items-center gap-1.5 shrink-0">
-                              {nightDiscountActive && m.nightDiscountPercent && (
-                                <span className="text-[10px] font-mono px-1.5 py-px rounded bg-amber-500/15 text-amber-300">
-                                  -{m.nightDiscountPercent}%
+                          </div>
+
+                          {inspectedAgyModel && inspectedThinkingLevels.length > 0 ? (
+                            <div className="space-y-px">
+                              {inspectedThinkingLevels.map((opt) => {
+                                const isActiveModel = isAgyAcp && inspectedAgyModel.id === model;
+                                const selected = isActiveModel && opt.value === activeThinkingValue;
+                                const isDefaultForHovered =
+                                  !isActiveModel &&
+                                  opt.value ===
+                                    (thinkingLevel &&
+                                    inspectedThinkingLevels.some((l) => l.value === thinkingLevel)
+                                      ? thinkingLevel
+                                      : inspectedAgyModel.defaultThinkingLevel);
+                                const disabled = engineLocked && !isAgyAcp;
+                                return (
+                                  <Button
+                                    key={`${inspectedAgyModel.id}:${opt.value}`}
+                                    align="between"
+                                    variant="ghost"
+                                    size="sm"
+                                    fullWidth
+                                    disabled={disabled}
+                                    onClick={() => selectAgyModel(inspectedAgyModel, opt.value)}
+                                    className={cn(
+                                      "gap-2",
+                                      selected
+                                        ? "bg-white/[0.08] text-zinc-50 font-medium"
+                                        : "text-zinc-300 hover:text-zinc-100",
+                                    )}
+                                  >
+                                    <span className="truncate">{opt.name}</span>
+                                    {selected ? (
+                                      <Check className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+                                    ) : isDefaultForHovered ? (
+                                      <span className="text-[10px] text-zinc-500 shrink-0">default</span>
+                                    ) : null}
+                                  </Button>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div className="px-1.5 py-1 text-[11px] text-zinc-500">
+                              {inspectedAgyModel
+                                ? "Fixed reasoning budget"
+                                : "Chọn model Antigravity để tuỳ chỉnh"}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Section B: Antigravity Quota */}
+                        <div className="pt-2 border-t border-white/[0.08] space-y-2">
+                          <div className="flex items-center justify-between gap-1.5 px-1">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                                Quota
+                              </span>
+                              {(agyQuota?.tier?.name ?? agyNodeStatus?.tier?.name) && (
+                                <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9.5px] font-medium text-amber-200 truncate">
+                                  {agyQuota?.tier?.name ?? agyNodeStatus?.tier?.name}
                                 </span>
                               )}
-                              {selected && <Check className="w-3.5 h-3.5 text-amber-400" />}
-                            </span>
-                          </Button>
-                        );
-                      })}
-                    </div>
-                    <div className="mt-1 pt-1 border-t border-white/[0.07]">
-                      <Button
-                        align="start"
-                        variant="ghost"
-                        size="sm"
-                        fullWidth
-                        onClick={() => {
-                          setOpenMenu(null);
-                          onOpenSettings();
-                        }}
-                        className="gap-2"
-                      >
-                        <SlidersHorizontal className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                        <span>Manage visible models...</span>
-                      </Button>
-                    </div>
+                            </div>
+                            {onRefreshAgyQuota && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onRefreshAgyQuota(true);
+                                }}
+                                disabled={agyQuotaLoading}
+                                title="Làm mới quota từ node"
+                                className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50 shrink-0"
+                              >
+                                <RefreshCw
+                                  className={cn("w-3 h-3", agyQuotaLoading && "animate-spin")}
+                                />
+                              </button>
+                            )}
+                          </div>
+
+                          {agyQuotaLoading && !agyQuota ? (
+                            <div className="px-1 py-1.5 text-[11px] text-zinc-500 flex items-center gap-1.5">
+                              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                              <span>Đang tải quota...</span>
+                            </div>
+                          ) : agyQuota && !agyQuota.available ? (
+                            <div className="px-1.5 py-1.5 rounded-lg bg-agy-surface border border-white/[0.06] text-[10.5px] text-zinc-400 space-y-1">
+                              <div className="line-clamp-2">
+                                {agyQuota.error || "Không thể đọc quota trên node."}
+                              </div>
+                              {onRefreshAgyQuota && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onRefreshAgyQuota(true);
+                                  }}
+                                  className="text-amber-200 hover:text-amber-100 font-medium"
+                                >
+                                  Thử lại
+                                </button>
+                              )}
+                            </div>
+                          ) : agyQuota && agyQuota.groups.length > 0 ? (
+                            <div className="space-y-2 px-1">
+                              {agyQuota.groups.map((group) => (
+                                <div key={group.name} className="space-y-1">
+                                  <div className="text-[10.5px] font-medium text-zinc-200 truncate">
+                                    {group.name}
+                                  </div>
+                                  <div className="space-y-1.5">
+                                    {group.buckets.map((bucket) => {
+                                      const pct =
+                                        typeof bucket.remainingFraction === "number"
+                                          ? Math.max(
+                                              0,
+                                              Math.min(100, Math.round(bucket.remainingFraction * 100)),
+                                            )
+                                          : null;
+                                      const resetLabel = formatQuotaReset(bucket.resetTime);
+                                      const barWidth = bucket.disabled ? 0 : (pct ?? 0);
+                                      const barTone = bucket.disabled
+                                        ? "bg-zinc-600"
+                                        : pct === null
+                                          ? "bg-zinc-600"
+                                          : pct >= 50
+                                            ? "bg-emerald-400"
+                                            : pct >= 15
+                                              ? "bg-amber-300"
+                                              : "bg-rose-400";
+                                      return (
+                                        <div key={bucket.id} className="space-y-0.5">
+                                          <div className="flex items-center justify-between gap-2 text-[10px]">
+                                            <span className="text-zinc-400 truncate">
+                                              {shortQuotaWindowLabel(bucket)}
+                                              {resetLabel && !bucket.disabled && (
+                                                <span className="text-zinc-500"> · {resetLabel}</span>
+                                              )}
+                                            </span>
+                                            <span
+                                              className={cn(
+                                                "font-mono tabular-nums shrink-0",
+                                                bucket.disabled
+                                                  ? "text-zinc-500"
+                                                  : pct !== null && pct < 15
+                                                    ? "text-rose-300"
+                                                    : "text-zinc-300",
+                                              )}
+                                            >
+                                              {bucket.disabled
+                                                ? "Disabled"
+                                                : pct !== null
+                                                  ? `${pct}%`
+                                                  : "—"}
+                                            </span>
+                                          </div>
+                                          <div className="h-1 w-full rounded-full bg-white/[0.07] overflow-hidden">
+                                            <div
+                                              className={cn(
+                                                "h-full rounded-full transition-all duration-300",
+                                                barTone,
+                                              )}
+                                              style={{ width: `${barWidth}%` }}
+                                            />
+                                          </div>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="px-1 py-1 text-[10.5px] text-zinc-500 flex items-center justify-between gap-2">
+                              <span>Chưa có dữ liệu quota</span>
+                              {onRefreshAgyQuota && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onRefreshAgyQuota(true);
+                                  }}
+                                  className="text-amber-200 hover:text-amber-100"
+                                >
+                                  Tải
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
-
-              {/* Antigravity Thinking Level Popover */}
-              {isAgyAcp && agyThinkingLevels.length > 0 && (
-                <div ref={thinkingMenuRef} className="sm:relative shrink-0">
-                  <Button
-                    variant="ghost"
-                    size="md"
-                    onClick={() => setOpenMenu((m) => (m === "thinking" ? null : "thinking"))}
-                    title={`Thinking level: ${activeThinkingLabel ?? "Default"}`}
-                    aria-label={`Thinking level: ${activeThinkingLabel ?? "Default"}`}
-                    className={cn(
-                      "gap-1 sm:gap-1.5 sm:px-2.5 text-coastal-200/90",
-                      openMenu === "thinking" && "bg-white/[0.09] text-zinc-100",
-                    )}
-                  >
-                    <Brain className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0 text-coastal-300" />
-                    <span className="hidden sm:inline text-xs">{activeThinkingLabel}</span>
-                  </Button>
-
-                  {openMenu === "thinking" && (
-                    <div className="agy-pop-in absolute left-2 bottom-full mb-2 w-52 rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] p-1 z-40 space-y-px">
-                      <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                        Thinking Level
-                      </div>
-                      {agyThinkingLevels.map((opt) => {
-                        const selected = opt.value === activeThinkingValue;
-                        return (
-                          <Button
-                            key={opt.value}
-                            align="between"
-                            variant="ghost"
-                            size="sm"
-                            fullWidth
-                            onClick={() => {
-                              setThinkingLevel(opt.value);
-                              onUpdatePrefs({ thinkingLevel: opt.value });
-                              setOpenMenu(null);
-                            }}
-                            className={cn(
-                              "gap-2",
-                              selected
-                                ? "bg-white/[0.08] text-zinc-50 font-medium"
-                                : "text-zinc-300 hover:text-zinc-100",
-                            )}
-                          >
-                            <span className="truncate">{opt.name}</span>
-                            {selected && <Check className="w-3.5 h-3.5 text-coastal-300 shrink-0" />}
-                          </Button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              )}
 
               {/* Custom Sandbox / Permission Mode Popover */}
               <div ref={modeMenuRef} className="sm:relative shrink-0">

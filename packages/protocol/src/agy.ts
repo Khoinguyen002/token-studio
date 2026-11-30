@@ -119,10 +119,19 @@ export const AgySessionRuntimeStateSchema = z.object({
 });
 export type AgySessionRuntimeState = z.infer<typeof AgySessionRuntimeStateSchema>;
 
+export const AgyAccountTierSchema = z.object({
+  id: z.string().optional(),
+  name: z.string(),
+  upgradeUri: z.string().optional(),
+});
+export type AgyAccountTier = z.infer<typeof AgyAccountTierSchema>;
+
 export const AgyNodeModelOptionSchema = z.object({
   id: z.string(),
   label: z.string(),
   description: z.string().optional(),
+  thinkingLevels: z.array(AcpConfigSelectOptionSchema).optional(),
+  defaultThinkingLevel: z.string().optional(),
 });
 export type AgyNodeModelOption = z.infer<typeof AgyNodeModelOptionSchema>;
 
@@ -136,6 +145,7 @@ export const AgyNodeStatusSchema = z.object({
   versionWarning: z.string().optional(),
   authenticated: z.boolean(),
   authHint: z.string().optional(),
+  tier: AgyAccountTierSchema.optional(),
   models: z.array(AgyNodeModelOptionSchema).default([]),
   defaultModel: z.string().optional(),
   thinkingLevels: z.array(AcpConfigSelectOptionSchema).default([]),
@@ -146,6 +156,35 @@ export const AgyNodeStatusSchema = z.object({
   error: z.string().optional(),
 });
 export type AgyNodeStatus = z.infer<typeof AgyNodeStatusSchema>;
+
+export const AgyQuotaBucketSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().optional(),
+  window: z.string().optional(),
+  remainingFraction: z.number().optional(),
+  resetTime: z.string().optional(),
+  disabled: z.boolean().optional(),
+});
+export type AgyQuotaBucket = z.infer<typeof AgyQuotaBucketSchema>;
+
+export const AgyQuotaGroupSchema = z.object({
+  name: z.string(),
+  description: z.string().optional(),
+  buckets: z.array(AgyQuotaBucketSchema).default([]),
+});
+export type AgyQuotaGroup = z.infer<typeof AgyQuotaGroupSchema>;
+
+export const AgyNodeQuotaSchema = z.object({
+  nodeId: z.string(),
+  available: z.boolean(),
+  tier: AgyAccountTierSchema.optional(),
+  description: z.string().optional(),
+  groups: z.array(AgyQuotaGroupSchema).default([]),
+  fetchedAt: z.number(),
+  error: z.string().optional(),
+});
+export type AgyNodeQuota = z.infer<typeof AgyNodeQuotaSchema>;
 
 export const AgyRemoteSessionSummarySchema = z.object({
   externalSessionId: z.string(),

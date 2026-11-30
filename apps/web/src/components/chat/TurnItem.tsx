@@ -402,18 +402,24 @@ export const TurnItem = memo(function TurnItem({
           );
         })}
 
-        {/* Interactive permission cards & resolved permission badges */}
-        {turn.permissions.length > 0 && (
-          <div className="flex flex-wrap gap-2">
-            {turn.permissions.map((p) => (
-              <AgyPermissionCard
-                key={p.requestId}
-                permission={p}
-                onRespond={onRespondPermission}
-              />
-            ))}
-          </div>
-        )}
+        {/* Interactive permission cards & denied/pending permission badges (hide allowed/auto_allowed) */}
+        {(() => {
+          const visiblePermissions = turn.permissions.filter(
+            (p) => p.decision !== "allowed" && p.decision !== "auto_allowed",
+          );
+          if (visiblePermissions.length === 0) return null;
+          return (
+            <div className="flex flex-wrap gap-2">
+              {visiblePermissions.map((p) => (
+                <AgyPermissionCard
+                  key={p.requestId}
+                  permission={p}
+                  onRespond={onRespondPermission}
+                />
+              ))}
+            </div>
+          );
+        })()}
 
         {/* Initial Working indicator before first segment arrives */}
         {isLive && segments.length === 0 && (

@@ -2,6 +2,7 @@ import type {
   ActiveSessionRuntimeSummary,
   AdapterId,
   AdapterStatus,
+  AgyNodeQuota,
   AgyNodeStatus,
   AgyRemoteSessionSummary,
   AgySessionRuntimeState,
@@ -991,6 +992,10 @@ export const api = {
   getNodeAgyStatus: (nodeId: string, refresh = false) =>
     requestJson<{ status: AgyNodeStatus }>(
       `/api/nodes/${encodeURIComponent(nodeId)}/agy/status${refresh ? "?refresh=1" : ""}`,
+    ),
+  getNodeAgyQuota: (nodeId: string, refresh = false) =>
+    requestJson<{ quota: AgyNodeQuota }>(
+      `/api/nodes/${encodeURIComponent(nodeId)}/agy/quota${refresh ? "?refresh=1" : ""}`,
     ),
   listNodeAgySessions: (nodeId: string, projectPath = "") =>
     requestJson<{ sessions: AgyRemoteSessionSummary[] }>(

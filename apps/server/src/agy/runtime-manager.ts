@@ -1,11 +1,13 @@
 import path from "node:path";
 import type {
   AcpConfigOption,
+  AgyAccountTier,
   AgyAvailableCommand,
   AgyNativeArtifact,
   AgyNativeSubagent,
   AgyNativeTask,
   AgyNodeModelOption,
+  AgyNodeQuota,
   AgyNodeStatus,
   AgyPendingElicitation,
   AgyRemoteSessionSummary,
@@ -22,9 +24,11 @@ import type { SfClient } from "../nodes/sf-client.js";
 import {
   buildThinClientPromptBlocks,
   classifyArtifactPath,
+  derivePerModelThinkingLevels,
   extractArtifactPathsFromTool,
   extractBackgroundTaskId,
   findConfigOption,
+  formatAcpPermissionSummary,
   formatAcpToolOutput,
   isCommandToolName,
   isScheduleToolName,
@@ -33,8 +37,10 @@ import {
   normalizeAvailableCommands,
   normalizeConfigOptions,
   normalizePermissionOptions,
+  parseAgyUsageOutput,
   parseElicitationFields,
   pickAcpModeValue,
+  resolveAcpToolName,
 } from "./helpers.js";
 import {
   AcpJsonRpcError,
@@ -44,6 +50,7 @@ import {
 } from "./transport.js";
 
 const PROBE_CACHE_TTL_MS = 10 * 60_000;
+const QUOTA_CACHE_TTL_MS = 60_000;
 const SESSION_IDLE_TTL_MS = 20 * 60_000;
 const IDLE_SWEEP_INTERVAL_MS = 60_000;
 const INIT_TIMEOUT_MS = 25_000;
@@ -72,6 +79,7 @@ interface AgySessionSlot {
   projectPath: string;
   absCwd: string;
   binary: string;
+  skipPermissions: boolean;
   conn: JsonRpcAcpConnection;
   externalSessionId?: string;
   supportsResume: boolean;
@@ -84,7 +92,7 @@ interface AgySessionSlot {
   artifacts: Map<string, AgyNativeArtifact>;
   pendingPermissions: Map<string, PendingPermissionEntry>;
   pendingElicitations: Map<string, PendingElicitationEntry>;
-  toolMetaByCallId: Map<string, { name: string; input: unknown; startedAt: number }>;
+  toolMetaByCallId: Map<string, { name: string; rawTitle?: string; kind?: string; input: unknown; startedAt: number }>;
   activeTurn: {
     turnId: string;
     emit: (ev: StudioEvent) => void;
@@ -111,6 +119,7 @@ export interface AgyRuntimeManagerOptions {
   spawner?: AcpStreamSpawner;
   resolveNodeAbsCwd?: (nodeId: string, projectPath: string) => Promise<string>;
   execVersionCheck?: (nodeId: string, binary: string) => Promise<{ installed: boolean; version?: string; binaryPath?: string; error?: string }>;
+  execQuotaCheck?: (nodeId: string, binary: string) => Promise<{ exitCode: number; output: string }>;
   isNodeOnline?: (nodeId: string) => Promise<{ online: boolean; platform?: string | null }>;
   callbacks?: AgyRuntimeManagerCallbacks;
 }
@@ -144,6 +153,7 @@ export class AgyAcpRuntimeManager {
   private readonly spawner?: AcpStreamSpawner;
   private readonly customResolveAbsCwd?: AgyRuntimeManagerOptions["resolveNodeAbsCwd"];
   private readonly customExecVersionCheck?: AgyRuntimeManagerOptions["execVersionCheck"];
+  private readonly customExecQuotaCheck?: AgyRuntimeManagerOptions["execQuotaCheck"];
   private readonly customIsNodeOnline?: AgyRuntimeManagerOptions["isNodeOnline"];
   private callbacks: AgyRuntimeManagerCallbacks;
 
@@ -151,8 +161,12 @@ export class AgyAcpRuntimeManager {
   private readonly absCwdCache = new Map<string, string>();
   private readonly probeCache = new Map<string, { expiresAt: number; status: AgyNodeStatus }>();
   private readonly probeInFlight = new Map<string, Promise<AgyNodeStatus>>();
+  private readonly quotaCache = new Map<string, { expiresAt: number; quota: AgyNodeQuota }>();
+  private readonly quotaInFlight = new Map<string, Promise<AgyNodeQuota>>();
   /** Absolute `agy` path discovered on a node (no override set), per node. */
   private readonly discoveredBinary = new Map<string, string>();
+  /** Login-shell PATH discovered on a POSIX node so `agy acp` and its MCP servers find `npx`/`node`. */
+  private readonly discoveredPath = new Map<string, string>();
   private readonly idleSweepTimer: NodeJS.Timeout;
 
   constructor(opts: AgyRuntimeManagerOptions = {}) {
@@ -162,6 +176,7 @@ export class AgyAcpRuntimeManager {
     this.spawner = opts.spawner ?? (opts.sfClient ? createSfAcpSpawner(opts.sfClient) : undefined);
     this.customResolveAbsCwd = opts.resolveNodeAbsCwd;
     this.customExecVersionCheck = opts.execVersionCheck;
+    this.customExecQuotaCheck = opts.execQuotaCheck;
     this.customIsNodeOnline = opts.isNodeOnline;
     this.callbacks = opts.callbacks ?? {};
 
@@ -246,9 +261,16 @@ export class AgyAcpRuntimeManager {
    */
   private async ensureBinaryResolved(nodeId: string, platform?: string | null): Promise<string> {
     const override = this.getNodeBinary?.(nodeId)?.trim();
-    if (override) return override;
+    if (override) {
+      if (this.sfClient?.isConfigured() && !this.customExecVersionCheck && !this.discoveredPath.has(nodeId)) {
+        await this.checkAgyVersionOnNode(nodeId, override, platform);
+      }
+      return override;
+    }
     const cached = this.discoveredBinary.get(nodeId);
-    if (cached) return cached;
+    if (cached && (this.discoveredPath.has(nodeId) || !this.sfClient?.isConfigured() || this.customExecVersionCheck || /^win/i.test(platform?.trim() || ""))) {
+      return cached;
+    }
     const info = await this.checkAgyVersionOnNode(nodeId, "agy", platform);
     return info.installed && info.binaryPath ? info.binaryPath : "agy";
   }
@@ -309,13 +331,17 @@ export class AgyAcpRuntimeManager {
       const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
       const quotedBinary = isWindows ? `'${binary.replace(/'/g, "''")}'` : shellQuote(binary);
       const baseName = path.basename(binary);
-      // 1) normal PATH, 2) login-shell (zsh/bash) PATH, 3) common user install dirs.
+      // 1) login-shell (zsh/bash) PATH + standard user dirs, 2) locate binary, 3) run --version.
       const posixProbe = [
-        `BIN=$(command -v ${quotedBinary} 2>/dev/null || true)`,
-        `if [ -z "$BIN" ]; then for sh in zsh bash; do command -v "$sh" >/dev/null 2>&1 || continue; BIN=$("$sh" -lc ${shellQuote(`command -v ${binary}`)} 2>/dev/null | tail -n 1); [ -n "$BIN" ] && break; done; fi`,
+        `NODE_PATH=""`,
+        `for sh in zsh bash; do command -v "$sh" >/dev/null 2>&1 || continue; NODE_PATH=$("$sh" -lc 'printf "\\n__STUDIO_PATH__=%s\\n" "$PATH"' 2>/dev/null | grep '^__STUDIO_PATH__=' | tail -n 1 | cut -d= -f2-); [ -n "$NODE_PATH" ] && break; done`,
+        `if [ -z "$NODE_PATH" ]; then NODE_PATH="$PATH"; fi`,
+        `for d in /usr/local/bin /opt/homebrew/bin "$HOME/bin" "$HOME/.local/bin"; do case ":$NODE_PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && NODE_PATH="$d:$NODE_PATH" ;; esac; done`,
+        `BIN=$(PATH="$NODE_PATH" command -v ${quotedBinary} 2>/dev/null || true)`,
         `if [ -z "$BIN" ]; then for d in "$HOME/.local/bin" "$HOME/bin" /opt/homebrew/bin /usr/local/bin; do if [ -x "$d/${baseName}" ]; then BIN="$d/${baseName}"; break; fi; done; fi`,
-        `if [ -z "$BIN" ]; then echo "NOT_FOUND: ${binary} not in PATH on this node (PATH=$PATH)"; exit 127; fi`,
+        `if [ -z "$BIN" ]; then echo "NOT_FOUND: ${binary} not in PATH on this node (PATH=$NODE_PATH)"; exit 127; fi`,
         `echo "BIN=$BIN"`,
+        `echo "NODE_PATH=$NODE_PATH"`,
         `"$BIN" --version 2>&1`,
       ].join("; ");
       const cmd = isWindows
@@ -329,8 +355,13 @@ export class AgyAcpRuntimeManager {
         .filter(Boolean);
       const binLine = lines.find((l) => l.startsWith("BIN="));
       const binaryPath = binLine ? binLine.slice(4).trim() : undefined;
+      const nodePathLine = lines.find((l) => l.startsWith("NODE_PATH="));
+      const nodePath = nodePathLine ? nodePathLine.slice(10).trim() : undefined;
+      if (nodePath) {
+        this.discoveredPath.set(nodeId, nodePath);
+      }
       const versionLines = lines.filter(
-        (l) => !l.startsWith("BIN=") && !l.startsWith("NOT_FOUND:"),
+        (l) => !l.startsWith("BIN=") && !l.startsWith("NODE_PATH=") && !l.startsWith("NOT_FOUND:"),
       );
       const version = versionLines.find((l) => /\d+\.\d+/.test(l)) || versionLines[0] || undefined;
       if ((res.exitCode !== 0 && !version) || !binaryPath) {
@@ -356,17 +387,21 @@ export class AgyAcpRuntimeManager {
     nodeId: string,
     projectPath: string,
     binary: string,
+    opts?: { skipPermissions?: boolean },
   ): Promise<JsonRpcAcpConnection> {
     if (!this.spawner) {
       throw new Error("ACP node spawner is not available.");
     }
+    const nodePath = this.discoveredPath.get(nodeId);
+    const args = opts?.skipPermissions ? ["acp", "--dangerously-skip-permissions"] : ["acp"];
     let connRef: JsonRpcAcpConnection | null = null;
     const stream = await this.spawner(
       {
         nodeId,
         command: binary,
-        args: ["acp"],
+        args,
         dir: projectPath,
+        ...(nodePath ? { env: { PATH: nodePath } } : {}),
       },
       {
         onStdout: (chunk) => connRef?.feedStdout(chunk),
@@ -492,21 +527,45 @@ export class AgyAcpRuntimeManager {
       ]);
       const modeOpt = findConfigOption(configOptions, "mode", ["mode", "permission_mode"]);
 
-      const models: AgyNodeModelOption[] = (modelOpt?.options ?? []).map((o) => ({
-        id: o.value,
-        label: o.name,
-        description: o.description,
-      }));
       const defaultModel =
         typeof modelOpt?.currentValue === "string" && modelOpt.currentValue
           ? modelOpt.currentValue
-          : models[0]?.id;
+          : modelOpt?.options?.[0]?.value;
+      const perModelThinking = derivePerModelThinkingLevels(
+        modelOpt?.options ?? [],
+        (sessionRes.models as { availableModels?: unknown } | undefined)?.availableModels,
+        defaultModel,
+        thoughtOpt,
+      );
+      const models: AgyNodeModelOption[] = (modelOpt?.options ?? []).map((o) => {
+        const meta = perModelThinking.get(o.value);
+        return {
+          id: o.value,
+          label: o.name,
+          description: o.description,
+          thinkingLevels: meta?.thinkingLevels,
+          defaultThinkingLevel: meta?.defaultThinkingLevel,
+        };
+      });
       const thinkingLevels = thoughtOpt?.options ?? [];
       const defaultThinkingLevel =
         typeof thoughtOpt?.currentValue === "string" && thoughtOpt.currentValue
           ? thoughtOpt.currentValue
           : thinkingLevels[0]?.value;
       const modes = modeOpt?.options ?? [];
+      const rawTier = (
+        sessionRes._meta as
+          | { antigravity?: { tier?: { id?: unknown; name?: unknown; upgradeUri?: unknown } } }
+          | undefined
+      )?.antigravity?.tier;
+      const tier: AgyAccountTier | undefined =
+        rawTier && typeof rawTier.name === "string" && rawTier.name.trim()
+          ? {
+              id: typeof rawTier.id === "string" ? rawTier.id : undefined,
+              name: rawTier.name.trim(),
+              upgradeUri: typeof rawTier.upgradeUri === "string" ? rawTier.upgradeUri : undefined,
+            }
+          : undefined;
 
       const status: AgyNodeStatus = {
         nodeId,
@@ -517,6 +576,7 @@ export class AgyAcpRuntimeManager {
         versionSupported,
         versionWarning,
         authenticated: true,
+        tier,
         models,
         defaultModel,
         thinkingLevels,
@@ -554,6 +614,106 @@ export class AgyAcpRuntimeManager {
     } finally {
       conn?.close();
     }
+  }
+
+  invalidateQuotaCache(nodeId: string): void {
+    this.quotaCache.delete(nodeId);
+  }
+
+  /**
+   * Query per-group Antigravity quota buckets on a node via `agy -p "/usage" --output-format json`.
+   */
+  async getNodeQuota(nodeId: string, force = false): Promise<AgyNodeQuota> {
+    const now = Date.now();
+    const cached = this.quotaCache.get(nodeId);
+    if (!force && cached && now < cached.expiresAt) {
+      return cached.quota;
+    }
+    const existing = this.quotaInFlight.get(nodeId);
+    if (existing) return existing;
+
+    const promise = this.runGetNodeQuota(nodeId).finally(() => {
+      this.quotaInFlight.delete(nodeId);
+    });
+    this.quotaInFlight.set(nodeId, promise);
+    return promise;
+  }
+
+  private async runGetNodeQuota(nodeId: string): Promise<AgyNodeQuota> {
+    const fetchedAt = Date.now();
+    const { online, platform } = await this.checkNodeOnline(nodeId);
+    const cachedTier = this.probeCache.get(nodeId)?.status.tier;
+    if (!online) {
+      return {
+        nodeId,
+        available: false,
+        tier: cachedTier,
+        groups: [],
+        fetchedAt,
+        error: "Node is offline.",
+      };
+    }
+
+    const binary = await this.ensureBinaryResolved(nodeId, platform);
+    let execOut: { exitCode: number; output: string };
+    try {
+      if (this.customExecQuotaCheck) {
+        execOut = await this.customExecQuotaCheck(nodeId, binary);
+      } else if (!this.sfClient?.isConfigured()) {
+        return {
+          nodeId,
+          available: false,
+          tier: cachedTier,
+          groups: [],
+          fetchedAt,
+          error: "ssh-fleet is not configured.",
+        };
+      } else {
+        const isWindows = /^win/i.test(platform?.trim() || "");
+        const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
+        const nodePath = this.discoveredPath.get(nodeId);
+        const cmd = isWindows
+          ? `& '${binary.replace(/'/g, "''")}' -p '/usage' --output-format json --print-timeout 15s`
+          : `${nodePath ? `export PATH=${shellQuote(nodePath)}; ` : `export PATH="$HOME/.local/bin:$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; `}${shellQuote(binary)} -p '/usage' --output-format json --print-timeout 15s`;
+        execOut = await this.sfClient.exec(nodeId, cmd, "", 20_000);
+      }
+    } catch (err) {
+      const quota: AgyNodeQuota = {
+        nodeId,
+        available: false,
+        tier: cachedTier,
+        groups: [],
+        fetchedAt,
+        error: err instanceof Error ? err.message : String(err),
+      };
+      this.quotaCache.set(nodeId, { expiresAt: fetchedAt + 15_000, quota });
+      return quota;
+    }
+
+    const parsed = parseAgyUsageOutput(execOut.output);
+    if (!parsed.ok) {
+      const quota: AgyNodeQuota = {
+        nodeId,
+        available: false,
+        tier: cachedTier,
+        groups: [],
+        fetchedAt,
+        error: parsed.error || (execOut.exitCode !== 0 ? `agy /usage exited with ${execOut.exitCode}` : "Failed to load quota."),
+      };
+      this.quotaCache.set(nodeId, { expiresAt: fetchedAt + 15_000, quota });
+      return quota;
+    }
+
+    const quota: AgyNodeQuota = {
+      nodeId,
+      available: true,
+      tier: cachedTier,
+      description: parsed.description,
+      groups: parsed.groups,
+      fetchedAt,
+    };
+    this.quotaCache.set(nodeId, { expiresAt: fetchedAt + QUOTA_CACHE_TTL_MS, quota });
+    return quota;
   }
 
   /**
@@ -617,6 +777,7 @@ export class AgyAcpRuntimeManager {
     sessionId: string;
     nodeId: string;
     projectPath: string;
+    skipPermissions: boolean;
     externalSessionId?: string;
     onExternalSessionId?: (id: string) => void;
   }): Promise<AgySessionSlot> {
@@ -625,7 +786,8 @@ export class AgyAcpRuntimeManager {
       existing &&
       !existing.conn.isClosed &&
       existing.nodeId === params.nodeId &&
-      existing.projectPath === params.projectPath
+      existing.projectPath === params.projectPath &&
+      existing.skipPermissions === params.skipPermissions
     ) {
       existing.lastActivityAt = Date.now();
       return existing;
@@ -642,7 +804,9 @@ export class AgyAcpRuntimeManager {
 
     const binary = await this.ensureBinaryResolved(params.nodeId, platform);
     const absCwd = await this.resolveNodeAbsCwd(params.nodeId, params.projectPath, platform);
-    const conn = await this.spawnAcpConnection(params.nodeId, params.projectPath, binary);
+    const conn = await this.spawnAcpConnection(params.nodeId, params.projectPath, binary, {
+      skipPermissions: params.skipPermissions,
+    });
 
     const slot: AgySessionSlot = {
       sessionId: params.sessionId,
@@ -650,6 +814,7 @@ export class AgyAcpRuntimeManager {
       projectPath: params.projectPath,
       absCwd,
       binary,
+      skipPermissions: params.skipPermissions,
       conn,
       externalSessionId: params.externalSessionId,
       supportsResume: false,
@@ -813,6 +978,7 @@ export class AgyAcpRuntimeManager {
       sessionId: params.sessionId,
       nodeId: params.nodeId,
       projectPath: params.projectPath,
+      skipPermissions: params.permissionMode === "bypassPermissions",
       externalSessionId: params.externalSessionId,
       onExternalSessionId: params.onExternalSessionId,
     });
@@ -889,6 +1055,7 @@ export class AgyAcpRuntimeManager {
       params.signal.removeEventListener("abort", onAbort);
       slot.activeTurn = null;
       slot.lastActivityAt = Date.now();
+      this.invalidateQuotaCache(params.nodeId);
       this.emitRuntimeState(slot);
     }
   }
@@ -956,12 +1123,30 @@ export class AgyAcpRuntimeManager {
       const requestId = `acp-perm-${String(rpcId)}-${Date.now()}`;
       const options = normalizePermissionOptions(params.options);
       const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
-      const toolName = String(toolCall.title ?? toolCall.kind ?? "agy_tool");
-      const rawSummary =
-        toolCall.rawInput !== undefined
-          ? JSON.stringify(toolCall.rawInput)
-          : JSON.stringify(toolCall);
-      const summary = rawSummary.slice(0, 600);
+      const { toolName, summary } = formatAcpPermissionSummary(toolCall);
+
+      if (slot.skipPermissions) {
+        const allowOpt =
+          options.find((o) => /allow_always/i.test(o.kind)) ??
+          options.find((o) => /allow/i.test(o.kind) || /allow/i.test(o.optionId)) ??
+          options.find((o) => !/reject|deny|cancel/i.test(o.kind) && !/reject|deny/i.test(o.optionId)) ??
+          options[0];
+        const optionId = allowOpt?.optionId ?? "allow_once";
+        slot.conn.replyResult(rpcId, {
+          outcome: { outcome: "selected", optionId },
+        });
+        emitTarget({
+          type: "permission_request",
+          sessionId: slot.sessionId,
+          turnId,
+          requestId,
+          toolName,
+          summary,
+          decision: "auto_allowed",
+          options,
+        });
+        return;
+      }
 
       emitTarget({
         type: "permission_request",
@@ -1172,20 +1357,42 @@ export class AgyAcpRuntimeManager {
     if (updateType === "tool_call") {
       const toolCallId = String(update.toolCallId ?? `acp-tool-${Date.now()}`);
       const rawTitle = String(update.title ?? update.name ?? update.kind ?? "tool");
-      const rawInput = update.rawInput ?? {};
+      const rawKind = typeof update.kind === "string" ? update.kind : undefined;
+      let rawInput = update.rawInput ?? {};
+      if (
+        rawInput &&
+        typeof rawInput === "object" &&
+        !Array.isArray(rawInput) &&
+        Object.keys(rawInput as Record<string, unknown>).length === 0 &&
+        Array.isArray(update.locations) &&
+        update.locations[0] &&
+        typeof (update.locations[0] as Record<string, unknown>).path === "string"
+      ) {
+        rawInput = { Path: (update.locations[0] as Record<string, unknown>).path };
+      }
+      const toolName = resolveAcpToolName(
+        { kind: rawKind, title: update.title, name: update.name, rawInput },
+        rawTitle,
+      );
       const now = Date.now();
-      slot.toolMetaByCallId.set(toolCallId, { name: rawTitle, input: rawInput, startedAt: now });
+      slot.toolMetaByCallId.set(toolCallId, {
+        name: toolName,
+        rawTitle,
+        kind: rawKind,
+        input: rawInput,
+        startedAt: now,
+      });
       if (!slot.activeTurn) {
         slot.autonomousOpenTools.add(toolCallId);
       }
 
-      this.trackToolStart(slot, toolCallId, rawTitle, rawInput, update.locations, now);
+      this.trackToolStart(slot, toolCallId, toolName, rawInput, update.locations, now);
       emit({
         type: "tool_call",
         sessionId: slot.sessionId,
         turnId,
         toolCallId,
-        toolName: rawTitle,
+        toolName,
         input: rawInput,
       });
       return;
@@ -1196,8 +1403,42 @@ export class AgyAcpRuntimeManager {
       if (!toolCallId) return;
       const status = String(update.status ?? "");
       const meta = slot.toolMetaByCallId.get(toolCallId);
-      const toolName = String(update.title ?? meta?.name ?? update.kind ?? "tool");
-      const rawInput = update.rawInput ?? meta?.input ?? {};
+      const hasUpdateInput =
+        update.rawInput !== undefined &&
+        !(
+          typeof update.rawInput === "object" &&
+          update.rawInput !== null &&
+          !Array.isArray(update.rawInput) &&
+          Object.keys(update.rawInput as Record<string, unknown>).length === 0
+        );
+      let rawInput = hasUpdateInput ? update.rawInput : (meta?.input ?? update.rawInput ?? {});
+      if (
+        rawInput &&
+        typeof rawInput === "object" &&
+        !Array.isArray(rawInput) &&
+        Object.keys(rawInput as Record<string, unknown>).length === 0 &&
+        Array.isArray(update.locations) &&
+        update.locations[0] &&
+        typeof (update.locations[0] as Record<string, unknown>).path === "string"
+      ) {
+        rawInput = { Path: (update.locations[0] as Record<string, unknown>).path };
+      }
+      const toolName = resolveAcpToolName(
+        {
+          kind: update.kind ?? meta?.kind,
+          title: update.title ?? meta?.rawTitle,
+          name: update.name,
+          rawInput,
+        },
+        meta?.name,
+      );
+      if (meta) {
+        slot.toolMetaByCallId.set(toolCallId, {
+          ...meta,
+          name: toolName,
+          input: rawInput,
+        });
+      }
 
       // Check for newly discovered artifact paths on in_progress or completed updates
       this.trackArtifactLocations(slot, toolName, rawInput, update.locations);

@@ -6,6 +6,8 @@ import type {
   AgyAvailableCommand,
   AgyElicitationField,
   AgyNativeArtifact,
+  AgyQuotaBucket,
+  AgyQuotaGroup,
   AttachedContext,
   PermissionMode,
   PermissionOption,
@@ -102,8 +104,9 @@ export function findConfigOption(
 }
 
 /**
- * Map Token Studio's permissionMode into Antigravity ACP's safe native session mode
- * (never passes `--dangerously-skip-permissions`).
+ * Map Token Studio's permissionMode into Antigravity ACP's native session mode.
+ * Turbo (`bypassPermissions`) uses `auto` / `accept-edits` on the session mode
+ * and relies on `--dangerously-skip-permissions` + server auto-allow safeguard.
  */
 export function pickAcpModeValue(
   permissionMode: PermissionMode,
@@ -121,11 +124,420 @@ export function pickAcpModeValue(
   if (permissionMode === "plan") {
     return matchBy([/^plan$/i, /plan/i, /read.?only/i]);
   }
-  if (permissionMode === "acceptEdits" || permissionMode === "dontAsk") {
-    return matchBy([/^auto.?edit/i, /accept.?edit/i, /^code$/i, /^default$/i]);
+  if (permissionMode === "default") {
+    return matchBy([/^default$/i, /^ask$/i, /^request.?review$/i]);
   }
-  // Never elevate to yolo/bypass on personal subscription thin client — prefer safe default/ask first
-  return matchBy([/^default$/i, /^ask$/i, /^auto.?edit/i, /accept.?edit/i]);
+  if (permissionMode === "acceptEdits" || permissionMode === "dontAsk") {
+    return matchBy([/^accept.?edits?$/i, /^auto.?edit/i, /accept.?edit/i, /^code$/i, /^default$/i]);
+  }
+  if (permissionMode === "auto") {
+    return matchBy([/^auto$/i, /^accept.?edits?$/i, /^auto.?edit/i, /accept.?edit/i, /^default$/i]);
+  }
+  // bypassPermissions (Turbo) — never pick an unknown yolo mode on session config; use auto/accept-edits/default
+  return matchBy([/^auto$/i, /^accept.?edits?$/i, /^auto.?edit/i, /accept.?edit/i, /^default$/i]);
+}
+
+const CANONICAL_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"] as const;
+const CANONICAL_EFFORT_LABELS: Record<string, string> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra",
+  max: "Max",
+};
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Derive per-model thinking levels from ACP `models.availableModels` + `configOptions`.
+ * Models like `gemini-pro-orchestrator-neon` or `gpt-oss-120b-medium` have no `-<effort>`
+ * variants and therefore return `thinkingLevels: []`.
+ */
+export function derivePerModelThinkingLevels(
+  modelOptions: AcpConfigSelectOption[],
+  availableModels: unknown,
+  activeModelId: string | undefined,
+  activeThoughtOption: AcpConfigOption | undefined,
+): Map<string, { thinkingLevels: AcpConfigSelectOption[]; defaultThinkingLevel?: string }> {
+  const result = new Map<
+    string,
+    { thinkingLevels: AcpConfigSelectOption[]; defaultThinkingLevel?: string }
+  >();
+  const activeLevels = activeThoughtOption?.options ?? [];
+  const activeCurrent =
+    typeof activeThoughtOption?.currentValue === "string" && activeThoughtOption.currentValue
+      ? activeThoughtOption.currentValue
+      : undefined;
+
+  const rawModelIds: string[] = Array.isArray(availableModels)
+    ? availableModels
+        .map((item) => {
+          if (!item || typeof item !== "object") return "";
+          const rec = item as Record<string, unknown>;
+          return typeof rec.modelId === "string"
+            ? rec.modelId
+            : typeof rec.id === "string"
+              ? rec.id
+              : "";
+        })
+        .filter(Boolean)
+    : [];
+
+  if (rawModelIds.length === 0) {
+    for (const m of modelOptions) {
+      const def =
+        activeCurrent && activeLevels.some((l) => l.value === activeCurrent)
+          ? activeCurrent
+          : activeLevels[0]?.value;
+      result.set(m.value, {
+        thinkingLevels: activeLevels.map((l) => ({ ...l })),
+        defaultThinkingLevel: def,
+      });
+    }
+    return result;
+  }
+
+  const labelByValue = new Map<string, AcpConfigSelectOption>();
+  for (const opt of activeLevels) {
+    labelByValue.set(opt.value.toLowerCase(), opt);
+  }
+
+  for (const m of modelOptions) {
+    if (m.value === activeModelId && activeLevels.length > 0) {
+      const def =
+        activeCurrent && activeLevels.some((l) => l.value === activeCurrent)
+          ? activeCurrent
+          : activeLevels[0]?.value;
+      result.set(m.value, {
+        thinkingLevels: activeLevels.map((l) => ({ ...l })),
+        defaultThinkingLevel: def,
+      });
+      continue;
+    }
+
+    const pattern = new RegExp(`^${escapeRegExp(m.value)}-(low|medium|high|xhigh|max)$`, "i");
+    const foundValues = new Set<string>();
+    const orderedFirstFound: string[] = [];
+    for (const fullId of rawModelIds) {
+      const match = pattern.exec(fullId);
+      if (!match) continue;
+      const eff = match[1]!.toLowerCase();
+      if (!foundValues.has(eff)) {
+        foundValues.add(eff);
+        orderedFirstFound.push(eff);
+      }
+    }
+
+    if (foundValues.size === 0) {
+      result.set(m.value, { thinkingLevels: [], defaultThinkingLevel: undefined });
+      continue;
+    }
+
+    const levels: AcpConfigSelectOption[] = [];
+    for (const eff of CANONICAL_EFFORT_ORDER) {
+      if (!foundValues.has(eff)) continue;
+      const known = labelByValue.get(eff);
+      levels.push(
+        known
+          ? { ...known }
+          : { value: eff, name: CANONICAL_EFFORT_LABELS[eff] ?? eff },
+      );
+    }
+
+    const def =
+      (activeCurrent && foundValues.has(activeCurrent) ? activeCurrent : undefined) ??
+      (foundValues.has("high") ? "high" : undefined) ??
+      orderedFirstFound[0] ??
+      levels[0]?.value;
+
+    result.set(m.value, {
+      thinkingLevels: levels,
+      defaultThinkingLevel: def,
+    });
+  }
+
+  return result;
+}
+
+export interface ParsedAgyUsageResult {
+  ok: boolean;
+  description?: string;
+  groups: AgyQuotaGroup[];
+  error?: string;
+}
+
+/**
+ * Parse JSON output from `agy -p "/usage" --output-format json`.
+ */
+export function parseAgyUsageOutput(rawOutput: string): ParsedAgyUsageResult {
+  const cleaned = rawOutput
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/\r/g, "\n")
+    .trim();
+  if (!cleaned) {
+    return { ok: false, groups: [], error: "Empty output from `agy -p /usage`." };
+  }
+
+  let parsed: Record<string, unknown> | null = null;
+  const lines = cleaned
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!;
+    if (!line.startsWith("{")) continue;
+    try {
+      const candidate = JSON.parse(line) as unknown;
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        parsed = candidate as Record<string, unknown>;
+        break;
+      }
+    } catch {
+      // try previous line
+    }
+  }
+
+  if (!parsed) {
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        const candidate = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as unknown;
+        if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+          parsed = candidate as Record<string, unknown>;
+        }
+      } catch {
+        // fall through
+      }
+    }
+  }
+
+  if (!parsed) {
+    return { ok: false, groups: [], error: "Could not parse JSON from `agy -p /usage`." };
+  }
+
+  if (typeof parsed.error === "string" && parsed.error.trim()) {
+    return { ok: false, groups: [], error: parsed.error.trim() };
+  }
+  if (typeof parsed.status === "string" && parsed.status !== "SUCCESS") {
+    return {
+      ok: false,
+      groups: [],
+      error: `agy /usage returned status ${parsed.status}`,
+    };
+  }
+
+  const command = parsed.command as Record<string, unknown> | undefined;
+  const data = (command?.data ?? parsed.data) as Record<string, unknown> | undefined;
+  if (!data || typeof data !== "object") {
+    return { ok: false, groups: [], error: "Missing `command.data` in `agy -p /usage` output." };
+  }
+
+  const rawGroups = Array.isArray(data.groups) ? data.groups : [];
+  const groups: AgyQuotaGroup[] = [];
+  for (const g of rawGroups) {
+    if (!g || typeof g !== "object") continue;
+    const gr = g as Record<string, unknown>;
+    const name = typeof gr.name === "string" ? gr.name : "";
+    if (!name) continue;
+    const rawBuckets = Array.isArray(gr.buckets) ? gr.buckets : [];
+    const buckets: AgyQuotaBucket[] = [];
+    for (const b of rawBuckets) {
+      if (!b || typeof b !== "object") continue;
+      const br = b as Record<string, unknown>;
+      const id = typeof br.id === "string" ? br.id : "";
+      const bName = typeof br.name === "string" ? br.name : id;
+      if (!id && !bName) continue;
+      const frac =
+        typeof br.remaining_fraction === "number"
+          ? br.remaining_fraction
+          : typeof br.remainingFraction === "number"
+            ? br.remainingFraction
+            : undefined;
+      const resetTime =
+        typeof br.reset_time === "string"
+          ? br.reset_time
+          : typeof br.resetTime === "string"
+            ? br.resetTime
+            : undefined;
+      buckets.push({
+        id: id || bName,
+        name: bName,
+        description: typeof br.description === "string" ? br.description : undefined,
+        window: typeof br.window === "string" ? br.window : undefined,
+        remainingFraction: frac,
+        resetTime,
+        disabled: typeof br.disabled === "boolean" ? br.disabled : undefined,
+      });
+    }
+    groups.push({
+      name,
+      description: typeof gr.description === "string" ? gr.description : undefined,
+      buckets,
+    });
+  }
+
+  return {
+    ok: true,
+    description: typeof data.description === "string" ? data.description : undefined,
+    groups,
+  };
+}
+
+/**
+ * Normalize raw ACP `tool_call` / `tool_call_update` payloads into canonical tool names
+ * instead of storing shell commands or file paths in `toolName`.
+ */
+export function resolveAcpToolName(
+  update: { kind?: unknown; title?: unknown; name?: unknown; rawInput?: unknown },
+  fallbackName?: string,
+): string {
+  const kind = typeof update.kind === "string" ? update.kind.toLowerCase() : "";
+  const rawTitle = String(update.title ?? update.name ?? fallbackName ?? update.kind ?? "tool");
+  const rec =
+    update.rawInput && typeof update.rawInput === "object" && !Array.isArray(update.rawInput)
+      ? (update.rawInput as Record<string, unknown>)
+      : null;
+
+  if (rec) {
+    if (
+      Array.isArray(rec.Subagents) ||
+      typeof rec.Role === "string" ||
+      typeof rec.TypeName === "string"
+    ) {
+      return "invoke_subagent";
+    }
+    if (typeof rec.CronExpression === "string" || typeof rec.DurationSeconds === "number") {
+      return "schedule";
+    }
+    if (
+      typeof rec.CommandLine === "string" ||
+      typeof rec.command === "string" ||
+      typeof rec.cmd === "string"
+    ) {
+      return "run_command";
+    }
+    const hasEditDiff =
+      typeof rec.Replacement === "string" ||
+      typeof rec.Target === "string" ||
+      typeof rec.ReplacementContent === "string" ||
+      typeof rec.TargetContent === "string" ||
+      typeof rec.old_string === "string" ||
+      typeof rec.new_string === "string" ||
+      typeof rec.oldString === "string" ||
+      typeof rec.newString === "string" ||
+      Array.isArray(rec.edits);
+    if (hasEditDiff) {
+      return "edit_file";
+    }
+    const hasPath =
+      typeof rec.Path === "string" ||
+      typeof rec.TargetFile === "string" ||
+      typeof rec.file_path === "string" ||
+      typeof rec.path === "string" ||
+      typeof rec.AbsolutePath === "string";
+    if (
+      hasPath &&
+      (typeof rec.Content === "string" ||
+        typeof rec.content === "string" ||
+        typeof rec.CodeContent === "string")
+    ) {
+      return "write_file";
+    }
+    if (typeof rec.Url === "string" || typeof rec.url === "string") {
+      return "web_fetch";
+    }
+    if (
+      typeof rec.Query === "string" ||
+      typeof rec.query === "string" ||
+      typeof rec.Pattern === "string" ||
+      typeof rec.pattern === "string"
+    ) {
+      const hasSearchPath =
+        typeof rec.SearchPath === "string" ||
+        typeof rec.Directory === "string" ||
+        typeof rec.path === "string" ||
+        typeof rec.Path === "string";
+      return (typeof rec.Query === "string" || typeof rec.query === "string") && !hasSearchPath
+        ? "web_search"
+        : "search";
+    }
+    if (hasPath) {
+      return kind === "edit" ? "edit_file" : "read_file";
+    }
+  }
+
+  if (kind === "execute") return "run_command";
+  if (kind === "edit") return "edit_file";
+  if (kind === "read" || rawTitle.startsWith("File ")) return "read_file";
+  if (kind === "fetch") return "web_fetch";
+  if (kind === "search") return "search";
+
+  return rawTitle;
+}
+
+export function formatAcpPermissionSummary(toolCall: Record<string, unknown>): {
+  toolName: string;
+  summary: string;
+} {
+  const rawInput = toolCall.rawInput;
+  const rec =
+    rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+      ? (rawInput as Record<string, unknown>)
+      : null;
+  const title = typeof toolCall.title === "string" ? toolCall.title.trim() : "";
+  const toolSummary =
+    rec && typeof rec.toolSummary === "string" && rec.toolSummary.trim()
+      ? rec.toolSummary.trim()
+      : rec && typeof rec.summary === "string" && rec.summary.trim()
+        ? rec.summary.trim()
+        : "";
+
+  if (rec) {
+    const cmd =
+      typeof rec.CommandLine === "string"
+        ? rec.CommandLine
+        : typeof rec.command === "string"
+          ? rec.command
+          : typeof rec.cmd === "string"
+            ? rec.cmd
+            : null;
+    if (cmd) {
+      return {
+        toolName: toolSummary || "run_command",
+        summary: cmd.slice(0, 600),
+      };
+    }
+
+    const filePath =
+      typeof rec.Path === "string"
+        ? rec.Path
+        : typeof rec.TargetFile === "string"
+          ? rec.TargetFile
+          : typeof rec.file_path === "string"
+            ? rec.file_path
+            : typeof rec.path === "string"
+              ? rec.path
+              : typeof rec.AbsolutePath === "string"
+                ? rec.AbsolutePath
+                : null;
+    if (filePath) {
+      return {
+        toolName: toolSummary || title || "file",
+        summary: filePath.slice(0, 600),
+      };
+    }
+  }
+
+  const fallbackName = String(toolCall.title ?? toolCall.kind ?? "agy_tool");
+  const rawSummary =
+    rawInput !== undefined ? JSON.stringify(rawInput) : JSON.stringify(toolCall);
+  return {
+    toolName: toolSummary || fallbackName,
+    summary: rawSummary.slice(0, 600),
+  };
 }
 
 export function normalizePermissionOptions(raw: unknown): PermissionOption[] {

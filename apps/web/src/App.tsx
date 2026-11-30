@@ -1,6 +1,7 @@
 import {
   isNightDiscountActive,
   type AdapterStatus,
+  type AgyNodeQuota,
   type AgyNodeStatus,
   type FleetHubInfo,
   type SessionContextStats,
@@ -567,6 +568,27 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
 
   const [agyStatusByNode, setAgyStatusByNode] = useState<Record<string, AgyNodeStatus | null>>({});
   const [agyStatusLoading, setAgyStatusLoading] = useState(false);
+  const [agyQuotaByNode, setAgyQuotaByNode] = useState<Record<string, AgyNodeQuota | null>>({});
+  const [agyQuotaLoading, setAgyQuotaLoading] = useState(false);
+  const agyQuotaByNodeRef = useRef(agyQuotaByNode);
+  agyQuotaByNodeRef.current = agyQuotaByNode;
+
+  const refreshAgyQuota = useCallback(
+    async (force = false) => {
+      if (!workspaceNodeId) return;
+      setAgyQuotaLoading(true);
+      try {
+        const res = await api.getNodeAgyQuota(workspaceNodeId, force);
+        setAgyQuotaByNode((prev) => ({ ...prev, [workspaceNodeId]: res.quota }));
+      } catch {
+        // leave previous quota intact on transient error
+      } finally {
+        setAgyQuotaLoading(false);
+      }
+    },
+    [workspaceNodeId],
+  );
+
   const refreshAgyNodeStatus = useCallback(
     async (force = false) => {
       if (!workspaceNodeId) return;
@@ -587,6 +609,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     void refreshAgyNodeStatus(false);
   }, [workspaceNodeId, refreshAgyNodeStatus]);
   const activeAgyNodeStatus = agyStatusByNode[workspaceNodeId] ?? null;
+  const activeAgyQuota = agyQuotaByNode[workspaceNodeId] ?? null;
 
   const handleSelectWorkspace = useCallback(
     (nodeId: string) => {
@@ -688,6 +711,20 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   );
 
   const activeSession = studio.activeSession;
+  const isActiveAgyRunning = Boolean(
+    activeSession &&
+      activeSession.adapterId === "agy-acp" &&
+      activeSession.id !== DRAFT_SESSION_ID &&
+      studio.runningMap[activeSession.id],
+  );
+  const wasAgyRunningRef = useRef(false);
+  useEffect(() => {
+    const prev = wasAgyRunningRef.current;
+    wasAgyRunningRef.current = isActiveAgyRunning;
+    if (prev && !isActiveAgyRunning && workspaceNodeId && agyQuotaByNodeRef.current[workspaceNodeId]) {
+      void refreshAgyQuota(false);
+    }
+  }, [isActiveAgyRunning, workspaceNodeId, refreshAgyQuota]);
   // Warm the TasksDrawer chunk while idle so the first open never waits on network.
   useEffect(() => {
     if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
@@ -993,7 +1030,15 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         models={visibleModels}
         agyNodeStatus={activeAgyNodeStatus}
         agyNodeStatusLoading={agyStatusLoading}
-        onRefreshAgyStatus={() => void refreshAgyNodeStatus(true)}
+        onRefreshAgyStatus={() => {
+          void refreshAgyNodeStatus(true);
+          if (agyQuotaByNodeRef.current[workspaceNodeId]) {
+            void refreshAgyQuota(true);
+          }
+        }}
+        agyQuota={activeAgyQuota}
+        agyQuotaLoading={agyQuotaLoading}
+        onRefreshAgyQuota={(force) => void refreshAgyQuota(force)}
         agyRuntime={
           activeSession && activeSession.id !== DRAFT_SESSION_ID
             ? (studio.agyRuntimeBySession[activeSession.id] ?? null)

@@ -7,9 +7,13 @@ import { AdapterRegistry } from "@studio/adapters";
 import {
   buildThinClientPromptBlocks,
   classifyArtifactPath,
+  derivePerModelThinkingLevels,
+  formatAcpPermissionSummary,
   isVersionAtLeast,
   normalizeConfigOptions,
+  parseAgyUsageOutput,
   pickAcpModeValue,
+  resolveAcpToolName,
 } from "../../dist/agy/helpers.js";
 import { AgyAcpRuntimeManager } from "../../dist/agy/runtime-manager.js";
 import { AgentSessionManager, SessionCompactionError } from "../../dist/agent/sessions.js";
@@ -580,6 +584,7 @@ test("AgyAcpRuntimeManager.runTurn: Strict Thin Client boundaries, interactive p
     const turn1Events = [];
     const ac = new AbortController();
 
+    // 1) Interactive permission mode (acceptEdits) keeps warm slot across Turn 1 -> Turn 2
     const turn1Promise = mgr.runTurn({
       sessionId: "studio-s1",
       turnId: "turn-1",
@@ -588,8 +593,7 @@ test("AgyAcpRuntimeManager.runTurn: Strict Thin Client boundaries, interactive p
       prompt: "TURN_ONE",
       model: "gemini-3-flash",
       thinkingLevel: "high",
-      // Deliberately pass bypassPermissions to verify Strict Thin Client NEVER escalates to yolo
-      permissionMode: "bypassPermissions",
+      permissionMode: "acceptEdits",
       emit: (ev) => {
         turn1Events.push(ev);
         if (ev.type === "permission_request") {
@@ -879,5 +883,333 @@ test("AgentSessionManager + DB v15: agy-acp works without Alibaba API key, persi
     await manager.abortAllAndShutdown();
     closeStudioDatabase(db);
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("helpers: per-model thinking levels, usage quota parsing, tool normalization, and all 5 permission modes", () => {
+  const modeOpt = normalizeConfigOptions([
+    {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      currentValue: "default",
+      options: [
+        { value: "default", name: "Default" },
+        { value: "accept-edits", name: "Accept edits" },
+        { value: "auto", name: "Auto" },
+        { value: "plan", name: "Plan" },
+      ],
+    },
+  ])[0];
+  assert.equal(pickAcpModeValue("plan", modeOpt), "plan");
+  assert.equal(pickAcpModeValue("default", modeOpt), "default");
+  assert.equal(pickAcpModeValue("acceptEdits", modeOpt), "accept-edits");
+  assert.equal(pickAcpModeValue("auto", modeOpt), "auto");
+  assert.equal(pickAcpModeValue("bypassPermissions", modeOpt), "auto");
+
+  const perModel = derivePerModelThinkingLevels(
+    [
+      { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+      { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+      { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+    ],
+    [
+      { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+      { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+      { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+      { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+      { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
+      { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+      { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+      { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+      { modelId: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+    ],
+    "gemini-4-neon",
+    {
+      id: "thought_level",
+      name: "Thinking Level",
+      category: "thought_level",
+      type: "select",
+      currentValue: "high",
+      options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+        { value: "xhigh", name: "Extra" },
+      ],
+    },
+  );
+  assert.deepEqual(
+    perModel.get("gemini-4-neon")?.thinkingLevels.map((t) => t.value),
+    ["low", "medium", "high", "xhigh"],
+  );
+  assert.deepEqual(
+    perModel.get("gemini-4-carbon")?.thinkingLevels.map((t) => t.value),
+    ["low", "medium", "high"],
+  );
+  assert.deepEqual(perModel.get("gemini-pro-orchestrator-neon")?.thinkingLevels, []);
+  assert.deepEqual(perModel.get("gpt-oss-120b-medium")?.thinkingLevels, []);
+
+  const usageRaw = `\x1b[?25l⠋ Loading...\n${JSON.stringify({
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        description: "Quota summary",
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              {
+                id: "gemini-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+                remaining_fraction: 0.95,
+                reset_time: "2026-11-30T11:41:30Z",
+              },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            buckets: [
+              {
+                id: "3p-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+                disabled: true,
+                remaining_fraction: 0,
+              },
+            ],
+          },
+        ],
+      },
+    },
+  })}`;
+  const parsedQuota = parseAgyUsageOutput(usageRaw);
+  assert.equal(parsedQuota.ok, true);
+  assert.equal(parsedQuota.groups.length, 2);
+  assert.equal(parsedQuota.groups[0].buckets[0].remainingFraction, 0.95);
+  assert.equal(parsedQuota.groups[1].buckets[0].disabled, true);
+  assert.equal(parseAgyUsageOutput("not json").ok, false);
+
+  assert.equal(
+    resolveAcpToolName({
+      kind: "execute",
+      title: "/Users/admin/.local/bin/agy --help",
+      rawInput: { CommandLine: "/Users/admin/.local/bin/agy --help", toolSummary: "Run agy --help" },
+    }),
+    "run_command",
+  );
+  assert.equal(
+    resolveAcpToolName({
+      kind: "read",
+      title: "File .gemini/settings.json",
+      rawInput: { Path: "/Users/admin/.gemini/settings.json" },
+    }),
+    "read_file",
+  );
+  assert.deepEqual(
+    formatAcpPermissionSummary({
+      title: "which agy; agy --help",
+      rawInput: { CommandLine: "which agy; agy --help", toolSummary: "Check agy CLI help" },
+    }),
+    { toolName: "Check agy CLI help", summary: "which agy; agy --help" },
+  );
+});
+
+test("AgyAcpRuntimeManager: per-model probe + tier, quota caching/invalidation, PATH propagation, and Turbo respawn", async () => {
+  let quotaCalls = 0;
+  let permReplies = [];
+  const { spawner, spawns } = createMockAcpHarness(async (msg, srv) => {
+    if (msg.method === "initialize") {
+      srv.sendResponse(msg.id, {
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } },
+      });
+    } else if (msg.method === "session/new") {
+      srv.sendResponse(msg.id, {
+        sessionId: "acp-turbo-1",
+        models: {
+          availableModels: [
+            { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+            { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+            { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+          ],
+        },
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            currentValue: "gemini-4-neon",
+            options: [
+              { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+              { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+            ],
+          },
+          {
+            id: "thought_level",
+            name: "Thinking Level",
+            category: "thought_level",
+            currentValue: "high",
+            options: [
+              { value: "high", name: "High" },
+              { value: "xhigh", name: "Extra" },
+            ],
+          },
+          {
+            id: "mode",
+            name: "Mode",
+            category: "mode",
+            currentValue: "default",
+            options: [
+              { value: "default", name: "Default" },
+              { value: "auto", name: "Auto" },
+            ],
+          },
+        ],
+        _meta: { antigravity: { tier: { id: "g1-ultra-tier", name: "Google AI Ultra" } } },
+      });
+    } else if (msg.method === "session/resume") {
+      srv.sendResponse(msg.id, { sessionId: msg.params.sessionId, configOptions: [] });
+    } else if (msg.method === "session/set_config_option") {
+      srv.sendResponse(msg.id, { configOptions: [] });
+    } else if (msg.method === "session/close") {
+      srv.sendResponse(msg.id, {});
+    } else if (msg.id && String(msg.id).startsWith("perm-") && msg.result) {
+      permReplies.push(msg.result);
+    } else if (msg.method === "session/prompt") {
+      const text = msg.params?.prompt?.[0]?.text ?? "";
+      if (text.includes("TURBO_AUTO_ALLOW")) {
+        srv.sendRequest("perm-turbo-1", "session/request_permission", {
+          sessionId: msg.params.sessionId,
+          toolCall: {
+            toolCallId: "tc-p-1",
+            title: "ls",
+            rawInput: { CommandLine: "ls -la", toolSummary: "List files" },
+          },
+          options: [
+            { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        });
+        await waitUntil(() => permReplies.length > 0);
+      }
+      srv.sendNotification("session/update", {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-norm-1",
+          kind: "execute",
+          title: "echo ok",
+          rawInput: { CommandLine: "echo ok", toolSummary: "Print ok" },
+        },
+      });
+      srv.sendNotification("session/update", {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc-norm-1",
+          status: "completed",
+          rawOutput: "ok",
+        },
+      });
+      srv.sendResponse(msg.id, { stopReason: "end_turn" });
+    }
+  });
+
+  const mgr = new AgyAcpRuntimeManager({
+    spawner,
+    isNodeOnline: async () => ({ online: true, platform: "darwin" }),
+    resolveNodeAbsCwd: async () => "/Users/dev/project",
+    execVersionCheck: async () => ({ installed: true, version: "1.5.20", binaryPath: "/Users/dev/.local/bin/agy" }),
+    execQuotaCheck: async () => {
+      quotaCalls += 1;
+      return {
+        exitCode: 0,
+        output: JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            name: "usage",
+            data: {
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [{ id: "gemini-5h", name: "5h", window: "5h", remaining_fraction: 0.8 }],
+                },
+              ],
+            },
+          },
+        }),
+      };
+    },
+  });
+
+  try {
+    const status = await mgr.probeNode("node-mac", true);
+    assert.equal(status.tier?.name, "Google AI Ultra");
+    assert.deepEqual(
+      status.models.find((m) => m.id === "gemini-4-neon")?.thinkingLevels?.map((t) => t.value),
+      ["high", "xhigh"],
+    );
+    assert.deepEqual(
+      status.models.find((m) => m.id === "gemini-pro-orchestrator-neon")?.thinkingLevels,
+      [],
+    );
+
+    const q1 = await mgr.getNodeQuota("node-mac", false);
+    const q2 = await mgr.getNodeQuota("node-mac", false);
+    assert.equal(q1.available, true);
+    assert.equal(q1.tier?.name, "Google AI Ultra");
+    assert.equal(quotaCalls, 1); // cached
+    assert.equal(q2.groups[0].buckets[0].remainingFraction, 0.8);
+
+    // Non-Turbo turn -> spawns ["acp"]
+    const ev1 = [];
+    await mgr.runTurn({
+      sessionId: "s-turbo",
+      turnId: "t1",
+      nodeId: "node-mac",
+      projectPath: "",
+      prompt: "NORMAL",
+      model: "gemini-4-neon",
+      thinkingLevel: "high",
+      permissionMode: "default",
+      emit: (ev) => ev1.push(ev),
+      signal: new AbortController().signal,
+    });
+    assert.deepEqual(spawns[1].opts.args, ["acp"]);
+    assert.equal(ev1.some((e) => e.type === "tool_call" && e.toolName === "run_command"), true);
+
+    // runTurn invalidates quota cache -> next getNodeQuota hits execQuotaCheck again
+    await mgr.getNodeQuota("node-mac", false);
+    assert.equal(quotaCalls, 2);
+
+    // Switch to Turbo -> respawns with ["--dangerously-skip-permissions"], resumes session, auto-allows permission
+    const ev2 = [];
+    await mgr.runTurn({
+      sessionId: "s-turbo",
+      turnId: "t2",
+      nodeId: "node-mac",
+      projectPath: "",
+      prompt: "TURBO_AUTO_ALLOW",
+      model: "gemini-4-neon",
+      thinkingLevel: "high",
+      permissionMode: "bypassPermissions",
+      externalSessionId: "acp-turbo-1",
+      emit: (ev) => ev2.push(ev),
+      signal: new AbortController().signal,
+    });
+    assert.equal(spawns.length, 3);
+    assert.deepEqual(spawns[2].opts.args, ["acp", "--dangerously-skip-permissions"]);
+    assert.equal(spawns[2].received.some((m) => m.method === "session/resume"), true);
+    assert.deepEqual(permReplies[0], { outcome: { outcome: "selected", optionId: "allow_once" } });
+    assert.equal(
+      ev2.some((e) => e.type === "permission_request" && e.decision === "auto_allowed"),
+      true,
+    );
+  } finally {
+    await mgr.shutdownAll();
   }
 });

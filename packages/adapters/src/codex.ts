@@ -176,7 +176,9 @@ function mapSandboxMode(permissionMode: PermissionMode): {
   switch (permissionMode) {
     case "plan":
       return { sandbox: "read-only", bypass: false };
+    case "default":
     case "acceptEdits":
+    case "auto":
     case "dontAsk":
       return { sandbox: "workspace-write", bypass: false };
     case "bypassPermissions":

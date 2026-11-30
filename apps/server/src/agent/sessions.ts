@@ -1094,7 +1094,7 @@ export class AgentSessionManager {
     prompt: string;
     adapterId: AdapterId;
     model: string;
-    thinkingLevel?: string;
+    thinkingLevel?: string | null;
     permissionMode: PermissionMode;
     apiKey: string;
     globalSystemPrompt?: string;
@@ -1240,7 +1240,16 @@ export class AgentSessionManager {
     const initialStatus: "queued" | "running" =
       !isAgyAcp && statsBefore.active >= statsBefore.max ? "queued" : "running";
 
-    const resolvedThinkingLevel = params.thinkingLevel ?? session.thinkingLevel;
+    const resolvedThinkingLevel =
+      params.thinkingLevel === "" || params.thinkingLevel === null
+        ? undefined
+        : (params.thinkingLevel ?? session.thinkingLevel);
+    if (
+      (params.thinkingLevel === "" || params.thinkingLevel === null) &&
+      session.thinkingLevel !== undefined
+    ) {
+      this.repo.updateSession(session.id, { thinkingLevel: null });
+    }
 
     const storedTurn = this.repo.createTurn({
       id: turnId,

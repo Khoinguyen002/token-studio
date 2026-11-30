@@ -6,7 +6,6 @@ import type {
 } from "@studio/protocol";
 import {
   Bot,
-  Check,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -28,6 +27,53 @@ import { MarkdownView } from "../MarkdownView";
 import { ModalShell } from "../ModalShell";
 import { Button } from "../ui/Button";
 
+function formatPermissionDisplay(permission: StoredPermissionEvent): {
+  toolLabel: string;
+  detail: string;
+} {
+  if (permission.summary) {
+    try {
+      const parsed = JSON.parse(permission.summary) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        const summaryTitle =
+          typeof rec.toolSummary === "string" && rec.toolSummary.trim()
+            ? rec.toolSummary.trim()
+            : typeof rec.summary === "string" && rec.summary.trim()
+              ? rec.summary.trim()
+              : null;
+        const cmd =
+          typeof rec.CommandLine === "string"
+            ? rec.CommandLine
+            : typeof rec.command === "string"
+              ? rec.command
+              : typeof rec.cmd === "string"
+                ? rec.cmd
+                : null;
+        if (cmd) {
+          return { toolLabel: summaryTitle || permission.toolName, detail: cmd };
+        }
+        const pathVal =
+          typeof rec.Path === "string"
+            ? rec.Path
+            : typeof rec.TargetFile === "string"
+              ? rec.TargetFile
+              : typeof rec.file_path === "string"
+                ? rec.file_path
+                : typeof rec.path === "string"
+                  ? rec.path
+                  : null;
+        if (pathVal) {
+          return { toolLabel: summaryTitle || permission.toolName, detail: pathVal };
+        }
+      }
+    } catch {
+      // summary is plain text (command/path)
+    }
+  }
+  return { toolLabel: permission.toolName, detail: permission.summary };
+}
+
 export function AgyPermissionCard({
   permission,
   onRespond,
@@ -37,19 +83,14 @@ export function AgyPermissionCard({
 }) {
   const [submitting, setSubmitting] = useState(false);
 
+  if (permission.decision === "allowed" || permission.decision === "auto_allowed") {
+    return null;
+  }
+
   if (permission.decision !== "pending") {
-    const allowed =
-      permission.decision === "allowed" || permission.decision === "auto_allowed";
     return (
-      <span
-        className={cn(
-          "inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg border",
-          allowed
-            ? "bg-emerald-500/10 border-emerald-400/25 text-emerald-300"
-            : "bg-rose-500/10 border-rose-400/25 text-rose-300",
-        )}
-      >
-        {allowed ? <Check className="w-3 h-3" /> : <X className="w-3 h-3" />}
+      <span className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg border bg-rose-500/10 border-rose-400/25 text-rose-300">
+        <X className="w-3 h-3" />
         <span className="truncate max-w-[260px]">{permission.toolName}</span>
         <span className="opacity-75">· {permission.decision}</span>
       </span>
@@ -63,6 +104,7 @@ export function AgyPermissionCard({
           { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
           { optionId: "reject_once", name: "Deny", kind: "reject_once" },
         ];
+  const { toolLabel, detail } = formatPermissionDisplay(permission);
 
   return (
     <div className="w-full rounded-xl bg-agy-surface border border-amber-400/30 p-3 space-y-2.5 shadow-sm">
@@ -71,11 +113,11 @@ export function AgyPermissionCard({
         <div className="min-w-0 flex-1">
           <div className="text-xs font-medium text-zinc-100">
             Antigravity yêu cầu quyền thực thi:{" "}
-            <span className="font-mono text-amber-200">{permission.toolName}</span>
+            <span className="font-mono text-amber-200">{toolLabel}</span>
           </div>
-          {permission.summary && (
+          {detail && (
             <pre className="mt-1.5 text-[11px] font-mono text-zinc-300 bg-agy-code border border-white/[0.06] rounded-lg px-2.5 py-2 overflow-x-auto max-h-32 whitespace-pre-wrap break-all">
-              {permission.summary}
+              {detail}
             </pre>
           )}
         </div>

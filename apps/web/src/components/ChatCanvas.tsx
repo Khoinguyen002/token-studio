@@ -3,6 +3,7 @@ import {
   type ActiveSessionRuntimeSummary,
   type AdapterId,
   type AdapterStatus,
+  type AgyNodeQuota,
   type AgyNodeStatus,
   type AgySessionRuntimeState,
   type AttachedContext,
@@ -95,6 +96,9 @@ interface ChatCanvasProps {
   agyNodeStatus?: AgyNodeStatus | null;
   agyNodeStatusLoading?: boolean;
   onRefreshAgyStatus?: () => void;
+  agyQuota?: AgyNodeQuota | null;
+  agyQuotaLoading?: boolean;
+  onRefreshAgyQuota?: (force?: boolean) => void;
   agyRuntime?: AgySessionRuntimeState | null;
   nightDiscountActive: boolean;
   runningMap: Record<string, ActiveSessionRuntimeSummary>;
@@ -122,7 +126,7 @@ interface ChatCanvasProps {
     opts: {
       adapterId: AdapterId;
       model: string;
-      thinkingLevel?: string;
+      thinkingLevel?: string | null;
       permissionMode: PermissionMode;
     },
   ) => void;
@@ -256,6 +260,9 @@ export function ChatCanvas({
   agyNodeStatus,
   agyNodeStatusLoading = false,
   onRefreshAgyStatus,
+  agyQuota,
+  agyQuotaLoading = false,
+  onRefreshAgyQuota,
   agyRuntime,
   nightDiscountActive,
   runningMap,
@@ -1826,6 +1833,9 @@ export function ChatCanvas({
         agyNodeStatus={agyNodeStatus}
         agyNodeStatusLoading={agyNodeStatusLoading}
         onRefreshAgyStatus={onRefreshAgyStatus}
+        agyQuota={agyQuota}
+        agyQuotaLoading={agyQuotaLoading}
+        onRefreshAgyQuota={onRefreshAgyQuota}
         agyRuntime={agyRuntime}
         nightDiscountActive={nightDiscountActive}
         isRunning={isRunning}

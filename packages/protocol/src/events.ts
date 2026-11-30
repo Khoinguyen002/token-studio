@@ -15,8 +15,10 @@ export const AdapterIdSchema = z.enum(["claude-code", "codex", "opencode", "acp"
 export type AdapterId = z.infer<typeof AdapterIdSchema>;
 
 export const PermissionModeSchema = z.enum([
+  "default",
   "plan",
   "acceptEdits",
+  "auto",
   "dontAsk",
   "bypassPermissions",
 ]);

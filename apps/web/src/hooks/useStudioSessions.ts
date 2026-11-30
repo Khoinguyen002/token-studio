@@ -1373,7 +1373,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
       opts: {
         adapterId: AdapterId;
         model: string;
-        thinkingLevel?: string;
+        thinkingLevel?: string | null;
         permissionMode: PermissionMode;
         attachedContext?: AttachedContext[];
       },
@@ -1446,7 +1446,10 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             title: customTitle,
             adapterId: opts.adapterId,
             model: opts.model,
-            thinkingLevel: opts.thinkingLevel ?? draftMeta?.thinkingLevel,
+            thinkingLevel:
+              opts.thinkingLevel === null
+                ? undefined
+                : (opts.thinkingLevel ?? draftMeta?.thinkingLevel),
             permissionMode: opts.permissionMode,
           });
           createdSession = session;
@@ -1490,7 +1493,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           attachedContext: mergedContext.length > 0 ? mergedContext : undefined,
           adapterId: opts.adapterId,
           model: opts.model,
-          thinkingLevel: opts.thinkingLevel,
+          thinkingLevel: opts.thinkingLevel ?? undefined,
           permissionMode: opts.permissionMode,
           thinking: "",
           text: "",

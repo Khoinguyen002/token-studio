@@ -43,6 +43,7 @@ export function extractRelativeToolFile(input: unknown, workDir: string): string
   const raw =
     (typeof obj.file_path === "string" && obj.file_path) ||
     (typeof obj.path === "string" && obj.path) ||
+    (typeof obj.Path === "string" && obj.Path) ||
     (typeof obj.target_file === "string" && obj.target_file) ||
     (typeof obj.TargetFile === "string" && obj.TargetFile) ||
     (typeof obj.AbsolutePath === "string" && obj.AbsolutePath) ||
@@ -71,6 +72,7 @@ export function extractToolRawFileName(
     const raw =
       (typeof rec.file_path === "string" && rec.file_path) ||
       (typeof rec.path === "string" && rec.path) ||
+      (typeof rec.Path === "string" && rec.Path) ||
       (typeof rec.target_file === "string" && rec.target_file) ||
       (typeof rec.TargetFile === "string" && rec.TargetFile) ||
       (typeof rec.AbsolutePath === "string" && rec.AbsolutePath) ||
@@ -85,6 +87,18 @@ export function extractToolRawFileName(
   return pick(input) ?? pick(outputObj);
 }
 
+export function extractToolSummary(input: unknown): string | null {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const obj = input as Record<string, unknown>;
+  for (const key of ["toolSummary", "summary", "Description", "description"] as const) {
+    const v = obj[key];
+    if (typeof v === "string" && v.trim()) {
+      return compactText(v.trim(), 72);
+    }
+  }
+  return null;
+}
+
 export function summarizeToolHint(toolName: string, input: unknown): string | null {
   if (!input || typeof input !== "object") return null;
   const obj = input as Record<string, unknown>;
@@ -92,8 +106,11 @@ export function summarizeToolHint(toolName: string, input: unknown): string | nu
   if (typeof obj.command === "string") return cleanShellCommand(obj.command);
   if (typeof obj.CommandLine === "string") return cleanShellCommand(obj.CommandLine);
   if (typeof obj.query === "string") return obj.query;
+  if (typeof obj.Query === "string") return obj.Query;
   if (typeof obj.url === "string") return obj.url;
+  if (typeof obj.Url === "string") return obj.Url;
   if (typeof obj.pattern === "string") return obj.pattern;
+  if (typeof obj.Pattern === "string") return obj.Pattern;
   if (toolName === "Agent" && typeof obj.description === "string") return obj.description;
   return null;
 }
@@ -128,18 +145,28 @@ function toolBaseName(toolName: string): string {
     const parts = lower.split("__");
     return parts[parts.length - 1] || lower;
   }
-  const colon = lower.lastIndexOf(":");
-  return colon >= 0 ? lower.slice(colon + 1) : lower;
+  const nsMatch = /^[a-z0-9_-]+:(.+)$/.exec(lower);
+  if (nsMatch && nsMatch[1] && !nsMatch[1].startsWith("//")) {
+    return nsMatch[1];
+  }
+  return lower;
 }
 
-/** Human-readable label for tools without a verb phrase: `node_exec` -> `Node Exec`. */
+/** Human-readable label for identifier-style tool names (`node_exec` -> `Node Exec`). */
 export function friendlyToolName(toolName: string): string {
-  const words = toolBaseName(toolName).split(/[_\-.]+/).filter(Boolean);
+  const base = toolBaseName(toolName);
+  if (!/^[a-z0-9_.-]+$/i.test(base) || toolName.includes("://") || toolName.includes("/")) {
+    return compactText(toolName, 72);
+  }
+  const words = base.split(/[_\-.]+/).filter(Boolean);
   if (words.length === 0) return toolName;
   return words.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
 }
 
-export function getToolCategory(toolName: string): "read" | "edit" | "command" | "search" | "other" {
+export function getToolCategory(
+  toolName: string,
+  input?: unknown,
+): "read" | "edit" | "command" | "search" | "other" {
   const lower = toolBaseName(toolName);
   if (
     lower === "read" ||
@@ -187,11 +214,59 @@ export function getToolCategory(toolName: string): "read" | "edit" | "command" |
     lower === "web_search" ||
     lower === "google_search" ||
     lower === "webfetch" ||
+    lower === "web_fetch" ||
     lower === "browse" ||
     lower === "node_grep" ||
     lower === "node_glob"
   ) {
     return "search";
+  }
+
+  // Fallback for raw ACP tool titles (e.g. historical turns where toolName was command/file label)
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    const rec = input as Record<string, unknown>;
+    if (
+      typeof rec.CommandLine === "string" ||
+      typeof rec.command === "string" ||
+      typeof rec.cmd === "string"
+    ) {
+      return "command";
+    }
+    const hasPath =
+      typeof rec.Path === "string" ||
+      typeof rec.TargetFile === "string" ||
+      typeof rec.file_path === "string" ||
+      typeof rec.path === "string" ||
+      typeof rec.AbsolutePath === "string";
+    if (hasPath) {
+      const hasEditPayload =
+        typeof rec.Replacement === "string" ||
+        typeof rec.Target === "string" ||
+        typeof rec.ReplacementContent === "string" ||
+        typeof rec.TargetContent === "string" ||
+        typeof rec.old_string === "string" ||
+        typeof rec.new_string === "string" ||
+        typeof rec.oldString === "string" ||
+        typeof rec.newString === "string" ||
+        typeof rec.Content === "string" ||
+        typeof rec.content === "string" ||
+        typeof rec.CodeContent === "string" ||
+        Array.isArray(rec.edits);
+      return hasEditPayload ? "edit" : "read";
+    }
+    if (
+      typeof rec.Query === "string" ||
+      typeof rec.query === "string" ||
+      typeof rec.Pattern === "string" ||
+      typeof rec.pattern === "string" ||
+      typeof rec.Url === "string" ||
+      typeof rec.url === "string"
+    ) {
+      return "search";
+    }
+  }
+  if (toolName.trim().startsWith("File ")) {
+    return "read";
   }
   return "other";
 }
@@ -443,7 +518,7 @@ export function parseJsonObjectLoose(raw: unknown): Record<string, unknown> | nu
 }
 
 export function parseToolEditInfo(tool: StoredToolTrace, workDir: string): ToolEditDiffInfo | null {
-  if (getToolCategory(tool.name) !== "edit") return null;
+  if (getToolCategory(tool.name, tool.input) !== "edit") return null;
 
   const inputObj =
     tool.input && typeof tool.input === "object" && !Array.isArray(tool.input)
@@ -473,13 +548,21 @@ export function parseToolEditInfo(tool: StoredToolTrace, workDir: string): ToolE
             ? e.oldString
             : typeof e.old_string === "string"
               ? e.old_string
-              : null;
+              : typeof e.TargetContent === "string"
+                ? e.TargetContent
+                : typeof e.Target === "string"
+                  ? e.Target
+                  : null;
         const newText =
           typeof e.newString === "string"
             ? e.newString
             : typeof e.new_string === "string"
               ? e.new_string
-              : null;
+              : typeof e.ReplacementContent === "string"
+                ? e.ReplacementContent
+                : typeof e.Replacement === "string"
+                  ? e.Replacement
+                  : null;
         if (oldText !== null && newText !== null) {
           hunksPreview.push({ oldText, newText });
           const c = computeTextLineCounts(oldText, newText);
@@ -493,20 +576,38 @@ export function parseToolEditInfo(tool: StoredToolTrace, workDir: string): ToolE
           ? inputObj.oldString
           : typeof inputObj.old_string === "string"
             ? inputObj.old_string
-            : null;
+            : typeof inputObj.TargetContent === "string"
+              ? inputObj.TargetContent
+              : typeof inputObj.Target === "string"
+                ? inputObj.Target
+                : null;
       const newText =
         typeof inputObj.newString === "string"
           ? inputObj.newString
           : typeof inputObj.new_string === "string"
             ? inputObj.new_string
-            : null;
+            : typeof inputObj.ReplacementContent === "string"
+              ? inputObj.ReplacementContent
+              : typeof inputObj.Replacement === "string"
+                ? inputObj.Replacement
+                : null;
       if (oldText !== null && newText !== null) {
         hunksPreview.push({ oldText, newText });
         const c = computeTextLineCounts(oldText, newText);
         fallbackAdded += c.added;
         fallbackRemoved += c.removed;
-      } else if (typeof inputObj.content === "string") {
-        fallbackAdded = splitDiffLines(inputObj.content).length;
+      } else {
+        const writeContent =
+          typeof inputObj.content === "string"
+            ? inputObj.content
+            : typeof inputObj.Content === "string"
+              ? inputObj.Content
+              : typeof inputObj.CodeContent === "string"
+                ? inputObj.CodeContent
+                : null;
+        if (writeContent !== null) {
+          fallbackAdded = splitDiffLines(writeContent).length;
+        }
       }
     }
   }
@@ -529,13 +630,17 @@ export function parseToolEditInfo(tool: StoredToolTrace, workDir: string): ToolE
       ? diffObj.startLine
       : typeof inputObj?.startLine === "number" && Number.isFinite(inputObj.startLine)
         ? inputObj.startLine
-        : undefined;
+        : typeof inputObj?.StartLine === "number" && Number.isFinite(inputObj.StartLine)
+          ? inputObj.StartLine
+          : undefined;
   const endLine =
     typeof diffObj?.endLine === "number" && Number.isFinite(diffObj.endLine)
       ? diffObj.endLine
       : typeof inputObj?.endLine === "number" && Number.isFinite(inputObj.endLine)
         ? inputObj.endLine
-        : startLine;
+        : typeof inputObj?.EndLine === "number" && Number.isFinite(inputObj.EndLine)
+          ? inputObj.EndLine
+          : startLine;
 
   const isWriteTool = tool.name.toLowerCase().includes("write");
   const isCreate =
@@ -701,10 +806,11 @@ export function parseSystemWakeupPrompt(
 export function describeSingleToolRow(tool: StoredToolTrace, workDir: string, isLive: boolean): string {
   const finished = tool.output !== undefined;
   const isRunningTool = isLive && !finished;
-  const cat = getToolCategory(tool.name);
+  const cat = getToolCategory(tool.name, tool.input);
   const relFile = extractRelativeToolFile(tool.input, workDir);
   const rawFile = extractToolRawFileName(tool.input);
   const hint = summarizeToolHint(tool.name, tool.input);
+  const summary = extractToolSummary(tool.input);
 
   if (cat === "read") {
     return `${isRunningTool ? "Reading" : "Read"} ${relFile ? baseFileName(relFile) : rawFile || hint || "file"}`;
@@ -718,8 +824,8 @@ export function describeSingleToolRow(tool: StoredToolTrace, workDir: string, is
   if (toolBaseName(tool.name) === "run_background_command") {
     const inObj =
       tool.input && typeof tool.input === "object" ? (tool.input as Record<string, unknown>) : null;
-    const summary = typeof inObj?.summary === "string" && inObj.summary.trim() ? inObj.summary.trim() : null;
-    const label = summary ? compactText(summary, 60) : hint ? compactText(hint, 60) : "task";
+    const bgSummary = typeof inObj?.summary === "string" && inObj.summary.trim() ? inObj.summary.trim() : null;
+    const label = bgSummary ? compactText(bgSummary, 60) : hint ? compactText(hint, 60) : "task";
     const outObj = parseJsonObjectLoose(tool.output);
     if (isRunningTool) {
       return `Triggering task ${label}`;
@@ -757,13 +863,20 @@ export function describeSingleToolRow(tool: StoredToolTrace, workDir: string, is
     return [head, when, prompt].filter(Boolean).join(" · ");
   }
   if (cat === "command") {
+    if (summary) {
+      return isRunningTool ? `${summary}…` : summary;
+    }
     const cmd = hint ? compactText(hint, 64) : "command";
     return `${isRunningTool ? "Running" : "Ran"} ${cmd}`;
   }
   if (cat === "search") {
     const isWeb = tool.name.toLowerCase().includes("web");
     const verb = isWeb ? (isRunningTool ? "Searching web" : "Searched web") : isRunningTool ? "Searching" : "Searched";
-    return hint ? `${verb} ${compactText(hint, 52)}` : verb;
+    const detail = hint ? compactText(hint, 52) : summary;
+    return detail ? `${verb} ${detail}` : verb;
+  }
+  if (summary) {
+    return isRunningTool ? `${summary}…` : summary;
   }
   const label = friendlyToolName(tool.name);
   if (relFile) return `${label} ${baseFileName(relFile)}`;
@@ -785,7 +898,7 @@ export function summarizeActivityBatch(
 
   const readFiles: string[] = [];
   const editFiles: string[] = [];
-  const commands: string[] = [];
+  const commands: Array<{ label: string; isSummary: boolean }> = [];
   const bgTasks: Array<{ kind: "triggering" | "triggered" | "ran"; label: string }> = [];
   const searches: string[] = [];
   const others: string[] = [];
@@ -820,10 +933,11 @@ export function summarizeActivityBatch(
       schedLabels.push([head, when, prompt].filter(Boolean).join(" · "));
       continue;
     }
-    const cat = getToolCategory(t.name);
+    const cat = getToolCategory(t.name, t.input);
     const rel = extractRelativeToolFile(t.input, workDir);
     const rawFile = extractToolRawFileName(t.input);
     const hint = summarizeToolHint(t.name, t.input);
+    const summary = extractToolSummary(t.input);
     if (cat === "read") {
       readFiles.push(rel ? baseFileName(rel) : rawFile || (hint ? compactText(hint, 28) : "file"));
     } else if (cat === "edit") {
@@ -832,10 +946,10 @@ export function summarizeActivityBatch(
       if (toolBaseName(t.name) === "run_background_command") {
         const inObj =
           t.input && typeof t.input === "object" ? (t.input as Record<string, unknown>) : null;
-        const summary =
+        const bgSummary =
           typeof inObj?.summary === "string" && inObj.summary.trim() ? inObj.summary.trim() : null;
         const outObj = parseJsonObjectLoose(t.output);
-        const taskLabel = summary ? compactText(summary, 48) : hint ? compactText(hint, 48) : "task";
+        const taskLabel = bgSummary ? compactText(bgSummary, 48) : hint ? compactText(hint, 48) : "task";
         const isPending = isRunningBatch && t.output === undefined;
         bgTasks.push({
           kind: isPending ? "triggering" : outObj?.backgrounded === true ? "triggered" : "ran",
@@ -843,11 +957,14 @@ export function summarizeActivityBatch(
         });
         continue;
       }
-      commands.push(hint ? compactText(hint, 44) : "command");
+      commands.push({
+        label: summary ?? (hint ? compactText(hint, 44) : "command"),
+        isSummary: Boolean(summary),
+      });
     } else if (cat === "search") {
-      searches.push(hint ? compactText(hint, 36) : t.name);
+      searches.push(hint ? compactText(hint, 36) : summary ?? friendlyToolName(t.name));
     } else {
-      others.push(friendlyToolName(t.name));
+      others.push(summary ?? friendlyToolName(t.name));
     }
   }
 
@@ -914,11 +1031,24 @@ export function summarizeActivityBatch(
     const verb = isRunningBatch ? "running" : "ran";
     const capVerb = isRunningBatch ? "Running" : "Ran";
     const prefix = clauses.length === 0 ? capVerb : verb;
+    const first = commands[0]!;
     if (commands.length === 1) {
-      clauses.push(`${prefix} ${commands[0]}`);
+      clauses.push(
+        first.isSummary
+          ? isRunningBatch && clauses.length === 0
+            ? `${first.label}…`
+            : first.label
+          : `${prefix} ${first.label}`,
+      );
+    } else if (first.isSummary) {
+      clauses.push(
+        clauses.length === 0
+          ? `${first.label} and ${commands.length - 1} other ${commands.length === 2 ? "command" : "commands"}`
+          : `${prefix} ${commands.length} commands`,
+      );
     } else {
       clauses.push(
-        `${prefix} ${commands[0]} and ${commands.length - 1} other ${commands.length === 2 ? "command" : "commands"}`,
+        `${prefix} ${first.label} and ${commands.length - 1} other ${commands.length === 2 ? "command" : "commands"}`,
       );
     }
   }
@@ -963,9 +1093,9 @@ export function groupBatchToolsForDisplay(tools: StoredToolTrace[]): ToolDisplay
   let i = 0;
   while (i < tools.length) {
     const curr = tools[i]!;
-    if (getToolCategory(curr.name) === "read") {
+    if (getToolCategory(curr.name, curr.input) === "read") {
       let j = i + 1;
-      while (j < tools.length && getToolCategory(tools[j]!.name) === "read") {
+      while (j < tools.length && getToolCategory(tools[j]!.name, tools[j]!.input) === "read") {
         j += 1;
       }
       if (j - i >= 2) {
