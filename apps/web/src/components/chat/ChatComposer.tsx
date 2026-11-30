@@ -1329,8 +1329,10 @@ export const ChatComposer = memo(function ChatComposer({
                       if (
                         agyNodeStatus?.installed &&
                         agyNodeStatus?.authenticated &&
-                        !agyQuota &&
-                        !agyQuotaLoading
+                        !agyQuotaLoading &&
+                        (!agyQuota ||
+                          !agyQuota.available ||
+                          Date.now() - agyQuota.fetchedAt >= 5 * 60_000)
                       ) {
                         onRefreshAgyQuota?.(false);
                       }
@@ -1368,7 +1370,7 @@ export const ChatComposer = memo(function ChatComposer({
                     className={cn(
                       "agy-pop-in absolute left-2 bottom-full mb-2 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] overflow-hidden z-40",
                       showAgySidePanel
-                        ? "w-[min(548px,calc(100%-1rem))] sm:w-[min(548px,calc(100vw-2rem))] flex flex-col sm:flex-row"
+                        ? "w-[min(548px,calc(100%-1rem))] sm:w-[min(548px,calc(100vw-2rem))] sm:h-[min(424px,calc(100dvh-7rem))] flex flex-col sm:flex-row"
                         : "w-80 p-1",
                     )}
                   >
@@ -1376,10 +1378,15 @@ export const ChatComposer = memo(function ChatComposer({
                     <div
                       className={cn(
                         "min-w-0 flex flex-col",
-                        showAgySidePanel && "sm:w-[292px] p-1",
+                        showAgySidePanel && "sm:w-[292px] sm:h-full p-1",
                       )}
                     >
-                      <div className="max-h-56 sm:max-h-80 overflow-y-auto space-y-px">
+                      <div
+                        className={cn(
+                          "overflow-y-auto space-y-px",
+                          showAgySidePanel ? "max-h-56 sm:max-h-none sm:flex-1 sm:min-h-0" : "max-h-56 sm:max-h-80",
+                        )}
+                      >
                         {/* Group 1: Antigravity */}
                         <div className="flex items-center justify-between px-2 pt-1.5 pb-1">
                           <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-agy-accent">
@@ -1564,7 +1571,7 @@ export const ChatComposer = memo(function ChatComposer({
                           );
                         })}
                       </div>
-                      <div className="mt-1 pt-1 border-t border-white/[0.07]">
+                      <div className="mt-1 pt-1 border-t border-white/[0.07] shrink-0">
                         <Button
                           align="start"
                           variant="ghost"
@@ -1584,10 +1591,10 @@ export const ChatComposer = memo(function ChatComposer({
 
                     {/* Right Column: Thinking Effort + Antigravity Quota */}
                     {showAgySidePanel && (
-                      <div className="sm:w-[256px] shrink-0 border-t sm:border-t-0 sm:border-l border-white/[0.08] bg-agy-sidebar/55 p-2 flex flex-col justify-between gap-2.5">
+                      <div className="sm:w-[256px] sm:h-full shrink-0 border-t sm:border-t-0 sm:border-l border-white/[0.08] bg-agy-sidebar/55 p-2 flex flex-col justify-between gap-2">
                         {/* Section A: Thinking effort for hovered/active Antigravity model */}
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between gap-2 px-1.5 pt-0.5">
+                        <div className="min-h-[164px] sm:min-h-0 sm:flex-1 flex flex-col gap-1 overflow-hidden">
+                          <div className="flex items-center justify-between gap-2 px-1.5 pt-0.5 shrink-0">
                             <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
                               Thinking effort
                             </span>
@@ -1602,7 +1609,7 @@ export const ChatComposer = memo(function ChatComposer({
                           </div>
 
                           {inspectedAgyModel && inspectedThinkingLevels.length > 0 ? (
-                            <div className="space-y-px">
+                            <div className="overflow-y-auto space-y-px">
                               {inspectedThinkingLevels.map((opt) => {
                                 const isActiveModel = isAgyAcp && inspectedAgyModel.id === model;
                                 const selected = isActiveModel && opt.value === activeThinkingValue;
@@ -1650,7 +1657,7 @@ export const ChatComposer = memo(function ChatComposer({
                         </div>
 
                         {/* Section B: Antigravity Quota */}
-                        <div className="pt-2 border-t border-white/[0.08] space-y-2">
+                        <div className="pt-2 border-t border-white/[0.08] space-y-2 shrink-0">
                           <div className="flex items-center justify-between gap-1.5 px-1">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">

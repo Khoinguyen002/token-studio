@@ -266,6 +266,7 @@ extMcpRef = extMcpProxy;
 const agyManager = new AgyAcpRuntimeManager({
   sfClient,
   loggerBus,
+  cacheFilePath: path.join(STUDIO_CONFIG_DIR, "agy-cache.json"),
   getNodeBinary: (nodeId) => config.nodeOverrides[nodeId]?.agyAcpBinary ?? undefined,
 });
 

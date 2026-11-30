@@ -1231,3 +1231,127 @@ test("AgyAcpRuntimeManager: per-model probe + tier, quota caching/invalidation, 
     await mgr.shutdownAll();
   }
 });
+
+test("AgyAcpRuntimeManager: persists status, quota, and accountEmail to disk across restarts", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-agy-cache-"));
+  const cacheFilePath = path.join(tmpDir, "agy-cache.json");
+  let quotaCalls = 0;
+
+  const createMgr = (opts = {}) => {
+    const { spawner, spawns } = createMockAcpHarness(async (msg, srv) => {
+      if (msg.method === "initialize") {
+        srv.sendResponse(msg.id, {
+          protocolVersion: 1,
+          agentCapabilities: { sessionCapabilities: { close: {} } },
+        });
+      } else if (msg.method === "session/new") {
+        srv.sendResponse(msg.id, {
+          sessionId: "acp-cache-1",
+          models: {
+            availableModels: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }],
+          },
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "gemini-4-neon",
+              options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+            },
+          ],
+          _meta: { antigravity: { tier: { name: "Google AI Ultra", id: "g1-ultra-tier" } } },
+        });
+      } else if (msg.method === "session/close") {
+        srv.sendResponse(msg.id, {});
+      }
+    });
+
+    const mgr = new AgyAcpRuntimeManager({
+      cacheFilePath,
+      spawner: opts.forbidSpawns
+        ? async () => {
+            throw new Error("Unexpected ACP spawn while disk cache should be warm");
+          }
+        : spawner,
+      isNodeOnline: async () => ({ online: true, platform: "darwin" }),
+      resolveNodeAbsCwd: async () => "/Users/dev/project",
+      execVersionCheck: async () => ({
+        installed: true,
+        version: "1.5.20",
+        binaryPath: "/Users/dev/.local/bin/agy",
+      }),
+      execQuotaCheck: async () => {
+        quotaCalls += 1;
+        return {
+          exitCode: 0,
+          output: `${JSON.stringify({
+            status: "SUCCESS",
+            command: {
+              name: "usage",
+              data: {
+                groups: [
+                  {
+                    name: "Gemini Models",
+                    buckets: [
+                      {
+                        id: "gemini-5h",
+                        name: "5h",
+                        window: "5h",
+                        remaining_fraction: quotaCalls === 1 ? 0.85 : 0.75,
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          })}\n__STUDIO_EMAIL__=cached@example.com\n`,
+        };
+      },
+    });
+    return { mgr, spawns };
+  };
+
+  try {
+    const first = createMgr();
+    try {
+      const s1 = await first.mgr.probeNode("node-cache", true);
+      assert.equal(s1.tier?.name, "Google AI Ultra");
+      assert.equal(first.spawns.length, 1);
+
+      const q1 = await first.mgr.getNodeQuota("node-cache", true);
+      assert.equal(q1.available, true);
+      assert.equal(q1.accountEmail, "cached@example.com");
+      assert.equal(q1.groups[0].buckets[0].remainingFraction, 0.85);
+      assert.equal(quotaCalls, 1);
+    } finally {
+      await first.mgr.shutdownAll();
+    }
+
+    assert.equal(fs.existsSync(cacheFilePath), true);
+
+    const restarted = createMgr({ forbidSpawns: true });
+    try {
+      const s2 = await restarted.mgr.probeNode("node-cache", false);
+      assert.equal(s2.installed, true);
+      assert.equal(s2.authenticated, true);
+      assert.equal(s2.accountEmail, "cached@example.com");
+      assert.equal(s2.tier?.name, "Google AI Ultra");
+      assert.equal(restarted.spawns.length, 0);
+
+      const q2 = await restarted.mgr.getNodeQuota("node-cache", false);
+      assert.equal(q2.available, true);
+      assert.equal(q2.accountEmail, "cached@example.com");
+      assert.equal(q2.groups[0].buckets[0].remainingFraction, 0.85);
+      assert.equal(quotaCalls, 1);
+
+      const q3 = await restarted.mgr.getNodeQuota("node-cache", true);
+      assert.equal(quotaCalls, 2);
+      assert.equal(q3.groups[0].buckets[0].remainingFraction, 0.75);
+    } finally {
+      await restarted.mgr.shutdownAll();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

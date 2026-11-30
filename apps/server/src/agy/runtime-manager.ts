@@ -1,23 +1,26 @@
+import fs from "node:fs";
 import path from "node:path";
-import type {
-  AcpConfigOption,
-  AgyAccountTier,
-  AgyAvailableCommand,
-  AgyNativeArtifact,
-  AgyNativeSubagent,
-  AgyNativeTask,
-  AgyNodeModelOption,
-  AgyNodeQuota,
-  AgyNodeStatus,
-  AgyPendingElicitation,
-  AgyRemoteSessionSummary,
-  AgySessionRuntimeState,
-  AttachedContext,
-  PermissionMode,
-  PermissionOption,
-  RunTurnResult,
-  StudioEvent,
-  UsageMetrics,
+import {
+  AgyNodeQuotaSchema,
+  AgyNodeStatusSchema,
+  type AcpConfigOption,
+  type AgyAccountTier,
+  type AgyAvailableCommand,
+  type AgyNativeArtifact,
+  type AgyNativeSubagent,
+  type AgyNativeTask,
+  type AgyNodeModelOption,
+  type AgyNodeQuota,
+  type AgyNodeStatus,
+  type AgyPendingElicitation,
+  type AgyRemoteSessionSummary,
+  type AgySessionRuntimeState,
+  type AttachedContext,
+  type PermissionMode,
+  type PermissionOption,
+  type RunTurnResult,
+  type StudioEvent,
+  type UsageMetrics,
 } from "@studio/protocol";
 import type { LoggerBus } from "../logging/bus.js";
 import type { SfClient } from "../nodes/sf-client.js";
@@ -51,7 +54,7 @@ import {
 } from "./transport.js";
 
 const PROBE_CACHE_TTL_MS = 10 * 60_000;
-const QUOTA_CACHE_TTL_MS = 60_000;
+const QUOTA_CACHE_TTL_MS = 5 * 60_000;
 const SESSION_IDLE_TTL_MS = 20 * 60_000;
 const IDLE_SWEEP_INTERVAL_MS = 60_000;
 const INIT_TIMEOUT_MS = 25_000;
@@ -116,6 +119,8 @@ export interface AgyRuntimeManagerOptions {
   sfClient?: SfClient;
   loggerBus?: LoggerBus;
   getNodeBinary?: (nodeId: string) => string | undefined;
+  /** Optional path to persist AGY probe/quota/email cache across server restarts. */
+  cacheFilePath?: string;
   /** Optional overrides for testing without a live sf hub. */
   spawner?: AcpStreamSpawner;
   resolveNodeAbsCwd?: (nodeId: string, projectPath: string) => Promise<string>;
@@ -151,6 +156,7 @@ export class AgyAcpRuntimeManager {
   private readonly sfClient?: SfClient;
   private readonly loggerBus?: LoggerBus;
   private readonly getNodeBinary?: (nodeId: string) => string | undefined;
+  private readonly cacheFilePath?: string;
   private readonly spawner?: AcpStreamSpawner;
   private readonly customResolveAbsCwd?: AgyRuntimeManagerOptions["resolveNodeAbsCwd"];
   private readonly customExecVersionCheck?: AgyRuntimeManagerOptions["execVersionCheck"];
@@ -176,6 +182,7 @@ export class AgyAcpRuntimeManager {
     this.sfClient = opts.sfClient;
     this.loggerBus = opts.loggerBus;
     this.getNodeBinary = opts.getNodeBinary;
+    this.cacheFilePath = opts.cacheFilePath;
     this.spawner = opts.spawner ?? (opts.sfClient ? createSfAcpSpawner(opts.sfClient) : undefined);
     this.customResolveAbsCwd = opts.resolveNodeAbsCwd;
     this.customExecVersionCheck = opts.execVersionCheck;
@@ -183,10 +190,109 @@ export class AgyAcpRuntimeManager {
     this.customIsNodeOnline = opts.isNodeOnline;
     this.callbacks = opts.callbacks ?? {};
 
+    this.loadPersistentCache();
+
     this.idleSweepTimer = setInterval(() => {
       this.sweepIdleSlots();
     }, IDLE_SWEEP_INTERVAL_MS);
     this.idleSweepTimer.unref?.();
+  }
+
+  private loadPersistentCache(): void {
+    if (!this.cacheFilePath) return;
+    try {
+      if (!fs.existsSync(this.cacheFilePath)) return;
+      const raw = fs.readFileSync(this.cacheFilePath, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object") return;
+      const nodes = (parsed as { nodes?: unknown }).nodes;
+      if (!nodes || typeof nodes !== "object" || Array.isArray(nodes)) return;
+
+      for (const [nodeId, rawEntry] of Object.entries(nodes as Record<string, unknown>)) {
+        if (!rawEntry || typeof rawEntry !== "object") continue;
+        const entry = rawEntry as { status?: unknown; quota?: unknown; accountEmail?: unknown };
+
+        let parsedStatus: AgyNodeStatus | undefined;
+        if (entry.status !== undefined) {
+          const res = AgyNodeStatusSchema.safeParse(entry.status);
+          if (res.success && res.data.installed && res.data.authenticated) {
+            parsedStatus = res.data;
+            this.probeCache.set(nodeId, {
+              expiresAt: res.data.fetchedAt + PROBE_CACHE_TTL_MS,
+              status: res.data,
+            });
+          }
+        }
+
+        let parsedQuota: AgyNodeQuota | undefined;
+        if (entry.quota !== undefined) {
+          const res = AgyNodeQuotaSchema.safeParse(entry.quota);
+          if (res.success && res.data.available) {
+            parsedQuota = res.data;
+            this.quotaCache.set(nodeId, {
+              expiresAt: res.data.fetchedAt + QUOTA_CACHE_TTL_MS,
+              quota: res.data,
+            });
+          }
+        }
+
+        const email =
+          typeof entry.accountEmail === "string" && entry.accountEmail.trim()
+            ? entry.accountEmail.trim()
+            : (parsedQuota?.accountEmail ?? parsedStatus?.accountEmail);
+        if (email) {
+          this.discoveredEmail.set(nodeId, email);
+          if (parsedStatus && !parsedStatus.accountEmail) {
+            parsedStatus.accountEmail = email;
+          }
+        }
+      }
+    } catch (err) {
+      this.loggerBus?.warn(
+        "agent",
+        "agy.cache_load_failed",
+        `Failed to load persistent AGY cache from ${this.cacheFilePath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private persistCache(): void {
+    if (!this.cacheFilePath) return;
+    try {
+      const nodeIds = new Set<string>([
+        ...this.probeCache.keys(),
+        ...this.quotaCache.keys(),
+        ...this.discoveredEmail.keys(),
+      ]);
+      const nodes: Record<
+        string,
+        { status?: AgyNodeStatus; quota?: AgyNodeQuota; accountEmail?: string }
+      > = {};
+      for (const nodeId of nodeIds) {
+        const probe = this.probeCache.get(nodeId)?.status;
+        const status = probe?.installed && probe?.authenticated ? probe : undefined;
+        const quotaEntry = this.quotaCache.get(nodeId)?.quota;
+        const quota = quotaEntry?.available ? quotaEntry : undefined;
+        const accountEmail = this.discoveredEmail.get(nodeId);
+        if (!status && !quota && !accountEmail) continue;
+        nodes[nodeId] = {
+          ...(status ? { status } : {}),
+          ...(quota ? { quota } : {}),
+          ...(accountEmail ? { accountEmail } : {}),
+        };
+      }
+
+      fs.mkdirSync(path.dirname(this.cacheFilePath), { recursive: true });
+      const tmpPath = `${this.cacheFilePath}.tmp-${process.pid}`;
+      fs.writeFileSync(tmpPath, JSON.stringify({ version: 1, nodes }), "utf8");
+      fs.renameSync(tmpPath, this.cacheFilePath);
+    } catch (err) {
+      this.loggerBus?.warn(
+        "agent",
+        "agy.cache_persist_failed",
+        `Failed to persist AGY cache to ${this.cacheFilePath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   setCallbacks(callbacks: AgyRuntimeManagerCallbacks): void {
@@ -590,6 +696,7 @@ export class AgyAcpRuntimeManager {
         fetchedAt,
       };
       this.probeCache.set(nodeId, { expiresAt: fetchedAt + PROBE_CACHE_TTL_MS, status });
+      this.persistCache();
       return status;
     } catch (err) {
       const authMissing = isAuthRequiredError(err);
@@ -621,7 +728,9 @@ export class AgyAcpRuntimeManager {
   }
 
   invalidateQuotaCache(nodeId: string): void {
-    this.quotaCache.delete(nodeId);
+    if (this.quotaCache.delete(nodeId)) {
+      this.persistCache();
+    }
   }
 
   /**
@@ -738,6 +847,7 @@ export class AgyAcpRuntimeManager {
       fetchedAt,
     };
     this.quotaCache.set(nodeId, { expiresAt: fetchedAt + QUOTA_CACHE_TTL_MS, quota });
+    this.persistCache();
     return quota;
   }
 
