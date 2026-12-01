@@ -1,8 +1,9 @@
-import { Check, Copy, Download, Image as ImageIcon, Play } from "lucide-react";
+import { Check, Copy, Download, FileText, Image as ImageIcon, Play } from "lucide-react";
 import { memo, useState, type ReactNode } from "react";
 import { buildApiAssetUrl } from "../lib/api";
 import { mediaKindFromName } from "../lib/media";
 import type { PreviewImageItem } from "./chat/ImagePreviewModal";
+import { createInlineMarkdownRegex, parseFileUriLink } from "./markdown-links";
 import { Button } from "./ui/Button";
 
 interface MarkdownViewProps {
@@ -150,8 +151,7 @@ function renderInline(
   variant: "chat" | "thinking" = "chat",
 ): ReactNode[] {
   const tokens: ReactNode[] = [];
-  const regex =
-    /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|!\[([^\]]*)\]\(([^\s)]+)\)|\[([^\]]+)\]\(((?:https?:\/\/|\/api\/sessions\/[A-Za-z0-9_-]+\/attachments\/)[^\s)]+)\))/g;
+  const regex = createInlineMarkdownRegex();
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -297,7 +297,32 @@ function renderInline(
         tokens.push(raw);
       }
     } else if (match[4] && match[5]) {
-      if (isInternalAttachmentLinkUrl(match[5])) {
+      const fileUri = parseFileUriLink(match[5]);
+      if (fileUri) {
+        const cleanLabel = match[4].replace(/^`([^`]+)`$/, "$1");
+        tokens.push(
+          onOpenFile ? (
+            <button
+              key={`f-${tokenIdx}`}
+              type="button"
+              onClick={() => onOpenFile(fileUri.ref)}
+              title={`Mở ${fileUri.displayPath}`}
+              className={`inline text-left align-baseline cursor-pointer text-amber-200/95 hover:text-amber-100 underline decoration-amber-300/45 decoration-dotted underline-offset-2 transition-colors${fadeCls}`}
+            >
+              <FileText className="inline w-3.5 h-3.5 mr-1 -mt-0.5 text-amber-300/90" />
+              {cleanLabel}
+            </button>
+          ) : (
+            <span
+              key={`f-${tokenIdx}`}
+              title={fileUri.displayPath}
+              className={`text-zinc-200 underline decoration-white/25 decoration-dotted underline-offset-2${fadeCls}`}
+            >
+              {cleanLabel}
+            </span>
+          ),
+        );
+      } else if (isInternalAttachmentLinkUrl(match[5])) {
         const rawUrl = match[5];
         const pathOnly = rawUrl.split("?")[0] ?? rawUrl;
         let storedName = pathOnly.split("/").pop() ?? "file";

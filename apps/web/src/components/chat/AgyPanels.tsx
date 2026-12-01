@@ -290,10 +290,12 @@ export function AgyElicitationCard({
 export function AgyArtifactModal({
   nodeId,
   artifact,
+  onOpenFile,
   onClose,
 }: {
   nodeId: string;
   artifact: AgyNativeArtifact | null;
+  onOpenFile?: (ref: string) => void;
   onClose: () => void;
 }) {
   const [loading, setLoading] = useState(false);
@@ -405,7 +407,7 @@ export function AgyArtifactModal({
               </div>
             ) : data?.kind === "markdown" ? (
               <div className="text-sm text-zinc-200">
-                <MarkdownView content={data.content} />
+                <MarkdownView content={data.content} onOpenFile={onOpenFile} />
               </div>
             ) : data?.kind === "html" && !showRawHtml ? (
               <iframe

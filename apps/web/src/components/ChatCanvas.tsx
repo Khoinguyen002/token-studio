@@ -81,6 +81,10 @@ import {
   type ImagePreviewState,
   type PreviewImageItem,
 } from "./chat/ImagePreviewModal";
+import {
+  classifyArtifactKindFromPath,
+  resolveProjectRelFromAbsPath,
+} from "./markdown-links";
 import { TurnItem } from "./chat/TurnItem";
 import { ModalShell } from "./ModalShell";
 import { PullToRefresh } from "./PullToRefresh";
@@ -554,7 +558,8 @@ export function ChatCanvas({
       let rel = rawPath.replace(/^\.\//, "");
       const root = workDir.endsWith("/") ? workDir : `${workDir}/`;
       if (rel.startsWith(root)) rel = rel.slice(root.length);
-      const isExplicitWorkspacePath = rel.includes("/") && !rel.startsWith("/");
+      const isAbsoluteNodePath = rel.startsWith("/") || /^[A-Za-z]:[\\/]/.test(rel);
+      const isExplicitWorkspacePath = rel.includes("/") && !isAbsoluteNodePath;
       const mediaKind = mediaKindFromName(rawPath);
       const openResolved = (target: string) => {
         if (mediaKind) openWorkspaceMedia(target);
@@ -574,11 +579,34 @@ export function ChatCanvas({
         }
       }
 
-      if (rel.includes("/")) {
-        if (rel.startsWith("/")) {
-          onNotify(`File nằm ngoài workspace: ${ref}`, "info");
+      if (isAbsoluteNodePath) {
+        const normAbs = rel.replace(/\\/g, "/");
+        const projPath =
+          session?.kind === "project" && session.projectId
+            ? projects.find((p) => p.id === session.projectId)?.path
+            : undefined;
+        const relInProject = resolveProjectRelFromAbsPath(normAbs, projPath);
+        if (relInProject) {
+          openResolved(relInProject);
           return;
         }
+        const artifactNodeId = agyRuntime?.nodeId ?? session?.nodeId;
+        if (artifactNodeId) {
+          const baseName = normAbs.split("/").pop() || normAbs;
+          setPreviewAgyArtifact({
+            id: normAbs,
+            path: normAbs,
+            name: baseName,
+            kind: classifyArtifactKindFromPath(normAbs),
+            updatedAt: Date.now(),
+          });
+          return;
+        }
+        onNotify(`File nằm ngoài workspace: ${ref}`, "info");
+        return;
+      }
+
+      if (rel.includes("/")) {
         openResolved(rel);
         return;
       }
@@ -624,6 +652,11 @@ export function ChatCanvas({
     [
       session?.id,
       session?.workDir,
+      session?.kind,
+      session?.projectId,
+      session?.nodeId,
+      agyRuntime?.nodeId,
+      projects,
       onOpenFileInDrawer,
       onNotify,
       findUploadedMedia,
@@ -1956,6 +1989,7 @@ export function ChatCanvas({
         <AgyArtifactModal
           nodeId={agyArtifactNodeId}
           artifact={previewAgyArtifact}
+          onOpenFile={handleOpenFileRef}
           onClose={() => setPreviewAgyArtifact(null)}
         />
       )}
