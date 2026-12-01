@@ -52,6 +52,7 @@ interface RawSessionRow {
   is_scratch: number;
   node_id?: string | null;
   title: string;
+  title_locked?: number;
   adapter_id: AdapterId;
   model: string;
   thinking_level?: string | null;
@@ -147,6 +148,7 @@ function mapSessionRow(row: RawSessionRow): SessionSummary {
     isScratch: Boolean(row.is_scratch),
     nodeId,
     title: String(row.title),
+    titleLocked: Boolean(row.title_locked),
     adapterId: row.adapter_id as AdapterId,
     model: String(row.model),
     thinkingLevel: row.thinking_level ? String(row.thinking_level) : undefined,
@@ -716,6 +718,7 @@ export class StudioRepository {
     id: string,
     patch: {
       title?: string;
+      titleLocked?: boolean;
       pinned?: boolean;
       archived?: boolean;
       adapterId?: AdapterId;
@@ -767,6 +770,7 @@ export class StudioRepository {
              is_scratch = ?,
              node_id = ?,
              title = ?,
+             title_locked = ?,
              adapter_id = ?,
              model = ?,
              thinking_level = ?,
@@ -785,6 +789,13 @@ export class StudioRepository {
         patch.isScratch !== undefined ? (patch.isScratch ? 1 : 0) : current.isScratch ? 1 : 0,
         nextNodeId,
         patch.title !== undefined ? patch.title : current.title,
+        patch.titleLocked !== undefined
+          ? patch.titleLocked
+            ? 1
+            : 0
+          : current.titleLocked
+            ? 1
+            : 0,
         nextAdapterId,
         patch.model ?? current.model,
         nextThinkingLevel,

@@ -153,6 +153,8 @@ export interface SessionSummary {
   isScratch: boolean;
   nodeId?: string | null;
   title: string;
+  /** True once the user explicitly renamed the session; blocks auto-title overwrites. */
+  titleLocked?: boolean;
   adapterId: z.infer<typeof AdapterIdSchema>;
   model: string;
   thinkingLevel?: string;

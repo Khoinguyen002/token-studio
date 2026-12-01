@@ -3,7 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 15;
+const CURRENT_SCHEMA_VERSION = 16;
+
+function ensureTitleLockedColumn(db: DatabaseSync): void {
+  const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
+  if (!new Set(sessionCols.map((c) => String(c.name ?? ""))).has("title_locked")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0;");
+  }
+}
 
 function ensureThinkingLevelColumns(db: DatabaseSync): void {
   const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
@@ -522,6 +529,10 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         ensureThinkingLevelColumns(db);
       }
 
+      if (currentVersion < 16) {
+        ensureTitleLockedColumn(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -543,6 +554,7 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureSessionNodeColumn(db);
   ensureProjectNodeIdColumn(db);
   ensureThinkingLevelColumns(db);
+  ensureTitleLockedColumn(db);
   repairLocalProjectScratchWorkDirs(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;

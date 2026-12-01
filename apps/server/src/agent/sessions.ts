@@ -351,7 +351,7 @@ export class AgentSessionManager {
       onSessionTitleUpdated: (sessionId, title) => {
         if (this.deletingSessions.has(sessionId)) return;
         const session = this.repo.getSession(sessionId);
-        if (!session || session.title === title) return;
+        if (!session || session.titleLocked || session.title === title) return;
         const now = Date.now();
         this.repo.updateSession(sessionId, { title });
         this.broadcast({
@@ -1273,9 +1273,10 @@ export class AgentSessionManager {
     const truncatedPrompt =
       cleanedPrompt.length > 60 ? `${cleanedPrompt.slice(0, 60)}…` : cleanedPrompt;
     const titleIsAuto =
-      DEFAULT_UNTITLED.has(session.title) ||
-      session.title.startsWith("Session ") ||
-      (truncatedPrompt.length > 0 && session.title === truncatedPrompt);
+      !session.titleLocked &&
+      (DEFAULT_UNTITLED.has(session.title) ||
+        session.title.startsWith("Session ") ||
+        (truncatedPrompt.length > 0 && session.title === truncatedPrompt));
     if (trigger === "user" && storedTurn.seq === 1 && titleIsAuto) {
       const autoTitle = truncatedPrompt || session.title;
       this.repo.updateSession(session.id, { title: autoTitle, lastMessageAt: startedAt });
@@ -2318,7 +2319,7 @@ export class AgentSessionManager {
         if (this.shuttingDown) return;
         const current = this.repo.getSession(sessionId);
         // Only replace our own placeholder: user may have renamed/deleted/archived meanwhile.
-        if (!current || current.archived || current.title !== placeholderTitle) return;
+        if (!current || current.archived || current.titleLocked || current.title !== placeholderTitle) return;
         const now = Date.now();
         this.repo.updateSession(sessionId, { title });
         this.broadcast({

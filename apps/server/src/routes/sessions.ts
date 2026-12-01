@@ -358,9 +358,12 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
 
       const nextWorkDir = ensureScratchDir(current.id);
       const nextIsScratch = true;
+      const shouldLockTitle =
+        d.title !== undefined && d.title.trim().length > 0 && d.title.trim() !== current.title;
 
       const updated = repo.updateSession(sessionId, {
         title: d.title,
+        ...(shouldLockTitle ? { titleLocked: true } : {}),
         pinned: d.pinned,
         archived: d.archived,
         adapterId: d.adapterId,
@@ -373,6 +376,16 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         isScratch: nextIsScratch,
         nodeId: nextNodeId,
       });
+
+      if (updated && shouldLockTitle) {
+        sessionManager.broadcastEvent({
+          type: "session_updated",
+          sessionId: updated.id,
+          title: updated.title,
+          updatedAt: updated.updatedAt,
+          lastMessageAt: updated.lastMessageAt,
+        });
+      }
 
       return c.json({
         session: updated ? sessionManager.enrichSessionSummary(updated) : null,

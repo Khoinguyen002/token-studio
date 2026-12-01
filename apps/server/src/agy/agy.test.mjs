@@ -762,7 +762,7 @@ test("AgyAcpRuntimeManager.runTurn: Strict Thin Client boundaries, interactive p
   }
 });
 
-test("AgentSessionManager + DB v15: agy-acp works without Alibaba API key, persists thinkingLevel, and enforces thin-client guards", async () => {
+test("AgentSessionManager + DB v16: agy-acp works without Alibaba API key, persists thinkingLevel, locks manual title, and enforces thin-client guards", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-mgr-"));
   const dbPath = path.join(tmpDir, "studio.db");
   const db = openStudioDatabase(dbPath);
@@ -774,6 +774,13 @@ test("AgentSessionManager + DB v15: agy-acp works without Alibaba API key, persi
     } else if (msg.method === "session/new") {
       srv.sendResponse(msg.id, { sessionId: "acp-int-1", configOptions: [] });
     } else if (msg.method === "session/prompt") {
+      srv.sendNotification("session/update", {
+        sessionId: "acp-int-1",
+        update: {
+          sessionUpdate: "session_info_update",
+          title: "Native ACP Title",
+        },
+      });
       srv.sendNotification("session/update", {
         sessionId: "acp-int-1",
         update: {
@@ -812,9 +819,9 @@ test("AgentSessionManager + DB v15: agy-acp works without Alibaba API key, persi
   manager.setTaskServices({ agyManager });
 
   try {
-    // Verify DB schema v15
+    // Verify DB schema v16
     const ver = db.prepare("PRAGMA user_version").get().user_version;
-    assert.equal(ver, 15);
+    assert.equal(ver, 16);
 
     const session = repo.createSession({
       kind: "conversation",
@@ -858,6 +865,29 @@ test("AgentSessionManager + DB v15: agy-acp works without Alibaba API key, persi
     assert.equal(completedTurn.thinkingLevel, "high");
     assert.equal(completedTurn.text, "Hello from Antigravity ACP!");
     assert.equal(detail.externalSessionId, "acp-int-1");
+    assert.equal(detail.title, "Native ACP Title");
+    assert.equal(detail.titleLocked, false);
+
+    // Explicit user rename locks the title so subsequent session_info_update cannot overwrite it
+    const renamed = repo.updateSession(session.id, {
+      title: "My Custom Renamed Title",
+      titleLocked: true,
+    });
+    assert.equal(renamed?.title, "My Custom Renamed Title");
+    assert.equal(renamed?.titleLocked, true);
+
+    await manager.runTurn({
+      sessionId: session.id,
+      prompt: "Follow up after rename",
+      adapterId: "agy-acp",
+      model: "gemini-3.1-pro",
+      thinkingLevel: "high",
+      permissionMode: "default",
+      apiKey: "",
+    });
+    const afterRenameTurn = repo.getSession(session.id);
+    assert.equal(afterRenameTurn?.title, "My Custom Renamed Title");
+    assert.equal(afterRenameTurn?.titleLocked, true);
 
     // Guard 1: Cross-engine switch after Turn #1 emits error event and does NOT create a turn
     const switchEvents = [];
@@ -875,7 +905,7 @@ test("AgentSessionManager + DB v15: agy-acp works without Alibaba API key, persi
       switchEvents.some((e) => e.type === "error" && /engine|agy-acp/i.test(e.message)),
       true,
     );
-    assert.equal(repo.getSessionWithTurns(session.id)?.turns.length, 1);
+    assert.equal(repo.getSessionWithTurns(session.id)?.turns.length, 2);
 
     // Guard 2: Hub compaction is blocked for agy-acp
     await assert.rejects(
