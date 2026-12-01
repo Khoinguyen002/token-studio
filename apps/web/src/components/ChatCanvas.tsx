@@ -1875,7 +1875,6 @@ export function ChatCanvas({
                   !isLastTurn && turn.status !== "running" && turn.status !== "queued";
                 const isAgyTurnSession = session.adapterId === "agy-acp";
                 const canResume =
-                  !isAgyTurnSession &&
                   isLastTurn &&
                   !isRunning &&
                   !isSubmitting &&
