@@ -508,7 +508,10 @@ export function resolveAcpToolName(
         : "search";
     }
     if (hasPath) {
-      return kind === "edit" ? "edit_file" : "read_file";
+      if (kind === "edit") return "edit_file";
+      if (/\b(?:write|create|save)/i.test(rawTitle)) return "write_file";
+      if (/\b(?:edit|replace|patch|modify)/i.test(rawTitle)) return "edit_file";
+      return "read_file";
     }
   }
 
@@ -680,13 +683,74 @@ export function parseElicitationFields(schema: unknown): AgyElicitationField[] {
   return fields;
 }
 
-export function classifyArtifactPath(filePath: string): AgyNativeArtifact["kind"] | null {
-  const norm = filePath.replace(/\\/g, "/");
+const BRAIN_ARTIFACT_RE =
+  /\/\.gemini\/(?:antigravity-cli|jetski|antigravity)\/brain\/([^/]+)\/(.+)$/i;
+
+const READ_ONLY_ARTIFACT_TOOL_RE =
+  /^(?:read_file|view_file|search|grep|glob|list_dir|find_by_name)$/i;
+
+/**
+ * Normalize an artifact file path or `file://` URL into a clean absolute path
+ * (collapsing `file:///` triple slashes, stripping `#L...` fragments & trailing punctuation).
+ */
+export function normalizeArtifactPath(raw: string): string {
+  let p = raw.trim();
+  if (!p) return "";
+  const wasFileUrl = /^file:\/\//i.test(p);
+  if (wasFileUrl) {
+    p = p.replace(/^file:\/\/(?:localhost)?/i, "");
+  }
+  p = p.replace(/[?#].*$/, "");
+  p = p.replace(/[)\],;`"']+$/g, "");
+  if (wasFileUrl) {
+    try {
+      p = decodeURIComponent(p);
+    } catch {
+      // keep raw percent sequences if malformed
+    }
+  }
+  // Windows file:///C:/... -> C:/...
+  if (/^\/+[A-Za-z]:[\\/]/.test(p)) {
+    p = p.replace(/^\/+/, "");
+  } else if (p.startsWith("//")) {
+    // Collapse accidental triple slashes from file:/// regex capture into single /
+    p = p.replace(/^\/+/, "/");
+  }
+  return p;
+}
+
+export function isBrainArtifactPath(filePath: string): boolean {
+  const norm = normalizeArtifactPath(filePath).replace(/\\/g, "/");
+  return BRAIN_ARTIFACT_RE.test(norm);
+}
+
+export function classifyArtifactPath(
+  filePath: string,
+  opts?: { strictBrainSessionId?: string },
+): AgyNativeArtifact["kind"] | null {
+  const norm = normalizeArtifactPath(filePath).replace(/\\/g, "/");
+  if (!norm || norm.endsWith("/")) return null;
   const base = path.posix.basename(norm).toLowerCase();
-  const isBrainArtifact =
-    norm.includes("/.gemini/antigravity-cli/brain/") ||
-    norm.includes("/.gemini/jetski/brain/") ||
-    norm.includes("/.gemini/antigravity/brain/");
+  if (!base) return null;
+
+  // Exclude internal Antigravity logs, scratch files, uploads, metadata sidecars, and version backups
+  if (
+    norm.includes("/.system_generated/") ||
+    norm.includes("/.user_uploaded/") ||
+    norm.includes("/scratch/") ||
+    base.endsWith(".metadata.json") ||
+    /\.resolved(?:\.\d+)?$/i.test(base)
+  ) {
+    return null;
+  }
+
+  const brainMatch = BRAIN_ARTIFACT_RE.exec(norm);
+  const isBrainArtifact = Boolean(brainMatch);
+  if (isBrainArtifact && opts?.strictBrainSessionId) {
+    if (brainMatch![1]!.toLowerCase() !== opts.strictBrainSessionId.toLowerCase()) {
+      return null;
+    }
+  }
 
   if (base === "implementation_plan.md" || base.includes("plan.md")) return "plan";
   if (base === "walkthrough.md") return "walkthrough";
@@ -694,8 +758,6 @@ export function classifyArtifactPath(filePath: string): AgyNativeArtifact["kind"
     if (base.endsWith(".html") || base.endsWith(".htm")) return "html";
     if (/\.(png|jpe?g|webp|gif|svg)$/i.test(base)) return "image";
     if (base.endsWith(".md") || base.endsWith(".markdown")) return "markdown";
-    // Ignore internal system_generated logs/transcripts
-    if (norm.includes("/.system_generated/")) return null;
     return "file";
   }
   return null;
@@ -705,17 +767,31 @@ export function extractArtifactPathsFromTool(
   toolName: string,
   rawInput: unknown,
   locations: unknown,
+  opts?: { externalSessionId?: string },
 ): string[] {
   const paths = new Set<string>();
+  const isReadOnly = READ_ONLY_ARTIFACT_TOOL_RE.test(toolName.trim());
   const addIfArtifact = (candidate: unknown) => {
     if (typeof candidate !== "string" || !candidate.trim()) return;
-    if (classifyArtifactPath(candidate.trim())) {
-      paths.add(candidate.trim());
+    const normalized = normalizeArtifactPath(candidate);
+    if (!normalized) return;
+    // Read-only tools (read_file/search) should only register artifacts inside
+    // this session's own brain directory so inspecting other sessions/repos doesn't pollute.
+    if (isReadOnly) {
+      if (!opts?.externalSessionId || !isBrainArtifactPath(normalized)) return;
+      if (classifyArtifactPath(normalized, { strictBrainSessionId: opts.externalSessionId })) {
+        paths.add(normalized);
+      }
+      return;
+    }
+    if (classifyArtifactPath(normalized)) {
+      paths.add(normalized);
     }
   };
 
   if (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)) {
     const rec = rawInput as Record<string, unknown>;
+    addIfArtifact(rec.Path);
     addIfArtifact(rec.TargetFile);
     addIfArtifact(rec.target_file);
     addIfArtifact(rec.file_path);
@@ -729,9 +805,153 @@ export function extractArtifactPathsFromTool(
       }
     }
   }
-  // `generate_image` may output path in rawInput/name; handled when output arrives too
-  void toolName;
   return [...paths];
+}
+
+/**
+ * Extract brain artifact paths from free-form text (tool outputs or assistant `file://` links).
+ * Only matches paths inside `.gemini/.../brain/<id>/` to avoid false positives from
+ * repository filenames in shell output, and scopes to `externalSessionId` when provided.
+ */
+export function extractArtifactPathsFromText(
+  text: string,
+  opts?: { externalSessionId?: string; fileUrlsOnly?: boolean },
+): string[] {
+  if (!text) return [];
+  const paths = new Set<string>();
+  const strictOpts = opts?.externalSessionId
+    ? { strictBrainSessionId: opts.externalSessionId }
+    : undefined;
+
+  const tryAdd = (rawCandidate: string) => {
+    const normalized = normalizeArtifactPath(rawCandidate);
+    if (!normalized || !isBrainArtifactPath(normalized)) return;
+    if (classifyArtifactPath(normalized, strictOpts)) {
+      paths.add(normalized);
+    }
+  };
+
+  for (const m of text.matchAll(/file:\/\/(?:localhost)?(?:\/[^\s"'`<>)\]]+|[A-Za-z]:[\\/][^\s"'`<>)\]]+)/gi)) {
+    tryAdd(m[0]);
+  }
+
+  if (!opts?.fileUrlsOnly) {
+    for (const m of text.matchAll(
+      /(?:\/[^\s"'`<>)\]]+|[A-Za-z]:\\[^\s"'`<>)\]]+)\.(?:md|markdown|html|htm|png|jpe?g|webp|gif|svg)/gi,
+    )) {
+      tryAdd(m[0]);
+    }
+  }
+
+  return [...paths];
+}
+
+export function buildArtifactRecord(
+  filePath: string,
+  updatedAt: number,
+  opts?: { strictBrainSessionId?: string },
+): AgyNativeArtifact | null {
+  const normalized = normalizeArtifactPath(filePath);
+  if (!normalized) return null;
+  const kind = classifyArtifactPath(normalized, opts);
+  if (!kind) return null;
+  const id = normalized.replace(/\\/g, "/");
+  const name = path.posix.basename(id) || id;
+  return {
+    id,
+    path: normalized,
+    name,
+    kind,
+    updatedAt,
+  };
+}
+
+export function mergeAgyArtifacts(
+  ...lists: Array<AgyNativeArtifact[] | undefined | null>
+): AgyNativeArtifact[] {
+  const byId = new Map<string, AgyNativeArtifact>();
+  for (const list of lists) {
+    if (!list) continue;
+    for (const art of list) {
+      const existing = byId.get(art.id);
+      if (!existing || art.updatedAt >= existing.updatedAt) {
+        byId.set(art.id, art);
+      }
+    }
+  }
+  return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export interface StoredTurnArtifactSource {
+  text?: string | null;
+  toolsJson?: string | null;
+  startedAt?: number;
+  finishedAt?: number | null;
+}
+
+/**
+ * Reconstruct a session's Antigravity native artifacts from stored turns in SQLite
+ * so artifacts survive idle slot sweeps, account switches, and Hub restarts.
+ */
+export function extractArtifactsFromStoredTurns(
+  turns: StoredTurnArtifactSource[],
+  opts?: { externalSessionId?: string },
+): AgyNativeArtifact[] {
+  const byId = new Map<string, AgyNativeArtifact>();
+  const strictOpts = opts?.externalSessionId
+    ? { strictBrainSessionId: opts.externalSessionId }
+    : undefined;
+
+  const record = (filePath: string, ts: number, useStrict: boolean) => {
+    const art = buildArtifactRecord(filePath, ts, useStrict ? strictOpts : undefined);
+    if (!art) return;
+    const prev = byId.get(art.id);
+    if (!prev || art.updatedAt >= prev.updatedAt) {
+      byId.set(art.id, art);
+    }
+  };
+
+  for (const turn of turns) {
+    const turnTs = Number(turn.finishedAt ?? turn.startedAt ?? 0);
+    if (turn.toolsJson && turn.toolsJson.length > 2) {
+      try {
+        const parsed = JSON.parse(turn.toolsJson) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const rawTool of parsed) {
+            if (!rawTool || typeof rawTool !== "object") continue;
+            const tl = rawTool as Record<string, unknown>;
+            const toolName = typeof tl.name === "string" ? tl.name : "";
+            const toolTs = Number(tl.finishedAt ?? tl.startedAt ?? turnTs);
+            for (const p of extractArtifactPathsFromTool(toolName, tl.input, undefined, opts)) {
+              record(p, toolTs, false);
+            }
+            if (
+              typeof tl.output === "string" &&
+              tl.output &&
+              !READ_ONLY_ARTIFACT_TOOL_RE.test(toolName.trim())
+            ) {
+              for (const p of extractArtifactPathsFromText(tl.output, opts)) {
+                record(p, toolTs, true);
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore malformed tools_json
+      }
+    }
+
+    if (turn.text) {
+      for (const p of extractArtifactPathsFromText(turn.text, {
+        ...opts,
+        fileUrlsOnly: true,
+      })) {
+        record(p, turnTs, true);
+      }
+    }
+  }
+
+  return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export function isSubagentToolName(toolName: string): boolean {

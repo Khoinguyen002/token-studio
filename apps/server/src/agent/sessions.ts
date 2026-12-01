@@ -12,6 +12,8 @@ import {
   type ActiveSessionRuntimeSummary,
   type AdapterId,
   type AdapterTurnDiagnostics,
+  type AgyNativeArtifact,
+  type AgySessionRuntimeState,
   type AttachedContext,
   type CompactSessionResult,
   type PermissionMode,
@@ -29,6 +31,7 @@ import {
   type UsageMetrics,
 } from "@studio/protocol";
 import { requestSessionTitle } from "./title.js";
+import { extractArtifactsFromStoredTurns, mergeAgyArtifacts } from "../agy/helpers.js";
 import { loadStoredConfig } from "../config.js";
 import type { StudioRepository } from "../db/repository.js";
 import { resolveTurnExtensions, type SkillProjectTarget } from "../extensions/manager.js";
@@ -368,6 +371,17 @@ export class AgentSessionManager {
       onAutonomousSettled: (sessionId) => {
         this.settleAgyAutonomousTurn(sessionId);
       },
+      getPersistedArtifacts: (sessionId) => this.getPersistedAgyArtifacts(sessionId),
+    });
+  }
+
+  private getPersistedAgyArtifacts(sessionId: string): AgyNativeArtifact[] {
+    const session = this.repo.getSession(sessionId);
+    if (!session || session.adapterId !== "agy-acp") return [];
+    const turns = this.repo.listSessionTurnsForArtifacts(sessionId);
+    if (turns.length === 0) return [];
+    return extractArtifactsFromStoredTurns(turns, {
+      externalSessionId: session.externalSessionId ?? undefined,
     });
   }
 
@@ -392,8 +406,37 @@ export class AgentSessionManager {
     );
   }
 
-  getAgyRuntimeState(sessionId: string) {
-    return this.taskServices?.agyManager?.getRuntimeState(sessionId) ?? null;
+  getAgyRuntimeState(sessionId: string): AgySessionRuntimeState | null {
+    const live = this.taskServices?.agyManager?.getRuntimeState(sessionId) ?? null;
+    const session = this.repo.getSession(sessionId);
+    if (!session || session.adapterId !== "agy-acp") {
+      return live;
+    }
+    const persistedArtifacts = this.getPersistedAgyArtifacts(sessionId);
+    const mergedArtifacts = mergeAgyArtifacts(persistedArtifacts, live?.artifacts);
+    if (live) {
+      return {
+        ...live,
+        artifacts: mergedArtifacts,
+      };
+    }
+    if (mergedArtifacts.length === 0) {
+      return null;
+    }
+    return {
+      sessionId: session.id,
+      nodeId: session.nodeId ?? "",
+      connected: false,
+      externalSessionId: session.externalSessionId ?? undefined,
+      configOptions: [],
+      availableCommands: [],
+      tasks: [],
+      subagents: [],
+      artifacts: mergedArtifacts,
+      pendingElicitations: [],
+      autonomousWakeupActive: false,
+      updatedAt: mergedArtifacts[0]?.updatedAt ?? session.updatedAt,
+    };
   }
 
   private handleAgyAutonomousEvent(sessionId: string, event: StudioEvent): void {
@@ -1022,6 +1065,7 @@ export class AgentSessionManager {
       await this.abortAndWait(sessionId, 3000);
       this.settleAgyAutonomousTurn(sessionId);
       await this.taskServices?.agyManager?.closeSession(sessionId);
+      this.taskServices?.agyManager?.forgetSession(sessionId);
       await this.taskServices?.taskManager.killSessionTasks(sessionId);
       this.taskServices?.scheduleManager.cancelSessionJobs(sessionId);
       this.taskServices?.wakeupDispatcher.clearSession(sessionId);

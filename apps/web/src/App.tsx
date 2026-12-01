@@ -614,23 +614,122 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const [agyQuotaLoading, setAgyQuotaLoading] = useState(false);
   const agyQuotaByNodeRef = useRef(agyQuotaByNode);
   agyQuotaByNodeRef.current = agyQuotaByNode;
+  const lastAgyStatusRefreshStartedAtRef = useRef<Record<string, number>>({});
+
+  const refreshAgyNodeStatus = useCallback(
+    async (force = false) => {
+      const nodeId = workspaceNodeId;
+      if (!nodeId) return;
+      lastAgyStatusRefreshStartedAtRef.current[nodeId] = Date.now();
+      setAgyStatusLoading(true);
+      try {
+        const res = await api.getNodeAgyStatus(nodeId, force);
+        setAgyStatusByNode((prev) => {
+          const fallbackEmail = res.status.authenticated
+            ? (res.status.accountEmail ??
+               prev[nodeId]?.accountEmail ??
+               agyQuotaByNodeRef.current[nodeId]?.accountEmail)
+            : undefined;
+          const merged: AgyNodeStatus = fallbackEmail
+            ? { ...res.status, accountEmail: fallbackEmail }
+            : res.status;
+          const next = { ...prev, [nodeId]: merged };
+          writeCachedNodeMap(
+            AGY_STATUS_STORAGE_KEY,
+            next,
+            (s) => s.installed && s.authenticated,
+          );
+          return next;
+        });
+
+        if (!res.status.authenticated) {
+          setAgyQuotaByNode((prev) => {
+            if (!prev[nodeId]) return prev;
+            const next = { ...prev, [nodeId]: null };
+            writeCachedNodeMap(AGY_QUOTA_STORAGE_KEY, next, (q) => q.available);
+            return next;
+          });
+        } else if (res.status.tier) {
+          const nextTier = res.status.tier;
+          setAgyQuotaByNode((prev) => {
+            const existing = prev[nodeId];
+            if (!existing || !existing.available) return prev;
+            if (
+              existing.tier?.id === nextTier.id &&
+              existing.tier?.name === nextTier.name
+            ) {
+              return prev;
+            }
+            const next = { ...prev, [nodeId]: { ...existing, tier: nextTier } };
+            writeCachedNodeMap(AGY_QUOTA_STORAGE_KEY, next, (q) => q.available);
+            return next;
+          });
+        }
+      } catch {
+        // leave previous status intact on transient probe error
+      } finally {
+        setAgyStatusLoading(false);
+      }
+    },
+    [workspaceNodeId],
+  );
 
   const refreshAgyQuota = useCallback(
     async (force = false) => {
       const nodeId = workspaceNodeId;
       if (!nodeId) return;
+      const reqStartedAt = Date.now();
+      const prevQuotaEmail = agyQuotaByNodeRef.current[nodeId]?.accountEmail;
+      const prevStatus = agyStatusByNodeRef.current[nodeId];
+      const prevKnownEmail = prevQuotaEmail ?? prevStatus?.accountEmail;
       setAgyQuotaLoading(true);
       try {
         const res = await api.getNodeAgyQuota(nodeId, force);
+        const accountSwitched = Boolean(
+          res.quota.available &&
+            res.quota.accountEmail &&
+            prevKnownEmail &&
+            res.quota.accountEmail !== prevKnownEmail,
+        );
+        const latestStatus = agyStatusByNodeRef.current[nodeId];
+        const statusRefreshedConcurrently =
+          (lastAgyStatusRefreshStartedAtRef.current[nodeId] ?? 0) >= reqStartedAt - 1_000;
+        const quotaToStore: AgyNodeQuota =
+          res.quota.available && !res.quota.tier && !accountSwitched && latestStatus?.tier
+            ? { ...res.quota, tier: latestStatus.tier }
+            : res.quota;
+
         setAgyQuotaByNode((prev) => {
-          if (!force && !res.quota.available && prev[nodeId]?.available) {
+          if (!force && !quotaToStore.available && prev[nodeId]?.available) {
             return prev;
           }
-          const next = { ...prev, [nodeId]: res.quota };
+          const next = { ...prev, [nodeId]: quotaToStore };
           writeCachedNodeMap(AGY_QUOTA_STORAGE_KEY, next, (q) => q.available);
           return next;
         });
-        if (res.quota.accountEmail) {
+
+        if (accountSwitched) {
+          if (statusRefreshedConcurrently) {
+            setAgyStatusByNode((prev) => {
+              const existing = prev[nodeId];
+              if (!existing || existing.accountEmail === res.quota.accountEmail) return prev;
+              const next = {
+                ...prev,
+                [nodeId]: { ...existing, accountEmail: res.quota.accountEmail },
+              };
+              writeCachedNodeMap(
+                AGY_STATUS_STORAGE_KEY,
+                next,
+                (s) => s.installed && s.authenticated,
+              );
+              return next;
+            });
+          } else {
+            // Account changed on node — re-probe models and tier instead of
+            // stamping the new email onto the previous account's model list.
+            void refreshAgyNodeStatus(true);
+          }
+        } else if (res.quota.available && res.quota.accountEmail) {
           setAgyStatusByNode((prev) => {
             const existing = prev[nodeId];
             if (!existing || existing.accountEmail === res.quota.accountEmail) return prev;
@@ -645,6 +744,12 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             );
             return next;
           });
+        } else if (
+          !res.quota.available &&
+          /not logged in|authentication required|sign in/i.test(res.quota.error ?? "") &&
+          !statusRefreshedConcurrently
+        ) {
+          void refreshAgyNodeStatus(true);
         }
       } catch {
         // leave previous quota intact on transient error
@@ -652,39 +757,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         setAgyQuotaLoading(false);
       }
     },
-    [workspaceNodeId],
-  );
-
-  const refreshAgyNodeStatus = useCallback(
-    async (force = false) => {
-      const nodeId = workspaceNodeId;
-      if (!nodeId) return;
-      setAgyStatusLoading(true);
-      try {
-        const res = await api.getNodeAgyStatus(nodeId, force);
-        setAgyStatusByNode((prev) => {
-          const fallbackEmail =
-            res.status.accountEmail ??
-            prev[nodeId]?.accountEmail ??
-            agyQuotaByNodeRef.current[nodeId]?.accountEmail;
-          const merged: AgyNodeStatus = fallbackEmail
-            ? { ...res.status, accountEmail: fallbackEmail }
-            : res.status;
-          const next = { ...prev, [nodeId]: merged };
-          writeCachedNodeMap(
-            AGY_STATUS_STORAGE_KEY,
-            next,
-            (s) => s.installed && s.authenticated,
-          );
-          return next;
-        });
-      } catch {
-        // leave previous status intact on transient probe error
-      } finally {
-        setAgyStatusLoading(false);
-      }
-    },
-    [workspaceNodeId],
+    [workspaceNodeId, refreshAgyNodeStatus],
   );
 
   useEffect(() => {
@@ -1144,9 +1217,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         agyNodeStatusLoading={agyStatusLoading}
         onRefreshAgyStatus={() => {
           void refreshAgyNodeStatus(true);
-          if (agyQuotaByNodeRef.current[workspaceNodeId]) {
-            void refreshAgyQuota(true);
-          }
+          void refreshAgyQuota(true);
         }}
         agyQuota={activeAgyQuota}
         agyQuotaLoading={agyQuotaLoading}

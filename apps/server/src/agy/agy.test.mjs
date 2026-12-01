@@ -9,8 +9,12 @@ import {
   classifyArtifactPath,
   derivePerModelThinkingLevels,
   extractAgyAccountEmail,
+  extractArtifactPathsFromText,
+  extractArtifactPathsFromTool,
+  extractArtifactsFromStoredTurns,
   formatAcpPermissionSummary,
   isVersionAtLeast,
+  normalizeArtifactPath,
   normalizeConfigOptions,
   parseAgyUsageOutput,
   pickAcpModeValue,
@@ -1395,6 +1399,734 @@ test("AgyAcpRuntimeManager: persists status, quota, and accountEmail to disk acr
       await restarted.mgr.shutdownAll();
     }
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("AgyAcpRuntimeManager: account switch recycles idle slots, drops stale probe cache, and emits disconnected runtime", async () => {
+  let activeAccount = "old"; // "old" = 1 model / Free tier; "new" = 2 models / Ultra tier
+  const runtimeUpdates = [];
+  const resumeCalls = [];
+  let seq = 0;
+
+  const { spawner, spawns } = createMockAcpHarness(async (msg, srv) => {
+    const accountAtSpawn = activeAccount;
+    const modelsPayload =
+      accountAtSpawn === "old"
+        ? {
+            availableModels: [{ modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" }],
+            options: [{ value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }],
+            defaultModel: "gemini-4-hydrogen",
+            tier: { id: "free-tier", name: "Google AI Free" },
+          }
+        : {
+            availableModels: [
+              { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+              { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
+            ],
+            options: [
+              { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+              { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+            ],
+            defaultModel: "gemini-4-neon",
+            tier: { id: "g1-ultra-tier", name: "Google AI Ultra" },
+          };
+
+    if (msg.method === "initialize") {
+      srv.sendResponse(msg.id, {
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } },
+      });
+    } else if (msg.method === "session/new") {
+      seq += 1;
+      srv.sendResponse(msg.id, {
+        sessionId: `acp-acct-${seq}`,
+        models: { availableModels: modelsPayload.availableModels },
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: modelsPayload.defaultModel,
+            options: modelsPayload.options,
+          },
+        ],
+        _meta: { antigravity: { tier: modelsPayload.tier } },
+      });
+    } else if (msg.method === "session/resume") {
+      resumeCalls.push({ sessionId: msg.params.sessionId, accountAtSpawn });
+      srv.sendResponse(msg.id, {
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: modelsPayload.defaultModel,
+            options: modelsPayload.options,
+          },
+        ],
+      });
+    } else if (msg.method === "session/set_config_option") {
+      srv.sendResponse(msg.id, {});
+    } else if (msg.method === "session/prompt") {
+      srv.sendNotification("session/update", {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `reply-from-${accountAtSpawn}` },
+        },
+      });
+      srv.sendResponse(msg.id, { stopReason: "end_turn" });
+    } else if (msg.method === "session/close") {
+      srv.sendResponse(msg.id, {});
+    }
+  });
+
+  const mgr = new AgyAcpRuntimeManager({
+    spawner,
+    isNodeOnline: async () => ({ online: true, platform: "darwin" }),
+    resolveNodeAbsCwd: async () => "/Users/dev/project",
+    execVersionCheck: async () => ({
+      installed: true,
+      version: "1.5.21",
+      binaryPath: "/Users/dev/.local/bin/agy",
+    }),
+    execQuotaCheck: async () => ({
+      exitCode: 0,
+      output: `${JSON.stringify({
+        status: "SUCCESS",
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [{ id: "gemini-5h", name: "5h", window: "5h", remaining_fraction: activeAccount === "old" ? 0 : 0.86 }],
+              },
+            ],
+          },
+        },
+      })}\n__STUDIO_EMAIL__=${activeAccount === "old" ? "old@example.com" : "new@example.com"}\n`,
+    }),
+    callbacks: {
+      onRuntimeUpdated: (sessionId, state) => runtimeUpdates.push({ sessionId, state }),
+    },
+  });
+
+  try {
+    // 1. Warm probe + quota + 2 idle sessions on old account
+    const sOld = await mgr.probeNode("node-sw", true);
+    assert.deepEqual(sOld.models.map((m) => m.id), ["gemini-4-hydrogen"]);
+    const qOld = await mgr.getNodeQuota("node-sw", false);
+    assert.equal(qOld.accountEmail, "old@example.com");
+    assert.equal(qOld.tier?.name, "Google AI Free");
+
+    let ext1;
+    await mgr.runTurn({
+      sessionId: "sess-1",
+      turnId: "t1",
+      nodeId: "node-sw",
+      projectPath: "",
+      prompt: "hi 1",
+      model: "gemini-4-hydrogen",
+      permissionMode: "default",
+      onExternalSessionId: (id) => {
+        ext1 = id;
+      },
+      emit: () => {},
+      signal: new AbortController().signal,
+    });
+    await mgr.runTurn({
+      sessionId: "sess-2",
+      turnId: "t2",
+      nodeId: "node-sw",
+      projectPath: "",
+      prompt: "hi 2",
+      model: "gemini-4-hydrogen",
+      permissionMode: "default",
+      emit: () => {},
+      signal: new AbortController().signal,
+    });
+    assert.equal(mgr.getRuntimeState("sess-1")?.connected, true);
+    assert.equal(mgr.getRuntimeState("sess-2")?.connected, true);
+
+    // 2. External account switch -> non-forced quota fetch (cache invalidated after runTurn)
+    activeAccount = "new";
+    const qNew = await mgr.getNodeQuota("node-sw", false);
+    assert.equal(qNew.accountEmail, "new@example.com");
+    assert.equal(qNew.tier, undefined); // Must not leak old account's tier
+
+    // Both old idle slots must be closed immediately & have emitted disconnected state with empty configOptions
+    assert.equal(mgr.getRuntimeState("sess-1"), null);
+    assert.equal(mgr.getRuntimeState("sess-2"), null);
+    const lastSess1Update = [...runtimeUpdates].reverse().find((u) => u.sessionId === "sess-1");
+    assert.equal(lastSess1Update?.state.connected, false);
+    assert.deepEqual(lastSess1Update?.state.configOptions, []);
+
+    // probeCache was invalidated on email change -> non-forced probe fetches new account's 2 models
+    const sNew = await mgr.probeNode("node-sw", false);
+    assert.equal(sNew.accountEmail, "new@example.com");
+    assert.equal(sNew.tier?.name, "Google AI Ultra");
+    assert.deepEqual(sNew.models.map((m) => m.id), ["gemini-4-neon", "gemini-4-hydrogen"]);
+
+    // 3. Follow-up turn on sess-1 spawns fresh ACP process under new account via session/resume
+    const deltas = [];
+    await mgr.runTurn({
+      sessionId: "sess-1",
+      turnId: "t3",
+      nodeId: "node-sw",
+      projectPath: "",
+      prompt: "continue",
+      model: "gemini-4-neon",
+      permissionMode: "default",
+      externalSessionId: ext1,
+      emit: (ev) => {
+        if (ev.type === "text_delta") deltas.push(ev.delta);
+      },
+      signal: new AbortController().signal,
+    });
+    assert.equal(deltas.join(""), "reply-from-new");
+    assert.equal(resumeCalls.length, 1);
+    assert.equal(resumeCalls[0].sessionId, ext1);
+    assert.equal(resumeCalls[0].accountAtSpawn, "new");
+    assert.ok(spawns.length >= 5);
+  } finally {
+    await mgr.shutdownAll();
+  }
+});
+
+test("AgyAcpRuntimeManager: quota warning banner recycles all idle slots on node and forced probe defers busy slot", async () => {
+  let mode = "quota_hit";
+  let releaseBusyTurn = null;
+  const runtimeUpdates = [];
+  let seq = 0;
+
+  const { spawner, spawns } = createMockAcpHarness(async (msg, srv) => {
+    const spawnMode = mode;
+    if (msg.method === "initialize") {
+      srv.sendResponse(msg.id, {
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } },
+      });
+    } else if (msg.method === "session/new") {
+      seq += 1;
+      srv.sendResponse(msg.id, {
+        sessionId: `acp-q-${seq}`,
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "gemini-4-hydrogen",
+            options: [{ value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }],
+          },
+        ],
+      });
+    } else if (msg.method === "session/resume") {
+      srv.sendResponse(msg.id, {
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "gemini-4-neon",
+            options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+          },
+        ],
+      });
+    } else if (msg.method === "session/set_config_option") {
+      srv.sendResponse(msg.id, {});
+    } else if (msg.method === "session/prompt") {
+      const promptText = msg.params?.prompt?.[0]?.text ?? "";
+      if (promptText === "HOLD_BUSY") {
+        await new Promise((resolve) => {
+          releaseBusyTurn = resolve;
+        });
+        srv.sendNotification("session/update", {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done-busy" } },
+        });
+        srv.sendResponse(msg.id, { stopReason: "end_turn" });
+      } else if (promptText === "HIT_QUOTA" && spawnMode === "quota_hit") {
+        // Split across 2 chunks to verify tail-buffer matching
+        srv.sendNotification("session/update", {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n⚠ Individual " } },
+        });
+        srv.sendNotification("session/update", {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "quota reached. Resets in 2h39m27s.\n" },
+          },
+        });
+        srv.sendResponse(msg.id, { stopReason: "end_turn" });
+      } else {
+        srv.sendNotification("session/update", {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `ok-${spawnMode}` } },
+        });
+        srv.sendResponse(msg.id, { stopReason: "end_turn" });
+      }
+    } else if (msg.method === "session/close") {
+      srv.sendResponse(msg.id, {});
+    }
+  });
+
+  const mgr = new AgyAcpRuntimeManager({
+    spawner,
+    isNodeOnline: async () => ({ online: true, platform: "darwin" }),
+    resolveNodeAbsCwd: async () => "/Users/dev/project",
+    execVersionCheck: async () => ({
+      installed: true,
+      version: "1.5.21",
+      binaryPath: "/Users/dev/.local/bin/agy",
+    }),
+    callbacks: {
+      onRuntimeUpdated: (sessionId, state) => runtimeUpdates.push({ sessionId, state }),
+    },
+  });
+
+  try {
+    // 1. Spawn an idle background session s-other AND s-main on same node
+    let mainExtId;
+    await mgr.runTurn({
+      sessionId: "s-other",
+      turnId: "t-other-1",
+      nodeId: "node-q",
+      projectPath: "",
+      prompt: "normal",
+      model: "gemini-4-hydrogen",
+      permissionMode: "default",
+      emit: () => {},
+      signal: new AbortController().signal,
+    });
+    await mgr.runTurn({
+      sessionId: "s-main",
+      turnId: "t-main-1",
+      nodeId: "node-q",
+      projectPath: "",
+      prompt: "HIT_QUOTA",
+      model: "gemini-4-hydrogen",
+      permissionMode: "default",
+      onExternalSessionId: (id) => {
+        mainExtId = id;
+      },
+      emit: () => {},
+      signal: new AbortController().signal,
+    });
+
+    // Both s-main AND idle s-other must have been closed right after quota banner
+    assert.equal(mgr.getRuntimeState("s-main"), null);
+    assert.equal(mgr.getRuntimeState("s-other"), null);
+    assert.equal(
+      [...runtimeUpdates].reverse().find((u) => u.sessionId === "s-main")?.state.connected,
+      false,
+    );
+
+    // 2. Without clicking Refresh, user switches account and retries s-main -> spawns fresh process
+    mode = "switched";
+    const retryDeltas = [];
+    await mgr.runTurn({
+      sessionId: "s-main",
+      turnId: "t-main-2",
+      nodeId: "node-q",
+      projectPath: "",
+      prompt: "tiếp đi",
+      model: "gemini-4-neon",
+      permissionMode: "default",
+      externalSessionId: mainExtId,
+      emit: (ev) => {
+        if (ev.type === "text_delta") retryDeltas.push(ev.delta);
+      },
+      signal: new AbortController().signal,
+    });
+    assert.equal(retryDeltas.join(""), "ok-switched");
+
+    // 3. Forced probeNode recycles idle s-main immediately, but defers busy s-busy until its turn completes
+    const busyPromise = mgr.runTurn({
+      sessionId: "s-busy",
+      turnId: "t-busy-1",
+      nodeId: "node-q",
+      projectPath: "",
+      prompt: "HOLD_BUSY",
+      model: "gemini-4-neon",
+      permissionMode: "default",
+      emit: () => {},
+      signal: new AbortController().signal,
+    });
+    await waitUntil(() => releaseBusyTurn !== null);
+    assert.equal(mgr.getRuntimeState("s-main")?.connected, true);
+    assert.equal(mgr.getRuntimeState("s-busy")?.connected, true);
+
+    await mgr.probeNode("node-q", true);
+    assert.equal(mgr.getRuntimeState("s-main"), null); // idle closed immediately
+    assert.equal(mgr.getRuntimeState("s-busy")?.connected, true); // busy preserved while running
+
+    releaseBusyTurn();
+    await busyPromise;
+    assert.equal(mgr.getRuntimeState("s-busy"), null); // recycled as soon as busy turn settled
+    assert.ok(spawns.length >= 5);
+  } finally {
+    await mgr.shutdownAll();
+  }
+});
+
+test("helpers: artifact extraction supports Path, excludes scratch/system_generated/other-session paths, and normalizes file:/// URLs", () => {
+  const extId = "11d67ea5-5a16-4e2c-aae6-99b078acfbb0";
+
+  assert.equal(
+    normalizeArtifactPath(`file:///Users/admin/.gemini/antigravity-cli/brain/${extId}/report%20v1.md#L10-L20`),
+    `/Users/admin/.gemini/antigravity-cli/brain/${extId}/report v1.md`,
+  );
+  assert.equal(
+    normalizeArtifactPath(`///Users/admin/.gemini/antigravity-cli/brain/${extId}/report.md`),
+    `/Users/admin/.gemini/antigravity-cli/brain/${extId}/report.md`,
+  );
+
+  // Exclusions must run BEFORE extension checks
+  assert.equal(
+    classifyArtifactPath(`/Users/admin/.gemini/antigravity-cli/brain/${extId}/.system_generated/notes.md`),
+    null,
+  );
+  assert.equal(
+    classifyArtifactPath(`/Users/admin/.gemini/antigravity-cli/brain/${extId}/scratch/prior/report_v1.md`),
+    null,
+  );
+  assert.equal(
+    classifyArtifactPath(`/Users/admin/.gemini/antigravity-cli/brain/${extId}/.user_uploaded/img.png`),
+    null,
+  );
+  assert.equal(
+    classifyArtifactPath(`/Users/admin/.gemini/antigravity-cli/brain/${extId}/report.md.metadata.json`),
+    null,
+  );
+  assert.equal(
+    classifyArtifactPath(`/Users/admin/.gemini/antigravity-cli/brain/${extId}/report.md.resolved.0`),
+    null,
+  );
+
+  // Capital `Path` parameter from native write_file must be extracted
+  assert.deepEqual(
+    extractArtifactPathsFromTool(
+      "write_file",
+      { Path: `/Users/admin/.gemini/antigravity-cli/brain/${extId}/job_search_report_v3_cdp.md` },
+      undefined,
+      { externalSessionId: extId },
+    ),
+    [`/Users/admin/.gemini/antigravity-cli/brain/${extId}/job_search_report_v3_cdp.md`],
+  );
+
+  // read_file of scratch or another session's brain dir must be ignored
+  assert.deepEqual(
+    extractArtifactPathsFromTool(
+      "read_file",
+      { Path: `/Users/admin/.gemini/antigravity-cli/brain/${extId}/scratch/prior/report_v1.md` },
+      undefined,
+      { externalSessionId: extId },
+    ),
+    [],
+  );
+  assert.deepEqual(
+    extractArtifactPathsFromTool(
+      "read_file",
+      { Path: `/home/khoinguyen/.gemini/antigravity-cli/brain/192ba3e1-fa7a-4975-a0a9-dc500b289c67/job_search_report_v2.md` },
+      undefined,
+      { externalSessionId: extId },
+    ),
+    [],
+  );
+
+  // Noisy text/output must scope brain paths to this session only and normalize ///
+  const textHits = extractArtifactPathsFromText(
+    [
+      "///home/khoinguyen/.gemini/antigravity-cli/brain/192ba3e1-fa7a-4975-a0a9-dc500b289c67/job_search_report_v2.md",
+      `Wrote /Users/admin/.gemini/antigravity-cli/brain/${extId}/job_search_report_v1.md`,
+      `[v2](file:///Users/admin/.gemini/antigravity-cli/brain/${extId}/job_search_report_v2.md)`,
+      "/Users/admin/repo/docs/plan.md",
+    ].join("\n"),
+    { externalSessionId: extId },
+  );
+  assert.deepEqual(textHits.sort(), [
+    `/Users/admin/.gemini/antigravity-cli/brain/${extId}/job_search_report_v1.md`,
+    `/Users/admin/.gemini/antigravity-cli/brain/${extId}/job_search_report_v2.md`,
+  ]);
+
+  // Stored turns reconstruction matches real 0b1b19f5 pattern (3 real reports, 0 junk)
+  const reconstructed = extractArtifactsFromStoredTurns(
+    [
+      {
+        startedAt: 1000,
+        finishedAt: 2000,
+        text: "Checked remote session",
+        toolsJson: JSON.stringify([
+          {
+            name: "read_file",
+            input: { Path: `/Users/admin/.gemini/antigravity-cli/brain/${extId}/.system_generated/tasks/task-1.log` },
+            output: "///home/khoinguyen/.gemini/antigravity-cli/brain/192ba3e1/job_search_report_v2.md",
+            finishedAt: 1500,
+          },
+          {
+            name: "write_file",
+            input: { Path: `/Users/admin/.gemini/antigravity-cli/brain/${extId}/job_search_report_v3_cdp.md` },
+            output: "{}",
+            finishedAt: 1800,
+          },
+        ]),
+      },
+      {
+        startedAt: 3000,
+        finishedAt: 4000,
+        text: [
+          `- [job_search_report_v1.md](file:///Users/admin/.gemini/antigravity-cli/brain/${extId}/job_search_report_v1.md)`,
+          `- [job_search_report_v2.md](file:///Users/admin/.gemini/antigravity-cli/brain/${extId}/job_search_report_v2.md)`,
+          `- [job_search_report_v3_cdp.md](file:///Users/admin/.gemini/antigravity-cli/brain/${extId}/job_search_report_v3_cdp.md)`,
+        ].join("\n"),
+        toolsJson: JSON.stringify([
+          {
+            name: "read_file",
+            input: { Path: `/Users/admin/.gemini/antigravity-cli/brain/${extId}/scratch/prior/report_v1.md` },
+            output: "content",
+            finishedAt: 3200,
+          },
+          {
+            name: "run_command",
+            input: { CommandLine: "python3 copy.py" },
+            output: `Wrote /Users/admin/.gemini/antigravity-cli/brain/${extId}/job_search_report_v1.md`,
+            finishedAt: 3500,
+          },
+        ]),
+      },
+    ],
+    { externalSessionId: extId },
+  );
+  assert.deepEqual(
+    reconstructed.map((a) => a.name).sort(),
+    ["job_search_report_v1.md", "job_search_report_v2.md", "job_search_report_v3_cdp.md"],
+  );
+});
+
+test("AgentSessionManager + AgyAcpRuntimeManager: artifacts survive slot recycle, Hub restart, and split streaming file:// links", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-agy-artifacts-"));
+  const dbPath = path.join(tmpDir, "studio.db");
+  const extId = "11d67ea5-5a16-4e2c-aae6-99b078acfbb0";
+
+  const makeHarness = () =>
+    createMockAcpHarness(async (msg, srv) => {
+      if (msg.method === "initialize") {
+        srv.sendResponse(msg.id, {
+          protocolVersion: 1,
+          agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } },
+        });
+      } else if (msg.method === "session/new") {
+        srv.sendResponse(msg.id, {
+          sessionId: extId,
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "gemini-4-neon",
+              options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+            },
+          ],
+        });
+      } else if (msg.method === "session/resume") {
+        srv.sendResponse(msg.id, {
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "gemini-4-neon",
+              options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+            },
+          ],
+        });
+      } else if (msg.method === "session/set_config_option") {
+        srv.sendResponse(msg.id, {});
+      } else if (msg.method === "session/prompt") {
+        const promptText = msg.params?.prompt?.[0]?.text ?? "";
+        if (promptText === "CREATE_ARTIFACTS") {
+          srv.sendNotification("session/update", {
+            sessionId: extId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-write-art",
+              title: "write_file",
+              kind: "edit",
+              rawInput: {
+                Path: `/Users/admin/.gemini/antigravity-cli/brain/${extId}/report_v1.md`,
+                Content: "# Report 1",
+              },
+            },
+          });
+          srv.sendNotification("session/update", {
+            sessionId: extId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc-write-art",
+              status: "completed",
+              rawOutput: "{}",
+            },
+          });
+          // Split a file:// markdown link across 2 chunks to verify no partial phantom artifact is emitted
+          srv.sendNotification("session/update", {
+            sessionId: extId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: `Created [report_v2.md](file:///Users/admin/.gemini/antigravity-cli/brain/${extId}/report_`,
+              },
+            },
+          });
+          srv.sendNotification("session/update", {
+            sessionId: extId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "v2.md) for you." },
+            },
+          });
+          srv.sendResponse(msg.id, { stopReason: "end_turn" });
+        } else {
+          srv.sendNotification("session/update", {
+            sessionId: extId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Resumed ok." },
+            },
+          });
+          srv.sendResponse(msg.id, { stopReason: "end_turn" });
+        }
+      } else if (msg.method === "session/close") {
+        srv.sendResponse(msg.id, {});
+      }
+    });
+
+  let db1;
+  let db2;
+  let agy1;
+  let agy2;
+  try {
+    // Boot #1: create artifacts during Turn 1, then recycle slot
+    db1 = openStudioDatabase(dbPath);
+    const repo1 = new StudioRepository(db1);
+    const registry1 = new AdapterRegistry({
+      maxConcurrentAgents: 4,
+      opencode: { serverUrl: "" },
+      acp: { command: "" },
+    });
+    const h1 = makeHarness();
+    agy1 = new AgyAcpRuntimeManager({
+      spawner: h1.spawner,
+      isNodeOnline: async () => ({ online: true, platform: "darwin" }),
+      resolveNodeAbsCwd: async () => "/Users/admin/project",
+      execVersionCheck: async () => ({ installed: true, version: "1.5.21", binaryPath: "/usr/local/bin/agy" }),
+    });
+    const mgr1 = new AgentSessionManager(registry1, repo1, undefined, undefined, () => ({ apiKey: "" }));
+    mgr1.setTaskServices({ agyManager: agy1 });
+
+    const session = repo1.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: tmpDir,
+      isScratch: true,
+      title: "Artifacts test",
+      adapterId: "agy-acp",
+      model: "gemini-4-neon",
+      permissionMode: "bypassPermissions",
+      nodeId: "node-mac",
+    });
+
+    await mgr1.runTurn({
+      sessionId: session.id,
+      prompt: "CREATE_ARTIFACTS",
+      adapterId: "agy-acp",
+      model: "gemini-4-neon",
+      permissionMode: "bypassPermissions",
+      apiKey: "",
+    });
+
+    const liveRt = mgr1.getAgyRuntimeState(session.id);
+    assert.deepEqual(
+      liveRt?.artifacts.map((a) => a.name).sort(),
+      ["report_v1.md", "report_v2.md"],
+    );
+
+    // Recycle slot -> live slot gone, yet AgentSessionManager still returns both persisted artifacts
+    await agy1.recycleNodeSlots("node-mac", "account_switch");
+    assert.equal(agy1.getRuntimeState(session.id), null);
+    const afterRecycleRt = mgr1.getAgyRuntimeState(session.id);
+    assert.equal(afterRecycleRt?.connected, false);
+    assert.deepEqual(afterRecycleRt?.configOptions, []);
+    assert.deepEqual(
+      afterRecycleRt?.artifacts.map((a) => a.name).sort(),
+      ["report_v1.md", "report_v2.md"],
+    );
+    await agy1.shutdownAll();
+    closeStudioDatabase(db1);
+    db1 = null;
+
+    // Boot #2 (simulated Hub server restart): cold AgyAcpRuntimeManager + same SQLite DB
+    db2 = openStudioDatabase(dbPath);
+    const repo2 = new StudioRepository(db2);
+    const registry2 = new AdapterRegistry({
+      maxConcurrentAgents: 4,
+      opencode: { serverUrl: "" },
+      acp: { command: "" },
+    });
+    const h2 = makeHarness();
+    const runtimeEvents = [];
+    agy2 = new AgyAcpRuntimeManager({
+      spawner: h2.spawner,
+      isNodeOnline: async () => ({ online: true, platform: "darwin" }),
+      resolveNodeAbsCwd: async () => "/Users/admin/project",
+      execVersionCheck: async () => ({ installed: true, version: "1.5.21", binaryPath: "/usr/local/bin/agy" }),
+    });
+    const mgr2 = new AgentSessionManager(registry2, repo2, undefined, undefined, () => ({ apiKey: "" }));
+    mgr2.subscribe((ev) => {
+      if (ev.type === "agy_runtime_updated" && ev.sessionId === session.id) {
+        runtimeEvents.push(ev.runtime);
+      }
+    });
+    mgr2.setTaskServices({ agyManager: agy2 });
+
+    // Before any turn after restart, GET /api/sessions/:id still sees both artifacts
+    const coldRt = mgr2.getAgyRuntimeState(session.id);
+    assert.equal(coldRt?.connected, false);
+    assert.deepEqual(
+      coldRt?.artifacts.map((a) => a.name).sort(),
+      ["report_v1.md", "report_v2.md"],
+    );
+
+    // Turn 2 after restart respawns a fresh ACP slot and must NEVER broadcast empty artifacts: []
+    await mgr2.runTurn({
+      sessionId: session.id,
+      prompt: "FOLLOW_UP",
+      adapterId: "agy-acp",
+      model: "gemini-4-neon",
+      permissionMode: "bypassPermissions",
+      apiKey: "",
+    });
+    assert.ok(runtimeEvents.length > 0);
+    for (const evRt of runtimeEvents) {
+      assert.deepEqual(
+        evRt.artifacts.map((a) => a.name).sort(),
+        ["report_v1.md", "report_v2.md"],
+      );
+    }
+  } finally {
+    await agy1?.shutdownAll();
+    await agy2?.shutdownAll();
+    if (db1) closeStudioDatabase(db1);
+    if (db2) closeStudioDatabase(db2);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

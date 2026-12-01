@@ -25,10 +25,11 @@ import {
 import type { LoggerBus } from "../logging/bus.js";
 import type { SfClient } from "../nodes/sf-client.js";
 import {
+  buildArtifactRecord,
   buildThinClientPromptBlocks,
-  classifyArtifactPath,
   derivePerModelThinkingLevels,
   extractAgyAccountEmail,
+  extractArtifactPathsFromText,
   extractArtifactPathsFromTool,
   extractBackgroundTaskId,
   findConfigOption,
@@ -38,6 +39,7 @@ import {
   isScheduleToolName,
   isSubagentToolName,
   isVersionAtLeast,
+  mergeAgyArtifacts,
   normalizeAvailableCommands,
   normalizeConfigOptions,
   normalizePermissionOptions,
@@ -55,10 +57,19 @@ import {
 
 const PROBE_CACHE_TTL_MS = 10 * 60_000;
 const QUOTA_CACHE_TTL_MS = 5 * 60_000;
-const SESSION_IDLE_TTL_MS = 20 * 60_000;
-const IDLE_SWEEP_INTERVAL_MS = 60_000;
+// Keep truly idle `agy acp` processes short-lived: an idle `agy acp` holds the
+// signed-in account's OAuth token in RAM and will refresh & overwrite the OS
+// keyring ~5m before expiry if the user switched accounts externally. Active
+// turns and sessions with running background tasks/subagents/timers are never
+// swept (`slotHasActiveWork`).
+const SESSION_IDLE_TTL_MS = 3 * 60_000;
+const IDLE_SWEEP_INTERVAL_MS = 30_000;
 const INIT_TIMEOUT_MS = 25_000;
 const AUTONOMOUS_SETTLE_IDLE_MS = 3_500;
+const RECENT_TEXT_TAIL_MAX_CHARS = 512;
+
+const AGY_QUOTA_OR_AUTH_WARNING_RE =
+  /⚠[^\n]*(?:quota\s+(?:reached|exceeded|limit)|individual quota|resource_exhausted|not logged in|authentication required|sign in|unauthorized)/i;
 
 interface PendingPermissionEntry {
   requestId: string;
@@ -97,10 +108,15 @@ interface AgySessionSlot {
   pendingPermissions: Map<string, PendingPermissionEntry>;
   pendingElicitations: Map<string, PendingElicitationEntry>;
   toolMetaByCallId: Map<string, { name: string; rawTitle?: string; kind?: string; input: unknown; startedAt: number }>;
+  accountEmail?: string;
+  authGeneration: number;
+  recycleWhenIdle: boolean;
   activeTurn: {
     turnId: string;
     emit: (ev: StudioEvent) => void;
     aborted: boolean;
+    recentTextTail: string;
+    hitQuotaOrAuthWarning: boolean;
   } | null;
   autonomousWakeupActive: boolean;
   autonomousOpenTools: Set<string>;
@@ -115,6 +131,8 @@ export interface AgyRuntimeManagerCallbacks {
   onSessionTitleUpdated?: (sessionId: string, title: string) => void;
   onAutonomousEvent?: (sessionId: string, event: StudioEvent) => void;
   onAutonomousSettled?: (sessionId: string) => void;
+  /** Optional hook to re-hydrate persisted session artifacts when respawning a cold ACP slot. */
+  getPersistedArtifacts?: (sessionId: string) => AgyNativeArtifact[];
 }
 
 export interface AgyRuntimeManagerOptions {
@@ -151,7 +169,20 @@ export interface AgyRunTurnParams {
 function isAuthRequiredError(err: unknown): boolean {
   if (err instanceof AcpJsonRpcError && err.code === -32000) return true;
   const msg = err instanceof Error ? err.message : String(err);
-  return /authentication required|not authenticated|sign in|login required|-32000/i.test(msg);
+  return /authentication required|not authenticated|not logged in|sign in|login required|-32000/i.test(msg);
+}
+
+function isQuotaExhaustedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /individual quota reached|quota\s+(?:reached|exceeded|limit)|resource_exhausted|\bhttp\s*429\b|\bcode\s*429\b/i.test(msg);
+}
+
+function modelIdSignature(models: Array<{ id?: string; value?: string }>): string {
+  return models
+    .map((m) => (typeof m.id === "string" ? m.id : typeof m.value === "string" ? m.value : ""))
+    .filter(Boolean)
+    .sort()
+    .join(",");
 }
 
 export class AgyAcpRuntimeManager {
@@ -167,6 +198,8 @@ export class AgyAcpRuntimeManager {
   private callbacks: AgyRuntimeManagerCallbacks;
 
   private readonly slots = new Map<string, AgySessionSlot>();
+  /** Durable per-session artifact cache surviving idle slot sweeps & account-switch recycles. */
+  private readonly sessionArtifacts = new Map<string, Map<string, AgyNativeArtifact>>();
   private readonly absCwdCache = new Map<string, string>();
   private readonly probeCache = new Map<string, { expiresAt: number; status: AgyNodeStatus }>();
   private readonly probeInFlight = new Map<string, Promise<AgyNodeStatus>>();
@@ -178,6 +211,8 @@ export class AgyAcpRuntimeManager {
   private readonly discoveredPath = new Map<string, string>();
   /** Signed-in Antigravity account email discovered via `agy --log-file`, per node. */
   private readonly discoveredEmail = new Map<string, string>();
+  /** Monotonic epoch per node; bumped whenever slots should be recycled (account switch / refresh / quota exhaustion). */
+  private readonly nodeAuthGeneration = new Map<string, number>();
   private readonly idleSweepTimer: NodeJS.Timeout;
 
   constructor(opts: AgyRuntimeManagerOptions = {}) {
@@ -326,27 +361,108 @@ export class AgyAcpRuntimeManager {
     return false;
   }
 
+  private getNodeAuthGeneration(nodeId: string): number {
+    return this.nodeAuthGeneration.get(nodeId) ?? 0;
+  }
+
+  /**
+   * Close all idle ACP session processes on a node and mark any active slots
+   * to close as soon as their current turn/background work settles.
+   *
+   * Critical for account switching: `agy acp` caches its OAuth TokenSource in
+   * RAM at process startup and will refresh & overwrite the OS keyring ~5m
+   * before expiry, clobbering a newly-switched account if old idle slots linger.
+   */
+  async recycleNodeSlots(nodeId: string, reason: string): Promise<number> {
+    const nextGen = this.getNodeAuthGeneration(nodeId) + 1;
+    this.nodeAuthGeneration.set(nodeId, nextGen);
+
+    const idleSessionIds: string[] = [];
+    let markedBusy = 0;
+    for (const [sessionId, slot] of this.slots) {
+      if (slot.nodeId !== nodeId) continue;
+      if (this.slotHasActiveWork(slot)) {
+        slot.recycleWhenIdle = true;
+        markedBusy += 1;
+      } else {
+        idleSessionIds.push(sessionId);
+      }
+    }
+
+    if (idleSessionIds.length > 0) {
+      await Promise.all(idleSessionIds.map((sid) => this.closeSession(sid)));
+    }
+
+    if (idleSessionIds.length > 0 || markedBusy > 0) {
+      this.loggerBus?.info(
+        "agent",
+        "agy.slots_recycled",
+        `Recycled Antigravity ACP slots on node ${nodeId} (reason=${reason}, closed=${idleSessionIds.length}, deferred=${markedBusy})`,
+        { data: { nodeId, reason, closed: idleSessionIds.length, deferred: markedBusy, generation: nextGen } },
+      );
+    }
+
+    return idleSessionIds.length;
+  }
+
+  forgetSession(sessionId: string): void {
+    this.sessionArtifacts.delete(sessionId);
+  }
+
+  private getOrCreateSessionArtifacts(sessionId: string): Map<string, AgyNativeArtifact> {
+    let map = this.sessionArtifacts.get(sessionId);
+    if (!map) {
+      map = new Map();
+      this.sessionArtifacts.set(sessionId, map);
+    }
+    return map;
+  }
+
+  private recordSlotArtifacts(
+    slot: AgySessionSlot,
+    filePaths: string[],
+    now: number,
+    strictOpts?: { strictBrainSessionId?: string },
+  ): boolean {
+    if (filePaths.length === 0) return false;
+    const durableMap = this.getOrCreateSessionArtifacts(slot.sessionId);
+    let changed = false;
+    for (const p of filePaths) {
+      const art = buildArtifactRecord(p, now, strictOpts);
+      if (!art) continue;
+      const existing = slot.artifacts.get(art.id);
+      if (!existing || existing.kind !== art.kind || existing.path !== art.path) {
+        changed = true;
+      }
+      slot.artifacts.set(art.id, art);
+      durableMap.set(art.id, art);
+    }
+    return changed;
+  }
+
   private buildRuntimeSnapshot(slot: AgySessionSlot): AgySessionRuntimeState {
-    const modelOpt = findConfigOption(slot.configOptions, "model", ["model"]);
-    const thoughtOpt = findConfigOption(slot.configOptions, "thought_level", [
+    const connected = !slot.conn.isClosed;
+    const activeConfigOptions = connected ? slot.configOptions : [];
+    const modelOpt = findConfigOption(activeConfigOptions, "model", ["model"]);
+    const thoughtOpt = findConfigOption(activeConfigOptions, "thought_level", [
       "thought_level",
       "thinking_level",
       "reasoning",
       "effort",
     ]);
-    const modeOpt = findConfigOption(slot.configOptions, "mode", ["mode", "permission_mode"]);
+    const modeOpt = findConfigOption(activeConfigOptions, "mode", ["mode", "permission_mode"]);
 
     return {
       sessionId: slot.sessionId,
       nodeId: slot.nodeId,
-      connected: !slot.conn.isClosed,
+      connected,
       externalSessionId: slot.externalSessionId,
       activeModel: typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue : undefined,
       activeThinkingLevel:
         typeof thoughtOpt?.currentValue === "string" ? thoughtOpt.currentValue : undefined,
       activeMode: typeof modeOpt?.currentValue === "string" ? modeOpt.currentValue : undefined,
-      configOptions: slot.configOptions,
-      availableCommands: slot.availableCommands,
+      configOptions: activeConfigOptions,
+      availableCommands: connected ? slot.availableCommands : [],
       tasks: [...slot.tasks.values()].sort((a, b) => b.startedAt - a.startedAt),
       subagents: [...slot.subagents.values()].sort((a, b) => b.startedAt - a.startedAt),
       artifacts: [...slot.artifacts.values()].sort((a, b) => b.updatedAt - a.updatedAt),
@@ -535,18 +651,22 @@ export class AgyAcpRuntimeManager {
     if (!force && cached && now < cached.expiresAt) {
       return cached.status;
     }
+    if (force) {
+      await this.recycleNodeSlots(nodeId, "probe_refresh");
+    }
     const existingInFlight = this.probeInFlight.get(nodeId);
     if (existingInFlight) return existingInFlight;
 
-    const promise = this.runProbeNode(nodeId).finally(() => {
+    const promise = this.runProbeNode(nodeId, force).finally(() => {
       this.probeInFlight.delete(nodeId);
     });
     this.probeInFlight.set(nodeId, promise);
     return promise;
   }
 
-  private async runProbeNode(nodeId: string): Promise<AgyNodeStatus> {
+  private async runProbeNode(nodeId: string, alreadyRecycled = false): Promise<AgyNodeStatus> {
     const fetchedAt = Date.now();
+    const prevStatus = this.probeCache.get(nodeId)?.status;
     const { online, platform } = await this.checkNodeOnline(nodeId);
     if (!online) {
       return {
@@ -697,12 +817,35 @@ export class AgyAcpRuntimeManager {
         supportsListSessions,
         fetchedAt,
       };
+      const statusChanged = Boolean(
+        prevStatus &&
+          (prevStatus.authenticated !== status.authenticated ||
+            prevStatus.tier?.id !== status.tier?.id ||
+            prevStatus.tier?.name !== status.tier?.name ||
+            modelIdSignature(prevStatus.models) !== modelIdSignature(status.models)),
+      );
       this.probeCache.set(nodeId, { expiresAt: fetchedAt + PROBE_CACHE_TTL_MS, status });
+      if (statusChanged) {
+        const cachedQuota = this.quotaCache.get(nodeId)?.quota;
+        if (!cachedQuota || cachedQuota.fetchedAt < fetchedAt) {
+          this.quotaCache.delete(nodeId);
+        }
+        if (!alreadyRecycled) {
+          await this.recycleNodeSlots(nodeId, "probe_status_changed");
+        }
+      }
       this.persistCache();
       return status;
     } catch (err) {
       const authMissing = isAuthRequiredError(err);
       const msg = err instanceof Error ? err.message : String(err);
+      if (authMissing) {
+        this.discoveredEmail.delete(nodeId);
+        this.quotaCache.delete(nodeId);
+        if (!alreadyRecycled) {
+          await this.recycleNodeSlots(nodeId, "probe_unauthenticated");
+        }
+      }
       const status: AgyNodeStatus = {
         nodeId,
         online: true,
@@ -723,6 +866,9 @@ export class AgyAcpRuntimeManager {
         error: authMissing ? "Authentication required on node." : msg,
       };
       this.probeCache.set(nodeId, { expiresAt: fetchedAt + 30_000, status });
+      if (authMissing) {
+        this.persistCache();
+      }
       return status;
     } finally {
       conn?.close();
@@ -744,27 +890,30 @@ export class AgyAcpRuntimeManager {
     if (!force && cached && now < cached.expiresAt) {
       return cached.quota;
     }
+    if (force) {
+      await this.recycleNodeSlots(nodeId, "quota_refresh");
+    }
     const existing = this.quotaInFlight.get(nodeId);
     if (existing) return existing;
 
-    const promise = this.runGetNodeQuota(nodeId).finally(() => {
+    const promise = this.runGetNodeQuota(nodeId, force).finally(() => {
       this.quotaInFlight.delete(nodeId);
     });
     this.quotaInFlight.set(nodeId, promise);
     return promise;
   }
 
-  private async runGetNodeQuota(nodeId: string): Promise<AgyNodeQuota> {
+  private async runGetNodeQuota(nodeId: string, alreadyRecycled = false): Promise<AgyNodeQuota> {
     const fetchedAt = Date.now();
     const { online, platform } = await this.checkNodeOnline(nodeId);
-    const cachedTier = this.probeCache.get(nodeId)?.status.tier;
-    const cachedEmail = this.discoveredEmail.get(nodeId);
+    const prevEmail = this.discoveredEmail.get(nodeId);
+    const probeBefore = this.probeCache.get(nodeId)?.status;
     if (!online) {
       return {
         nodeId,
         available: false,
-        accountEmail: cachedEmail,
-        tier: cachedTier,
+        accountEmail: prevEmail,
+        tier: this.probeCache.get(nodeId)?.status.tier,
         groups: [],
         fetchedAt,
         error: "Node is offline.",
@@ -780,8 +929,8 @@ export class AgyAcpRuntimeManager {
         return {
           nodeId,
           available: false,
-          accountEmail: cachedEmail,
-          tier: cachedTier,
+          accountEmail: prevEmail,
+          tier: this.probeCache.get(nodeId)?.status.tier,
           groups: [],
           fetchedAt,
           error: "ssh-fleet is not configured.",
@@ -799,8 +948,8 @@ export class AgyAcpRuntimeManager {
       const quota: AgyNodeQuota = {
         nodeId,
         available: false,
-        accountEmail: cachedEmail,
-        tier: cachedTier,
+        accountEmail: prevEmail,
+        tier: this.probeCache.get(nodeId)?.status.tier,
         groups: [],
         fetchedAt,
         error: err instanceof Error ? err.message : String(err),
@@ -812,30 +961,69 @@ export class AgyAcpRuntimeManager {
     const parsed = parseAgyUsageOutput(execOut.output);
     const accountEmail = parsed.accountEmail ?? extractAgyAccountEmail(execOut.output);
     if (!parsed.ok) {
+      const errText =
+        parsed.error ||
+        (execOut.exitCode !== 0 ? `agy /usage exited with ${execOut.exitCode}` : "Failed to load quota.");
+      const authFailed = isAuthRequiredError(errText) || isAuthRequiredError(execOut.output);
+      if (authFailed) {
+        this.discoveredEmail.delete(nodeId);
+        this.probeCache.delete(nodeId);
+        if (!alreadyRecycled) {
+          await this.recycleNodeSlots(nodeId, "quota_auth_error");
+        }
+        this.persistCache();
+      }
       const quota: AgyNodeQuota = {
         nodeId,
         available: false,
-        accountEmail: accountEmail ?? cachedEmail,
-        tier: cachedTier,
+        accountEmail: authFailed ? undefined : (accountEmail ?? prevEmail),
+        tier: authFailed ? undefined : this.probeCache.get(nodeId)?.status.tier,
         groups: [],
         fetchedAt,
-        error: parsed.error || (execOut.exitCode !== 0 ? `agy /usage exited with ${execOut.exitCode}` : "Failed to load quota."),
+        error: errText,
       };
       this.quotaCache.set(nodeId, { expiresAt: fetchedAt + 15_000, quota });
       return quota;
     }
 
+    const emailChanged = Boolean(prevEmail && accountEmail && prevEmail !== accountEmail);
+    const emailCleared = Boolean(prevEmail && !accountEmail);
+
     if (accountEmail) {
       this.discoveredEmail.set(nodeId, accountEmail);
-      const cachedProbe = this.probeCache.get(nodeId);
-      if (cachedProbe) {
-        cachedProbe.status.accountEmail = accountEmail;
-      }
     } else {
       this.discoveredEmail.delete(nodeId);
+    }
+
+    let resolvedTier: AgyAccountTier | undefined;
+    if (emailChanged || emailCleared) {
+      // Account changed on the node: discard stale models/tier cache instead of
+      // stamping the new email onto the old account's probe result.
+      const existingProbe = this.probeCache.get(nodeId);
+      if (existingProbe && existingProbe.status !== probeBefore) {
+        // A concurrent probe replaced the cache while this quota check was in flight.
+        if (accountEmail) {
+          existingProbe.status.accountEmail = accountEmail;
+        } else {
+          delete existingProbe.status.accountEmail;
+        }
+        resolvedTier = existingProbe.status.tier;
+      } else {
+        this.probeCache.delete(nodeId);
+        resolvedTier = undefined;
+      }
+      if (!alreadyRecycled) {
+        await this.recycleNodeSlots(nodeId, "account_email_changed");
+      }
+    } else {
       const cachedProbe = this.probeCache.get(nodeId);
       if (cachedProbe) {
-        delete cachedProbe.status.accountEmail;
+        if (accountEmail) {
+          cachedProbe.status.accountEmail = accountEmail;
+        } else {
+          delete cachedProbe.status.accountEmail;
+        }
+        resolvedTier = cachedProbe.status.tier;
       }
     }
 
@@ -843,7 +1031,7 @@ export class AgyAcpRuntimeManager {
       nodeId,
       available: true,
       accountEmail,
-      tier: cachedTier,
+      tier: resolvedTier,
       description: parsed.description,
       groups: parsed.groups,
       fetchedAt,
@@ -919,9 +1107,17 @@ export class AgyAcpRuntimeManager {
     onExternalSessionId?: (id: string) => void;
   }): Promise<AgySessionSlot> {
     const existing = this.slots.get(params.sessionId);
+    const currentEmail = this.discoveredEmail.get(params.nodeId);
+    const currentGeneration = this.getNodeAuthGeneration(params.nodeId);
+    const emailMismatched = Boolean(
+      existing?.accountEmail && currentEmail && existing.accountEmail !== currentEmail,
+    );
     if (
       existing &&
       !existing.conn.isClosed &&
+      !existing.recycleWhenIdle &&
+      existing.authGeneration === currentGeneration &&
+      !emailMismatched &&
       existing.nodeId === params.nodeId &&
       existing.projectPath === params.projectPath &&
       existing.skipPermissions === params.skipPermissions
@@ -941,6 +1137,7 @@ export class AgyAcpRuntimeManager {
 
     const binary = await this.ensureBinaryResolved(params.nodeId, platform);
     const absCwd = await this.resolveNodeAbsCwd(params.nodeId, params.projectPath, platform);
+    const spawnGeneration = this.getNodeAuthGeneration(params.nodeId);
     const conn = await this.spawnAcpConnection(params.nodeId, params.projectPath, binary, {
       skipPermissions: params.skipPermissions,
     });
@@ -965,6 +1162,9 @@ export class AgyAcpRuntimeManager {
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),
       toolMetaByCallId: new Map(),
+      accountEmail: this.discoveredEmail.get(params.nodeId),
+      authGeneration: spawnGeneration,
+      recycleWhenIdle: false,
       activeTurn: null,
       autonomousWakeupActive: false,
       autonomousOpenTools: new Set(),
@@ -1041,12 +1241,45 @@ export class AgyAcpRuntimeManager {
         params.onExternalSessionId?.(sid);
       }
 
+      // If the fresh ACP process advertises a different model set than our cached
+      // node probe, an external account switch happened — drop stale probe/quota caches.
+      const slotModelOpt = findConfigOption(slot.configOptions, "model", ["model"]);
+      const cachedProbe = this.probeCache.get(params.nodeId);
+      if (
+        slotModelOpt?.options &&
+        slotModelOpt.options.length > 0 &&
+        cachedProbe &&
+        cachedProbe.status.models.length > 0 &&
+        modelIdSignature(slotModelOpt.options) !== modelIdSignature(cachedProbe.status.models)
+      ) {
+        this.probeCache.delete(params.nodeId);
+        this.quotaCache.delete(params.nodeId);
+        this.persistCache();
+      }
+
+      // Re-hydrate durable artifacts across idle sweeps, account switches, and Hub restarts
+      const cachedArts = [...(this.sessionArtifacts.get(params.sessionId)?.values() ?? [])];
+      const persistedArts = this.callbacks.getPersistedArtifacts?.(params.sessionId) ?? [];
+      const mergedArts = mergeAgyArtifacts(persistedArts, cachedArts);
+      if (mergedArts.length > 0) {
+        const durableMap = this.getOrCreateSessionArtifacts(params.sessionId);
+        for (const art of mergedArts) {
+          slot.artifacts.set(art.id, art);
+          durableMap.set(art.id, art);
+        }
+      }
+
       this.slots.set(params.sessionId, slot);
       this.emitRuntimeState(slot);
       return slot;
     } catch (err) {
       conn.close();
       if (isAuthRequiredError(err)) {
+        this.discoveredEmail.delete(params.nodeId);
+        this.probeCache.delete(params.nodeId);
+        this.quotaCache.delete(params.nodeId);
+        this.persistCache();
+        void this.recycleNodeSlots(params.nodeId, "session_auth_required");
         throw new Error(
           "Antigravity CLI is not signed in on this node. Run `agy` or `agy acp --login` directly on that machine and try again.",
         );
@@ -1126,7 +1359,7 @@ export class AgyAcpRuntimeManager {
 
     // If an autonomous wakeup turn was streaming, settle it cleanly before user turn starts
     if (slot.autonomousWakeupActive) {
-      this.settleAutonomousWakeup(slot);
+      this.settleAutonomousWakeup(slot, false);
     }
 
     await this.applySessionConfigOptions(slot, {
@@ -1140,6 +1373,8 @@ export class AgyAcpRuntimeManager {
       turnId: params.turnId,
       emit: params.emit,
       aborted: false,
+      recentTextTail: "",
+      hitQuotaOrAuthWarning: false,
     };
     slot.lastActivityAt = Date.now();
 
@@ -1156,6 +1391,7 @@ export class AgyAcpRuntimeManager {
     };
     params.signal.addEventListener("abort", onAbort, { once: true });
 
+    let turnQuotaOrAuthError: "auth" | "quota" | null = null;
     try {
       const promptBlocks = buildThinClientPromptBlocks(params.prompt, params.attachedContext);
       const res = await slot.conn.sendRequest("session/prompt", {
@@ -1173,6 +1409,20 @@ export class AgyAcpRuntimeManager {
         });
       }
 
+      // Final sweep of trailing turn text in case a bare `file://` link ended the message without trailing whitespace
+      if (slot.activeTurn?.recentTextTail.includes("file://")) {
+        const linked = extractArtifactPathsFromText(slot.activeTurn.recentTextTail, {
+          externalSessionId: slot.externalSessionId,
+          fileUrlsOnly: true,
+        });
+        this.recordSlotArtifacts(
+          slot,
+          linked,
+          Date.now(),
+          slot.externalSessionId ? { strictBrainSessionId: slot.externalSessionId } : undefined,
+        );
+      }
+
       const stopReason = typeof res.stopReason === "string" ? res.stopReason : undefined;
       const aborted = Boolean(slot.activeTurn?.aborted || stopReason === "cancelled");
 
@@ -1181,6 +1431,11 @@ export class AgyAcpRuntimeManager {
         aborted,
       };
     } catch (err) {
+      if (isAuthRequiredError(err)) {
+        turnQuotaOrAuthError = "auth";
+      } else if (isQuotaExhaustedError(err)) {
+        turnQuotaOrAuthError = "quota";
+      }
       if (slot.activeTurn?.aborted) {
         return {
           externalSessionId: slot.externalSessionId,
@@ -1190,10 +1445,31 @@ export class AgyAcpRuntimeManager {
       throw err;
     } finally {
       params.signal.removeEventListener("abort", onAbort);
+      const hitWarning = Boolean(slot.activeTurn?.hitQuotaOrAuthWarning);
       slot.activeTurn = null;
       slot.lastActivityAt = Date.now();
       this.invalidateQuotaCache(params.nodeId);
-      this.emitRuntimeState(slot);
+
+      if (turnQuotaOrAuthError === "auth") {
+        this.discoveredEmail.delete(params.nodeId);
+        this.probeCache.delete(params.nodeId);
+        this.persistCache();
+        await this.recycleNodeSlots(params.nodeId, "turn_auth_error");
+      } else if (turnQuotaOrAuthError === "quota" || hitWarning) {
+        // Recycle all idle ACP processes on this node so switching accounts
+        // immediately takes effect on the next turn and old processes cannot
+        // refresh & overwrite the OS keyring.
+        await this.recycleNodeSlots(
+          params.nodeId,
+          hitWarning ? "turn_quota_warning" : "turn_quota_error",
+        );
+      } else if (slot.recycleWhenIdle && !this.slotHasActiveWork(slot)) {
+        await this.closeSession(params.sessionId);
+      }
+
+      if (this.slots.get(params.sessionId) === slot) {
+        this.emitRuntimeState(slot);
+      }
     }
   }
 
@@ -1416,7 +1692,7 @@ export class AgyAcpRuntimeManager {
     slot.autonomousSettleTimer.unref?.();
   }
 
-  private settleAutonomousWakeup(slot: AgySessionSlot): void {
+  private settleAutonomousWakeup(slot: AgySessionSlot, allowRecycle = true): void {
     if (slot.autonomousSettleTimer) {
       clearTimeout(slot.autonomousSettleTimer);
       slot.autonomousSettleTimer = null;
@@ -1425,6 +1701,10 @@ export class AgyAcpRuntimeManager {
     slot.autonomousWakeupActive = false;
     slot.autonomousOpenTools.clear();
     this.callbacks.onAutonomousSettled?.(slot.sessionId);
+    if (allowRecycle && slot.recycleWhenIdle && !this.slotHasActiveWork(slot)) {
+      void this.closeSession(slot.sessionId);
+      return;
+    }
     this.emitRuntimeState(slot);
   }
 
@@ -1481,6 +1761,44 @@ export class AgyAcpRuntimeManager {
     }
 
     if (updateType === "agent_message_chunk" && typeof content?.text === "string" && content.text) {
+      if (slot.activeTurn) {
+        const nextTail = `${slot.activeTurn.recentTextTail}${content.text}`;
+        slot.activeTurn.recentTextTail =
+          nextTail.length > RECENT_TEXT_TAIL_MAX_CHARS
+            ? nextTail.slice(-RECENT_TEXT_TAIL_MAX_CHARS)
+            : nextTail;
+        if (
+          !slot.activeTurn.hitQuotaOrAuthWarning &&
+          AGY_QUOTA_OR_AUTH_WARNING_RE.test(slot.activeTurn.recentTextTail)
+        ) {
+          slot.activeTurn.hitQuotaOrAuthWarning = true;
+        }
+        if (slot.activeTurn.recentTextTail.includes("file://")) {
+          // Only match delimited `file://` links during streaming so a URL split across
+          // two chunks never registers a truncated half-path as a phantom artifact.
+          const completeUrls = [
+            ...slot.activeTurn.recentTextTail.matchAll(
+              /file:\/\/(?:localhost)?(?:\/[^\s"'`<>)\]]+|[A-Za-z]:[\\/][^\s"'`<>)\]]+)(?=[\s"'`<>)\]])/gi,
+            ),
+          ].map((m) => m[0]);
+          if (completeUrls.length > 0) {
+            const linked = extractArtifactPathsFromText(completeUrls.join("\n"), {
+              externalSessionId: slot.externalSessionId,
+              fileUrlsOnly: true,
+            });
+            if (
+              this.recordSlotArtifacts(
+                slot,
+                linked,
+                Date.now(),
+                slot.externalSessionId ? { strictBrainSessionId: slot.externalSessionId } : undefined,
+              )
+            ) {
+              this.emitRuntimeState(slot);
+            }
+          }
+        }
+      }
       emit({
         type: "text_delta",
         sessionId: slot.sessionId,
@@ -1634,25 +1952,14 @@ export class AgyAcpRuntimeManager {
     rawInput: unknown,
     locations: unknown,
   ): void {
-    const foundPaths = extractArtifactPathsFromTool(toolName, rawInput, locations);
+    const foundPaths = extractArtifactPathsFromTool(toolName, rawInput, locations, {
+      externalSessionId: slot.externalSessionId,
+    });
     if (foundPaths.length === 0) return;
-    let changed = false;
     const now = Date.now();
-    for (const p of foundPaths) {
-      const kind = classifyArtifactPath(p);
-      if (!kind) continue;
-      const norm = p.replace(/\\/g, "/");
-      const name = path.posix.basename(norm) || norm;
-      slot.artifacts.set(norm, {
-        id: norm,
-        path: p,
-        name,
-        kind,
-        updatedAt: now,
-      });
-      changed = true;
+    if (this.recordSlotArtifacts(slot, foundPaths, now)) {
+      this.emitRuntimeState(slot);
     }
-    if (changed) this.emitRuntimeState(slot);
   }
 
   private trackToolStart(
@@ -1805,22 +2112,19 @@ export class AgyAcpRuntimeManager {
       }
     }
 
-    // Check output for generated image/artifact paths
-    const pathMatches = output.match(
-      /(?:\/[^\s"'`]+|[A-Za-z]:\\[^\s"'`]+)\.(?:md|html|htm|png|jpe?g|webp|gif|svg)/gi,
-    );
-    if (pathMatches) {
-      for (const candidate of pathMatches) {
-        const kind = classifyArtifactPath(candidate);
-        if (!kind) continue;
-        const norm = candidate.replace(/\\/g, "/");
-        slot.artifacts.set(norm, {
-          id: norm,
-          path: candidate,
-          name: path.posix.basename(norm) || norm,
-          kind,
-          updatedAt: now,
-        });
+    // Check output of mutating/command/image tools for newly created brain artifacts
+    if (!/^(?:read_file|view_file|search|grep|glob|list_dir|find_by_name)$/i.test(toolName.trim())) {
+      const outputArtifacts = extractArtifactPathsFromText(output, {
+        externalSessionId: slot.externalSessionId,
+      });
+      if (
+        this.recordSlotArtifacts(
+          slot,
+          outputArtifacts,
+          now,
+          slot.externalSessionId ? { strictBrainSessionId: slot.externalSessionId } : undefined,
+        )
+      ) {
         changed = true;
       }
     }
@@ -1922,7 +2226,7 @@ export class AgyAcpRuntimeManager {
   ): void {
     this.cancelAllPendingInteractions(slot);
     if (slot.autonomousWakeupActive) {
-      this.settleAutonomousWakeup(slot);
+      this.settleAutonomousWakeup(slot, false);
     }
     // Only delete if still the active slot for this session
     if (this.slots.get(slot.sessionId) === slot) {
@@ -1941,7 +2245,7 @@ export class AgyAcpRuntimeManager {
     const now = Date.now();
     for (const [sessionId, slot] of this.slots) {
       if (this.slotHasActiveWork(slot)) continue;
-      if (now - slot.lastActivityAt < SESSION_IDLE_TTL_MS) continue;
+      if (!slot.recycleWhenIdle && now - slot.lastActivityAt < SESSION_IDLE_TTL_MS) continue;
       void this.closeSession(sessionId);
     }
   }
@@ -1961,6 +2265,8 @@ export class AgyAcpRuntimeManager {
         .catch(() => {});
     }
     slot.conn.close();
+    // Notify UI immediately so disconnected sessions drop stale configOptions/models
+    this.emitRuntimeState(slot);
   }
 
   async shutdownAll(): Promise<void> {

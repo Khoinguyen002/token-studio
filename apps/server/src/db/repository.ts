@@ -660,6 +660,30 @@ export class StudioRepository {
     };
   }
 
+  listSessionTurnsForArtifacts(sessionId: string): Array<{
+    text: string;
+    toolsJson: string;
+    startedAt: number;
+    finishedAt?: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT text, tools_json, started_at, finished_at FROM turns WHERE session_id = ? ORDER BY seq ASC`,
+      )
+      .all(sessionId) as Array<{
+      text?: string | null;
+      tools_json?: string | null;
+      started_at?: number | null;
+      finished_at?: number | null;
+    }>;
+    return rows.map((r) => ({
+      text: typeof r.text === "string" ? r.text : "",
+      toolsJson: typeof r.tools_json === "string" ? r.tools_json : "[]",
+      startedAt: Number(r.started_at ?? 0),
+      finishedAt: r.finished_at != null ? Number(r.finished_at) : undefined,
+    }));
+  }
+
   createSession(input: {
     id?: string;
     kind: SessionKind;

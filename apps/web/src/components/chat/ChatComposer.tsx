@@ -343,16 +343,26 @@ export const ChatComposer = memo(function ChatComposer({
 
   const isAgyAcp = adapterId === "agy-acp";
   const engineLocked = session.turnCount > 0;
+  const useLiveAgyRuntime = Boolean(
+    agyRuntime?.connected &&
+      (!agyNodeStatus ||
+        !agyNodeStatus.models.length ||
+        agyRuntime.updatedAt >= agyNodeStatus.fetchedAt),
+  );
   const agyModels: AgyNodeModelOption[] = useMemo(() => {
     const statusById = new Map((agyNodeStatus?.models ?? []).map((m) => [m.id, m]));
-    const liveModelOpt = agyRuntime?.configOptions.find(
-      (o) => o.category === "model" || o.id.toLowerCase() === "model",
-    );
-    const liveThoughtOpt = agyRuntime?.configOptions.find(
-      (o) =>
-        o.category === "thought_level" ||
-        ["thought_level", "thinking_level", "reasoning", "effort"].includes(o.id.toLowerCase()),
-    );
+    const liveModelOpt = useLiveAgyRuntime
+      ? agyRuntime?.configOptions.find(
+          (o) => o.category === "model" || o.id.toLowerCase() === "model",
+        )
+      : undefined;
+    const liveThoughtOpt = useLiveAgyRuntime
+      ? agyRuntime?.configOptions.find(
+          (o) =>
+            o.category === "thought_level" ||
+            ["thought_level", "thinking_level", "reasoning", "effort"].includes(o.id.toLowerCase()),
+        )
+      : undefined;
     if (liveModelOpt?.options && liveModelOpt.options.length > 0) {
       return liveModelOpt.options.map((o) => {
         const statusMeta = statusById.get(o.value);
@@ -376,7 +386,7 @@ export const ChatComposer = memo(function ChatComposer({
       });
     }
     return agyNodeStatus?.models ?? [];
-  }, [agyRuntime?.configOptions, agyRuntime?.activeModel, agyNodeStatus?.models]);
+  }, [useLiveAgyRuntime, agyRuntime?.configOptions, agyRuntime?.activeModel, agyNodeStatus?.models]);
 
   const getModelThinkingLevels = (m?: AgyNodeModelOption | null): AcpConfigSelectOption[] => {
     if (!m) return [];
@@ -388,7 +398,7 @@ export const ChatComposer = memo(function ChatComposer({
   const activeModelThinkingLevels = isAgyAcp ? getModelThinkingLevels(activeAgyModelMeta) : [];
   const rawThinkingValue =
     thinkingLevel ??
-    (agyRuntime?.activeModel === model ? agyRuntime?.activeThinkingLevel : undefined) ??
+    (useLiveAgyRuntime && agyRuntime?.activeModel === model ? agyRuntime?.activeThinkingLevel : undefined) ??
     activeAgyModelMeta?.defaultThinkingLevel ??
     agyNodeStatus?.defaultThinkingLevel ??
     activeModelThinkingLevels[0]?.value;
@@ -443,13 +453,15 @@ export const ChatComposer = memo(function ChatComposer({
         : permissionMode;
 
   const advertisedAgyModes = useMemo(() => {
-    const liveModeOpt = agyRuntime?.configOptions.find(
-      (o) => o.category === "mode" || ["mode", "permission_mode"].includes(o.id.toLowerCase()),
-    );
+    const liveModeOpt = useLiveAgyRuntime
+      ? agyRuntime?.configOptions.find(
+          (o) => o.category === "mode" || ["mode", "permission_mode"].includes(o.id.toLowerCase()),
+        )
+      : undefined;
     return liveModeOpt?.options && liveModeOpt.options.length > 0
       ? liveModeOpt.options
       : (agyNodeStatus?.modes ?? []);
-  }, [agyRuntime?.configOptions, agyNodeStatus?.modes]);
+  }, [useLiveAgyRuntime, agyRuntime?.configOptions, agyNodeStatus?.modes]);
 
   const visibleModes = useMemo(() => {
     if (!isAgyAcp) return SANDBOX_MODES;
