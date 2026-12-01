@@ -3,6 +3,7 @@ import {
   type ActiveSessionRuntimeSummary,
   type AdapterId,
   type AdapterStatus,
+  type AgyNativeArtifact,
   type AgyNodeQuota,
   type AgyNodeStatus,
   type AgySessionRuntimeState,
@@ -42,6 +43,7 @@ import {
   Paperclip,
   Play,
   RotateCw,
+  Sparkles,
   SquarePen,
   Terminal,
   Undo2,
@@ -54,14 +56,17 @@ import {
   useMemo,
   useRef,
   useState,
-  type ReactNode,
 } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../hooks/useStudioSessions";
 import { api, buildApiAssetUrl } from "../lib/api";
 import { mediaBaseName, mediaKindFromMime, mediaKindFromName } from "../lib/media";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 import { cn } from "../lib/cn";
-import { AgyRuntimeStrip } from "./chat/AgyPanels";
+import {
+  AgyArtifactModal,
+  AgyElicitationStrip,
+  AgyNativeMenuSection,
+} from "./chat/AgyPanels";
 import { ChatComposer, SANDBOX_MODES } from "./chat/ChatComposer";
 import {
   formatBytes,
@@ -80,6 +85,7 @@ import { ModalShell } from "./ModalShell";
 import { PullToRefresh } from "./PullToRefresh";
 import type { NotifyFn } from "./ToastViewport";
 import { Button, TOOLBAR_BTN } from "./ui/Button";
+import { MenuCollapse } from "./ui/MenuCollapse";
 import { OverflowTooltip } from "./ui/OverflowTooltip";
 
 interface ChatCanvasProps {
@@ -168,29 +174,6 @@ interface ChatCanvasProps {
   onOpenTerminal?: () => void;
   onOpenMobileSidebar?: () => void;
   onNotify: NotifyFn;
-}
-
-function MenuCollapse({ open, children }: { open: boolean; children: ReactNode }) {
-  return (
-    <div
-      aria-hidden={!open}
-      className={cn(
-        "grid transition-[grid-template-rows] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
-        open ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
-      )}
-    >
-      <div className="min-h-0 overflow-hidden">
-        <div
-          className={cn(
-            "transition-[opacity,visibility] duration-200",
-            open ? "visible opacity-100" : "invisible opacity-0",
-          )}
-        >
-          {children}
-        </div>
-      </div>
-    </div>
-  );
 }
 
 interface SessionAttachmentItem {
@@ -320,23 +303,28 @@ export function ChatCanvas({
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [showSummaryPreview, setShowSummaryPreview] = useState(false);
   const [imagePreview, setImagePreview] = useState<ImagePreviewState | null>(null);
+  const [previewAgyArtifact, setPreviewAgyArtifact] = useState<AgyNativeArtifact | null>(null);
   const [gitBranch, setGitBranch] = useState<string | null>(null);
   const [sessionAttachments, setSessionAttachments] = useState<SessionAttachmentItem[]>([]);
   const [attachmentsLoading, setAttachmentsLoading] = useState(false);
   const [attachmentsError, setAttachmentsError] = useState<string | null>(null);
   const [menuSections, setMenuSections] = useState<{
+    agyNative: boolean;
     tasks: boolean;
     schedules: boolean;
     attachments: boolean;
-  }>({ tasks: false, schedules: false, attachments: false });
+  }>({ agyNative: false, tasks: false, schedules: false, attachments: false });
   const [cancellingScheduleId, setCancellingScheduleId] = useState<string | null>(null);
   const onRefreshTasksRef = useRef(onRefreshTasks);
   useEffect(() => {
     onRefreshTasksRef.current = onRefreshTasks;
   }, [onRefreshTasks]);
-  const toggleMenuSection = useCallback((key: "tasks" | "schedules" | "attachments") => {
-    setMenuSections((prev) => ({ ...prev, [key]: !prev[key] }));
-  }, []);
+  const toggleMenuSection = useCallback(
+    (key: "agyNative" | "tasks" | "schedules" | "attachments") => {
+      setMenuSections((prev) => ({ ...prev, [key]: !prev[key] }));
+    },
+    [],
+  );
   const sessionMediaCacheRef = useRef<Map<string, PreviewImageItem[]>>(new Map());
   const resolvingFileRefsRef = useRef<Set<string>>(new Set());
 
@@ -376,13 +364,14 @@ export function ChatCanvas({
     setPrevSessionId(session?.id);
     setPrevCompactedAt(session?.compactedAt);
     setImagePreview(null);
+    setPreviewAgyArtifact(null);
     setShowSummaryPreview(false);
     setHeaderMenuOpen(false);
     setEditingTitle(false);
     setSessionAttachments([]);
     setAttachmentsLoading(false);
     setAttachmentsError(null);
-    setMenuSections({ tasks: false, schedules: false, attachments: false });
+    setMenuSections({ agyNative: false, tasks: false, schedules: false, attachments: false });
     setCancellingScheduleId(null);
   } else if (prevCompactedAt !== session?.compactedAt) {
     setPrevCompactedAt(session?.compactedAt);
@@ -933,6 +922,18 @@ export function ChatCanvas({
   const headerModeId = session.permissionMode === "dontAsk" ? "acceptEdits" : session.permissionMode;
   const headerModeMeta = SANDBOX_MODES.find((m) => m.id === headerModeId) ?? SANDBOX_MODES[1]!;
   const showChatSkeleton = isSwitching || (loading && session.turns.length === 0);
+  const isAgySession = session.adapterId === "agy-acp";
+  const agyRunningTaskCount = agyRuntime?.tasks.filter((t) => t.status === "running").length ?? 0;
+  const agyRunningSubagentCount =
+    agyRuntime?.subagents.filter((s) => s.status === "running").length ?? 0;
+  const agyWakeupActive = Boolean(agyRuntime?.autonomousWakeupActive);
+  const agyActivityCount =
+    (agyRuntime?.tasks.length ?? 0) +
+    (agyRuntime?.subagents.length ?? 0) +
+    (agyRuntime?.artifacts.length ?? 0);
+  const hasAgyLiveActivity =
+    isAgySession && (agyRunningTaskCount > 0 || agyRunningSubagentCount > 0 || agyWakeupActive);
+  const agyArtifactNodeId = agyRuntime?.nodeId ?? session.nodeId;
 
   return (
     <main className="flex-1 min-w-0 h-full flex flex-col bg-agy-canvas">
@@ -1008,7 +1009,9 @@ export function ChatCanvas({
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {!isDraftSession && session.turns.length > 0 && (
+            {!isDraftSession &&
+              (session.turns.length > 0 ||
+                (isAgySession && (agyActivityCount > 0 || agyWakeupActive))) && (
               <div ref={headerMenuRef} className="relative">
                 <Button
                   variant="bare"
@@ -1035,6 +1038,11 @@ export function ChatCanvas({
                     <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full overflow-hidden border border-amber-400/45 bg-amber-500/25 flex items-center justify-center">
                       <span className="absolute inset-0 bg-[linear-gradient(105deg,transparent_35%,rgba(255,255,255,0.6)_50%,transparent_65%)] bg-[length:300%_100%] animate-[agy-shimmer_2.6s_linear_infinite]" />
                       <Clock className="relative w-2.5 h-2.5 text-amber-200" />
+                    </span>
+                  ) : hasAgyLiveActivity ? (
+                    <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full overflow-hidden border border-amber-400/45 bg-amber-500/25 flex items-center justify-center">
+                      <span className="absolute inset-0 bg-[linear-gradient(105deg,transparent_35%,rgba(255,255,255,0.6)_50%,transparent_65%)] bg-[length:300%_100%] animate-[agy-shimmer_2.6s_linear_infinite]" />
+                      <Sparkles className="relative w-2.5 h-2.5 text-amber-200" />
                     </span>
                   ) : null}
                   {isColdResumeRisk && (
@@ -1260,6 +1268,18 @@ export function ChatCanvas({
 
                       return (
                         <>
+                          {isAgySession && (
+                            <AgyNativeMenuSection
+                              runtime={agyRuntime}
+                              open={menuSections.agyNative}
+                              onToggle={() => toggleMenuSection("agyNative")}
+                              onSelectArtifact={(art) => {
+                                setHeaderMenuOpen(false);
+                                setPreviewAgyArtifact(art);
+                              }}
+                            />
+                          )}
+
                           {/* Background Tasks Section */}
                           <div className="mt-1 pt-1 border-t border-white/[0.07]">
                             <div className="flex items-center gap-1 pr-0.5">
@@ -1814,11 +1834,10 @@ export function ChatCanvas({
       </div>
       <PullToRefresh scrollRef={scrollRef} headerRef={headerRef} />
 
-      {/* Antigravity Native Runtime Strip (bg tasks, timers, subagents, artifacts, elicitations) */}
-      {session.adapterId === "agy-acp" && (
-        <AgyRuntimeStrip
+      {/* Antigravity Native pending elicitations */}
+      {isAgySession && (
+        <AgyElicitationStrip
           runtime={agyRuntime}
-          nodeId={session.nodeId}
           onRespondElicitation={onRespondElicitation}
         />
       )}
@@ -1873,6 +1892,14 @@ export function ChatCanvas({
             setImagePreview((prev) => (prev ? { ...prev, index: nextIndex } : null))
           }
           onClose={() => setImagePreview(null)}
+        />
+      )}
+
+      {agyArtifactNodeId && (
+        <AgyArtifactModal
+          nodeId={agyArtifactNodeId}
+          artifact={previewAgyArtifact}
+          onClose={() => setPreviewAgyArtifact(null)}
         />
       )}
 

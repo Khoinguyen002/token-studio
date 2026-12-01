@@ -7,7 +7,6 @@ import type {
 import {
   Bot,
   ChevronDown,
-  ChevronRight,
   Clock,
   ExternalLink,
   FileCode2,
@@ -26,6 +25,7 @@ import { cn } from "../../lib/cn";
 import { MarkdownView } from "../MarkdownView";
 import { ModalShell } from "../ModalShell";
 import { Button } from "../ui/Button";
+import { MenuCollapse } from "../ui/MenuCollapse";
 
 function formatPermissionDisplay(permission: StoredPermissionEvent): {
   toolLabel: string;
@@ -426,235 +426,258 @@ export function AgyArtifactModal({
   );
 }
 
-export function AgyRuntimeStrip({
+function nativeStatusTone(status: "running" | "completed" | "failed" | "cancelled"): {
+  dotCls: string;
+  textCls: string;
+} {
+  if (status === "running") {
+    return { dotCls: "bg-emerald-400 animate-pulse", textCls: "text-emerald-300" };
+  }
+  if (status === "failed") {
+    return { dotCls: "bg-rose-400", textCls: "text-rose-300" };
+  }
+  return { dotCls: "bg-zinc-500", textCls: "text-zinc-500" };
+}
+
+/** Pending Antigravity elicitation cards shown inline above the composer. */
+export function AgyElicitationStrip({
   runtime,
-  nodeId,
   onRespondElicitation,
 }: {
   runtime: AgySessionRuntimeState | null | undefined;
-  nodeId: string | null | undefined;
   onRespondElicitation?: (
     requestId: string,
     action: "accept" | "decline" | "cancel",
     content?: Record<string, unknown>,
   ) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const [previewArtifact, setPreviewArtifact] = useState<AgyNativeArtifact | null>(null);
-
-  if (!runtime) return null;
-
-  const runningTasks = runtime.tasks.filter((t) => t.status === "running");
-  const runningSubagents = runtime.subagents.filter((s) => s.status === "running");
+  if (!runtime || !onRespondElicitation) return null;
   const pendingElicitations = runtime.pendingElicitations.filter((e) => e.status === "pending");
-  const hasActivity =
-    runtime.tasks.length > 0 ||
-    runtime.subagents.length > 0 ||
-    runtime.artifacts.length > 0 ||
-    runtime.autonomousWakeupActive;
-
-  if (!hasActivity && pendingElicitations.length === 0) return null;
+  if (pendingElicitations.length === 0) return null;
 
   return (
     <div className="max-w-3xl mx-auto w-full px-2.5 sm:px-4 pb-2 space-y-2">
-      {pendingElicitations.map((el) =>
-        onRespondElicitation ? (
-          <AgyElicitationCard
-            key={el.requestId}
-            elicitation={el}
-            onRespond={onRespondElicitation}
+      {pendingElicitations.map((el) => (
+        <AgyElicitationCard
+          key={el.requestId}
+          elicitation={el}
+          onRespond={onRespondElicitation}
+        />
+      ))}
+    </div>
+  );
+}
+
+/** Collapsible Antigravity Native runtime section inside the header 3-dot menu. */
+export function AgyNativeMenuSection({
+  runtime,
+  open,
+  onToggle,
+  onSelectArtifact,
+}: {
+  runtime: AgySessionRuntimeState | null | undefined;
+  open: boolean;
+  onToggle: () => void;
+  onSelectArtifact: (artifact: AgyNativeArtifact) => void;
+}) {
+  const tasks = runtime?.tasks ?? [];
+  const subagents = runtime?.subagents ?? [];
+  const artifacts = runtime?.artifacts ?? [];
+  const wakeupActive = Boolean(runtime?.autonomousWakeupActive);
+  const runningTasks = tasks.filter((t) => t.status === "running");
+  const runningSubagents = subagents.filter((s) => s.status === "running");
+  const totalCount = tasks.length + subagents.length + artifacts.length;
+  const hasAny = totalCount > 0 || wakeupActive;
+
+  return (
+    <div className="mt-1 pt-1 border-t border-white/[0.07]">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        className="w-full flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
+      >
+        <ChevronDown
+          className={cn(
+            "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+            !open && "-rotate-90",
+          )}
+        />
+        <Sparkles
+          className={cn(
+            "w-3.5 h-3.5 shrink-0",
+            hasAny ? "text-agy-accent" : "text-zinc-500",
+          )}
+        />
+        <span
+          className={cn(
+            "flex-1 min-w-0 truncate text-xs font-medium",
+            !hasAny && "text-zinc-500",
+          )}
+        >
+          Antigravity Native
+        </span>
+        {wakeupActive && (
+          <span
+            title="Autonomous wakeup active"
+            className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-coastal-900 border border-agy-secondary/35 text-[10px] text-coastal-300 shrink-0"
+          >
+            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+            Wakeup
+          </span>
+        )}
+        {runningTasks.length > 0 && (
+          <span
+            title={`${runningTasks.length} background task running`}
+            className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0"
           />
-        ) : null,
-      )}
+        )}
+        {runningSubagents.length > 0 && (
+          <span
+            title={`${runningSubagents.length} subagent running`}
+            className="w-1.5 h-1.5 rounded-full bg-coastal-400 animate-pulse shrink-0"
+          />
+        )}
+        <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400 shrink-0">
+          {totalCount}
+        </span>
+      </button>
 
-      {hasActivity && (
-        <div className="rounded-xl bg-agy-surface/90 border border-white/[0.08] overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5">
-            <button
-              type="button"
-              onClick={() => setExpanded((v) => !v)}
-              className="flex items-center gap-2 text-[11.5px] text-zinc-300 hover:text-zinc-100 transition-colors"
-            >
-              {expanded ? (
-                <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
-              ) : (
-                <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
-              )}
-              <Sparkles className="w-3.5 h-3.5 text-agy-accent" />
-              <span className="font-medium text-zinc-200">Antigravity Native</span>
+      <MenuCollapse open={open}>
+        {!hasAny ? (
+          <div className="px-2.5 pb-1.5 text-[11px] text-zinc-500">
+            Chưa có hoạt động nào
+          </div>
+        ) : (
+          <div className="max-h-60 overflow-y-auto space-y-2 pb-1">
+            {wakeupActive && (
+              <div className="mx-1.5 flex items-center gap-2 rounded-lg bg-coastal-900/60 border border-agy-secondary/30 px-2.5 py-1.5 text-[11px] text-coastal-200">
+                <Loader2 className="w-3 h-3 animate-spin text-coastal-300 shrink-0" />
+                <span>Autonomous wakeup đang hoạt động</span>
+              </div>
+            )}
 
-              {runtime.autonomousWakeupActive && (
-                <span className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-coastal-900 border border-agy-secondary/35 text-[10.5px] text-coastal-300">
-                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                  Wakeup
-                </span>
-              )}
+            {tasks.length > 0 && (
+              <div className="space-y-0.5">
+                <div className="px-2.5 pt-0.5 text-[10px] uppercase tracking-wider text-zinc-500">
+                  Background Tasks &amp; Timers ({tasks.length})
+                </div>
+                {tasks.map((t) => {
+                  const tone = nativeStatusTone(t.status);
+                  return (
+                    <div
+                      key={t.id}
+                      title={t.command || t.title}
+                      className="flex items-start gap-2 rounded-lg px-2.5 py-1 text-zinc-400"
+                    >
+                      <span
+                        className={cn("w-1.5 h-1.5 rounded-full shrink-0 mt-[5px]", tone.dotCls)}
+                      />
+                      <span className="flex-1 min-w-0 flex flex-col gap-0.5">
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          {t.kind === "timer" ? (
+                            <Clock className="w-3 h-3 text-amber-300 shrink-0" />
+                          ) : (
+                            <Terminal className="w-3 h-3 text-zinc-400 shrink-0" />
+                          )}
+                          <span
+                            className={cn(
+                              "truncate text-[11.5px] font-mono leading-tight",
+                              t.status === "running"
+                                ? "agy-shimmer-text font-medium"
+                                : "text-zinc-200",
+                            )}
+                          >
+                            {t.title}
+                          </span>
+                        </span>
+                        <span className="text-[10px] font-mono leading-tight text-zinc-500">
+                          <span className={tone.textCls}>{t.status}</span>
+                          {t.kind !== "command" ? ` · ${t.kind}` : ""}
+                        </span>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
-              {runtime.tasks.length > 0 && (
-                <span
-                  className={cn(
-                    "inline-flex items-center gap-1 px-1.5 py-px rounded-full text-[10.5px] font-mono border",
-                    runningTasks.length > 0
-                      ? "bg-emerald-500/10 border-emerald-400/25 text-emerald-300"
-                      : "bg-white/[0.04] border-white/[0.08] text-zinc-400",
-                  )}
-                >
-                  <Terminal className="w-2.5 h-2.5" />
-                  {runningTasks.length > 0
-                    ? `${runningTasks.length} bg`
-                    : `${runtime.tasks.length} task`}
-                </span>
-              )}
+            {subagents.length > 0 && (
+              <div className="space-y-0.5">
+                <div className="px-2.5 pt-0.5 text-[10px] uppercase tracking-wider text-zinc-500">
+                  Subagents ({subagents.length})
+                </div>
+                {subagents.map((s) => {
+                  const tone = nativeStatusTone(s.status);
+                  return (
+                    <div
+                      key={s.id}
+                      title={s.summary || s.promptPreview || s.role}
+                      className="flex items-start gap-2 rounded-lg px-2.5 py-1 text-zinc-400"
+                    >
+                      <span
+                        className={cn("w-1.5 h-1.5 rounded-full shrink-0 mt-[5px]", tone.dotCls)}
+                      />
+                      <span className="flex-1 min-w-0 flex flex-col gap-0.5">
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <Bot className="w-3 h-3 text-coastal-300 shrink-0" />
+                          <span
+                            className={cn(
+                              "truncate text-[11.5px] leading-tight font-medium",
+                              s.status === "running" ? "agy-shimmer-text" : "text-zinc-200",
+                            )}
+                          >
+                            {s.role}
+                          </span>
+                        </span>
+                        <span className="text-[10px] font-mono leading-tight text-zinc-500 truncate">
+                          <span className={tone.textCls}>{s.status}</span>
+                          {s.model ? ` · ${s.model}` : ""}
+                        </span>
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
-              {runtime.subagents.length > 0 && (
-                <span
-                  className={cn(
-                    "inline-flex items-center gap-1 px-1.5 py-px rounded-full text-[10.5px] font-mono border",
-                    runningSubagents.length > 0
-                      ? "bg-coastal-900 border-agy-secondary/35 text-coastal-200"
-                      : "bg-white/[0.04] border-white/[0.08] text-zinc-400",
-                  )}
-                >
-                  <Bot className="w-2.5 h-2.5" />
-                  {runningSubagents.length > 0
-                    ? `${runningSubagents.length} subagent`
-                    : `${runtime.subagents.length} subagent`}
-                </span>
-              )}
-            </button>
-
-            {runtime.artifacts.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1">
-                {runtime.artifacts.slice(0, 4).map((art) => (
+            {artifacts.length > 0 && (
+              <div className="space-y-0.5">
+                <div className="px-2.5 pt-0.5 text-[10px] uppercase tracking-wider text-zinc-500">
+                  Artifacts ({artifacts.length})
+                </div>
+                {artifacts.map((art) => (
                   <button
                     key={art.id}
                     type="button"
-                    onClick={() => setPreviewArtifact(art)}
+                    onClick={() => onSelectArtifact(art)}
                     title={`Xem artifact: ${art.path}`}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-white/[0.05] hover:bg-white/[0.10] border border-white/[0.08] text-amber-200/90 transition-colors"
+                    className="w-full flex items-center gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-white/[0.05] transition-colors"
                   >
-                    {art.kind === "image" ? (
-                      <ImageIcon className="w-3 h-3 shrink-0" />
-                    ) : (
-                      <FileText className="w-3 h-3 shrink-0" />
-                    )}
-                    <span className="truncate max-w-[140px]">{art.name}</span>
+                    <span className="w-6 h-6 rounded-md bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shrink-0">
+                      {art.kind === "image" ? (
+                        <ImageIcon className="w-3.5 h-3.5 text-amber-300" />
+                      ) : art.kind === "html" ? (
+                        <FileCode2 className="w-3.5 h-3.5 text-coastal-300" />
+                      ) : (
+                        <FileText className="w-3.5 h-3.5 text-amber-300" />
+                      )}
+                    </span>
+                    <span className="flex-1 min-w-0 flex flex-col gap-0.5">
+                      <span className="truncate text-[11.5px] leading-tight text-amber-200/90">
+                        {art.name}
+                      </span>
+                      <span className="truncate text-[10px] font-mono leading-tight text-zinc-500">
+                        {art.kind}
+                      </span>
+                    </span>
                   </button>
                 ))}
               </div>
             )}
           </div>
-
-          {expanded && (
-            <div className="px-3 pb-2.5 pt-1.5 border-t border-white/[0.06] space-y-2 text-[11.5px]">
-              {runtime.tasks.length > 0 && (
-                <div className="space-y-1">
-                  <div className="text-[10.5px] uppercase tracking-wider text-zinc-500">
-                    Background Tasks & Timers
-                  </div>
-                  {runtime.tasks.map((t) => (
-                    <div
-                      key={t.id}
-                      className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-agy-code border border-white/[0.05]"
-                    >
-                      <div className="min-w-0 flex items-center gap-1.5">
-                        {t.kind === "timer" ? (
-                          <Clock className="w-3 h-3 text-amber-300 shrink-0" />
-                        ) : (
-                          <Terminal className="w-3 h-3 text-zinc-400 shrink-0" />
-                        )}
-                        <span className="truncate font-mono text-zinc-200">{t.title}</span>
-                      </div>
-                      <span
-                        className={cn(
-                          "text-[10px] font-mono shrink-0",
-                          t.status === "running"
-                            ? "text-emerald-300"
-                            : t.status === "failed"
-                              ? "text-rose-300"
-                              : "text-zinc-500",
-                        )}
-                      >
-                        {t.status}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {runtime.subagents.length > 0 && (
-                <div className="space-y-1">
-                  <div className="text-[10.5px] uppercase tracking-wider text-zinc-500">
-                    Subagents
-                  </div>
-                  {runtime.subagents.map((s) => (
-                    <div
-                      key={s.id}
-                      className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-agy-code border border-white/[0.05]"
-                    >
-                      <div className="min-w-0 flex items-center gap-1.5">
-                        <Bot className="w-3 h-3 text-coastal-300 shrink-0" />
-                        <span className="font-medium text-zinc-200 truncate">{s.role}</span>
-                        {s.model && (
-                          <span className="text-[10px] font-mono text-zinc-500 shrink-0">
-                            {s.model}
-                          </span>
-                        )}
-                      </div>
-                      <span
-                        className={cn(
-                          "text-[10px] font-mono shrink-0",
-                          s.status === "running"
-                            ? "text-emerald-300"
-                            : s.status === "failed"
-                              ? "text-rose-300"
-                              : "text-zinc-500",
-                        )}
-                      >
-                        {s.status}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {runtime.artifacts.length > 0 && (
-                <div className="space-y-1">
-                  <div className="text-[10.5px] uppercase tracking-wider text-zinc-500">
-                    Artifacts ({runtime.artifacts.length})
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {runtime.artifacts.map((art) => (
-                      <Button
-                        key={art.id}
-                        size="auto"
-                        variant="subtle"
-                        onClick={() => setPreviewArtifact(art)}
-                        className="px-2.5 py-1 text-[11px] gap-1.5"
-                      >
-                        {art.kind === "image" ? (
-                          <ImageIcon className="w-3 h-3 text-amber-300" />
-                        ) : (
-                          <FileText className="w-3 h-3 text-amber-300" />
-                        )}
-                        <span>{art.name}</span>
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {nodeId && (
-        <AgyArtifactModal
-          nodeId={nodeId}
-          artifact={previewArtifact}
-          onClose={() => setPreviewArtifact(null)}
-        />
-      )}
+        )}
+      </MenuCollapse>
     </div>
   );
 }
