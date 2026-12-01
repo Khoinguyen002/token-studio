@@ -790,9 +790,11 @@ export function LogInspectorModal({
                   const selected = r.id === selectedLlmId;
                   const inTok = r.usage.inputTokens ?? 0;
                   const cachedTok = r.usage.cachedTokens ?? 0;
-                  const hitPct = inTok > 0 ? Math.round((cachedTok / inTok) * 100) : null;
+                  const effectiveIn = cachedTok > inTok ? inTok + cachedTok : inTok;
+                  const hitPct =
+                    effectiveIn > 0 ? Math.min(100, Math.round((cachedTok / effectiveIn) * 100)) : null;
                   const isColdMiss =
-                    r.status === "completed" && inTok >= 20_000 && hitPct !== null && hitPct < 30;
+                    r.status === "completed" && effectiveIn >= 20_000 && hitPct !== null && hitPct < 30;
                   return (
                     <div
                       key={r.id}

@@ -4,26 +4,33 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
-import type {
-  AdapterId,
-  LlmProvider,
-  LlmRequestDetail,
-  LlmRequestSource,
-  LlmRequestStatus,
-  LlmRequestSummary,
-  LlmRequestUsage,
-  LlmStreamMetrics,
-  LogLevel,
-  LogsStatsResponse,
-  LogSubsystem,
-  SessionContextStats,
-  SessionDetail,
-  SystemLogEntry,
-  ToolExecutionRecord,
-  TurnTraceResponse,
+import {
+  resolveEffectiveInputTokens,
+  type AdapterId,
+  type LlmProvider,
+  type LlmRequestDetail,
+  type LlmRequestSource,
+  type LlmRequestStatus,
+  type LlmRequestSummary,
+  type LlmRequestUsage,
+  type LlmStreamMetrics,
+  type LogLevel,
+  type LogsStatsResponse,
+  type LogSubsystem,
+  type SessionContextStats,
+  type SessionDetail,
+  type SystemLogEntry,
+  type ToolExecutionRecord,
+  type TurnTraceResponse,
 } from "@studio/protocol";
 import { withTransaction } from "../db/database.js";
 import { redactString, redactValue, type RedactContext } from "./redact.js";
+
+const EFFECTIVE_INPUT_SQL = `CASE
+  WHEN COALESCE(cached_tokens, 0) > COALESCE(input_tokens, 0)
+    THEN COALESCE(input_tokens, 0) + COALESCE(cached_tokens, 0) + COALESCE(cache_write_tokens, 0)
+  ELSE COALESCE(input_tokens, 0)
+END`;
 
 const gzipAsync = promisify(zlib.gzip);
 const gunzipAsync = promisify(zlib.gunzip);
@@ -165,6 +172,8 @@ export class LogStore {
               output_tokens INTEGER,
               cached_tokens INTEGER,
               cache_write_tokens INTEGER,
+              context_used_tokens INTEGER,
+              context_window_tokens INTEGER,
               tool_call_count INTEGER NOT NULL DEFAULT 0,
               stop_reason TEXT,
               night_discount_active INTEGER NOT NULL DEFAULT 0,
@@ -218,6 +227,12 @@ export class LogStore {
     const llmColNames = new Set(llmCols.map((c) => String(c.name ?? "")));
     if (!llmColNames.has("stream_metrics_json")) {
       db.exec("ALTER TABLE llm_requests ADD COLUMN stream_metrics_json TEXT;");
+    }
+    if (!llmColNames.has("context_used_tokens")) {
+      db.exec("ALTER TABLE llm_requests ADD COLUMN context_used_tokens INTEGER;");
+    }
+    if (!llmColNames.has("context_window_tokens")) {
+      db.exec("ALTER TABLE llm_requests ADD COLUMN context_window_tokens INTEGER;");
     }
 
     tightenPermissions(this.dbPath);
@@ -607,6 +622,8 @@ export class LogStore {
              output_tokens = COALESCE(?, output_tokens),
              cached_tokens = COALESCE(?, cached_tokens),
              cache_write_tokens = COALESCE(?, cache_write_tokens),
+             context_used_tokens = COALESCE(?, context_used_tokens),
+             context_window_tokens = COALESCE(?, context_window_tokens),
              stream_metrics_json = COALESCE(?, stream_metrics_json),
              tool_call_count = ?,
              stop_reason = COALESCE(?, stop_reason),
@@ -627,6 +644,8 @@ export class LogStore {
         patch.usage?.outputTokens ?? null,
         patch.usage?.cachedTokens ?? null,
         patch.usage?.cacheWriteTokens ?? null,
+        patch.usage?.contextUsedTokens ?? null,
+        patch.usage?.contextWindowTokens ?? null,
         patch.streamMetrics ? JSON.stringify(patch.streamMetrics) : null,
         patch.toolCallCount ?? 0,
         patch.stopReason ?? null,
@@ -658,12 +677,25 @@ export class LogStore {
       finishedAt: r.finished_at != null ? Number(r.finished_at) : undefined,
       ttftMs: r.ttft_ms != null ? Number(r.ttft_ms) : undefined,
       durationMs: r.duration_ms != null ? Number(r.duration_ms) : undefined,
-      usage: {
-        inputTokens: r.input_tokens != null ? Number(r.input_tokens) : undefined,
-        outputTokens: r.output_tokens != null ? Number(r.output_tokens) : undefined,
-        cachedTokens: r.cached_tokens != null ? Number(r.cached_tokens) : undefined,
-        cacheWriteTokens: r.cache_write_tokens != null ? Number(r.cache_write_tokens) : undefined,
-      },
+      usage: (() => {
+        const rawInput = r.input_tokens != null ? Number(r.input_tokens) : undefined;
+        const cachedTokens = r.cached_tokens != null ? Number(r.cached_tokens) : undefined;
+        const cacheWriteTokens =
+          r.cache_write_tokens != null ? Number(r.cache_write_tokens) : undefined;
+        return {
+          inputTokens:
+            rawInput !== undefined
+              ? resolveEffectiveInputTokens(rawInput, cachedTokens, cacheWriteTokens)
+              : undefined,
+          outputTokens: r.output_tokens != null ? Number(r.output_tokens) : undefined,
+          cachedTokens,
+          cacheWriteTokens,
+          contextUsedTokens:
+            r.context_used_tokens != null ? Number(r.context_used_tokens) : undefined,
+          contextWindowTokens:
+            r.context_window_tokens != null ? Number(r.context_window_tokens) : undefined,
+        };
+      })(),
       streamMetrics: safeJsonParse<LlmStreamMetrics | undefined>(
         r.stream_metrics_json ? String(r.stream_metrics_json) : null,
         undefined,
@@ -1279,6 +1311,8 @@ export class LogStore {
         cacheHitRate: null,
         lastInputTokens: 0,
         lastCachedTokens: 0,
+        lastContextUsedTokens: null,
+        contextWindowTokens: null,
         lastRequestAt: null,
         coldMissCount: 0,
       };
@@ -1288,13 +1322,13 @@ export class LogStore {
       .prepare(
         `SELECT
            COUNT(*) AS request_count,
-           COALESCE(SUM(input_tokens), 0) AS total_input,
+           COALESCE(SUM(${EFFECTIVE_INPUT_SQL}), 0) AS total_input,
            COALESCE(SUM(cached_tokens), 0) AS total_cached,
            COALESCE(SUM(output_tokens), 0) AS total_output,
            COALESCE(SUM(
              CASE
-               WHEN COALESCE(input_tokens, 0) >= 20000
-                 AND (COALESCE(cached_tokens, 0) * 1.0 / input_tokens) < 0.3
+               WHEN (${EFFECTIVE_INPUT_SQL}) >= 20000
+                 AND (COALESCE(cached_tokens, 0) * 1.0 / (${EFFECTIVE_INPUT_SQL})) < 0.3
                THEN 1
                ELSE 0
              END
@@ -1314,16 +1348,24 @@ export class LogStore {
 
     const latest = this.db
       .prepare(
-        `SELECT input_tokens, cached_tokens, started_at
+        `SELECT input_tokens, cached_tokens, cache_write_tokens,
+                context_used_tokens, context_window_tokens,
+                source, tool_call_count, started_at
          FROM llm_requests
-         WHERE session_id = ? AND status = 'completed' AND input_tokens IS NOT NULL
+         WHERE session_id = ? AND status = 'completed'
+           AND (input_tokens IS NOT NULL OR context_used_tokens IS NOT NULL)
          ORDER BY started_at DESC
          LIMIT 1`,
       )
       .get(sessionId) as
       | {
-          input_tokens?: number;
+          input_tokens?: number | null;
           cached_tokens?: number | null;
+          cache_write_tokens?: number | null;
+          context_used_tokens?: number | null;
+          context_window_tokens?: number | null;
+          source?: string | null;
+          tool_call_count?: number | null;
           started_at?: number;
         }
       | undefined;
@@ -1333,6 +1375,24 @@ export class LogStore {
     const cacheHitRate =
       totalInputTokens > 0 ? Math.round((totalCachedTokens / totalInputTokens) * 1000) / 10 : null;
 
+    let lastContextUsedTokens: number | null = null;
+    if (latest?.context_used_tokens != null) {
+      lastContextUsedTokens = Number(latest.context_used_tokens);
+    } else if (latest) {
+      const isMultiStepCumulativeOnly =
+        latest.source === "adapter_events" && Number(latest.tool_call_count ?? 0) > 0;
+      if (!isMultiStepCumulativeOnly) {
+        lastContextUsedTokens = resolveEffectiveInputTokens(
+          latest.input_tokens != null ? Number(latest.input_tokens) : undefined,
+          latest.cached_tokens != null ? Number(latest.cached_tokens) : undefined,
+          latest.cache_write_tokens != null ? Number(latest.cache_write_tokens) : undefined,
+        );
+      }
+    }
+
+    const contextWindowTokens =
+      latest?.context_window_tokens != null ? Number(latest.context_window_tokens) : null;
+
     return {
       sessionId,
       requestCount: Number(agg?.request_count ?? 0),
@@ -1340,8 +1400,10 @@ export class LogStore {
       totalCachedTokens,
       totalOutputTokens: Number(agg?.total_output ?? 0),
       cacheHitRate,
-      lastInputTokens: Number(latest?.input_tokens ?? 0),
+      lastInputTokens: lastContextUsedTokens ?? 0,
       lastCachedTokens: Number(latest?.cached_tokens ?? 0),
+      lastContextUsedTokens,
+      contextWindowTokens,
       lastRequestAt: latest?.started_at != null ? Number(latest.started_at) : null,
       coldMissCount: Number(agg?.cold_miss_count ?? 0),
     };
@@ -1383,17 +1445,17 @@ export class LogStore {
     const cacheAgg = this.db
       .prepare(
         `SELECT
-           COALESCE(SUM(input_tokens), 0) AS total_input,
+           COALESCE(SUM(${EFFECTIVE_INPUT_SQL}), 0) AS total_input,
            COALESCE(SUM(cached_tokens), 0) AS total_cached,
            COALESCE(SUM(
              CASE
-               WHEN COALESCE(input_tokens, 0) >= 20000
-                 AND (COALESCE(cached_tokens, 0) * 1.0 / input_tokens) < 0.3
+               WHEN (${EFFECTIVE_INPUT_SQL}) >= 20000
+                 AND (COALESCE(cached_tokens, 0) * 1.0 / (${EFFECTIVE_INPUT_SQL})) < 0.3
                THEN 1
                ELSE 0
              END
            ), 0) AS cold_miss_count,
-           COALESCE(SUM(CASE WHEN started_at >= ? THEN input_tokens ELSE 0 END), 0) AS today_input,
+           COALESCE(SUM(CASE WHEN started_at >= ? THEN (${EFFECTIVE_INPUT_SQL}) ELSE 0 END), 0) AS today_input,
            COALESCE(SUM(CASE WHEN started_at >= ? THEN cached_tokens ELSE 0 END), 0) AS today_cached
          FROM llm_requests
          WHERE status = 'completed'`,

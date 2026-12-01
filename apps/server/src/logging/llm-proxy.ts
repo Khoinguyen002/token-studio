@@ -127,6 +127,26 @@ export function finalizeToolCalls(acc: SseAccumulator): LlmCapturedToolCall[] {
   return out;
 }
 
+function applyAnthropicUsage(
+  u: Record<string, unknown>,
+  target: SseAccumulator["usage"],
+): void {
+  const uncachedIn = typeof u.input_tokens === "number" ? u.input_tokens : undefined;
+  const cacheRead =
+    typeof u.cache_read_input_tokens === "number" ? u.cache_read_input_tokens : undefined;
+  const cacheWrite =
+    typeof u.cache_creation_input_tokens === "number"
+      ? u.cache_creation_input_tokens
+      : undefined;
+  if (uncachedIn !== undefined || cacheRead !== undefined || cacheWrite !== undefined) {
+    // Anthropic keeps input_tokens disjoint from cache_read/cache_creation; normalize to total input.
+    target.inputTokens = (uncachedIn ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+  }
+  if (typeof u.output_tokens === "number") target.outputTokens = u.output_tokens;
+  if (cacheRead !== undefined) target.cachedTokens = cacheRead;
+  if (cacheWrite !== undefined) target.cacheWriteTokens = cacheWrite;
+}
+
 export function parseSseDataEvent(
   provider: LlmProvider,
   payload: Record<string, unknown>,
@@ -141,16 +161,7 @@ export function parseSseDataEvent(
       const msg = payload.message as Record<string, unknown>;
       if (typeof msg.model === "string") acc.actualModel = msg.model;
       const u = msg.usage as Record<string, unknown> | undefined;
-      if (u) {
-        if (typeof u.input_tokens === "number") acc.usage.inputTokens = u.input_tokens;
-        if (typeof u.output_tokens === "number") acc.usage.outputTokens = u.output_tokens;
-        if (typeof u.cache_read_input_tokens === "number") {
-          acc.usage.cachedTokens = u.cache_read_input_tokens;
-        }
-        if (typeof u.cache_creation_input_tokens === "number") {
-          acc.usage.cacheWriteTokens = u.cache_creation_input_tokens;
-        }
-      }
+      if (u) applyAnthropicUsage(u, acc.usage);
       return;
     }
 
@@ -392,16 +403,7 @@ function parseNonStreamingJsonResponse(
   if (provider === "anthropic") {
     if (typeof body.stop_reason === "string") acc.stopReason = body.stop_reason;
     const u = body.usage as Record<string, unknown> | undefined;
-    if (u) {
-      if (typeof u.input_tokens === "number") acc.usage.inputTokens = u.input_tokens;
-      if (typeof u.output_tokens === "number") acc.usage.outputTokens = u.output_tokens;
-      if (typeof u.cache_read_input_tokens === "number") {
-        acc.usage.cachedTokens = u.cache_read_input_tokens;
-      }
-      if (typeof u.cache_creation_input_tokens === "number") {
-        acc.usage.cacheWriteTokens = u.cache_creation_input_tokens;
-      }
-    }
+    if (u) applyAnthropicUsage(u, acc.usage);
     if (Array.isArray(body.content)) {
       let idx = 0;
       for (const b of body.content as Array<Record<string, unknown>>) {

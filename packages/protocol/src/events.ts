@@ -28,9 +28,46 @@ export const UsageMetricsSchema = z.object({
   inputTokens: z.number().nonnegative().optional(),
   outputTokens: z.number().nonnegative().optional(),
   cachedTokens: z.number().nonnegative().optional(),
+  cacheWriteTokens: z.number().nonnegative().optional(),
+  contextUsedTokens: z.number().nonnegative().optional(),
+  contextWindowTokens: z.number().nonnegative().optional(),
   totalCostNote: z.string().optional(),
 });
 export type UsageMetrics = z.infer<typeof UsageMetricsSchema>;
+
+/** Merge incremental usage updates without discarding previously reported fields. */
+export function mergeUsageMetrics(
+  prev: UsageMetrics | undefined,
+  next: UsageMetrics,
+): UsageMetrics {
+  if (!prev) return { ...next };
+  const merged: UsageMetrics = { ...prev };
+  if (next.inputTokens !== undefined) merged.inputTokens = next.inputTokens;
+  if (next.outputTokens !== undefined) merged.outputTokens = next.outputTokens;
+  if (next.cachedTokens !== undefined) merged.cachedTokens = next.cachedTokens;
+  if (next.cacheWriteTokens !== undefined) merged.cacheWriteTokens = next.cacheWriteTokens;
+  if (next.contextUsedTokens !== undefined) merged.contextUsedTokens = next.contextUsedTokens;
+  if (next.contextWindowTokens !== undefined) merged.contextWindowTokens = next.contextWindowTokens;
+  if (next.totalCostNote !== undefined) merged.totalCostNote = next.totalCostNote;
+  return merged;
+}
+
+/**
+ * Normalize legacy rows where `inputTokens` was recorded as uncached-only
+ * (making `cachedTokens > inputTokens`), so total input includes cached tokens.
+ */
+export function resolveEffectiveInputTokens(
+  inputTokens: number | undefined,
+  cachedTokens?: number,
+  cacheWriteTokens?: number,
+): number {
+  const input = Math.max(0, inputTokens ?? 0);
+  const cached = Math.max(0, cachedTokens ?? 0);
+  if (cached > input) {
+    return input + cached + Math.max(0, cacheWriteTokens ?? 0);
+  }
+  return input;
+}
 
 export const AttachedContextSchema = z.object({
   path: z.string(),

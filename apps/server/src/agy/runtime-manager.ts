@@ -105,6 +105,8 @@ interface AgySessionSlot {
   autonomousWakeupActive: boolean;
   autonomousOpenTools: Set<string>;
   autonomousSettleTimer: NodeJS.Timeout | null;
+  lastContextUsedTokens?: number;
+  lastContextWindowTokens?: number;
   lastActivityAt: number;
 }
 
@@ -1161,7 +1163,7 @@ export class AgyAcpRuntimeManager {
         prompt: promptBlocks,
       });
 
-      const usage = this.extractUsageMetrics(res);
+      const usage = this.extractUsageMetrics(res, slot);
       if (usage) {
         params.emit({
           type: "usage",
@@ -1597,7 +1599,7 @@ export class AgyAcpRuntimeManager {
     }
 
     if (updateType === "usage_update" || updateType === "usage") {
-      const usage = this.extractUsageMetrics(update);
+      const usage = this.extractUsageMetrics(update, slot);
       if (usage) {
         emit({
           type: "usage",
@@ -1826,36 +1828,90 @@ export class AgyAcpRuntimeManager {
     if (changed) this.emitRuntimeState(slot);
   }
 
-  private extractUsageMetrics(payload: Record<string, unknown>): UsageMetrics | null {
-    const raw = (payload.usage ?? payload._meta) as Record<string, unknown> | undefined;
-    if (!raw || typeof raw !== "object") return null;
-    const inputTokens =
-      typeof raw.inputTokens === "number"
-        ? raw.inputTokens
-        : typeof raw.input_tokens === "number"
-          ? raw.input_tokens
-          : undefined;
-    const outputTokens =
-      typeof raw.outputTokens === "number"
-        ? raw.outputTokens
-        : typeof raw.output_tokens === "number"
-          ? raw.output_tokens
-          : undefined;
-    const cachedTokens =
-      typeof raw.cachedReadTokens === "number"
-        ? raw.cachedReadTokens
-        : typeof raw.cachedTokens === "number"
-          ? raw.cachedTokens
-          : typeof raw.cached_tokens === "number"
-            ? raw.cached_tokens
-            : undefined;
-    if (inputTokens === undefined && outputTokens === undefined && cachedTokens === undefined) {
+  private extractUsageMetrics(
+    payload: Record<string, unknown>,
+    slot?: AgySessionSlot,
+  ): UsageMetrics | null {
+    const rawCandidate = payload.usage ?? payload._meta;
+    const raw =
+      rawCandidate && typeof rawCandidate === "object" && !Array.isArray(rawCandidate)
+        ? (rawCandidate as Record<string, unknown>)
+        : undefined;
+
+    const readNum = (obj: Record<string, unknown> | undefined, keys: string[]): number | undefined => {
+      if (!obj) return undefined;
+      for (const k of keys) {
+        const val = obj[k];
+        if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+          return val;
+        }
+      }
+      return undefined;
+    };
+
+    const used = readNum(payload, ["used"]) ?? readNum(raw, ["used"]);
+    const size = readNum(payload, ["size", "contextWindow", "contextWindowSize"]) ??
+      readNum(raw, ["size", "contextWindow", "contextWindowSize"]);
+
+    if (slot) {
+      if (used !== undefined) {
+        slot.lastContextUsedTokens = used;
+      }
+      if (size !== undefined && size > 0) {
+        slot.lastContextWindowTokens = size;
+      }
+    }
+
+    const uncachedInput = readNum(raw, ["inputTokens", "input_tokens"]);
+    const outputTokens = readNum(raw, ["outputTokens", "output_tokens"]);
+    const cachedTokens = readNum(raw, ["cachedReadTokens", "cachedTokens", "cached_tokens"]);
+    const cacheWriteTokens = readNum(raw, [
+      "cachedWriteTokens",
+      "cacheWriteTokens",
+      "cache_creation_input_tokens",
+    ]);
+    const totalTokens = readNum(raw, ["totalTokens", "total_tokens"]);
+
+    let inputTokens: number | undefined;
+    if (uncachedInput !== undefined || cachedTokens !== undefined || cacheWriteTokens !== undefined) {
+      const baseIn = uncachedInput ?? 0;
+      const cacheRead = cachedTokens ?? 0;
+      const cacheWrite = cacheWriteTokens ?? 0;
+      // ACP `PromptResponse.usage` keeps `inputTokens` disjoint from `cachedReadTokens` /
+      // `cachedWriteTokens` (totalTokens = input + output + cachedRead + cachedWrite).
+      // Normalize `inputTokens` to total input so cache hit rates stay within 0..100%.
+      const inclusiveTotal = baseIn + (outputTokens ?? 0);
+      const disjointTotal = baseIn + cacheRead + cacheWrite + (outputTokens ?? 0);
+      const alreadyInclusive =
+        totalTokens !== undefined &&
+        cacheRead > 0 &&
+        Math.abs(totalTokens - inclusiveTotal) <= 5 &&
+        Math.abs(totalTokens - disjointTotal) > 5;
+      inputTokens = alreadyInclusive ? baseIn : baseIn + cacheRead + cacheWrite;
+    }
+
+    const contextUsedTokens = used ?? slot?.lastContextUsedTokens;
+    const contextWindowTokens =
+      (size !== undefined && size > 0 ? size : undefined) ?? slot?.lastContextWindowTokens;
+
+    if (
+      inputTokens === undefined &&
+      outputTokens === undefined &&
+      cachedTokens === undefined &&
+      cacheWriteTokens === undefined &&
+      contextUsedTokens === undefined &&
+      contextWindowTokens === undefined
+    ) {
       return null;
     }
+
     return {
-      inputTokens,
-      outputTokens,
-      cachedTokens,
+      ...(inputTokens !== undefined ? { inputTokens } : {}),
+      ...(outputTokens !== undefined ? { outputTokens } : {}),
+      ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+      ...(cacheWriteTokens !== undefined && cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+      ...(contextUsedTokens !== undefined ? { contextUsedTokens } : {}),
+      ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
       totalCostNote: "Antigravity ACP (native)",
     };
   }

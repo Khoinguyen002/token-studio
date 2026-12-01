@@ -127,3 +127,98 @@ test("LogStore.recordToolCall links tool_executions.llm_request_id to latest tur
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("parseSseDataEvent normalizes Anthropic usage and LogStore computes bounded cache hit & context window stats", () => {
+  const anthropicAcc = createAccumulator();
+  parseSseDataEvent("anthropic", {
+    type: "message_start",
+    message: {
+      model: "claude-sonnet-4",
+      usage: {
+        input_tokens: 1000,
+        cache_read_input_tokens: 8500,
+        cache_creation_input_tokens: 500,
+        output_tokens: 20,
+      },
+    },
+  }, anthropicAcc);
+  assert.equal(anthropicAcc.usage.inputTokens, 10_000);
+  assert.equal(anthropicAcc.usage.cachedTokens, 8500);
+  assert.equal(anthropicAcc.usage.cacheWriteTokens, 500);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ts-logstats-test-"));
+  const store = new LogStore({ logsDir: tmp, redactContext: { getExactSecrets: () => [] } });
+  try {
+    const now = Date.now();
+    // Legacy agy-acp multi-step turn with disjoint input_tokens (< cached_tokens) and no contextUsedTokens
+    store.createLlmRequest({
+      id: "agy-legacy",
+      traceId: "tr-legacy",
+      sessionId: "sess-legacy",
+      turnId: "turn-legacy",
+      stepIndex: 1,
+      adapterId: "agy-acp",
+      source: "adapter_events",
+      provider: "unknown",
+      endpoint: "adapter://agy-acp",
+      startedAt: now - 5000,
+    });
+    store.finishLlmRequest("agy-legacy", {
+      status: "completed",
+      finishedAt: now - 4000,
+      durationMs: 1000,
+      toolCallCount: 123,
+      usage: {
+        inputTokens: 1_535_588,
+        outputTokens: 159_639,
+        cachedTokens: 16_503_705,
+      },
+    });
+
+    const legacyStats = store.getSessionContextStats("sess-legacy");
+    assert.equal(legacyStats.lastContextUsedTokens, null);
+    assert.equal(legacyStats.contextWindowTokens, null);
+    assert.equal(legacyStats.cacheHitRate, 91.5);
+    assert.equal(legacyStats.coldMissCount, 0);
+
+    // New agy-acp turn with normalized inputTokens + contextUsedTokens/contextWindowTokens from usage_update
+    store.createLlmRequest({
+      id: "agy-new",
+      traceId: "tr-new",
+      sessionId: "sess-new",
+      turnId: "turn-new",
+      stepIndex: 1,
+      adapterId: "agy-acp",
+      source: "adapter_events",
+      provider: "unknown",
+      endpoint: "adapter://agy-acp",
+      startedAt: now - 2000,
+    });
+    store.finishLlmRequest("agy-new", {
+      status: "completed",
+      finishedAt: now - 1000,
+      durationMs: 1000,
+      toolCallCount: 40,
+      usage: {
+        inputTokens: 18_039_293,
+        outputTokens: 159_639,
+        cachedTokens: 16_503_705,
+        contextUsedTokens: 145_000,
+        contextWindowTokens: 1_048_576,
+      },
+    });
+
+    const newStats = store.getSessionContextStats("sess-new");
+    assert.equal(newStats.lastContextUsedTokens, 145_000);
+    assert.equal(newStats.contextWindowTokens, 1_048_576);
+    assert.equal(newStats.cacheHitRate, 91.5);
+
+    const globalStats = store.getStats();
+    assert.equal(globalStats.cacheHitRate, 91.5);
+    assert.equal(globalStats.todayCacheHitRate, 91.5);
+    assert.equal(globalStats.coldMissCount, 0);
+  } finally {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

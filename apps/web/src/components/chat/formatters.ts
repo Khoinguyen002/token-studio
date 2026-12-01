@@ -3,7 +3,7 @@ import type { StoredToolTrace, StoredTurn } from "@studio/protocol";
 export function formatCompactTokens(tokens: number): string {
   if (tokens >= 1_000_000) {
     const m = tokens / 1_000_000;
-    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+    return `${m.toFixed(1).replace(/\.0$/, "")}M`;
   }
   if (tokens >= 1_000) {
     const k = tokens / 1_000;

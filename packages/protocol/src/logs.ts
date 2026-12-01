@@ -41,6 +41,8 @@ export interface LlmRequestUsage {
   outputTokens?: number;
   cachedTokens?: number;
   cacheWriteTokens?: number;
+  contextUsedTokens?: number;
+  contextWindowTokens?: number;
 }
 
 export interface LlmStreamMetrics {
@@ -147,6 +149,10 @@ export interface SessionContextStats {
   cacheHitRate: number | null;
   lastInputTokens: number;
   lastCachedTokens: number;
+  /** Latest known context window occupancy (null when only cumulative turn totals exist). */
+  lastContextUsedTokens?: number | null;
+  /** Context window limit reported directly by the runtime/agent (e.g. ACP usage_update.size). */
+  contextWindowTokens?: number | null;
   lastRequestAt: number | null;
   coldMissCount: number;
 }

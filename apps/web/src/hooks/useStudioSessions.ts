@@ -1,6 +1,7 @@
 import {
   appendTurnBlockDelta,
   appendTurnToolBlock,
+  mergeUsageMetrics,
   type ActiveSessionRuntimeSummary,
   type AdapterId,
   type AgySessionRuntimeState,
@@ -184,7 +185,11 @@ function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTurn {
         liveEventSeq: nextSeq,
       };
     case "usage":
-      return { ...turn, usage: event.usage, liveEventSeq: nextSeq };
+      return {
+        ...turn,
+        usage: mergeUsageMetrics(turn.usage, event.usage),
+        liveEventSeq: nextSeq,
+      };
     case "error":
       return { ...turn, error: event.message, liveEventSeq: nextSeq };
     case "turn_done": {

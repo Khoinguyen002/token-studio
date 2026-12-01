@@ -545,7 +545,13 @@ test("AgyAcpRuntimeManager.runTurn: Strict Thin Client boundaries, interactive p
 
         srv.sendResponse(msg.id, {
           stopReason: "end_turn",
-          usage: { inputTokens: 900, outputTokens: 300, cachedReadTokens: 200 },
+          usage: {
+            inputTokens: 900,
+            outputTokens: 300,
+            cachedReadTokens: 1200,
+            cachedWriteTokens: 50,
+            totalTokens: 2450,
+          },
         });
         return;
       }
@@ -651,10 +657,17 @@ test("AgyAcpRuntimeManager.runTurn: Strict Thin Client boundaries, interactive p
 
     // 3. Result, usage, title, and warm state (bg tasks, subagents, artifacts)
     assert.equal(result1.externalSessionId, "acp-sess-42");
-    const usageEvent = turn1Events.find((e) => e.type === "usage");
-    assert.ok(usageEvent);
-    assert.equal(usageEvent.usage.inputTokens, 900);
-    assert.equal(usageEvent.usage.outputTokens, 300);
+    const usageEvents = turn1Events.filter((e) => e.type === "usage");
+    assert.equal(usageEvents.length, 2);
+    assert.equal(usageEvents[0].usage.contextUsedTokens, 1200);
+    assert.equal(usageEvents[0].usage.contextWindowTokens, 1_000_000);
+    const finalUsageEvent = usageEvents[1];
+    assert.equal(finalUsageEvent.usage.inputTokens, 2150);
+    assert.equal(finalUsageEvent.usage.cachedTokens, 1200);
+    assert.equal(finalUsageEvent.usage.cacheWriteTokens, 50);
+    assert.equal(finalUsageEvent.usage.outputTokens, 300);
+    assert.equal(finalUsageEvent.usage.contextUsedTokens, 1200);
+    assert.equal(finalUsageEvent.usage.contextWindowTokens, 1_000_000);
     assert.equal(titles[0]?.title, "Antigravity Native Title");
 
     const rt = mgr.getRuntimeState("studio-s1");

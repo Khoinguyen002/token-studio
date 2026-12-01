@@ -206,8 +206,12 @@ function formatModelLabel(modelId: string): string {
 export function getModelContextWindow(modelId: string): number {
   const known = KNOWN_MODEL_MAP.get(modelId);
   if (known?.contextWindow) return known.contextWindow;
-  if (/^(qwen4|qwen3\.8|deepseek-v4\.1|glm-5\.3)/i.test(modelId.trim())) {
+  const trimmed = modelId.trim();
+  if (/^(qwen4|qwen3\.8|deepseek-v4\.1|glm-5\.3)/i.test(trimmed)) {
     return 1_000_000;
+  }
+  if (/^gemini-/i.test(trimmed)) {
+    return 1_048_576;
   }
   return 262_144;
 }

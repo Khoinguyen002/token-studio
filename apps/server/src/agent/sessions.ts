@@ -6,6 +6,7 @@ import {
   appendTurnBlockDelta,
   appendTurnToolBlock,
   isNightDiscountActive,
+  mergeUsageMetrics,
   TOKEN_PLAN_ENDPOINTS,
   TOKEN_PLAN_MODELS,
   type ActiveSessionRuntimeSummary,
@@ -590,7 +591,7 @@ export class AgentSessionManager {
         break;
       }
       case "usage":
-        rt.usage = stamped.usage;
+        rt.usage = mergeUsageMetrics(rt.usage, stamped.usage);
         this.scheduleFlush(rt, true);
         break;
       case "error":
@@ -1492,7 +1493,7 @@ export class AgentSessionManager {
           break;
         }
         case "usage":
-          rt.usage = stamped.usage;
+          rt.usage = mergeUsageMetrics(rt.usage, stamped.usage);
           this.scheduleFlush(rt, true);
           break;
         case "error":

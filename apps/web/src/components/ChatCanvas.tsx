@@ -1,5 +1,6 @@
 import {
   getModelContextWindow,
+  resolveEffectiveInputTokens,
   type ActiveSessionRuntimeSummary,
   type AdapterId,
   type AdapterStatus,
@@ -859,36 +860,79 @@ export function ChatCanvas({
     ? projects.find((p) => p.id === session.projectId)
     : undefined;
 
+  const isAgySession = session.adapterId === "agy-acp";
+
+  const latestTurnContextWindow = (() => {
+    for (let i = session.turns.length - 1; i >= 0; i -= 1) {
+      const cw = session.turns[i]?.usage?.contextWindowTokens;
+      if (cw && cw > 0) return cw;
+    }
+    return undefined;
+  })();
+
   const modelContextWindow =
+    latestTurnContextWindow ??
+    (contextStats?.contextWindowTokens && contextStats.contextWindowTokens > 0
+      ? contextStats.contextWindowTokens
+      : undefined) ??
     models.find((m) => m.id === session.model)?.contextWindow ??
     getModelContextWindow(session.model);
+
+  const latestTurnContextUsed = (() => {
+    for (let i = session.turns.length - 1; i >= 0; i -= 1) {
+      const t = session.turns[i];
+      const used = t?.usage?.contextUsedTokens;
+      if (!t || used === undefined) continue;
+      const isTurnLive = t.status === "running" || t.status === "queued";
+      if (isTurnLive && used === 0 && i > 0) continue;
+      return used;
+    }
+    return undefined;
+  })();
+
   const latestTurnInputTokens = (() => {
     for (let i = session.turns.length - 1; i >= 0; i -= 1) {
-      const inp = session.turns[i]?.usage?.inputTokens;
-      if (inp && inp > 0) return inp;
+      const t = session.turns[i];
+      const u = t?.usage;
+      if (!u) continue;
+      // Legacy agy-acp multi-step turns only stored cumulative prompt totals without `contextUsedTokens`.
+      if ((isAgySession || t.adapterId === "agy-acp") && t.tools.length > 0) {
+        return null;
+      }
+      const eff = resolveEffectiveInputTokens(u.inputTokens, u.cachedTokens, u.cacheWriteTokens);
+      if (eff > 0) return eff;
     }
     return 0;
   })();
+
   const compactedIsLatest = Boolean(
     session.hasCompactedSummary &&
       session.compactedAt &&
       (!contextStats?.lastRequestAt || session.compactedAt >= contextStats.lastRequestAt),
   );
-  const currentContextTokens = compactedIsLatest
+  const currentContextTokens: number | null = compactedIsLatest
     ? Math.ceil((session.compactedSummary?.length ?? 0) / 4)
-    : contextStats && contextStats.lastInputTokens > 0
-      ? contextStats.lastInputTokens
-      : latestTurnInputTokens;
+    : latestTurnContextUsed !== undefined
+      ? latestTurnContextUsed
+      : contextStats && contextStats.lastContextUsedTokens !== undefined
+        ? contextStats.lastContextUsedTokens
+        : contextStats && contextStats.lastInputTokens > 0
+          ? contextStats.lastInputTokens
+          : latestTurnInputTokens;
   const lastActivityAt = contextStats?.lastRequestAt ?? session.lastMessageAt;
   const idleMinutes = Math.max(0, Math.floor((nowMs - lastActivityAt) / 60_000));
   const isColdResumeRisk =
     !isDraftSession &&
+    !isAgySession &&
     !isRunning &&
     session.turns.length > 0 &&
     !session.hasCompactedSummary &&
     idleMinutes >= 55 &&
-    currentContextTokens >= 30_000;
-  const contextUsageRatio = modelContextWindow > 0 ? currentContextTokens / modelContextWindow : 0;
+    (currentContextTokens ?? 0) >= 30_000;
+  const contextUsageRatio =
+    modelContextWindow > 0 && currentContextTokens !== null
+      ? currentContextTokens / modelContextWindow
+      : 0;
   const contextRingCircumference = 2 * Math.PI * 19;
   const hitRate = contextStats?.cacheHitRate ?? null;
   const hitToneCls =
@@ -922,7 +966,6 @@ export function ChatCanvas({
   const headerModeId = session.permissionMode === "dontAsk" ? "acceptEdits" : session.permissionMode;
   const headerModeMeta = SANDBOX_MODES.find((m) => m.id === headerModeId) ?? SANDBOX_MODES[1]!;
   const showChatSkeleton = isSwitching || (loading && session.turns.length === 0);
-  const isAgySession = session.adapterId === "agy-acp";
   const agyRunningTaskCount = agyRuntime?.tasks.filter((t) => t.status === "running").length ?? 0;
   const agyRunningSubagentCount =
     agyRuntime?.subagents.filter((s) => s.status === "running").length ?? 0;
@@ -1135,7 +1178,11 @@ export function ChatCanvas({
                           setHeaderMenuOpen(false);
                           onOpenSessionLogs?.();
                         }}
-                        title={`Context: ${formatCompactTokens(currentContextTokens)} / ${formatCompactTokens(modelContextWindow)} — mở Log Inspector`}
+                        title={
+                          currentContextTokens !== null
+                            ? `Context: ${formatCompactTokens(currentContextTokens)} / ${formatCompactTokens(modelContextWindow)} — mở Log Inspector`
+                            : `Context window: ${formatCompactTokens(modelContextWindow)} (turn cũ chưa ghi snapshot context) — mở Log Inspector`
+                        }
                         aria-label="Context usage"
                         className="relative h-11 w-11 shrink-0 rounded-full"
                       >
@@ -1171,15 +1218,25 @@ export function ChatCanvas({
                         <div
                           className={cn(
                             "text-[10.5px] font-mono",
-                            contextUsageRatio >= 0.9
-                              ? "text-rose-300"
-                              : contextUsageRatio >= 0.6
-                                ? "text-amber-300"
-                                : "text-zinc-400",
+                            currentContextTokens === null
+                              ? "text-zinc-400"
+                              : contextUsageRatio >= 0.9
+                                ? "text-rose-300"
+                                : contextUsageRatio >= 0.6
+                                  ? "text-amber-300"
+                                  : "text-zinc-400",
                           )}
                         >
-                          {formatCompactTokens(currentContextTokens)} used ·{" "}
-                          {Math.round(contextUsageRatio * 100)}%
+                          {currentContextTokens !== null ? (
+                            <>
+                              {formatCompactTokens(currentContextTokens)} used ·{" "}
+                              {Math.round(contextUsageRatio * 100)}%
+                            </>
+                          ) : (
+                            <span title="Turn cũ chưa ghi snapshot context window">
+                              — used · N/A
+                            </span>
+                          )}
                         </div>
                         {hitRate !== null && (
                           <div className={cn("text-[10px] font-mono", hitToneCls)}>
