@@ -8,6 +8,7 @@ import {
   Clock,
   Copy,
   FileCode2,
+  FileSpreadsheet,
   FileText,
   Image as ImageIcon,
   Paperclip,
@@ -19,7 +20,12 @@ import {
 import { memo, useState } from "react";
 import { useMinuteNow } from "../../hooks/useMinuteNow";
 import { buildApiAssetUrl } from "../../lib/api";
-import { mediaKindFromMime, mediaKindFromName } from "../../lib/media";
+import {
+  appendDownloadParam,
+  mediaKindFromMime,
+  previewKindFromMime,
+  previewKindFromName,
+} from "../../lib/media";
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
 import { ActivityBatchView, SmoothTextBlock } from "./ActivityBatchView";
@@ -299,12 +305,21 @@ export const TurnItem = memo(function TurnItem({
           {fileChips.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {fileChips.map((c, idx) => {
-                const uploadKind =
-                  c.kind === "upload" && c.previewUrl
-                    ? mediaKindFromMime(c.mimeType) ?? mediaKindFromName(c.name ?? c.path)
-                    : null;
-                if (uploadKind === "video" || uploadKind === "audio") {
-                  const src = buildApiAssetUrl(c.previewUrl!);
+                if (c.kind === "upload" && c.previewUrl) {
+                  const uploadKind =
+                    previewKindFromMime(c.mimeType) ??
+                    previewKindFromName(c.name ?? c.path) ??
+                    "binary";
+                  const src = buildApiAssetUrl(c.previewUrl);
+                  const downloadSrc = buildApiAssetUrl(appendDownloadParam(c.previewUrl));
+                  const isMedia = uploadKind === "video" || uploadKind === "audio";
+                  const ChipIcon = isMedia
+                    ? Play
+                    : uploadKind === "spreadsheet"
+                      ? FileSpreadsheet
+                      : uploadKind === "binary"
+                        ? Paperclip
+                        : FileText;
                   return (
                     <Button
                       key={`${c.path}-${idx}`}
@@ -315,8 +330,10 @@ export const TurnItem = memo(function TurnItem({
                           [
                             {
                               src,
+                              downloadSrc,
                               name: c.name ?? c.path,
                               size: c.size,
+                              mimeType: c.mimeType,
                               kind: uploadKind,
                             },
                           ],
@@ -324,9 +341,21 @@ export const TurnItem = memo(function TurnItem({
                         )
                       }
                       title={`Xem ${c.name ?? c.path}`}
-                      className="gap-1.5 text-[11px] font-mono px-2 py-0.5 bg-white/[0.06] border border-white/[0.08] text-coastal-200 hover:bg-white/[0.1]"
+                      className={
+                        isMedia
+                          ? "gap-1.5 text-[11px] font-mono px-2 py-0.5 bg-white/[0.06] border border-white/[0.08] text-coastal-200 hover:bg-white/[0.1]"
+                          : "gap-1.5 text-[11px] font-mono px-2 py-0.5 bg-white/[0.06] border border-white/[0.08] text-zinc-200 hover:bg-white/[0.1] hover:border-amber-200/35"
+                      }
                     >
-                      <Play className="w-3 h-3 shrink-0" />
+                      <ChipIcon
+                        className={
+                          isMedia
+                            ? "w-3 h-3 shrink-0 text-coastal-300"
+                            : uploadKind === "binary"
+                              ? "w-3 h-3 shrink-0 text-zinc-300"
+                              : "w-3 h-3 shrink-0 text-amber-300"
+                        }
+                      />
                       <span className="truncate max-w-44">{c.name ?? c.path}</span>
                       {c.size ? (
                         <span className="text-[10px] text-zinc-500">{formatBytes(c.size)}</span>

@@ -30,6 +30,7 @@ import {
   Download,
   ExternalLink,
   FileCode2,
+  FileSpreadsheet,
   FileText,
   Folder,
   FolderGit2,
@@ -60,7 +61,15 @@ import {
 } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../hooks/useStudioSessions";
 import { api, buildApiAssetUrl } from "../lib/api";
-import { mediaBaseName, mediaKindFromMime, mediaKindFromName } from "../lib/media";
+import {
+  appendDownloadParam,
+  mediaBaseName,
+  mediaKindFromName,
+  previewKindFromMime,
+  previewKindFromName,
+  workspacePreviewKindFromName,
+  type PreviewFileKind,
+} from "../lib/media";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 import { cn } from "../lib/cn";
 import {
@@ -350,9 +359,11 @@ export function ChatCanvas({
         const res = await api.listAttachments(sessionId);
         const items: PreviewImageItem[] = res.attachments.map((a) => ({
           src: buildApiAssetUrl(a.previewUrl),
+          downloadSrc: buildApiAssetUrl(appendDownloadParam(a.previewUrl)),
           name: a.name,
           size: a.size,
-          kind: mediaKindFromMime(a.mimeType) ?? mediaKindFromName(a.name) ?? "image",
+          mimeType: a.mimeType,
+          kind: previewKindFromMime(a.mimeType) ?? previewKindFromName(a.name) ?? "binary",
         }));
         sessionMediaCacheRef.current.set(sessionId, items);
         return matchSessionMedia(items, ref);
@@ -400,9 +411,11 @@ export function ChatCanvas({
         setSessionAttachments(list);
         const mediaItems: PreviewImageItem[] = list.map((a) => ({
           src: buildApiAssetUrl(a.previewUrl),
+          downloadSrc: buildApiAssetUrl(appendDownloadParam(a.previewUrl)),
           name: a.name,
           size: a.size,
-          kind: mediaKindFromMime(a.mimeType) ?? mediaKindFromName(a.name) ?? "image",
+          mimeType: a.mimeType,
+          kind: previewKindFromMime(a.mimeType) ?? previewKindFromName(a.name) ?? "binary",
         }));
         sessionMediaCacheRef.current.set(id, mediaItems);
       })
@@ -463,12 +476,14 @@ export function ChatCanvas({
           const name = (ctx.name ?? ctx.path.split(/[\\/]/).pop() ?? "").toLowerCase();
           if (name !== base) continue;
           const kind =
-            mediaKindFromMime(ctx.mimeType) ?? mediaKindFromName(ctx.name ?? base) ?? "image";
+            previewKindFromMime(ctx.mimeType) ?? previewKindFromName(ctx.name ?? base) ?? "binary";
           seen.add(ctx.previewUrl);
           hits.push({
             src: buildApiAssetUrl(ctx.previewUrl),
+            downloadSrc: buildApiAssetUrl(appendDownloadParam(ctx.previewUrl)),
             name: ctx.name ?? base,
             size: ctx.size,
+            mimeType: ctx.mimeType,
             kind,
           });
         }
@@ -479,7 +494,7 @@ export function ChatCanvas({
   );
 
   const openWorkspaceMedia = useCallback(
-    (relPath: string) => {
+    (relPath: string, kindOverride?: PreviewFileKind) => {
       const id = session?.id;
       if (!id) return;
       const name = relPath.split("/").pop() || relPath;
@@ -487,8 +502,9 @@ export function ChatCanvas({
         images: [
           {
             src: api.workspaceRawUrl(id, relPath),
+            downloadSrc: api.workspaceRawUrl(id, relPath, { download: true }),
             name,
-            kind: mediaKindFromName(relPath) ?? "image",
+            kind: kindOverride ?? workspacePreviewKindFromName(relPath) ?? "binary",
           },
         ],
         index: 0,
@@ -560,13 +576,13 @@ export function ChatCanvas({
       if (rel.startsWith(root)) rel = rel.slice(root.length);
       const isAbsoluteNodePath = rel.startsWith("/") || /^[A-Za-z]:[\\/]/.test(rel);
       const isExplicitWorkspacePath = rel.includes("/") && !isAbsoluteNodePath;
-      const mediaKind = mediaKindFromName(rawPath);
+      const wsPreviewKind = workspacePreviewKindFromName(rawPath);
       const openResolved = (target: string) => {
-        if (mediaKind) openWorkspaceMedia(target);
+        if (wsPreviewKind) openWorkspaceMedia(target, wsPreviewKind);
         else onOpenFileInDrawer(target, lineOpts);
       };
 
-      if (mediaKind && !isExplicitWorkspacePath) {
+      if (wsPreviewKind && !isExplicitWorkspacePath) {
         const uploaded = findUploadedMedia(rawPath);
         if (uploaded.length > 0) {
           openImagePreview(uploaded, 0);
@@ -593,6 +609,31 @@ export function ChatCanvas({
         const artifactNodeId = agyRuntime?.nodeId ?? session?.nodeId;
         if (artifactNodeId) {
           const baseName = normAbs.split("/").pop() || normAbs;
+          const absPreviewKind = previewKindFromName(normAbs);
+          if (
+            absPreviewKind === "image" ||
+            absPreviewKind === "video" ||
+            absPreviewKind === "audio" ||
+            absPreviewKind === "pdf" ||
+            absPreviewKind === "spreadsheet" ||
+            absPreviewKind === "docx" ||
+            absPreviewKind === "binary"
+          ) {
+            openImagePreview(
+              [
+                {
+                  src: api.nodeAgyArtifactRawUrl(artifactNodeId, normAbs),
+                  downloadSrc: api.nodeAgyArtifactRawUrl(artifactNodeId, normAbs, {
+                    download: true,
+                  }),
+                  name: baseName,
+                  kind: absPreviewKind,
+                },
+              ],
+              0,
+            );
+            return;
+          }
           setPreviewAgyArtifact({
             id: normAbs,
             path: normAbs,
@@ -635,9 +676,9 @@ export function ChatCanvas({
         const pick = candidates[0];
         if (pick) {
           openResolved(pick);
-        } else if (mediaKind) {
+        } else if (wsPreviewKind) {
           onNotify(
-            `Không tìm thấy ảnh/video "${ref}" trong tệp đính kèm hoặc workspace`,
+            `Không tìm thấy tệp "${ref}" trong tệp đính kèm hoặc workspace`,
             "info",
           );
         } else {
@@ -1339,17 +1380,20 @@ export function ChatCanvas({
                           : activeScheduleCount > 0 && schedules.length === 0
                             ? String(activeScheduleCount)
                             : String(schedules.length);
-                      const menuMediaEntries = sessionAttachments.flatMap((item) => {
+                      const menuMediaEntries = sessionAttachments.map((item) => {
                         const kind =
-                          mediaKindFromMime(item.mimeType) ?? mediaKindFromName(item.name);
-                        if (!kind) return [];
+                          previewKindFromMime(item.mimeType) ??
+                          previewKindFromName(item.name) ??
+                          "binary";
                         const preview: PreviewImageItem = {
                           src: buildApiAssetUrl(item.previewUrl),
+                          downloadSrc: buildApiAssetUrl(appendDownloadParam(item.previewUrl)),
                           name: item.name,
                           size: item.size,
+                          mimeType: item.mimeType,
                           kind,
                         };
-                        return [{ storedName: item.storedName, preview }];
+                        return { storedName: item.storedName, preview };
                       });
                       const menuMediaItems = menuMediaEntries.map((x) => x.preview);
                       const mediaIdxByStoredName = new Map(
@@ -1365,6 +1409,33 @@ export function ChatCanvas({
                               onToggle={() => toggleMenuSection("agyNative")}
                               onSelectArtifact={(art) => {
                                 setHeaderMenuOpen(false);
+                                const artPreviewKind = previewKindFromName(art.path);
+                                if (
+                                  agyArtifactNodeId &&
+                                  (artPreviewKind === "video" ||
+                                    artPreviewKind === "audio" ||
+                                    artPreviewKind === "pdf" ||
+                                    artPreviewKind === "spreadsheet" ||
+                                    artPreviewKind === "docx" ||
+                                    artPreviewKind === "binary")
+                                ) {
+                                  openImagePreview(
+                                    [
+                                      {
+                                        src: api.nodeAgyArtifactRawUrl(agyArtifactNodeId, art.path),
+                                        downloadSrc: api.nodeAgyArtifactRawUrl(
+                                          agyArtifactNodeId,
+                                          art.path,
+                                          { download: true },
+                                        ),
+                                        name: art.name,
+                                        kind: artPreviewKind,
+                                      },
+                                    ],
+                                    0,
+                                  );
+                                  return;
+                                }
                                 setPreviewAgyArtifact(art);
                               }}
                             />
@@ -1693,7 +1764,9 @@ export function ChatCanvas({
                                   {sessionAttachments.map((item) => {
                                     const assetUrl = buildApiAssetUrl(item.previewUrl);
                                     const kind =
-                                      mediaKindFromMime(item.mimeType) ?? mediaKindFromName(item.name);
+                                      previewKindFromMime(item.mimeType) ??
+                                      previewKindFromName(item.name) ??
+                                      "binary";
                                     const mediaIdx = mediaIdxByStoredName.get(item.storedName);
                                     const metaText = [
                                       formatBytes(item.size),
@@ -1712,6 +1785,14 @@ export function ChatCanvas({
                                       ) : kind === "video" || kind === "audio" ? (
                                         <span className="w-7 h-7 rounded-md bg-coastal-900/70 border border-coastal-400/20 flex items-center justify-center shrink-0">
                                           <Play className="w-3 h-3 text-coastal-300" />
+                                        </span>
+                                      ) : kind === "spreadsheet" ? (
+                                        <span className="w-7 h-7 rounded-md bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shrink-0">
+                                          <FileSpreadsheet className="w-3.5 h-3.5 text-amber-300" />
+                                        </span>
+                                      ) : kind === "binary" ? (
+                                        <span className="w-7 h-7 rounded-md bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shrink-0">
+                                          <Paperclip className="w-3.5 h-3.5 text-zinc-300" />
                                         </span>
                                       ) : (
                                         <span className="w-7 h-7 rounded-md bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shrink-0">

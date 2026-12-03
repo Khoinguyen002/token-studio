@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { BrowseDirEntry, BrowseDirResponse } from "@studio/protocol";
 import { ARCHIVES_ROOT, ATTACHMENTS_ROOT, CONVERSATIONS_ROOT, STUDIO_CONFIG_DIR } from "../config.js";
+import { isLikelyBinaryBuffer } from "../nodes/paths.js";
 import { PathSecurityError } from "./fs.js";
 
 const BROWSE_SKIP_DIRS = new Set([
@@ -328,6 +329,74 @@ export async function browseDirectoriesInHome(requestedPath?: string): Promise<B
   };
 }
 
+export const MAX_INLINE_TEXT_BYTES = 128 * 1024; // inline UTF-8 text up to 128 KB
+export const MAX_INLINE_TEXT_CHARS = 60_000;
+
+export const TEXT_ATTACHMENT_EXTS = new Set([
+  ".txt",
+  ".md",
+  ".markdown",
+  ".mdx",
+  ".json",
+  ".jsonl",
+  ".csv",
+  ".tsv",
+  ".log",
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".py",
+  ".go",
+  ".rs",
+  ".java",
+  ".kt",
+  ".swift",
+  ".c",
+  ".cpp",
+  ".h",
+  ".hpp",
+  ".cs",
+  ".rb",
+  ".php",
+  ".sh",
+  ".zsh",
+  ".bash",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".ini",
+  ".xml",
+  ".html",
+  ".htm",
+  ".css",
+  ".scss",
+  ".sql",
+  ".graphql",
+  ".env",
+]);
+
+export function isLikelyTextAttachment(fileName: string, mimeType: string, buf: Buffer): boolean {
+  if (buf.byteLength > MAX_INLINE_TEXT_BYTES) return false;
+  const ext = path.extname(fileName).toLowerCase();
+  const mimeLower = mimeType.toLowerCase();
+  const hint =
+    mimeLower.startsWith("text/") ||
+    mimeLower === "application/json" ||
+    mimeLower === "application/xml" ||
+    mimeLower === "application/javascript" ||
+    mimeLower.startsWith("application/json;") ||
+    mimeLower.startsWith("application/xml;") ||
+    mimeLower.startsWith("text/javascript") ||
+    TEXT_ATTACHMENT_EXTS.has(ext);
+  if (!hint) return false;
+  return !isLikelyBinaryBuffer(buf);
+}
+
 const ATTACHMENT_FORCE_DOWNLOAD_EXTS = new Set([
   ".html",
   ".htm",
@@ -369,8 +438,10 @@ export function inferAttachmentMime(fileName: string, fallback?: string): string
     ".json": "application/json; charset=utf-8",
     ".txt": "text/plain; charset=utf-8",
     ".md": "text/markdown; charset=utf-8",
+    ".mdx": "text/markdown; charset=utf-8",
     ".log": "text/plain; charset=utf-8",
     ".csv": "text/csv; charset=utf-8",
+    ".tsv": "text/tab-separated-values; charset=utf-8",
     ".html": "text/html; charset=utf-8",
     ".htm": "text/html; charset=utf-8",
     ".xhtml": "application/xhtml+xml; charset=utf-8",
@@ -383,8 +454,14 @@ export function inferAttachmentMime(fileName: string, fallback?: string): string
     ".gz": "application/gzip",
     ".tar": "application/x-tar",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xls": "application/vnd.ms-excel",
+    ".ods": "application/vnd.oasis.opendocument.spreadsheet",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".doc": "application/msword",
+    ".odt": "application/vnd.oasis.opendocument.text",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".rtf": "application/rtf",
   };
   return byExt[ext] ?? (fallback || "application/octet-stream");
 }

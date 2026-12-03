@@ -14,7 +14,7 @@ import {
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { api, getClientToken } from "../lib/api";
 import { lazyWithRetry } from "../lib/lazyWithRetry";
-import { mediaKindFromName } from "../lib/media";
+import { workspacePreviewKindFromName } from "../lib/media";
 import { ImagePreviewModal, type ImagePreviewState } from "./chat/ImagePreviewModal";
 import { TabRail } from "./ui/TabRail";
 import type { OpenTab } from "./CodeWorkspace";
@@ -242,16 +242,17 @@ export function AuxiliaryDrawer({
       if (window.innerWidth < 768) {
         setShowTree(false);
       }
-      // Binary media can't be rendered by Monaco — preview it inline instead of
-      // failing with "Refusing to read binary file".
-      const mediaKind = mediaKindFromName(relPath);
-      if (mediaKind) {
+      // Binary media & Office/PDF documents can't be rendered by Monaco — preview them inline
+      // instead of failing with "Refusing to read binary file".
+      const previewKind = workspacePreviewKindFromName(relPath);
+      if (previewKind) {
         setMediaPreview({
           images: [
             {
               src: api.workspaceRawUrl(sessionIdRef.current, relPath),
+              downloadSrc: api.workspaceRawUrl(sessionIdRef.current, relPath, { download: true }),
               name: relPath.split("/").pop() || relPath,
-              kind: mediaKind,
+              kind: previewKind,
             },
           ],
           index: 0,

@@ -14,6 +14,10 @@ import {
   parseByteRange,
   sha256,
 } from "../workspace/fs.js";
+import {
+  buildAttachmentDisposition,
+  shouldForceDownloadAttachment,
+} from "../workspace/security.js";
 import { NODE_FS_TIMEOUT_MS, nodeRouteError, type ServerDeps } from "./deps.js";
 
 interface NodeWorkspaceScope {
@@ -199,14 +203,21 @@ export function registerWorkspaceRoutes(app: Hono, deps: ServerDeps): void {
       const fileName = scoped.displayPath.split("/").pop() || "file";
       const asciiFallback = fileName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "file";
       const mime = inferMediaMime(scoped.displayPath);
+      const forceDownload = shouldForceDownloadAttachment(fileName);
+      const downloadParam = c.req.query("download");
+      const wantsDownload = forceDownload || downloadParam === "1" || downloadParam === "true";
       const headers: Record<string, string> = {
         "Content-Type": mime,
-        "Content-Disposition": `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+        "Content-Disposition": wantsDownload
+          ? buildAttachmentDisposition(fileName)
+          : `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
         "X-Content-Type-Options": "nosniff",
         "Accept-Ranges": "bytes",
         "Cache-Control": "private, max-age=300",
       };
-      if (mime === "image/svg+xml") {
+      if (forceDownload) {
+        headers["Content-Security-Policy"] = "default-src 'none'; sandbox";
+      } else if (mime === "image/svg+xml") {
         // Isolate scripts inside inline-viewed SVG workspace files from the main app origin.
         headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
       }

@@ -1,7 +1,15 @@
-import { Check, Copy, Download, FileText, Image as ImageIcon, Play } from "lucide-react";
+import {
+  Check,
+  Copy,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  Image as ImageIcon,
+  Play,
+} from "lucide-react";
 import { memo, useState, type ReactNode } from "react";
 import { buildApiAssetUrl } from "../lib/api";
-import { mediaKindFromName } from "../lib/media";
+import { appendDownloadParam, mediaKindFromName, previewKindFromName } from "../lib/media";
 import type { PreviewImageItem } from "./chat/ImagePreviewModal";
 import { createInlineMarkdownRegex, parseFileUriLink } from "./markdown-links";
 import { Button } from "./ui/Button";
@@ -332,21 +340,50 @@ function renderInline(
           // keep raw basename if percent-encoding is malformed
         }
         const downloadName = storedName.replace(/^[0-9a-f]{8}-/, "") || storedName;
-        const resolvedHref = buildApiAssetUrl(
-          rawUrl.includes("?") ? rawUrl : `${rawUrl}?download=1`,
-        );
-        tokens.push(
-          <a
-            key={`att-${tokenIdx}`}
-            href={resolvedHref}
-            download={downloadName}
-            title={`Tải xuống ${downloadName}`}
-            className={`my-0.5 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/[0.1] bg-agy-code/60 px-2 py-0.5 align-baseline font-mono text-[11.5px] text-zinc-200 no-underline transition-colors hover:border-amber-200/45 hover:text-zinc-100${fadeCls}`}
-          >
-            <Download className="w-3.5 h-3.5 shrink-0 text-amber-300" />
-            <span className="truncate">{match[4]}</span>
-          </a>,
-        );
+        const cleanLabel = match[4].replace(/^`([^`]+)`$/, "$1");
+        if (!rawUrl.includes("download=1") && onOpenImage) {
+          const kind = previewKindFromName(downloadName) ?? "binary";
+          const Icon =
+            kind === "image"
+              ? ImageIcon
+              : kind === "video" || kind === "audio"
+                ? Play
+                : kind === "spreadsheet"
+                  ? FileSpreadsheet
+                  : FileText;
+          tokens.push(
+            <button
+              key={`att-${tokenIdx}`}
+              type="button"
+              onClick={() => onOpenImage(rawUrl, downloadName)}
+              title={`Xem ${downloadName}`}
+              className={`my-0.5 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/[0.1] bg-agy-code/60 px-2 py-0.5 align-baseline font-mono text-[11.5px] text-zinc-200 transition-colors hover:border-amber-200/45 hover:text-zinc-100 cursor-pointer${fadeCls}`}
+            >
+              <Icon
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  kind === "video" || kind === "audio" ? "text-coastal-300" : "text-amber-300"
+                }`}
+              />
+              <span className="truncate">{cleanLabel}</span>
+            </button>,
+          );
+        } else {
+          const resolvedHref = buildApiAssetUrl(
+            rawUrl.includes("?") ? rawUrl : `${rawUrl}?download=1`,
+          );
+          tokens.push(
+            <a
+              key={`att-${tokenIdx}`}
+              href={resolvedHref}
+              download={downloadName}
+              title={`Tải xuống ${downloadName}`}
+              className={`my-0.5 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/[0.1] bg-agy-code/60 px-2 py-0.5 align-baseline font-mono text-[11.5px] text-zinc-200 no-underline transition-colors hover:border-amber-200/45 hover:text-zinc-100${fadeCls}`}
+            >
+              <Download className="w-3.5 h-3.5 shrink-0 text-amber-300" />
+              <span className="truncate">{match[4]}</span>
+            </a>,
+          );
+        }
       } else {
         tokens.push(
           <a
@@ -871,6 +908,13 @@ export const MarkdownView = memo(function MarkdownView({
           if (!onPreviewImages) return;
           const resolved = buildApiAssetUrl(url);
           const idx = gallery.findIndex((item) => item.src === resolved);
+          const isInternalAtt = isInternalAttachmentImageUrl(url);
+          const fallbackKind = isInternalAtt
+            ? (previewKindFromName(url) ?? "binary")
+            : (mediaKindFromName(url) ?? "image");
+          const fallbackName = isInternalAtt
+            ? (url.split("?")[0]?.split("/").pop()?.replace(/^[0-9a-f]{8}-/i, "") ?? "File")
+            : "Image";
           if (idx >= 0) {
             onPreviewImages(gallery, idx);
           } else {
@@ -878,8 +922,9 @@ export const MarkdownView = memo(function MarkdownView({
               [
                 {
                   src: resolved,
-                  name: alt || url.split("/").pop() || "Image",
-                  kind: mediaKindFromName(url) ?? "image",
+                  downloadSrc: isInternalAtt ? buildApiAssetUrl(appendDownloadParam(url)) : undefined,
+                  name: alt || fallbackName,
+                  kind: fallbackKind,
                 },
               ],
               0,

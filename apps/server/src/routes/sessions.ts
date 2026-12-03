@@ -17,11 +17,13 @@ import {
 import { assertSafeNodeId } from "../nodes/paths.js";
 import { PathSecurityError, parseByteRange } from "../workspace/fs.js";
 import {
+  MAX_INLINE_TEXT_CHARS,
   buildAttachmentDisposition,
   ensureAttachmentsDir,
   ensureScratchDir,
   getAttachmentsDirIfExists,
   inferAttachmentMime,
+  isLikelyTextAttachment,
   resolveAttachmentPath,
   shouldForceDownloadAttachment,
 } from "../workspace/security.js";
@@ -29,73 +31,6 @@ import { nodeRouteError, type ServerDeps } from "./deps.js";
 
 const MAX_UPLOAD_FILES = 8;
 const MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024; // 10 MB per file
-const MAX_INLINE_TEXT_BYTES = 128 * 1024; // inline UTF-8 text up to 128 KB
-const MAX_INLINE_TEXT_CHARS = 60_000;
-
-const TEXT_ATTACHMENT_EXTS = new Set([
-  ".txt",
-  ".md",
-  ".markdown",
-  ".json",
-  ".jsonl",
-  ".csv",
-  ".tsv",
-  ".log",
-  ".ts",
-  ".tsx",
-  ".mts",
-  ".cts",
-  ".js",
-  ".jsx",
-  ".mjs",
-  ".cjs",
-  ".py",
-  ".go",
-  ".rs",
-  ".java",
-  ".kt",
-  ".swift",
-  ".c",
-  ".cpp",
-  ".h",
-  ".hpp",
-  ".cs",
-  ".rb",
-  ".php",
-  ".sh",
-  ".zsh",
-  ".bash",
-  ".yaml",
-  ".yml",
-  ".toml",
-  ".ini",
-  ".xml",
-  ".html",
-  ".htm",
-  ".css",
-  ".scss",
-  ".sql",
-  ".graphql",
-  ".env",
-]);
-
-function isLikelyTextAttachment(fileName: string, mimeType: string, buf: Buffer): boolean {
-  if (buf.byteLength > MAX_INLINE_TEXT_BYTES) return false;
-  const ext = path.extname(fileName).toLowerCase();
-  const mimeLower = mimeType.toLowerCase();
-  const hint =
-    mimeLower.startsWith("text/") ||
-    mimeLower === "application/json" ||
-    mimeLower === "application/xml" ||
-    mimeLower === "application/javascript" ||
-    TEXT_ATTACHMENT_EXTS.has(ext);
-  if (!hint) return false;
-  const sampleLen = Math.min(buf.byteLength, 8192);
-  for (let i = 0; i < sampleLen; i++) {
-    if (buf[i] === 0) return false;
-  }
-  return true;
-}
 
 export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
   const { config, repo, sfClient, sessionManager, logStore, modelCatalog } = deps;

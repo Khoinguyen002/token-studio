@@ -428,9 +428,9 @@ export const api = {
         previewUrl: string;
       }>;
     }>(`/api/sessions/${encodeURIComponent(sessionId)}/attachments`),
-  workspaceRawUrl: (sessionId: string, relPath: string) =>
+  workspaceRawUrl: (sessionId: string, relPath: string, opts?: { download?: boolean }) =>
     buildApiAssetUrl(
-      `/api/workspace/raw?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(relPath)}`,
+      `/api/workspace/raw?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(relPath)}${opts?.download ? "&download=1" : ""}`,
     ),
   saveFile: (
     sessionId: string,
@@ -1014,5 +1014,9 @@ export const api = {
         }
     >(
       `/api/nodes/${encodeURIComponent(nodeId)}/agy/artifact?path=${encodeURIComponent(artifactPath)}`,
+    ),
+  nodeAgyArtifactRawUrl: (nodeId: string, artifactPath: string, opts?: { download?: boolean }) =>
+    buildApiAssetUrl(
+      `/api/nodes/${encodeURIComponent(nodeId)}/agy/artifact/raw?path=${encodeURIComponent(artifactPath)}${opts?.download ? "&download=1" : ""}`,
     ),
 };

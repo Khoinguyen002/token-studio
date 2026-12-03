@@ -19,6 +19,7 @@ import {
   parseAgyUsageOutput,
   pickAcpModeValue,
   resolveAcpToolName,
+  shouldStageAgyUpload,
 } from "../../dist/agy/helpers.js";
 import { AgyAcpRuntimeManager } from "../../dist/agy/runtime-manager.js";
 import { AgentSessionManager, SessionCompactionError } from "../../dist/agent/sessions.js";
@@ -2127,6 +2128,273 @@ test("AgentSessionManager + AgyAcpRuntimeManager: artifacts survive slot recycle
     await agy2?.shutdownAll();
     if (db1) closeStudioDatabase(db1);
     if (db2) closeStudioDatabase(db2);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("buildThinClientPromptBlocks & shouldStageAgyUpload handle binary, oversized text, small text, and raster images safely", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-attach-"));
+  try {
+    // 1) Small binary XLSX (< 128 KB) must NEVER be decoded as UTF-8 or silent-dropped
+    const xlsxPath = path.join(tmpDir, "a7d73f58-Mau_Danh_gia.xlsx");
+    const fakeXlsx = Buffer.concat([
+      Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x06, 0x00, 0x00, 0x00]),
+      Buffer.from("BINARY_XLSX_MARKER_BYTES"),
+      Buffer.alloc(128, 0),
+    ]);
+    fs.writeFileSync(xlsxPath, fakeXlsx);
+
+    const xlsxCtx = {
+      kind: "upload",
+      path: xlsxPath,
+      name: "Mau_Danh_gia.xlsx",
+      mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      size: fakeXlsx.length,
+    };
+    assert.equal(shouldStageAgyUpload(xlsxCtx), true);
+
+    // Unstaged binary -> fallback notice, never raw PK/binary bytes
+    const unstagedBlocks = buildThinClientPromptBlocks("đọc đc file t gửi ko", [xlsxCtx]);
+    const unstagedText = unstagedBlocks.map((b) => String(b.text ?? "")).join("\n");
+    assert.ok(!unstagedText.includes("BINARY_XLSX_MARKER_BYTES"));
+    assert.ok(unstagedText.includes("Mau_Danh_gia.xlsx"));
+    assert.ok(unstagedText.includes("could not be inlined"));
+
+    // Staged binary -> remote path block
+    const stagedMap = new Map([
+      [
+        xlsxPath,
+        {
+          ok: true,
+          remotePath: "/tmp/studio-attachments/sess-1/a7d73f58-Mau_Danh_gia.xlsx",
+          size: fakeXlsx.length,
+          mimeType: xlsxCtx.mimeType,
+        },
+      ],
+    ]);
+    const stagedBlocks = buildThinClientPromptBlocks("đọc đc file t gửi ko", [xlsxCtx], stagedMap);
+    const stagedText = stagedBlocks.map((b) => String(b.text ?? "")).join("\n");
+    assert.ok(!stagedText.includes("BINARY_XLSX_MARKER_BYTES"));
+    assert.ok(stagedText.includes("/tmp/studio-attachments/sess-1/a7d73f58-Mau_Danh_gia.xlsx"));
+
+    // Failed stage -> explicit error note in prompt
+    const failedMap = new Map([
+      [xlsxPath, { ok: false, size: fakeXlsx.length, error: "Node is offline" }],
+    ]);
+    const failedBlocks = buildThinClientPromptBlocks("check", [xlsxCtx], failedMap);
+    const failedText = failedBlocks.map((b) => String(b.text ?? "")).join("\n");
+    assert.ok(failedText.includes("failed to transfer"));
+    assert.ok(failedText.includes("Node is offline"));
+
+    // 2) Oversized text file (> 128 KB) must be staged and not silently dropped
+    const bigLogPath = path.join(tmpDir, "big.log");
+    fs.writeFileSync(bigLogPath, "line\n".repeat(30_000), "utf8");
+    const bigCtx = {
+      kind: "upload",
+      path: bigLogPath,
+      name: "big.log",
+      mimeType: "text/plain",
+      size: fs.statSync(bigLogPath).size,
+    };
+    assert.equal(shouldStageAgyUpload(bigCtx), true);
+
+    // 3) Small valid UTF-8 text file (<= 128 KB) stays inline
+    const smallCsvPath = path.join(tmpDir, "small.csv");
+    fs.writeFileSync(smallCsvPath, "col1,col2\n1,2\n", "utf8");
+    const smallCtx = {
+      kind: "upload",
+      path: smallCsvPath,
+      name: "small.csv",
+      mimeType: "text/csv",
+      size: fs.statSync(smallCsvPath).size,
+    };
+    assert.equal(shouldStageAgyUpload(smallCtx), false);
+    const smallBlocks = buildThinClientPromptBlocks("parse csv", [smallCtx]);
+    const smallText = smallBlocks.map((b) => String(b.text ?? "")).join("\n");
+    assert.ok(smallText.includes("col1,col2"));
+
+    // 4) Raster PNG goes natively as image block without staging
+    const pngPath = path.join(tmpDir, "shot.png");
+    fs.writeFileSync(pngPath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    const pngCtx = {
+      kind: "upload",
+      path: pngPath,
+      name: "shot.png",
+      mimeType: "image/png",
+      size: 8,
+    };
+    assert.equal(shouldStageAgyUpload(pngCtx), false);
+    const pngBlocks = buildThinClientPromptBlocks("see image", [pngCtx]);
+    assert.equal(pngBlocks.some((b) => b.type === "image" && b.mimeType === "image/png"), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("AgyAcpRuntimeManager.runTurn stages binary uploads onto POSIX/Windows nodes and reports stage errors gracefully", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-stage-"));
+  const xlsxPath = path.join(tmpDir, "a7d73f58-report.xlsx");
+  const pdfPath = path.join(tmpDir, "b8c9d0e1-cv.pdf");
+  const pngPath = path.join(tmpDir, "c1d2e3f4-shot.png");
+  const xlsxBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x01, 0x02, 0x03]);
+  const pdfBytes = Buffer.from("%PDF-1.7\n%\xe2\xe3\xcf\xd3\n\x00binary", "latin1");
+  const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  fs.writeFileSync(xlsxPath, xlsxBytes);
+  fs.writeFileSync(pdfPath, pdfBytes);
+  fs.writeFileSync(pngPath, pngBytes);
+
+  const capturedPrompts = [];
+  const stagedCalls = [];
+
+  const makeMgr = (platform, absCwd, stageImpl) => {
+    const harness = createMockAcpHarness((msg, srv) => {
+      if (msg.method === "initialize") {
+        srv.sendResponse(msg.id, {
+          protocolVersion: 1,
+          agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } },
+        });
+      } else if (msg.method === "session/new") {
+        srv.sendResponse(msg.id, { sessionId: `ext-${platform}`, configOptions: [] });
+      } else if (msg.method === "session/prompt") {
+        capturedPrompts.push(msg.params.prompt);
+        srv.sendResponse(msg.id, { stopReason: "end_turn" });
+      } else if (msg.method === "session/close") {
+        srv.sendResponse(msg.id, {});
+      }
+    });
+    return new AgyAcpRuntimeManager({
+      spawner: harness.spawner,
+      isNodeOnline: async () => ({ online: true, platform }),
+      resolveNodeAbsCwd: async () => absCwd,
+      execVersionCheck: async () => ({ installed: true, version: "1.5.23", binaryPath: "agy" }),
+      stageAttachmentFile: stageImpl,
+    });
+  };
+
+  let mgrPosix;
+  let mgrWin;
+  let mgrFail;
+  try {
+    // 1) POSIX: xlsx + pdf staged, png sent inline as ACP image
+    mgrPosix = makeMgr("darwin", "/Users/admin/project", async (req) => {
+      stagedCalls.push(req);
+      return { ok: true, absPath: req.path };
+    });
+
+    await mgrPosix.runTurn({
+      sessionId: "sess-posix-1",
+      turnId: "t1",
+      nodeId: "mac-1",
+      projectPath: "",
+      prompt: "Analyze files",
+      model: "gemini-4-neon",
+      permissionMode: "bypassPermissions",
+      attachedContext: [
+        {
+          kind: "upload",
+          path: xlsxPath,
+          name: "report.xlsx",
+          mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          size: xlsxBytes.length,
+        },
+        {
+          kind: "upload",
+          path: pdfPath,
+          name: "cv.pdf",
+          mimeType: "application/pdf",
+          size: pdfBytes.length,
+        },
+        {
+          kind: "upload",
+          path: pngPath,
+          name: "shot.png",
+          mimeType: "image/png",
+          size: pngBytes.length,
+        },
+      ],
+      emit: () => {},
+      signal: new AbortController().signal,
+    });
+
+    assert.equal(stagedCalls.length, 2);
+    assert.equal(stagedCalls[0].path, "/tmp/studio-attachments/sess-posix-1/a7d73f58-report.xlsx");
+    assert.equal(Buffer.from(stagedCalls[0].contentBase64, "base64").equals(xlsxBytes), true);
+    assert.equal(stagedCalls[1].path, "/tmp/studio-attachments/sess-posix-1/b8c9d0e1-cv.pdf");
+
+    const prompt1 = capturedPrompts[0];
+    assert.equal(prompt1.some((b) => b.type === "image" && b.mimeType === "image/png"), true);
+    const prompt1Text = prompt1.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+    assert.ok(prompt1Text.includes("/tmp/studio-attachments/sess-posix-1/a7d73f58-report.xlsx"));
+    assert.ok(prompt1Text.includes("/tmp/studio-attachments/sess-posix-1/b8c9d0e1-cv.pdf"));
+    assert.ok(!prompt1Text.includes("%PDF-1.7"));
+
+    // 2) Windows: uses .studio-attachments/<sessionId>/<file> and resolves under absCwd
+    const winCalls = [];
+    mgrWin = makeMgr("win32", "C:\\Users\\dev\\project", async (req) => {
+      winCalls.push(req);
+      return { ok: true };
+    });
+
+    await mgrWin.runTurn({
+      sessionId: "sess-win-1",
+      turnId: "t2",
+      nodeId: "win-1",
+      projectPath: "",
+      prompt: "Read pdf",
+      model: "gemini-4-neon",
+      permissionMode: "bypassPermissions",
+      attachedContext: [
+        {
+          kind: "upload",
+          path: pdfPath,
+          name: "cv.pdf",
+          mimeType: "application/pdf",
+          size: pdfBytes.length,
+        },
+      ],
+      emit: () => {},
+      signal: new AbortController().signal,
+    });
+
+    assert.equal(winCalls.length, 1);
+    assert.equal(winCalls[0].path, ".studio-attachments/sess-win-1/b8c9d0e1-cv.pdf");
+    const prompt2Text = capturedPrompts[1].filter((b) => b.type === "text").map((b) => b.text).join("\n");
+    assert.ok(prompt2Text.includes("C:\\Users\\dev\\project\\.studio-attachments\\sess-win-1\\b8c9d0e1-cv.pdf"));
+
+    // 3) Stage failure does not crash and reports error clearly in prompt
+    mgrFail = makeMgr("linux", "/home/dev", async () => ({
+      ok: false,
+      error: "disk full on remote node",
+    }));
+
+    await mgrFail.runTurn({
+      sessionId: "sess-fail-1",
+      turnId: "t3",
+      nodeId: "linux-1",
+      projectPath: "",
+      prompt: "Check xlsx",
+      model: "gemini-4-neon",
+      permissionMode: "bypassPermissions",
+      attachedContext: [
+        {
+          kind: "upload",
+          path: xlsxPath,
+          name: "report.xlsx",
+          mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          size: xlsxBytes.length,
+        },
+      ],
+      emit: () => {},
+      signal: new AbortController().signal,
+    });
+
+    const prompt3Text = capturedPrompts[2].filter((b) => b.type === "text").map((b) => b.text).join("\n");
+    assert.ok(prompt3Text.includes("failed to transfer from hub to this machine"));
+    assert.ok(prompt3Text.includes("disk full on remote node"));
+  } finally {
+    await mgrPosix?.shutdownAll();
+    await mgrWin?.shutdownAll();
+    await mgrFail?.shutdownAll();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -17,7 +17,12 @@ import {
   nodePathError,
   normalizeNodePath,
 } from "../nodes/paths.js";
-import { inferLanguage, sha256 } from "../workspace/fs.js";
+import { inferLanguage, parseByteRange, sha256 } from "../workspace/fs.js";
+import {
+  buildAttachmentDisposition,
+  inferAttachmentMime,
+  shouldForceDownloadAttachment,
+} from "../workspace/security.js";
 import {
   NODE_FS_TIMEOUT_MS,
   WEB_NODE_EXEC_TIMEOUT_MS,
@@ -378,6 +383,46 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
     }
   });
 
+  async function resolveNodeArtifactPath(
+    nodeId: string,
+    rawPath: string,
+  ): Promise<{ ok: true; normPath: string } | { ok: false; status: 400 | 403; error: string }> {
+    let nodeRelPath = rawPath.replace(/\\/g, "/");
+    const isTmpPath =
+      nodeRelPath.startsWith("/tmp/") || nodeRelPath.startsWith("/private/tmp/");
+    const isAbsolute = nodeRelPath.startsWith("/") || /^[A-Za-z]:\//.test(nodeRelPath);
+
+    if (isAbsolute) {
+      const node = await sfClient.getNode(nodeId).catch(() => null);
+      const platform = node?.platform ?? node?.os ?? null;
+      const isWindows = /^win/i.test((platform ?? "").trim());
+      if (!isWindows && isTmpPath) {
+        const tmpErr = nodePathError(nodeRelPath, false, { allowTmp: true });
+        if (tmpErr) return { ok: false, status: 400, error: tmpErr };
+        return { ok: true, normPath: normalizeNodePath(nodeRelPath) };
+      }
+
+      const absRoot = (await deps.agyManager.resolveNodeAbsCwd(nodeId, "", platform))
+        .replace(/\\/g, "/")
+        .replace(/\/+$/, "");
+      const lowerPath = nodeRelPath.toLowerCase();
+      const lowerRoot = absRoot.toLowerCase();
+      if (lowerPath.startsWith(`${lowerRoot}/`)) {
+        nodeRelPath = nodeRelPath.slice(absRoot.length + 1);
+      } else if (!/^[A-Za-z]:\//.test(nodeRelPath)) {
+        return {
+          ok: false,
+          status: 403,
+          error: `Artifact path is outside this node's fs_root (${absRoot}).`,
+        };
+      }
+    }
+
+    const pathErr = nodePathError(nodeRelPath, false);
+    if (pathErr) return { ok: false, status: 400, error: pathErr };
+    return { ok: true, normPath: normalizeNodePath(nodeRelPath) };
+  }
+
   app.get("/api/nodes/:id/agy/artifact", async (c) => {
     const id = c.req.param("id") ?? "";
     if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
@@ -385,32 +430,9 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
     if (!rawPath) return c.json({ error: "path query parameter is required" }, 400);
 
     try {
-      // Convert absolute node path into a path relative to the node's fs_root when possible
-      let nodeRelPath = rawPath.replace(/\\/g, "/");
-      if (nodeRelPath.startsWith("/") || /^[A-Za-z]:\//.test(nodeRelPath)) {
-        const node = await sfClient.getNode(id).catch(() => null);
-        const absRoot = (
-          await deps.agyManager.resolveNodeAbsCwd(id, "", node?.platform ?? node?.os ?? null)
-        )
-          .replace(/\\/g, "/")
-          .replace(/\/+$/, "");
-        const lowerPath = nodeRelPath.toLowerCase();
-        const lowerRoot = absRoot.toLowerCase();
-        if (lowerPath.startsWith(`${lowerRoot}/`)) {
-          nodeRelPath = nodeRelPath.slice(absRoot.length + 1);
-        } else if (!/^[A-Za-z]:\//.test(nodeRelPath)) {
-          return c.json(
-            {
-              error: `Artifact path is outside this node's fs_root (${absRoot}).`,
-            },
-            403,
-          );
-        }
-      }
-
-      const pathErr = nodePathError(nodeRelPath, false);
-      if (pathErr) return c.json({ error: pathErr }, 400);
-      const normPath = normalizeNodePath(nodeRelPath);
+      const resolved = await resolveNodeArtifactPath(id, rawPath);
+      if (!resolved.ok) return c.json({ error: resolved.error }, resolved.status);
+      const normPath = resolved.normPath;
 
       const res = await sfClient.fsRequest(
         id,
@@ -455,6 +477,65 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
         hash: sha256(buf),
         size: buf.length,
       });
+    } catch (err) {
+      return nodeRouteError(c, err);
+    }
+  });
+
+  app.get("/api/nodes/:id/agy/artifact/raw", async (c) => {
+    const id = c.req.param("id") ?? "";
+    if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
+    const rawPath = (c.req.query("path") ?? "").trim();
+    if (!rawPath) return c.json({ error: "path query parameter is required" }, 400);
+
+    try {
+      const resolved = await resolveNodeArtifactPath(id, rawPath);
+      if (!resolved.ok) return c.json({ error: resolved.error }, resolved.status);
+      const normPath = resolved.normPath;
+
+      const res = await sfClient.fsRequest(
+        id,
+        { op: "read", path: normPath, allow_binary: true },
+        NODE_FS_TIMEOUT_MS,
+        c.req.raw.signal,
+      );
+      if (!res.ok) return c.json({ error: res.error || "Failed to read artifact" }, 404);
+      const buf = Buffer.from(res.content_b64 ?? "", "base64");
+      const total = buf.length;
+      const fileName = normPath.split("/").pop() || "file";
+      const asciiFallback =
+        fileName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "file";
+      const mime = inferAttachmentMime(fileName);
+      const forceDownload = shouldForceDownloadAttachment(fileName);
+      const downloadParam = c.req.query("download");
+      const wantsDownload = forceDownload || downloadParam === "1" || downloadParam === "true";
+
+      const headers: Record<string, string> = {
+        "Content-Type": mime,
+        "Content-Disposition": wantsDownload
+          ? buildAttachmentDisposition(fileName)
+          : `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+        "X-Content-Type-Options": "nosniff",
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=300",
+      };
+      if (forceDownload) {
+        headers["Content-Security-Policy"] = "default-src 'none'; sandbox";
+      } else if (mime === "image/svg+xml") {
+        headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+      }
+
+      const range = parseByteRange(c.req.header("range"), total);
+      if (range) {
+        headers["Content-Range"] = `bytes ${range.start}-${range.end}/${total}`;
+        headers["Content-Length"] = String(range.end - range.start + 1);
+        return new Response(buf.subarray(range.start, range.end + 1), {
+          status: 206,
+          headers,
+        });
+      }
+      headers["Content-Length"] = String(total);
+      return new Response(buf, { headers });
     } catch (err) {
       return nodeRouteError(c, err);
     }

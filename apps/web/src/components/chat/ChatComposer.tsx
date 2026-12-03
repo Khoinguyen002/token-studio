@@ -49,6 +49,12 @@ import { DRAFT_SESSION_ID, type PendingUploadFile } from "../../hooks/useStudioS
 import { buildApiAssetUrl } from "../../lib/api";
 import { guardClickAfterDismiss } from "../../lib/click-guard";
 import { cn } from "../../lib/cn";
+import {
+  appendDownloadParam,
+  mediaBaseName,
+  previewKindFromMime,
+  previewKindFromName,
+} from "../../lib/media";
 import { isAndroidApp } from "../../lib/notifications";
 import type { NotifyFn } from "../ToastViewport";
 import { Button, TOOLBAR_BTN } from "../ui/Button";
@@ -1144,6 +1150,64 @@ export const ChatComposer = memo(function ChatComposer({
                         <X className="w-2.5 h-2.5" strokeWidth={2.5} />
                       </Button>
                     </div>
+                  );
+                }
+                if (ctx.kind === "upload") {
+                  const displayName = ctx.name ?? (mediaBaseName(ctx.path) || ctx.path);
+                  const kind =
+                    previewKindFromMime(ctx.mimeType) ??
+                    previewKindFromName(displayName) ??
+                    "binary";
+                  return (
+                    <span
+                      key={`${ctx.path}-${idx}`}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-mono px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.11] text-zinc-200"
+                    >
+                      {ctx.previewUrl ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onPreviewImages(
+                              [
+                                {
+                                  src: buildApiAssetUrl(ctx.previewUrl!),
+                                  downloadSrc: buildApiAssetUrl(
+                                    appendDownloadParam(ctx.previewUrl!),
+                                  ),
+                                  name: displayName,
+                                  size: ctx.size,
+                                  mimeType: ctx.mimeType,
+                                  kind,
+                                },
+                              ],
+                              0,
+                            )
+                          }
+                          title={`Xem ${displayName}`}
+                          className="inline-flex items-center gap-1.5 hover:text-amber-200 transition-colors min-w-0"
+                        >
+                          <FileText className="w-3 h-3 text-amber-200/90 shrink-0" />
+                          <span className="truncate max-w-44">{displayName}</span>
+                        </button>
+                      ) : (
+                        <>
+                          <FileText className="w-3 h-3 text-amber-200/90 shrink-0" />
+                          <span className="truncate max-w-44">{displayName}</span>
+                        </>
+                      )}
+                      {ctx.size ? (
+                        <span className="text-[10px] text-zinc-500">{formatBytes(ctx.size)}</span>
+                      ) : null}
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        onClick={() => onRemoveContext(idx)}
+                        aria-label={`Remove ${displayName}`}
+                        className="-mr-1 text-zinc-400 hover:text-white"
+                      >
+                        <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
+                      </Button>
+                    </span>
                   );
                 }
                 return (

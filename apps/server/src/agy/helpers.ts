@@ -12,6 +12,11 @@ import type {
   PermissionMode,
   PermissionOption,
 } from "@studio/protocol";
+import {
+  MAX_INLINE_TEXT_BYTES,
+  MAX_INLINE_TEXT_CHARS,
+  isLikelyTextAttachment,
+} from "../workspace/security.js";
 
 export const MIN_RECOMMENDED_AGY_VERSION: readonly [number, number, number] = [1, 5, 10];
 
@@ -988,35 +993,103 @@ export function extractBackgroundTaskId(outputText: string): string | null {
   return m?.[1] ?? null;
 }
 
+export interface StagedAgyAttachment {
+  ok: boolean;
+  remotePath?: string;
+  size?: number;
+  mimeType?: string;
+  error?: string;
+}
+
+export const AGY_NATIVE_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+function normalizeUploadMime(mimeType?: string): string {
+  const raw = (mimeType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  return raw === "image/jpg" ? "image/jpeg" : raw;
+}
+
+function isNativeAgyImage(ctx: AttachedContext): boolean {
+  if (ctx.kind !== "upload") return false;
+  const mime = normalizeUploadMime(ctx.mimeType);
+  if (mime) {
+    return AGY_NATIVE_IMAGE_MIMES.has(mime);
+  }
+  const ext = path.extname(ctx.name || ctx.path || "").toLowerCase();
+  return ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp" || ext === ".gif";
+}
+
+function inferNativeImageMime(displayName: string, normalizedMime: string): string {
+  if (normalizedMime) return normalizedMime;
+  const ext = path.extname(displayName).toLowerCase();
+  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  if (ext === ".webp") return "image/webp";
+  if (ext === ".gif") return "image/gif";
+  return "image/png";
+}
+
+function formatAttachmentSizeLabel(size?: number): string {
+  if (typeof size !== "number" || !Number.isFinite(size) || size < 0) return "";
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/**
+ * Determine whether an uploaded attachment must be staged onto the remote node
+ * instead of being sent inline in the ACP prompt (images go natively; small valid
+ * UTF-8 text files go inline; binaries & oversized text files are staged).
+ */
+export function shouldStageAgyUpload(ctx: AttachedContext): boolean {
+  if (ctx.kind !== "upload" || !ctx.path) return false;
+  if (isNativeAgyImage(ctx)) return false;
+
+  const displayName = ctx.name || path.basename(ctx.path);
+  const mime = ctx.mimeType ?? "";
+  try {
+    if (fs.existsSync(ctx.path)) {
+      const stat = fs.statSync(ctx.path);
+      if (stat.size <= MAX_INLINE_TEXT_BYTES) {
+        const buf = fs.readFileSync(ctx.path);
+        if (isLikelyTextAttachment(displayName, mime, buf)) {
+          const utf8 = buf.toString("utf8");
+          if (utf8.length <= MAX_INLINE_TEXT_CHARS) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+  } catch {
+    return true;
+  }
+
+  if (typeof ctx.selection === "string" && ctx.selection.length <= MAX_INLINE_TEXT_CHARS) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Strict Thin Client prompt builder:
  * Sends ONLY the human-typed prompt plus any explicit user attachments
- * (uploaded images as ACP `image` content blocks, user-selected workspace context).
+ * (uploaded raster images as ACP `image` content blocks, staged remote-node paths
+ * for binary/large files, small validated UTF-8 text uploads, and workspace context).
  * Never injects system instructions, tool schemas, or replayed history.
  */
 export function buildThinClientPromptBlocks(
   prompt: string,
   attachedContext?: AttachedContext[],
+  stagedAttachments?: ReadonlyMap<string, StagedAgyAttachment>,
 ): Array<Record<string, unknown>> {
   const blocks: Array<Record<string, unknown>> = [];
 
   if (attachedContext && attachedContext.length > 0) {
     for (const ctx of attachedContext) {
-      if (ctx.kind === "upload" && ctx.mimeType?.startsWith("image/") && ctx.path) {
-        try {
-          if (fs.existsSync(ctx.path)) {
-            const buf = fs.readFileSync(ctx.path);
-            blocks.push({
-              type: "image",
-              mimeType: ctx.mimeType,
-              data: buf.toString("base64"),
-            });
-            continue;
-          }
-        } catch {
-          // fall through to text mention if unreadable
-        }
-      }
       if (ctx.kind === "workspace" && ctx.selection) {
         const header = ctx.startLine && ctx.endLine
           ? `${ctx.path}:${ctx.startLine}-${ctx.endLine}`
@@ -1025,22 +1098,92 @@ export function buildThinClientPromptBlocks(
           type: "text",
           text: `Attached context (${header}):\n\`\`\`\n${ctx.selection}\n\`\`\``,
         });
-      } else if (ctx.kind === "upload" && ctx.name && !ctx.mimeType?.startsWith("image/")) {
-        try {
-          if (ctx.path && fs.existsSync(ctx.path)) {
-            const stat = fs.statSync(ctx.path);
-            if (stat.size <= 256 * 1024) {
-              const rawText = fs.readFileSync(ctx.path, "utf8");
+        continue;
+      }
+
+      if (ctx.kind !== "upload") continue;
+
+      const displayName = ctx.name || (ctx.path ? path.basename(ctx.path) : "attachment");
+      const normalizedMime = normalizeUploadMime(ctx.mimeType);
+
+      if (isNativeAgyImage(ctx)) {
+        const effectiveMime = inferNativeImageMime(displayName, normalizedMime);
+        if (ctx.path) {
+          try {
+            if (fs.existsSync(ctx.path)) {
+              const buf = fs.readFileSync(ctx.path);
               blocks.push({
-                type: "text",
-                text: `Attached file (${ctx.name}):\n\`\`\`\n${rawText}\n\`\`\``,
+                type: "image",
+                mimeType: effectiveMime,
+                data: buf.toString("base64"),
               });
               continue;
             }
+          } catch {
+            // fall through to missing/unreadable note
+          }
+        }
+        blocks.push({
+          type: "text",
+          text: `[Attached image: ${displayName} (${effectiveMime}) — file is missing or unreadable on hub.]`,
+        });
+        continue;
+      }
+
+      const staged = ctx.path ? stagedAttachments?.get(ctx.path) : undefined;
+      const mimeLabel = ctx.mimeType?.trim() || "application/octet-stream";
+      const sizeLabel = formatAttachmentSizeLabel(staged?.size ?? ctx.size);
+      const metaLabel = sizeLabel ? `${mimeLabel}, ${sizeLabel}` : mimeLabel;
+
+      if (staged) {
+        if (staged.ok && staged.remotePath) {
+          blocks.push({
+            type: "text",
+            text: [
+              `[Attached file: ${displayName} (${metaLabel})]`,
+              `Saved on this machine at: ${staged.remotePath}`,
+              "Read or inspect it directly from that path (e.g. `read_file` for PDF/audio/video/images/text, or shell/Python tools for `.xlsx`/`.docx`/archives).",
+            ].join("\n"),
+          });
+        } else {
+          blocks.push({
+            type: "text",
+            text: `[Attached file: ${displayName} (${metaLabel}) — failed to transfer from hub to this machine: ${staged.error || "unknown error"}. Inform the user that this attachment could not be accessed.]`,
+          });
+        }
+        continue;
+      }
+
+      let inlinedText: string | null = null;
+      if (ctx.path && fs.existsSync(ctx.path)) {
+        try {
+          const stat = fs.statSync(ctx.path);
+          if (stat.size <= MAX_INLINE_TEXT_BYTES) {
+            const buf = fs.readFileSync(ctx.path);
+            if (isLikelyTextAttachment(displayName, mimeLabel, buf)) {
+              const text = buf.toString("utf8");
+              if (text.length <= MAX_INLINE_TEXT_CHARS) {
+                inlinedText = text;
+              }
+            }
           }
         } catch {
-          // ignore
+          // fall through to non-inlineable notice
         }
+      } else if (typeof ctx.selection === "string" && ctx.selection.length <= MAX_INLINE_TEXT_CHARS) {
+        inlinedText = ctx.selection;
+      }
+
+      if (inlinedText !== null) {
+        blocks.push({
+          type: "text",
+          text: `Attached file (${displayName}):\n\`\`\`\n${inlinedText}\n\`\`\``,
+        });
+      } else {
+        blocks.push({
+          type: "text",
+          text: `[Attached file: ${displayName} (${metaLabel}) — binary or large file could not be inlined and was not transferred to this machine.]`,
+        });
       }
     }
   }

@@ -23,6 +23,7 @@ import {
   type UsageMetrics,
 } from "@studio/protocol";
 import type { LoggerBus } from "../logging/bus.js";
+import { resolveNodeScopedPath } from "../nodes/paths.js";
 import type { SfClient } from "../nodes/sf-client.js";
 import {
   buildArtifactRecord,
@@ -47,6 +48,8 @@ import {
   parseElicitationFields,
   pickAcpModeValue,
   resolveAcpToolName,
+  shouldStageAgyUpload,
+  type StagedAgyAttachment,
 } from "./helpers.js";
 import {
   AcpJsonRpcError,
@@ -67,6 +70,9 @@ const IDLE_SWEEP_INTERVAL_MS = 30_000;
 const INIT_TIMEOUT_MS = 25_000;
 const AUTONOMOUS_SETTLE_IDLE_MS = 3_500;
 const RECENT_TEXT_TAIL_MAX_CHARS = 512;
+const MAX_STAGE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const LEGACY_SF_WRITE_LIMIT_BYTES = 4 * 1024 * 1024;
+const STAGE_ATTACHMENT_TIMEOUT_MS = 45_000;
 
 const AGY_QUOTA_OR_AUTH_WARNING_RE =
   /⚠[^\n]*(?:quota\s+(?:reached|exceeded|limit)|individual quota|resource_exhausted|not logged in|authentication required|sign in|unauthorized)/i;
@@ -91,6 +97,7 @@ interface PendingElicitationEntry {
 interface AgySessionSlot {
   sessionId: string;
   nodeId: string;
+  platform?: string | null;
   projectPath: string;
   absCwd: string;
   binary: string;
@@ -147,6 +154,12 @@ export interface AgyRuntimeManagerOptions {
   execVersionCheck?: (nodeId: string, binary: string) => Promise<{ installed: boolean; version?: string; binaryPath?: string; error?: string }>;
   execQuotaCheck?: (nodeId: string, binary: string) => Promise<{ exitCode: number; output: string }>;
   isNodeOnline?: (nodeId: string) => Promise<{ online: boolean; platform?: string | null }>;
+  stageAttachmentFile?: (params: {
+    nodeId: string;
+    path: string;
+    contentBase64: string;
+    signal?: AbortSignal;
+  }) => Promise<{ ok: boolean; absPath?: string; error?: string }>;
   callbacks?: AgyRuntimeManagerCallbacks;
 }
 
@@ -195,6 +208,7 @@ export class AgyAcpRuntimeManager {
   private readonly customExecVersionCheck?: AgyRuntimeManagerOptions["execVersionCheck"];
   private readonly customExecQuotaCheck?: AgyRuntimeManagerOptions["execQuotaCheck"];
   private readonly customIsNodeOnline?: AgyRuntimeManagerOptions["isNodeOnline"];
+  private readonly customStageAttachmentFile?: AgyRuntimeManagerOptions["stageAttachmentFile"];
   private callbacks: AgyRuntimeManagerCallbacks;
 
   private readonly slots = new Map<string, AgySessionSlot>();
@@ -225,6 +239,7 @@ export class AgyAcpRuntimeManager {
     this.customExecVersionCheck = opts.execVersionCheck;
     this.customExecQuotaCheck = opts.execQuotaCheck;
     this.customIsNodeOnline = opts.isNodeOnline;
+    this.customStageAttachmentFile = opts.stageAttachmentFile;
     this.callbacks = opts.callbacks ?? {};
 
     this.loadPersistentCache();
@@ -1145,6 +1160,7 @@ export class AgyAcpRuntimeManager {
     const slot: AgySessionSlot = {
       sessionId: params.sessionId,
       nodeId: params.nodeId,
+      platform,
       projectPath: params.projectPath,
       absCwd,
       binary,
@@ -1343,6 +1359,178 @@ export class AgyAcpRuntimeManager {
     await trySet(modeOpt, targetMode);
   }
 
+  private async stageTurnUploadsToNode(
+    slot: AgySessionSlot,
+    sessionId: string,
+    attachedContext: AttachedContext[] | undefined,
+    signal: AbortSignal,
+  ): Promise<Map<string, StagedAgyAttachment>> {
+    const results = new Map<string, StagedAgyAttachment>();
+    if (!attachedContext || attachedContext.length === 0) {
+      return results;
+    }
+
+    const isWindows = /^win/i.test(slot.platform?.trim() || "");
+    const safeSessionId = sessionId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) || "session";
+
+    for (const ctx of attachedContext) {
+      if (!ctx.path || results.has(ctx.path) || !shouldStageAgyUpload(ctx)) {
+        continue;
+      }
+
+      if (!fs.existsSync(ctx.path)) {
+        results.set(ctx.path, {
+          ok: false,
+          size: ctx.size,
+          mimeType: ctx.mimeType,
+          error: "Attachment file not found on hub.",
+        });
+        continue;
+      }
+
+      let bytes: Buffer;
+      try {
+        bytes = fs.readFileSync(ctx.path);
+      } catch (err) {
+        results.set(ctx.path, {
+          ok: false,
+          size: ctx.size,
+          mimeType: ctx.mimeType,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        continue;
+      }
+
+      if (bytes.length > MAX_STAGE_ATTACHMENT_BYTES) {
+        results.set(ctx.path, {
+          ok: false,
+          size: bytes.length,
+          mimeType: ctx.mimeType,
+          error: `File exceeds 10 MB transfer limit (${bytes.length} bytes).`,
+        });
+        continue;
+      }
+
+      if (!this.customStageAttachmentFile && !this.sfClient?.isConfigured()) {
+        results.set(ctx.path, {
+          ok: false,
+          size: bytes.length,
+          mimeType: ctx.mimeType,
+          error: "Remote file transfer (ssh-fleet) is not configured.",
+        });
+        continue;
+      }
+
+      const rawBase = path.basename(ctx.path) || ctx.name || "attachment";
+      const safeFile =
+        rawBase
+          .replace(/[^a-zA-Z0-9._-]/g, "_")
+          .replace(/^\.+/, "")
+          .slice(0, 120) || "attachment";
+
+      let nodeWritePath = `/tmp/studio-attachments/${safeSessionId}/${safeFile}`;
+      let fallbackRemotePath = nodeWritePath;
+      if (isWindows) {
+        const rawDest = `.studio-attachments/${safeSessionId}/${safeFile}`;
+        const scoped = resolveNodeScopedPath(slot.projectPath, rawDest, false, {
+          allowTmp: false,
+        });
+        if (!scoped.ok) {
+          results.set(ctx.path, {
+            ok: false,
+            size: bytes.length,
+            mimeType: ctx.mimeType,
+            error: scoped.error,
+          });
+          continue;
+        }
+        nodeWritePath = scoped.nodePath;
+        fallbackRemotePath = path.win32.join(slot.absCwd, rawDest);
+      }
+
+      const contentBase64 = bytes.toString("base64");
+      try {
+        if (this.customStageAttachmentFile) {
+          const customRes = await this.customStageAttachmentFile({
+            nodeId: slot.nodeId,
+            path: nodeWritePath,
+            contentBase64,
+            signal,
+          });
+          if (!customRes.ok) {
+            results.set(ctx.path, {
+              ok: false,
+              size: bytes.length,
+              mimeType: ctx.mimeType,
+              error: customRes.error || "Failed to transfer attachment to remote node.",
+            });
+          } else {
+            results.set(ctx.path, {
+              ok: true,
+              remotePath: customRes.absPath?.trim() || fallbackRemotePath,
+              size: bytes.length,
+              mimeType: ctx.mimeType,
+            });
+          }
+          continue;
+        }
+
+        const sfRes = await this.sfClient!.fsRequest(
+          slot.nodeId,
+          {
+            op: "write",
+            path: nodeWritePath,
+            content_b64: contentBase64,
+          },
+          STAGE_ATTACHMENT_TIMEOUT_MS,
+          signal,
+        );
+        if (!sfRes.ok) {
+          let errText = sfRes.error || "Remote write failed.";
+          if (
+            bytes.length > LEGACY_SF_WRITE_LIMIT_BYTES &&
+            /exceeds|frame payload too large|FS stream closed/i.test(errText)
+          ) {
+            errText = `${errText}. Remote sf agent may be older than v1.5.3 (4 MiB write cap) — update sf on that node via Nodes UI or "sf update".`;
+          }
+          results.set(ctx.path, {
+            ok: false,
+            size: bytes.length,
+            mimeType: ctx.mimeType,
+            error: errText,
+          });
+          continue;
+        }
+
+        results.set(ctx.path, {
+          ok: true,
+          remotePath: sfRes.abs_path?.trim() || fallbackRemotePath,
+          size: bytes.length,
+          mimeType: ctx.mimeType,
+        });
+      } catch (err) {
+        if (signal.aborted) {
+          throw err;
+        }
+        let errText = err instanceof Error ? err.message : String(err);
+        if (
+          bytes.length > LEGACY_SF_WRITE_LIMIT_BYTES &&
+          /exceeds|frame payload too large|FS stream closed/i.test(errText)
+        ) {
+          errText = `${errText}. Remote sf agent may be older than v1.5.3 (4 MiB write cap) — update sf on that node via Nodes UI or "sf update".`;
+        }
+        results.set(ctx.path, {
+          ok: false,
+          size: bytes.length,
+          mimeType: ctx.mimeType,
+          error: errText,
+        });
+      }
+    }
+
+    return results;
+  }
+
   async runTurn(params: AgyRunTurnParams): Promise<RunTurnResult> {
     const slot = await this.ensureSessionSlot({
       sessionId: params.sessionId,
@@ -1393,7 +1581,17 @@ export class AgyAcpRuntimeManager {
 
     let turnQuotaOrAuthError: "auth" | "quota" | null = null;
     try {
-      const promptBlocks = buildThinClientPromptBlocks(params.prompt, params.attachedContext);
+      const stagedAttachments = await this.stageTurnUploadsToNode(
+        slot,
+        params.sessionId,
+        params.attachedContext,
+        params.signal,
+      );
+      const promptBlocks = buildThinClientPromptBlocks(
+        params.prompt,
+        params.attachedContext,
+        stagedAttachments,
+      );
       const res = await slot.conn.sendRequest("session/prompt", {
         sessionId: slot.externalSessionId,
         prompt: promptBlocks,
