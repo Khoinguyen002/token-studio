@@ -10,7 +10,8 @@ import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "../../ui/Button";
 
-GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+// Bust 1-year immutable cache on worker URLs previously served as application/octet-stream.
+GlobalWorkerOptions.workerSrc = `${pdfWorkerUrl}${pdfWorkerUrl.includes("?") ? "&" : "?"}v=2`;
 
 interface PdfPageCanvasProps {
   pdfDoc: PDFDocumentProxy;

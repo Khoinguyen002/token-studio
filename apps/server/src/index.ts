@@ -362,16 +362,26 @@ app.get("*", (c) => {
     candidate.startsWith(webDistDir) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
       ? candidate
       : path.join(webDistDir, "index.html");
-  const ext = path.extname(safeTarget);
+  const ext = path.extname(safeTarget).toLowerCase();
   const mime: Record<string, string> = {
     ".html": "text/html; charset=utf-8",
     ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".cjs": "application/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".svg": "image/svg+xml",
     ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
     ".ico": "image/x-icon",
+    ".woff": "font/woff",
     ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".wasm": "application/wasm",
     ".json": "application/json",
+    ".map": "application/json",
     ".webmanifest": "application/manifest+json; charset=utf-8",
   };
   const cacheControl =
