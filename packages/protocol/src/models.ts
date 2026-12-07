@@ -86,6 +86,15 @@ export const TOKEN_PLAN_MODELS: readonly TokenPlanModel[] = [
     contextWindow: 262_144,
   },
   {
+    id: "glm-5.4",
+    label: "GLM 5.4",
+    vendor: "Zhipu",
+    tier: "flagship",
+    capabilities: ["text", "reasoning", "vision"],
+    modality: "chat",
+    contextWindow: 1_000_000,
+  },
+  {
     id: "glm-5.3",
     label: "GLM 5.3",
     vendor: "Zhipu",
@@ -203,11 +212,85 @@ function formatModelLabel(modelId: string): string {
     .join(" ");
 }
 
+export type CodexReasoningEffort = "low" | "medium" | "high";
+
+export interface CodexReasoningLevelOption {
+  effort: CodexReasoningEffort;
+  description: string;
+}
+
+export interface CodexReasoningConfig {
+  defaultLevel: CodexReasoningEffort;
+  supportedLevels: readonly CodexReasoningLevelOption[];
+}
+
+const DEFAULT_CODEX_REASONING_LEVELS: readonly CodexReasoningLevelOption[] = [
+  { effort: "low", description: "Fast responses with lighter reasoning" },
+  { effort: "medium", description: "Balances speed and reasoning depth" },
+  { effort: "high", description: "Greater reasoning depth for complex problems" },
+];
+
+// GLM 5.3+ rejects `reasoning_effort: "medium"` on DashScope/Z.ai (only low/high/max allowed).
+const GLM_STRICT_CODEX_REASONING_LEVELS: readonly CodexReasoningLevelOption[] = [
+  { effort: "low", description: "Fast responses with lighter reasoning" },
+  { effort: "high", description: "Greater reasoning depth for complex problems" },
+];
+
+/**
+ * Returns true for Zhipu GLM 5.3+ / 6+ models that reject `"medium"` and only accept
+ * `low` | `high` | `max` for `reasoning_effort`.
+ */
+export function isGlmStrictReasoningEffortModel(modelId: string): boolean {
+  return /(?:^|\/)glm-(?:5\.(?:[3-9]|\d{2,})|[6-9])(?:$|\b|[-._])/i.test(modelId.trim());
+}
+
+/**
+ * Returns the Codex CLI `model-catalog.local.json` reasoning configuration for `modelId`.
+ */
+export function getCodexReasoningConfig(modelId: string): CodexReasoningConfig {
+  if (isGlmStrictReasoningEffortModel(modelId)) {
+    return {
+      defaultLevel: "high",
+      supportedLevels: GLM_STRICT_CODEX_REASONING_LEVELS,
+    };
+  }
+  return {
+    defaultLevel: "medium",
+    supportedLevels: DEFAULT_CODEX_REASONING_LEVELS,
+  };
+}
+
+/**
+ * Normalizes an OpenAI `reasoning.effort` / `reasoning_effort` value for models with stricter
+ * upstream enums (such as GLM 5.3+/5.4). Leaves unsupported/unrecognized models untouched.
+ */
+export function normalizeReasoningEffortForModel(modelId: string, effort: string): string {
+  if (!isGlmStrictReasoningEffortModel(modelId)) {
+    return effort;
+  }
+  const normalized = effort.trim().toLowerCase();
+  switch (normalized) {
+    case "low":
+    case "high":
+    case "max":
+      return normalized;
+    case "medium":
+      return "high";
+    case "minimal":
+    case "none":
+      return "low";
+    case "xhigh":
+      return "max";
+    default:
+      return effort;
+  }
+}
+
 export function getModelContextWindow(modelId: string): number {
   const known = KNOWN_MODEL_MAP.get(modelId);
   if (known?.contextWindow) return known.contextWindow;
   const trimmed = modelId.trim();
-  if (/^(qwen4|qwen3\.8|deepseek-v4\.1|glm-5\.3)/i.test(trimmed)) {
+  if (/^(qwen4|qwen3\.8|deepseek-v4\.1|glm-5\.(?:[3-9]|\d{2,})|glm-[6-9])/i.test(trimmed)) {
     return 1_000_000;
   }
   if (/^gemini-/i.test(trimmed)) {

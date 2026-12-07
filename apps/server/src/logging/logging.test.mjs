@@ -1,9 +1,31 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createAccumulator, finalizeToolCalls, parseSseDataEvent } from "../../dist/logging/llm-proxy.js";
+import { getRequestListener } from "@hono/node-server";
+import { CodexAdapter } from "@studio/adapters";
+import {
+  getCodexReasoningConfig,
+  getModelContextWindow,
+  isGlmStrictReasoningEffortModel,
+  normalizeReasoningEffortForModel,
+  TOKEN_PLAN_MODELS,
+} from "@studio/protocol";
+import { Hono } from "hono";
+import { LoggerBus } from "../../dist/logging/bus.js";
+import {
+  createAccumulator,
+  finalizeToolCalls,
+  hasOpenAiReasoningEffort,
+  isReasoningEffortBadRequest,
+  LlmProxyManager,
+  normalizeOpenAiReasoningRequest,
+  parseSseDataEvent,
+  stripOpenAiReasoningRequest,
+} from "../../dist/logging/llm-proxy.js";
 import { LogStore } from "../../dist/logging/store.js";
 
 test("parseSseDataEvent + finalizeToolCalls does not double-count Responses API function_call events", () => {
@@ -220,5 +242,427 @@ test("parseSseDataEvent normalizes Anthropic usage and LogStore computes bounded
   } finally {
     store.close();
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("protocol GLM 5.3+/5.4 catalog, context window, and reasoning_effort helpers", () => {
+  const glm54 = TOKEN_PLAN_MODELS.find((m) => m.id === "glm-5.4");
+  assert.ok(glm54, "glm-5.4 must be present in TOKEN_PLAN_MODELS");
+  assert.equal(glm54.contextWindow, 1_000_000);
+  assert.ok(glm54.capabilities.includes("vision"));
+
+  assert.equal(getModelContextWindow("glm-5.4"), 1_000_000);
+  assert.equal(getModelContextWindow("glm-5.3"), 1_000_000);
+  assert.equal(getModelContextWindow("glm-5.5"), 1_000_000);
+  assert.equal(getModelContextWindow("glm-5.2"), 262_144);
+
+  for (const strictId of ["glm-5.3", "glm-5.4", "glm-5.3-flash", "ZHIPU/GLM-5.4", "glm-5.10", "glm-6"]) {
+    assert.equal(isGlmStrictReasoningEffortModel(strictId), true, `expected strict for ${strictId}`);
+  }
+  for (const normalId of ["glm-5.2", "glm-5", "qwen4-max", "deepseek-v4-pro"]) {
+    assert.equal(isGlmStrictReasoningEffortModel(normalId), false, `expected non-strict for ${normalId}`);
+  }
+
+  const glmCfg = getCodexReasoningConfig("glm-5.4");
+  assert.equal(glmCfg.defaultLevel, "high");
+  assert.deepEqual(glmCfg.supportedLevels.map((l) => l.effort), ["low", "high"]);
+
+  const qwenCfg = getCodexReasoningConfig("qwen4-max");
+  assert.equal(qwenCfg.defaultLevel, "medium");
+  assert.deepEqual(qwenCfg.supportedLevels.map((l) => l.effort), ["low", "medium", "high"]);
+
+  assert.equal(normalizeReasoningEffortForModel("glm-5.4", "medium"), "high");
+  assert.equal(normalizeReasoningEffortForModel("glm-5.4", "minimal"), "low");
+  assert.equal(normalizeReasoningEffortForModel("glm-5.4", "none"), "low");
+  assert.equal(normalizeReasoningEffortForModel("glm-5.4", "xhigh"), "max");
+  assert.equal(normalizeReasoningEffortForModel("glm-5.4", "low"), "low");
+  assert.equal(normalizeReasoningEffortForModel("glm-5.4", "high"), "high");
+  assert.equal(normalizeReasoningEffortForModel("glm-5.4", "max"), "max");
+  assert.equal(normalizeReasoningEffortForModel("qwen4-max", "medium"), "medium");
+  assert.equal(normalizeReasoningEffortForModel("qwen4-max", "none"), "none");
+});
+
+test("llm-proxy pure reasoning helpers normalize, strip, and match 400 errors", () => {
+  const normResp = normalizeOpenAiReasoningRequest({
+    model: "glm-5.4",
+    reasoning: { effort: "medium", summary: "auto" },
+  });
+  assert.equal(normResp.mutated, true);
+  assert.deepEqual(normResp.body.reasoning, { effort: "high", summary: "auto" });
+
+  const normChat = normalizeOpenAiReasoningRequest({
+    model: "glm-5.4",
+    reasoning_effort: "medium",
+  });
+  assert.equal(normChat.mutated, true);
+  assert.equal(normChat.body.reasoning_effort, "high");
+
+  const normQwen = normalizeOpenAiReasoningRequest({
+    model: "qwen4-max",
+    reasoning: { effort: "medium" },
+  });
+  assert.equal(normQwen.mutated, false);
+
+  const orig = {
+    model: "custom-model",
+    stream: true,
+    reasoning: { effort: "medium" },
+    reasoning_effort: "medium",
+  };
+  const stripped = stripOpenAiReasoningRequest(orig);
+  assert.equal(stripped.stripped, true);
+  assert.equal("reasoning" in stripped.body, false);
+  assert.equal("reasoning_effort" in stripped.body, false);
+  assert.equal(stripped.body.stream, true);
+  assert.equal("reasoning" in orig, true);
+
+  assert.equal(hasOpenAiReasoningEffort({ reasoning: { effort: "medium" } }), true);
+  assert.equal(hasOpenAiReasoningEffort({ reasoning_effort: "low" }), true);
+  assert.equal(hasOpenAiReasoningEffort({ reasoning: { summary: "auto" } }), false);
+
+  assert.equal(
+    isReasoningEffortBadRequest(
+      400,
+      '{"error":{"message":"<400> InternalError.Algo.InvalidParameter: Invalid value for parameter reasoning_effort."}}',
+    ),
+    true,
+  );
+  assert.equal(isReasoningEffortBadRequest(400, '{"error":{"message":"Invalid API key"}}'), false);
+  assert.equal(isReasoningEffortBadRequest(500, "Invalid value for parameter reasoning_effort"), false);
+});
+
+async function startProxyHarness(onUpstreamRequest) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ts-proxy-test-"));
+  const store = new LogStore({ logsDir: tmp, redactContext: { getExactSecrets: () => ["sk-real-secret"] } });
+  const bus = new LoggerBus(store);
+  const upstreamRequests = [];
+
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const parsed = raw ? JSON.parse(raw) : null;
+      const entry = { method: req.method, url: req.url, body: parsed };
+      upstreamRequests.push(entry);
+      onUpstreamRequest(entry, res, upstreamRequests.length);
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const upstreamPort = upstream.address().port;
+
+  let proxyServer;
+  let proxyManager;
+  const app = new Hono();
+  app.all("/llm-proxy/*", (c) => proxyManager.handleProxyRequest(c));
+  proxyServer = http.createServer(getRequestListener(app.fetch));
+  await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+  const proxyPort = proxyServer.address().port;
+
+  proxyManager = new LlmProxyManager({
+    port: proxyPort,
+    store,
+    bus,
+    redactContext: { getExactSecrets: () => ["sk-real-secret"] },
+    openaiUpstreamBase: `http://127.0.0.1:${upstreamPort}/v1`,
+  });
+
+  return {
+    store,
+    proxyManager,
+    upstreamRequests,
+    async cleanup() {
+      proxyManager.disposeAll();
+      await new Promise((resolve) => proxyServer.close(resolve));
+      await new Promise((resolve) => upstream.close(resolve));
+      store.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    },
+  };
+}
+
+function writeMinimalResponsesSse(res, model, text) {
+  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+  const sendEv = (type, payload) => {
+    res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`);
+  };
+  const msgItem = {
+    id: "msg_1",
+    type: "message",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text }],
+  };
+  sendEv("response.created", {
+    response: { id: "resp_1", model, status: "in_progress", output: [] },
+  });
+  sendEv("response.output_item.added", {
+    output_index: 0,
+    item: { id: "msg_1", type: "message", role: "assistant", content: [] },
+  });
+  sendEv("response.output_text.delta", {
+    item_id: "msg_1",
+    output_index: 0,
+    content_index: 0,
+    delta: text,
+  });
+  sendEv("response.output_item.done", {
+    output_index: 0,
+    item: msgItem,
+  });
+  sendEv("response.completed", {
+    response: {
+      id: "resp_1",
+      model,
+      status: "completed",
+      output: [msgItem],
+      usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13 },
+    },
+  });
+  res.end();
+}
+
+test("LlmProxyManager normalizes glm-5.4 reasoning effort and retries once on reasoning_effort 400", async () => {
+  let scenario = "responses-glm";
+  const harness = await startProxyHarness((_req, res, count) => {
+    if (scenario === "responses-glm") {
+      writeMinimalResponsesSse(res, "glm-5.4", "normalized-ok");
+      return;
+    }
+    if (scenario === "chat-glm") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        id: "chat_1",
+        model: "glm-5.4",
+        choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "chat-ok" } }],
+        usage: { prompt_tokens: 5, completion_tokens: 2 },
+      }));
+      return;
+    }
+    if (scenario === "retry-on-400") {
+      if (count === 1) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          error: { message: "<400> InternalError.Algo.InvalidParameter: Invalid value for parameter reasoning_effort." },
+        }));
+      } else {
+        writeMinimalResponsesSse(res, "custom-strict-model", "fallback-ok");
+      }
+      return;
+    }
+    if (scenario === "other-400") {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Invalid API key" } }));
+    }
+  });
+
+  try {
+    // 1. Responses API glm-5.4: medium -> high before upstream
+    const ac1 = new AbortController();
+    const cfg1 = harness.proxyManager.issueTurnProxyConfig({
+      sessionId: "s-1",
+      turnId: "t-1",
+      traceId: "tr-1",
+      adapterId: "codex",
+      realApiKey: "sk-real-secret",
+      turnAbortSignal: ac1.signal,
+    });
+    const res1 = await fetch(`${cfg1.openaiBaseUrl}/responses`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${cfg1.ephemeralToken}`,
+      },
+      body: JSON.stringify({
+        model: "glm-5.4",
+        stream: true,
+        reasoning: { effort: "medium", summary: "auto" },
+        input: [{ role: "user", content: "hi" }],
+      }),
+    });
+    assert.equal(res1.status, 200);
+    const body1 = await res1.text();
+    assert.ok(body1.includes("normalized-ok"));
+    assert.equal(harness.upstreamRequests.length, 1);
+    assert.deepEqual(harness.upstreamRequests[0].body.reasoning, { effort: "high", summary: "auto" });
+
+    // 2. Chat Completions glm-5.4: reasoning_effort medium -> high
+    scenario = "chat-glm";
+    harness.upstreamRequests.length = 0;
+    const res2 = await fetch(`${cfg1.openaiBaseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${cfg1.ephemeralToken}`,
+      },
+      body: JSON.stringify({
+        model: "glm-5.4",
+        stream: false,
+        reasoning_effort: "medium",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    assert.equal(res2.status, 200);
+    const json2 = await res2.json();
+    assert.equal(json2.choices[0].message.content, "chat-ok");
+    assert.equal(harness.upstreamRequests.length, 1);
+    assert.equal(harness.upstreamRequests[0].body.reasoning_effort, "high");
+
+    // 3. Unlisted model gets reasoning_effort 400 -> proxy strips reasoning & retries once
+    scenario = "retry-on-400";
+    harness.upstreamRequests.length = 0;
+    const res3 = await fetch(`${cfg1.openaiBaseUrl}/responses`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${cfg1.ephemeralToken}`,
+      },
+      body: JSON.stringify({
+        model: "custom-strict-model",
+        stream: true,
+        reasoning: { effort: "medium", summary: "auto" },
+        input: [{ role: "user", content: "hi" }],
+      }),
+    });
+    assert.equal(res3.status, 200);
+    const body3 = await res3.text();
+    assert.ok(body3.includes("fallback-ok"));
+    assert.equal(harness.upstreamRequests.length, 2);
+    assert.deepEqual(harness.upstreamRequests[0].body.reasoning, { effort: "medium", summary: "auto" });
+    assert.equal("reasoning" in harness.upstreamRequests[1].body, false);
+    assert.equal("reasoning_effort" in harness.upstreamRequests[1].body, false);
+
+    const sysLogs = harness.store.listSystemLogs({ limit: 20 }).filter((l) => l.event === "llm.request.retry_without_reasoning");
+    assert.equal(sysLogs.length, 1);
+
+    // 4. Unrelated 400 -> no retry, forwards exact 400 body
+    scenario = "other-400";
+    harness.upstreamRequests.length = 0;
+    const res4 = await fetch(`${cfg1.openaiBaseUrl}/responses`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${cfg1.ephemeralToken}`,
+      },
+      body: JSON.stringify({
+        model: "custom-strict-model",
+        stream: true,
+        reasoning: { effort: "medium", summary: "auto" },
+        input: [{ role: "user", content: "hi" }],
+      }),
+    });
+    assert.equal(res4.status, 400);
+    const body4 = await res4.text();
+    assert.ok(body4.includes("Invalid API key"));
+    assert.equal(harness.upstreamRequests.length, 1);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("CodexAdapter.runTurn sends reasoning.effort=high for glm-5.4 and suppresses benign stdin stderr on turn.failed", async (t) => {
+  const codexProbe = spawnSync("codex", ["--version"], { stdio: "ignore" });
+  if (codexProbe.error || codexProbe.status !== 0) {
+    if (process.env.CI_REQUIRE_CODEX === "1") {
+      assert.fail("codex CLI binary is required when CI_REQUIRE_CODEX=1");
+    }
+    t.diagnostic("codex CLI not installed; skipping CodexAdapter glm-5.4 integration test");
+    return;
+  }
+
+  let failWith400 = false;
+  const capturedBodies = [];
+  const directServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      capturedBodies.push(body);
+      if (failWith400) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          error: { message: "<400> InternalError.Algo.InvalidParameter: Invalid value for parameter reasoning_effort." },
+        }));
+      } else {
+        writeMinimalResponsesSse(res, "glm-5.4", "direct-ok");
+      }
+    });
+  });
+  await new Promise((resolve) => directServer.listen(0, "127.0.0.1", resolve));
+  const directPort = directServer.address().port;
+
+  const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codex-glm-cfg-"));
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codex-glm-work-"));
+  const prevStudioConfigDir = process.env.STUDIO_CONFIG_DIR;
+  process.env.STUDIO_CONFIG_DIR = cfgDir;
+
+  try {
+    const adapter = new CodexAdapter();
+
+    // 1. Direct to mock upstream (no proxy normalization) to prove CodexAdapter itself emits effort="high"
+    const events1 = [];
+    const res1 = await adapter.runTurn(
+      {
+        sessionId: "sess-glm-1",
+        turnId: "turn-glm-1",
+        prompt: "Reply ok",
+        workspaceRoot: workDir,
+        model: "glm-5.4",
+        apiKey: "sk-real-secret",
+        permissionMode: "plan",
+        proxyConfig: {
+          anthropicBaseUrl: `http://127.0.0.1:${directPort}/anthropic`,
+          openaiBaseUrl: `http://127.0.0.1:${directPort}/v1`,
+          ephemeralToken: "sk-test-token",
+        },
+      },
+      (ev) => events1.push(ev),
+      new AbortController().signal,
+    );
+    assert.equal(res1.aborted, false);
+    assert.equal(capturedBodies.length, 1);
+    assert.equal(capturedBodies[0].model, "glm-5.4");
+    assert.equal(capturedBodies[0].reasoning?.effort, "high");
+    assert.equal(events1.some((e) => e.type === "error"), false);
+
+    // 2. When upstream returns 400 reasoning_effort error, CodexAdapter emits CODEX_TURN_ERROR
+    // and resolves cleanly without rejecting with "Reading additional input from stdin..."
+    failWith400 = true;
+    const events2 = [];
+    const res2 = await adapter.runTurn(
+      {
+        sessionId: "sess-glm-2",
+        turnId: "turn-glm-2",
+        prompt: "Reply ok",
+        workspaceRoot: workDir,
+        model: "glm-5.4",
+        apiKey: "sk-real-secret",
+        permissionMode: "plan",
+        proxyConfig: {
+          anthropicBaseUrl: `http://127.0.0.1:${directPort}/anthropic`,
+          openaiBaseUrl: `http://127.0.0.1:${directPort}/v1`,
+          ephemeralToken: "sk-test-token",
+        },
+      },
+      (ev) => events2.push(ev),
+      new AbortController().signal,
+    );
+    assert.equal(res2.aborted, false);
+    assert.ok(capturedBodies.length >= 2);
+    assert.ok(capturedBodies.every((b) => b.reasoning?.effort === "high"));
+    const errEvents = events2.filter((e) => e.type === "error");
+    assert.ok(errEvents.length >= 1);
+    assert.ok(errEvents.every((e) => e.code === "CODEX_TURN_ERROR"));
+    assert.ok(errEvents.some((e) => /reasoning_effort/.test(e.message)));
+    assert.ok(errEvents.every((e) => !/Reading additional input from stdin/i.test(e.message)));
+  } finally {
+    if (prevStudioConfigDir === undefined) {
+      delete process.env.STUDIO_CONFIG_DIR;
+    } else {
+      process.env.STUDIO_CONFIG_DIR = prevStudioConfigDir;
+    }
+    fs.rmSync(cfgDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+    await new Promise((resolve) => directServer.close(resolve));
   }
 });

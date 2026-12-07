@@ -1,10 +1,11 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
-import type { Readable } from "node:stream";
+import { Readable } from "node:stream";
 import zlib from "node:zlib";
 import {
   isNightDiscountActive,
+  normalizeReasoningEffortForModel,
   TOKEN_PLAN_ENDPOINTS,
   type AdapterId,
   type LlmCapturedToolCall,
@@ -21,6 +22,7 @@ import type { LogStore } from "./store.js";
 
 const UPSTREAM_TIMEOUT_MS = 650_000; // > 600s Claude CLI API_TIMEOUT_MS
 const TOKEN_GRACE_MS = 5_000;
+const MAX_NON_STREAM_CAPTURE = 2 * 1024 * 1024;
 
 const STRIP_REQUEST_HEADERS = new Set([
   "host",
@@ -471,6 +473,148 @@ function joinUpstreamUrl(base: string, subpath: string, search: string): string 
   return `${cleanBase}/${cleanSub}${search}`;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+export function hasOpenAiReasoningEffort(body: Record<string, unknown>): boolean {
+  if (typeof body.reasoning_effort === "string") return true;
+  if (isPlainRecord(body.reasoning) && typeof body.reasoning.effort === "string") return true;
+  return false;
+}
+
+export function normalizeOpenAiReasoningRequest(
+  body: Record<string, unknown>,
+): { body: Record<string, unknown>; mutated: boolean } {
+  const model = typeof body.model === "string" ? body.model.trim() : "";
+  if (!model) {
+    return { body, mutated: false };
+  }
+
+  let nextBody: Record<string, unknown> = body;
+  let mutated = false;
+
+  if (typeof body.reasoning_effort === "string") {
+    const normalizedEffort = normalizeReasoningEffortForModel(model, body.reasoning_effort);
+    if (normalizedEffort !== body.reasoning_effort) {
+      nextBody = { ...nextBody, reasoning_effort: normalizedEffort };
+      mutated = true;
+    }
+  }
+
+  if (isPlainRecord(body.reasoning) && typeof body.reasoning.effort === "string") {
+    const normalizedEffort = normalizeReasoningEffortForModel(model, body.reasoning.effort);
+    if (normalizedEffort !== body.reasoning.effort) {
+      nextBody = {
+        ...(mutated ? nextBody : body),
+        reasoning: { ...body.reasoning, effort: normalizedEffort },
+      };
+      mutated = true;
+    }
+  }
+
+  return { body: nextBody, mutated };
+}
+
+export function stripOpenAiReasoningRequest(
+  body: Record<string, unknown>,
+): { body: Record<string, unknown>; stripped: boolean } {
+  let stripped = false;
+  const nextBody: Record<string, unknown> = { ...body };
+  if ("reasoning_effort" in nextBody) {
+    delete nextBody.reasoning_effort;
+    stripped = true;
+  }
+  if ("reasoning" in nextBody) {
+    delete nextBody.reasoning;
+    stripped = true;
+  }
+  return { body: nextBody, stripped };
+}
+
+export function isReasoningEffortBadRequest(httpStatus: number, errorBody: string): boolean {
+  return httpStatus === 400 && /reasoning[._]effort/i.test(errorBody);
+}
+
+function decodeUpstreamStream(res: http.IncomingMessage): Readable {
+  const contentEncoding = String(res.headers["content-encoding"] ?? "").toLowerCase();
+  if (contentEncoding.includes("gzip")) {
+    return res.pipe(zlib.createGunzip());
+  }
+  if (contentEncoding.includes("deflate")) {
+    return res.pipe(zlib.createInflate());
+  }
+  if (contentEncoding.includes("br")) {
+    return res.pipe(zlib.createBrotliDecompress());
+  }
+  return res;
+}
+
+function readStreamToBuffer(
+  stream: Readable,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    if (signal.aborted) {
+      stream.destroy();
+      reject(new Error("Aborted"));
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      signal.removeEventListener("abort", onAbort);
+      stream.off("data", onData);
+      stream.off("end", onEnd);
+      stream.off("error", onError);
+      stream.off("close", onClose);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      stream.destroy();
+      reject(new Error("Aborted"));
+    };
+    const onData = (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (totalBytes < maxBytes) {
+        const remaining = maxBytes - totalBytes;
+        chunks.push(buf.length > remaining ? buf.subarray(0, remaining) : buf);
+      }
+      totalBytes += buf.length;
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks));
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks));
+    };
+
+    signal.addEventListener("abort", onAbort, { once: true });
+    stream.on("data", onData);
+    stream.on("end", onEnd);
+    stream.on("error", onError);
+    stream.on("close", onClose);
+  });
+}
+
 /**
  * Extracts untruncated tool_result payloads from incoming messages[] (step 2+)
  * and updates tool_executions in LogStore (overcoming adapters' 12KB StudioEvent truncation).
@@ -709,9 +853,19 @@ export class LlmProxyManager {
     let parsedReqJson: Record<string, unknown> | null = null;
     if (inference && rawBody.length > 0) {
       try {
-        parsedReqJson = JSON.parse(rawBody.toString("utf8")) as Record<string, unknown>;
+        const parsed = JSON.parse(rawBody.toString("utf8")) as unknown;
+        parsedReqJson = isPlainRecord(parsed) ? parsed : null;
       } catch {
         parsedReqJson = null;
+      }
+    }
+
+    if (inference && provider === "openai" && parsedReqJson) {
+      const normalized = normalizeOpenAiReasoningRequest(parsedReqJson);
+      if (normalized.mutated) {
+        parsedReqJson = normalized.body;
+        rawBody = Buffer.from(JSON.stringify(parsedReqJson), "utf8");
+        outgoingHeaders["content-length"] = String(rawBody.length);
       }
     }
 
@@ -812,11 +966,8 @@ export class LlmProxyManager {
 
     const requester = upstreamUrl.protocol === "https:" ? https.request : http.request;
 
-    let upstreamRes: http.IncomingMessage;
-    let upstreamReq: http.ClientRequest;
-
-    try {
-      const opened = await new Promise<{
+    const sendUpstreamRequest = (bodyBuf: Buffer, headers: Record<string, string>) =>
+      new Promise<{
         req: http.ClientRequest;
         res: http.IncomingMessage;
       }>((resolve, reject) => {
@@ -829,7 +980,7 @@ export class LlmProxyManager {
           upstreamUrl,
           {
             method,
-            headers: outgoingHeaders,
+            headers,
             timeout: UPSTREAM_TIMEOUT_MS,
           },
           (res) => {
@@ -858,11 +1009,76 @@ export class LlmProxyManager {
           this.inFlightRequests.delete(req);
         });
 
-        if (rawBody.length > 0) {
-          req.write(rawBody);
+        if (bodyBuf.length > 0) {
+          req.write(bodyBuf);
         }
         req.end();
       });
+
+    let upstreamRes: http.IncomingMessage;
+    let upstreamReq: http.ClientRequest;
+    let preBufferedErrorBody: Buffer | undefined;
+
+    try {
+      let opened = await sendUpstreamRequest(rawBody, outgoingHeaders);
+      const firstStatus = opened.res.statusCode ?? 502;
+      const firstContentType = String(opened.res.headers["content-type"] ?? "").toLowerCase();
+
+      if (
+        inference &&
+        provider === "openai" &&
+        parsedReqJson &&
+        firstStatus === 400 &&
+        !firstContentType.includes("text/event-stream") &&
+        hasOpenAiReasoningEffort(parsedReqJson)
+      ) {
+        let errBuf: Buffer;
+        try {
+          errBuf = await readStreamToBuffer(
+            decodeUpstreamStream(opened.res),
+            MAX_NON_STREAM_CAPTURE,
+            combinedSignal,
+          );
+        } catch (readErr) {
+          opened.req.destroy();
+          throw readErr;
+        }
+
+        const errText = errBuf.toString("utf8");
+        if (isReasoningEffortBadRequest(firstStatus, errText) && !combinedSignal.aborted) {
+          const strippedResult = stripOpenAiReasoningRequest(parsedReqJson);
+          if (strippedResult.stripped) {
+            const requestedModel =
+              typeof parsedReqJson.model === "string" ? parsedReqJson.model : undefined;
+            this.bus.warn(
+              "llm",
+              "llm.request.retry_without_reasoning",
+              `Upstream rejected reasoning_effort for ${requestedModel ?? "model"} (HTTP 400); retrying without reasoning parameters`,
+              {
+                traceId: entry.traceId,
+                sessionId: entry.sessionId,
+                turnId: entry.turnId,
+                llmRequestId,
+                adapterId: entry.adapterId,
+                data: {
+                  requestedModel: requestedModel ?? null,
+                  reason: errText.slice(0, 300),
+                },
+              },
+            );
+            const retryBody = Buffer.from(JSON.stringify(strippedResult.body), "utf8");
+            const retryHeaders = {
+              ...outgoingHeaders,
+              "content-length": String(retryBody.length),
+            };
+            opened = await sendUpstreamRequest(retryBody, retryHeaders);
+          } else {
+            preBufferedErrorBody = errBuf;
+          }
+        } else {
+          preBufferedErrorBody = errBuf;
+        }
+      }
 
       upstreamReq = opened.req;
       upstreamRes = opened.res;
@@ -908,17 +1124,11 @@ export class LlmProxyManager {
         ? upstreamRes.headers["request-id"]
         : undefined);
     const contentType = String(upstreamRes.headers["content-type"] ?? "");
-    const contentEncoding = String(upstreamRes.headers["content-encoding"] ?? "").toLowerCase();
 
     // Transparently decompress upstream if server ignored Accept-Encoding: identity
-    let decodedStream: Readable = upstreamRes;
-    if (contentEncoding.includes("gzip")) {
-      decodedStream = upstreamRes.pipe(zlib.createGunzip());
-    } else if (contentEncoding.includes("deflate")) {
-      decodedStream = upstreamRes.pipe(zlib.createInflate());
-    } else if (contentEncoding.includes("br")) {
-      decodedStream = upstreamRes.pipe(zlib.createBrotliDecompress());
-    }
+    const decodedStream: Readable = preBufferedErrorBody
+      ? Readable.from(preBufferedErrorBody.length > 0 ? [preBufferedErrorBody] : [])
+      : decodeUpstreamStream(upstreamRes);
 
     // Build clean downstream response headers (NEVER leak stale content-encoding / content-length)
     const responseHeaders = new Headers();
@@ -939,7 +1149,6 @@ export class LlmProxyManager {
     let sseBuf = "";
     const nonStreamChunks: Buffer[] = [];
     let nonStreamBytes = 0;
-    const MAX_NON_STREAM_CAPTURE = 2 * 1024 * 1024;
     let finalized = false;
 
     const finalize = (forcedStatus?: LlmRequestStatus, forcedError?: string) => {

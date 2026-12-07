@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  getCodexReasoningConfig,
   getModelContextWindow,
   TOKEN_PLAN_ENDPOINTS,
   TOKEN_PLAN_MODELS,
@@ -112,6 +113,7 @@ function ensureCodexHomeConfig(activeModel?: string): string {
   const catalog = {
     models: catalogModels.map((m, idx) => {
       const contextWindow = m.contextWindow ?? getModelContextWindow(m.id);
+      const reasoningCfg = getCodexReasoningConfig(m.id);
       // 90% usable for every model: keep 10% headroom for output + overhead.
       // (Was 25% for >=500k windows, which nerfed 1M models to 250k and
       // triggered auto-compaction far below their real context window.)
@@ -120,12 +122,8 @@ function ensureCodexHomeConfig(activeModel?: string): string {
         slug: m.id,
         display_name: m.id,
         description: `Alibaba Token Plan model: ${m.label}`,
-        default_reasoning_level: "medium",
-        supported_reasoning_levels: [
-          { effort: "low", description: "Fast responses with lighter reasoning" },
-          { effort: "medium", description: "Balances speed and reasoning depth" },
-          { effort: "high", description: "Greater reasoning depth for complex problems" },
-        ],
+        default_reasoning_level: reasoningCfg.defaultLevel,
+        supported_reasoning_levels: reasoningCfg.supportedLevels.map((lvl) => ({ ...lvl })),
         context_window: contextWindow,
         effective_context_window_percent: effectivePercent,
         supports_parallel_tool_calls: true,
@@ -367,6 +365,7 @@ export class CodexAdapter implements AgentEngine {
     const emittedItemTextLen = new Map<string, number>();
     let anonymousItemCounter = 0;
     let aborted = false;
+    let emittedTurnError = false;
 
     const eventCounts: Record<string, number> = {};
     const unknownEvents = new Set<string>();
@@ -646,6 +645,7 @@ export class CodexAdapter implements AgentEngine {
             });
             return;
           }
+          emittedTurnError = true;
           emit({
             type: "error",
             sessionId: input.sessionId,
@@ -677,6 +677,7 @@ export class CodexAdapter implements AgentEngine {
       }
 
       if ((data.type === "turn.failed" || data.type === "error") && (data.error?.message || data.message)) {
+        emittedTurnError = true;
         emit({
           type: "error",
           sessionId: input.sessionId,
@@ -708,23 +709,27 @@ export class CodexAdapter implements AgentEngine {
         signal.removeEventListener("abort", onAbort);
         lineBuffer.flush(handleLine);
         const stderrText = stderrRing.toString().trim();
-        const diagStderr = code === 0 ? stripBenignCodexStderr(stderrText) : stderrText;
+        const cleanedStderr = stripBenignCodexStderr(stderrText);
         const diagnostics = {
           exitCode: code,
           eventCounts,
           unknownEvents: unknownEvents.size > 0 ? Array.from(unknownEvents) : undefined,
           nonJsonLineCount: nonJsonLineCount > 0 ? nonJsonLineCount : undefined,
           nonJsonSamples: nonJsonSamples.length > 0 ? nonJsonSamples : undefined,
-          stderrPreview: diagStderr ? diagStderr.slice(0, 1500) : undefined,
+          stderrPreview: cleanedStderr ? cleanedStderr.slice(0, 1500) : undefined,
         };
         if (aborted) {
           resolve({ externalSessionId, aborted: true, diagnostics });
           return;
         }
         if (code !== 0) {
+          if (emittedTurnError) {
+            resolve({ externalSessionId, aborted: false, diagnostics });
+            return;
+          }
           reject(
             new Error(
-              stderrText || `Codex exited with code ${String(code)}. Check API key & region.`,
+              cleanedStderr || `Codex exited with code ${String(code)}. Check API key & region.`,
             ),
           );
           return;
