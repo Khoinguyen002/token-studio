@@ -68,15 +68,26 @@ test("agy/hub-env: isolated settings, Pure Hub deny rules, env stripping, MCP sp
     assert.equal(cfg.enableTerminalSandbox, false);
     assert.ok(cfg.permissions.deny.includes("command(*)"));
     assert.ok(cfg.permissions.deny.includes("execute_url(*)"));
-    assert.ok(cfg.permissions.allow.includes("mcp(studio_node)"));
-    assert.ok(cfg.permissions.allow.includes("mcp(studio_tasks)"));
+    assert.ok(cfg.permissions.allow.includes("mcp(studio_node/*)"));
+    assert.ok(cfg.permissions.allow.includes("mcp(studio_tasks/*)"));
 
-    // Preserve user keys while keeping deny rules enforced
-    fs.writeFileSync(settingsPath, JSON.stringify({ verbosity: "high", permissions: { deny: [] } }));
+    // Preserve user keys while keeping deny rules enforced and migrating legacy bare mcp(...) rules
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        verbosity: "high",
+        permissions: { deny: [], allow: ["mcp(studio_node)", "mcp(studio_tasks)", "mcp(custom/*)"] },
+      }),
+    );
     ensureAgyHubHome(agyHome);
     const cfg2 = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
     assert.equal(cfg2.verbosity, "high");
     assert.ok(cfg2.permissions.deny.includes("command(*)"));
+    assert.ok(cfg2.permissions.allow.includes("mcp(studio_node/*)"));
+    assert.ok(cfg2.permissions.allow.includes("mcp(studio_tasks/*)"));
+    assert.ok(cfg2.permissions.allow.includes("mcp(custom/*)"));
+    assert.equal(cfg2.permissions.allow.includes("mcp(studio_node)"), false);
+    assert.equal(cfg2.permissions.allow.includes("mcp(studio_tasks)"), false);
 
     // Env isolation
     const env = buildAgyHubEnv(agyHome, {
@@ -130,6 +141,72 @@ test("agy/hub-env: isolated settings, Pure Hub deny rules, env stripping, MCP sp
     const allowedMcp = new Set(["studio_node", "studio_tasks", "context7"]);
     assert.equal(classifyHubAgyPermission(agyHome, {}, "studio_node:node_read", allowedMcp), "allow");
     assert.equal(classifyHubAgyPermission(agyHome, {}, "context7:query-docs", allowedMcp), "allow");
+    // Real agy acp call_mcp_tool payloads (kind="execute", title="MCP Tool <name>", rawInput={ServerName,ToolName,Arguments})
+    assert.equal(
+      classifyHubAgyPermission(
+        agyHome,
+        {
+          kind: "execute",
+          title: "MCP Tool node_read",
+          rawInput: { ServerName: "studio_node", ToolName: "node_read", Arguments: { path: "AGENTS.md" } },
+        },
+        "MCP Tool node_read",
+        allowedMcp,
+      ),
+      "allow",
+    );
+    assert.equal(
+      classifyHubAgyPermission(
+        agyHome,
+        {
+          kind: "execute",
+          title: "MCP Tool node_exec",
+          rawInput: { ServerName: "studio_node", ToolName: "node_exec", Arguments: { command: "git status" } },
+        },
+        "run_command",
+        allowedMcp,
+      ),
+      "allow",
+    );
+    assert.equal(
+      classifyHubAgyPermission(
+        agyHome,
+        {
+          kind: "execute",
+          title: "MCP Tool node_read",
+          rawInput: { path: "AGENTS.md" },
+        },
+        "MCP Tool node_read",
+        allowedMcp,
+      ),
+      "allow",
+    );
+    assert.equal(
+      classifyHubAgyPermission(
+        agyHome,
+        {
+          kind: "execute",
+          title: "MCP Tool query-docs",
+          rawInput: { ServerName: "context7", ToolName: "query-docs", Arguments: { query: "hooks" } },
+        },
+        "MCP Tool query-docs",
+        allowedMcp,
+      ),
+      "allow",
+    );
+    assert.equal(
+      classifyHubAgyPermission(
+        agyHome,
+        {
+          kind: "execute",
+          title: "MCP Tool shell",
+          rawInput: { ServerName: "rogue_mcp", ToolName: "shell", Arguments: {} },
+        },
+        "MCP Tool shell",
+        allowedMcp,
+      ),
+      "deny",
+    );
     assert.equal(
       classifyHubAgyPermission(agyHome, { rawInput: { path: goodArtifact } }, "write_file", allowedMcp),
       "allow",
@@ -208,13 +285,39 @@ test("AgyAcpRuntimeManager (Hub mode): shared probe cache across nodes, fail-clo
           ],
         },
       });
-      // Request 2: studio_node MCP -> MUST be auto-allowed in Hub mode
+      // Request 2: real agy acp call_mcp_tool payload for studio_node -> MUST be auto-allowed in Hub mode
+      srv.send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "agy-hub-sess-1",
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-mcp-read-1",
+            kind: "execute",
+            title: "MCP Tool node_read",
+            rawInput: {
+              ServerName: "studio_node",
+              ToolName: "node_read",
+              Arguments: { path: "README.md" },
+            },
+          },
+        },
+      });
       srv.send({
         jsonrpc: "2.0",
         id: 502,
         method: "session/request_permission",
         params: {
-          toolCall: { title: "studio_node:node_read", rawInput: { path: "README.md" } },
+          toolCall: {
+            kind: "execute",
+            title: "MCP Tool node_read",
+            rawInput: {
+              ServerName: "studio_node",
+              ToolName: "node_read",
+              Arguments: { path: "README.md" },
+            },
+          },
           options: [
             { optionId: "allow_once", kind: "allow_once", name: "Allow" },
             { optionId: "reject_once", kind: "reject_once", name: "Reject" },
@@ -222,6 +325,19 @@ test("AgyAcpRuntimeManager (Hub mode): shared probe cache across nodes, fail-clo
         },
       });
       setTimeout(() => {
+        srv.send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "agy-hub-sess-1",
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc-mcp-read-1",
+              status: "completed",
+              rawOutput: "1: # README",
+            },
+          },
+        });
         srv.send({
           jsonrpc: "2.0",
           method: "session/update",
@@ -322,6 +438,11 @@ test("AgyAcpRuntimeManager (Hub mode): shared probe cache across nodes, fail-clo
     assert.deepEqual(permDecisions.find((d) => d.id === 502)?.result, {
       outcome: { outcome: "selected", optionId: "allow_once" },
     });
+    const mcpToolCallEv = events.find((e) => e.type === "tool_call" && e.toolCallId === "tc-mcp-read-1");
+    assert.equal(mcpToolCallEv?.toolName, "studio_node:node_read");
+    assert.deepEqual(mcpToolCallEv?.input, { path: "README.md" });
+    const mcpToolResEv = events.find((e) => e.type === "tool_result" && e.toolCallId === "tc-mcp-read-1");
+    assert.equal(mcpToolResEv?.toolName, "studio_node:node_read");
 
     // Slot closed after turn so per-turn MCP bearer tokens can be safely revoked
     assert.equal(manager.getRuntimeState("sess-hub-1"), null);

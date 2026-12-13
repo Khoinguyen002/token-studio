@@ -435,6 +435,35 @@ export function parseAgyUsageOutput(rawOutput: string): ParsedAgyUsageResult {
 }
 
 /**
+ * Extracts `{ serverName, toolName, argumentsObj }` from Antigravity ACP's
+ * `call_mcp_tool` wrapper payload (`{ ServerName, ToolName, Arguments }`).
+ */
+export function extractAcpMcpCall(rawInput: unknown): {
+  serverName: string;
+  toolName: string;
+  argumentsObj: unknown;
+} | null {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return null;
+  const rec = rawInput as Record<string, unknown>;
+  const serverName =
+    typeof rec.ServerName === "string"
+      ? rec.ServerName.trim()
+      : typeof rec.serverName === "string"
+        ? rec.serverName.trim()
+        : "";
+  const toolName =
+    typeof rec.ToolName === "string"
+      ? rec.ToolName.trim()
+      : typeof rec.toolName === "string"
+        ? rec.toolName.trim()
+        : "";
+  if (!serverName || !toolName) return null;
+  const argumentsObj =
+    rec.Arguments !== undefined ? rec.Arguments : rec.arguments !== undefined ? rec.arguments : {};
+  return { serverName, toolName, argumentsObj };
+}
+
+/**
  * Normalize raw ACP `tool_call` / `tool_call_update` payloads into canonical tool names
  * instead of storing shell commands or file paths in `toolName`.
  */
@@ -442,8 +471,20 @@ export function resolveAcpToolName(
   update: { kind?: unknown; title?: unknown; name?: unknown; rawInput?: unknown },
   fallbackName?: string,
 ): string {
+  const mcpCall = extractAcpMcpCall(update.rawInput);
+  if (mcpCall) {
+    return `${mcpCall.serverName}:${mcpCall.toolName}`;
+  }
+
   const kind = typeof update.kind === "string" ? update.kind.toLowerCase() : "";
   const rawTitle = String(update.title ?? update.name ?? fallbackName ?? update.kind ?? "tool");
+  if (fallbackName && /^[a-z0-9_-]+:[a-z0-9_.-]+$/i.test(fallbackName.trim())) {
+    return fallbackName.trim();
+  }
+  const mcpTitleMatch = /^mcp\s+tool\s+(.+)$/i.exec(rawTitle.trim());
+  if (mcpTitleMatch?.[1]?.trim()) {
+    return mcpTitleMatch[1].trim();
+  }
   const rec =
     update.rawInput && typeof update.rawInput === "object" && !Array.isArray(update.rawInput)
       ? (update.rawInput as Record<string, unknown>)
@@ -534,11 +575,24 @@ export function formatAcpPermissionSummary(toolCall: Record<string, unknown>): {
   summary: string;
 } {
   const rawInput = toolCall.rawInput;
+  const mcpCall = extractAcpMcpCall(rawInput);
+  if (mcpCall) {
+    const rawSummary =
+      mcpCall.argumentsObj !== undefined
+        ? JSON.stringify(mcpCall.argumentsObj)
+        : JSON.stringify(rawInput);
+    return {
+      toolName: `${mcpCall.serverName}:${mcpCall.toolName}`,
+      summary: rawSummary.slice(0, 600),
+    };
+  }
+
   const rec =
     rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
       ? (rawInput as Record<string, unknown>)
       : null;
   const title = typeof toolCall.title === "string" ? toolCall.title.trim() : "";
+  const isMcpTitle = /^mcp\s+tool\s+/i.test(title);
   const toolSummary =
     rec && typeof rec.toolSummary === "string" && rec.toolSummary.trim()
       ? rec.toolSummary.trim()
@@ -557,7 +611,7 @@ export function formatAcpPermissionSummary(toolCall: Record<string, unknown>): {
             : null;
     if (cmd) {
       return {
-        toolName: toolSummary || "run_command",
+        toolName: toolSummary || (isMcpTitle ? title : "run_command"),
         summary: cmd.slice(0, 600),
       };
     }
@@ -972,7 +1026,12 @@ export function isSubagentToolName(toolName: string): boolean {
 
 export function isScheduleToolName(toolName: string): boolean {
   const lower = toolName.toLowerCase();
-  return lower === "schedule" || lower.includes("schedule_task") || lower.includes("timer");
+  return (
+    lower === "schedule" ||
+    lower.endsWith(":schedule") ||
+    lower.includes("schedule_task") ||
+    lower.includes("timer")
+  );
 }
 
 export function isCommandToolName(toolName: string): boolean {

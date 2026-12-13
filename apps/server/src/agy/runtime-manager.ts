@@ -50,6 +50,7 @@ import {
   buildArtifactRecord,
   buildThinClientPromptBlocks,
   derivePerModelThinkingLevels,
+  extractAcpMcpCall,
   extractAgyAccountEmail,
   extractArtifactPathsFromText,
   extractArtifactPathsFromTool,
@@ -2343,6 +2344,8 @@ export class AgyAcpRuntimeManager {
       ) {
         rawInput = { Path: (update.locations[0] as Record<string, unknown>).path };
       }
+      const mcpCall = extractAcpMcpCall(rawInput);
+      const displayInput = mcpCall ? mcpCall.argumentsObj : rawInput;
       const toolName = resolveAcpToolName(
         { kind: rawKind, title: update.title, name: update.name, rawInput },
         rawTitle,
@@ -2352,21 +2355,21 @@ export class AgyAcpRuntimeManager {
         name: toolName,
         rawTitle,
         kind: rawKind,
-        input: rawInput,
+        input: displayInput,
         startedAt: now,
       });
       if (!slot.activeTurn) {
         slot.autonomousOpenTools.add(toolCallId);
       }
 
-      this.trackToolStart(slot, toolCallId, toolName, rawInput, update.locations, now);
+      this.trackToolStart(slot, toolCallId, toolName, displayInput, update.locations, now);
       emit({
         type: "tool_call",
         sessionId: slot.sessionId,
         turnId,
         toolCallId,
         toolName,
-        input: rawInput,
+        input: displayInput,
       });
       return;
     }
@@ -2396,6 +2399,8 @@ export class AgyAcpRuntimeManager {
       ) {
         rawInput = { Path: (update.locations[0] as Record<string, unknown>).path };
       }
+      const mcpCall = extractAcpMcpCall(rawInput);
+      const displayInput = mcpCall ? mcpCall.argumentsObj : rawInput;
       const toolName = resolveAcpToolName(
         {
           kind: update.kind ?? meta?.kind,
@@ -2409,17 +2414,17 @@ export class AgyAcpRuntimeManager {
         slot.toolMetaByCallId.set(toolCallId, {
           ...meta,
           name: toolName,
-          input: rawInput,
+          input: displayInput,
         });
       }
 
       // Check for newly discovered artifact paths on in_progress or completed updates
-      this.trackArtifactLocations(slot, toolName, rawInput, update.locations);
+      this.trackArtifactLocations(slot, toolName, displayInput, update.locations);
 
       if (status === "completed" || status === "failed" || status === "cancelled") {
         const output = formatAcpToolOutput(update.rawOutput, update.content);
         const isError = status === "failed";
-        this.trackToolCompletion(slot, toolCallId, toolName, rawInput, output, status);
+        this.trackToolCompletion(slot, toolCallId, toolName, displayInput, output, status);
         slot.autonomousOpenTools.delete(toolCallId);
         emit({
           type: "tool_result",

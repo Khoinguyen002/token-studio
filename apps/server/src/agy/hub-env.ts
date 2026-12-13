@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ExtMcpTurnConfig, NodeMcpConfig, TaskMcpConfig } from "@studio/protocol";
+import { extractAcpMcpCall } from "./helpers.js";
 
 export interface AcpHttpMcpServerSpec {
   type: "http";
@@ -11,7 +12,8 @@ export interface AcpHttpMcpServerSpec {
 }
 
 const PURE_HUB_DENY_RULES = ["command(*)", "execute_url(*)"] as const;
-const PURE_HUB_ALLOW_RULES = ["mcp(studio_node)", "mcp(studio_tasks)"] as const;
+const PURE_HUB_ALLOW_RULES = ["mcp(studio_node/*)", "mcp(studio_tasks/*)"] as const;
+const LEGACY_PURE_HUB_ALLOW_RULES = new Set(["mcp(studio_node)", "mcp(studio_tasks)"]);
 
 export function getAgyHubHome(explicitHome?: string): string {
   if (explicitHome?.trim()) return explicitHome.trim();
@@ -59,7 +61,9 @@ export function ensureAgyHubHome(explicitHome?: string): string {
     ? existingPerms.deny.filter((v): v is string => typeof v === "string")
     : [];
   const existingAllow = Array.isArray(existingPerms.allow)
-    ? existingPerms.allow.filter((v): v is string => typeof v === "string")
+    ? existingPerms.allow.filter(
+        (v): v is string => typeof v === "string" && !LEGACY_PURE_HUB_ALLOW_RULES.has(v),
+      )
     : [];
 
   const mergedDeny = [...new Set([...PURE_HUB_DENY_RULES, ...existingDeny])];
@@ -211,30 +215,63 @@ export function classifyHubAgyPermission(
   toolName: string,
   allowedMcpServers: ReadonlySet<string>,
 ): "allow" | "deny" {
+  const allowedLower = new Set(
+    [...allowedMcpServers].map((s) => s.trim().toLowerCase()).filter(Boolean),
+  );
   const lowerName = toolName.trim().toLowerCase();
   const kind = typeof toolCall.kind === "string" ? toolCall.kind.trim().toLowerCase() : "";
 
-  // 1. Always allow configured MCP servers (studio_node, studio_tasks, extMcp)
-  if (
-    lowerName.startsWith("studio_node") ||
-    lowerName.startsWith("studio_tasks") ||
-    lowerName.startsWith("mcp_studio_node") ||
-    lowerName.startsWith("mcp_studio_tasks") ||
-    lowerName.startsWith("node_") ||
-    lowerName === "run_background_command" ||
-    lowerName === "manage_task" ||
-    lowerName === "schedule"
-  ) {
-    return "allow";
+  // 1. Always evaluate MCP calls BEFORE the `kind === "execute"` check because
+  // `agy acp` emits `kind: "execute"` and `title: "MCP Tool <name>"` for `call_mcp_tool`.
+  const mcpCall = extractAcpMcpCall(toolCall.rawInput);
+  if (mcpCall) {
+    return allowedLower.has(mcpCall.serverName.toLowerCase()) ? "allow" : "deny";
   }
-  for (const srvName of allowedMcpServers) {
-    const lowerSrv = srvName.toLowerCase();
+
+  const candidateNames = new Set<string>();
+  const addCandidate = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed) return;
+    candidateNames.add(trimmed);
+    const stripped = trimmed.replace(/^mcp\s+tool\s+/i, "").trim();
+    if (stripped) candidateNames.add(stripped);
+  };
+  addCandidate(toolName);
+  addCandidate(toolCall.title);
+  addCandidate(toolCall.name);
+
+  for (const candidate of candidateNames) {
     if (
-      lowerName.startsWith(`${lowerSrv}:`) ||
-      lowerName.startsWith(`${lowerSrv}_`) ||
-      lowerName.startsWith(`mcp_${lowerSrv}_`)
+      allowedLower.has("studio_node") &&
+      (candidate.startsWith("studio_node") ||
+        candidate.startsWith("mcp_studio_node") ||
+        candidate.startsWith("mcp__studio_node__") ||
+        candidate.startsWith("node_"))
     ) {
       return "allow";
+    }
+    if (
+      allowedLower.has("studio_tasks") &&
+      (candidate.startsWith("studio_tasks") ||
+        candidate.startsWith("mcp_studio_tasks") ||
+        candidate.startsWith("mcp__studio_tasks__") ||
+        candidate === "run_background_command" ||
+        candidate === "manage_task" ||
+        candidate === "schedule")
+    ) {
+      return "allow";
+    }
+    for (const lowerSrv of allowedLower) {
+      if (
+        candidate.startsWith(`${lowerSrv}:`) ||
+        candidate.startsWith(`${lowerSrv}/`) ||
+        candidate.startsWith(`${lowerSrv}_`) ||
+        candidate.startsWith(`mcp_${lowerSrv}_`) ||
+        candidate.startsWith(`mcp__${lowerSrv}__`)
+      ) {
+        return "allow";
+      }
     }
   }
 
