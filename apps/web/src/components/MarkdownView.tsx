@@ -444,11 +444,18 @@ function parseTextBlocks(text: string): ParsedTextBlock[] {
   let listOrdered = false;
   let listStart = 1;
   let paraLines: string[] = [];
+  let quoteLines: string[] = [];
 
   const flushPara = () => {
     if (paraLines.length === 0) return;
     blocks.push({ kind: "para", text: paraLines.join("\n") });
     paraLines = [];
+  };
+
+  const flushQuote = () => {
+    if (quoteLines.length === 0) return;
+    blocks.push({ kind: "quote", text: quoteLines.join("\n") });
+    quoteLines = [];
   };
 
   const flushList = () => {
@@ -464,6 +471,16 @@ function parseTextBlocks(text: string): ParsedTextBlock[] {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
+
+    const quoteMatch = /^\s{0,3}> ?(.*)$/.exec(line);
+    if (quoteMatch) {
+      flushPara();
+      flushList();
+      quoteLines.push(quoteMatch[1]!);
+      continue;
+    }
+
+    flushQuote();
 
     if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
       flushPara();
@@ -537,19 +554,13 @@ function parseTextBlocks(text: string): ParsedTextBlock[] {
       continue;
     }
 
-    if (line.startsWith("> ")) {
-      flushPara();
-      flushList();
-      blocks.push({ kind: "quote", text: line.slice(2) });
-      continue;
-    }
-
     flushList();
     paraLines.push(line);
   }
 
   flushPara();
   flushList();
+  flushQuote();
   return blocks;
 }
 
@@ -709,13 +720,20 @@ function renderTextBlocks(
       return (
         <blockquote
           key={key}
-          className={`my-1.5 pl-2.5 py-0.5 border-l-2 rounded-r-lg ${
+          className={`my-1.5 pl-3 pr-2.5 py-1 border-l-2 rounded-r-lg [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 ${
             thinking
               ? "border-amber-200/25 text-zinc-400/90 bg-amber-200/[0.02] leading-[1.55]"
               : "border-amber-200/35 text-zinc-200/95 bg-amber-200/[0.025] leading-[1.7]"
           }`}
         >
-          {renderInline(block.text, fadePrefix, onOpenFile, onOpenImage, variant)}
+          {renderTextBlocks(
+            block.text,
+            `${key}-q`,
+            Boolean(fadePrefix),
+            variant,
+            onOpenFile,
+            onOpenImage,
+          )}
         </blockquote>
       );
     }
