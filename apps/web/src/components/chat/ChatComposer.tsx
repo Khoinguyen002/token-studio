@@ -1,3 +1,6 @@
+import codexLogo from "@lobehub/icons-static-svg/icons/codex-color.svg";
+import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
+import alibabaLogo from "@lobehub/icons-static-svg/icons/alibabacloud-color.svg";
 import type {
   AcpConfigSelectOption,
   AdapterId,
@@ -24,7 +27,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Cpu,
   FileCode2,
   FileText,
   Folder,
@@ -296,7 +298,6 @@ export const ChatComposer = memo(function ChatComposer({
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
   const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | null>(null);
   const [modelTab, setModelTab] = useState<AdapterId>("codex");
-  const [modelSearch, setModelSearch] = useState("");
   const [accountView, setAccountView] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
@@ -528,12 +529,6 @@ export const ChatComposer = memo(function ChatComposer({
        activeThinkingValue)
     : undefined;
 
-  const query = modelSearch.trim().toLowerCase();
-  const matchesModel = (m: { id: string; label: string }) =>
-    m.label.toLowerCase().includes(query) || m.id.toLowerCase().includes(query);
-  const codexResults = query ? codexOpenAiModels.filter(matchesModel) : codexOpenAiModels;
-  const agyResults = query ? agyModels.filter(matchesModel) : agyModels;
-  const tokenResults = query ? models.filter(matchesModel) : models;
   const accountName = modelTab === "codex-openai"
     ? activeCodexAccount?.account?.email || activeCodexAccount?.label
     : activeAgyAccount?.email || activeAgyAccount?.label;
@@ -1651,7 +1646,6 @@ export const ChatComposer = memo(function ChatComposer({
                     setOpenMenu(opening ? "model" : null);
                     if (opening) {
                       setModelTab(isCodexOpenAi ? "codex-openai" : isAgyAcp ? "agy-acp" : "codex");
-                      setModelSearch("");
                       setAccountView(false);
                       if (
                         codexOpenAiStatus?.installed &&
@@ -1680,12 +1674,11 @@ export const ChatComposer = memo(function ChatComposer({
                     openMenu === "model" && "text-zinc-100 ring-2 ring-agy-accent/40",
                   )}
                 >
-                  {isCodexOpenAi && (
-                    <Cpu className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
-                  )}
-                  {isAgyAcp && (
-                    <Sparkles className="w-3.5 h-3.5 text-agy-accent shrink-0" />
-                  )}
+                  <img
+                    src={isCodexOpenAi ? codexLogo : isAgyAcp ? antigravityLogo : alibabaLogo}
+                    alt=""
+                    className="size-4 shrink-0"
+                  />
                   <span className="truncate">{activeModelLabel}</span>
                   {(isAgyAcp || isCodexOpenAi) && activeThinkingLabel && (
                     <span className="text-[11px] font-normal text-coastal-300/90 shrink-0">
@@ -1731,51 +1724,38 @@ export const ChatComposer = memo(function ChatComposer({
                     aria-label="Chọn model"
                     className="fixed inset-x-0 bottom-0 z-50 flex h-[min(480px,85dvh)] flex-col overflow-hidden rounded-t-2xl border border-white/10 bg-agy-canvas p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:absolute sm:inset-x-auto sm:left-0 sm:bottom-full sm:mb-2 sm:h-[min(420px,calc(100dvh-7rem))] sm:w-[360px] sm:max-w-[calc(100vw-2rem)] sm:rounded-xl"
                   >
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="search"
-                        aria-label="Tìm model trên mọi provider"
-                        placeholder="Tìm model trên mọi provider…"
-                        value={modelSearch}
-                        onChange={(e) => {
-                          setModelSearch(e.target.value);
-                          setAccountView(false);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") e.preventDefault();
-                        }}
-                        className="min-w-0 flex-1 rounded-lg bg-white/5 px-3 py-2 text-base text-zinc-100 outline-none focus:ring-1 focus:ring-agy-accent sm:text-sm"
-                      />
+                    <div className="mb-2 flex items-center gap-1">
+                      <div className="grid min-w-0 flex-1 grid-cols-3 gap-1 rounded-lg bg-white/5 p-1">
+                        {([
+                          ["codex-openai", "Codex", codexLogo],
+                          ["agy-acp", "Antigravity", antigravityLogo],
+                          ["codex", "Token Plan", alibabaLogo],
+                        ] as const).map(([id, label, logo]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            aria-pressed={modelTab === id}
+                            onClick={() => {
+                              setModelTab(id);
+                              setAccountView(false);
+                            }}
+                            className="flex flex-col items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-medium text-zinc-400 hover:text-white aria-pressed:bg-white/10 aria-pressed:text-white sm:flex-row"
+                          >
+                            <img src={logo} alt="" className="size-4 shrink-0" />
+                            {label}
+                          </button>
+                        ))}
+                      </div>
                       <button type="button" aria-label="Đóng" className="p-2 text-zinc-400 hover:text-white" onClick={() => setOpenMenu(null)}>
                         <X className="size-4" />
                       </button>
                     </div>
-                    <div className="my-2 grid grid-cols-3 gap-1 rounded-lg bg-white/5 p-1">
-                      {([["codex-openai", "Codex"], ["agy-acp", "Antigravity"], ["codex", "Token Plan"]] as const).map(([id, label]) => (
-                        <button
-                          key={id}
-                          type="button"
-                          aria-pressed={!query && modelTab === id}
-                          onClick={() => {
-                            setModelTab(id);
-                            setModelSearch("");
-                            setAccountView(false);
-                          }}
-                          className="rounded-md py-1.5 text-xs font-medium text-zinc-400 hover:text-white aria-pressed:bg-white/10 aria-pressed:text-white"
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                    <div key={modelTab + query} hidden={accountView} className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
-                      {query && !codexResults.length && !agyResults.length && !tokenResults.length && (
-                        <p className="py-8 text-center text-sm text-zinc-400">Không tìm thấy model</p>
-                      )}
-                      {(query ? codexResults.length > 0 : modelTab === "codex-openai") && (
+                    <div key={modelTab} hidden={accountView} className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
+                      {modelTab === "codex-openai" && (
                         <>
                         <div className="flex items-center justify-between gap-1.5 px-2 pt-1.5 pb-1">
                           <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-coastal-300">
-                            <Cpu className="w-3 h-3 shrink-0" />
+                            <img src={codexLogo} alt="" className="size-3.5 shrink-0" />
                             <span className="truncate">Codex Official</span>
                             {(activeCodexAccount?.account?.planType ??
                               codexOpenAiStatus?.account?.planType) && (
@@ -1810,7 +1790,7 @@ export const ChatComposer = memo(function ChatComposer({
                           </div>
                         ) : codexOpenAiModels.length > 0 ? (
                           <>
-                            {!query && isCodexOpenAi &&
+                            {isCodexOpenAi &&
                               !codexOpenAiModels.some((m) => m.id === model) &&
                               model && (
                                 <Button
@@ -1825,7 +1805,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                 </Button>
                               )}
-                            {codexResults.map((m) => {
+                            {codexOpenAiModels.map((m) => {
                               const selected = isCodexOpenAi && m.id === model;
                               const disabled = engineLocked && !isCodexOpenAi;
                               const levels = m.thinkingLevels ?? [];
@@ -1908,11 +1888,11 @@ export const ChatComposer = memo(function ChatComposer({
                         )}
                         </>
                       )}
-                      {(query ? agyResults.length > 0 : modelTab === "agy-acp") && (
+                      {modelTab === "agy-acp" && (
                         <>
                         <div className="flex items-center justify-between gap-1.5 px-2 pt-2.5 pb-1 mt-1 border-t border-white/[0.06]">
                           <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-agy-accent">
-                            <Sparkles className="w-3 h-3 shrink-0" />
+                            <img src={antigravityLogo} alt="" className="size-3.5 shrink-0" />
                             <span>Antigravity</span>
                             {(activeAgyAccount?.tier?.name ?? agyNodeStatus?.tier?.name) && (
                               <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9px] font-medium normal-case text-amber-200 shrink-0">
@@ -1950,7 +1930,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 {agyNodeStatus.versionWarning}
                               </div>
                             )}
-                            {agyResults.map((m) => {
+                            {agyModels.map((m) => {
                               const selected = isAgyAcp && m.id === model;
                               const disabled = engineLocked && !isAgyAcp;
                               const levels = getModelThinkingLevels(m);
@@ -2018,15 +1998,14 @@ export const ChatComposer = memo(function ChatComposer({
                         )}
                         </>
                       )}
-                      {(query ? tokenResults.length > 0 : modelTab === "codex") && (
+                      {modelTab === "codex" && (
                         <>
-                        <div className="px-2 pt-2.5 pb-1 mt-1 border-t border-white/[0.06]">
-                          <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                            Token Plan (Codex)
-                          </span>
+                        <div className="flex items-center gap-1.5 px-2 pt-1.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                          <img src={alibabaLogo} alt="" className="size-3.5 shrink-0" />
+                          Alibaba Cloud Token Plan
                         </div>
 
-                        {!query && isTokenPlan && !models.some((m) => m.id === model) && model && (
+                        {isTokenPlan && !models.some((m) => m.id === model) && model && (
                           <Button
                             align="between"
                             variant="ghost"
@@ -2039,7 +2018,7 @@ export const ChatComposer = memo(function ChatComposer({
                             <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                           </Button>
                         )}
-                        {tokenResults.map((m) => {
+                        {models.map((m) => {
                           const selected = isTokenPlan && m.id === model;
                           const disabled = engineLocked && !isTokenPlan;
                           return (
@@ -2098,7 +2077,7 @@ export const ChatComposer = memo(function ChatComposer({
                         </>
                       )}
                     </div>
-                    {!query && !accountView && modelTab === adapterId && activeModelThinkingLevels.length > 0 && (
+                    {!accountView && modelTab === adapterId && activeModelThinkingLevels.length > 0 && (
                       <label className="flex items-center justify-between border-t border-white/10 px-2 py-1 text-xs text-zinc-400">
                         {isAgyAcp ? "Thinking" : "Reasoning"}
                         <select
@@ -2117,7 +2096,7 @@ export const ChatComposer = memo(function ChatComposer({
                         </select>
                       </label>
                     )}
-                    {!query && modelTab !== "codex" && (
+                    {modelTab !== "codex" && (
                       <button
                         type="button"
                         aria-expanded={accountView}
