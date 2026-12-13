@@ -1,4 +1,4 @@
-import codexLogo from "@lobehub/icons-static-svg/icons/codex-color.svg";
+import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import alibabaLogo from "@lobehub/icons-static-svg/icons/alibabacloud-color.svg";
 import type {
@@ -243,6 +243,19 @@ function shortQuotaWindowLabel(bucket: { id: string; name: string; window?: stri
   return bucket.window || bucket.name;
 }
 
+function ProviderLogo({ src, className }: { src: string; className: string }) {
+  if (src === chatGptLogo) {
+    return (
+      <span
+        aria-hidden="true"
+        className={cn("inline-block bg-current", className)}
+        style={{ mask: `url("${src}") center / contain no-repeat` }}
+      />
+    );
+  }
+  return <img src={src} alt="" className={className} />;
+}
+
 export const ChatComposer = memo(function ChatComposer({
   session,
   isMobile = false,
@@ -402,8 +415,12 @@ export const ChatComposer = memo(function ChatComposer({
   const activeAgyAccount =
     agyAccounts.find((a) => a.id === activeAgyAccountId) ?? agyAccounts[0] ?? null;
 
-  const displayedCodexQuota = activeCodexAccount?.quota ?? codexOpenAiStatus?.quota ?? null;
-  const displayedAgyQuota = activeAgyAccount?.quota ?? agyQuota ?? null;
+  const displayedCodexQuota = activeCodexAccount?.quota ??
+    (codexAccounts.length <= 1 || activeCodexAccountId === codexOpenAiStatus?.accountId
+      ? codexOpenAiStatus?.quota : null);
+  const displayedAgyQuota = activeAgyAccount?.quota ??
+    (agyAccounts.length <= 1 || activeAgyAccountId === agyNodeStatus?.accountId
+      ? agyQuota : null);
 
   const shortAccountLabel = (
     label?: string | null,
@@ -416,24 +433,6 @@ export const ChatComposer = memo(function ChatComposer({
       return at > 0 ? email.slice(0, at) : email;
     }
     return fallbackId === "default" || !fallbackId ? "Default" : fallbackId;
-  };
-
-  const codexAccountMinPct = (acc: CodexOpenAiAccountSummary): number | null => {
-    const wins = acc.quota?.available
-      ? acc.quota.buckets.flatMap((b) => b.windows.map((w) => Math.round(w.remainingPercent)))
-      : [];
-    return wins.length > 0 ? Math.min(...wins) : null;
-  };
-
-  const agyAccountMinPct = (acc: AgyAccountSummary): number | null => {
-    const fracs = acc.quota?.available
-      ? acc.quota.groups.flatMap((g) =>
-          g.buckets
-            .filter((b) => !b.disabled && typeof b.remainingFraction === "number")
-            .map((b) => Math.round((b.remainingFraction ?? 0) * 100)),
-        )
-      : [];
-    return fracs.length > 0 ? Math.min(...fracs) : null;
   };
 
   const codexOpenAiModels: CodexOpenAiModelOption[] =
@@ -532,9 +531,6 @@ export const ChatComposer = memo(function ChatComposer({
   const accountName = modelTab === "codex-openai"
     ? activeCodexAccount?.account?.email || activeCodexAccount?.label
     : activeAgyAccount?.email || activeAgyAccount?.label;
-  const quotaPct = modelTab === "codex-openai"
-    ? activeCodexAccount && codexAccountMinPct(activeCodexAccount)
-    : activeAgyAccount && agyAccountMinPct(activeAgyAccount);
 
   const selectAgyModel = (
     targetModel: AgyNodeModelOption,
@@ -1651,21 +1647,21 @@ export const ChatComposer = memo(function ChatComposer({
                         codexOpenAiStatus?.installed &&
                         codexOpenAiStatus?.authenticated &&
                         !codexOpenAiQuotaLoading &&
-                        (!codexOpenAiStatus.quota ||
-                          !codexOpenAiStatus.quota.available ||
-                          Date.now() - codexOpenAiStatus.quota.fetchedAt >= 5 * 60_000)
+                        (!displayedCodexQuota ||
+                          !displayedCodexQuota.available ||
+                          Date.now() - displayedCodexQuota.fetchedAt >= 5 * 60_000)
                       ) {
-                        onRefreshCodexOpenAiQuota?.(false);
+                        onRefreshCodexOpenAiQuota?.(false, activeCodexAccountId);
                       }
                       if (
                         agyNodeStatus?.installed &&
                         agyNodeStatus?.authenticated &&
                         !agyQuotaLoading &&
-                        (!agyQuota ||
-                          !agyQuota.available ||
-                          Date.now() - agyQuota.fetchedAt >= 5 * 60_000)
+                        (!displayedAgyQuota ||
+                          !displayedAgyQuota.available ||
+                          Date.now() - displayedAgyQuota.fetchedAt >= 5 * 60_000)
                       ) {
-                        onRefreshAgyQuota?.(false);
+                        onRefreshAgyQuota?.(false, activeAgyAccountId);
                       }
                     }
                   }}
@@ -1674,9 +1670,8 @@ export const ChatComposer = memo(function ChatComposer({
                     openMenu === "model" && "text-zinc-100 ring-2 ring-agy-accent/40",
                   )}
                 >
-                  <img
-                    src={isCodexOpenAi ? codexLogo : isAgyAcp ? antigravityLogo : alibabaLogo}
-                    alt=""
+                  <ProviderLogo
+                    src={isCodexOpenAi ? chatGptLogo : isAgyAcp ? antigravityLogo : alibabaLogo}
                     className="size-4 shrink-0"
                   />
                   <span className="truncate">{activeModelLabel}</span>
@@ -1727,7 +1722,7 @@ export const ChatComposer = memo(function ChatComposer({
                     <div className="mb-2 flex items-center gap-1">
                       <div className="grid min-w-0 flex-1 grid-cols-3 gap-1 rounded-lg bg-white/5 p-1">
                         {([
-                          ["codex-openai", "Codex", codexLogo],
+                          ["codex-openai", "Codex", chatGptLogo],
                           ["agy-acp", "Antigravity", antigravityLogo],
                           ["codex", "Token Plan", alibabaLogo],
                         ] as const).map(([id, label, logo]) => (
@@ -1741,7 +1736,7 @@ export const ChatComposer = memo(function ChatComposer({
                             }}
                             className="flex flex-col items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-medium text-zinc-400 hover:text-white aria-pressed:bg-white/10 aria-pressed:text-white sm:flex-row"
                           >
-                            <img src={logo} alt="" className="size-4 shrink-0" />
+                            <ProviderLogo src={logo} className="size-4 shrink-0" />
                             {label}
                           </button>
                         ))}
@@ -1755,7 +1750,7 @@ export const ChatComposer = memo(function ChatComposer({
                         <>
                         <div className="flex items-center justify-between gap-1.5 px-2 pt-1.5 pb-1">
                           <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-coastal-300">
-                            <img src={codexLogo} alt="" className="size-3.5 shrink-0" />
+                            <ProviderLogo src={chatGptLogo} className="size-3.5 shrink-0" />
                             <span className="truncate">Codex Official</span>
                             {(activeCodexAccount?.account?.planType ??
                               codexOpenAiStatus?.account?.planType) && (
@@ -2103,14 +2098,18 @@ export const ChatComposer = memo(function ChatComposer({
                         onClick={() => setAccountView(!accountView)}
                         className="flex items-center gap-2 border-t border-white/10 px-2 py-2.5 text-xs text-zinc-300 hover:bg-white/5"
                       >
-                        <span className="flex-1 truncate text-left">{accountView ? "Quay lại danh sách model" : accountName || "Tài khoản & quota"}</span>
-                        {quotaPct != null && <span title="Quota thấp nhất còn lại">Còn {quotaPct}%</span>}
+                        <span className="flex-1 truncate text-left">{accountView ? "Quay lại danh sách model" : accountName || "Tài khoản"}</span>
                         <ChevronRight className={cn("size-4", accountView && "rotate-90")} />
                       </button>
                     )}
-                    {accountView && modelTab === "codex-openai" && (
-                      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-                        {codexAccounts.length > 0 && (
+                    {modelTab === "codex-openai" && (
+                      <div
+                        className={cn(
+                          "min-h-0 overflow-y-auto overscroll-contain",
+                          accountView ? "flex-1" : "max-h-[38%] shrink-0",
+                        )}
+                      >
+                        {accountView && codexAccounts.length > 0 && (
                           <div className="pt-2 border-t border-white/[0.08] space-y-1 shrink-0">
                             <div className="flex items-center justify-between gap-1.5 px-1">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -2134,7 +2133,6 @@ export const ChatComposer = memo(function ChatComposer({
                               {codexAccounts.map((acc) => {
                                 const isSel = acc.id === activeCodexAccountId;
                                 const disabled = engineLocked && !isCodexOpenAi;
-                                const minPct = codexAccountMinPct(acc);
                                 return (
                                   <button
                                     key={acc.id}
@@ -2169,20 +2167,6 @@ export const ChatComposer = memo(function ChatComposer({
                                       )}
                                     </span>
                                     <span className="flex items-center gap-1 shrink-0">
-                                      {minPct !== null && (
-                                        <span
-                                          className={cn(
-                                            "text-[10px] font-mono tabular-nums",
-                                            minPct >= 50
-                                              ? "text-emerald-300"
-                                              : minPct >= 15
-                                                ? "text-amber-300"
-                                                : "text-rose-300",
-                                          )}
-                                        >
-                                          {minPct}%
-                                        </span>
-                                      )}
                                       {isSel && <Check className="w-3 h-3 text-amber-300" />}
                                     </span>
                                   </button>
@@ -2196,7 +2180,7 @@ export const ChatComposer = memo(function ChatComposer({
                           <div className="flex items-center justify-between gap-1.5 px-1">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                                ChatGPT Quota
+                                Quota còn lại · ChatGPT
                               </span>
                               {(activeCodexAccount?.account?.planType ??
                                 displayedCodexQuota?.planType ??
@@ -2236,7 +2220,7 @@ export const ChatComposer = memo(function ChatComposer({
                             </div>
                           ) : displayedCodexQuota?.available &&
                             displayedCodexQuota.buckets.length > 0 ? (
-                            <div className="space-y-2 px-1 max-h-36 overflow-y-auto">
+                            <div className="space-y-2 px-1">
                               {displayedCodexQuota.buckets.map((bucket) => (
                                 <div key={bucket.limitId} className="space-y-1">
                                   {displayedCodexQuota.buckets.length > 1 && (
@@ -2272,7 +2256,7 @@ export const ChatComposer = memo(function ChatComposer({
                                             {resetLabel && (
                                               <span className="text-zinc-500">{resetLabel}</span>
                                             )}
-                                            <span className={pctTone}>{rem}%</span>
+                                            <span className={pctTone}>{w.remainingPercent > 0 && rem === 0 ? "<1" : rem}%</span>
                                           </div>
                                         </div>
                                         <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
@@ -2314,9 +2298,14 @@ export const ChatComposer = memo(function ChatComposer({
                         </div>
                       </div>
                     )}
-                    {accountView && modelTab === "agy-acp" && (
-                      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-                        {agyAccounts.length > 0 && (
+                    {modelTab === "agy-acp" && (
+                      <div
+                        className={cn(
+                          "min-h-0 overflow-y-auto overscroll-contain",
+                          accountView ? "flex-1" : "max-h-[38%] shrink-0",
+                        )}
+                      >
+                        {accountView && agyAccounts.length > 0 && (
                           <div className="pt-2 border-t border-white/[0.08] space-y-1 shrink-0">
                             <div className="flex items-center justify-between gap-1.5 px-1">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -2340,7 +2329,6 @@ export const ChatComposer = memo(function ChatComposer({
                               {agyAccounts.map((acc) => {
                                 const isSel = acc.id === activeAgyAccountId;
                                 const disabled = engineLocked && !isAgyAcp;
-                                const minPct = agyAccountMinPct(acc);
                                 return (
                                   <button
                                     key={acc.id}
@@ -2375,20 +2363,6 @@ export const ChatComposer = memo(function ChatComposer({
                                       )}
                                     </span>
                                     <span className="flex items-center gap-1 shrink-0">
-                                      {minPct !== null && (
-                                        <span
-                                          className={cn(
-                                            "text-[10px] font-mono tabular-nums",
-                                            minPct >= 50
-                                              ? "text-emerald-300"
-                                              : minPct >= 15
-                                                ? "text-amber-300"
-                                                : "text-rose-300",
-                                          )}
-                                        >
-                                          {minPct}%
-                                        </span>
-                                      )}
                                       {isSel && <Check className="w-3 h-3 text-amber-300" />}
                                     </span>
                                   </button>
@@ -2402,7 +2376,7 @@ export const ChatComposer = memo(function ChatComposer({
                           <div className="flex items-center justify-between gap-1.5 px-1">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                                Quota
+                                Quota còn lại
                               </span>
                               {(displayedAgyQuota?.tier?.name ??
                                 activeAgyAccount?.tier?.name ??
@@ -2431,23 +2405,6 @@ export const ChatComposer = memo(function ChatComposer({
                               </button>
                             )}
                           </div>
-
-                          {(displayedAgyQuota?.accountEmail ??
-                            activeAgyAccount?.email ??
-                            agyNodeStatus?.accountEmail) && (
-                            <div
-                              className="px-1 -mt-1 text-[10.5px] font-mono text-zinc-400 truncate"
-                              title={
-                                displayedAgyQuota?.accountEmail ??
-                                activeAgyAccount?.email ??
-                                agyNodeStatus?.accountEmail
-                              }
-                            >
-                              {displayedAgyQuota?.accountEmail ??
-                                activeAgyAccount?.email ??
-                                agyNodeStatus?.accountEmail}
-                            </div>
-                          )}
 
                           {agyQuotaLoading && !displayedAgyQuota ? (
                             <div className="px-1 py-1.5 text-[11px] text-zinc-500 flex items-center gap-1.5">
@@ -2482,7 +2439,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   <div className="space-y-1.5">
                                     {group.buckets.map((bucket) => {
                                       const pct =
-                                        typeof bucket.remainingFraction === "number"
+                                        typeof bucket.remainingFraction === "number" && Number.isFinite(bucket.remainingFraction)
                                           ? Math.max(
                                               0,
                                               Math.min(100, Math.round(bucket.remainingFraction * 100)),
@@ -2521,7 +2478,7 @@ export const ChatComposer = memo(function ChatComposer({
                                               {bucket.disabled
                                                 ? "Disabled"
                                                 : pct !== null
-                                                  ? `${pct}%`
+                                                  ? `${pct === 0 && (bucket.remainingFraction ?? 0) > 0 ? "<1" : pct}%`
                                                   : "—"}
                                             </span>
                                           </div>
@@ -2549,7 +2506,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    onRefreshAgyQuota(true);
+                                    onRefreshAgyQuota(true, activeAgyAccountId);
                                   }}
                                   className="text-amber-200 hover:text-amber-100"
                                 >
