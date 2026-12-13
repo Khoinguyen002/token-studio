@@ -2518,7 +2518,7 @@ export const ChatComposer = memo(function ChatComposer({
                         </div>
                       </div>
                     )}
-                    {!accountView && (
+                    {modelTab === "codex" && !accountView && (
                       <div className="mt-1 pt-1 border-t border-white/[0.07] shrink-0">
                         <Button
                           align="start"
