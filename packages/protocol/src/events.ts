@@ -254,6 +254,25 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     active: z.number().int().nonnegative(),
     queued: z.number().int().nonnegative(),
     max: z.number().int().positive(),
+    byProvider: z
+      .object({
+        codex: z.object({
+          active: z.number().int().nonnegative(),
+          queued: z.number().int().nonnegative(),
+          max: z.number().int().positive(),
+        }),
+        "codex-openai": z.object({
+          active: z.number().int().nonnegative(),
+          queued: z.number().int().nonnegative(),
+          max: z.number().int().positive(),
+        }),
+        "agy-acp": z.object({
+          active: z.number().int().nonnegative(),
+          queued: z.number().int().nonnegative(),
+          max: z.number().int().positive(),
+        }),
+      })
+      .optional(),
   }),
   z.object({
     type: z.literal("task_updated"),

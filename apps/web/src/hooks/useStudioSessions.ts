@@ -20,7 +20,7 @@ import {
 } from "@studio/protocol";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { NotifyFn } from "../components/ToastViewport";
-import { api, buildWsUrl } from "../lib/api";
+import { api, buildWsUrl, type ConcurrencySnapshot } from "../lib/api";
 import {
   normalizeDefaultAdapter,
   normalizePermissionModeForAdapter,
@@ -244,7 +244,11 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   const activityRef = useRef<Record<string, number>>({});
   const lastActivityFlushRef = useRef(0);
   const activityFlushTimerRef = useRef<number | null>(null);
-  const [concurrency, setConcurrency] = useState({ active: 0, queued: 0, max: 2 });
+  const [concurrency, setConcurrency] = useState<ConcurrencySnapshot>({
+    active: 0,
+    queued: 0,
+    max: 10,
+  });
   const [wsConnected, setWsConnected] = useState(false);
 
   // Per-session prompt drafts, attached editor context, and pending file uploads
@@ -663,6 +667,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             active: event.active,
             queued: event.queued,
             max: event.max,
+            ...(event.byProvider ? { byProvider: event.byProvider } : {}),
           });
           return;
         }

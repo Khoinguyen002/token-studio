@@ -81,7 +81,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       inlineCodeCustomColor: config.inlineCodeCustomColor,
       region: TOKEN_PLAN_ENDPOINTS.region,
       nightDiscountActive: isNightDiscountActive(),
-      concurrency: registry.semaphore.stats(),
+      concurrency: registry.concurrency.stats(),
       activeSessions: sessionManager.listActiveSummaries(),
     });
   });
@@ -118,6 +118,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultThinkingLevel: config.defaultThinkingLevel,
       systemPrompt: config.systemPrompt,
       maxConcurrentAgents: config.maxConcurrentAgents,
+      providerConcurrencyLimits: config.providerConcurrencyLimits,
       openCodeServerUrl: config.openCodeServerUrl,
       acpCommand: config.acpCommand,
       acpArgs: config.acpArgs,
@@ -222,10 +223,25 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       config.systemPrompt = d.systemPrompt;
       toSave.systemPrompt = d.systemPrompt;
     }
-    if (d.maxConcurrentAgents !== undefined) {
-      config.maxConcurrentAgents = d.maxConcurrentAgents;
-      registry.semaphore.setMax(d.maxConcurrentAgents);
-      toSave.maxConcurrentAgents = d.maxConcurrentAgents;
+    if (d.maxConcurrentAgents !== undefined || d.providerConcurrencyLimits !== undefined) {
+      const nextLimits = {
+        ...config.providerConcurrencyLimits,
+        ...(d.maxConcurrentAgents !== undefined ? { codex: d.maxConcurrentAgents } : {}),
+        ...(d.providerConcurrencyLimits?.codex !== undefined
+          ? { codex: d.providerConcurrencyLimits.codex }
+          : {}),
+        ...(d.providerConcurrencyLimits?.["codex-openai"] !== undefined
+          ? { "codex-openai": d.providerConcurrencyLimits["codex-openai"] }
+          : {}),
+        ...(d.providerConcurrencyLimits?.["agy-acp"] !== undefined
+          ? { "agy-acp": d.providerConcurrencyLimits["agy-acp"] }
+          : {}),
+      };
+      config.providerConcurrencyLimits = nextLimits;
+      config.maxConcurrentAgents = nextLimits.codex;
+      registry.concurrency.setLimits(nextLimits);
+      toSave.providerConcurrencyLimits = nextLimits;
+      toSave.maxConcurrentAgents = nextLimits.codex;
     }
     if (d.openCodeServerUrl !== undefined) {
       config.openCodeServerUrl = d.openCodeServerUrl;
@@ -305,6 +321,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultThinkingLevel: config.defaultThinkingLevel,
       systemPrompt: config.systemPrompt,
       maxConcurrentAgents: config.maxConcurrentAgents,
+      providerConcurrencyLimits: config.providerConcurrencyLimits,
       openCodeServerUrl: config.openCodeServerUrl,
       acpCommand: config.acpCommand,
       acpArgs: config.acpArgs,

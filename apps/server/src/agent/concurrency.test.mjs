@@ -1,0 +1,157 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { AdapterRegistry, ProviderConcurrencyPool } from "@studio/adapters";
+import { Hono } from "hono";
+import { AgentSessionManager } from "../../dist/agent/sessions.js";
+import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
+import { StudioRepository } from "../../dist/db/repository.js";
+import { registerMetaRoutes } from "../../dist/routes/meta.js";
+
+test("ProviderConcurrencyPool isolates providers, drains on setLimits, and handles abort cleanly", async () => {
+  const pool = new ProviderConcurrencyPool({
+    codex: 1,
+    "codex-openai": 2,
+    "agy-acp": 2,
+  });
+
+  const snapshots = [];
+  pool.setOnChange((stats) => snapshots.push(stats));
+
+  // Saturate codex (1/1)
+  const relCodex1 = await pool.acquire("codex");
+  assert.equal(pool.statsFor("codex").active, 1);
+
+  // Queue a 2nd codex request
+  let codex2Acquired = false;
+  const codex2Promise = pool.acquire("codex").then((rel) => {
+    codex2Acquired = true;
+    return rel;
+  });
+  assert.equal(pool.statsFor("codex").queued, 1);
+
+  // codex-openai and agy-acp acquire immediately without being blocked by codex
+  const relOpenAi1 = await pool.acquire("codex-openai");
+  const relOpenAi2 = await pool.acquire("codex-openai");
+  const relAgy1 = await pool.acquire("agy-acp");
+  assert.equal(codex2Acquired, false);
+
+  const mid = pool.stats();
+  assert.equal(mid.active, 4);
+  assert.equal(mid.queued, 1);
+  assert.equal(mid.max, 5);
+  assert.deepEqual(mid.byProvider.codex, { active: 1, queued: 1, max: 1 });
+  assert.deepEqual(mid.byProvider["codex-openai"], { active: 2, queued: 0, max: 2 });
+  assert.deepEqual(mid.byProvider["agy-acp"], { active: 1, queued: 0, max: 2 });
+
+  // Aborting a queued waiter on codex-openai does not affect active slots
+  const ac = new AbortController();
+  const abortedPromise = pool.acquire("codex-openai", ac.signal);
+  assert.equal(pool.statsFor("codex-openai").queued, 1);
+  ac.abort();
+  await assert.rejects(abortedPromise, /Aborted while waiting/);
+  assert.equal(pool.statsFor("codex-openai").queued, 0);
+
+  // Raising codex limit via setLimits drains the queued waiter and emits once
+  const beforeCount = snapshots.length;
+  pool.setLimits({ codex: 2, "agy-acp": 3 });
+  assert.equal(snapshots.length, beforeCount + 1);
+  const relCodex2 = await codex2Promise;
+  assert.equal(codex2Acquired, true);
+  assert.equal(pool.statsFor("codex").active, 2);
+  assert.equal(pool.statsFor("agy-acp").max, 3);
+
+  relCodex1();
+  relCodex2();
+  relOpenAi1();
+  relOpenAi2();
+  relAgy1();
+  assert.equal(pool.stats().active, 0);
+  assert.equal(pool.stats().queued, 0);
+});
+
+test("PUT /api/settings updates per-provider concurrency limits and GET /api/health reports byProvider", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "studio-concurrency-meta-"));
+  const prevConfigDir = process.env.STUDIO_CONFIG_DIR;
+  process.env.STUDIO_CONFIG_DIR = tmpRoot;
+  const db = openStudioDatabase(path.join(tmpRoot, "studio.db"));
+  const repo = new StudioRepository(db);
+  const registry = new AdapterRegistry({
+    maxConcurrentAgents: 2,
+    providerConcurrencyLimits: { codex: 2, "codex-openai": 4, "agy-acp": 4 },
+    opencode: { getServerUrl: () => "http://127.0.0.1:4096" },
+    acp: { getCommand: () => ({ command: "qwen", args: ["--acp"] }) },
+  });
+  const sessionManager = new AgentSessionManager(registry, repo);
+
+  const config = {
+    tokenPlanApiKey: "",
+    apiKeySource: "none",
+    authMode: "token",
+    defaultAdapter: "codex",
+    defaultModel: "glm-5.3",
+    defaultThinkingLevel: null,
+    systemPrompt: "",
+    maxConcurrentAgents: 2,
+    providerConcurrencyLimits: { codex: 2, "codex-openai": 4, "agy-acp": 4 },
+    openCodeServerUrl: "http://127.0.0.1:4096",
+    acpCommand: "qwen",
+    acpArgs: "--acp",
+    enabledModels: null,
+    nodeOverrides: {},
+    inlineCodeColor: "amber",
+    inlineCodeCustomColor: "#cabca5",
+    egressProxyUrl: "",
+    egressProxySource: "none",
+    egressProxyRequired: false,
+  };
+
+  const app = new Hono();
+  registerMetaRoutes(app, {
+    config,
+    repo,
+    registry,
+    modelCatalog: { getModels: async () => ({ models: [] }) },
+    sessionManager,
+    sfClient: { listNodes: async () => [] },
+  });
+
+  try {
+    const putRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        providerConcurrencyLimits: {
+          codex: 1,
+          "codex-openai": 3,
+          "agy-acp": 5,
+        },
+      }),
+    });
+    assert.equal(putRes.status, 200);
+    const putJson = await putRes.json();
+    assert.deepEqual(putJson.providerConcurrencyLimits, {
+      codex: 1,
+      "codex-openai": 3,
+      "agy-acp": 5,
+    });
+    assert.equal(putJson.maxConcurrentAgents, 1);
+
+    const healthRes = await app.request("/api/health");
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.concurrency.max, 9);
+    assert.deepEqual(healthJson.concurrency.byProvider, {
+      codex: { active: 0, queued: 0, max: 1 },
+      "codex-openai": { active: 0, queued: 0, max: 3 },
+      "agy-acp": { active: 0, queued: 0, max: 5 },
+    });
+  } finally {
+    closeStudioDatabase(db);
+    if (prevConfigDir === undefined) delete process.env.STUDIO_CONFIG_DIR;
+    else process.env.STUDIO_CONFIG_DIR = prevConfigDir;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

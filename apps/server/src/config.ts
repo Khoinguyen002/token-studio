@@ -4,12 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import {
   AdapterIdSchema,
+  DEFAULT_PROVIDER_CONCURRENCY_LIMITS,
   type AdapterId,
   type InlineCodeColor,
   type McpPrefOverride,
   type McpServerConfig,
   type McpTestCacheEntry,
   type NodeConfigOverride,
+  type ProviderConcurrencyLimits,
+  type ResolvedProviderConcurrencyLimits,
   type RulePreference,
   type SkillPreference,
 } from "@studio/protocol";
@@ -21,6 +24,7 @@ export interface StoredConfig {
   defaultThinkingLevel?: string | null;
   systemPrompt?: string;
   maxConcurrentAgents?: number;
+  providerConcurrencyLimits?: ProviderConcurrencyLimits;
   openCodeServerUrl?: string;
   acpCommand?: string;
   acpArgs?: string;
@@ -72,6 +76,7 @@ export interface StudioRuntimeConfig {
   defaultThinkingLevel: string | null;
   systemPrompt: string;
   maxConcurrentAgents: number;
+  providerConcurrencyLimits: ResolvedProviderConcurrencyLimits;
   openCodeServerUrl: string;
   acpCommand: string;
   acpArgs: string;
@@ -281,6 +286,29 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
       ? stored.defaultThinkingLevel?.trim() || null
       : process.env.STUDIO_DEFAULT_THINKING_LEVEL?.trim() || null;
 
+  const clampConcurrency = (raw: unknown, fallback: number): number => {
+    const n = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(1, Math.min(16, Math.round(n)));
+  };
+  const providerConcurrencyLimits: ResolvedProviderConcurrencyLimits = {
+    codex: clampConcurrency(
+      stored.providerConcurrencyLimits?.codex ??
+        stored.maxConcurrentAgents ??
+        process.env.MAX_CONCURRENT_AGENTS,
+      DEFAULT_PROVIDER_CONCURRENCY_LIMITS.codex,
+    ),
+    "codex-openai": clampConcurrency(
+      stored.providerConcurrencyLimits?.["codex-openai"] ??
+        process.env.MAX_CONCURRENT_CODEX_OPENAI,
+      DEFAULT_PROVIDER_CONCURRENCY_LIMITS["codex-openai"],
+    ),
+    "agy-acp": clampConcurrency(
+      stored.providerConcurrencyLimits?.["agy-acp"] ?? process.env.MAX_CONCURRENT_AGY,
+      DEFAULT_PROVIDER_CONCURRENCY_LIMITS["agy-acp"],
+    ),
+  };
+
   return {
     port,
     authToken,
@@ -300,8 +328,8 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
       stored.defaultModel?.trim() || process.env.STUDIO_DEFAULT_MODEL?.trim() || "glm-5.3",
     defaultThinkingLevel,
     systemPrompt: stored.systemPrompt ?? process.env.STUDIO_SYSTEM_PROMPT ?? "",
-    maxConcurrentAgents:
-      stored.maxConcurrentAgents ?? Number(process.env.MAX_CONCURRENT_AGENTS ?? 2),
+    maxConcurrentAgents: providerConcurrencyLimits.codex,
+    providerConcurrencyLimits,
     openCodeServerUrl:
       stored.openCodeServerUrl ?? process.env.OPENCODE_SERVER_URL ?? "http://127.0.0.1:4096",
     acpCommand: stored.acpCommand ?? process.env.ACP_COMMAND ?? "qwen",

@@ -111,6 +111,7 @@ const getEgressProxy = () => ({
 });
 const registry = new AdapterRegistry({
   maxConcurrentAgents: config.maxConcurrentAgents,
+  providerConcurrencyLimits: config.providerConcurrencyLimits,
   opencode: { getServerUrl: () => config.openCodeServerUrl },
   acp: {
     getCommand: () => ({

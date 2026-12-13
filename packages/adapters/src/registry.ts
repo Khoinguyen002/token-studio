@@ -5,10 +5,15 @@ import { ClaudeCodeAdapter } from "./claude-code.js";
 import { CodexOpenAiAdapter, type CodexOpenAiAdapterOptions } from "./codex-openai.js";
 import { CodexAdapter, type CodexAdapterOptions } from "./codex.js";
 import { OpenCodeAdapter, type OpenCodeAdapterOptions } from "./opencode.js";
-import { ConcurrencySemaphore } from "./semaphore.js";
+import {
+  type ConcurrencyProviderBucket,
+  type ConcurrencySemaphore,
+  ProviderConcurrencyPool,
+} from "./semaphore.js";
 
 export interface AdapterRegistryOptions {
   maxConcurrentAgents: number;
+  providerConcurrencyLimits?: Partial<Record<ConcurrencyProviderBucket, number>>;
   opencode: OpenCodeAdapterOptions;
   acp: AcpAdapterOptions;
   codex?: CodexAdapterOptions;
@@ -16,11 +21,19 @@ export interface AdapterRegistryOptions {
 }
 
 export class AdapterRegistry {
+  readonly concurrency: ProviderConcurrencyPool;
+  /** Backwards-compatible alias to the Token Plan (`codex`) semaphore. */
   readonly semaphore: ConcurrencySemaphore;
   private readonly adapters: Map<AdapterId, AgentEngine>;
 
   constructor(options: AdapterRegistryOptions) {
-    this.semaphore = new ConcurrencySemaphore(options.maxConcurrentAgents);
+    const codexLimit = options.providerConcurrencyLimits?.codex ?? options.maxConcurrentAgents;
+    this.concurrency = new ProviderConcurrencyPool({
+      codex: codexLimit,
+      "codex-openai": options.providerConcurrencyLimits?.["codex-openai"] ?? 4,
+      "agy-acp": options.providerConcurrencyLimits?.["agy-acp"] ?? 4,
+    });
+    this.semaphore = this.concurrency.semaphoreFor("codex");
     this.adapters = new Map<AdapterId, AgentEngine>([
       ["claude-code", new ClaudeCodeAdapter()],
       ["codex", new CodexAdapter(options.codex)],

@@ -98,3 +98,86 @@ export class ConcurrencySemaphore {
     }
   }
 }
+
+export type ConcurrencyProviderBucket = "codex" | "codex-openai" | "agy-acp";
+
+export interface ProviderConcurrencyStats extends SemaphoreStats {
+  byProvider: Record<ConcurrencyProviderBucket, SemaphoreStats>;
+}
+
+export function resolveConcurrencyProviderBucket(adapterId: string): ConcurrencyProviderBucket {
+  if (adapterId === "codex-openai") return "codex-openai";
+  if (adapterId === "agy-acp") return "agy-acp";
+  return "codex";
+}
+
+export class ProviderConcurrencyPool {
+  private readonly pools: Record<ConcurrencyProviderBucket, ConcurrencySemaphore>;
+  private onChange?: (stats: ProviderConcurrencyStats) => void;
+  private suppressNotify = false;
+
+  constructor(limits: Record<ConcurrencyProviderBucket, number>) {
+    this.pools = {
+      codex: new ConcurrencySemaphore(limits.codex),
+      "codex-openai": new ConcurrencySemaphore(limits["codex-openai"]),
+      "agy-acp": new ConcurrencySemaphore(limits["agy-acp"]),
+    };
+    const emit = () => {
+      if (this.suppressNotify) return;
+      this.onChange?.(this.stats());
+    };
+    this.pools.codex.setOnChange(emit);
+    this.pools["codex-openai"].setOnChange(emit);
+    this.pools["agy-acp"].setOnChange(emit);
+  }
+
+  setOnChange(listener: ((stats: ProviderConcurrencyStats) => void) | undefined): void {
+    this.onChange = listener;
+  }
+
+  semaphoreFor(adapterId: string): ConcurrencySemaphore {
+    return this.pools[resolveConcurrencyProviderBucket(adapterId)];
+  }
+
+  setLimit(bucket: ConcurrencyProviderBucket, max: number): void {
+    this.pools[bucket].setMax(max);
+  }
+
+  setLimits(limits: Partial<Record<ConcurrencyProviderBucket, number>>): void {
+    this.suppressNotify = true;
+    try {
+      if (typeof limits.codex === "number") this.pools.codex.setMax(limits.codex);
+      if (typeof limits["codex-openai"] === "number") {
+        this.pools["codex-openai"].setMax(limits["codex-openai"]);
+      }
+      if (typeof limits["agy-acp"] === "number") this.pools["agy-acp"].setMax(limits["agy-acp"]);
+    } finally {
+      this.suppressNotify = false;
+    }
+    this.onChange?.(this.stats());
+  }
+
+  statsFor(adapterId: string): SemaphoreStats {
+    return this.semaphoreFor(adapterId).stats();
+  }
+
+  stats(): ProviderConcurrencyStats {
+    const codex = this.pools.codex.stats();
+    const codexOpenAi = this.pools["codex-openai"].stats();
+    const agyAcp = this.pools["agy-acp"].stats();
+    return {
+      active: codex.active + codexOpenAi.active + agyAcp.active,
+      queued: codex.queued + codexOpenAi.queued + agyAcp.queued,
+      max: codex.max + codexOpenAi.max + agyAcp.max,
+      byProvider: {
+        codex,
+        "codex-openai": codexOpenAi,
+        "agy-acp": agyAcp,
+      },
+    };
+  }
+
+  acquire(adapterId: string, signal?: AbortSignal): Promise<() => void> {
+    return this.semaphoreFor(adapterId).acquire(signal);
+  }
+}

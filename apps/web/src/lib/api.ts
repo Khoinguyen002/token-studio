@@ -35,12 +35,14 @@ import type {
   NodeWolConfig,
   PermissionMode,
   ProjectRecord,
+  ProviderConcurrencyLimits,
   PublicMcpSecretEntry,
   PublicMcpServerConfig,
   QueuedMessage,
   RemoteDirEntry,
   RemoteNodeExecResult,
   RemoteNodeSummary,
+  ResolvedProviderConcurrencyLimits,
   RevertSessionResult,
   ScheduledJobSummary,
   SessionContextStats,
@@ -154,6 +156,20 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
+export interface ConcurrencyBucketStats {
+  active: number;
+  queued: number;
+  max: number;
+}
+
+export interface ConcurrencySnapshot extends ConcurrencyBucketStats {
+  byProvider?: {
+    codex: ConcurrencyBucketStats;
+    "codex-openai": ConcurrencyBucketStats;
+    "agy-acp": ConcurrencyBucketStats;
+  };
+}
+
 export interface HealthResponse {
   ok: boolean;
   apiKeyConfigured: boolean;
@@ -167,7 +183,7 @@ export interface HealthResponse {
   inlineCodeCustomColor?: string;
   region: string;
   nightDiscountActive: boolean;
-  concurrency: { active: number; queued: number; max: number };
+  concurrency: ConcurrencySnapshot;
   activeSessions: ActiveSessionRuntimeSummary[];
 }
 
@@ -199,6 +215,7 @@ export interface SettingsResponse {
   defaultThinkingLevel?: string | null;
   systemPrompt: string;
   maxConcurrentAgents: number;
+  providerConcurrencyLimits?: ResolvedProviderConcurrencyLimits;
   openCodeServerUrl: string;
   acpCommand: string;
   acpArgs: string;
@@ -255,6 +272,7 @@ export const api = {
     defaultThinkingLevel?: string | null;
     systemPrompt?: string;
     maxConcurrentAgents?: number;
+    providerConcurrencyLimits?: ProviderConcurrencyLimits;
     openCodeServerUrl?: string;
     acpCommand?: string;
     acpArgs?: string;

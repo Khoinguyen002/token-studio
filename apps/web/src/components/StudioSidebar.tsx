@@ -35,7 +35,7 @@ import { Button, TOOLBAR_BTN } from "./ui/Button";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 import { canWakeNode, getPowerStateMeta } from "../lib/node-status";
 import type { UnreadStatus } from "../hooks/useStudioSessions";
-import type { HealthResponse } from "../lib/api";
+import type { ConcurrencySnapshot, HealthResponse } from "../lib/api";
 import type { NotifyFn } from "./ToastViewport";
 
 interface StudioSidebarProps {
@@ -48,7 +48,7 @@ interface StudioSidebarProps {
   onToggleCollapsed: () => void;
   health: HealthResponse | null;
   wsConnected: boolean;
-  concurrency: { active: number; queued: number; max: number };
+  concurrency: ConcurrencySnapshot;
   projects: ProjectRecord[];
   sessions: SessionSummary[];
   initialLoading?: boolean;
@@ -284,6 +284,38 @@ export function StudioSidebar({
     onCloseMobile?.();
     onOpenAddProject();
   };
+
+  const concurrencyBadge = useMemo(() => {
+    const bp = concurrency.byProvider;
+    if (!bp) {
+      const busy = concurrency.active >= concurrency.max || concurrency.queued > 0;
+      return {
+        show: busy,
+        queued: concurrency.queued,
+        title: `All ${concurrency.max} turn slots busy${concurrency.queued ? ` — ${concurrency.queued} queued` : ""}`,
+      };
+    }
+    const entries: Array<{ label: string; active: number; queued: number; max: number }> = [
+      { label: "Antigravity", ...bp["agy-acp"] },
+      { label: "Codex", ...bp["codex-openai"] },
+      { label: "Token Plan", ...bp.codex },
+    ];
+    const saturated = entries.filter((e) => e.active >= e.max || e.queued > 0);
+    if (saturated.length === 0 && concurrency.queued === 0) {
+      return { show: false, queued: 0, title: "" };
+    }
+    const title = entries
+      .map(
+        (e) =>
+          `${e.label}: ${e.active}/${e.max}${e.queued > 0 ? ` (${e.queued} queued)` : ""}`,
+      )
+      .join(" · ");
+    return {
+      show: true,
+      queued: concurrency.queued,
+      title,
+    };
+  }, [concurrency]);
 
   const handleOpenSettings = () => {
     onCloseMobile?.();
@@ -757,13 +789,13 @@ export function StudioSidebar({
         )}
 
         <div className="mt-auto flex flex-col items-center gap-2">
-          {concurrency.active >= concurrency.max && (
+          {concurrencyBadge.show && (
             <div
-              title={`All ${concurrency.max} turn slots busy${concurrency.queued ? ` — ${concurrency.queued} queued` : ""}`}
+              title={concurrencyBadge.title}
               className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/12 border border-amber-400/25 text-[10px] font-mono text-amber-300"
             >
               <Loader2 className="w-3 h-3 animate-spin" />
-              {concurrency.queued > 0 && <span>{concurrency.queued}</span>}
+              {concurrencyBadge.queued > 0 && <span>{concurrencyBadge.queued}</span>}
             </div>
           )}
           <Button
@@ -806,13 +838,13 @@ export function StudioSidebar({
         <div className="h-[52px] md:h-11 px-3 md:px-3.5 pt-2 md:pt-0 flex items-center justify-between">
           <StudioMark className="w-4.5 h-4.5 shrink-0" />
           <div className="flex items-center gap-2.5 md:gap-4">
-            {concurrency.active >= concurrency.max && (
+            {concurrencyBadge.show && (
               <span
-                title={`All ${concurrency.max} turn slots busy${concurrency.queued ? ` — ${concurrency.queued} queued` : ""}`}
+                title={concurrencyBadge.title}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-amber-400/25 bg-amber-500/12 text-[10px] font-mono text-amber-300 shrink-0"
               >
                 <Loader2 className="w-3 h-3 animate-spin" />
-                <span>Queue{concurrency.queued > 0 ? ` ${concurrency.queued}` : ""}</span>
+                <span>Queue{concurrencyBadge.queued > 0 ? ` ${concurrencyBadge.queued}` : ""}</span>
               </span>
             )}
             <Button

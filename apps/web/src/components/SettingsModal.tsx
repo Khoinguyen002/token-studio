@@ -1,16 +1,19 @@
-import type {
-  AdapterStatus,
-  AgyNodeStatus,
-  CodexOpenAiStatus,
-  DiscoveredRule,
-  DiscoveredSkill,
-  McpScope,
-  NodeConfigOverride,
-  ProjectRecord,
-  PublicMcpSecretEntry,
-  PublicMcpServerConfig,
-  RemoteNodeSummary,
-  TokenPlanModel,
+import {
+  DEFAULT_PROVIDER_CONCURRENCY_LIMITS,
+  type AdapterStatus,
+  type AgyNodeStatus,
+  type CodexOpenAiStatus,
+  type ConcurrencyProviderKey,
+  type DiscoveredRule,
+  type DiscoveredSkill,
+  type McpScope,
+  type NodeConfigOverride,
+  type ProjectRecord,
+  type PublicMcpSecretEntry,
+  type PublicMcpServerConfig,
+  type RemoteNodeSummary,
+  type ResolvedProviderConcurrencyLimits,
+  type TokenPlanModel,
 } from "@studio/protocol";
 import {
   ArrowDown,
@@ -342,7 +345,9 @@ export function SettingsModal({
     thinkingLevel: null,
   });
   const [systemPrompt, setSystemPrompt] = useState("");
-  const [maxConcurrent, setMaxConcurrent] = useState(2);
+  const [providerLimits, setProviderLimits] = useState<ResolvedProviderConcurrencyLimits>({
+    ...DEFAULT_PROVIDER_CONCURRENCY_LIMITS,
+  });
 
   // Transfer table state for Visible Models (ordered)
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -536,7 +541,15 @@ export function SettingsModal({
           thinkingLevel: normAdapter === "codex" ? null : (s.defaultThinkingLevel ?? null),
         });
         setSystemPrompt(s.systemPrompt ?? "");
-        setMaxConcurrent(s.maxConcurrentAgents);
+        setProviderLimits({
+          codex: s.providerConcurrencyLimits?.codex ?? s.maxConcurrentAgents ?? 2,
+          "codex-openai":
+            s.providerConcurrencyLimits?.["codex-openai"] ??
+            DEFAULT_PROVIDER_CONCURRENCY_LIMITS["codex-openai"],
+          "agy-acp":
+            s.providerConcurrencyLimits?.["agy-acp"] ??
+            DEFAULT_PROVIDER_CONCURRENCY_LIMITS["agy-acp"],
+        });
         setNodeOverrides(s.nodeOverrides ?? {});
         setInlineCodeColor(s.inlineCodeColor ?? "amber");
         setInlineCodeCustomColor(s.inlineCodeCustomColor ?? "#cabca5");
@@ -803,12 +816,27 @@ export function SettingsModal({
               ),
               defaultSelection.thinkingLevel,
             );
+      const clampLimit = (v: number, fallback: number) =>
+        Number.isFinite(v) ? Math.max(1, Math.min(16, Math.round(v))) : fallback;
+      const sanitizedLimits: ResolvedProviderConcurrencyLimits = {
+        codex: clampLimit(providerLimits.codex, DEFAULT_PROVIDER_CONCURRENCY_LIMITS.codex),
+        "codex-openai": clampLimit(
+          providerLimits["codex-openai"],
+          DEFAULT_PROVIDER_CONCURRENCY_LIMITS["codex-openai"],
+        ),
+        "agy-acp": clampLimit(
+          providerLimits["agy-acp"],
+          DEFAULT_PROVIDER_CONCURRENCY_LIMITS["agy-acp"],
+        ),
+      };
+      setProviderLimits(sanitizedLimits);
       await api.updateSettings({
         defaultAdapter: defaultSelection.adapterId,
         defaultModel: defaultSelection.model,
         defaultThinkingLevel: savedThinking,
         systemPrompt,
-        maxConcurrentAgents: maxConcurrent,
+        maxConcurrentAgents: sanitizedLimits.codex,
+        providerConcurrencyLimits: sanitizedLimits,
         enabledModels: isDefaultAllOrder ? null : selectedModels.map((m) => m.id),
         inlineCodeColor,
         inlineCodeCustomColor,
@@ -1174,21 +1202,79 @@ export function SettingsModal({
                     </div>
                   </div>
 
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-medium text-zinc-200">
-                      Max Concurrent Agents
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={16}
-                      value={maxConcurrent}
-                      onChange={(e) => setMaxConcurrent(Number(e.target.value))}
-                      className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                    />
-                    <p className="text-[11px] text-zinc-500">
-                      Lite: 1-2 · Essential: 2-3 · Standard: 3-4 · Pro: 6-8
-                    </p>
+                </div>
+
+                {/* Per-provider concurrency limits */}
+                <div className="rounded-xl bg-agy-surface/60 border border-white/[0.07] p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-xs font-medium text-zinc-200">
+                      Max Concurrent Turns (theo Provider)
+                    </span>
+                    <span className="text-[11px] text-zinc-500">
+                      Độc lập từng provider — không chặn chéo nhau
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    {(
+                      [
+                        {
+                          key: "agy-acp" as ConcurrencyProviderKey,
+                          label: "Antigravity",
+                          hint: "Mặc định 4 · Google ACP",
+                        },
+                        {
+                          key: "codex-openai" as ConcurrencyProviderKey,
+                          label: "Codex",
+                          hint: "Mặc định 4 · ChatGPT / OpenAI",
+                        },
+                        {
+                          key: "codex" as ConcurrencyProviderKey,
+                          label: "Token Plan",
+                          hint: "Lite 1–2 · Essential 2–3 · Pro 6–8",
+                        },
+                      ] as const
+                    ).map((item) => (
+                      <div key={item.key} className="space-y-1">
+                        <label
+                          htmlFor={`concurrency-${item.key}`}
+                          className="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-200"
+                        >
+                          <DefaultProviderLogo adapterId={item.key} className="size-3.5 shrink-0" />
+                          <span>{item.label}</span>
+                        </label>
+                        <input
+                          id={`concurrency-${item.key}`}
+                          type="number"
+                          min={1}
+                          max={16}
+                          value={providerLimits[item.key]}
+                          onChange={(e) => {
+                            const raw = Number(e.target.value);
+                            setProviderLimits((prev) => ({
+                              ...prev,
+                              [item.key]: Number.isFinite(raw) ? raw : prev[item.key],
+                            }));
+                          }}
+                          onBlur={() =>
+                            setProviderLimits((prev) => ({
+                              ...prev,
+                              [item.key]: Math.max(
+                                1,
+                                Math.min(
+                                  16,
+                                  Math.round(
+                                    prev[item.key] ||
+                                      DEFAULT_PROVIDER_CONCURRENCY_LIMITS[item.key],
+                                  ),
+                                ),
+                              ),
+                            }))
+                          }
+                          className="w-full bg-agy-canvas border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                        />
+                        <p className="text-[10.5px] text-zinc-500">{item.hint}</p>
+                      </div>
+                    ))}
                   </div>
                 </div>
 

@@ -126,12 +126,35 @@ export type InlineCodeColor = z.infer<typeof InlineCodeColorSchema>;
 /** Custom chip background hex (#rrggbb); foreground auto-picked for contrast. */
 export const InlineCodeCustomColorSchema = z.string().regex(/^#[0-9a-fA-F]{6}$/);
 
+export const ConcurrencyProviderKeySchema = z.enum(["codex", "codex-openai", "agy-acp"]);
+export type ConcurrencyProviderKey = z.infer<typeof ConcurrencyProviderKeySchema>;
+
+export const ProviderConcurrencyLimitsSchema = z.object({
+  codex: z.number().int().min(1).max(16).optional(),
+  "codex-openai": z.number().int().min(1).max(16).optional(),
+  "agy-acp": z.number().int().min(1).max(16).optional(),
+});
+export type ProviderConcurrencyLimits = z.infer<typeof ProviderConcurrencyLimitsSchema>;
+
+export interface ResolvedProviderConcurrencyLimits {
+  codex: number;
+  "codex-openai": number;
+  "agy-acp": number;
+}
+
+export const DEFAULT_PROVIDER_CONCURRENCY_LIMITS: ResolvedProviderConcurrencyLimits = {
+  codex: 2,
+  "codex-openai": 4,
+  "agy-acp": 4,
+};
+
 export const UpdateSettingsSchema = z.object({
   defaultAdapter: AdapterIdSchema.optional(),
   defaultModel: z.string().trim().min(1).max(120).optional(),
   defaultThinkingLevel: z.string().trim().min(1).max(60).nullable().optional(),
   systemPrompt: z.string().max(32_000).optional(),
   maxConcurrentAgents: z.number().int().min(1).max(16).optional(),
+  providerConcurrencyLimits: ProviderConcurrencyLimitsSchema.optional(),
   openCodeServerUrl: z.string().url().optional(),
   acpCommand: z.string().min(1).optional(),
   acpArgs: z.string().optional(),

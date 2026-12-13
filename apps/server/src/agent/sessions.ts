@@ -346,14 +346,26 @@ export class AgentSessionManager {
     this.getAvailableModels = getAvailableModels;
     this.getRuntimeDefaults = getRuntimeDefaults;
 
-    this.registry.semaphore.setOnChange((stats) => {
-      this.broadcast({
-        type: "concurrency_updated",
-        active: stats.active,
-        queued: stats.queued,
-        max: stats.max,
+    if (this.registry.concurrency) {
+      this.registry.concurrency.setOnChange((stats) => {
+        this.broadcast({
+          type: "concurrency_updated",
+          active: stats.active,
+          queued: stats.queued,
+          max: stats.max,
+          byProvider: stats.byProvider,
+        });
       });
-    });
+    } else {
+      this.registry.semaphore.setOnChange((stats) => {
+        this.broadcast({
+          type: "concurrency_updated",
+          active: stats.active,
+          queued: stats.queued,
+          max: stats.max,
+        });
+      });
+    }
   }
 
   setTaskServices(services: SessionTaskServices): void {
@@ -1299,7 +1311,9 @@ export class AgentSessionManager {
 
     const turnId = crypto.randomUUID();
     const startedAt = Date.now();
-    const statsBefore = this.registry.semaphore.stats();
+    const statsBefore = this.registry.concurrency
+      ? this.registry.concurrency.statsFor(params.adapterId)
+      : this.registry.semaphore.stats();
     const initialStatus: "queued" | "running" =
       !isNodeThinClientAgy && statsBefore.active >= statsBefore.max ? "queued" : "running";
 
@@ -1628,11 +1642,17 @@ export class AgentSessionManager {
     );
 
     if (initialStatus === "queued") {
+      const providerLabel =
+        params.adapterId === "codex-openai"
+          ? "Codex"
+          : params.adapterId === "agy-acp"
+            ? "Antigravity"
+            : "Alibaba Token Plan";
       emitSequenced({
         type: "status",
         sessionId: session.id,
         turnId,
-        message: `Queued (Token Plan concurrency limit ${statsBefore.max} reached)...`,
+        message: `Queued (${providerLabel} concurrency limit ${statsBefore.max} reached)...`,
       });
     }
 
@@ -1823,7 +1843,9 @@ export class AgentSessionManager {
         }
       } else {
       const useHubMcp = isCodexHubAdapter(params.adapterId) || isHubAgyAcp;
-      release = await this.registry.semaphore.acquire(abortController.signal);
+      release = this.registry.concurrency
+        ? await this.registry.concurrency.acquire(params.adapterId, abortController.signal)
+        : await this.registry.semaphore.acquire(abortController.signal);
 
       if (rt.status !== "running") {
         rt.statusNote = undefined;
