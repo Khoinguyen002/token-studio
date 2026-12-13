@@ -744,7 +744,7 @@ export const ChatComposer = memo(function ChatComposer({
       onNotify(
         !codexOpenAiStatus.installed
           ? "Codex CLI (`codex`) chưa được cài trên Hub server."
-          : "Chưa đăng nhập ChatGPT cho Codex Official. Mở Settings → Runtime để đăng nhập.",
+          : "Chưa đăng nhập ChatGPT cho Codex. Mở Settings → Global → Runtime để đăng nhập.",
         "error",
       );
       return;
@@ -1731,7 +1731,7 @@ export const ChatComposer = memo(function ChatComposer({
                         <div className="flex items-center justify-between gap-1.5 px-2 pt-1.5 pb-1">
                           <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-coastal-300">
                             <ProviderLogo src={chatGptLogo} className="size-3.5 shrink-0" />
-                            <span className="truncate">Codex Official</span>
+                            <span className="truncate">Codex</span>
                             {(activeCodexAccount?.account?.planType ??
                               codexOpenAiStatus?.account?.planType) && (
                               <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9px] font-medium normal-case text-amber-200 shrink-0">
@@ -1748,7 +1748,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 onRefreshCodexOpenAiStatus(true);
                               }}
                               disabled={codexOpenAiStatusLoading}
-                              title="Kiểm tra lại trạng thái & model Codex Official"
+                              title="Kiểm tra lại trạng thái & model Codex"
                               className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
                             >
                               <RefreshCw
@@ -1761,7 +1761,7 @@ export const ChatComposer = memo(function ChatComposer({
                         {codexOpenAiStatusLoading && codexOpenAiModels.length === 0 ? (
                           <div className="px-2.5 py-2 text-[11px] text-zinc-500 flex items-center gap-1.5">
                             <Loader2 className="w-3 h-3 animate-spin" />
-                            <span>Đang tải model Codex Official...</span>
+                            <span>Đang tải model Codex...</span>
                           </div>
                         ) : codexOpenAiModels.length > 0 ? (
                           <>
@@ -1807,7 +1807,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   disabled={disabled}
                                   title={
                                     disabled
-                                      ? "Tạo phiên mới để chuyển sang Codex Official"
+                                      ? "Tạo phiên mới để chuyển sang Codex"
                                       : m.description
                                   }
                                   onClick={() => selectCodexOpenAiModel(m)}

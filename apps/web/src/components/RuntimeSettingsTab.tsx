@@ -497,7 +497,7 @@ export function RuntimeSettingsTab({
       }
       setCodexKeyInput("");
       setCodexKeyOpen(false);
-      onToast("Đã cấu hình OpenAI API Key cho Codex Official.", "success");
+      onToast("Đã cấu hình OpenAI API Key cho Codex.", "success");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Không thể đăng nhập bằng API Key.", "error");
     } finally {
@@ -528,7 +528,7 @@ export function RuntimeSettingsTab({
       try {
         const res = await api.setDefaultCodexOpenAiAccount(accountId);
         onCodexOpenAiStatusChange?.(res.status);
-        onToast("Đã đổi tài khoản mặc định cho Codex Official.", "success");
+        onToast("Đã đổi tài khoản mặc định cho Codex.", "success");
       } catch (err) {
         onToast(
           err instanceof Error ? err.message : "Không thể đổi tài khoản mặc định.",
@@ -547,9 +547,9 @@ export function RuntimeSettingsTab({
       try {
         const res = await api.logoutCodexOpenAi(accountId);
         onCodexOpenAiStatusChange?.(res.status);
-        onToast("Đã đăng xuất tài khoản Codex Official.", "success");
+        onToast("Đã đăng xuất tài khoản Codex.", "success");
       } catch (err) {
-        onToast(err instanceof Error ? err.message : "Không thể đăng xuất Codex Official.", "error");
+        onToast(err instanceof Error ? err.message : "Không thể đăng xuất Codex.", "error");
       } finally {
         setCodexBusy(null);
       }
@@ -1119,14 +1119,14 @@ export function RuntimeSettingsTab({
           )}
         </div>
 
-        {/* 1B. Codex Official (ChatGPT) */}
+        {/* 1B. Codex (ChatGPT) */}
         <div className="rounded-xl bg-agy-surface/70 border border-white/[0.08] overflow-hidden">
           <div className="px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
               <ProviderLogo src={chatGptLogo} className="w-4 h-4 shrink-0" />
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-xs font-semibold text-zinc-100">Codex Official</span>
+                  <span className="text-xs font-semibold text-zinc-100">Codex</span>
                   {codexStatusMeta && (
                     <StatusPill
                       tone={codexStatusMeta.tone}
@@ -1163,7 +1163,7 @@ export function RuntimeSettingsTab({
                 disabled={codexRefreshing}
                 onClick={handleRefreshCodexAll}
                 title="Làm mới trạng thái & quota ChatGPT"
-                aria-label="Làm mới Codex Official"
+                aria-label="Làm mới Codex"
               >
                 <RefreshCw className={cn("w-3.5 h-3.5", codexRefreshing && "animate-spin")} />
               </Button>
@@ -1725,7 +1725,9 @@ export function RuntimeSettingsTab({
                       ) : (
                         <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
                       )}
-                      <span className="truncate">{a.label}</span>
+                      <span className="truncate">
+                        {a.id === "codex-openai" ? "Codex (ChatGPT)" : a.label}
+                      </span>
                     </div>
                     <div className="text-[10.5px] font-mono text-zinc-500 truncate">
                       {a.protocol}

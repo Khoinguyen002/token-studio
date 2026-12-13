@@ -934,7 +934,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         const key = `${st.loginId ?? ""}:${st.status}`;
         if (st.status === "succeeded" && lastCodexLoginNotifRef.current !== key) {
           lastCodexLoginNotifRef.current = key;
-          showToast("Đã đăng nhập Codex Official (ChatGPT) thành công.", "success");
+          showToast("Đã đăng nhập Codex (ChatGPT) thành công.", "success");
         } else if (st.status === "failed" && lastCodexLoginNotifRef.current !== key) {
           lastCodexLoginNotifRef.current = key;
           showToast(st.error || "Đăng nhập ChatGPT thất bại.", "error");
