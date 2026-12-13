@@ -1310,3 +1310,106 @@ test("Egress Proxy (VPN Gate): socks5->socks5h upgrade, NO_PROXY loopback preser
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("CodexOpenAiService multi-account: isolated auth & quotas per profile, shared sessions symlink, default switch, and per-account logout", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codex-multi-acc-"));
+  const baseCodexHome = path.join(tmpRoot, "codex-openai-home");
+  const cachePath = path.join(tmpRoot, "codex-openai-cache.json");
+
+  // Seed legacy auth + shared session file in baseCodexHome
+  fs.mkdirSync(path.join(baseCodexHome, "sessions", "2026"), { recursive: true });
+  fs.writeFileSync(path.join(baseCodexHome, "auth.json"), JSON.stringify({ access_token: "tok-1" }));
+  const sharedThreadFile = path.join(baseCodexHome, "sessions", "2026", "thr-shared.jsonl");
+  fs.writeFileSync(sharedThreadFile, "{\"type\":\"turn\"}\n");
+
+  const { spawner } = createMockAppServerHarness((msg, srv) => {
+    const isSecond = !srv.opts.cwd.endsWith("codex-openai-home");
+    if (msg.method === "initialize") {
+      srv.sendResponse(msg.id, {});
+    } else if (msg.method === "account/login/start") {
+      fs.writeFileSync(path.join(srv.opts.cwd, "auth.json"), JSON.stringify({ access_token: "tok-2" }));
+      srv.sendResponse(msg.id, {});
+    } else if (msg.method === "account/read") {
+      srv.sendResponse(msg.id, {
+        account: {
+          type: "chatgpt",
+          email: isSecond ? "pro@example.com" : "plus@example.com",
+          planType: isSecond ? "pro" : "plus",
+        },
+        requiresOpenaiAuth: true,
+      });
+    } else if (msg.method === "model/list") {
+      srv.sendResponse(msg.id, {
+        data: [
+          {
+            id: isSecond ? "gpt-6.3-astra" : "gpt-6.2-sol",
+            displayName: isSecond ? "GPT-6.3-Astra" : "GPT-6.2-Sol",
+            isDefault: true,
+          },
+        ],
+      });
+    } else if (msg.method === "account/rateLimits/read") {
+      srv.sendResponse(msg.id, {
+        rateLimits: {
+          planType: isSecond ? "pro" : "plus",
+          primary: { usedPercent: isSecond ? 10 : 80, windowDurationMins: 300 },
+        },
+      });
+    } else if (msg.method === "account/logout") {
+      srv.sendResponse(msg.id, {});
+    }
+  });
+
+  const service = new CodexOpenAiService({
+    cacheFilePath: cachePath,
+    codexHome: baseCodexHome,
+    spawner,
+  });
+
+  try {
+    // 1. Default account auto-migrated from baseCodexHome
+    const st1 = await service.getStatus({ force: true });
+    assert.equal(st1.authenticated, true);
+    assert.equal(st1.accountId, "default");
+    assert.equal(st1.account?.email, "plus@example.com");
+    assert.equal(st1.accounts?.length, 1);
+
+    // 2. Add a second account without overwriting default
+    const addRes = await service.startLogin({
+      mode: "apiKey",
+      apiKey: "sk-test-second",
+      addNew: true,
+      label: "Pro Acc",
+    });
+    const secondId = addRes.login.accountId;
+    assert.ok(secondId && secondId !== "default");
+
+    const stAll = await service.getStatus({ force: true });
+    assert.equal(stAll.accounts?.length, 2);
+    const acc1 = stAll.accounts?.find((a) => a.id === "default");
+    const acc2 = stAll.accounts?.find((a) => a.id === secondId);
+    assert.equal(acc1?.account?.email, "plus@example.com");
+    assert.equal(acc2?.account?.email, "pro@example.com");
+    assert.equal(acc1?.quota?.buckets[0]?.windows[0]?.remainingPercent, 20);
+    assert.equal(acc2?.quota?.buckets[0]?.windows[0]?.remainingPercent, 90);
+
+    // 3. Second profile shares `sessions/` via symlink so same conversation resumes cleanly
+    const { codexHome: secondHome } = service.resolveAccountHome(secondId);
+    assert.equal(fs.lstatSync(path.join(secondHome, "sessions")).isSymbolicLink(), true);
+    assert.equal(
+      fs.readFileSync(path.join(secondHome, "sessions", "2026", "thr-shared.jsonl"), "utf8"),
+      "{\"type\":\"turn\"}\n",
+    );
+
+    // 4. Switch default and logout second account without harming default or shared sessions
+    await service.setDefaultAccount(secondId);
+    assert.equal(service.getDefaultAccountId(), secondId);
+    const afterLogout = await service.logout(secondId);
+    assert.equal(afterLogout.accounts?.length, 1);
+    assert.equal(service.getDefaultAccountId(), "default");
+    assert.equal(fs.existsSync(sharedThreadFile), true);
+  } finally {
+    service.disposeAll();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

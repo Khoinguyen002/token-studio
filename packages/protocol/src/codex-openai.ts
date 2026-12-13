@@ -48,6 +48,7 @@ export const CodexOpenAiRateLimitBucketSchema = z.object({
 export type CodexOpenAiRateLimitBucket = z.infer<typeof CodexOpenAiRateLimitBucketSchema>;
 
 export const CodexOpenAiQuotaSchema = z.object({
+  accountId: z.string().optional(),
   available: z.boolean(),
   planType: z.string().nullable().optional(),
   ordinaryUsageAllowed: z.boolean().nullable().optional(),
@@ -57,8 +58,24 @@ export const CodexOpenAiQuotaSchema = z.object({
 });
 export type CodexOpenAiQuota = z.infer<typeof CodexOpenAiQuotaSchema>;
 
+export const CodexOpenAiAccountSummarySchema = z.object({
+  id: z.string(),
+  label: z.string().optional(),
+  authenticated: z.boolean(),
+  isDefault: z.boolean().default(false),
+  account: CodexOpenAiAccountSchema.nullable().optional(),
+  models: z.array(CodexOpenAiModelOptionSchema).default([]),
+  defaultModel: z.string().optional(),
+  quota: CodexOpenAiQuotaSchema.nullable().optional(),
+  fetchedAt: z.number().optional(),
+  error: z.string().optional(),
+});
+export type CodexOpenAiAccountSummary = z.infer<typeof CodexOpenAiAccountSummarySchema>;
+
 export const CodexOpenAiLoginStateSchema = z.object({
   status: z.enum(["idle", "pending", "succeeded", "failed", "cancelled"]),
+  accountId: z.string().optional(),
+  label: z.string().optional(),
   mode: z.enum(["chatgptDeviceCode", "apiKey"]).optional(),
   loginId: z.string().optional(),
   verificationUrl: z.string().optional(),
@@ -75,6 +92,9 @@ export const CodexOpenAiStatusSchema = z.object({
   version: z.string().optional(),
   codexHome: z.string(),
   authenticated: z.boolean(),
+  accountId: z.string().optional(),
+  defaultAccountId: z.string().optional(),
+  accounts: z.array(CodexOpenAiAccountSummarySchema).optional(),
   account: CodexOpenAiAccountSchema.nullable().optional(),
   requiresOpenaiAuth: z.boolean().optional(),
   models: z.array(CodexOpenAiModelOptionSchema).default([]),
@@ -89,5 +109,8 @@ export type CodexOpenAiStatus = z.infer<typeof CodexOpenAiStatusSchema>;
 export const CodexOpenAiLoginStartBodySchema = z.object({
   mode: z.enum(["chatgptDeviceCode", "apiKey"]).default("chatgptDeviceCode"),
   apiKey: z.string().trim().min(1).optional(),
+  accountId: z.string().trim().min(1).max(64).optional(),
+  label: z.string().trim().min(1).max(80).optional(),
+  addNew: z.boolean().optional(),
 });
 export type CodexOpenAiLoginStartBody = z.infer<typeof CodexOpenAiLoginStartBodySchema>;

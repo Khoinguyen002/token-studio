@@ -4,12 +4,16 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { AccountProfileStore } from "../../dist/accounts/profile-store.js";
 import {
   buildAgyHubEnv,
   buildAgyMcpServers,
   classifyHubAgyPermission,
+  cleanupAgyProfileSharedLinks,
   ensureAgyHubHome,
+  ensureAgyProfileSharedLinks,
   getAgyHubBrainRoot,
+  hasAgyHubAuthToken,
   resolveSafeHubBrainArtifactPath,
 } from "../../dist/agy/hub-env.js";
 import { AgyAcpRuntimeManager } from "../../dist/agy/runtime-manager.js";
@@ -468,6 +472,71 @@ test("AgyAcpRuntimeManager (Hub mode): shared probe cache across nodes, fail-clo
   } finally {
     await manager.shutdownAll();
     proxySrv.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("AccountProfileStore + AGY multi-account: legacy migration, shared conversation/brain symlinks, safe brain guard across profiles, and non-destructive profile removal", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-multi-acc-"));
+  const baseHome = path.join(tmpRoot, "agy-home");
+  const profilesRoot = path.join(tmpRoot, "agy-profiles");
+  const registryPath = path.join(tmpRoot, "agy-accounts.json");
+
+  try {
+    // 1. Seed legacy auth & shared conversation/brain files in baseHome
+    ensureAgyHubHome(baseHome);
+    const baseCli = path.join(baseHome, ".gemini", "antigravity-cli");
+    fs.writeFileSync(path.join(baseCli, "antigravity-oauth-token-unified"), "legacy-token");
+    fs.mkdirSync(path.join(baseCli, "conversations"), { recursive: true });
+    fs.writeFileSync(path.join(baseCli, "conversations", "sess-1.db"), "conv-data");
+    fs.mkdirSync(path.join(baseCli, "brain", "sess-1"), { recursive: true });
+    const sharedArtifact = path.join(baseCli, "brain", "sess-1", "plan.md");
+    fs.writeFileSync(sharedArtifact, "# Shared Plan");
+
+    // 2. Auto-migrates legacy auth into "default" profile
+    const store = new AccountProfileStore({
+      baseHome,
+      profilesRoot,
+      registryPath,
+      detectLegacyAuth: hasAgyHubAuthToken,
+      ensureProfileLinks: ensureAgyProfileSharedLinks,
+      cleanupProfileLinks: cleanupAgyProfileSharedLinks,
+    });
+    const list1 = store.listAccounts();
+    assert.equal(list1.length, 1);
+    assert.equal(list1[0]?.id, "default");
+    assert.equal(store.getDefaultAccountId(), "default");
+    assert.equal(store.getProfileHome("default"), path.resolve(baseHome));
+
+    // 3. Allocate & prepare a second profile -> shares conversations/brain/annotations via symlinks
+    const secondId = store.allocateNewAccountId();
+    assert.notEqual(secondId, "default");
+    const secondHome = store.prepareProfileHome(secondId);
+    ensureAgyHubHome(secondHome);
+    store.upsertAccount({ id: secondId, label: "Work", email: "work@example.com", tier: "Pro" });
+
+    const secondConvDir = path.join(secondHome, ".gemini", "antigravity-cli", "conversations");
+    assert.equal(fs.lstatSync(secondConvDir).isSymbolicLink(), true);
+    assert.equal(fs.readFileSync(path.join(secondConvDir, "sess-1.db"), "utf8"), "conv-data");
+
+    // Brain path guard resolves both existing & new files through profile symlink to canonical base brain
+    const secondBrainExisting = path.join(secondHome, ".gemini", "antigravity-cli", "brain", "sess-1", "plan.md");
+    const secondBrainNew = path.join(secondHome, ".gemini", "antigravity-cli", "brain", "sess-1", "new-note.md");
+    assert.equal(resolveSafeHubBrainArtifactPath(baseHome, secondBrainExisting), fs.realpathSync(sharedArtifact));
+    assert.equal(
+      resolveSafeHubBrainArtifactPath(baseHome, secondBrainNew),
+      path.join(fs.realpathSync(path.join(baseCli, "brain", "sess-1")), "new-note.md"),
+    );
+
+    // 4. Default switching & non-destructive removal (never deletes shared conversations/brain!)
+    assert.equal(store.setDefaultAccount(secondId), true);
+    assert.equal(store.getDefaultAccountId(), secondId);
+    assert.equal(store.removeAccount(secondId), true);
+    assert.equal(store.getDefaultAccountId(), "default");
+    assert.equal(fs.existsSync(secondHome), false);
+    assert.equal(fs.readFileSync(path.join(baseCli, "conversations", "sess-1.db"), "utf8"), "conv-data");
+    assert.equal(fs.readFileSync(sharedArtifact, "utf8"), "# Shared Plan");
+  } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

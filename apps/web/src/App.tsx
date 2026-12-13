@@ -679,47 +679,81 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   );
 
   const refreshAgyQuota = useCallback(
-    async (force = false) => {
+    async (force = false, accountId?: string) => {
       const nodeId = workspaceNodeId;
       if (!nodeId) return;
       const reqStartedAt = Date.now();
-      const prevQuotaEmail = agyQuotaByNodeRef.current[nodeId]?.accountEmail;
       const prevStatus = agyStatusByNodeRef.current[nodeId];
+      const isHubMode = Boolean(prevStatus?.hubMode);
+      const prevQuotaEmail = agyQuotaByNodeRef.current[nodeId]?.accountEmail;
       const prevKnownEmail = prevQuotaEmail ?? prevStatus?.accountEmail;
       setAgyQuotaLoading(true);
       try {
-        const res = await api.getNodeAgyQuota(nodeId, force);
+        const res = isHubMode
+          ? await api.getAgyHubQuota(force, accountId ? { accountId } : { all: true })
+          : await api.getNodeAgyQuota(nodeId, force, accountId);
+        const quotasMap =
+          "quotas" in res ? (res.quotas as Record<string, AgyNodeQuota> | undefined) : undefined;
+        const primaryQuota = res.quota;
         const accountSwitched = Boolean(
-          res.quota.available &&
-            res.quota.accountEmail &&
+          !isHubMode &&
+            primaryQuota.available &&
+            primaryQuota.accountEmail &&
             prevKnownEmail &&
-            res.quota.accountEmail !== prevKnownEmail,
+            primaryQuota.accountEmail !== prevKnownEmail,
         );
         const latestStatus = agyStatusByNodeRef.current[nodeId];
         const statusRefreshedConcurrently =
           (lastAgyStatusRefreshStartedAtRef.current[nodeId] ?? 0) >= reqStartedAt - 1_000;
         const quotaToStore: AgyNodeQuota =
-          res.quota.available && !res.quota.tier && !accountSwitched && latestStatus?.tier
-            ? { ...res.quota, tier: latestStatus.tier }
-            : res.quota;
+          primaryQuota.available && !primaryQuota.tier && !accountSwitched && latestStatus?.tier
+            ? { ...primaryQuota, tier: latestStatus.tier }
+            : primaryQuota;
 
-        setAgyQuotaByNode((prev) => {
-          if (!force && !quotaToStore.available && prev[nodeId]?.available) {
-            return prev;
-          }
-          const next = { ...prev, [nodeId]: quotaToStore };
-          writeCachedNodeMap(AGY_QUOTA_STORAGE_KEY, next, (q) => q.available);
-          return next;
-        });
+        if (!accountId || accountId === latestStatus?.defaultAccountId || accountId === latestStatus?.accountId) {
+          setAgyQuotaByNode((prev) => {
+            if (!force && !quotaToStore.available && prev[nodeId]?.available) {
+              return prev;
+            }
+            const next = { ...prev, [nodeId]: quotaToStore };
+            writeCachedNodeMap(AGY_QUOTA_STORAGE_KEY, next, (q) => q.available);
+            return next;
+          });
+        }
 
-        if (accountSwitched) {
+        if (isHubMode && (quotasMap || accountId)) {
+          setAgyStatusByNode((prev) => {
+            const existing = prev[nodeId];
+            if (!existing?.accounts?.length) return prev;
+            const nextAccounts = existing.accounts.map((acc) => {
+              const updatedQ = quotasMap?.[acc.id] ?? (accountId === acc.id ? primaryQuota : undefined);
+              if (!updatedQ) return acc;
+              return {
+                ...acc,
+                email: updatedQ.accountEmail ?? acc.email,
+                tier: updatedQ.tier ?? acc.tier,
+                quota: updatedQ,
+              };
+            });
+            const next = {
+              ...prev,
+              [nodeId]: { ...existing, accounts: nextAccounts },
+            };
+            writeCachedNodeMap(
+              AGY_STATUS_STORAGE_KEY,
+              next,
+              (s) => s.installed && s.authenticated,
+            );
+            return next;
+          });
+        } else if (accountSwitched) {
           if (statusRefreshedConcurrently) {
             setAgyStatusByNode((prev) => {
               const existing = prev[nodeId];
-              if (!existing || existing.accountEmail === res.quota.accountEmail) return prev;
+              if (!existing || existing.accountEmail === primaryQuota.accountEmail) return prev;
               const next = {
                 ...prev,
-                [nodeId]: { ...existing, accountEmail: res.quota.accountEmail },
+                [nodeId]: { ...existing, accountEmail: primaryQuota.accountEmail },
               };
               writeCachedNodeMap(
                 AGY_STATUS_STORAGE_KEY,
@@ -733,13 +767,13 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             // stamping the new email onto the previous account's model list.
             void refreshAgyNodeStatus(true);
           }
-        } else if (res.quota.available && res.quota.accountEmail) {
+        } else if (primaryQuota.available && primaryQuota.accountEmail) {
           setAgyStatusByNode((prev) => {
             const existing = prev[nodeId];
-            if (!existing || existing.accountEmail === res.quota.accountEmail) return prev;
+            if (!existing || existing.accountEmail === primaryQuota.accountEmail) return prev;
             const next = {
               ...prev,
-              [nodeId]: { ...existing, accountEmail: res.quota.accountEmail },
+              [nodeId]: { ...existing, accountEmail: primaryQuota.accountEmail },
             };
             writeCachedNodeMap(
               AGY_STATUS_STORAGE_KEY,
@@ -749,8 +783,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             return next;
           });
         } else if (
-          !res.quota.available &&
-          /not logged in|authentication required|sign in/i.test(res.quota.error ?? "") &&
+          !primaryQuota.available &&
+          /not logged in|authentication required|sign in/i.test(primaryQuota.error ?? "") &&
           !statusRefreshedConcurrently
         ) {
           void refreshAgyNodeStatus(true);
@@ -849,13 +883,29 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   );
 
   const refreshCodexOpenAiQuota = useCallback(
-    async (force = false) => {
+    async (force = false, accountId?: string) => {
       setCodexOpenAiQuotaLoading(true);
       try {
-        const res = await api.getCodexOpenAiQuota(force);
+        const res = await api.getCodexOpenAiQuota(
+          force,
+          accountId ? { accountId } : { all: true },
+        );
         setCodexOpenAiStatus((prev) => {
           if (!prev) return prev;
-          const next = { ...prev, quota: res.quota };
+          const nextAccounts = prev.accounts?.map((acc) => {
+            const updatedQ =
+              res.quotas?.[acc.id] ?? (accountId === acc.id ? res.quota : undefined);
+            return updatedQ ? { ...acc, quota: updatedQ } : acc;
+          });
+          const nextPrimaryQuota =
+            !accountId || accountId === prev.accountId || accountId === prev.defaultAccountId
+              ? res.quota
+              : prev.quota;
+          const next = {
+            ...prev,
+            quota: nextPrimaryQuota,
+            ...(nextAccounts ? { accounts: nextAccounts } : {}),
+          };
           persistCodexOpenAiStatus(next);
           return next;
         });

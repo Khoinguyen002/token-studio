@@ -93,6 +93,13 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           return c.json({ error: "nodeId does not match the project's node." }, 400);
         }
 
+        const defaultAccountId =
+          d.accountId ??
+          (d.adapterId === "codex-openai"
+            ? deps.codexOpenAiService.getDefaultAccountId()
+            : d.adapterId === "agy-acp"
+              ? deps.agyManager.getDefaultHubAccountId()
+              : undefined);
         const session = repo.createSession({
           id,
           kind: "project",
@@ -102,10 +109,11 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           nodeId: project.nodeId,
           title: d.title ?? "New Project Chat",
           adapterId: d.adapterId,
+          accountId: defaultAccountId ?? null,
           model:
             d.model ??
             (d.adapterId === "codex-openai"
-              ? (deps.codexOpenAiService.getCachedDefaultModel() ?? "gpt-5.4")
+              ? (deps.codexOpenAiService.getCachedDefaultModel(defaultAccountId) ?? "gpt-5.4")
               : undefined) ??
             project.defaultModel ??
             (project.nodeId ? config.nodeOverrides[project.nodeId]?.defaultModel : undefined) ??
@@ -128,6 +136,13 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         return c.json({ error: "nodeId is required (Pure Hub mode)." }, 400);
       }
 
+      const defaultAccountId =
+        d.accountId ??
+        (d.adapterId === "codex-openai"
+          ? deps.codexOpenAiService.getDefaultAccountId()
+          : d.adapterId === "agy-acp"
+            ? deps.agyManager.getDefaultHubAccountId()
+            : undefined);
       const session = repo.createSession({
         id,
         kind: "conversation",
@@ -137,10 +152,11 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         nodeId: d.nodeId,
         title: d.title ?? "New Conversation",
         adapterId: d.adapterId,
+        accountId: defaultAccountId ?? null,
         model:
           d.model ??
           (d.adapterId === "codex-openai"
-            ? (deps.codexOpenAiService.getCachedDefaultModel() ?? "gpt-5.4")
+            ? (deps.codexOpenAiService.getCachedDefaultModel(defaultAccountId) ?? "gpt-5.4")
             : undefined) ??
           config.nodeOverrides[d.nodeId]?.defaultModel ??
           config.defaultModel,
@@ -313,6 +329,7 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         pinned: d.pinned,
         archived: d.archived,
         adapterId: d.adapterId,
+        accountId: d.accountId,
         model: d.model,
         thinkingLevel: d.thinkingLevel,
         permissionMode: d.permissionMode,

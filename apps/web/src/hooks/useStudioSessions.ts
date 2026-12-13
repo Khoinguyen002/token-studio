@@ -1199,6 +1199,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         pinned?: boolean;
         archived?: boolean;
         adapterId?: AdapterId;
+        accountId?: string | null;
         model?: string;
         thinkingLevel?: string | null;
         permissionMode?: PermissionMode;
@@ -1214,6 +1215,12 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             ...prev,
             title: patch.title ?? prev.title,
             adapterId: patch.adapterId ?? prev.adapterId,
+            accountId:
+              patch.accountId !== undefined
+                ? (patch.accountId ?? undefined)
+                : patch.adapterId && patch.adapterId !== prev.adapterId
+                  ? undefined
+                  : prev.accountId,
             model: patch.model ?? prev.model,
             thinkingLevel:
               patch.thinkingLevel !== undefined
@@ -1377,6 +1384,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
       promptText: string,
       opts: {
         adapterId: AdapterId;
+        accountId?: string | null;
         model: string;
         thinkingLevel?: string | null;
         permissionMode: PermissionMode;
@@ -1450,6 +1458,10 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             nodeId: draftMeta?.nodeId ?? workspaceNodeId,
             title: customTitle,
             adapterId: opts.adapterId,
+            accountId:
+              opts.accountId === null
+                ? undefined
+                : (opts.accountId ?? draftMeta?.accountId),
             model: opts.model,
             thinkingLevel:
               opts.thinkingLevel === null
@@ -1497,6 +1509,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           prompt: effectivePrompt,
           attachedContext: mergedContext.length > 0 ? mergedContext : undefined,
           adapterId: opts.adapterId,
+          accountId: opts.accountId ?? undefined,
           model: opts.model,
           thinkingLevel: opts.thinkingLevel ?? undefined,
           permissionMode: opts.permissionMode,
@@ -1548,6 +1561,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             clientTurnId,
             prompt: effectivePrompt,
             adapterId: opts.adapterId,
+            accountId: opts.accountId,
             model: opts.model,
             thinkingLevel: opts.thinkingLevel,
             permissionMode: opts.permissionMode,

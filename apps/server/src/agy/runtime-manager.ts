@@ -14,6 +14,7 @@ import {
   AgyNodeQuotaSchema,
   AgyNodeStatusSchema,
   type AcpConfigOption,
+  type AgyAccountSummary,
   type AgyAccountTier,
   type AgyAvailableCommand,
   type AgyHubLoginState,
@@ -36,6 +37,7 @@ import {
   type TaskMcpConfig,
   type UsageMetrics,
 } from "@studio/protocol";
+import { AccountProfileStore } from "../accounts/profile-store.js";
 import type { LoggerBus } from "../logging/bus.js";
 import { resolveNodeScopedPath } from "../nodes/paths.js";
 import type { SfClient } from "../nodes/sf-client.js";
@@ -43,8 +45,11 @@ import {
   buildAgyHubEnv,
   buildAgyMcpServers,
   classifyHubAgyPermission,
+  cleanupAgyProfileSharedLinks,
   ensureAgyHubHome,
+  ensureAgyProfileSharedLinks,
   getAgyHubHome,
+  hasAgyHubAuthToken,
 } from "./hub-env.js";
 import {
   buildArtifactRecord,
@@ -125,6 +130,8 @@ interface AgySessionSlot {
   sessionId: string;
   nodeId: string;
   hubMode: boolean;
+  accountId?: string;
+  profileHome?: string;
   allowedMcpServers: Set<string>;
   platform?: string | null;
   projectPath: string;
@@ -205,6 +212,8 @@ export interface AgyRunTurnParams {
   turnId: string;
   nodeId: string;
   projectPath: string;
+  /** Optional Hub AGY account profile ID (defaults to the active default account). */
+  accountId?: string;
   /** Empty per-session Hub scratch dir used as cwd when running in Hub mode. */
   workDir?: string;
   systemPrompt?: string;
@@ -247,6 +256,7 @@ export class AgyAcpRuntimeManager {
   private readonly getNodeBinary?: (nodeId: string) => string | undefined;
   private readonly hubMode: boolean;
   private readonly agyHome: string;
+  private readonly profileStore: AccountProfileStore;
   private readonly hubBinaryPathOverride?: string;
   private readonly getEgressProxy?: () => { url: string; required: boolean };
   private readonly cacheFilePath?: string;
@@ -281,6 +291,9 @@ export class AgyAcpRuntimeManager {
   private activeHubLoginChild: ChildProcess | null = null;
   private activeHubLoginTimer: NodeJS.Timeout | null = null;
   private activeHubLoginDone: Promise<{ exitCode: number | null; output: string }> | null = null;
+  private activeHubLoginAccountId: string | null = null;
+  private activeHubLoginLabel?: string;
+  private activeHubLoginIsNew = false;
 
   constructor(opts: AgyRuntimeManagerOptions = {}) {
     this.sfClient = opts.sfClient;
@@ -288,6 +301,15 @@ export class AgyAcpRuntimeManager {
     this.getNodeBinary = opts.getNodeBinary;
     this.hubMode = Boolean(opts.hubMode);
     this.agyHome = getAgyHubHome(opts.agyHome);
+    const agyBaseParent = path.dirname(path.resolve(this.agyHome));
+    this.profileStore = new AccountProfileStore({
+      baseHome: this.agyHome,
+      profilesRoot: path.join(agyBaseParent, "agy-profiles"),
+      registryPath: path.join(agyBaseParent, "agy-accounts.json"),
+      detectLegacyAuth: hasAgyHubAuthToken,
+      ensureProfileLinks: ensureAgyProfileSharedLinks,
+      cleanupProfileLinks: cleanupAgyProfileSharedLinks,
+    });
     this.hubBinaryPathOverride = opts.hubBinaryPathOverride;
     this.getEgressProxy = opts.getEgressProxy;
     this.cacheFilePath = opts.cacheFilePath;
@@ -325,8 +347,23 @@ export class AgyAcpRuntimeManager {
     return { ...this.hubLoginState };
   }
 
-  private cacheKeyFor(nodeId: string): string {
-    return this.hubMode ? HUB_CACHE_KEY : nodeId;
+  private hubCacheKey(accountId?: string | null): string {
+    const resolved = this.profileStore.resolveAccountId(accountId);
+    return `${HUB_CACHE_KEY}:${resolved}`;
+  }
+
+  private extractAccountIdFromCacheKey(key: string): string {
+    if (key.startsWith(`${HUB_CACHE_KEY}:`)) {
+      return key.slice(HUB_CACHE_KEY.length + 1) || "default";
+    }
+    return this.profileStore.getDefaultAccountId() ?? "default";
+  }
+
+  private cacheKeyFor(nodeId: string, accountId?: string | null): string {
+    if (!this.hubMode) return nodeId;
+    if (accountId) return this.hubCacheKey(accountId);
+    if (nodeId.startsWith(`${HUB_CACHE_KEY}:`)) return nodeId;
+    return this.hubCacheKey(this.profileStore.getDefaultAccountId());
   }
 
   private resolveHubBinary(): string | undefined {
@@ -336,7 +373,9 @@ export class AgyAcpRuntimeManager {
     return this.spawner && this.hubMode && !this.sfClient ? "agy" : undefined;
   }
 
-  private async prepareHubExecEnv(): Promise<{ agyHome: string; env: Record<string, string> }> {
+  private async prepareHubExecEnv(
+    accountId?: string | null,
+  ): Promise<{ accountId: string; agyHome: string; env: Record<string, string> }> {
     const proxyCfg = this.getEgressProxy?.();
     if (proxyCfg) {
       await assertEgressProxyReady({
@@ -344,9 +383,58 @@ export class AgyAcpRuntimeManager {
         required: proxyCfg.required,
       });
     }
-    const agyHome = ensureAgyHubHome(this.agyHome);
+    const resolvedId = accountId?.trim()
+      ? accountId.trim()
+      : this.profileStore.resolveAccountId(null);
+    const profileHome = this.profileStore.prepareProfileHome(resolvedId);
+    const agyHome = ensureAgyHubHome(profileHome);
     const proxyEnv = buildEgressProxyEnv(proxyCfg?.url);
-    return { agyHome, env: buildAgyHubEnv(agyHome, proxyEnv) };
+    return { accountId: resolvedId, agyHome, env: buildAgyHubEnv(agyHome, proxyEnv) };
+  }
+
+  private buildHubAccountSummaries(): AgyAccountSummary[] {
+    if (!this.hubMode) return [];
+    const accounts = this.profileStore.listAccounts();
+    const defaultId = this.profileStore.getDefaultAccountId();
+    return accounts.map((rec) => {
+      const key = `${HUB_CACHE_KEY}:${rec.id}`;
+      const probe = this.probeCache.get(key)?.status;
+      const quota = this.quotaCache.get(key)?.quota ?? null;
+      const email = this.discoveredEmail.get(key) ?? probe?.accountEmail ?? quota?.accountEmail ?? rec.email;
+      const tier = probe?.tier ?? quota?.tier ?? (rec.tier ? { name: rec.tier } : undefined);
+      return {
+        id: rec.id,
+        ...(rec.label ? { label: rec.label } : {}),
+        ...(email ? { email } : {}),
+        ...(tier ? { tier } : {}),
+        authenticated: probe ? probe.authenticated : hasAgyHubAuthToken(this.profileStore.getProfileHome(rec.id)),
+        isDefault: rec.id === defaultId,
+        models: probe?.models ?? [],
+        ...(probe?.defaultModel ? { defaultModel: probe.defaultModel } : {}),
+        thinkingLevels: probe?.thinkingLevels ?? [],
+        ...(probe?.defaultThinkingLevel ? { defaultThinkingLevel: probe.defaultThinkingLevel } : {}),
+        quota,
+        ...(probe?.fetchedAt ? { fetchedAt: probe.fetchedAt } : {}),
+        ...(probe?.error ? { error: probe.error } : {}),
+      };
+    });
+  }
+
+  private attachHubAccountMetadata(
+    status: AgyNodeStatus,
+    nodeId: string,
+    accountId: string,
+  ): AgyNodeStatus {
+    if (!this.hubMode) return status;
+    const defaultAccountId = this.profileStore.getDefaultAccountId() ?? undefined;
+    const accounts = this.buildHubAccountSummaries();
+    return {
+      ...status,
+      nodeId,
+      accountId,
+      ...(defaultAccountId ? { defaultAccountId } : {}),
+      accounts,
+    };
   }
 
   private loadPersistentCache(): void {
@@ -359,8 +447,10 @@ export class AgyAcpRuntimeManager {
       const nodes = (parsed as { nodes?: unknown }).nodes;
       if (!nodes || typeof nodes !== "object" || Array.isArray(nodes)) return;
 
-      for (const [nodeId, rawEntry] of Object.entries(nodes as Record<string, unknown>)) {
+      for (const [rawNodeId, rawEntry] of Object.entries(nodes as Record<string, unknown>)) {
         if (!rawEntry || typeof rawEntry !== "object") continue;
+        // Migrate legacy single-account "__hub__" cache entry to "__hub__:default"
+        const nodeId = rawNodeId === HUB_CACHE_KEY ? `${HUB_CACHE_KEY}:default` : rawNodeId;
         const entry = rawEntry as { status?: unknown; quota?: unknown; accountEmail?: unknown };
 
         let parsedStatus: AgyNodeStatus | undefined;
@@ -475,23 +565,35 @@ export class AgyAcpRuntimeManager {
     return false;
   }
 
+  getDefaultHubAccountId(): string | undefined {
+    return this.profileStore.getDefaultAccountId() ?? undefined;
+  }
+
+  resolveHubAccountId(accountId?: string | null): string {
+    return this.profileStore.resolveAccountId(accountId);
+  }
+
   private getNodeAuthGeneration(nodeId: string): number {
     return this.nodeAuthGeneration.get(this.cacheKeyFor(nodeId)) ?? 0;
   }
 
   /**
-   * Close all idle ACP session processes on a node (or all Hub slots in Hub mode)
+   * Close all idle ACP session processes on a node (or for a specific Hub account profile)
    * and mark any active slots to close as soon as their current turn/background work settles.
    */
   async recycleNodeSlots(nodeId: string, reason: string): Promise<number> {
     const key = this.cacheKeyFor(nodeId);
-    const nextGen = this.getNodeAuthGeneration(nodeId) + 1;
+    const targetHubAccountId = this.hubMode ? this.extractAccountIdFromCacheKey(key) : undefined;
+    const nextGen = this.getNodeAuthGeneration(key) + 1;
     this.nodeAuthGeneration.set(key, nextGen);
 
     const idleSessionIds: string[] = [];
     let markedBusy = 0;
     for (const [sessionId, slot] of this.slots) {
       if (!this.hubMode && slot.nodeId !== nodeId) continue;
+      if (this.hubMode && targetHubAccountId && slot.accountId && slot.accountId !== targetHubAccountId) {
+        continue;
+      }
       if (this.slotHasActiveWork(slot)) {
         slot.recycleWhenIdle = true;
         markedBusy += 1;
@@ -743,7 +845,7 @@ export class AgyAcpRuntimeManager {
     nodeId: string,
     projectPath: string,
     binary: string,
-    opts?: { skipPermissions?: boolean; hubCwd?: string },
+    opts?: { skipPermissions?: boolean; hubCwd?: string; accountId?: string },
   ): Promise<JsonRpcAcpConnection> {
     if (!this.spawner) {
       throw new Error("ACP node spawner is not available.");
@@ -753,7 +855,7 @@ export class AgyAcpRuntimeManager {
     let args: string[];
 
     if (this.hubMode) {
-      const { agyHome, env: hubEnv } = await this.prepareHubExecEnv();
+      const { agyHome, env: hubEnv } = await this.prepareHubExecEnv(opts?.accountId);
       dir = opts?.hubCwd || agyHome;
       env = hubEnv;
       // Never pass --dangerously-skip-permissions in Hub mode so Pure Hub permission
@@ -787,39 +889,85 @@ export class AgyAcpRuntimeManager {
 
   /**
    * Probe Antigravity CLI (`agy acp`), version, sign-in status, available Gemini models,
-   * thinking levels, and session modes. In Hub mode, probes once centrally on the Hub
-   * through the Egress Proxy and shares the result across all remote nodes.
+   * thinking levels, and session modes. In Hub mode, probes centrally per registered
+   * account profile through the Egress Proxy and shares results across all remote nodes.
    */
-  async probeHub(force = false): Promise<AgyNodeStatus> {
-    return this.probeNode(HUB_CACHE_KEY, force);
+  async probeHub(force = false, accountId?: string): Promise<AgyNodeStatus> {
+    if (!this.hubMode) {
+      return this.probeNode(HUB_CACHE_KEY, force);
+    }
+    const registered = this.profileStore.listAccounts();
+    const targetAccountId = accountId
+      ? this.profileStore.resolveAccountId(accountId)
+      : (this.profileStore.getDefaultAccountId() ?? "default");
+
+    if (!accountId && registered.length > 1) {
+      await Promise.all(
+        registered.map((rec) =>
+          this.probeSingleKey(`${HUB_CACHE_KEY}:${rec.id}`, force, rec.id).catch(() => null),
+        ),
+      );
+    }
+    const res = await this.probeSingleKey(`${HUB_CACHE_KEY}:${targetAccountId}`, force, targetAccountId);
+    return this.attachHubAccountMetadata(res, HUB_CACHE_KEY, targetAccountId);
   }
 
-  async probeNode(nodeId: string, force = false): Promise<AgyNodeStatus> {
-    const key = this.cacheKeyFor(nodeId);
+  async probeNode(nodeId: string, force = false, accountId?: string): Promise<AgyNodeStatus> {
+    if (this.hubMode) {
+      const targetAccountId = accountId
+        ? this.profileStore.resolveAccountId(accountId)
+        : (this.profileStore.getDefaultAccountId() ?? "default");
+      const registered = this.profileStore.listAccounts();
+      if (!accountId && registered.length > 1) {
+        await Promise.all(
+          registered.map((rec) =>
+            this.probeSingleKey(`${HUB_CACHE_KEY}:${rec.id}`, force, rec.id).catch(() => null),
+          ),
+        );
+      }
+      const res = await this.probeSingleKey(`${HUB_CACHE_KEY}:${targetAccountId}`, force, targetAccountId);
+      return this.attachHubAccountMetadata(res, nodeId, targetAccountId);
+    }
+    return this.probeSingleKey(nodeId, force);
+  }
+
+  private async probeSingleKey(
+    key: string,
+    force = false,
+    hubAccountId?: string,
+  ): Promise<AgyNodeStatus> {
     const now = Date.now();
     const cached = this.probeCache.get(key);
     if (!force && cached && now < cached.expiresAt) {
-      return this.hubMode ? { ...cached.status, nodeId } : cached.status;
+      return cached.status;
     }
     if (force) {
       await this.recycleNodeSlots(key, "probe_refresh");
     }
     const existingInFlight = this.probeInFlight.get(key);
     if (existingInFlight) {
-      const res = await existingInFlight;
-      return this.hubMode ? { ...res, nodeId } : res;
+      return existingInFlight;
     }
 
-    const promise = this.runProbeNode(key, force).finally(() => {
+    const promise = this.runProbeNode(key, force, hubAccountId).finally(() => {
       this.probeInFlight.delete(key);
     });
     this.probeInFlight.set(key, promise);
-    const res = await promise;
-    return this.hubMode ? { ...res, nodeId } : res;
+    return promise;
   }
 
-  private async runProbeNode(nodeId: string, alreadyRecycled = false): Promise<AgyNodeStatus> {
+  private async runProbeNode(
+    nodeId: string,
+    alreadyRecycled = false,
+    hubAccountId?: string,
+  ): Promise<AgyNodeStatus> {
     const fetchedAt = Date.now();
+    const resolvedHubAccountId = this.hubMode
+      ? (hubAccountId ?? this.extractAccountIdFromCacheKey(nodeId))
+      : undefined;
+    const resolvedHubHome = this.hubMode
+      ? this.profileStore.getProfileHome(resolvedHubAccountId!)
+      : this.agyHome;
     const prevStatus = this.probeCache.get(nodeId)?.status;
     const { online, platform } = await this.checkNodeOnline(nodeId);
     if (!online) {
@@ -833,7 +981,7 @@ export class AgyAcpRuntimeManager {
         thinkingLevels: [],
         modes: [],
         supportsListSessions: false,
-        ...(this.hubMode ? { hubMode: true, agyHome: this.agyHome } : {}),
+        ...(this.hubMode ? { hubMode: true, agyHome: resolvedHubHome, accountId: resolvedHubAccountId } : {}),
         fetchedAt,
         error: "Node is offline.",
       };
@@ -857,7 +1005,7 @@ export class AgyAcpRuntimeManager {
         thinkingLevels: [],
         modes: [],
         supportsListSessions: false,
-        ...(this.hubMode ? { hubMode: true, agyHome: this.agyHome } : {}),
+        ...(this.hubMode ? { hubMode: true, agyHome: resolvedHubHome, accountId: resolvedHubAccountId } : {}),
         fetchedAt,
         error: verInfo.error,
       };
@@ -873,13 +1021,13 @@ export class AgyAcpRuntimeManager {
     let conn: JsonRpcAcpConnection | null = null;
     try {
       const absCwd = this.hubMode
-        ? ensureAgyHubHome(this.agyHome)
+        ? ensureAgyHubHome(this.profileStore.prepareProfileHome(resolvedHubAccountId!))
         : await this.resolveNodeAbsCwd(nodeId, "", platform);
       const spawnBin = this.hubMode
         ? (verInfo.binaryPath ?? binary)
         : this.resolveBinaryForNode(nodeId);
       conn = await this.spawnAcpConnection(nodeId, "", spawnBin, {
-        ...(this.hubMode ? { hubCwd: absCwd } : {}),
+        ...(this.hubMode ? { hubCwd: absCwd, accountId: resolvedHubAccountId } : {}),
       });
 
       const initRes = await conn.sendRequest(
@@ -982,9 +1130,18 @@ export class AgyAcpRuntimeManager {
         defaultThinkingLevel,
         modes,
         supportsListSessions,
-        ...(this.hubMode ? { hubMode: true, agyHome: this.agyHome } : {}),
+        ...(this.hubMode
+          ? { hubMode: true, agyHome: resolvedHubHome, accountId: resolvedHubAccountId }
+          : {}),
         fetchedAt,
       };
+      if (this.hubMode && resolvedHubAccountId) {
+        this.profileStore.upsertAccount({
+          id: resolvedHubAccountId,
+          ...(status.accountEmail ? { email: status.accountEmail } : {}),
+          ...(tier?.name ? { tier: tier.name } : {}),
+        });
+      }
       const statusChanged = Boolean(
         prevStatus &&
           (prevStatus.authenticated !== status.authenticated ||
@@ -1032,7 +1189,9 @@ export class AgyAcpRuntimeManager {
         thinkingLevels: [],
         modes: [],
         supportsListSessions: false,
-        ...(this.hubMode ? { hubMode: true, agyHome: this.agyHome } : {}),
+        ...(this.hubMode
+          ? { hubMode: true, agyHome: resolvedHubHome, accountId: resolvedHubAccountId }
+          : {}),
         fetchedAt,
         error: authMissing
           ? this.hubMode
@@ -1050,26 +1209,52 @@ export class AgyAcpRuntimeManager {
     }
   }
 
-  invalidateQuotaCache(nodeId: string): void {
-    if (this.quotaCache.delete(this.cacheKeyFor(nodeId))) {
+  invalidateQuotaCache(nodeId: string, accountId?: string): void {
+    if (this.quotaCache.delete(this.cacheKeyFor(nodeId, accountId))) {
       this.persistCache();
     }
   }
 
-  async getHubQuota(force = false): Promise<AgyNodeQuota> {
+  async getHubQuota(force = false, accountId?: string): Promise<AgyNodeQuota> {
+    if (this.hubMode) {
+      const targetAccountId = accountId
+        ? this.profileStore.resolveAccountId(accountId)
+        : (this.profileStore.getDefaultAccountId() ?? "default");
+      const quota = await this.getNodeQuota(HUB_CACHE_KEY, force, targetAccountId);
+      return { ...quota, accountId: targetAccountId };
+    }
     return this.getNodeQuota(HUB_CACHE_KEY, force);
+  }
+
+  async getAllHubQuotas(force = false): Promise<Record<string, AgyNodeQuota>> {
+    const accounts = this.profileStore.listAccounts();
+    if (accounts.length === 0) {
+      const q = await this.getHubQuota(force);
+      return { default: q };
+    }
+    const entries = await Promise.all(
+      accounts.map(async (rec) => [rec.id, await this.getHubQuota(force, rec.id)] as const),
+    );
+    return Object.fromEntries(entries);
   }
 
   /**
    * Query per-group Antigravity quota buckets via `agy -p "/usage" --output-format json`.
-   * In Hub mode, executes once centrally on the Hub through the Egress Proxy.
+   * In Hub mode, executes per account profile centrally on the Hub through the Egress Proxy.
    */
-  async getNodeQuota(nodeId: string, force = false): Promise<AgyNodeQuota> {
-    const key = this.cacheKeyFor(nodeId);
+  async getNodeQuota(nodeId: string, force = false, accountId?: string): Promise<AgyNodeQuota> {
+    const resolvedHubAccountId = this.hubMode
+      ? (accountId
+          ? this.profileStore.resolveAccountId(accountId)
+          : (this.profileStore.getDefaultAccountId() ?? "default"))
+      : undefined;
+    const key = this.cacheKeyFor(nodeId, resolvedHubAccountId);
     const now = Date.now();
     const cached = this.quotaCache.get(key);
     if (!force && cached && now < cached.expiresAt) {
-      return this.hubMode ? { ...cached.quota, nodeId } : cached.quota;
+      return this.hubMode
+        ? { ...cached.quota, nodeId, accountId: resolvedHubAccountId }
+        : cached.quota;
     }
     if (force) {
       await this.recycleNodeSlots(key, "quota_refresh");
@@ -1077,25 +1262,33 @@ export class AgyAcpRuntimeManager {
     const existing = this.quotaInFlight.get(key);
     if (existing) {
       const res = await existing;
-      return this.hubMode ? { ...res, nodeId } : res;
+      return this.hubMode ? { ...res, nodeId, accountId: resolvedHubAccountId } : res;
     }
 
-    const promise = this.runGetNodeQuota(key, force).finally(() => {
+    const promise = this.runGetNodeQuota(key, force, resolvedHubAccountId).finally(() => {
       this.quotaInFlight.delete(key);
     });
     this.quotaInFlight.set(key, promise);
     const res = await promise;
-    return this.hubMode ? { ...res, nodeId } : res;
+    return this.hubMode ? { ...res, nodeId, accountId: resolvedHubAccountId } : res;
   }
 
-  private async runGetNodeQuota(nodeId: string, alreadyRecycled = false): Promise<AgyNodeQuota> {
+  private async runGetNodeQuota(
+    nodeId: string,
+    alreadyRecycled = false,
+    hubAccountId?: string,
+  ): Promise<AgyNodeQuota> {
     const fetchedAt = Date.now();
+    const resolvedHubAccountId = this.hubMode
+      ? (hubAccountId ?? this.extractAccountIdFromCacheKey(nodeId))
+      : undefined;
     const { online, platform } = await this.checkNodeOnline(nodeId);
     const prevEmail = this.discoveredEmail.get(nodeId);
     const probeBefore = this.probeCache.get(nodeId)?.status;
     if (!online) {
       return {
         nodeId,
+        ...(resolvedHubAccountId ? { accountId: resolvedHubAccountId } : {}),
         available: false,
         accountEmail: prevEmail,
         tier: this.probeCache.get(nodeId)?.status.tier,
@@ -1113,7 +1306,7 @@ export class AgyAcpRuntimeManager {
       if (this.customExecQuotaCheck) {
         execOut = await this.customExecQuotaCheck(nodeId, binary);
       } else if (this.hubMode) {
-        const { agyHome, env } = await this.prepareHubExecEnv();
+        const { agyHome, env } = await this.prepareHubExecEnv(resolvedHubAccountId);
         const tmpLog = path.join(os.tmpdir(), `agy-hub-usage-${process.pid}-${Date.now()}.log`);
         try {
           const { stdout, stderr } = await execFileAsync(
@@ -1260,6 +1453,7 @@ export class AgyAcpRuntimeManager {
 
     const quota: AgyNodeQuota = {
       nodeId,
+      ...(resolvedHubAccountId ? { accountId: resolvedHubAccountId } : {}),
       available: true,
       accountEmail,
       tier: resolvedTier,
@@ -1267,6 +1461,13 @@ export class AgyAcpRuntimeManager {
       groups: parsed.groups,
       fetchedAt,
     };
+    if (this.hubMode && resolvedHubAccountId) {
+      this.profileStore.upsertAccount({
+        id: resolvedHubAccountId,
+        ...(accountEmail ? { email: accountEmail } : {}),
+        ...(resolvedTier?.name ? { tier: resolvedTier.name } : {}),
+      });
+    }
     this.quotaCache.set(nodeId, { expiresAt: fetchedAt + QUOTA_CACHE_TTL_MS, quota });
     this.persistCache();
     return quota;
@@ -1333,6 +1534,7 @@ export class AgyAcpRuntimeManager {
     sessionId: string;
     nodeId: string;
     projectPath: string;
+    accountId?: string;
     workDir?: string;
     systemPrompt?: string;
     nodeMcp?: NodeMcpConfig;
@@ -1343,9 +1545,12 @@ export class AgyAcpRuntimeManager {
     onExternalSessionId?: (id: string) => void;
   }): Promise<AgySessionSlot> {
     const existing = this.slots.get(params.sessionId);
-    const cacheKey = this.cacheKeyFor(params.nodeId);
+    const resolvedAccountId = this.hubMode
+      ? this.profileStore.resolveAccountId(params.accountId)
+      : undefined;
+    const cacheKey = this.cacheKeyFor(params.nodeId, resolvedAccountId);
     const currentEmail = this.discoveredEmail.get(cacheKey);
-    const currentGeneration = this.getNodeAuthGeneration(params.nodeId);
+    const currentGeneration = this.getNodeAuthGeneration(cacheKey);
     const emailMismatched = Boolean(
       existing?.accountEmail && currentEmail && existing.accountEmail !== currentEmail,
     );
@@ -1360,6 +1565,7 @@ export class AgyAcpRuntimeManager {
       !existing.conn.isClosed &&
       !existing.recycleWhenIdle &&
       existing.authGeneration === currentGeneration &&
+      existing.accountId === resolvedAccountId &&
       !emailMismatched &&
       existing.nodeId === params.nodeId &&
       existing.projectPath === params.projectPath &&
@@ -1381,13 +1587,16 @@ export class AgyAcpRuntimeManager {
     const binary = this.hubMode
       ? (this.resolveHubBinary() ?? "agy")
       : await this.ensureBinaryResolved(params.nodeId, platform);
+    const profileHome = this.hubMode
+      ? ensureAgyHubHome(this.profileStore.prepareProfileHome(resolvedAccountId!))
+      : undefined;
     const absCwd = this.hubMode
-      ? (params.workDir || ensureAgyHubHome(this.agyHome))
+      ? (params.workDir || profileHome!)
       : await this.resolveNodeAbsCwd(params.nodeId, params.projectPath, platform);
-    const spawnGeneration = this.getNodeAuthGeneration(params.nodeId);
+    const spawnGeneration = this.getNodeAuthGeneration(cacheKey);
     const conn = await this.spawnAcpConnection(params.nodeId, params.projectPath, binary, {
       skipPermissions: params.skipPermissions,
-      ...(this.hubMode ? { hubCwd: absCwd } : {}),
+      ...(this.hubMode ? { hubCwd: absCwd, accountId: resolvedAccountId } : {}),
     });
 
     const mcpServers = this.hubMode
@@ -1403,6 +1612,8 @@ export class AgyAcpRuntimeManager {
       sessionId: params.sessionId,
       nodeId: params.nodeId,
       hubMode: this.hubMode,
+      accountId: resolvedAccountId,
+      profileHome,
       allowedMcpServers,
       platform,
       projectPath: params.projectPath,
@@ -1796,6 +2007,7 @@ export class AgyAcpRuntimeManager {
       sessionId: params.sessionId,
       nodeId: params.nodeId,
       projectPath: params.projectPath,
+      accountId: params.accountId,
       workDir: params.workDir,
       systemPrompt: params.systemPrompt,
       nodeMcp: params.nodeMcp,
@@ -1911,9 +2123,9 @@ export class AgyAcpRuntimeManager {
       const hitWarning = Boolean(slot.activeTurn?.hitQuotaOrAuthWarning);
       slot.activeTurn = null;
       slot.lastActivityAt = Date.now();
-      this.invalidateQuotaCache(params.nodeId);
+      this.invalidateQuotaCache(params.nodeId, slot.accountId);
 
-      const cacheKey = this.cacheKeyFor(params.nodeId);
+      const cacheKey = this.cacheKeyFor(params.nodeId, slot.accountId);
       if (turnQuotaOrAuthError === "auth") {
         this.discoveredEmail.delete(cacheKey);
         this.probeCache.delete(cacheKey);
@@ -2805,11 +3017,25 @@ export class AgyAcpRuntimeManager {
     }
   }
 
+  private discardPendingHubLoginProfile(): void {
+    if (this.activeHubLoginIsNew && this.activeHubLoginAccountId) {
+      this.profileStore.discardPendingProfile(this.activeHubLoginAccountId);
+    }
+    this.activeHubLoginAccountId = null;
+    this.activeHubLoginLabel = undefined;
+    this.activeHubLoginIsNew = false;
+  }
+
   /**
    * Starts headless Google OAuth login (`agy login --no-browser`) on the Hub
    * routed through the fail-closed Egress Proxy and captures the sign-in URL.
+   * Supports adding a new isolated account profile (`addNew: true`) or re-authenticating an existing one.
    */
-  async startHubLogin(): Promise<{ login: AgyHubLoginState }> {
+  async startHubLogin(opts?: {
+    accountId?: string;
+    label?: string;
+    addNew?: boolean;
+  }): Promise<{ login: AgyHubLoginState }> {
     if (!this.hubMode) {
       throw new Error("Centralized Hub login is only available when AGY runs in Hub mode.");
     }
@@ -2819,7 +3045,19 @@ export class AgyAcpRuntimeManager {
     }
 
     this.clearActiveHubLoginHandle();
-    const { agyHome, env } = await this.prepareHubExecEnv();
+    this.discardPendingHubLoginProfile();
+
+    const targetAccountId = opts?.accountId?.trim()
+      ? opts.accountId.trim()
+      : opts?.addNew
+        ? this.profileStore.allocateNewAccountId()
+        : (this.profileStore.getDefaultAccountId() ?? this.profileStore.allocateNewAccountId());
+    const isNew = !this.profileStore.getAccount(targetAccountId);
+    const { agyHome, env } = await this.prepareHubExecEnv(targetAccountId);
+
+    this.activeHubLoginAccountId = targetAccountId;
+    this.activeHubLoginLabel = opts?.label?.trim() || undefined;
+    this.activeHubLoginIsNew = isNew;
 
     const child = spawn(binary, ["login", "--no-browser"], {
       cwd: agyHome,
@@ -2896,6 +3134,7 @@ export class AgyAcpRuntimeManager {
               completedAt: Date.now(),
               error: combined.trim().slice(-500) || `agy login exited with code ${String(code)}`,
             };
+            this.discardPendingHubLoginProfile();
           }
         }
         resolve({ exitCode: code, output: combined });
@@ -2911,6 +3150,8 @@ export class AgyAcpRuntimeManager {
       }
       this.hubLoginState = {
         status: "pending",
+        accountId: targetAccountId,
+        ...(this.activeHubLoginLabel ? { label: this.activeHubLoginLabel } : {}),
         authUrl,
         startedAt: Date.now(),
       };
@@ -2924,6 +3165,7 @@ export class AgyAcpRuntimeManager {
     } catch (err) {
       if (this.activeHubLoginChild === child) {
         this.clearActiveHubLoginHandle();
+        this.discardPendingHubLoginProfile();
         this.hubLoginState = {
           status: "failed",
           completedAt: Date.now(),
@@ -2945,6 +3187,9 @@ export class AgyAcpRuntimeManager {
     }
     const child = this.activeHubLoginChild;
     const donePromise = this.activeHubLoginDone;
+    const targetAccountId = this.activeHubLoginAccountId ?? "default";
+    const label = this.activeHubLoginLabel;
+    const isNew = this.activeHubLoginIsNew;
     if (!child || !donePromise || child.exitCode !== null) {
       throw new Error("Không có phiên đăng nhập Antigravity đang chờ. Bấm Đăng nhập lại trước.");
     }
@@ -2963,6 +3208,7 @@ export class AgyAcpRuntimeManager {
 
     this.clearActiveHubLoginHandle();
     if (res.exitCode !== 0) {
+      this.discardPendingHubLoginProfile();
       const errMsg =
         res.output
           .split(/\r?\n/)
@@ -2978,23 +3224,83 @@ export class AgyAcpRuntimeManager {
       throw new Error(errMsg);
     }
 
-    this.hubLoginState = {
-      status: "succeeded",
-      completedAt: Date.now(),
-    };
-    this.probeCache.delete(HUB_CACHE_KEY);
-    this.quotaCache.delete(HUB_CACHE_KEY);
-    this.discoveredEmail.delete(HUB_CACHE_KEY);
-    await this.recycleNodeSlots(HUB_CACHE_KEY, "hub_login_succeeded");
+    this.activeHubLoginAccountId = null;
+    this.activeHubLoginLabel = undefined;
+    this.activeHubLoginIsNew = false;
+
+    // Register profile, then probe + fetch quota to capture email & tier
+    this.profileStore.upsertAccount(
+      { id: targetAccountId, ...(label ? { label } : {}) },
+      { makeDefaultIfEmpty: true },
+    );
+
+    const cacheKey = `${HUB_CACHE_KEY}:${targetAccountId}`;
+    this.probeCache.delete(cacheKey);
+    this.quotaCache.delete(cacheKey);
+    this.discoveredEmail.delete(cacheKey);
+    await this.recycleNodeSlots(cacheKey, "hub_login_succeeded");
     this.persistCache();
 
-    const status = await this.probeHub(true);
-    void this.getHubQuota(true).catch(() => {});
+    let finalAccountId = targetAccountId;
+    const quotaRes = await this.getHubQuota(true, targetAccountId).catch(() => null);
+    const loggedEmail = quotaRes?.accountEmail?.trim();
+
+    // Dedup: if adding a new profile produced the same email as an existing account,
+    // copy the fresh token into the existing profile so existing sessions stay attached.
+    if (isNew && loggedEmail) {
+      const existingDup = this.profileStore.findByEmail(loggedEmail);
+      if (existingDup && existingDup.id !== targetAccountId) {
+        const srcToken = path.join(
+          this.profileStore.getProfileHome(targetAccountId),
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token-unified",
+        );
+        const dstHome = ensureAgyHubHome(this.profileStore.prepareProfileHome(existingDup.id));
+        const dstToken = path.join(
+          dstHome,
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token-unified",
+        );
+        try {
+          if (fs.existsSync(srcToken)) {
+            fs.copyFileSync(srcToken, dstToken);
+            fs.chmodSync(dstToken, 0o600);
+          }
+        } catch {
+          // ignore copy failure
+        }
+        this.probeCache.delete(cacheKey);
+        this.quotaCache.delete(cacheKey);
+        this.discoveredEmail.delete(cacheKey);
+        this.profileStore.removeAccount(targetAccountId, { deleteProfileDir: true });
+        finalAccountId = existingDup.id;
+        if (label) {
+          this.profileStore.renameAccount(finalAccountId, label);
+        }
+        const dstKey = `${HUB_CACHE_KEY}:${finalAccountId}`;
+        this.probeCache.delete(dstKey);
+        this.quotaCache.delete(dstKey);
+        await this.recycleNodeSlots(dstKey, "hub_login_deduped");
+        await this.getHubQuota(true, finalAccountId).catch(() => null);
+      }
+    }
+
+    this.hubLoginState = {
+      status: "succeeded",
+      accountId: finalAccountId,
+      ...(label ? { label } : {}),
+      completedAt: Date.now(),
+    };
+
+    const status = await this.probeHub(true, finalAccountId);
     return { login: { ...this.hubLoginState }, status };
   }
 
   async cancelHubLogin(): Promise<AgyHubLoginState> {
     this.clearActiveHubLoginHandle();
+    this.discardPendingHubLoginProfile();
     this.hubLoginState = {
       ...this.hubLoginState,
       status: "cancelled",
@@ -3003,22 +3309,47 @@ export class AgyAcpRuntimeManager {
     return { ...this.hubLoginState };
   }
 
-  async logoutHub(): Promise<AgyNodeStatus> {
+  async setDefaultHubAccount(accountId: string): Promise<AgyNodeStatus> {
+    if (!this.profileStore.setDefaultAccount(accountId)) {
+      throw new Error(`Account "${accountId}" not found.`);
+    }
+    return this.probeHub(false, accountId);
+  }
+
+  async renameHubAccount(accountId: string, label: string | null): Promise<AgyNodeStatus> {
+    const updated = this.profileStore.renameAccount(accountId, label);
+    if (!updated) {
+      throw new Error(`Account "${accountId}" not found.`);
+    }
+    return this.probeHub(false, accountId);
+  }
+
+  async logoutHub(accountId?: string): Promise<AgyNodeStatus> {
     this.clearActiveHubLoginHandle();
+    this.discardPendingHubLoginProfile();
     this.hubLoginState = { status: "idle" };
+    const targetId = accountId?.trim()
+      ? accountId.trim()
+      : (this.profileStore.getDefaultAccountId() ?? "default");
     const binary = this.resolveHubBinary();
     if (binary && this.hubMode) {
-      const { agyHome, env } = await this.prepareHubExecEnv();
-      await execFileAsync(binary, ["logout"], {
-        cwd: agyHome,
-        env,
-        timeout: 15_000,
-      }).catch(() => {});
+      try {
+        const { agyHome, env } = await this.prepareHubExecEnv(targetId);
+        await execFileAsync(binary, ["logout"], {
+          cwd: agyHome,
+          env,
+          timeout: 15_000,
+        }).catch(() => {});
+      } catch {
+        // still clean up profile if proxy/binary unavailable
+      }
     }
-    this.probeCache.delete(HUB_CACHE_KEY);
-    this.quotaCache.delete(HUB_CACHE_KEY);
-    this.discoveredEmail.delete(HUB_CACHE_KEY);
-    await this.recycleNodeSlots(HUB_CACHE_KEY, "hub_logout");
+    const cacheKey = `${HUB_CACHE_KEY}:${targetId}`;
+    this.probeCache.delete(cacheKey);
+    this.quotaCache.delete(cacheKey);
+    this.discoveredEmail.delete(cacheKey);
+    await this.recycleNodeSlots(cacheKey, "hub_logout");
+    this.profileStore.removeAccount(targetId, { deleteProfileDir: targetId !== "default" });
     this.persistCache();
     return this.probeHub(true);
   }

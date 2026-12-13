@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ExtMcpTurnConfig, NodeMcpConfig, TaskMcpConfig } from "@studio/protocol";
+import { ensureSharedDirSymlink, unlinkIfSymlink } from "../accounts/profile-store.js";
 import { extractAcpMcpCall } from "./helpers.js";
 
 export interface AcpHttpMcpServerSpec {
@@ -24,6 +25,45 @@ export function getAgyHubHome(explicitHome?: string): string {
 
 export function getAgyHubBrainRoot(agyHome: string): string {
   return path.join(agyHome, ".gemini", "antigravity-cli", "brain");
+}
+
+const AGY_SHARED_SUBDIRS = ["conversations", "brain", "annotations"] as const;
+
+export function hasAgyHubAuthToken(agyHome: string): boolean {
+  const tokenPath = path.join(
+    agyHome,
+    ".gemini",
+    "antigravity-cli",
+    "antigravity-oauth-token-unified",
+  );
+  try {
+    return fs.existsSync(tokenPath) && fs.statSync(tokenPath).size > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Symlinks shared AGY conversation/brain/annotations directories from a per-account
+ * profile HOME to the base Hub `agyHome` so switching accounts inside the same
+ * conversation seamlessly shares history while keeping OAuth tokens & caches isolated.
+ */
+export function ensureAgyProfileSharedLinks(profileHome: string, baseAgyHome: string): void {
+  const resolvedProfile = path.resolve(profileHome);
+  const resolvedBase = path.resolve(baseAgyHome);
+  if (resolvedProfile === resolvedBase) return;
+  const baseCli = path.join(resolvedBase, ".gemini", "antigravity-cli");
+  const profileCli = path.join(resolvedProfile, ".gemini", "antigravity-cli");
+  for (const sub of AGY_SHARED_SUBDIRS) {
+    ensureSharedDirSymlink(path.join(baseCli, sub), path.join(profileCli, sub));
+  }
+}
+
+export function cleanupAgyProfileSharedLinks(profileHome: string): void {
+  const profileCli = path.join(path.resolve(profileHome), ".gemini", "antigravity-cli");
+  for (const sub of AGY_SHARED_SUBDIRS) {
+    unlinkIfSymlink(path.join(profileCli, sub));
+  }
 }
 
 /**
@@ -179,6 +219,24 @@ export function buildAgyMcpServers(opts: {
  * isolated AGY brain directory (`<agyHome>/.gemini/antigravity-cli/brain/...`),
  * or `null` otherwise (preventing arbitrary Hub disk reads).
  */
+function resolveCanonicalWithExistingAncestor(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  if (fs.existsSync(abs)) {
+    return fs.realpathSync(abs);
+  }
+  const trailing: string[] = [];
+  let cur = abs;
+  while (true) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return abs;
+    trailing.unshift(path.basename(cur));
+    cur = parent;
+    if (fs.existsSync(cur)) {
+      return path.join(fs.realpathSync(cur), ...trailing);
+    }
+  }
+}
+
 export function resolveSafeHubBrainArtifactPath(
   agyHome: string,
   rawPath: string,
@@ -187,12 +245,9 @@ export function resolveSafeHubBrainArtifactPath(
   if (!trimmed || trimmed.includes("\0")) return null;
   const brainRoot = path.resolve(getAgyHubBrainRoot(agyHome));
   const candidate = path.resolve(trimmed);
-  if (candidate === brainRoot || !candidate.startsWith(`${brainRoot}${path.sep}`)) {
-    return null;
-  }
   try {
-    const realRoot = fs.existsSync(brainRoot) ? fs.realpathSync(brainRoot) : brainRoot;
-    const realCandidate = fs.existsSync(candidate) ? fs.realpathSync(candidate) : candidate;
+    const realRoot = resolveCanonicalWithExistingAncestor(brainRoot);
+    const realCandidate = resolveCanonicalWithExistingAncestor(candidate);
     if (realCandidate === realRoot || !realCandidate.startsWith(`${realRoot}${path.sep}`)) {
       return null;
     }

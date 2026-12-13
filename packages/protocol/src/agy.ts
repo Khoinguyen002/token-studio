@@ -135,6 +135,23 @@ export const AgyNodeModelOptionSchema = z.object({
 });
 export type AgyNodeModelOption = z.infer<typeof AgyNodeModelOptionSchema>;
 
+export const AgyAccountSummarySchema = z.object({
+  id: z.string(),
+  label: z.string().optional(),
+  email: z.string().optional(),
+  tier: AgyAccountTierSchema.optional(),
+  authenticated: z.boolean(),
+  isDefault: z.boolean().default(false),
+  models: z.array(AgyNodeModelOptionSchema).default([]),
+  defaultModel: z.string().optional(),
+  thinkingLevels: z.array(AcpConfigSelectOptionSchema).default([]),
+  defaultThinkingLevel: z.string().optional(),
+  quota: z.lazy(() => AgyNodeQuotaSchema).nullable().optional(),
+  fetchedAt: z.number().optional(),
+  error: z.string().optional(),
+});
+export type AgyAccountSummary = z.infer<typeof AgyAccountSummarySchema>;
+
 export const AgyNodeStatusSchema = z.object({
   nodeId: z.string(),
   online: z.boolean(),
@@ -145,6 +162,9 @@ export const AgyNodeStatusSchema = z.object({
   versionWarning: z.string().optional(),
   authenticated: z.boolean(),
   authHint: z.string().optional(),
+  accountId: z.string().optional(),
+  defaultAccountId: z.string().optional(),
+  accounts: z.array(AgyAccountSummarySchema).optional(),
   accountEmail: z.string().optional(),
   tier: AgyAccountTierSchema.optional(),
   models: z.array(AgyNodeModelOptionSchema).default([]),
@@ -162,12 +182,21 @@ export type AgyNodeStatus = z.infer<typeof AgyNodeStatusSchema>;
 
 export const AgyHubLoginStateSchema = z.object({
   status: z.enum(["idle", "pending", "succeeded", "failed", "cancelled"]),
+  accountId: z.string().optional(),
+  label: z.string().optional(),
   authUrl: z.string().optional(),
   startedAt: z.number().optional(),
   completedAt: z.number().optional(),
   error: z.string().optional(),
 });
 export type AgyHubLoginState = z.infer<typeof AgyHubLoginStateSchema>;
+
+export const AgyHubLoginStartBodySchema = z.object({
+  accountId: z.string().trim().min(1).max(64).optional(),
+  label: z.string().trim().min(1).max(80).optional(),
+  addNew: z.boolean().optional(),
+});
+export type AgyHubLoginStartBody = z.infer<typeof AgyHubLoginStartBodySchema>;
 
 export const AgyHubLoginCompleteBodySchema = z.object({
   code: z.string().trim().min(1),
@@ -194,6 +223,7 @@ export type AgyQuotaGroup = z.infer<typeof AgyQuotaGroupSchema>;
 
 export const AgyNodeQuotaSchema = z.object({
   nodeId: z.string(),
+  accountId: z.string().optional(),
   available: z.boolean(),
   accountEmail: z.string().optional(),
   tier: AgyAccountTierSchema.optional(),

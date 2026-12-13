@@ -1,4 +1,4 @@
-import { AgyHubLoginCompleteBodySchema } from "@studio/protocol";
+import { AgyHubLoginCompleteBodySchema, AgyHubLoginStartBodySchema } from "@studio/protocol";
 import type { Hono } from "hono";
 import type { ServerDeps } from "./deps.js";
 
@@ -7,7 +7,8 @@ export function registerAgyRoutes(app: Hono, deps: ServerDeps): void {
 
   app.get("/api/agy/status", async (c) => {
     const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
-    const status = await agyManager.probeHub(force);
+    const accountId = c.req.query("accountId")?.trim() || undefined;
+    const status = await agyManager.probeHub(force, accountId);
     return c.json({
       status,
       login: agyManager.getHubLoginState(),
@@ -16,13 +17,28 @@ export function registerAgyRoutes(app: Hono, deps: ServerDeps): void {
 
   app.get("/api/agy/quota", async (c) => {
     const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
-    const quota = await agyManager.getHubQuota(force);
+    const all = c.req.query("all") === "1" || c.req.query("all") === "true";
+    const accountId = c.req.query("accountId")?.trim() || undefined;
+    if (all) {
+      const quotas = await agyManager.getAllHubQuotas(force);
+      const defaultId = agyManager.getDefaultHubAccountId() ?? Object.keys(quotas)[0];
+      return c.json({
+        quota: defaultId ? quotas[defaultId] : await agyManager.getHubQuota(force),
+        quotas,
+      });
+    }
+    const quota = await agyManager.getHubQuota(force, accountId);
     return c.json({ quota });
   });
 
   app.post("/api/agy/login/start", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = AgyHubLoginStartBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
     try {
-      const result = await agyManager.startHubLogin();
+      const result = await agyManager.startHubLogin(parsed.data);
       return c.json(result);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
@@ -48,9 +64,39 @@ export function registerAgyRoutes(app: Hono, deps: ServerDeps): void {
     return c.json({ login });
   });
 
-  app.post("/api/agy/logout", async (c) => {
+  app.post("/api/agy/accounts/default", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { accountId?: unknown };
+    const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
+    if (!accountId) {
+      return c.json({ error: "accountId is required." }, 400);
+    }
     try {
-      const status = await agyManager.logoutHub();
+      const status = await agyManager.setDefaultHubAccount(accountId);
+      return c.json({ status, login: agyManager.getHubLoginState() });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.patch("/api/agy/accounts/:id", async (c) => {
+    const accountId = c.req.param("id")?.trim() ?? "";
+    const body = (await c.req.json().catch(() => ({}))) as { label?: unknown };
+    const label = typeof body.label === "string" ? body.label : null;
+    try {
+      const status = await agyManager.renameHubAccount(accountId, label);
+      return c.json({ status, login: agyManager.getHubLoginState() });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post("/api/agy/logout", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { accountId?: unknown };
+    const accountId = typeof body.accountId === "string" && body.accountId.trim()
+      ? body.accountId.trim()
+      : undefined;
+    try {
+      const status = await agyManager.logoutHub(accountId);
       return c.json({ status, login: agyManager.getHubLoginState() });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);

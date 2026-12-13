@@ -824,9 +824,9 @@ test("AgentSessionManager + DB v16: agy-acp works without Alibaba API key, persi
   manager.setTaskServices({ agyManager });
 
   try {
-    // Verify DB schema v16
+    // Verify DB schema v17
     const ver = db.prepare("PRAGMA user_version").get().user_version;
-    assert.equal(ver, 16);
+    assert.equal(ver, 17);
 
     const session = repo.createSession({
       kind: "conversation",

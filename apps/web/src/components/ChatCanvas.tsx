@@ -120,13 +120,13 @@ interface ChatCanvasProps {
   onRefreshAgyStatus?: () => void;
   agyQuota?: AgyNodeQuota | null;
   agyQuotaLoading?: boolean;
-  onRefreshAgyQuota?: (force?: boolean) => void;
+  onRefreshAgyQuota?: (force?: boolean, accountId?: string) => void;
   agyRuntime?: AgySessionRuntimeState | null;
   codexOpenAiStatus?: CodexOpenAiStatus | null;
   codexOpenAiStatusLoading?: boolean;
   onRefreshCodexOpenAiStatus?: (force?: boolean) => void;
   codexOpenAiQuotaLoading?: boolean;
-  onRefreshCodexOpenAiQuota?: (force?: boolean) => void;
+  onRefreshCodexOpenAiQuota?: (force?: boolean, accountId?: string) => void;
   nightDiscountActive: boolean;
   runningMap: Record<string, ActiveSessionRuntimeSummary>;
   draft: string;
@@ -143,6 +143,7 @@ interface ChatCanvasProps {
   onRenameSession: (title: string) => Promise<void>;
   onUpdateSessionPrefs: (patch: {
     adapterId?: AdapterId;
+    accountId?: string | null;
     model?: string;
     thinkingLevel?: string | null;
     permissionMode?: PermissionMode;
@@ -152,6 +153,7 @@ interface ChatCanvasProps {
     prompt: string,
     opts: {
       adapterId: AdapterId;
+      accountId?: string | null;
       model: string;
       thinkingLevel?: string | null;
       permissionMode: PermissionMode;
@@ -1999,6 +2001,7 @@ export function ChatCanvas({
                         : stoppedTurn.prompt;
                       onSendPrompt(resumePrompt, {
                         adapterId: session.adapterId,
+                        accountId: session.accountId,
                         model: session.model || stoppedTurn.model,
                         thinkingLevel: session.thinkingLevel,
                         permissionMode: session.permissionMode ?? stoppedTurn.permissionMode,

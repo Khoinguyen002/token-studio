@@ -125,6 +125,7 @@ export interface StoredTurn {
   prompt: string;
   attachedContext?: AttachedContext[];
   adapterId: z.infer<typeof AdapterIdSchema>;
+  accountId?: string;
   model: string;
   thinkingLevel?: string;
   permissionMode: z.infer<typeof PermissionModeSchema>;
@@ -156,6 +157,7 @@ export interface SessionSummary {
   /** True once the user explicitly renamed the session; blocks auto-title overwrites. */
   titleLocked?: boolean;
   adapterId: z.infer<typeof AdapterIdSchema>;
+  accountId?: string;
   model: string;
   thinkingLevel?: string;
   permissionMode: z.infer<typeof PermissionModeSchema>;
@@ -242,6 +244,7 @@ export const CreateSessionSchema = z.object({
   workDir: z.string().min(1).optional(),
   title: z.string().trim().min(1).max(160).optional(),
   adapterId: AdapterIdSchema.default("codex"),
+  accountId: z.string().trim().min(1).max(64).optional(),
   model: z.string().min(1).optional(),
   thinkingLevel: z.string().trim().min(1).max(60).optional(),
   permissionMode: PermissionModeSchema.default("acceptEdits"),
@@ -254,6 +257,7 @@ export const UpdateSessionSchema = z.object({
   pinned: z.boolean().optional(),
   archived: z.boolean().optional(),
   adapterId: AdapterIdSchema.optional(),
+  accountId: z.string().trim().min(1).max(64).nullable().optional(),
   model: z.string().min(1).optional(),
   thinkingLevel: z.string().trim().min(1).max(60).nullable().optional(),
   permissionMode: PermissionModeSchema.optional(),

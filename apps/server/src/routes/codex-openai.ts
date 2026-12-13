@@ -7,16 +7,28 @@ export function registerCodexOpenAiRoutes(app: Hono, deps: ServerDeps): void {
 
   app.get("/api/codex-openai/status", async (c) => {
     const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const accountId = c.req.query("accountId")?.trim() || undefined;
     const status = await codexOpenAiService.getStatus({
       force,
       refreshToken: force,
+      accountId,
     });
     return c.json({ status });
   });
 
   app.get("/api/codex-openai/quota", async (c) => {
     const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
-    const quota = await codexOpenAiService.getQuota({ force });
+    const all = c.req.query("all") === "1" || c.req.query("all") === "true";
+    const accountId = c.req.query("accountId")?.trim() || undefined;
+    if (all) {
+      const quotas = await codexOpenAiService.getAllQuotas(force);
+      const defaultId = codexOpenAiService.getDefaultAccountId() ?? Object.keys(quotas)[0];
+      return c.json({
+        quota: defaultId ? quotas[defaultId] : await codexOpenAiService.getQuota({ force }),
+        quotas,
+      });
+    }
+    const quota = await codexOpenAiService.getQuota({ force, accountId });
     return c.json({ quota });
   });
 
@@ -42,9 +54,39 @@ export function registerCodexOpenAiRoutes(app: Hono, deps: ServerDeps): void {
     return c.json({ login });
   });
 
-  app.post("/api/codex-openai/logout", async (c) => {
+  app.post("/api/codex-openai/accounts/default", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { accountId?: unknown };
+    const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
+    if (!accountId) {
+      return c.json({ error: "accountId is required." }, 400);
+    }
     try {
-      const status = await codexOpenAiService.logout();
+      const status = await codexOpenAiService.setDefaultAccount(accountId);
+      return c.json({ status });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.patch("/api/codex-openai/accounts/:id", async (c) => {
+    const accountId = c.req.param("id")?.trim() ?? "";
+    const body = (await c.req.json().catch(() => ({}))) as { label?: unknown };
+    const label = typeof body.label === "string" ? body.label : null;
+    try {
+      const status = await codexOpenAiService.renameAccount(accountId, label);
+      return c.json({ status });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post("/api/codex-openai/logout", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { accountId?: unknown };
+    const accountId = typeof body.accountId === "string" && body.accountId.trim()
+      ? body.accountId.trim()
+      : undefined;
+    try {
+      const status = await codexOpenAiService.logout(accountId);
       return c.json({ status });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);

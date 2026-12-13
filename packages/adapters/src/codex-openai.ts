@@ -526,7 +526,7 @@ function toFiniteNonNeg(value: unknown): number {
 export interface CodexOpenAiAdapterOptions {
   spawner?: CodexAppServerSpawner;
   explicitCodexHome?: string;
-  onRateLimitsUpdated?: (rawSnapshot: unknown) => void;
+  onRateLimitsUpdated?: (rawSnapshot: unknown, accountId?: string) => void;
   getModelSupportsVision?: (modelId: string) => boolean;
   getAccountType?: () => "chatgpt" | "apiKey" | "other" | null | undefined;
   getEgressProxy?: () => { url: string; required: boolean };
@@ -592,7 +592,9 @@ export class CodexOpenAiAdapter implements AgentEngine {
       });
     }
 
-    const codexHome = ensureCodexOpenAiHomeConfig(this.options.explicitCodexHome);
+    const codexHome = ensureCodexOpenAiHomeConfig(
+      input.codexHome ?? this.options.explicitCodexHome,
+    );
     const modelSupportsVision = this.options.getModelSupportsVision
       ? this.options.getModelSupportsVision(input.model)
       : true;
@@ -787,7 +789,7 @@ export class CodexOpenAiAdapter implements AgentEngine {
 
         if (method === "account/rateLimits/updated") {
           if (params.rateLimits !== undefined) {
-            this.options.onRateLimitsUpdated?.(params.rateLimits);
+            this.options.onRateLimitsUpdated?.(params.rateLimits, input.accountId);
           }
           return;
         }

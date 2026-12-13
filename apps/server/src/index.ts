@@ -122,7 +122,7 @@ const registry = new AdapterRegistry({
     getEgressProxy,
   },
   codexOpenAi: {
-    onRateLimitsUpdated: (snap) => codexOpenAiRef?.applyLiveRateLimits(snap),
+    onRateLimitsUpdated: (snap, accountId) => codexOpenAiRef?.applyLiveRateLimits(snap, accountId),
     getModelSupportsVision: (id) => codexOpenAiRef?.getModelSupportsVision(id) ?? true,
     getAccountType: () => codexOpenAiRef?.getCachedAccountType(),
     getEgressProxy,

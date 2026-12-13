@@ -351,8 +351,9 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
     const id = c.req.param("id") ?? "";
     if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
     const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const accountId = c.req.query("accountId")?.trim() || undefined;
     try {
-      const status = await deps.agyManager.probeNode(id, force);
+      const status = await deps.agyManager.probeNode(id, force, accountId);
       return c.json({ status });
     } catch (err) {
       return nodeRouteError(c, err);
@@ -363,8 +364,9 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
     const id = c.req.param("id") ?? "";
     if (!assertSafeNodeId(id)) return c.json({ error: "Invalid nodeId" }, 400);
     const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const accountId = c.req.query("accountId")?.trim() || undefined;
     try {
-      const quota = await deps.agyManager.getNodeQuota(id, force);
+      const quota = await deps.agyManager.getNodeQuota(id, force, accountId);
       return c.json({ quota });
     } catch (err) {
       return nodeRouteError(c, err);

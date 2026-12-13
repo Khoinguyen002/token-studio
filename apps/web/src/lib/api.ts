@@ -331,6 +331,7 @@ export const api = {
     workDir?: string;
     title?: string;
     adapterId?: AdapterId;
+    accountId?: string;
     model?: string;
     thinkingLevel?: string;
     permissionMode?: PermissionMode;
@@ -364,6 +365,7 @@ export const api = {
       pinned?: boolean;
       archived?: boolean;
       adapterId?: AdapterId;
+      accountId?: string | null;
       model?: string;
       thinkingLevel?: string | null;
       permissionMode?: PermissionMode;
@@ -1028,15 +1030,29 @@ export const api = {
     }>("/api/notifications/access-ips"),
 
   // Antigravity ACP (Hub Centralized Auth & Status)
-  getAgyHubStatus: (refresh = false) =>
-    requestJson<{ status: AgyNodeStatus; login: AgyHubLoginState }>(
-      `/api/agy/status${refresh ? "?refresh=1" : ""}`,
-    ),
-  getAgyHubQuota: (refresh = false) =>
-    requestJson<{ quota: AgyNodeQuota }>(`/api/agy/quota${refresh ? "?refresh=1" : ""}`),
-  startAgyHubLogin: () =>
+  getAgyHubStatus: (refresh = false, accountId?: string) => {
+    const qs = new URLSearchParams();
+    if (refresh) qs.set("refresh", "1");
+    if (accountId) qs.set("accountId", accountId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ status: AgyNodeStatus; login: AgyHubLoginState }>(
+      `/api/agy/status${suffix}`,
+    );
+  },
+  getAgyHubQuota: (refresh = false, opts?: { accountId?: string; all?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (refresh) qs.set("refresh", "1");
+    if (opts?.all) qs.set("all", "1");
+    if (opts?.accountId) qs.set("accountId", opts.accountId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ quota: AgyNodeQuota; quotas?: Record<string, AgyNodeQuota> }>(
+      `/api/agy/quota${suffix}`,
+    );
+  },
+  startAgyHubLogin: (payload?: { addNew?: boolean; accountId?: string; label?: string }) =>
     requestJson<{ login: AgyHubLoginState }>("/api/agy/login/start", {
       method: "POST",
+      body: JSON.stringify(payload ?? {}),
     }),
   completeAgyHubLogin: (code: string) =>
     requestJson<{ login: AgyHubLoginState; status: AgyNodeStatus }>("/api/agy/login/complete", {
@@ -1047,20 +1063,44 @@ export const api = {
     requestJson<{ login: AgyHubLoginState }>("/api/agy/login/cancel", {
       method: "POST",
     }),
-  logoutAgyHub: () =>
+  setDefaultAgyHubAccount: (accountId: string) =>
+    requestJson<{ status: AgyNodeStatus; login: AgyHubLoginState }>("/api/agy/accounts/default", {
+      method: "POST",
+      body: JSON.stringify({ accountId }),
+    }),
+  renameAgyHubAccount: (accountId: string, label: string | null) =>
+    requestJson<{ status: AgyNodeStatus; login: AgyHubLoginState }>(
+      `/api/agy/accounts/${encodeURIComponent(accountId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ label }),
+      },
+    ),
+  logoutAgyHub: (accountId?: string) =>
     requestJson<{ status: AgyNodeStatus; login: AgyHubLoginState }>("/api/agy/logout", {
       method: "POST",
+      body: JSON.stringify(accountId ? { accountId } : {}),
     }),
 
   // Antigravity ACP (Per-node endpoint; transparently backed by Hub in Hub mode)
-  getNodeAgyStatus: (nodeId: string, refresh = false) =>
-    requestJson<{ status: AgyNodeStatus }>(
-      `/api/nodes/${encodeURIComponent(nodeId)}/agy/status${refresh ? "?refresh=1" : ""}`,
-    ),
-  getNodeAgyQuota: (nodeId: string, refresh = false) =>
-    requestJson<{ quota: AgyNodeQuota }>(
-      `/api/nodes/${encodeURIComponent(nodeId)}/agy/quota${refresh ? "?refresh=1" : ""}`,
-    ),
+  getNodeAgyStatus: (nodeId: string, refresh = false, accountId?: string) => {
+    const qs = new URLSearchParams();
+    if (refresh) qs.set("refresh", "1");
+    if (accountId) qs.set("accountId", accountId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ status: AgyNodeStatus }>(
+      `/api/nodes/${encodeURIComponent(nodeId)}/agy/status${suffix}`,
+    );
+  },
+  getNodeAgyQuota: (nodeId: string, refresh = false, accountId?: string) => {
+    const qs = new URLSearchParams();
+    if (refresh) qs.set("refresh", "1");
+    if (accountId) qs.set("accountId", accountId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ quota: AgyNodeQuota }>(
+      `/api/nodes/${encodeURIComponent(nodeId)}/agy/quota${suffix}`,
+    );
+  },
   listNodeAgySessions: (nodeId: string, projectPath = "") =>
     requestJson<{ sessions: AgyRemoteSessionSummary[] }>(
       `/api/nodes/${encodeURIComponent(nodeId)}/agy/sessions${projectPath ? `?projectPath=${encodeURIComponent(projectPath)}` : ""}`,
@@ -1085,15 +1125,30 @@ export const api = {
     ),
 
   // Codex Official (OpenAI ChatGPT App Server)
-  getCodexOpenAiStatus: (refresh = false) =>
-    requestJson<{ status: CodexOpenAiStatus }>(
-      `/api/codex-openai/status${refresh ? "?refresh=1" : ""}`,
-    ),
-  getCodexOpenAiQuota: (refresh = false) =>
-    requestJson<{ quota: CodexOpenAiQuota }>(
-      `/api/codex-openai/quota${refresh ? "?refresh=1" : ""}`,
-    ),
-  startCodexOpenAiLogin: (payload: { mode: "chatgptDeviceCode" | "apiKey"; apiKey?: string }) =>
+  getCodexOpenAiStatus: (refresh = false, accountId?: string) => {
+    const qs = new URLSearchParams();
+    if (refresh) qs.set("refresh", "1");
+    if (accountId) qs.set("accountId", accountId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ status: CodexOpenAiStatus }>(`/api/codex-openai/status${suffix}`);
+  },
+  getCodexOpenAiQuota: (refresh = false, opts?: { accountId?: string; all?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (refresh) qs.set("refresh", "1");
+    if (opts?.all) qs.set("all", "1");
+    if (opts?.accountId) qs.set("accountId", opts.accountId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{ quota: CodexOpenAiQuota; quotas?: Record<string, CodexOpenAiQuota> }>(
+      `/api/codex-openai/quota${suffix}`,
+    );
+  },
+  startCodexOpenAiLogin: (payload: {
+    mode: "chatgptDeviceCode" | "apiKey";
+    apiKey?: string;
+    addNew?: boolean;
+    accountId?: string;
+    label?: string;
+  }) =>
     requestJson<{ login: CodexOpenAiLoginState; status?: CodexOpenAiStatus }>(
       "/api/codex-openai/login/start",
       {
@@ -1105,8 +1160,22 @@ export const api = {
     requestJson<{ login: CodexOpenAiLoginState }>("/api/codex-openai/login/cancel", {
       method: "POST",
     }),
-  logoutCodexOpenAi: () =>
+  setDefaultCodexOpenAiAccount: (accountId: string) =>
+    requestJson<{ status: CodexOpenAiStatus }>("/api/codex-openai/accounts/default", {
+      method: "POST",
+      body: JSON.stringify({ accountId }),
+    }),
+  renameCodexOpenAiAccount: (accountId: string, label: string | null) =>
+    requestJson<{ status: CodexOpenAiStatus }>(
+      `/api/codex-openai/accounts/${encodeURIComponent(accountId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ label }),
+      },
+    ),
+  logoutCodexOpenAi: (accountId?: string) =>
     requestJson<{ status: CodexOpenAiStatus }>("/api/codex-openai/logout", {
       method: "POST",
+      body: JSON.stringify(accountId ? { accountId } : {}),
     }),
 };

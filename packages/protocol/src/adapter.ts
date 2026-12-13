@@ -66,6 +66,9 @@ export interface RunTurnInput {
   workspaceRoot: string;
   model: string;
   thinkingLevel?: string;
+  accountId?: string;
+  /** Optional explicit CODEX_HOME directory for multi-account official Codex turns. */
+  codexHome?: string;
   apiKey: string;
   permissionMode: PermissionMode;
   systemPrompt?: string;

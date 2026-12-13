@@ -458,6 +458,7 @@ export function attachWebSocketHandler(
                 clientTurnId: parsed.data.clientTurnId,
                 prompt: parsed.data.prompt,
                 adapterId: parsed.data.adapterId,
+                accountId: parsed.data.accountId,
                 model: parsed.data.model,
                 thinkingLevel: parsed.data.thinkingLevel,
                 permissionMode: parsed.data.permissionMode,

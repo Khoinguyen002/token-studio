@@ -3,7 +3,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 16;
+const CURRENT_SCHEMA_VERSION = 17;
+
+function ensureAccountIdColumns(db: DatabaseSync): void {
+  const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
+  if (!new Set(sessionCols.map((c) => String(c.name ?? ""))).has("account_id")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN account_id TEXT;");
+  }
+  const turnCols = db.prepare("PRAGMA table_info(turns)").all() as Array<{ name?: string }>;
+  if (!new Set(turnCols.map((c) => String(c.name ?? ""))).has("account_id")) {
+    db.exec("ALTER TABLE turns ADD COLUMN account_id TEXT;");
+  }
+}
 
 function ensureTitleLockedColumn(db: DatabaseSync): void {
   const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
@@ -533,6 +544,10 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         ensureTitleLockedColumn(db);
       }
 
+      if (currentVersion < 17) {
+        ensureAccountIdColumns(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -555,6 +570,7 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureProjectNodeIdColumn(db);
   ensureThinkingLevelColumns(db);
   ensureTitleLockedColumn(db);
+  ensureAccountIdColumns(db);
   repairLocalProjectScratchWorkDirs(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;

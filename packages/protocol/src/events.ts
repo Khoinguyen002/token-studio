@@ -113,6 +113,7 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     prompt: z.string().optional(),
     attachedContext: z.array(AttachedContextSchema).optional(),
     adapterId: AdapterIdSchema,
+    accountId: z.string().optional(),
     model: z.string(),
     permissionMode: PermissionModeSchema.optional(),
     status: z.enum(["queued", "running"]).optional(),

@@ -64,6 +64,7 @@ export const AgentPromptRequestSchema = z.object({
   clientTurnId: z.string().min(1).optional(),
   prompt: z.string(),
   adapterId: AdapterIdSchema,
+  accountId: z.string().trim().min(1).max(64).nullable().optional(),
   model: z.string().min(1),
   thinkingLevel: z.string().min(1).nullable().optional(),
   permissionMode: PermissionModeSchema.default("acceptEdits"),

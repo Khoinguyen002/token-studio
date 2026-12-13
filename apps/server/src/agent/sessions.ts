@@ -1153,6 +1153,7 @@ export class AgentSessionManager {
     trigger?: TurnTrigger;
     prompt: string;
     adapterId: AdapterId;
+    accountId?: string | null;
     model: string;
     thinkingLevel?: string | null;
     permissionMode: PermissionMode;
@@ -1313,6 +1314,22 @@ export class AgentSessionManager {
       this.repo.updateSession(session.id, { thinkingLevel: null });
     }
 
+    const requestedAccountId =
+      params.accountId === null || params.accountId === ""
+        ? undefined
+        : (params.accountId ?? session.accountId);
+    const resolvedAccountId = isHubAgyAcp
+      ? this.taskServices?.agyManager?.resolveHubAccountId(requestedAccountId)
+      : params.adapterId === "codex-openai"
+        ? this.taskServices?.codexOpenAiService?.resolveAccountId(requestedAccountId)
+        : undefined;
+    const switchedAccount = Boolean(
+      externalSessionId &&
+        session.accountId &&
+        resolvedAccountId &&
+        session.accountId !== resolvedAccountId,
+    );
+
     const storedTurn = this.repo.createTurn({
       id: turnId,
       sessionId: session.id,
@@ -1320,6 +1337,7 @@ export class AgentSessionManager {
       prompt: params.prompt,
       attachedContext: params.attachedContext,
       adapterId: params.adapterId,
+      accountId: resolvedAccountId ?? null,
       model: params.model,
       thinkingLevel: resolvedThinkingLevel ?? null,
       permissionMode: params.permissionMode,
@@ -1862,7 +1880,10 @@ export class AgentSessionManager {
         let modelSupportsVision = true;
         if (params.adapterId === "codex-openai") {
           modelSupportsVision =
-            this.taskServices.codexOpenAiService?.getModelSupportsVision(params.model) ?? true;
+            this.taskServices.codexOpenAiService?.getModelSupportsVision(
+              params.model,
+              resolvedAccountId,
+            ) ?? true;
         } else if (params.adapterId === "agy-acp") {
           modelSupportsVision = true;
         } else {
@@ -2065,42 +2086,76 @@ export class AgentSessionManager {
         if (!agyManager) {
           throw new Error("Antigravity ACP runtime manager is not initialized.");
         }
-        const result = await agyManager.runTurn({
-          sessionId: session.id,
-          turnId,
-          nodeId: session.nodeId!,
-          projectPath: nodeProjectPath,
-          workDir,
-          systemPrompt: effectiveSystemPrompt || undefined,
-          nodeMcp,
-          taskMcp,
-          extMcp,
-          prompt: adapterPrompt,
-          model: params.model,
-          thinkingLevel: resolvedThinkingLevel,
-          permissionMode: params.permissionMode,
-          externalSessionId,
-          attachedContext: turnAttachedContext,
-          onExternalSessionId: (extId) => {
-            if (!extId || extId === nextExternalSessionId) return;
-            nextExternalSessionId = extId;
-            if (!this.deletingSessions.has(session.id)) {
-              try {
-                this.repo.updateSession(session.id, { externalSessionId: extId });
-              } catch {
-                // ignore if session removed concurrently
+        const runHubAgy = (extSessId: string | undefined, promptText: string) =>
+          agyManager.runTurn({
+            sessionId: session.id,
+            turnId,
+            nodeId: session.nodeId!,
+            projectPath: nodeProjectPath,
+            accountId: resolvedAccountId,
+            workDir,
+            systemPrompt: effectiveSystemPrompt || undefined,
+            nodeMcp,
+            taskMcp,
+            extMcp,
+            prompt: promptText,
+            model: params.model,
+            thinkingLevel: resolvedThinkingLevel,
+            permissionMode: params.permissionMode,
+            externalSessionId: extSessId,
+            attachedContext: turnAttachedContext,
+            onExternalSessionId: (extId) => {
+              if (!extId || extId === nextExternalSessionId) return;
+              nextExternalSessionId = extId;
+              if (!this.deletingSessions.has(session.id)) {
+                try {
+                  this.repo.updateSession(session.id, { externalSessionId: extId });
+                } catch {
+                  // ignore if session removed concurrently
+                }
               }
-            }
-          },
-          emit: adapterEmit,
-          signal: abortController.signal,
-        });
+            },
+            emit: adapterEmit,
+            signal: abortController.signal,
+          });
+
+        let result: import("@studio/protocol").RunTurnResult;
+        try {
+          result = await runHubAgy(externalSessionId, adapterPrompt);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const canHandoverFallback =
+            switchedAccount &&
+            !abortController.signal.aborted &&
+            /Could not resume native Antigravity session/i.test(msg);
+          if (!canHandoverFallback) throw err;
+          // Fallback: if switching accounts prevented native resume, start a fresh native
+          // thread with prior conversation transcript context so the chat never deadlocks.
+          const detailForHandover = this.repo.getSessionWithTurns(session.id);
+          const priorTurns = detailForHandover
+            ? {
+                ...detailForHandover,
+                turns: detailForHandover.turns.filter((t) => t.id !== turnId),
+              }
+            : null;
+          const handoverPrompt =
+            priorTurns && priorTurns.turns.length > 0
+              ? `[CONVERSATION CONTEXT HANDOVER AFTER ACCOUNT SWITCH]\n${buildCompactInputTranscript(priorTurns)}\n\n[NEW USER MESSAGE]\n${adapterPrompt}`
+              : adapterPrompt;
+          nextExternalSessionId = undefined;
+          this.repo.updateSession(session.id, { externalSessionId: null });
+          result = await runHubAgy(undefined, handoverPrompt);
+        }
         aborted = Boolean(result.aborted) || abortController.signal.aborted;
         if (result.externalSessionId) {
           nextExternalSessionId = result.externalSessionId;
         }
       } else {
       const adapter = this.registry.get(params.adapterId);
+      const codexAccountHome =
+        params.adapterId === "codex-openai"
+          ? this.taskServices?.codexOpenAiService?.resolveAccountHome(resolvedAccountId)?.codexHome
+          : undefined;
       const result = await adapter.runTurn(
         {
           sessionId: session.id,
@@ -2109,6 +2164,8 @@ export class AgentSessionManager {
           workspaceRoot: workDir,
           model: params.model,
           thinkingLevel: resolvedThinkingLevel,
+          accountId: resolvedAccountId,
+          codexHome: codexAccountHome,
           apiKey: params.apiKey,
           permissionMode: params.permissionMode,
           systemPrompt: effectiveSystemPrompt || undefined,
