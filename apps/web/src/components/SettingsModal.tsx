@@ -2594,86 +2594,100 @@ export function SettingsModal({
                 </div>
               )}
 
-              {agyHubStatus?.authenticated && agyHubQuota?.available && agyHubQuota.groups.length > 0 && (
+              {agyHubStatus?.authenticated &&
+                (!agyHubStatus.accounts || agyHubStatus.accounts.length === 0) &&
+                agyHubQuota?.available &&
+                agyHubQuota.groups.length > 0 && (
                 <div className="p-2.5 rounded-xl bg-agy-code/80 border border-white/[0.06] space-y-2">
                   <div className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
                     Antigravity Quota (Hub)
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {agyHubQuota.groups.flatMap((g) =>
-                      g.buckets.map((b) => {
-                        const rem = Math.max(
-                          0,
-                          Math.min(100, Math.round((b.remainingFraction ?? 0) * 100)),
-                        );
-                        const barTone =
-                          rem >= 50
-                            ? "bg-emerald-400"
-                            : rem >= 15
-                              ? "bg-amber-400"
-                              : "bg-rose-400";
-                        const pctTone =
-                          rem >= 50
-                            ? "text-emerald-300"
-                            : rem >= 15
-                              ? "text-amber-300"
-                              : "text-rose-300";
-                        return (
-                          <div
-                            key={`${g.name}:${b.id}`}
-                            className="p-2 rounded-lg bg-agy-surface/70 border border-white/[0.06] space-y-1"
-                          >
-                            <div className="flex items-center justify-between gap-2 text-[11px]">
-                              <span className="text-zinc-300 font-medium truncate">
-                                {b.name || g.name}
-                              </span>
-                              <span className={`font-mono font-medium ${pctTone}`}>{rem}%</span>
-                            </div>
-                            <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                  <div className="space-y-2">
+                    {agyHubQuota.groups.map((g) => (
+                      <div key={g.name} className="space-y-1">
+                        <div className="text-[10.5px] font-medium text-zinc-300">{g.name}</div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {g.buckets.map((b) => {
+                            const rem = Math.max(
+                              0,
+                              Math.min(100, Math.round((b.remainingFraction ?? 0) * 100)),
+                            );
+                            const barTone =
+                              rem >= 50
+                                ? "bg-emerald-400"
+                                : rem >= 15
+                                  ? "bg-amber-400"
+                                  : "bg-rose-400";
+                            const pctTone =
+                              rem >= 50
+                                ? "text-emerald-300"
+                                : rem >= 15
+                                  ? "text-amber-300"
+                                  : "text-rose-300";
+                            return (
                               <div
-                                className={`h-full rounded-full transition-all ${barTone}`}
-                                style={{ width: `${rem}%` }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      }),
-                    )}
+                                key={`${g.name}:${b.id}`}
+                                className="p-2 rounded-lg bg-agy-surface/70 border border-white/[0.06] space-y-1"
+                              >
+                                <div className="flex items-center justify-between gap-2 text-[11px]">
+                                  <span className="text-zinc-300 font-medium truncate">
+                                    {b.name || g.name}
+                                  </span>
+                                  <span className={`font-mono font-medium ${pctTone}`}>{rem}%</span>
+                                </div>
+                                <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full transition-all ${barTone}`}
+                                    style={{ width: `${rem}%` }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}
 
-              {/* AGY Multi-Account List */}
+              {/* AGY Multi-Account List with Per-Account Quota */}
               {agyHubStatus?.accounts && agyHubStatus.accounts.length > 0 && (
-                <div className="p-2.5 rounded-xl bg-agy-code/80 border border-white/[0.06] space-y-2">
+                <div className="p-2.5 rounded-xl bg-agy-code/80 border border-white/[0.06] space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
-                      Tài khoản Antigravity ({agyHubStatus.accounts.length})
+                      Tài khoản & Quota Antigravity ({agyHubStatus.accounts.length})
                     </span>
+                    <button
+                      type="button"
+                      disabled={agyHubBusy !== null}
+                      onClick={() => void refreshAgyHubStatus(true)}
+                      className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${agyHubBusy === "refresh" ? "animate-spin" : ""}`}
+                      />
+                      <span>Cập nhật quota</span>
+                    </button>
                   </div>
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     {agyHubStatus.accounts.map((acc) => {
-                      const fracs = acc.quota?.available
-                        ? acc.quota.groups.flatMap((g) =>
-                            g.buckets
-                              .filter((b) => !b.disabled && typeof b.remainingFraction === "number")
-                              .map((b) => Math.round((b.remainingFraction ?? 0) * 100)),
-                          )
-                        : [];
-                      const minPct = fracs.length > 0 ? Math.min(...fracs) : null;
+                      const accQuota =
+                        acc.quota ??
+                        (acc.isDefault && agyHubQuota?.available ? agyHubQuota : null);
                       return (
                         <div
                           key={acc.id}
-                          className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-agy-surface/75 border border-white/[0.06]"
+                          className="p-2.5 rounded-lg bg-agy-surface/75 border border-white/[0.07] space-y-2"
                         >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span
-                              className={`w-2 h-2 rounded-full shrink-0 ${
-                                acc.authenticated ? "bg-emerald-400" : "bg-zinc-600"
-                              }`}
-                            />
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5 flex-wrap">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 ${
+                                  acc.authenticated ? "bg-emerald-400" : "bg-zinc-600"
+                                }`}
+                              />
+                              <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                                 <span className="text-xs font-medium text-zinc-100 truncate">
                                   {acc.email || acc.label || (acc.id === "default" ? "Default" : acc.id)}
                                 </span>
@@ -2687,44 +2701,91 @@ export function SettingsModal({
                                     {acc.tier.name}
                                   </span>
                                 )}
-                                {minPct !== null && (
-                                  <span
-                                    className={`text-[10px] font-mono ${
-                                      minPct >= 50
-                                        ? "text-emerald-300"
-                                        : minPct >= 15
-                                          ? "text-amber-300"
-                                          : "text-rose-300"
-                                    }`}
-                                  >
-                                    {minPct}%
-                                  </span>
-                                )}
                               </div>
                             </div>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {!acc.isDefault && (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {!acc.isDefault && (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={agyHubBusy !== null}
+                                  onClick={() => void handleSetDefaultAgyHubAccount(acc.id)}
+                                  className="text-[10.5px] py-1 px-2"
+                                >
+                                  Đặt mặc định
+                                </Button>
+                              )}
                               <Button
                                 variant="secondary"
                                 size="sm"
                                 disabled={agyHubBusy !== null}
-                                onClick={() => void handleSetDefaultAgyHubAccount(acc.id)}
-                                className="text-[10.5px] py-1 px-2"
+                                onClick={() => void handleLogoutAgyHub(acc.id)}
+                                title="Đăng xuất tài khoản này"
+                                className="text-[10.5px] py-1 px-2 text-rose-300 border-rose-400/20 hover:border-rose-400/40"
                               >
-                                Đặt mặc định
+                                <LogOut className="w-3 h-3" />
                               </Button>
-                            )}
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              disabled={agyHubBusy !== null}
-                              onClick={() => void handleLogoutAgyHub(acc.id)}
-                              className="text-[10.5px] py-1 px-2 text-rose-300 border-rose-400/20 hover:border-rose-400/40"
-                            >
-                              <LogOut className="w-3 h-3" />
-                            </Button>
+                            </div>
                           </div>
+
+                          {accQuota?.available && accQuota.groups.length > 0 ? (
+                            <div className="space-y-2 pt-1.5 border-t border-white/[0.06]">
+                              {accQuota.groups.map((g) => (
+                                <div key={`${acc.id}:${g.name}`} className="space-y-1">
+                                  <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                                    {g.name}
+                                  </div>
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                    {g.buckets.map((b) => {
+                                      const rem = Math.max(
+                                        0,
+                                        Math.min(100, Math.round((b.remainingFraction ?? 0) * 100)),
+                                      );
+                                      const barTone = b.disabled
+                                        ? "bg-zinc-600"
+                                        : rem >= 50
+                                          ? "bg-emerald-400"
+                                          : rem >= 15
+                                            ? "bg-amber-400"
+                                            : "bg-rose-400";
+                                      const pctTone = b.disabled
+                                        ? "text-zinc-500"
+                                        : rem >= 50
+                                          ? "text-emerald-300"
+                                          : rem >= 15
+                                            ? "text-amber-300"
+                                            : "text-rose-300";
+                                      return (
+                                        <div
+                                          key={`${acc.id}:${g.name}:${b.id}`}
+                                          className="p-2 rounded-lg bg-agy-code/70 border border-white/[0.05] space-y-1"
+                                        >
+                                          <div className="flex items-center justify-between gap-2 text-[11px]">
+                                            <span className="text-zinc-300 font-medium truncate">
+                                              {b.name || b.window || g.name}
+                                            </span>
+                                            <span className={`font-mono font-medium shrink-0 ${pctTone}`}>
+                                              {b.disabled ? "Disabled" : `${rem}%`}
+                                            </span>
+                                          </div>
+                                          <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                                            <div
+                                              className={`h-full rounded-full transition-all ${barTone}`}
+                                              style={{ width: `${b.disabled ? 0 : rem}%` }}
+                                            />
+                                          </div>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="text-[11px] text-zinc-500 pt-1 border-t border-white/[0.05]">
+                              {accQuota?.error || "Chưa có dữ liệu quota — bấm Cập nhật quota để tải."}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -2963,7 +3024,8 @@ export function SettingsModal({
                 </div>
               )}
 
-              {codexOpenAiStatus?.authenticated && (
+              {codexOpenAiStatus?.authenticated &&
+                (!codexOpenAiStatus.accounts || codexOpenAiStatus.accounts.length === 0) && (
                 <div className="p-2.5 rounded-xl bg-agy-code/80 border border-white/[0.06] space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -3039,35 +3101,45 @@ export function SettingsModal({
                 </div>
               )}
 
-              {/* Codex Official Multi-Account List */}
+              {/* Codex Official Multi-Account List with Per-Account Quota */}
               {codexOpenAiStatus?.accounts && codexOpenAiStatus.accounts.length > 0 && (
-                <div className="p-2.5 rounded-xl bg-agy-code/80 border border-white/[0.06] space-y-2">
+                <div className="p-2.5 rounded-xl bg-agy-code/80 border border-white/[0.06] space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
-                      Tài khoản ChatGPT / OpenAI ({codexOpenAiStatus.accounts.length})
+                      Tài khoản & Quota ChatGPT ({codexOpenAiStatus.accounts.length})
                     </span>
+                    <button
+                      type="button"
+                      disabled={codexOpenAiQuotaLoading}
+                      onClick={() => onRefreshCodexOpenAiQuota?.(true)}
+                      className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${codexOpenAiQuotaLoading ? "animate-spin" : ""}`}
+                      />
+                      <span>Cập nhật quota</span>
+                    </button>
                   </div>
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     {codexOpenAiStatus.accounts.map((acc) => {
-                      const wins = acc.quota?.available
-                        ? acc.quota.buckets.flatMap((b) =>
-                            b.windows.map((w) => Math.round(w.remainingPercent)),
-                          )
-                        : [];
-                      const minPct = wins.length > 0 ? Math.min(...wins) : null;
+                      const accQuota =
+                        acc.quota ??
+                        (acc.isDefault && codexOpenAiStatus.quota?.available
+                          ? codexOpenAiStatus.quota
+                          : null);
                       return (
                         <div
                           key={acc.id}
-                          className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-agy-surface/75 border border-white/[0.06]"
+                          className="p-2.5 rounded-lg bg-agy-surface/75 border border-white/[0.07] space-y-2"
                         >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span
-                              className={`w-2 h-2 rounded-full shrink-0 ${
-                                acc.authenticated ? "bg-emerald-400" : "bg-zinc-600"
-                              }`}
-                            />
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5 flex-wrap">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 ${
+                                  acc.authenticated ? "bg-emerald-400" : "bg-zinc-600"
+                                }`}
+                              />
+                              <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                                 <span className="text-xs font-medium text-zinc-100 truncate">
                                   {acc.account?.email ||
                                     acc.label ||
@@ -3087,44 +3159,91 @@ export function SettingsModal({
                                     {acc.account.planType}
                                   </span>
                                 )}
-                                {minPct !== null && (
-                                  <span
-                                    className={`text-[10px] font-mono ${
-                                      minPct >= 50
-                                        ? "text-emerald-300"
-                                        : minPct >= 15
-                                          ? "text-amber-300"
-                                          : "text-rose-300"
-                                    }`}
-                                  >
-                                    {minPct}%
-                                  </span>
-                                )}
                               </div>
                             </div>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {!acc.isDefault && (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {!acc.isDefault && (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={codexOpenAiBusy !== null}
+                                  onClick={() => void handleSetDefaultCodexAccount(acc.id)}
+                                  className="text-[10.5px] py-1 px-2"
+                                >
+                                  Đặt mặc định
+                                </Button>
+                              )}
                               <Button
                                 variant="secondary"
                                 size="sm"
                                 disabled={codexOpenAiBusy !== null}
-                                onClick={() => void handleSetDefaultCodexAccount(acc.id)}
-                                className="text-[10.5px] py-1 px-2"
+                                onClick={() => void handleLogoutCodexOpenAi(acc.id)}
+                                title="Đăng xuất tài khoản này"
+                                className="text-[10.5px] py-1 px-2 text-rose-300 border-rose-400/20 hover:border-rose-400/40"
                               >
-                                Đặt mặc định
+                                <LogOut className="w-3 h-3" />
                               </Button>
-                            )}
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              disabled={codexOpenAiBusy !== null}
-                              onClick={() => void handleLogoutCodexOpenAi(acc.id)}
-                              className="text-[10.5px] py-1 px-2 text-rose-300 border-rose-400/20 hover:border-rose-400/40"
-                            >
-                              <LogOut className="w-3 h-3" />
-                            </Button>
+                            </div>
                           </div>
+
+                          {accQuota?.available && accQuota.buckets.length > 0 ? (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1.5 border-t border-white/[0.06]">
+                              {accQuota.buckets.map((bucket) =>
+                                bucket.windows.map((w) => {
+                                  const rem = Math.max(
+                                    0,
+                                    Math.min(100, Math.round(w.remainingPercent)),
+                                  );
+                                  const barTone =
+                                    rem >= 50
+                                      ? "bg-emerald-400"
+                                      : rem >= 15
+                                        ? "bg-amber-400"
+                                        : "bg-rose-400";
+                                  const pctTone =
+                                    rem >= 50
+                                      ? "text-emerald-300"
+                                      : rem >= 15
+                                        ? "text-amber-300"
+                                        : "text-rose-300";
+                                  const resetLabel = formatCodexQuotaReset(w.resetsAt);
+                                  return (
+                                    <div
+                                      key={`${acc.id}:${bucket.limitId}:${w.id}`}
+                                      className="p-2 rounded-lg bg-agy-code/70 border border-white/[0.05] space-y-1"
+                                    >
+                                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                                        <span className="text-zinc-300 font-medium truncate">
+                                          {accQuota.buckets.length > 1
+                                            ? `${bucket.limitName} · ${w.label}`
+                                            : w.label}
+                                        </span>
+                                        <span className={`font-mono font-medium shrink-0 ${pctTone}`}>
+                                          {rem}%
+                                        </span>
+                                      </div>
+                                      <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                                        <div
+                                          className={`h-full rounded-full transition-all ${barTone}`}
+                                          style={{ width: `${rem}%` }}
+                                        />
+                                      </div>
+                                      {resetLabel && (
+                                        <div className="text-[10px] text-zinc-500">
+                                          Reset sau {resetLabel}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                }),
+                              )}
+                            </div>
+                          ) : (
+                            <div className="text-[11px] text-zinc-500 pt-1 border-t border-white/[0.05]">
+                              {accQuota?.error ||
+                                "Chưa có thông số quota — bấm Cập nhật quota để tải."}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
