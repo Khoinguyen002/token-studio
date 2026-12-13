@@ -63,7 +63,7 @@ import {
   previewKindFromName,
 } from "../../lib/media";
 import { isAndroidApp } from "../../lib/notifications";
-import type { SettingsTab } from "../SettingsModal";
+import type { SettingsDomainSubTab, SettingsTab } from "../SettingsModal";
 import type { NotifyFn } from "../ToastViewport";
 import { Button, TOOLBAR_BTN } from "../ui/Button";
 import { OverflowTooltip } from "../ui/OverflowTooltip";
@@ -124,7 +124,7 @@ export interface ChatComposerProps {
   ) => void;
   onAbort: () => void;
   onOpenAddProject: () => void;
-  onOpenSettings: (tab?: SettingsTab) => void;
+  onOpenSettings: (tab?: SettingsTab, subTab?: SettingsDomainSubTab) => void;
   onOpenExtensionsSettings?: () => void;
   slashCommands?: SlashCommandItem[];
   slashCommandsLoading?: boolean;
@@ -1853,7 +1853,7 @@ export const ChatComposer = memo(function ChatComposer({
                               size="sm"
                               onClick={() => {
                                 setOpenMenu(null);
-                                onOpenSettings("runtime");
+                                onOpenSettings("global", "runtime");
                               }}
                               className="w-full justify-center text-[11px] py-1"
                             >
@@ -2100,7 +2100,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   setOpenMenu(null);
-                                  onOpenSettings("runtime");
+                                  onOpenSettings("global", "runtime");
                                 }}
                                 title="Thêm hoặc quản lý tài khoản ChatGPT"
                                 className="inline-flex items-center gap-0.5 text-[10px] text-coastal-300 hover:text-coastal-200"
@@ -2296,7 +2296,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   setOpenMenu(null);
-                                  onOpenSettings("runtime");
+                                  onOpenSettings("global", "runtime");
                                 }}
                                 title="Thêm hoặc quản lý tài khoản Antigravity"
                                 className="inline-flex items-center gap-0.5 text-[10px] text-agy-accent hover:text-amber-200"

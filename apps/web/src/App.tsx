@@ -1482,9 +1482,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           }
         }}
         onOpenAddProject={() => setAddProjectOpen(true)}
-        onOpenSettings={(tab) => {
+        onOpenSettings={(tab, subTab) => {
           setSettingsInitialTab(tab ?? "models");
-          setSettingsInitialSubTab("general");
+          setSettingsInitialSubTab(subTab ?? "general");
           setSettingsInitialProjectId(null);
           setSettingsOpen(true);
         }}

@@ -1,8 +1,5 @@
 import type {
   AdapterStatus,
-  AgyHubLoginState,
-  AgyNodeQuota,
-  AgyNodeStatus,
   CodexOpenAiStatus,
   DiscoveredRule,
   DiscoveredSkill,
@@ -19,18 +16,11 @@ import {
   ArrowUp,
   Bell,
   BookOpen,
-  Check,
-  CheckCircle2,
-  Copy,
   Cpu,
-  ExternalLink,
   FolderGit2,
   Globe,
   GripVertical,
-  KeyRound,
   ListChecks,
-  Loader2,
-  LogOut,
   Plug,
   Plus,
   RefreshCw,
@@ -39,35 +29,33 @@ import {
   ScrollText,
   Search,
   Server,
-  ShieldCheck,
   SlidersHorizontal,
   Smartphone,
   Sparkles,
   Trash2,
   X,
-  XCircle,
 } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { api, type EgressProxyProbeResponse, type SettingsResponse } from "../lib/api";
+import { api, type SettingsResponse } from "../lib/api";
 import { lazyWithRetry } from "../lib/lazyWithRetry";
+import { AndroidAppSettingsTab } from "./AndroidAppSettingsTab";
 import { McpSettingsTab, RulesSettingsTab, SkillsSettingsTab } from "./ExtensionsSettingsTabs";
 import { ModalShell } from "./ModalShell";
-import type { NotifyFn } from "./ToastViewport";
-import { AndroidAppSettingsTab } from "./AndroidAppSettingsTab";
 import { NotificationsSettingsTab } from "./NotificationsSettingsTab";
+import { RuntimeSettingsTab } from "./RuntimeSettingsTab";
+import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
 
 const LogInspectorModal = lazyWithRetry(() =>
   import("./LogInspectorModal").then((m) => ({ default: m.LogInspectorModal })),
 );
 
-export type SettingsDomainSubTab = "general" | "skills" | "rules" | "mcp";
+export type SettingsDomainSubTab = "general" | "runtime" | "skills" | "rules" | "mcp";
 
 export type SettingsTab =
   | "global"
   | "projects"
   | "models"
-  | "runtime"
   | "observability"
   | "notifications"
   | "mobile"
@@ -105,6 +93,7 @@ function DomainSubTabs({
   skillsCount = 0,
   rulesCount = 0,
   mcpCount = 0,
+  showRuntime = false,
   showSkillsRules = true,
 }: {
   value: SettingsDomainSubTab;
@@ -112,6 +101,7 @@ function DomainSubTabs({
   skillsCount?: number;
   rulesCount?: number;
   mcpCount?: number;
+  showRuntime?: boolean;
   showSkillsRules?: boolean;
 }) {
   const items: Array<{
@@ -121,6 +111,7 @@ function DomainSubTabs({
     badge?: string;
   }> = [
     { id: "general", label: "General", icon: SlidersHorizontal },
+    ...(showRuntime ? [{ id: "runtime" as const, label: "Runtime", icon: Cpu }] : []),
     ...(showSkillsRules
       ? [
           {
@@ -149,7 +140,7 @@ function DomainSubTabs({
     <div
       role="tablist"
       aria-label="Domain sections"
-      className="inline-flex items-center gap-0.5 p-1 rounded-full bg-agy-sidebar border border-white/[0.06]"
+      className="inline-flex max-w-full items-center gap-0.5 p-1 rounded-full bg-agy-sidebar border border-white/[0.06] overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
     >
       {items.map((item) => {
         const Icon = item.icon;
@@ -162,7 +153,7 @@ function DomainSubTabs({
             size="auto"
             aria-selected={active}
             onClick={() => onChange(item.id)}
-            className={`min-h-8 sm:min-h-0 px-2.5 py-1 text-xs gap-1.5 ${
+            className={`min-h-8 sm:min-h-0 px-2.5 py-1 shrink-0 text-xs gap-1.5 ${
               active
                 ? "bg-agy-elevated text-zinc-100 shadow-xs"
                 : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.03]"
@@ -199,23 +190,6 @@ interface DropIndicator {
   position: "before" | "after";
 }
 
-function formatCodexQuotaReset(resetsAt?: number | null): string | undefined {
-  if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || resetsAt <= 0) return undefined;
-  const diffMs = resetsAt - Date.now();
-  if (diffMs <= 0) return "soon";
-  const mins = Math.round(diffMs / 60_000);
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  const remMins = mins % 60;
-  if (hrs < 24) return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
-  return new Date(resetsAt).toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
 export function SettingsModal({
   open,
   initialTab = "global",
@@ -242,446 +216,7 @@ export function SettingsModal({
   onToast,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
-  const [codexOpenAiBusy, setCodexOpenAiBusy] = useState<
-    "refresh" | "login-device" | "login-key" | "cancel" | "logout" | null
-  >(null);
-  const [codexOpenAiKeyOpen, setCodexOpenAiKeyOpen] = useState(false);
-  const [codexOpenAiKeyInput, setCodexOpenAiKeyInput] = useState("");
-  const [codexCodeCopied, setCodexCodeCopied] = useState(false);
-  const [egressProxyInput, setEgressProxyInput] = useState("");
-  const [egressProxyRequired, setEgressProxyRequired] = useState(false);
-  const [egressProxyBusy, setEgressProxyBusy] = useState<"save" | "clear" | "test" | null>(null);
-  const [egressProxyProbe, setEgressProxyProbe] = useState<EgressProxyProbeResponse | null>(null);
-  const [infisicalReloading, setInfisicalReloading] = useState(false);
-  const [agyHubStatus, setAgyHubStatus] = useState<AgyNodeStatus | null>(null);
-  const [agyHubQuota, setAgyHubQuota] = useState<AgyNodeQuota | null>(null);
-  const [agyHubLogin, setAgyHubLogin] = useState<AgyHubLoginState>({ status: "idle" });
-  const [agyHubCodeInput, setAgyHubCodeInput] = useState("");
-  const [agyHubBusy, setAgyHubBusy] = useState<
-    "refresh" | "quota" | "login-start" | "login-complete" | "cancel" | "logout" | null
-  >(null);
-  const codexOpenAiStatusRef = useRef(codexOpenAiStatus);
-  codexOpenAiStatusRef.current = codexOpenAiStatus;
-
-  const handleStartCodexDeviceLogin = useCallback(
-    async (opts?: { addNew?: boolean; accountId?: string }) => {
-      setCodexOpenAiBusy("login-device");
-      try {
-        const res = await api.startCodexOpenAiLogin({
-          mode: "chatgptDeviceCode",
-          ...(opts?.addNew ? { addNew: true } : {}),
-          ...(opts?.accountId ? { accountId: opts.accountId } : {}),
-        });
-        if (res.status) {
-          onCodexOpenAiStatusChange?.(res.status);
-        } else if (codexOpenAiStatusRef.current) {
-          onCodexOpenAiStatusChange?.({
-            ...codexOpenAiStatusRef.current,
-            login: res.login,
-          });
-        } else {
-          const fresh = await api.getCodexOpenAiStatus(false);
-          onCodexOpenAiStatusChange?.(fresh.status);
-        }
-        if (res.login.verificationUrl) {
-          window.open(res.login.verificationUrl, "_blank", "noopener,noreferrer");
-        }
-      } catch (err) {
-        onToast(
-          err instanceof Error ? err.message : "Không thể khởi tạo Device Code login.",
-          "error",
-        );
-      } finally {
-        setCodexOpenAiBusy(null);
-      }
-    },
-    [onCodexOpenAiStatusChange, onToast],
-  );
-
-  const handleStartCodexApiKeyLogin = useCallback(async () => {
-    const key = codexOpenAiKeyInput.trim();
-    if (!key) {
-      onToast("Nhập OpenAI API Key trước.", "warning");
-      return;
-    }
-    setCodexOpenAiBusy("login-key");
-    try {
-      const hasExisting = Boolean((codexOpenAiStatusRef.current?.accounts?.length ?? 0) > 0);
-      const res = await api.startCodexOpenAiLogin({
-        mode: "apiKey",
-        apiKey: key,
-        ...(hasExisting ? { addNew: true } : {}),
-      });
-      if (res.status) {
-        onCodexOpenAiStatusChange?.(res.status);
-      } else {
-        const fresh = await api.getCodexOpenAiStatus(true);
-        onCodexOpenAiStatusChange?.(fresh.status);
-      }
-      setCodexOpenAiKeyInput("");
-      setCodexOpenAiKeyOpen(false);
-      onToast("Đã cấu hình OpenAI API Key cho Codex Official.", "success");
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Không thể đăng nhập bằng API Key.", "error");
-    } finally {
-      setCodexOpenAiBusy(null);
-    }
-  }, [codexOpenAiKeyInput, onCodexOpenAiStatusChange, onToast]);
-
-  const handleCancelCodexLogin = useCallback(async () => {
-    setCodexOpenAiBusy("cancel");
-    try {
-      const res = await api.cancelCodexOpenAiLogin();
-      if (codexOpenAiStatusRef.current) {
-        onCodexOpenAiStatusChange?.({
-          ...codexOpenAiStatusRef.current,
-          login: res.login,
-        });
-      }
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Không huỷ được phiên đăng nhập.", "error");
-    } finally {
-      setCodexOpenAiBusy(null);
-    }
-  }, [onCodexOpenAiStatusChange, onToast]);
-
-  const handleSetDefaultCodexAccount = useCallback(
-    async (accountId: string) => {
-      setCodexOpenAiBusy("refresh");
-      try {
-        const res = await api.setDefaultCodexOpenAiAccount(accountId);
-        onCodexOpenAiStatusChange?.(res.status);
-        onToast("Đã đổi tài khoản mặc định cho Codex Official.", "success");
-      } catch (err) {
-        onToast(
-          err instanceof Error ? err.message : "Không thể đổi tài khoản mặc định.",
-          "error",
-        );
-      } finally {
-        setCodexOpenAiBusy(null);
-      }
-    },
-    [onCodexOpenAiStatusChange, onToast],
-  );
-
-  const handleLogoutCodexOpenAi = useCallback(
-    async (accountId?: string) => {
-      setCodexOpenAiBusy("logout");
-      try {
-        const res = await api.logoutCodexOpenAi(accountId);
-        onCodexOpenAiStatusChange?.(res.status);
-        onToast("Đã đăng xuất tài khoản Codex Official.", "success");
-      } catch (err) {
-        onToast(err instanceof Error ? err.message : "Không thể đăng xuất Codex Official.", "error");
-      } finally {
-        setCodexOpenAiBusy(null);
-      }
-    },
-    [onCodexOpenAiStatusChange, onToast],
-  );
-
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
-
-  const handleSaveEgressProxy = useCallback(async () => {
-    setEgressProxyBusy("save");
-    try {
-      const payload: { egressProxyUrl?: string | null; egressProxyRequired: boolean } = {
-        egressProxyRequired,
-      };
-      if (settings?.egressProxySource !== "env" && egressProxyInput.trim()) {
-        payload.egressProxyUrl = egressProxyInput.trim();
-      }
-      const res = await api.updateSettings(payload);
-      setSettings((prev) =>
-        prev
-          ? {
-              ...prev,
-              egressProxyConfigured:
-                res.egressProxyConfigured ?? prev.egressProxyConfigured,
-              egressProxyMaskedUrl:
-                res.egressProxyMaskedUrl !== undefined
-                  ? res.egressProxyMaskedUrl
-                  : prev.egressProxyMaskedUrl,
-              egressProxySource: res.egressProxySource ?? prev.egressProxySource,
-              egressProxyRequired:
-                res.egressProxyRequired ?? prev.egressProxyRequired,
-            }
-          : prev,
-      );
-      setEgressProxyInput("");
-      setEgressProxyProbe(null);
-      onToast("Đã lưu cấu hình Egress Proxy (VPN Gate).", "success");
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Không thể lưu Egress Proxy.", "error");
-    } finally {
-      setEgressProxyBusy(null);
-    }
-  }, [egressProxyInput, egressProxyRequired, onToast, settings?.egressProxySource]);
-
-  const handleClearEgressProxy = useCallback(async () => {
-    setEgressProxyBusy("clear");
-    try {
-      const res = await api.updateSettings({
-        egressProxyUrl: "",
-        egressProxyRequired: false,
-      });
-      setSettings((prev) =>
-        prev
-          ? {
-              ...prev,
-              egressProxyConfigured: Boolean(res.egressProxyConfigured),
-              egressProxyMaskedUrl: res.egressProxyMaskedUrl ?? null,
-              egressProxySource: res.egressProxySource ?? "none",
-              egressProxyRequired: Boolean(res.egressProxyRequired),
-            }
-          : prev,
-      );
-      setEgressProxyInput("");
-      setEgressProxyRequired(false);
-      setEgressProxyProbe(null);
-      onToast("Đã tắt Egress Proxy (VPN Gate).", "success");
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Không thể tắt Egress Proxy.", "error");
-    } finally {
-      setEgressProxyBusy(null);
-    }
-  }, [onToast]);
-
-  const handleTestEgressProxy = useCallback(async () => {
-    setEgressProxyBusy("test");
-    setEgressProxyProbe(null);
-    try {
-      const res = await api.testEgressProxy(egressProxyInput.trim() || undefined);
-      setEgressProxyProbe(res);
-      if (res.ok) {
-        onToast(
-          `VPN Gate OK${res.egressIp ? ` · IP ra: ${res.egressIp}` : ""} (${res.latencyMs}ms)`,
-          "success",
-        );
-      } else {
-        onToast(res.error || "Kiểm tra VPN Gate thất bại.", "error");
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Không thể kiểm tra VPN Gate.";
-      setEgressProxyProbe({ ok: false, maskedUrl: null, latencyMs: 0, error: msg });
-      onToast(msg, "error");
-    } finally {
-      setEgressProxyBusy(null);
-    }
-  }, [egressProxyInput, onToast]);
-
-  const refreshAgyHubStatus = useCallback(
-    async (force = false) => {
-      setAgyHubBusy("refresh");
-      try {
-        const res = await api.getAgyHubStatus(force);
-        setAgyHubStatus(res.status);
-        setAgyHubLogin(res.login);
-        if (res.status.authenticated || (res.status.accounts?.length ?? 0) > 0) {
-          void api
-            .getAgyHubQuota(force, { all: true })
-            .then((q) => {
-              setAgyHubQuota(q.quota);
-              if (q.quotas) {
-                setAgyHubStatus((prev) =>
-                  prev?.accounts
-                    ? {
-                        ...prev,
-                        accounts: prev.accounts.map((acc) => {
-                          const aq = q.quotas?.[acc.id];
-                          return aq
-                            ? {
-                                ...acc,
-                                email: aq.accountEmail ?? acc.email,
-                                tier: aq.tier ?? acc.tier,
-                                quota: aq,
-                              }
-                            : acc;
-                        }),
-                      }
-                    : prev,
-                );
-              }
-            })
-            .catch(() => {});
-        } else {
-          setAgyHubQuota(null);
-        }
-        if (force) onAgyHubChanged?.();
-      } catch (err) {
-        onToast(
-          err instanceof Error ? err.message : "Không kiểm tra được trạng thái Antigravity Hub.",
-          "error",
-        );
-      } finally {
-        setAgyHubBusy(null);
-      }
-    },
-    [onAgyHubChanged, onToast],
-  );
-
-  const handleStartAgyHubLogin = useCallback(
-    async (opts?: { addNew?: boolean; accountId?: string }) => {
-      setAgyHubBusy("login-start");
-      try {
-        const res = await api.startAgyHubLogin(opts);
-        setAgyHubLogin(res.login);
-        setAgyHubCodeInput("");
-        if (res.login.authUrl) {
-          window.open(res.login.authUrl, "_blank", "noopener,noreferrer");
-        }
-      } catch (err) {
-        onToast(
-          err instanceof Error ? err.message : "Không khởi tạo được đăng nhập Antigravity.",
-          "error",
-        );
-      } finally {
-        setAgyHubBusy(null);
-      }
-    },
-    [onToast],
-  );
-
-  const handleCompleteAgyHubLogin = useCallback(async () => {
-    const code = agyHubCodeInput.trim();
-    if (!code) {
-      onToast("Dán mã xác nhận (hoặc callback URL) từ Google trước.", "warning");
-      return;
-    }
-    setAgyHubBusy("login-complete");
-    try {
-      const res = await api.completeAgyHubLogin(code);
-      setAgyHubLogin(res.login);
-      setAgyHubStatus(res.status);
-      setAgyHubCodeInput("");
-      onAgyHubChanged?.();
-      onToast("Đã đăng nhập Antigravity (Hub) thành công.", "success");
-      void api
-        .getAgyHubQuota(true, { all: true })
-        .then((q) => {
-          setAgyHubQuota(q.quota);
-          if (q.quotas) {
-            setAgyHubStatus((prev) =>
-              prev?.accounts
-                ? {
-                    ...prev,
-                    accounts: prev.accounts.map((acc) => {
-                      const aq = q.quotas?.[acc.id];
-                      return aq
-                        ? {
-                            ...acc,
-                            email: aq.accountEmail ?? acc.email,
-                            tier: aq.tier ?? acc.tier,
-                            quota: aq,
-                          }
-                        : acc;
-                    }),
-                  }
-                : prev,
-            );
-          }
-        })
-        .catch(() => {});
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Đăng nhập Antigravity thất bại.", "error");
-    } finally {
-      setAgyHubBusy(null);
-    }
-  }, [agyHubCodeInput, onAgyHubChanged, onToast]);
-
-  const handleCancelAgyHubLogin = useCallback(async () => {
-    setAgyHubBusy("cancel");
-    try {
-      const res = await api.cancelAgyHubLogin();
-      setAgyHubLogin(res.login);
-      setAgyHubCodeInput("");
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Không huỷ được đăng nhập Antigravity.", "error");
-    } finally {
-      setAgyHubBusy(null);
-    }
-  }, [onToast]);
-
-  const handleSetDefaultAgyHubAccount = useCallback(
-    async (accountId: string) => {
-      setAgyHubBusy("refresh");
-      try {
-        const res = await api.setDefaultAgyHubAccount(accountId);
-        setAgyHubStatus(res.status);
-        setAgyHubLogin(res.login);
-        onAgyHubChanged?.();
-        onToast("Đã đổi tài khoản mặc định cho Antigravity.", "success");
-      } catch (err) {
-        onToast(
-          err instanceof Error ? err.message : "Không thể đổi tài khoản mặc định.",
-          "error",
-        );
-      } finally {
-        setAgyHubBusy(null);
-      }
-    },
-    [onAgyHubChanged, onToast],
-  );
-
-  const handleLogoutAgyHub = useCallback(
-    async (accountId?: string) => {
-      setAgyHubBusy("logout");
-      try {
-        const res = await api.logoutAgyHub(accountId);
-        setAgyHubStatus(res.status);
-        setAgyHubLogin(res.login);
-        setAgyHubQuota(null);
-        onAgyHubChanged?.();
-        onToast("Đã đăng xuất tài khoản Antigravity trên Hub.", "success");
-      } catch (err) {
-        onToast(err instanceof Error ? err.message : "Không đăng xuất được Antigravity.", "error");
-      } finally {
-        setAgyHubBusy(null);
-      }
-    },
-    [onAgyHubChanged, onToast],
-  );
-
-  useEffect(() => {
-    if (!open || activeTab !== "runtime") return;
-    if (agyHubStatus !== null) return;
-    void refreshAgyHubStatus(false);
-  }, [open, activeTab, agyHubStatus, refreshAgyHubStatus]);
-
-  const handleReloadInfisical = useCallback(async () => {
-    setInfisicalReloading(true);
-    try {
-      const res = await api.reloadInfisicalSecrets();
-      setSettings((prev) =>
-        prev
-          ? {
-              ...prev,
-              ...(res.infisical ? { infisical: res.infisical } : {}),
-              apiKeyConfigured: res.apiKeyConfigured ?? prev.apiKeyConfigured,
-              apiKeySource: res.apiKeySource ?? prev.apiKeySource,
-              egressProxyConfigured: res.egressProxyConfigured ?? prev.egressProxyConfigured,
-              egressProxyMaskedUrl:
-                res.egressProxyMaskedUrl !== undefined
-                  ? res.egressProxyMaskedUrl
-                  : prev.egressProxyMaskedUrl,
-              egressProxySource: res.egressProxySource ?? prev.egressProxySource,
-              egressProxyRequired: res.egressProxyRequired ?? prev.egressProxyRequired,
-            }
-          : prev,
-      );
-      if (res.egressProxyRequired !== undefined) {
-        setEgressProxyRequired(res.egressProxyRequired);
-      }
-      onToast(
-        `Đã đồng bộ ${res.infisical?.loadedCount ?? 0} secret từ Infisical Cloud.`,
-        "success",
-      );
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Đồng bộ Infisical thất bại.", "error");
-    } finally {
-      setInfisicalReloading(false);
-    }
-  }, [onToast]);
   const [globalSubTab, setGlobalSubTab] = useState<SettingsDomainSubTab>("general");
   const [nodeSubTab, setNodeSubTab] = useState<SettingsDomainSubTab>("general");
   const [projectSubTab, setProjectSubTab] = useState<SettingsDomainSubTab>("general");
@@ -786,9 +321,6 @@ export function SettingsModal({
   const [defaultModel, setDefaultModel] = useState("glm-5.3");
   const [systemPrompt, setSystemPrompt] = useState("");
   const [maxConcurrent, setMaxConcurrent] = useState(2);
-  const [openCodeUrl, setOpenCodeUrl] = useState("http://127.0.0.1:4096");
-  const [acpCommand, setAcpCommand] = useState("qwen");
-  const [acpArgs, setAcpArgs] = useState("--acp");
 
   // Transfer table state for Visible Models (ordered)
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -929,7 +461,9 @@ export function SettingsModal({
     setActiveTab(initialTab);
     setGlobalSubTab(initialTab === "global" ? initialSubTab : "general");
     setNodeSubTab(initialTab === "nodes" && initialSubTab === "mcp" ? "mcp" : "general");
-    setProjectSubTab(initialTab === "projects" ? initialSubTab : "general");
+    setProjectSubTab(
+      initialTab === "projects" && initialSubTab !== "runtime" ? initialSubTab : "general",
+    );
     setLeftSearch("");
     void loadGlobalExtensionsRef.current(false);
 
@@ -955,15 +489,9 @@ export function SettingsModal({
         setDefaultModel(s.defaultModel || "glm-5.3");
         setSystemPrompt(s.systemPrompt ?? "");
         setMaxConcurrent(s.maxConcurrentAgents);
-        setOpenCodeUrl(s.openCodeServerUrl);
-        setAcpCommand(s.acpCommand);
-        setAcpArgs(s.acpArgs);
         setNodeOverrides(s.nodeOverrides ?? {});
         setInlineCodeColor(s.inlineCodeColor ?? "amber");
         setInlineCodeCustomColor(s.inlineCodeCustomColor ?? "#cabca5");
-        setEgressProxyRequired(Boolean(s.egressProxyRequired));
-        setEgressProxyInput("");
-        setEgressProxyProbe(null);
         const latestModels = modelsRef.current;
         if (s.enabledModels && s.enabledModels.length > 0) {
           const knownIds = new Set(latestModels.map((m) => m.id));
@@ -1165,9 +693,6 @@ export function SettingsModal({
         defaultModel,
         systemPrompt,
         maxConcurrentAgents: maxConcurrent,
-        openCodeServerUrl: openCodeUrl.trim(),
-        acpCommand: acpCommand.trim(),
-        acpArgs: acpArgs.trim(),
         enabledModels: isDefaultAllOrder ? null : selectedModels.map((m) => m.id),
         inlineCodeColor,
         inlineCodeCustomColor,
@@ -1223,13 +748,6 @@ export function SettingsModal({
     }
   };
 
-  const keySourceLabel =
-    settings?.apiKeySource === "env"
-      ? "Configured via server env"
-      : settings?.apiKeySource === "config"
-        ? "Configured via server config.json"
-        : "Not configured on server";
-
   const globalModelLabel =
     models.find((m) => m.id === defaultModel)?.label ?? defaultModel;
 
@@ -1248,7 +766,6 @@ export function SettingsModal({
       icon: Sparkles,
       badge: `${selectedModels.length}/${models.length}`,
     },
-    { id: "runtime", label: "Runtime", icon: Cpu },
     { id: "notifications", label: "Notifications", icon: Bell },
     { id: "mobile", label: "Android App", icon: Smartphone },
     { id: "observability", label: "Observability", icon: ScrollText },
@@ -1384,6 +901,7 @@ export function SettingsModal({
               <DomainSubTabs
                 value={globalSubTab}
                 onChange={setGlobalSubTab}
+                showRuntime
                 skillsCount={globalSkills.length}
                 rulesCount={globalRules.length}
                 mcpCount={mcpServers.length}
@@ -1551,6 +1069,23 @@ export function SettingsModal({
                   </p>
                 </div>
               </div>
+            )}
+
+            {globalSubTab === "runtime" && (
+              <RuntimeSettingsTab
+                settings={settings}
+                onSettingsChange={setSettings}
+                adapters={adapters}
+                codexOpenAiStatus={codexOpenAiStatus}
+                codexOpenAiStatusLoading={codexOpenAiStatusLoading}
+                onRefreshCodexOpenAiStatus={onRefreshCodexOpenAiStatus}
+                codexOpenAiQuotaLoading={codexOpenAiQuotaLoading}
+                onRefreshCodexOpenAiQuota={onRefreshCodexOpenAiQuota}
+                onCodexOpenAiStatusChange={onCodexOpenAiStatusChange}
+                onAgyHubChanged={onAgyHubChanged}
+                onSaved={onSaved}
+                onToast={onToast}
+              />
             )}
 
             {globalSubTab === "skills" && (
@@ -2382,1310 +1917,6 @@ export function SettingsModal({
 
         {activeTab === "notifications" && <NotificationsSettingsTab onToast={onToast} />}
         {activeTab === "mobile" && <AndroidAppSettingsTab onToast={onToast} />}
-
-        {/* TAB 4: RUNTIME & ADAPTERS */}
-        {activeTab === "runtime" && (
-          <div className="space-y-5">
-            <div className="p-3.5 rounded-xl bg-agy-surface/75 border border-white/[0.07] space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="flex items-center gap-2 text-zinc-300 font-medium">
-                  <Server className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Backend API Key (Server-managed)</span>
-                </span>
-                <span
-                  className={`inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full border ${
-                    settings?.apiKeyConfigured
-                      ? "bg-emerald-500/12 border-emerald-400/25 text-emerald-300"
-                      : "bg-rose-500/12 border-rose-400/25 text-rose-300"
-                  }`}
-                >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      settings?.apiKeyConfigured ? "bg-emerald-400" : "bg-rose-400"
-                    }`}
-                  />
-                  {keySourceLabel}
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
-                <span className="flex items-center gap-1.5">
-                  <ShieldCheck className="w-3.5 h-3.5 text-zinc-400" />
-                  <span>
-                    Auth:{" "}
-                    <strong className="text-zinc-300 font-medium">
-                      {settings?.authMode === "cf-access"
-                        ? "Cloudflare Access"
-                        : "Local Studio Token"}
-                    </strong>
-                  </span>
-                </span>
-                <span className="font-mono text-[10.5px]">env: TOKEN_PLAN_API_KEY</span>
-              </div>
-            </div>
-
-            {/* Antigravity ACP (Hub Centralized) */}
-            <div className="p-3.5 rounded-xl bg-agy-surface/75 border border-white/[0.08] space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Sparkles className="w-4 h-4 text-agy-accent shrink-0" />
-                  <span className="text-xs font-semibold text-zinc-100">
-                    Antigravity ACP (Hub Centralized)
-                  </span>
-                  {agyHubStatus?.authenticated && agyHubStatus.tier?.name && (
-                    <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[10px] font-medium text-amber-200">
-                      {agyHubStatus.tier.name}
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  {agyHubStatus ? (
-                    <span
-                      className={`inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full border ${
-                        !agyHubStatus.installed
-                          ? "bg-rose-500/12 border-rose-400/25 text-rose-300"
-                          : agyHubLogin.status === "pending"
-                            ? "bg-amber-500/12 border-amber-400/25 text-amber-300"
-                            : agyHubStatus.authenticated
-                              ? "bg-emerald-500/12 border-emerald-400/25 text-emerald-300"
-                              : "bg-white/[0.04] border-white/[0.08] text-zinc-400"
-                      }`}
-                    >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full ${
-                          !agyHubStatus.installed
-                            ? "bg-rose-400"
-                            : agyHubLogin.status === "pending"
-                              ? "bg-amber-400 animate-pulse"
-                              : agyHubStatus.authenticated
-                                ? "bg-emerald-400"
-                                : "bg-zinc-500"
-                        }`}
-                      />
-                      {!agyHubStatus.installed
-                        ? "CLI chưa cài"
-                        : agyHubLogin.status === "pending"
-                          ? "Chờ dán mã"
-                          : agyHubStatus.authenticated
-                            ? "Đã kết nối"
-                            : "Chưa đăng nhập"}
-                    </span>
-                  ) : null}
-
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={agyHubBusy !== null}
-                    onClick={() => void refreshAgyHubStatus(true)}
-                    className="gap-1.5 text-[11px]"
-                  >
-                    <RefreshCw
-                      className={`w-3 h-3 ${agyHubBusy === "refresh" ? "animate-spin" : ""}`}
-                    />
-                    <span>Làm mới</span>
-                  </Button>
-                </div>
-              </div>
-
-              {agyHubStatus && (
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-400">
-                  {agyHubStatus.authenticated && agyHubStatus.accountEmail && (
-                    <span>
-                      Tài khoản:{" "}
-                      <strong className="text-zinc-200 font-medium">
-                        {agyHubStatus.accountEmail}
-                      </strong>
-                    </span>
-                  )}
-                  {agyHubStatus.version && (
-                    <span>
-                      CLI: <span className="font-mono text-zinc-300">{agyHubStatus.version}</span>
-                    </span>
-                  )}
-                  {agyHubStatus.models.length > 0 && (
-                    <span>
-                      Models:{" "}
-                      <span className="font-mono text-zinc-300">{agyHubStatus.models.length}</span>
-                    </span>
-                  )}
-                  {agyHubStatus.agyHome && (
-                    <span className="truncate max-w-full" title={agyHubStatus.agyHome}>
-                      AGY_HOME:{" "}
-                      <span className="font-mono text-[10.5px] text-zinc-300">
-                        {agyHubStatus.agyHome}
-                      </span>
-                    </span>
-                  )}
-                </div>
-              )}
-
-              {agyHubStatus && !agyHubStatus.installed && (
-                <div className="p-2.5 rounded-lg bg-agy-code border border-amber-400/20 text-[11px] text-amber-200/90">
-                  {agyHubStatus.authHint || "Chưa tìm thấy binary `agy` trên Hub server."}
-                </div>
-              )}
-
-              {agyHubStatus?.error && agyHubStatus.installed && !agyHubStatus.authenticated && (
-                <div className="p-2.5 rounded-lg bg-agy-code border border-white/[0.08] text-[11px] text-zinc-400 break-words">
-                  {agyHubStatus.authHint || agyHubStatus.error}
-                </div>
-              )}
-
-              {agyHubLogin.status === "pending" && (
-                <div className="p-3 rounded-xl bg-agy-code border border-amber-400/25 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-xs font-medium text-amber-200">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
-                      <span>Đăng nhập Google trên trình duyệt rồi dán mã xác nhận vào đây</span>
-                    </div>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={agyHubBusy === "cancel"}
-                      onClick={() => void handleCancelAgyHubLogin()}
-                      className="text-[11px]"
-                    >
-                      Huỷ
-                    </Button>
-                  </div>
-
-                  {agyHubLogin.authUrl && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <a
-                        href={agyHubLogin.authUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-medium bg-coastal-900 border border-coastal-400/30 text-coastal-200 hover:text-coastal-100"
-                      >
-                        <span>Mở trang đăng nhập Google</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    </div>
-                  )}
-
-                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                    <input
-                      type="text"
-                      value={agyHubCodeInput}
-                      onChange={(e) => setAgyHubCodeInput(e.target.value)}
-                      placeholder="Dán authorization code hoặc full callback URL..."
-                      autoComplete="off"
-                      className="flex-1 bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                    />
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={agyHubBusy === "login-complete" || !agyHubCodeInput.trim()}
-                      onClick={() => void handleCompleteAgyHubLogin()}
-                      className="gap-1.5 justify-center"
-                    >
-                      {agyHubBusy === "login-complete" && (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      )}
-                      <span>Xác nhận mã</span>
-                    </Button>
-                  </div>
-                </div>
-              )}
-
-              {agyHubLogin.status === "failed" && agyHubLogin.error && (
-                <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-400/25 text-[11px] text-rose-300 break-words">
-                  {agyHubLogin.error}
-                </div>
-              )}
-
-              {agyHubStatus?.authenticated &&
-                (!agyHubStatus.accounts || agyHubStatus.accounts.length === 0) &&
-                agyHubQuota?.available &&
-                agyHubQuota.groups.length > 0 && (
-                <div className="p-2.5 rounded-xl bg-agy-code/80 border border-white/[0.06] space-y-2">
-                  <div className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
-                    Antigravity Quota (Hub)
-                  </div>
-                  <div className="space-y-2">
-                    {agyHubQuota.groups.map((g) => (
-                      <div key={g.name} className="space-y-1">
-                        <div className="text-[10.5px] font-medium text-zinc-300">{g.name}</div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          {g.buckets.map((b) => {
-                            const rem = Math.max(
-                              0,
-                              Math.min(100, Math.round((b.remainingFraction ?? 0) * 100)),
-                            );
-                            const barTone =
-                              rem >= 50
-                                ? "bg-emerald-400"
-                                : rem >= 15
-                                  ? "bg-amber-400"
-                                  : "bg-rose-400";
-                            const pctTone =
-                              rem >= 50
-                                ? "text-emerald-300"
-                                : rem >= 15
-                                  ? "text-amber-300"
-                                  : "text-rose-300";
-                            return (
-                              <div
-                                key={`${g.name}:${b.id}`}
-                                className="p-2 rounded-lg bg-agy-surface/70 border border-white/[0.06] space-y-1"
-                              >
-                                <div className="flex items-center justify-between gap-2 text-[11px]">
-                                  <span className="text-zinc-300 font-medium truncate">
-                                    {b.name || g.name}
-                                  </span>
-                                  <span className={`font-mono font-medium ${pctTone}`}>{rem}%</span>
-                                </div>
-                                <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
-                                  <div
-                                    className={`h-full rounded-full transition-all ${barTone}`}
-                                    style={{ width: `${rem}%` }}
-                                  />
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* AGY Multi-Account List with Per-Account Quota */}
-              {agyHubStatus?.accounts && agyHubStatus.accounts.length > 0 && (
-                <div className="p-2.5 rounded-xl bg-agy-code/80 border border-white/[0.06] space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
-                      Tài khoản & Quota Antigravity ({agyHubStatus.accounts.length})
-                    </span>
-                    <button
-                      type="button"
-                      disabled={agyHubBusy !== null}
-                      onClick={() => void refreshAgyHubStatus(true)}
-                      className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`w-3 h-3 ${agyHubBusy === "refresh" ? "animate-spin" : ""}`}
-                      />
-                      <span>Cập nhật quota</span>
-                    </button>
-                  </div>
-                  <div className="space-y-2">
-                    {agyHubStatus.accounts.map((acc) => {
-                      const accQuota =
-                        acc.quota ??
-                        (acc.isDefault && agyHubQuota?.available ? agyHubQuota : null);
-                      return (
-                        <div
-                          key={acc.id}
-                          className="p-2.5 rounded-lg bg-agy-surface/75 border border-white/[0.07] space-y-2"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span
-                                className={`w-2 h-2 rounded-full shrink-0 ${
-                                  acc.authenticated ? "bg-emerald-400" : "bg-zinc-600"
-                                }`}
-                              />
-                              <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                                <span className="text-xs font-medium text-zinc-100 truncate">
-                                  {acc.email || acc.label || (acc.id === "default" ? "Default" : acc.id)}
-                                </span>
-                                {acc.isDefault && (
-                                  <span className="px-1.5 py-px rounded bg-coastal-900 border border-coastal-400/25 text-[9.5px] font-medium text-coastal-200">
-                                    Mặc định
-                                  </span>
-                                )}
-                                {acc.tier?.name && (
-                                  <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9.5px] font-medium text-amber-200">
-                                    {acc.tier.name}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              {!acc.isDefault && (
-                                <Button
-                                  variant="secondary"
-                                  size="sm"
-                                  disabled={agyHubBusy !== null}
-                                  onClick={() => void handleSetDefaultAgyHubAccount(acc.id)}
-                                  className="text-[10.5px] py-1 px-2"
-                                >
-                                  Đặt mặc định
-                                </Button>
-                              )}
-                              <Button
-                                variant="secondary"
-                                size="sm"
-                                disabled={agyHubBusy !== null}
-                                onClick={() => void handleLogoutAgyHub(acc.id)}
-                                title="Đăng xuất tài khoản này"
-                                className="text-[10.5px] py-1 px-2 text-rose-300 border-rose-400/20 hover:border-rose-400/40"
-                              >
-                                <LogOut className="w-3 h-3" />
-                              </Button>
-                            </div>
-                          </div>
-
-                          {accQuota?.available && accQuota.groups.length > 0 ? (
-                            <div className="space-y-2 pt-1.5 border-t border-white/[0.06]">
-                              {accQuota.groups.map((g) => (
-                                <div key={`${acc.id}:${g.name}`} className="space-y-1">
-                                  <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                                    {g.name}
-                                  </div>
-                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                                    {g.buckets.map((b) => {
-                                      const rem = Math.max(
-                                        0,
-                                        Math.min(100, Math.round((b.remainingFraction ?? 0) * 100)),
-                                      );
-                                      const barTone = b.disabled
-                                        ? "bg-zinc-600"
-                                        : rem >= 50
-                                          ? "bg-emerald-400"
-                                          : rem >= 15
-                                            ? "bg-amber-400"
-                                            : "bg-rose-400";
-                                      const pctTone = b.disabled
-                                        ? "text-zinc-500"
-                                        : rem >= 50
-                                          ? "text-emerald-300"
-                                          : rem >= 15
-                                            ? "text-amber-300"
-                                            : "text-rose-300";
-                                      return (
-                                        <div
-                                          key={`${acc.id}:${g.name}:${b.id}`}
-                                          className="p-2 rounded-lg bg-agy-code/70 border border-white/[0.05] space-y-1"
-                                        >
-                                          <div className="flex items-center justify-between gap-2 text-[11px]">
-                                            <span className="text-zinc-300 font-medium truncate">
-                                              {b.name || b.window || g.name}
-                                            </span>
-                                            <span className={`font-mono font-medium shrink-0 ${pctTone}`}>
-                                              {b.disabled ? "Disabled" : `${rem}%`}
-                                            </span>
-                                          </div>
-                                          <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
-                                            <div
-                                              className={`h-full rounded-full transition-all ${barTone}`}
-                                              style={{ width: `${b.disabled ? 0 : rem}%` }}
-                                            />
-                                          </div>
-                                        </div>
-                                      );
-                                    })}
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          ) : (
-                            <div className="text-[11px] text-zinc-500 pt-1 border-t border-white/[0.05]">
-                              {accQuota?.error || "Chưa có dữ liệu quota — bấm Cập nhật quota để tải."}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={!agyHubStatus?.installed || agyHubBusy !== null}
-                  onClick={() =>
-                    void handleStartAgyHubLogin(
-                      (agyHubStatus?.accounts?.length ?? 0) > 0 ? { addNew: true } : undefined,
-                    )
-                  }
-                  className="gap-1.5 font-medium"
-                >
-                  {agyHubBusy === "login-start" ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Plus className="w-3.5 h-3.5" />
-                  )}
-                  <span>
-                    {(agyHubStatus?.accounts?.length ?? 0) > 0
-                      ? "Thêm tài khoản Google"
-                      : "Đăng nhập Google (No-browser OAuth)"}
-                  </span>
-                </Button>
-
-                {agyHubStatus?.authenticated && (!agyHubStatus.accounts || agyHubStatus.accounts.length === 0) && (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={agyHubBusy !== null}
-                    onClick={() => void handleLogoutAgyHub()}
-                    className="gap-1.5 ml-auto text-rose-300 border-rose-400/20 hover:border-rose-400/40"
-                  >
-                    {agyHubBusy === "logout" ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <LogOut className="w-3.5 h-3.5" />
-                    )}
-                    <span>Đăng xuất</span>
-                  </Button>
-                )}
-              </div>
-            </div>
-
-            {/* Codex Official (ChatGPT Plus / App Server) */}
-            <div className="p-3.5 rounded-xl bg-agy-surface/75 border border-white/[0.08] space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Cpu className="w-4 h-4 text-coastal-300 shrink-0" />
-                  <span className="text-xs font-semibold text-zinc-100">
-                    Codex Official (ChatGPT Plus / App Server)
-                  </span>
-                  {codexOpenAiStatus?.authenticated && codexOpenAiStatus.account?.planType && (
-                    <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[10px] font-medium text-amber-200">
-                      {codexOpenAiStatus.account.planType}
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  {codexOpenAiStatus ? (
-                    <span
-                      className={`inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full border ${
-                        !codexOpenAiStatus.installed
-                          ? "bg-rose-500/12 border-rose-400/25 text-rose-300"
-                          : codexOpenAiStatus.login.status === "pending"
-                            ? "bg-amber-500/12 border-amber-400/25 text-amber-300"
-                            : codexOpenAiStatus.authenticated
-                              ? "bg-emerald-500/12 border-emerald-400/25 text-emerald-300"
-                              : "bg-white/[0.04] border-white/[0.08] text-zinc-400"
-                      }`}
-                    >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full ${
-                          !codexOpenAiStatus.installed
-                            ? "bg-rose-400"
-                            : codexOpenAiStatus.login.status === "pending"
-                              ? "bg-amber-400 animate-pulse"
-                              : codexOpenAiStatus.authenticated
-                                ? "bg-emerald-400"
-                                : "bg-zinc-500"
-                        }`}
-                      />
-                      {!codexOpenAiStatus.installed
-                        ? "CLI chưa cài"
-                        : codexOpenAiStatus.login.status === "pending"
-                          ? "Chờ xác nhận"
-                          : codexOpenAiStatus.authenticated
-                            ? "Đã kết nối"
-                            : "Chưa đăng nhập"}
-                    </span>
-                  ) : null}
-
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={codexOpenAiStatusLoading}
-                    onClick={() => onRefreshCodexOpenAiStatus?.(true)}
-                    className="gap-1.5 text-[11px]"
-                  >
-                    <RefreshCw
-                      className={`w-3 h-3 ${codexOpenAiStatusLoading ? "animate-spin" : ""}`}
-                    />
-                    <span>Làm mới</span>
-                  </Button>
-                </div>
-              </div>
-
-              {codexOpenAiStatus && (
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-400">
-                  {codexOpenAiStatus.authenticated && codexOpenAiStatus.account?.email && (
-                    <span>
-                      Tài khoản:{" "}
-                      <strong className="text-zinc-200 font-medium">
-                        {codexOpenAiStatus.account.email}
-                      </strong>
-                    </span>
-                  )}
-                  {codexOpenAiStatus.version && (
-                    <span>
-                      CLI: <span className="font-mono text-zinc-300">{codexOpenAiStatus.version}</span>
-                    </span>
-                  )}
-                  {codexOpenAiStatus.models.length > 0 && (
-                    <span>
-                      Models:{" "}
-                      <span className="font-mono text-zinc-300">
-                        {codexOpenAiStatus.models.length}
-                      </span>
-                    </span>
-                  )}
-                  <span className="truncate max-w-full" title={codexOpenAiStatus.codexHome}>
-                    CODEX_HOME:{" "}
-                    <span className="font-mono text-[10.5px] text-zinc-300">
-                      {codexOpenAiStatus.codexHome}
-                    </span>
-                  </span>
-                </div>
-              )}
-
-              {codexOpenAiStatus && !codexOpenAiStatus.installed && (
-                <div className="p-2.5 rounded-lg bg-agy-code border border-amber-400/20 text-[11px] text-amber-200/90 space-y-1">
-                  <div>Chưa tìm thấy binary `codex` trên Hub server. Cài đặt bằng:</div>
-                  <div className="font-mono text-[10.5px] text-amber-100 select-all">
-                    npm install -g @openai/codex
-                  </div>
-                </div>
-              )}
-
-              {codexOpenAiStatus?.error && (
-                <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-400/25 text-[11px] text-rose-300 break-words">
-                  {codexOpenAiStatus.error}
-                </div>
-              )}
-
-              {codexOpenAiStatus?.login.status === "pending" && (
-                <div className="p-3 rounded-xl bg-agy-code border border-amber-400/25 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-xs font-medium text-amber-200">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
-                      <span>Đang chờ xác nhận Device Code trên trình duyệt</span>
-                    </div>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={codexOpenAiBusy === "cancel"}
-                      onClick={() => void handleCancelCodexLogin()}
-                      className="text-[11px]"
-                    >
-                      Huỷ đăng nhập
-                    </Button>
-                  </div>
-
-                  {codexOpenAiStatus.login.userCode && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <div className="px-3 py-1.5 rounded-lg bg-agy-surface border border-white/[0.1] font-mono text-base font-semibold tracking-[0.18em] text-amber-200 select-all">
-                        {codexOpenAiStatus.login.userCode}
-                      </div>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => {
-                          const code = codexOpenAiStatus.login.userCode ?? "";
-                          void navigator.clipboard.writeText(code).then(
-                            () => {
-                              setCodexCodeCopied(true);
-                              window.setTimeout(() => setCodexCodeCopied(false), 1800);
-                            },
-                            () => onToast("Không copy được mã — hãy bôi đen copy tay.", "error"),
-                          );
-                        }}
-                        className="gap-1.5 text-[11px]"
-                      >
-                        {codexCodeCopied ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-400" />
-                        ) : (
-                          <Copy className="w-3.5 h-3.5" />
-                        )}
-                        <span>{codexCodeCopied ? "Đã copy" : "Copy mã"}</span>
-                      </Button>
-                      {codexOpenAiStatus.login.verificationUrl && (
-                        <a
-                          href={codexOpenAiStatus.login.verificationUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-medium bg-coastal-900 border border-coastal-400/30 text-coastal-200 hover:text-coastal-100"
-                        >
-                          <span>Mở trang xác nhận OpenAI</span>
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
-                      )}
-                    </div>
-                  )}
-
-                  <p className="text-[11px] text-zinc-400 leading-relaxed">
-                    Nếu OpenAI báo chưa bật Device code, hãy mở{" "}
-                    <strong className="text-zinc-200 font-medium">
-                      ChatGPT Settings → Security
-                    </strong>{" "}
-                    và bật tuỳ chọn{" "}
-                    <strong className="text-zinc-200 font-medium">Device code login</strong>. Hệ
-                    thống tự kiểm tra mỗi 2.5 giây sau khi bạn xác nhận xong.
-                  </p>
-                </div>
-              )}
-
-              {codexOpenAiStatus?.login.status === "failed" && codexOpenAiStatus.login.error && (
-                <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-400/25 text-[11px] text-rose-300">
-                  {codexOpenAiStatus.login.error}
-                </div>
-              )}
-
-              {codexOpenAiStatus?.authenticated &&
-                (!codexOpenAiStatus.accounts || codexOpenAiStatus.accounts.length === 0) && (
-                <div className="p-2.5 rounded-xl bg-agy-code/80 border border-white/[0.06] space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
-                      ChatGPT Quota
-                    </span>
-                    <button
-                      type="button"
-                      disabled={codexOpenAiQuotaLoading}
-                      onClick={() => onRefreshCodexOpenAiQuota?.(true)}
-                      className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`w-3 h-3 ${codexOpenAiQuotaLoading ? "animate-spin" : ""}`}
-                      />
-                      <span>Cập nhật quota</span>
-                    </button>
-                  </div>
-
-                  {codexOpenAiStatus.quota?.available &&
-                  codexOpenAiStatus.quota.buckets.length > 0 ? (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      {codexOpenAiStatus.quota.buckets.map((bucket) =>
-                        bucket.windows.map((w) => {
-                          const rem = Math.max(0, Math.min(100, Math.round(w.remainingPercent)));
-                          const barTone =
-                            rem >= 50
-                              ? "bg-emerald-400"
-                              : rem >= 15
-                                ? "bg-amber-400"
-                                : "bg-rose-400";
-                          const pctTone =
-                            rem >= 50
-                              ? "text-emerald-300"
-                              : rem >= 15
-                                ? "text-amber-300"
-                                : "text-rose-300";
-                          const resetLabel = formatCodexQuotaReset(w.resetsAt);
-                          return (
-                            <div
-                              key={`${bucket.limitId}:${w.id}`}
-                              className="p-2 rounded-lg bg-agy-surface/70 border border-white/[0.06] space-y-1.5"
-                            >
-                              <div className="flex items-center justify-between gap-2 text-[11px]">
-                                <span className="text-zinc-300 font-medium truncate">
-                                  {codexOpenAiStatus.quota!.buckets.length > 1
-                                    ? `${bucket.limitName} · ${w.label}`
-                                    : w.label}
-                                </span>
-                                <span className={`font-mono font-medium ${pctTone}`}>{rem}%</span>
-                              </div>
-                              <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
-                                <div
-                                  className={`h-full rounded-full transition-all ${barTone}`}
-                                  style={{ width: `${rem}%` }}
-                                />
-                              </div>
-                              {resetLabel && (
-                                <div className="text-[10px] text-zinc-500">
-                                  Reset sau {resetLabel}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        }),
-                      )}
-                    </div>
-                  ) : (
-                    <div className="text-[11px] text-zinc-500">
-                      {codexOpenAiStatus.quota?.error ||
-                        "Chưa có thông số quota (sẽ cập nhật khi chạy turn hoặc bấm Cập nhật quota)."}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Codex Official Multi-Account List with Per-Account Quota */}
-              {codexOpenAiStatus?.accounts && codexOpenAiStatus.accounts.length > 0 && (
-                <div className="p-2.5 rounded-xl bg-agy-code/80 border border-white/[0.06] space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
-                      Tài khoản & Quota ChatGPT ({codexOpenAiStatus.accounts.length})
-                    </span>
-                    <button
-                      type="button"
-                      disabled={codexOpenAiQuotaLoading}
-                      onClick={() => onRefreshCodexOpenAiQuota?.(true)}
-                      className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`w-3 h-3 ${codexOpenAiQuotaLoading ? "animate-spin" : ""}`}
-                      />
-                      <span>Cập nhật quota</span>
-                    </button>
-                  </div>
-                  <div className="space-y-2">
-                    {codexOpenAiStatus.accounts.map((acc) => {
-                      const accQuota =
-                        acc.quota ??
-                        (acc.isDefault && codexOpenAiStatus.quota?.available
-                          ? codexOpenAiStatus.quota
-                          : null);
-                      return (
-                        <div
-                          key={acc.id}
-                          className="p-2.5 rounded-lg bg-agy-surface/75 border border-white/[0.07] space-y-2"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span
-                                className={`w-2 h-2 rounded-full shrink-0 ${
-                                  acc.authenticated ? "bg-emerald-400" : "bg-zinc-600"
-                                }`}
-                              />
-                              <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                                <span className="text-xs font-medium text-zinc-100 truncate">
-                                  {acc.account?.email ||
-                                    acc.label ||
-                                    (acc.account?.type === "apiKey"
-                                      ? `API Key (${acc.id})`
-                                      : acc.id === "default"
-                                        ? "Default"
-                                        : acc.id)}
-                                </span>
-                                {acc.isDefault && (
-                                  <span className="px-1.5 py-px rounded bg-coastal-900 border border-coastal-400/25 text-[9.5px] font-medium text-coastal-200">
-                                    Mặc định
-                                  </span>
-                                )}
-                                {acc.account?.planType && (
-                                  <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9.5px] font-medium text-amber-200">
-                                    {acc.account.planType}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              {!acc.isDefault && (
-                                <Button
-                                  variant="secondary"
-                                  size="sm"
-                                  disabled={codexOpenAiBusy !== null}
-                                  onClick={() => void handleSetDefaultCodexAccount(acc.id)}
-                                  className="text-[10.5px] py-1 px-2"
-                                >
-                                  Đặt mặc định
-                                </Button>
-                              )}
-                              <Button
-                                variant="secondary"
-                                size="sm"
-                                disabled={codexOpenAiBusy !== null}
-                                onClick={() => void handleLogoutCodexOpenAi(acc.id)}
-                                title="Đăng xuất tài khoản này"
-                                className="text-[10.5px] py-1 px-2 text-rose-300 border-rose-400/20 hover:border-rose-400/40"
-                              >
-                                <LogOut className="w-3 h-3" />
-                              </Button>
-                            </div>
-                          </div>
-
-                          {accQuota?.available && accQuota.buckets.length > 0 ? (
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1.5 border-t border-white/[0.06]">
-                              {accQuota.buckets.map((bucket) =>
-                                bucket.windows.map((w) => {
-                                  const rem = Math.max(
-                                    0,
-                                    Math.min(100, Math.round(w.remainingPercent)),
-                                  );
-                                  const barTone =
-                                    rem >= 50
-                                      ? "bg-emerald-400"
-                                      : rem >= 15
-                                        ? "bg-amber-400"
-                                        : "bg-rose-400";
-                                  const pctTone =
-                                    rem >= 50
-                                      ? "text-emerald-300"
-                                      : rem >= 15
-                                        ? "text-amber-300"
-                                        : "text-rose-300";
-                                  const resetLabel = formatCodexQuotaReset(w.resetsAt);
-                                  return (
-                                    <div
-                                      key={`${acc.id}:${bucket.limitId}:${w.id}`}
-                                      className="p-2 rounded-lg bg-agy-code/70 border border-white/[0.05] space-y-1"
-                                    >
-                                      <div className="flex items-center justify-between gap-2 text-[11px]">
-                                        <span className="text-zinc-300 font-medium truncate">
-                                          {accQuota.buckets.length > 1
-                                            ? `${bucket.limitName} · ${w.label}`
-                                            : w.label}
-                                        </span>
-                                        <span className={`font-mono font-medium shrink-0 ${pctTone}`}>
-                                          {rem}%
-                                        </span>
-                                      </div>
-                                      <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
-                                        <div
-                                          className={`h-full rounded-full transition-all ${barTone}`}
-                                          style={{ width: `${rem}%` }}
-                                        />
-                                      </div>
-                                      {resetLabel && (
-                                        <div className="text-[10px] text-zinc-500">
-                                          Reset sau {resetLabel}
-                                        </div>
-                                      )}
-                                    </div>
-                                  );
-                                }),
-                              )}
-                            </div>
-                          ) : (
-                            <div className="text-[11px] text-zinc-500 pt-1 border-t border-white/[0.05]">
-                              {accQuota?.error ||
-                                "Chưa có thông số quota — bấm Cập nhật quota để tải."}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={!codexOpenAiStatus?.installed || codexOpenAiBusy !== null}
-                  onClick={() =>
-                    void handleStartCodexDeviceLogin(
-                      (codexOpenAiStatus?.accounts?.length ?? 0) > 0 ? { addNew: true } : undefined,
-                    )
-                  }
-                  className="gap-1.5 font-medium"
-                >
-                  {codexOpenAiBusy === "login-device" ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Plus className="w-3.5 h-3.5" />
-                  )}
-                  <span>
-                    {(codexOpenAiStatus?.accounts?.length ?? 0) > 0
-                      ? "Thêm tài khoản ChatGPT (Device Code)"
-                      : "Đăng nhập ChatGPT (Device Code)"}
-                  </span>
-                </Button>
-
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={!codexOpenAiStatus?.installed || codexOpenAiBusy !== null}
-                  onClick={() => setCodexOpenAiKeyOpen((v) => !v)}
-                  className="gap-1.5"
-                >
-                  <KeyRound className="w-3.5 h-3.5 text-zinc-400" />
-                  <span>Dùng OpenAI API Key...</span>
-                </Button>
-
-                {codexOpenAiStatus?.authenticated &&
-                  (!codexOpenAiStatus.accounts || codexOpenAiStatus.accounts.length === 0) && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={codexOpenAiBusy !== null}
-                      onClick={() => void handleLogoutCodexOpenAi()}
-                      className="gap-1.5 ml-auto text-rose-300 border-rose-400/20 hover:border-rose-400/40"
-                    >
-                      {codexOpenAiBusy === "logout" ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <LogOut className="w-3.5 h-3.5" />
-                      )}
-                      <span>Đăng xuất</span>
-                    </Button>
-                  )}
-              </div>
-
-              {codexOpenAiKeyOpen && (
-                <div className="pt-2 border-t border-white/[0.06] flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                  <input
-                    type="password"
-                    value={codexOpenAiKeyInput}
-                    onChange={(e) => setCodexOpenAiKeyInput(e.target.value)}
-                    placeholder="sk-..."
-                    autoComplete="off"
-                    className="flex-1 bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                  />
-                  <Button
-                    variant="coastal"
-                    size="sm"
-                    disabled={codexOpenAiBusy === "login-key" || !codexOpenAiKeyInput.trim()}
-                    onClick={() => void handleStartCodexApiKeyLogin()}
-                    className="gap-1.5 justify-center"
-                  >
-                    {codexOpenAiBusy === "login-key" && (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    )}
-                    <span>Lưu API Key</span>
-                  </Button>
-                </div>
-              )}
-            </div>
-
-            {/* Egress Proxy / VPN Gate for Hub Engines */}
-            <div className="p-3.5 rounded-xl bg-agy-surface/75 border border-white/[0.08] space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Globe className="w-4 h-4 text-coastal-300 shrink-0" />
-                  <span className="text-xs font-semibold text-zinc-100">
-                    Egress Proxy / VPN Gate (Hub Engines)
-                  </span>
-                  {settings?.egressProxySource === "env" && (
-                    <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[10px] font-mono text-amber-200">
-                      ENV
-                    </span>
-                  )}
-                </div>
-
-                <span
-                  className={`inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full border ${
-                    settings?.egressProxyConfigured
-                      ? "bg-emerald-500/12 border-emerald-400/25 text-emerald-300"
-                      : egressProxyRequired
-                        ? "bg-amber-500/12 border-amber-400/25 text-amber-300"
-                        : "bg-white/[0.04] border-white/[0.08] text-zinc-400"
-                  }`}
-                >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      settings?.egressProxyConfigured
-                        ? "bg-emerald-400"
-                        : egressProxyRequired
-                          ? "bg-amber-400"
-                          : "bg-zinc-500"
-                    }`}
-                  />
-                  {settings?.egressProxyConfigured
-                    ? "Đang route qua Gate"
-                    : egressProxyRequired
-                      ? "Thiếu Gate (Fail-closed)"
-                      : "Trực tiếp (VPS IP)"}
-                </span>
-              </div>
-
-              <p className="text-[11px] text-zinc-400 leading-relaxed">
-                Đẩy riêng outbound traffic của{" "}
-                <span className="font-mono text-zinc-300">codex-openai</span> /{" "}
-                <span className="font-mono text-zinc-300">codex</span> trên VPS qua proxy ở máy
-                nhà (<span className="font-mono text-zinc-300">socks5h://</span> hoặc{" "}
-                <span className="font-mono text-zinc-300">http://</span>) để ra cùng 1 IP
-                residential. Loopback MCP (<span className="font-mono text-zinc-300">127.0.0.1</span>
-                ) luôn đi local.
-              </p>
-
-              {settings?.egressProxyMaskedUrl && (
-                <div className="text-[11px] text-zinc-400 flex items-center gap-1.5 flex-wrap">
-                  <span>Đang dùng:</span>
-                  <span className="font-mono text-zinc-200 bg-agy-code px-2 py-0.5 rounded border border-white/[0.07]">
-                    {settings.egressProxyMaskedUrl}
-                  </span>
-                </div>
-              )}
-
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                <input
-                  type="text"
-                  value={egressProxyInput}
-                  onChange={(e) => setEgressProxyInput(e.target.value)}
-                  disabled={settings?.egressProxySource === "env"}
-                  placeholder={
-                    settings?.egressProxySource === "env"
-                      ? "Cố định bởi STUDIO_EGRESS_PROXY_URL"
-                      : settings?.egressProxyConfigured
-                        ? "Nhập URL mới để thay thế (vd: socks5h://127.0.0.1:10808)"
-                        : "socks5h://127.0.0.1:10808 hoặc http://user:pass@100.x.y.z:8080"
-                  }
-                  autoComplete="off"
-                  className="flex-1 bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50 disabled:opacity-60"
-                />
-                <Button
-                  variant="coastal"
-                  size="sm"
-                  disabled={
-                    egressProxyBusy !== null ||
-                    (!egressProxyInput.trim() && !settings?.egressProxyConfigured)
-                  }
-                  onClick={() => void handleTestEgressProxy()}
-                  className="gap-1.5 justify-center shrink-0"
-                >
-                  {egressProxyBusy === "test" ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="w-3.5 h-3.5" />
-                  )}
-                  <span>Kiểm tra IP ra</span>
-                </Button>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                <label className="inline-flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={egressProxyRequired}
-                    onChange={(e) => setEgressProxyRequired(e.target.checked)}
-                    className="rounded border-white/20 bg-agy-code accent-agy-accent"
-                  />
-                  <span>Fail-closed: chặn chạy nếu VPN Gate không sẵn sàng (không fallback ra IP VPS)</span>
-                </label>
-
-                <div className="flex items-center gap-2">
-                  {settings?.egressProxyConfigured && settings.egressProxySource !== "env" && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={egressProxyBusy !== null}
-                      onClick={() => void handleClearEgressProxy()}
-                      className="text-rose-300 border-rose-400/20 hover:border-rose-400/40"
-                    >
-                      {egressProxyBusy === "clear" ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <span>Tắt Gate</span>
-                      )}
-                    </Button>
-                  )}
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={
-                      egressProxyBusy !== null ||
-                      (!egressProxyInput.trim() &&
-                        egressProxyRequired === Boolean(settings?.egressProxyRequired))
-                    }
-                    onClick={() => void handleSaveEgressProxy()}
-                    className="gap-1.5"
-                  >
-                    {egressProxyBusy === "save" && (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    )}
-                    <span>Lưu Gate</span>
-                  </Button>
-                </div>
-              </div>
-
-              {egressProxyProbe && (
-                <div
-                  className={`p-2.5 rounded-lg border text-[11px] font-mono break-words ${
-                    egressProxyProbe.ok
-                      ? "bg-emerald-500/10 border-emerald-400/25 text-emerald-300"
-                      : "bg-rose-500/10 border-rose-400/25 text-rose-300"
-                  }`}
-                >
-                  {egressProxyProbe.ok ? (
-                    <span>
-                      OK · IP ra: <strong>{egressProxyProbe.egressIp ?? "unknown"}</strong>
-                      {egressProxyProbe.country ? ` (${egressProxyProbe.country})` : ""}
-                      {egressProxyProbe.colo ? ` · CF ${egressProxyProbe.colo}` : ""} ·{" "}
-                      {egressProxyProbe.latencyMs}ms
-                    </span>
-                  ) : (
-                    <span>{egressProxyProbe.error || "Probe failed"}</span>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Infisical Cloud Static Secrets */}
-            <div className="p-3.5 rounded-xl bg-agy-surface/75 border border-white/[0.08] space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <KeyRound className="w-4 h-4 text-agy-accent shrink-0" />
-                  <span className="text-xs font-semibold text-zinc-100">
-                    Infisical Cloud (Static Secrets)
-                  </span>
-                  {settings?.infisical?.configured && settings.infisical.environment && (
-                    <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[10px] font-mono text-amber-200">
-                      {settings.infisical.environment}
-                      {settings.infisical.secretPath && settings.infisical.secretPath !== "/"
-                        ? `:${settings.infisical.secretPath}`
-                        : ""}
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  <span
-                    className={`inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full border ${
-                      settings?.infisical?.configured
-                        ? settings.infisical.error
-                          ? "bg-rose-500/12 border-rose-400/25 text-rose-300"
-                          : "bg-emerald-500/12 border-emerald-400/25 text-emerald-300"
-                        : "bg-white/[0.04] border-white/[0.08] text-zinc-400"
-                    }`}
-                  >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        settings?.infisical?.configured
-                          ? settings.infisical.error
-                            ? "bg-rose-400"
-                            : "bg-emerald-400"
-                          : "bg-zinc-500"
-                      }`}
-                    />
-                    {settings?.infisical?.configured
-                      ? settings.infisical.error
-                        ? "Lỗi đồng bộ"
-                        : `${settings.infisical.loadedCount} keys`
-                      : "Chưa bật"}
-                  </span>
-
-                  {settings?.infisical?.configured && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={infisicalReloading}
-                      onClick={() => void handleReloadInfisical()}
-                      className="gap-1.5 text-[11px]"
-                    >
-                      <RefreshCw
-                        className={`w-3 h-3 ${infisicalReloading ? "animate-spin" : ""}`}
-                      />
-                      <span>Đồng bộ</span>
-                    </Button>
-                  )}
-                </div>
-              </div>
-
-              {settings?.infisical?.configured ? (
-                <div className="space-y-1.5 text-[11px] text-zinc-400">
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                    {settings.infisical.siteUrl && (
-                      <span className="font-mono text-zinc-300">{settings.infisical.siteUrl}</span>
-                    )}
-                    {settings.infisical.lastSyncedAt && (
-                      <span>
-                        Sync gần nhất:{" "}
-                        <span className="font-mono text-zinc-300">
-                          {new Date(settings.infisical.lastSyncedAt).toLocaleTimeString()}
-                        </span>
-                      </span>
-                    )}
-                  </div>
-                  {settings.infisical.loadedKeys.length > 0 && (
-                    <div className="flex flex-wrap gap-1">
-                      {settings.infisical.loadedKeys.map((k) => (
-                        <span
-                          key={k}
-                          className="px-1.5 py-0.5 rounded bg-agy-code border border-white/[0.07] font-mono text-[10px] text-zinc-300"
-                        >
-                          {k}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {settings.infisical.error && (
-                    <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-400/25 text-rose-300 font-mono text-[10.5px] break-words">
-                      {settings.infisical.error}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <p className="text-[11px] text-zinc-400 leading-relaxed">
-                  Đặt{" "}
-                  <span className="font-mono text-zinc-300">
-                    INFISICAL_CLIENT_ID / INFISICAL_CLIENT_SECRET / INFISICAL_PROJECT_ID
-                  </span>{" "}
-                  trong <span className="font-mono text-zinc-300">/etc/token-studio/env</span> để
-                  kéo tập trung các static secrets (API keys, proxy URL, SF token…) từ Infisical
-                  Cloud lúc boot và hỗ trợ đồng bộ nóng. OAuth session của Codex/AGY vẫn tự refresh
-                  local trên Hub.
-                </p>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-zinc-300">OpenCode Daemon URL</label>
-                <input
-                  value={openCodeUrl}
-                  onChange={(e) => setOpenCodeUrl(e.target.value)}
-                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-zinc-300">ACP Binary Command</label>
-                <input
-                  value={acpCommand}
-                  onChange={(e) => setAcpCommand(e.target.value)}
-                  placeholder="qwen / opencode / agy"
-                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-zinc-300">ACP Args</label>
-                <input
-                  value={acpArgs}
-                  onChange={(e) => setAcpArgs(e.target.value)}
-                  placeholder="--acp / acp"
-                  className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                />
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-xs font-semibold text-zinc-200">Adapter Diagnostics</div>
-                <span className="text-[10.5px] text-zinc-500">
-                  Pure Hub hỗ trợ Codex, Codex Official & Antigravity
-                </span>
-              </div>
-              <div className="space-y-1.5">
-                {adapters.map((a) => {
-                  const isPureHubActive =
-                    a.id === "codex" || a.id === "codex-openai" || a.id === "agy-acp";
-                  return (
-                    <div
-                      key={a.id}
-                      className={`p-3 rounded-xl border flex items-start justify-between gap-2 text-xs ${
-                        isPureHubActive
-                          ? "bg-agy-surface/70 border-white/[0.08]"
-                          : "bg-agy-surface/35 border-white/[0.05] opacity-60"
-                      }`}
-                    >
-                      <div className="space-y-0.5 min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap font-medium text-zinc-200">
-                          {a.available && isPureHubActive ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                          ) : (
-                            <XCircle className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                          )}
-                          <span>{a.label}</span>
-                          {isPureHubActive ? (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-400/10 text-amber-300 border border-amber-400/20">
-                              Pure Hub active
-                            </span>
-                          ) : (
-                            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/[0.04] text-zinc-500 border border-white/[0.07]">
-                              Không hỗ trợ trên Pure Hub
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-[11px] text-zinc-400">
-                          Protocol: <span className="font-mono">{a.protocol}</span>
-                          {a.version ? ` · ${a.version}` : ""}
-                        </p>
-                        {isPureHubActive && !a.available && (a.installHint || a.reason) && (
-                          <p className="text-[10.5px] font-mono text-amber-300/90">
-                            {a.installHint || a.reason}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Footer */}
@@ -3699,8 +1930,10 @@ export function SettingsModal({
               ? nodeSubTab === "general"
                 ? `Đang chỉnh sửa cấp Node: ${selectedNode.name}`
                 : "Thay đổi ở Node MCP được lưu ngay lập tức"
-              : activeTab === "global" && globalSubTab !== "general"
-                ? "Thay đổi ở Global Extensions & MCP được lưu ngay lập tức"
+              : activeTab === "global" && globalSubTab === "runtime"
+                ? "Thay đổi ở Runtime được lưu ngay lập tức"
+                : activeTab === "global" && globalSubTab !== "general"
+                  ? "Thay đổi ở Global Extensions & MCP được lưu ngay lập tức"
                 : activeTab === "observability"
                   ? "Observability & LLM wire — chỉ đọc"
                   : activeTab === "notifications" || activeTab === "mobile"
