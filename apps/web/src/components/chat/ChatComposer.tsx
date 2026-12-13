@@ -2374,7 +2374,7 @@ export const ChatComposer = memo(function ChatComposer({
                                         {shortAccountLabel(acc.label, acc.email, acc.id)}
                                       </span>
                                       {acc.tier?.name && (
-                                        <span className="text-[9px] px-1 rounded bg-amber-950/60 border border-amber-400/20 text-amber-200 truncate max-w-[64px] shrink-0">
+                                        <span className="text-[9px] px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-amber-200 whitespace-nowrap shrink-0">
                                           {acc.tier.name}
                                         </span>
                                       )}
