@@ -1,5 +1,6 @@
 import type {
   AdapterStatus,
+  CodexOpenAiStatus,
   DiscoveredRule,
   DiscoveredSkill,
   McpScope,
@@ -13,14 +14,20 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
-  BookOpen,
-  CheckCircle2,
-  Cpu,
-  FolderGit2,
   Bell,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Copy,
+  Cpu,
+  ExternalLink,
+  FolderGit2,
   Globe,
   GripVertical,
+  KeyRound,
   ListChecks,
+  Loader2,
+  LogOut,
   Plug,
   Plus,
   RefreshCw,
@@ -74,6 +81,12 @@ interface SettingsModalProps {
   nodes: RemoteNodeSummary[];
   adapters: AdapterStatus[];
   models: TokenPlanModel[];
+  codexOpenAiStatus?: CodexOpenAiStatus | null;
+  codexOpenAiStatusLoading?: boolean;
+  onRefreshCodexOpenAiStatus?: (force?: boolean) => void;
+  codexOpenAiQuotaLoading?: boolean;
+  onRefreshCodexOpenAiQuota?: (force?: boolean) => void;
+  onCodexOpenAiStatusChange?: (status: CodexOpenAiStatus | null) => void;
   nightDiscountActive: boolean;
   onRefreshModels?: () => Promise<void>;
   onExtensionsChanged?: () => void;
@@ -182,6 +195,23 @@ interface DropIndicator {
   position: "before" | "after";
 }
 
+function formatCodexQuotaReset(resetsAt?: number | null): string | undefined {
+  if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || resetsAt <= 0) return undefined;
+  const diffMs = resetsAt - Date.now();
+  if (diffMs <= 0) return "soon";
+  const mins = Math.round(diffMs / 60_000);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hrs < 24) return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+  return new Date(resetsAt).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 export function SettingsModal({
   open,
   initialTab = "global",
@@ -193,6 +223,12 @@ export function SettingsModal({
   nodes,
   adapters,
   models,
+  codexOpenAiStatus = null,
+  codexOpenAiStatusLoading = false,
+  onRefreshCodexOpenAiStatus,
+  codexOpenAiQuotaLoading = false,
+  onRefreshCodexOpenAiQuota,
+  onCodexOpenAiStatusChange,
   nightDiscountActive,
   onRefreshModels,
   onExtensionsChanged,
@@ -201,6 +237,130 @@ export function SettingsModal({
   onToast,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const [codexOpenAiBusy, setCodexOpenAiBusy] = useState<
+    "login-device" | "login-key" | "cancel" | "logout" | null
+  >(null);
+  const [codexOpenAiKeyOpen, setCodexOpenAiKeyOpen] = useState(false);
+  const [codexOpenAiKeyInput, setCodexOpenAiKeyInput] = useState("");
+  const [codexCodeCopied, setCodexCodeCopied] = useState(false);
+  const lastCodexLoginNotifRef = useRef<string | null>(null);
+  const codexOpenAiStatusRef = useRef(codexOpenAiStatus);
+  codexOpenAiStatusRef.current = codexOpenAiStatus;
+
+  const codexLoginStatus = codexOpenAiStatus?.login.status ?? "idle";
+  const codexLoginId = codexOpenAiStatus?.login.loginId ?? "";
+  useEffect(() => {
+    if (!open || activeTab !== "runtime" || codexLoginStatus !== "pending") return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await api.getCodexOpenAiStatus(false);
+        if (cancelled) return;
+        onCodexOpenAiStatusChange?.(res.status);
+        const st = res.status.login;
+        const key = `${st.loginId ?? ""}:${st.status}`;
+        if (st.status === "succeeded" && lastCodexLoginNotifRef.current !== key) {
+          lastCodexLoginNotifRef.current = key;
+          onToast("Đã đăng nhập Codex Official (ChatGPT) thành công.", "success");
+        } else if (st.status === "failed" && lastCodexLoginNotifRef.current !== key) {
+          lastCodexLoginNotifRef.current = key;
+          onToast(st.error || "Đăng nhập ChatGPT thất bại.", "error");
+        }
+      } catch {
+        // ignore transient polling errors
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [open, activeTab, codexLoginStatus, codexLoginId, onCodexOpenAiStatusChange, onToast]);
+
+  const handleStartCodexDeviceLogin = useCallback(async () => {
+    setCodexOpenAiBusy("login-device");
+    try {
+      const res = await api.startCodexOpenAiLogin({ mode: "chatgptDeviceCode" });
+      if (res.status) {
+        onCodexOpenAiStatusChange?.(res.status);
+      } else if (codexOpenAiStatusRef.current) {
+        onCodexOpenAiStatusChange?.({
+          ...codexOpenAiStatusRef.current,
+          login: res.login,
+        });
+      } else {
+        const fresh = await api.getCodexOpenAiStatus(false);
+        onCodexOpenAiStatusChange?.(fresh.status);
+      }
+      if (res.login.verificationUrl) {
+        window.open(res.login.verificationUrl, "_blank", "noopener,noreferrer");
+      }
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : "Không thể khởi tạo Device Code login.",
+        "error",
+      );
+    } finally {
+      setCodexOpenAiBusy(null);
+    }
+  }, [onCodexOpenAiStatusChange, onToast]);
+
+  const handleStartCodexApiKeyLogin = useCallback(async () => {
+    const key = codexOpenAiKeyInput.trim();
+    if (!key) {
+      onToast("Nhập OpenAI API Key trước.", "warning");
+      return;
+    }
+    setCodexOpenAiBusy("login-key");
+    try {
+      const res = await api.startCodexOpenAiLogin({ mode: "apiKey", apiKey: key });
+      if (res.status) {
+        onCodexOpenAiStatusChange?.(res.status);
+      } else {
+        const fresh = await api.getCodexOpenAiStatus(true);
+        onCodexOpenAiStatusChange?.(fresh.status);
+      }
+      setCodexOpenAiKeyInput("");
+      setCodexOpenAiKeyOpen(false);
+      onToast("Đã cấu hình OpenAI API Key cho Codex Official.", "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không thể đăng nhập bằng API Key.", "error");
+    } finally {
+      setCodexOpenAiBusy(null);
+    }
+  }, [codexOpenAiKeyInput, onCodexOpenAiStatusChange, onToast]);
+
+  const handleCancelCodexLogin = useCallback(async () => {
+    setCodexOpenAiBusy("cancel");
+    try {
+      const res = await api.cancelCodexOpenAiLogin();
+      if (codexOpenAiStatusRef.current) {
+        onCodexOpenAiStatusChange?.({
+          ...codexOpenAiStatusRef.current,
+          login: res.login,
+        });
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không huỷ được phiên đăng nhập.", "error");
+    } finally {
+      setCodexOpenAiBusy(null);
+    }
+  }, [onCodexOpenAiStatusChange, onToast]);
+
+  const handleLogoutCodexOpenAi = useCallback(async () => {
+    setCodexOpenAiBusy("logout");
+    try {
+      const res = await api.logoutCodexOpenAi();
+      onCodexOpenAiStatusChange?.(res.status);
+      onToast("Đã đăng xuất Codex Official.", "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không thể đăng xuất Codex Official.", "error");
+    } finally {
+      setCodexOpenAiBusy(null);
+    }
+  }, [onCodexOpenAiStatusChange, onToast]);
   const [globalSubTab, setGlobalSubTab] = useState<SettingsDomainSubTab>("general");
   const [nodeSubTab, setNodeSubTab] = useState<SettingsDomainSubTab>("general");
   const [projectSubTab, setProjectSubTab] = useState<SettingsDomainSubTab>("general");
@@ -1940,6 +2100,343 @@ export function SettingsModal({
               </div>
             </div>
 
+            {/* Codex Official (ChatGPT Plus / App Server) */}
+            <div className="p-3.5 rounded-xl bg-agy-surface/75 border border-white/[0.08] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Cpu className="w-4 h-4 text-coastal-300 shrink-0" />
+                  <span className="text-xs font-semibold text-zinc-100">
+                    Codex Official (ChatGPT Plus / App Server)
+                  </span>
+                  {codexOpenAiStatus?.authenticated && codexOpenAiStatus.account?.planType && (
+                    <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[10px] font-medium text-amber-200">
+                      {codexOpenAiStatus.account.planType}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {codexOpenAiStatus ? (
+                    <span
+                      className={`inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full border ${
+                        !codexOpenAiStatus.installed
+                          ? "bg-rose-500/12 border-rose-400/25 text-rose-300"
+                          : codexOpenAiStatus.login.status === "pending"
+                            ? "bg-amber-500/12 border-amber-400/25 text-amber-300"
+                            : codexOpenAiStatus.authenticated
+                              ? "bg-emerald-500/12 border-emerald-400/25 text-emerald-300"
+                              : "bg-white/[0.04] border-white/[0.08] text-zinc-400"
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          !codexOpenAiStatus.installed
+                            ? "bg-rose-400"
+                            : codexOpenAiStatus.login.status === "pending"
+                              ? "bg-amber-400 animate-pulse"
+                              : codexOpenAiStatus.authenticated
+                                ? "bg-emerald-400"
+                                : "bg-zinc-500"
+                        }`}
+                      />
+                      {!codexOpenAiStatus.installed
+                        ? "CLI chưa cài"
+                        : codexOpenAiStatus.login.status === "pending"
+                          ? "Chờ xác nhận"
+                          : codexOpenAiStatus.authenticated
+                            ? "Đã kết nối"
+                            : "Chưa đăng nhập"}
+                    </span>
+                  ) : null}
+
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={codexOpenAiStatusLoading}
+                    onClick={() => onRefreshCodexOpenAiStatus?.(true)}
+                    className="gap-1.5 text-[11px]"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 ${codexOpenAiStatusLoading ? "animate-spin" : ""}`}
+                    />
+                    <span>Làm mới</span>
+                  </Button>
+                </div>
+              </div>
+
+              {codexOpenAiStatus && (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-400">
+                  {codexOpenAiStatus.authenticated && codexOpenAiStatus.account?.email && (
+                    <span>
+                      Tài khoản:{" "}
+                      <strong className="text-zinc-200 font-medium">
+                        {codexOpenAiStatus.account.email}
+                      </strong>
+                    </span>
+                  )}
+                  {codexOpenAiStatus.version && (
+                    <span>
+                      CLI: <span className="font-mono text-zinc-300">{codexOpenAiStatus.version}</span>
+                    </span>
+                  )}
+                  {codexOpenAiStatus.models.length > 0 && (
+                    <span>
+                      Models:{" "}
+                      <span className="font-mono text-zinc-300">
+                        {codexOpenAiStatus.models.length}
+                      </span>
+                    </span>
+                  )}
+                  <span className="truncate max-w-full" title={codexOpenAiStatus.codexHome}>
+                    CODEX_HOME:{" "}
+                    <span className="font-mono text-[10.5px] text-zinc-300">
+                      {codexOpenAiStatus.codexHome}
+                    </span>
+                  </span>
+                </div>
+              )}
+
+              {codexOpenAiStatus && !codexOpenAiStatus.installed && (
+                <div className="p-2.5 rounded-lg bg-agy-code border border-amber-400/20 text-[11px] text-amber-200/90 space-y-1">
+                  <div>Chưa tìm thấy binary `codex` trên Hub server. Cài đặt bằng:</div>
+                  <div className="font-mono text-[10.5px] text-amber-100 select-all">
+                    npm install -g @openai/codex
+                  </div>
+                </div>
+              )}
+
+              {codexOpenAiStatus?.error && (
+                <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-400/25 text-[11px] text-rose-300 break-words">
+                  {codexOpenAiStatus.error}
+                </div>
+              )}
+
+              {codexOpenAiStatus?.login.status === "pending" && (
+                <div className="p-3 rounded-xl bg-agy-code border border-amber-400/25 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-medium text-amber-200">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
+                      <span>Đang chờ xác nhận Device Code trên trình duyệt</span>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={codexOpenAiBusy === "cancel"}
+                      onClick={() => void handleCancelCodexLogin()}
+                      className="text-[11px]"
+                    >
+                      Huỷ đăng nhập
+                    </Button>
+                  </div>
+
+                  {codexOpenAiStatus.login.userCode && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="px-3 py-1.5 rounded-lg bg-agy-surface border border-white/[0.1] font-mono text-base font-semibold tracking-[0.18em] text-amber-200 select-all">
+                        {codexOpenAiStatus.login.userCode}
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          const code = codexOpenAiStatus.login.userCode ?? "";
+                          void navigator.clipboard.writeText(code).then(
+                            () => {
+                              setCodexCodeCopied(true);
+                              window.setTimeout(() => setCodexCodeCopied(false), 1800);
+                            },
+                            () => onToast("Không copy được mã — hãy bôi đen copy tay.", "error"),
+                          );
+                        }}
+                        className="gap-1.5 text-[11px]"
+                      >
+                        {codexCodeCopied ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{codexCodeCopied ? "Đã copy" : "Copy mã"}</span>
+                      </Button>
+                      {codexOpenAiStatus.login.verificationUrl && (
+                        <a
+                          href={codexOpenAiStatus.login.verificationUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-medium bg-coastal-900 border border-coastal-400/30 text-coastal-200 hover:text-coastal-100"
+                        >
+                          <span>Mở trang xác nhận OpenAI</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                    </div>
+                  )}
+
+                  <p className="text-[11px] text-zinc-400 leading-relaxed">
+                    Nếu OpenAI báo chưa bật Device code, hãy mở{" "}
+                    <strong className="text-zinc-200 font-medium">
+                      ChatGPT Settings → Security
+                    </strong>{" "}
+                    và bật tuỳ chọn{" "}
+                    <strong className="text-zinc-200 font-medium">Device code login</strong>. Hệ
+                    thống tự kiểm tra mỗi 2.5 giây sau khi bạn xác nhận xong.
+                  </p>
+                </div>
+              )}
+
+              {codexOpenAiStatus?.login.status === "failed" && codexOpenAiStatus.login.error && (
+                <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-400/25 text-[11px] text-rose-300">
+                  {codexOpenAiStatus.login.error}
+                </div>
+              )}
+
+              {codexOpenAiStatus?.authenticated && (
+                <div className="p-2.5 rounded-xl bg-agy-code/80 border border-white/[0.06] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
+                      ChatGPT Quota
+                    </span>
+                    <button
+                      type="button"
+                      disabled={codexOpenAiQuotaLoading}
+                      onClick={() => onRefreshCodexOpenAiQuota?.(true)}
+                      className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${codexOpenAiQuotaLoading ? "animate-spin" : ""}`}
+                      />
+                      <span>Cập nhật quota</span>
+                    </button>
+                  </div>
+
+                  {codexOpenAiStatus.quota?.available &&
+                  codexOpenAiStatus.quota.buckets.length > 0 ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {codexOpenAiStatus.quota.buckets.map((bucket) =>
+                        bucket.windows.map((w) => {
+                          const rem = Math.max(0, Math.min(100, Math.round(w.remainingPercent)));
+                          const barTone =
+                            rem >= 50
+                              ? "bg-emerald-400"
+                              : rem >= 15
+                                ? "bg-amber-400"
+                                : "bg-rose-400";
+                          const pctTone =
+                            rem >= 50
+                              ? "text-emerald-300"
+                              : rem >= 15
+                                ? "text-amber-300"
+                                : "text-rose-300";
+                          const resetLabel = formatCodexQuotaReset(w.resetsAt);
+                          return (
+                            <div
+                              key={`${bucket.limitId}:${w.id}`}
+                              className="p-2 rounded-lg bg-agy-surface/70 border border-white/[0.06] space-y-1.5"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-[11px]">
+                                <span className="text-zinc-300 font-medium truncate">
+                                  {codexOpenAiStatus.quota!.buckets.length > 1
+                                    ? `${bucket.limitName} · ${w.label}`
+                                    : w.label}
+                                </span>
+                                <span className={`font-mono font-medium ${pctTone}`}>{rem}%</span>
+                              </div>
+                              <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full transition-all ${barTone}`}
+                                  style={{ width: `${rem}%` }}
+                                />
+                              </div>
+                              {resetLabel && (
+                                <div className="text-[10px] text-zinc-500">
+                                  Reset sau {resetLabel}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }),
+                      )}
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-zinc-500">
+                      {codexOpenAiStatus.quota?.error ||
+                        "Chưa có thông số quota (sẽ cập nhật khi chạy turn hoặc bấm Cập nhật quota)."}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={!codexOpenAiStatus?.installed || codexOpenAiBusy !== null}
+                  onClick={() => void handleStartCodexDeviceLogin()}
+                  className="gap-1.5 font-medium"
+                >
+                  {codexOpenAiBusy === "login-device" && (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  )}
+                  <span>
+                    {codexOpenAiStatus?.authenticated
+                      ? "Đăng nhập lại (Device Code)"
+                      : "Đăng nhập ChatGPT (Device Code)"}
+                  </span>
+                </Button>
+
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={!codexOpenAiStatus?.installed || codexOpenAiBusy !== null}
+                  onClick={() => setCodexOpenAiKeyOpen((v) => !v)}
+                  className="gap-1.5"
+                >
+                  <KeyRound className="w-3.5 h-3.5 text-zinc-400" />
+                  <span>Dùng OpenAI API Key...</span>
+                </Button>
+
+                {codexOpenAiStatus?.authenticated && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={codexOpenAiBusy !== null}
+                    onClick={() => void handleLogoutCodexOpenAi()}
+                    className="gap-1.5 ml-auto text-rose-300 border-rose-400/20 hover:border-rose-400/40"
+                  >
+                    {codexOpenAiBusy === "logout" ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <LogOut className="w-3.5 h-3.5" />
+                    )}
+                    <span>Đăng xuất</span>
+                  </Button>
+                )}
+              </div>
+
+              {codexOpenAiKeyOpen && (
+                <div className="pt-2 border-t border-white/[0.06] flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    type="password"
+                    value={codexOpenAiKeyInput}
+                    onChange={(e) => setCodexOpenAiKeyInput(e.target.value)}
+                    placeholder="sk-..."
+                    autoComplete="off"
+                    className="flex-1 bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                  />
+                  <Button
+                    variant="coastal"
+                    size="sm"
+                    disabled={codexOpenAiBusy === "login-key" || !codexOpenAiKeyInput.trim()}
+                    onClick={() => void handleStartCodexApiKeyLogin()}
+                    className="gap-1.5 justify-center"
+                  >
+                    {codexOpenAiBusy === "login-key" && (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    )}
+                    <span>Lưu API Key</span>
+                  </Button>
+                </div>
+              )}
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="space-y-1">
                 <label className="text-xs font-medium text-zinc-300">OpenCode Daemon URL</label>
@@ -1972,29 +2469,32 @@ export function SettingsModal({
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-xs font-semibold text-zinc-200">Adapter Diagnostics</div>
-                <span className="text-[10.5px] text-zinc-500">Pure Hub sử dụng Codex adapter</span>
+                <span className="text-[10.5px] text-zinc-500">
+                  Pure Hub hỗ trợ Codex, Codex Official & Antigravity
+                </span>
               </div>
               <div className="space-y-1.5">
                 {adapters.map((a) => {
-                  const isCodex = a.id === "codex";
+                  const isPureHubActive =
+                    a.id === "codex" || a.id === "codex-openai" || a.id === "agy-acp";
                   return (
                     <div
                       key={a.id}
                       className={`p-3 rounded-xl border flex items-start justify-between gap-2 text-xs ${
-                        isCodex
+                        isPureHubActive
                           ? "bg-agy-surface/70 border-white/[0.08]"
                           : "bg-agy-surface/35 border-white/[0.05] opacity-60"
                       }`}
                     >
                       <div className="space-y-0.5 min-w-0">
                         <div className="flex items-center gap-1.5 flex-wrap font-medium text-zinc-200">
-                          {a.available && isCodex ? (
+                          {a.available && isPureHubActive ? (
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                           ) : (
                             <XCircle className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                           )}
                           <span>{a.label}</span>
-                          {isCodex ? (
+                          {isPureHubActive ? (
                             <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-400/10 text-amber-300 border border-amber-400/20">
                               Pure Hub active
                             </span>
@@ -2008,8 +2508,10 @@ export function SettingsModal({
                           Protocol: <span className="font-mono">{a.protocol}</span>
                           {a.version ? ` · ${a.version}` : ""}
                         </p>
-                        {isCodex && !a.available && a.installHint && (
-                          <p className="text-[10.5px] font-mono text-amber-300/90">{a.installHint}</p>
+                        {isPureHubActive && !a.available && (a.installHint || a.reason) && (
+                          <p className="text-[10.5px] font-mono text-amber-300/90">
+                            {a.installHint || a.reason}
+                          </p>
                         )}
                       </div>
                     </div>

@@ -20,6 +20,7 @@ import {
 } from "../nodes/paths.js";
 import type { AgyAcpRuntimeManager } from "../agy/runtime-manager.js";
 import type { AndroidReleaseService } from "../android/release-service.js";
+import type { CodexOpenAiService } from "../codex-openai/service.js";
 import type { ExtMcpProxy } from "../extensions/mcp-proxy.js";
 import type { NotificationService } from "../notifications/service.js";
 import type { SfClient } from "../nodes/sf-client.js";
@@ -37,6 +38,7 @@ export interface ServerDeps {
   repo: StudioRepository;
   sfClient: SfClient;
   agyManager: AgyAcpRuntimeManager;
+  codexOpenAiService: CodexOpenAiService;
   registry: AdapterRegistry;
   logStore: LogStore;
   loggerBus: LoggerBus;

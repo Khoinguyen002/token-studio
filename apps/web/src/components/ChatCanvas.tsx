@@ -10,6 +10,7 @@ import {
   type AgySessionRuntimeState,
   type AttachedContext,
   type BackgroundTaskSummary,
+  type CodexOpenAiStatus,
   type FileNode,
   type PermissionMode,
   type ProjectRecord,
@@ -78,6 +79,7 @@ import {
   AgyNativeMenuSection,
 } from "./chat/AgyPanels";
 import { ChatComposer, SANDBOX_MODES } from "./chat/ChatComposer";
+import type { SettingsTab } from "./SettingsModal";
 import {
   formatBytes,
   formatCompactTokens,
@@ -120,6 +122,11 @@ interface ChatCanvasProps {
   agyQuotaLoading?: boolean;
   onRefreshAgyQuota?: (force?: boolean) => void;
   agyRuntime?: AgySessionRuntimeState | null;
+  codexOpenAiStatus?: CodexOpenAiStatus | null;
+  codexOpenAiStatusLoading?: boolean;
+  onRefreshCodexOpenAiStatus?: (force?: boolean) => void;
+  codexOpenAiQuotaLoading?: boolean;
+  onRefreshCodexOpenAiQuota?: (force?: boolean) => void;
   nightDiscountActive: boolean;
   runningMap: Record<string, ActiveSessionRuntimeSummary>;
   draft: string;
@@ -159,7 +166,7 @@ interface ChatCanvasProps {
   ) => void;
   onCreateConversation: () => Promise<void>;
   onOpenAddProject: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (tab?: SettingsTab) => void;
   onOpenExtensionsSettings?: () => void;
   slashCommands?: SlashCommandItem[];
   slashCommandsLoading?: boolean;
@@ -261,6 +268,11 @@ export function ChatCanvas({
   agyQuotaLoading = false,
   onRefreshAgyQuota,
   agyRuntime,
+  codexOpenAiStatus,
+  codexOpenAiStatusLoading = false,
+  onRefreshCodexOpenAiStatus,
+  codexOpenAiQuotaLoading = false,
+  onRefreshCodexOpenAiQuota,
   nightDiscountActive,
   runningMap,
   draft,
@@ -997,7 +1009,7 @@ export function ChatCanvas({
   const idleMinutes = Math.max(0, Math.floor((nowMs - lastActivityAt) / 60_000));
   const isColdResumeRisk =
     !isDraftSession &&
-    !isAgySession &&
+    session.adapterId === "codex" &&
     !isRunning &&
     session.turns.length > 0 &&
     !session.hasCompactedSummary &&
@@ -1202,7 +1214,7 @@ export function ChatCanvas({
                           <Hash className="w-4 h-4" />
                         </Button>
                       )}
-                      {onCompactSession && session.adapterId !== "agy-acp" && (
+                      {onCompactSession && session.adapterId === "codex" && (
                         <Button
                           variant="bare"
                           size="icon-md"
@@ -2026,6 +2038,11 @@ export function ChatCanvas({
         agyQuotaLoading={agyQuotaLoading}
         onRefreshAgyQuota={onRefreshAgyQuota}
         agyRuntime={agyRuntime}
+        codexOpenAiStatus={codexOpenAiStatus}
+        codexOpenAiStatusLoading={codexOpenAiStatusLoading}
+        onRefreshCodexOpenAiStatus={onRefreshCodexOpenAiStatus}
+        codexOpenAiQuotaLoading={codexOpenAiQuotaLoading}
+        onRefreshCodexOpenAiQuota={onRefreshCodexOpenAiQuota}
         nightDiscountActive={nightDiscountActive}
         isRunning={isRunning}
         isSubmitting={isSubmitting}

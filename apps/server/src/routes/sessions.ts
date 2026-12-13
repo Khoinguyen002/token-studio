@@ -104,6 +104,9 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           adapterId: d.adapterId,
           model:
             d.model ??
+            (d.adapterId === "codex-openai"
+              ? (deps.codexOpenAiService.getCachedDefaultModel() ?? "gpt-6.1-sol")
+              : undefined) ??
             project.defaultModel ??
             (project.nodeId ? config.nodeOverrides[project.nodeId]?.defaultModel : undefined) ??
             config.defaultModel,
@@ -134,7 +137,13 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         nodeId: d.nodeId,
         title: d.title ?? "New Conversation",
         adapterId: d.adapterId,
-        model: d.model ?? config.nodeOverrides[d.nodeId]?.defaultModel ?? config.defaultModel,
+        model:
+          d.model ??
+          (d.adapterId === "codex-openai"
+            ? (deps.codexOpenAiService.getCachedDefaultModel() ?? "gpt-6.1-sol")
+            : undefined) ??
+          config.nodeOverrides[d.nodeId]?.defaultModel ??
+          config.defaultModel,
         thinkingLevel: d.thinkingLevel ?? null,
         permissionMode: d.permissionMode,
         externalSessionId: d.externalSessionId ?? null,
@@ -277,15 +286,17 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           return c.json({ error: "nodeId does not match the project's node." }, 400);
         }
       }
+      const familyOf = (id: string) =>
+        id === "agy-acp" ? "agy-acp" : id === "codex-openai" ? "codex-openai" : "token-plan";
       if (
         d.adapterId !== undefined &&
         current.turnCount > 0 &&
-        (current.adapterId === "agy-acp") !== (d.adapterId === "agy-acp")
+        familyOf(current.adapterId) !== familyOf(d.adapterId)
       ) {
         return c.json(
           {
             error:
-              "Cannot switch between Antigravity ACP and Codex in an existing conversation. Start a new session instead.",
+              "Cannot switch AI provider/engine in an existing conversation. Start a new session instead.",
           },
           400,
         );

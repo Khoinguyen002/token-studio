@@ -8,6 +8,7 @@ import { Hono } from "hono";
 import { AgentSessionManager } from "./agent/sessions.js";
 import { AgyAcpRuntimeManager } from "./agy/runtime-manager.js";
 import { CloudflareAccessVerifier } from "./auth/cf-access.js";
+import { CodexOpenAiService } from "./codex-openai/service.js";
 import {
   CONVERSATIONS_ROOT,
   initRuntimeConfig,
@@ -36,6 +37,7 @@ import { NotificationService } from "./notifications/service.js";
 import { NodeMcpServer } from "./nodes/mcp-server.js";
 import { SfClient } from "./nodes/sf-client.js";
 import { registerApiAuthMiddleware } from "./routes/auth-middleware.js";
+import { registerCodexOpenAiRoutes } from "./routes/codex-openai.js";
 import type { ServerDeps } from "./routes/deps.js";
 import { registerLogRoutes } from "./routes/logs.js";
 import { registerMetaRoutes } from "./routes/meta.js";
@@ -87,6 +89,7 @@ if (recoveredTasks > 0) {
 const repo = new StudioRepository(db);
 const sfClient = new SfClient(config.sfHub);
 
+let codexOpenAiRef: CodexOpenAiService | null = null;
 const registry = new AdapterRegistry({
   maxConcurrentAgents: config.maxConcurrentAgents,
   opencode: { getServerUrl: () => config.openCodeServerUrl },
@@ -95,6 +98,10 @@ const registry = new AdapterRegistry({
       command: config.acpCommand,
       args: config.acpArgs.split(/\s+/).filter(Boolean),
     }),
+  },
+  codexOpenAi: {
+    onRateLimitsUpdated: (snap) => codexOpenAiRef?.applyLiveRateLimits(snap),
+    getModelSupportsVision: (id) => codexOpenAiRef?.getModelSupportsVision(id) ?? true,
   },
 });
 
@@ -270,6 +277,12 @@ const agyManager = new AgyAcpRuntimeManager({
   getNodeBinary: (nodeId) => config.nodeOverrides[nodeId]?.agyAcpBinary ?? undefined,
 });
 
+const codexOpenAiService = new CodexOpenAiService({
+  cacheFilePath: path.join(STUDIO_CONFIG_DIR, "codex-openai-cache.json"),
+  loggerBus,
+});
+codexOpenAiRef = codexOpenAiService;
+
 sessionManager.setTaskServices({
   taskManager,
   scheduleManager,
@@ -279,6 +292,7 @@ sessionManager.setTaskServices({
   extMcpProxy,
   sfClient,
   agyManager,
+  codexOpenAiService,
 });
 
 const allowedHostSet = new Set(config.allowedHosts);
@@ -309,6 +323,7 @@ const deps: ServerDeps = {
   repo,
   sfClient,
   agyManager,
+  codexOpenAiService,
   registry,
   logStore,
   loggerBus,
@@ -331,6 +346,7 @@ const app = new Hono();
 
 registerApiAuthMiddleware(app, deps);
 registerMetaRoutes(app, deps);
+registerCodexOpenAiRoutes(app, deps);
 registerProjectRoutes(app, deps);
 registerSessionRoutes(app, deps);
 registerTaskRoutes(app, deps);
@@ -441,6 +457,7 @@ const shutdown = async () => {
   extMcpProxy.disposeAll();
   sfClient.dispose();
   llmProxy.disposeAll();
+  codexOpenAiService.disposeAll();
   await sessionManager.abortAllAndShutdown(3000);
   await taskManager.shutdownAll(1500);
   wsHandler.closeAll();

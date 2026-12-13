@@ -45,6 +45,7 @@ export interface WakeupHost {
     trigger: "wakeup" | "schedule";
     adapterId: AdapterId;
     model: string;
+    thinkingLevel?: string | null;
     permissionMode: PermissionMode;
     apiKey: string;
     globalSystemPrompt?: string;
@@ -296,7 +297,8 @@ export class WakeupDispatcher {
     }
 
     const defaults = this.host.getRuntimeDefaultsSafe();
-    if (!defaults?.apiKey) {
+    const requiresApiKey = session.adapterId !== "codex-openai" && session.adapterId !== "agy-acp";
+    if (requiresApiKey && !defaults?.apiKey) {
       this.bus?.warn("agent", "wakeup.no_api_key", "Skipped auto-wakeup: API key is not configured", {
         sessionId,
       });
@@ -334,9 +336,10 @@ export class WakeupDispatcher {
         trigger,
         adapterId: session.adapterId,
         model: session.model,
+        thinkingLevel: session.thinkingLevel ?? undefined,
         permissionMode: session.permissionMode,
-        apiKey: defaults.apiKey,
-        globalSystemPrompt: defaults.globalSystemPrompt,
+        apiKey: defaults?.apiKey ?? "",
+        globalSystemPrompt: defaults?.globalSystemPrompt,
       });
       return true;
     } catch (err) {

@@ -296,6 +296,12 @@ export function getModelContextWindow(modelId: string): number {
   if (/^gemini-/i.test(trimmed)) {
     return 1_048_576;
   }
+  if (/^gpt-6/i.test(trimmed)) {
+    return 500_000;
+  }
+  if (/^gpt-5/i.test(trimmed)) {
+    return 272_000;
+  }
   return 262_144;
 }
 

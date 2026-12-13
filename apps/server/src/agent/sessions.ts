@@ -67,6 +67,21 @@ export interface SessionTaskServices {
   extMcpProxy?: import("../extensions/mcp-proxy.js").ExtMcpProxy;
   sfClient?: import("../nodes/sf-client.js").SfClient;
   agyManager?: import("../agy/runtime-manager.js").AgyAcpRuntimeManager;
+  codexOpenAiService?: import("../codex-openai/service.js").CodexOpenAiService;
+}
+
+function isCodexHubAdapter(id: AdapterId): boolean {
+  return id === "codex" || id === "codex-openai";
+}
+
+function requiresTokenPlanKey(id: AdapterId): boolean {
+  return id !== "agy-acp" && id !== "codex-openai";
+}
+
+function engineFamily(id: AdapterId): "agy-acp" | "codex-openai" | "token-plan" {
+  if (id === "agy-acp") return "agy-acp";
+  if (id === "codex-openai") return "codex-openai";
+  return "token-plan";
 }
 
 function backgroundTasksPromptBlock(isRemoteNode: boolean): string {
@@ -810,7 +825,7 @@ export class AgentSessionManager {
     const defaults = this.getRuntimeDefaults?.();
     const peek = this.repo.listQueuedMessages(sessionId)[0];
     if (!peek) return;
-    if (peek.adapterId !== "agy-acp" && !defaults?.apiKey) return;
+    if (requiresTokenPlanKey(peek.adapterId) && !defaults?.apiKey) return;
     const next = this.repo.popNextQueuedMessage(sessionId);
     if (!next) return;
     this.broadcastQueueUpdated(sessionId);
@@ -886,7 +901,7 @@ export class AgentSessionManager {
       throw new SessionQueueError("Session đang compact context — chờ xong rồi gửi ngay.", 409);
     }
     const defaults = this.getRuntimeDefaults?.();
-    if (msg.adapterId !== "agy-acp" && !defaults?.apiKey) {
+    if (requiresTokenPlanKey(msg.adapterId) && !defaults?.apiKey) {
       throw new SessionQueueError("Missing Alibaba Token Plan API Key. Configure it in Settings first.", 400);
     }
 
@@ -1205,21 +1220,21 @@ export class AgentSessionManager {
       return;
     }
 
-    if (session.nodeId && params.adapterId !== "codex" && params.adapterId !== "agy-acp") {
+    if (session.nodeId && !isCodexHubAdapter(params.adapterId) && params.adapterId !== "agy-acp") {
       this.broadcast({
         type: "error",
         sessionId: params.sessionId,
         turnId: "unsupported-adapter",
         code: "NODE_ADAPTER_UNSUPPORTED",
-        message: `Remote node workspaces support Codex or Antigravity ACP (selected: ${params.adapterId}).`,
+        message: `Remote node workspaces support Codex, Codex Official, or Antigravity ACP (selected: ${params.adapterId}).`,
       });
       return;
     }
 
-    // Strict Thin Client boundary: never mix or replay cross-model history between Codex and Antigravity ACP.
+    // Strict engine boundary: never mix or replay cross-provider thread history between Token Plan, Codex Official, and Antigravity ACP.
     if (
       session.turnCount > 0 &&
-      (session.adapterId === "agy-acp") !== isAgyAcp
+      engineFamily(session.adapterId) !== engineFamily(params.adapterId)
     ) {
       this.broadcast({
         type: "error",
@@ -1227,7 +1242,7 @@ export class AgentSessionManager {
         turnId: "engine-locked",
         code: "ENGINE_SWITCH_BLOCKED",
         message:
-          "Cannot switch between Antigravity ACP and Codex in an existing conversation. Start a new session to switch engine.",
+          "Cannot switch AI provider/engine in an existing conversation. Start a new session to switch engine.",
       });
       return;
     }
@@ -1332,7 +1347,7 @@ export class AgentSessionManager {
         lastMessageAt: startedAt,
       });
       // For agy-acp, let Antigravity emit its own native session_info_update title instead of calling Alibaba LLM
-      if (!isAgyAcp) {
+      if (!isAgyAcp && Boolean(params.apiKey?.trim())) {
         this.maybeGenerateTitle({
           sessionId: session.id,
           placeholderTitle: autoTitle,
@@ -1730,7 +1745,7 @@ export class AgentSessionManager {
     let nodeMcp: import("@studio/protocol").NodeMcpConfig | undefined;
     let extMcp: import("@studio/protocol").ExtMcpTurnConfig | undefined;
     const proxyConfig =
-      !isAgyAcp && this.obs && params.apiKey
+      requiresTokenPlanKey(params.adapterId) && this.obs && params.apiKey
         ? this.obs.proxy.issueTurnProxyConfig({
             sessionId: session.id,
             turnId,
@@ -1827,7 +1842,7 @@ export class AgentSessionManager {
       const resolvedNodePlatform = nodeRecord?.platform ?? nodeRecord?.os ?? null;
 
       taskMcp =
-        params.adapterId === "codex" && this.taskServices?.mcpServer
+        isCodexHubAdapter(params.adapterId) && this.taskServices?.mcpServer
           ? this.taskServices.mcpServer.registerTurnToken({
               sessionId: session.id,
               turnId,
@@ -1840,11 +1855,17 @@ export class AgentSessionManager {
             })
           : undefined;
 
-      if (session.nodeId && params.adapterId === "codex" && this.taskServices?.nodeMcpServer) {
-        const catalogModel = TOKEN_PLAN_MODELS.find((m) => m.id === params.model);
-        const modelSupportsVision = catalogModel
-          ? catalogModel.capabilities.includes("vision")
-          : true;
+      if (session.nodeId && isCodexHubAdapter(params.adapterId) && this.taskServices?.nodeMcpServer) {
+        let modelSupportsVision = true;
+        if (params.adapterId === "codex-openai") {
+          modelSupportsVision =
+            this.taskServices.codexOpenAiService?.getModelSupportsVision(params.model) ?? true;
+        } else {
+          const catalogModel = TOKEN_PLAN_MODELS.find((m) => m.id === params.model);
+          modelSupportsVision = catalogModel
+            ? catalogModel.capabilities.includes("vision")
+            : true;
+        }
         nodeMcp = this.taskServices.nodeMcpServer.registerTurnToken({
           sessionId: session.id,
           turnId,
@@ -1882,7 +1903,7 @@ export class AgentSessionManager {
         signal: rt.abortController.signal,
       });
 
-      if (params.adapterId === "codex" && this.taskServices?.extMcpProxy) {
+      if (isCodexHubAdapter(params.adapterId) && this.taskServices?.extMcpProxy) {
         extMcp = this.taskServices.extMcpProxy.registerTurnToken({
           sessionId: session.id,
           turnId,
@@ -2042,6 +2063,7 @@ export class AgentSessionManager {
           prompt: adapterPrompt,
           workspaceRoot: workDir,
           model: params.model,
+          thinkingLevel: resolvedThinkingLevel,
           apiKey: params.apiKey,
           permissionMode: params.permissionMode,
           systemPrompt: effectiveSystemPrompt || undefined,
@@ -2401,12 +2423,6 @@ export class AgentSessionManager {
     if (this.shuttingDown) {
       throw new SessionCompactionError("Server is shutting down.", 503);
     }
-    if (!params.apiKey.trim()) {
-      throw new SessionCompactionError(
-        "Missing Alibaba Token Plan API Key. Configure it in Settings first.",
-        400,
-      );
-    }
     if (this.activeTurns.has(params.sessionId)) {
       throw new SessionCompactionError(
         "Session is currently running a turn. Wait for it to finish or abort first.",
@@ -2424,6 +2440,18 @@ export class AgentSessionManager {
     if (session.adapterId === "agy-acp") {
       throw new SessionCompactionError(
         "Phiên Antigravity ACP (Thin Client) dùng context compaction native của `agy` (không dùng summary handover của Token Studio).",
+        400,
+      );
+    }
+    if (session.adapterId === "codex-openai") {
+      throw new SessionCompactionError(
+        "Phiên Codex Official (ChatGPT) dùng context compaction native của Codex App Server (không dùng summary handover của Token Studio).",
+        400,
+      );
+    }
+    if (!params.apiKey.trim()) {
+      throw new SessionCompactionError(
+        "Missing Alibaba Token Plan API Key. Configure it in Settings first.",
         400,
       );
     }

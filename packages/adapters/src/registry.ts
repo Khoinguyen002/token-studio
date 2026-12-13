@@ -2,6 +2,7 @@ import type { AdapterId, AdapterStatus, AgentEngine } from "@studio/protocol";
 import { AcpAdapter, type AcpAdapterOptions } from "./acp.js";
 import { AgyAcpAdapter } from "./agy-acp.js";
 import { ClaudeCodeAdapter } from "./claude-code.js";
+import { CodexOpenAiAdapter, type CodexOpenAiAdapterOptions } from "./codex-openai.js";
 import { CodexAdapter } from "./codex.js";
 import { OpenCodeAdapter, type OpenCodeAdapterOptions } from "./opencode.js";
 import { ConcurrencySemaphore } from "./semaphore.js";
@@ -10,6 +11,7 @@ export interface AdapterRegistryOptions {
   maxConcurrentAgents: number;
   opencode: OpenCodeAdapterOptions;
   acp: AcpAdapterOptions;
+  codexOpenAi?: CodexOpenAiAdapterOptions;
 }
 
 export class AdapterRegistry {
@@ -21,6 +23,7 @@ export class AdapterRegistry {
     this.adapters = new Map<AdapterId, AgentEngine>([
       ["claude-code", new ClaudeCodeAdapter()],
       ["codex", new CodexAdapter()],
+      ["codex-openai", new CodexOpenAiAdapter(options.codexOpenAi)],
       ["opencode", new OpenCodeAdapter(options.opencode)],
       ["acp", new AcpAdapter(options.acp)],
       ["agy-acp", new AgyAcpAdapter()],

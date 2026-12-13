@@ -11,7 +11,14 @@ import {
   TurnTriggerSchema,
 } from "./tasks.js";
 
-export const AdapterIdSchema = z.enum(["claude-code", "codex", "opencode", "acp", "agy-acp"]);
+export const AdapterIdSchema = z.enum([
+  "claude-code",
+  "codex",
+  "codex-openai",
+  "opencode",
+  "acp",
+  "agy-acp",
+]);
 export type AdapterId = z.infer<typeof AdapterIdSchema>;
 
 export const PermissionModeSchema = z.enum([

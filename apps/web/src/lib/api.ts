@@ -47,6 +47,9 @@ import type {
   SessionSummary,
   SessionTurnsPage,
   SlashCommandItem,
+  CodexOpenAiLoginState,
+  CodexOpenAiQuota,
+  CodexOpenAiStatus,
   SystemLogEntry,
   TokenPlanModel,
   TurnTraceResponse,
@@ -1019,4 +1022,30 @@ export const api = {
     buildApiAssetUrl(
       `/api/nodes/${encodeURIComponent(nodeId)}/agy/artifact/raw?path=${encodeURIComponent(artifactPath)}${opts?.download ? "&download=1" : ""}`,
     ),
+
+  // Codex Official (OpenAI ChatGPT App Server)
+  getCodexOpenAiStatus: (refresh = false) =>
+    requestJson<{ status: CodexOpenAiStatus }>(
+      `/api/codex-openai/status${refresh ? "?refresh=1" : ""}`,
+    ),
+  getCodexOpenAiQuota: (refresh = false) =>
+    requestJson<{ quota: CodexOpenAiQuota }>(
+      `/api/codex-openai/quota${refresh ? "?refresh=1" : ""}`,
+    ),
+  startCodexOpenAiLogin: (payload: { mode: "chatgptDeviceCode" | "apiKey"; apiKey?: string }) =>
+    requestJson<{ login: CodexOpenAiLoginState; status?: CodexOpenAiStatus }>(
+      "/api/codex-openai/login/start",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  cancelCodexOpenAiLogin: () =>
+    requestJson<{ login: CodexOpenAiLoginState }>("/api/codex-openai/login/cancel", {
+      method: "POST",
+    }),
+  logoutCodexOpenAi: () =>
+    requestJson<{ status: CodexOpenAiStatus }>("/api/codex-openai/logout", {
+      method: "POST",
+    }),
 };

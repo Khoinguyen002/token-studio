@@ -3,6 +3,7 @@ import {
   type AdapterStatus,
   type AgyNodeQuota,
   type AgyNodeStatus,
+  type CodexOpenAiStatus,
   type FleetHubInfo,
   type SessionContextStats,
   type RemoteNodeSummary,
@@ -125,6 +126,9 @@ const AGY_STATUS_STORAGE_KEY = "token_studio_agy_status_v1";
 const AGY_QUOTA_STORAGE_KEY = "token_studio_agy_quota_v1";
 const AGY_STATUS_CLIENT_FRESH_MS = 10 * 60_000;
 const AGY_QUOTA_CLIENT_FRESH_MS = 5 * 60_000;
+const CODEX_OPENAI_STATUS_STORAGE_KEY = "token_studio_codex_openai_status_v1";
+const CODEX_OPENAI_STATUS_CLIENT_FRESH_MS = 10 * 60_000;
+const CODEX_OPENAI_QUOTA_CLIENT_FRESH_MS = 5 * 60_000;
 
 function readCachedNodeMap<T>(key: string): Record<string, T> {
   try {
@@ -796,6 +800,95 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     refreshAgyQuota,
   ]);
 
+  const [codexOpenAiStatus, setCodexOpenAiStatus] = useState<CodexOpenAiStatus | null>(() => {
+    try {
+      const raw = localStorage.getItem(CODEX_OPENAI_STATUS_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as CodexOpenAiStatus | null;
+      if (parsed && typeof parsed === "object" && typeof parsed.fetchedAt === "number") {
+        return parsed.login?.status === "pending"
+          ? { ...parsed, login: { status: "idle" } }
+          : parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
+  const codexOpenAiStatusRef = useRef(codexOpenAiStatus);
+  codexOpenAiStatusRef.current = codexOpenAiStatus;
+  const [codexOpenAiStatusLoading, setCodexOpenAiStatusLoading] = useState(false);
+  const [codexOpenAiQuotaLoading, setCodexOpenAiQuotaLoading] = useState(false);
+
+  const persistCodexOpenAiStatus = useCallback((next: CodexOpenAiStatus | null) => {
+    try {
+      if (!next) {
+        localStorage.removeItem(CODEX_OPENAI_STATUS_STORAGE_KEY);
+      } else {
+        localStorage.setItem(CODEX_OPENAI_STATUS_STORAGE_KEY, JSON.stringify(next));
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const refreshCodexOpenAiStatus = useCallback(
+    async (force = false) => {
+      setCodexOpenAiStatusLoading(true);
+      try {
+        const res = await api.getCodexOpenAiStatus(force);
+        setCodexOpenAiStatus(res.status);
+        persistCodexOpenAiStatus(res.status);
+      } catch {
+        // ignore background probe failures; explicit refresh in Settings handles UI feedback
+      } finally {
+        setCodexOpenAiStatusLoading(false);
+      }
+    },
+    [persistCodexOpenAiStatus],
+  );
+
+  const refreshCodexOpenAiQuota = useCallback(
+    async (force = false) => {
+      setCodexOpenAiQuotaLoading(true);
+      try {
+        const res = await api.getCodexOpenAiQuota(force);
+        setCodexOpenAiStatus((prev) => {
+          if (!prev) return prev;
+          const next = { ...prev, quota: res.quota };
+          persistCodexOpenAiStatus(next);
+          return next;
+        });
+      } catch {
+        // ignore transient quota fetch errors
+      } finally {
+        setCodexOpenAiQuotaLoading(false);
+      }
+    },
+    [persistCodexOpenAiStatus],
+  );
+
+  useEffect(() => {
+    const cached = codexOpenAiStatusRef.current;
+    const isFresh =
+      cached &&
+      typeof cached.fetchedAt === "number" &&
+      Date.now() - cached.fetchedAt < CODEX_OPENAI_STATUS_CLIENT_FRESH_MS;
+    if (!isFresh) {
+      void refreshCodexOpenAiStatus(false);
+      return;
+    }
+    if (
+      cached.installed &&
+      cached.authenticated &&
+      (!cached.quota ||
+        !cached.quota.available ||
+        Date.now() - cached.quota.fetchedAt >= CODEX_OPENAI_QUOTA_CLIENT_FRESH_MS)
+    ) {
+      void refreshCodexOpenAiQuota(false);
+    }
+  }, [refreshCodexOpenAiStatus, refreshCodexOpenAiQuota]);
+
   const handleSelectWorkspace = useCallback(
     (nodeId: string) => {
       navigate(`/node/${encodeURIComponent(nodeId)}`);
@@ -1227,6 +1320,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             ? (studio.agyRuntimeBySession[activeSession.id] ?? null)
             : null
         }
+        codexOpenAiStatus={codexOpenAiStatus}
+        codexOpenAiStatusLoading={codexOpenAiStatusLoading}
+        onRefreshCodexOpenAiStatus={(force) => void refreshCodexOpenAiStatus(force ?? true)}
+        codexOpenAiQuotaLoading={codexOpenAiQuotaLoading}
+        onRefreshCodexOpenAiQuota={(force) => void refreshCodexOpenAiQuota(force ?? false)}
         nightDiscountActive={nightDiscountActive}
         runningMap={studio.runningMap}
         draft={activeDraft}
@@ -1300,8 +1398,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           }
         }}
         onOpenAddProject={() => setAddProjectOpen(true)}
-        onOpenSettings={() => {
-          setSettingsInitialTab("models");
+        onOpenSettings={(tab) => {
+          setSettingsInitialTab(tab ?? "models");
           setSettingsInitialSubTab("general");
           setSettingsInitialProjectId(null);
           setSettingsOpen(true);
@@ -1540,6 +1638,15 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             nodes={nodes}
             adapters={adapters}
             models={models}
+            codexOpenAiStatus={codexOpenAiStatus}
+            codexOpenAiStatusLoading={codexOpenAiStatusLoading}
+            onRefreshCodexOpenAiStatus={(force) => void refreshCodexOpenAiStatus(force ?? true)}
+            codexOpenAiQuotaLoading={codexOpenAiQuotaLoading}
+            onRefreshCodexOpenAiQuota={(force) => void refreshCodexOpenAiQuota(force ?? false)}
+            onCodexOpenAiStatusChange={(next) => {
+              setCodexOpenAiStatus(next);
+              persistCodexOpenAiStatus(next);
+            }}
             nightDiscountActive={nightDiscountActive}
             onRefreshModels={() => refreshMeta(true)}
             onClose={() => setSettingsOpen(false)}

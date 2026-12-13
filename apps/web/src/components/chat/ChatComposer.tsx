@@ -7,6 +7,8 @@ import type {
   AgyNodeStatus,
   AgySessionRuntimeState,
   AttachedContext,
+  CodexOpenAiModelOption,
+  CodexOpenAiStatus,
   PermissionMode,
   ProjectRecord,
   QueuedMessage,
@@ -20,6 +22,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Cpu,
   FileCode2,
   FileText,
   Folder,
@@ -56,6 +59,7 @@ import {
   previewKindFromName,
 } from "../../lib/media";
 import { isAndroidApp } from "../../lib/notifications";
+import type { SettingsTab } from "../SettingsModal";
 import type { NotifyFn } from "../ToastViewport";
 import { Button, TOOLBAR_BTN } from "../ui/Button";
 import { OverflowTooltip } from "../ui/OverflowTooltip";
@@ -76,6 +80,11 @@ export interface ChatComposerProps {
   agyQuotaLoading?: boolean;
   onRefreshAgyQuota?: (force?: boolean) => void;
   agyRuntime?: AgySessionRuntimeState | null;
+  codexOpenAiStatus?: CodexOpenAiStatus | null;
+  codexOpenAiStatusLoading?: boolean;
+  onRefreshCodexOpenAiStatus?: (force?: boolean) => void;
+  codexOpenAiQuotaLoading?: boolean;
+  onRefreshCodexOpenAiQuota?: (force?: boolean) => void;
   nightDiscountActive: boolean;
   isRunning: boolean;
   isSubmitting: boolean;
@@ -109,7 +118,7 @@ export interface ChatComposerProps {
   ) => void;
   onAbort: () => void;
   onOpenAddProject: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (tab?: SettingsTab) => void;
   onOpenExtensionsSettings?: () => void;
   slashCommands?: SlashCommandItem[];
   slashCommandsLoading?: boolean;
@@ -117,6 +126,12 @@ export interface ChatComposerProps {
   onSlashPaletteOpen?: () => void;
   onPreviewImages: (images: PreviewImageItem[], index: number) => void;
   onNotify: NotifyFn;
+}
+
+function normalizeComposerAdapter(id: AdapterId): AdapterId {
+  if (id === "agy-acp") return "agy-acp";
+  if (id === "codex-openai") return "codex-openai";
+  return "codex";
 }
 
 export const SANDBOX_MODES: Array<{
@@ -235,6 +250,11 @@ export const ChatComposer = memo(function ChatComposer({
   agyQuotaLoading = false,
   onRefreshAgyQuota,
   agyRuntime,
+  codexOpenAiStatus,
+  codexOpenAiStatusLoading = false,
+  onRefreshCodexOpenAiStatus,
+  codexOpenAiQuotaLoading = false,
+  onRefreshCodexOpenAiQuota,
   nightDiscountActive,
   isRunning,
   isSubmitting,
@@ -264,13 +284,16 @@ export const ChatComposer = memo(function ChatComposer({
   onNotify,
 }: ChatComposerProps) {
   const [adapterId, setAdapterId] = useState<AdapterId>(
-    session.adapterId === "agy-acp" ? "agy-acp" : "codex",
+    normalizeComposerAdapter(session.adapterId),
   );
   const [model, setModel] = useState<string>(session.model);
   const [thinkingLevel, setThinkingLevel] = useState<string | undefined>(session.thinkingLevel);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
   const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | null>(null);
-  const [inspectedAgyModelId, setInspectedAgyModelId] = useState<string | null>(null);
+  const [inspectedPanel, setInspectedPanel] = useState<{
+    provider: "codex-openai" | "agy";
+    modelId: string;
+  } | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -312,7 +335,7 @@ export const ChatComposer = memo(function ChatComposer({
   const nextSessionSync = `${session.id}:${session.adapterId}:${session.model}:${session.thinkingLevel ?? ""}:${session.permissionMode}`;
   if (prevSessionSync !== nextSessionSync) {
     setPrevSessionSync(nextSessionSync);
-    setAdapterId(session.adapterId === "agy-acp" ? "agy-acp" : "codex");
+    setAdapterId(normalizeComposerAdapter(session.adapterId));
     setModel(session.model);
     setThinkingLevel(session.thinkingLevel);
     setPermissionMode(session.permissionMode);
@@ -348,7 +371,10 @@ export const ChatComposer = memo(function ChatComposer({
   }, [openMenu]);
 
   const isAgyAcp = adapterId === "agy-acp";
+  const isCodexOpenAi = adapterId === "codex-openai";
+  const isTokenPlan = !isAgyAcp && !isCodexOpenAi;
   const engineLocked = session.turnCount > 0;
+  const codexOpenAiModels: CodexOpenAiModelOption[] = codexOpenAiStatus?.models ?? [];
   const useLiveAgyRuntime = Boolean(
     agyRuntime?.connected &&
       (!agyNodeStatus ||
@@ -401,17 +427,32 @@ export const ChatComposer = memo(function ChatComposer({
   };
 
   const activeAgyModelMeta = agyModels.find((m) => m.id === model);
-  const activeModelThinkingLevels = isAgyAcp ? getModelThinkingLevels(activeAgyModelMeta) : [];
-  const rawThinkingValue =
-    thinkingLevel ??
-    (useLiveAgyRuntime && agyRuntime?.activeModel === model ? agyRuntime?.activeThinkingLevel : undefined) ??
-    activeAgyModelMeta?.defaultThinkingLevel ??
-    agyNodeStatus?.defaultThinkingLevel ??
-    activeModelThinkingLevels[0]?.value;
+  const activeCodexOpenAiModelMeta = codexOpenAiModels.find((m) => m.id === model);
+  const activeModelThinkingLevels: Array<{ value: string; name: string; description?: string }> =
+    isAgyAcp
+      ? getModelThinkingLevels(activeAgyModelMeta)
+      : isCodexOpenAi
+        ? (activeCodexOpenAiModelMeta?.thinkingLevels ?? [])
+        : [];
+  const rawThinkingValue = isAgyAcp
+    ? (thinkingLevel ??
+      (useLiveAgyRuntime && agyRuntime?.activeModel === model
+        ? agyRuntime?.activeThinkingLevel
+        : undefined) ??
+      activeAgyModelMeta?.defaultThinkingLevel ??
+      agyNodeStatus?.defaultThinkingLevel ??
+      activeModelThinkingLevels[0]?.value)
+    : isCodexOpenAi
+      ? (thinkingLevel ??
+        activeCodexOpenAiModelMeta?.defaultThinkingLevel ??
+        activeModelThinkingLevels[0]?.value)
+      : undefined;
   const activeThinkingValue =
     activeModelThinkingLevels.length > 0
       ? (activeModelThinkingLevels.find((t) => t.value === rawThinkingValue)?.value ??
-         activeAgyModelMeta?.defaultThinkingLevel ??
+         (isCodexOpenAi
+           ? activeCodexOpenAiModelMeta?.defaultThinkingLevel
+           : activeAgyModelMeta?.defaultThinkingLevel) ??
          activeModelThinkingLevels[0]?.value)
       : undefined;
   const activeThinkingLabel = activeThinkingValue
@@ -419,13 +460,42 @@ export const ChatComposer = memo(function ChatComposer({
        activeThinkingValue)
     : undefined;
 
+  const inspectedCodexOpenAiModel =
+    (inspectedPanel?.provider === "codex-openai"
+      ? codexOpenAiModels.find((m) => m.id === inspectedPanel.modelId)
+      : undefined) ??
+    (isCodexOpenAi ? activeCodexOpenAiModelMeta : undefined) ??
+    codexOpenAiModels.find((m) => m.isDefault) ??
+    codexOpenAiModels[0];
   const inspectedAgyModel =
-    agyModels.find((m) => m.id === inspectedAgyModelId) ??
+    (inspectedPanel?.provider === "agy"
+      ? agyModels.find((m) => m.id === inspectedPanel.modelId)
+      : undefined) ??
     (isAgyAcp ? activeAgyModelMeta : undefined) ??
     agyModels.find((m) => getModelThinkingLevels(m).length > 0) ??
     agyModels[0];
   const inspectedThinkingLevels = getModelThinkingLevels(inspectedAgyModel);
-  const showAgySidePanel = agyModels.length > 0 || Boolean(agyQuota) || agyQuotaLoading;
+  const hasCodexOpenAiSidePanel =
+    codexOpenAiModels.length > 0 ||
+    Boolean(codexOpenAiStatus?.quota?.available) ||
+    codexOpenAiQuotaLoading;
+  const hasAgySidePanel = agyModels.length > 0 || Boolean(agyQuota) || agyQuotaLoading;
+  const activeSideProvider: "codex-openai" | "agy" | null =
+    inspectedPanel?.provider === "codex-openai" && hasCodexOpenAiSidePanel
+      ? "codex-openai"
+      : inspectedPanel?.provider === "agy" && hasAgySidePanel
+        ? "agy"
+        : isCodexOpenAi && hasCodexOpenAiSidePanel
+          ? "codex-openai"
+          : isAgyAcp && hasAgySidePanel
+            ? "agy"
+            : hasCodexOpenAiSidePanel
+              ? "codex-openai"
+              : hasAgySidePanel
+                ? "agy"
+                : null;
+  const showSidePanel = activeSideProvider !== null;
+  const showAgySidePanel = activeSideProvider === "agy" && hasAgySidePanel;
 
   const selectAgyModel = (targetModel: AgyNodeModelOption, chosenThinking?: string) => {
     const levels = getModelThinkingLevels(targetModel);
@@ -446,6 +516,40 @@ export const ChatComposer = memo(function ChatComposer({
       adapterId: "agy-acp",
       model: targetModel.id,
       thinkingLevel: nextThinking,
+    });
+    setOpenMenu(null);
+  };
+
+  const selectCodexOpenAiModel = (
+    targetModel: CodexOpenAiModelOption,
+    chosenEffort?: string,
+  ) => {
+    const levels = targetModel.thinkingLevels ?? [];
+    const nextThinking =
+      levels.length === 0
+        ? null
+        : (chosenEffort && levels.some((l) => l.value === chosenEffort)
+            ? chosenEffort
+            : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
+                ? thinkingLevel
+                : (targetModel.defaultThinkingLevel ??
+                   levels.find((l) => l.value === "medium")?.value ??
+                   levels[0]?.value))) ?? null;
+    const nextPerm =
+      permissionMode === "default" ||
+      permissionMode === "auto" ||
+      permissionMode === "dontAsk"
+        ? "acceptEdits"
+        : undefined;
+    setAdapterId("codex-openai");
+    setModel(targetModel.id);
+    setThinkingLevel(nextThinking ?? undefined);
+    if (nextPerm) setPermissionMode(nextPerm);
+    onUpdatePrefs({
+      adapterId: "codex-openai",
+      model: targetModel.id,
+      thinkingLevel: nextThinking,
+      ...(nextPerm ? { permissionMode: nextPerm } : {}),
     });
     setOpenMenu(null);
   };
@@ -492,7 +596,9 @@ export const ChatComposer = memo(function ChatComposer({
   const activeModelMeta = models.find((m) => m.id === model);
   const activeModelLabel = isAgyAcp
     ? (activeAgyModelMeta?.label ?? model)
-    : (activeModelMeta?.label ?? model);
+    : isCodexOpenAi
+      ? (activeCodexOpenAiModelMeta?.label ?? model)
+      : (activeModelMeta?.label ?? model);
 
   useEffect(() => {
     if (selectedAdapter && !selectedAdapter.available && selectedAdapter.reason) {
@@ -511,11 +617,27 @@ export const ChatComposer = memo(function ChatComposer({
       onNotify(selectedAdapter.reason ?? `Adapter ${selectedAdapter.id} chưa sẵn sàng.`, "error");
       return;
     }
+    if (
+      isCodexOpenAi &&
+      codexOpenAiStatus &&
+      (!codexOpenAiStatus.installed || !codexOpenAiStatus.authenticated)
+    ) {
+      onNotify(
+        !codexOpenAiStatus.installed
+          ? "Codex CLI (`codex`) chưa được cài trên Hub server."
+          : "Chưa đăng nhập ChatGPT cho Codex Official. Mở Settings → Runtime để đăng nhập.",
+        "error",
+      );
+      return;
+    }
     setOpenMenu(null);
     onSend(trimmed, {
       adapterId,
       model,
-      thinkingLevel: isAgyAcp ? (activeThinkingValue ?? null) : undefined,
+      thinkingLevel:
+        isAgyAcp || isCodexOpenAi
+          ? (activeThinkingValue ?? (isCodexOpenAi ? thinkingLevel : undefined) ?? null)
+          : undefined,
       permissionMode: normalizedMode,
     });
   };
@@ -1383,7 +1505,7 @@ export const ChatComposer = memo(function ChatComposer({
                 )}
               </div>
 
-              {/* Custom Model Selector Popover (Unified Antigravity ACP + Thinking Effort + Quota + Token Plan) */}
+              {/* Custom Model Selector Popover (Unified Codex Official + Antigravity ACP + Token Plan) */}
               <div ref={modelMenuRef} className="min-w-0 flex sm:relative">
                 <Button
                   align="start"
@@ -1395,13 +1517,50 @@ export const ChatComposer = memo(function ChatComposer({
                     const opening = openMenu !== "model";
                     setOpenMenu(opening ? "model" : null);
                     if (opening) {
-                      setInspectedAgyModelId(
-                        isAgyAcp
-                          ? model
-                          : (agyModels.find((m) => getModelThinkingLevels(m).length > 0)?.id ??
-                             agyModels[0]?.id ??
-                             null),
-                      );
+                      if (isCodexOpenAi) {
+                        setInspectedPanel({
+                          provider: "codex-openai",
+                          modelId:
+                            model ||
+                            codexOpenAiModels.find((m) => m.isDefault)?.id ||
+                            codexOpenAiModels[0]?.id ||
+                            "",
+                        });
+                      } else if (isAgyAcp) {
+                        setInspectedPanel({
+                          provider: "agy",
+                          modelId:
+                            model ||
+                            agyModels.find((m) => getModelThinkingLevels(m).length > 0)?.id ||
+                            agyModels[0]?.id ||
+                            "",
+                        });
+                      } else if (codexOpenAiModels.length > 0) {
+                        setInspectedPanel({
+                          provider: "codex-openai",
+                          modelId:
+                            codexOpenAiModels.find((m) => m.isDefault)?.id ??
+                            codexOpenAiModels[0]!.id,
+                        });
+                      } else {
+                        setInspectedPanel({
+                          provider: "agy",
+                          modelId:
+                            agyModels.find((m) => getModelThinkingLevels(m).length > 0)?.id ??
+                            agyModels[0]?.id ??
+                            "",
+                        });
+                      }
+                      if (
+                        codexOpenAiStatus?.installed &&
+                        codexOpenAiStatus?.authenticated &&
+                        !codexOpenAiQuotaLoading &&
+                        (!codexOpenAiStatus.quota ||
+                          !codexOpenAiStatus.quota.available ||
+                          Date.now() - codexOpenAiStatus.quota.fetchedAt >= 5 * 60_000)
+                      ) {
+                        onRefreshCodexOpenAiQuota?.(false);
+                      }
                       if (
                         agyNodeStatus?.installed &&
                         agyNodeStatus?.authenticated &&
@@ -1419,16 +1578,19 @@ export const ChatComposer = memo(function ChatComposer({
                     openMenu === "model" && "text-zinc-100 ring-2 ring-agy-accent/40",
                   )}
                 >
+                  {isCodexOpenAi && (
+                    <Cpu className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+                  )}
                   {isAgyAcp && (
                     <Sparkles className="w-3.5 h-3.5 text-agy-accent shrink-0" />
                   )}
                   <span className="truncate">{activeModelLabel}</span>
-                  {isAgyAcp && activeThinkingLabel && (
+                  {(isAgyAcp || isCodexOpenAi) && activeThinkingLabel && (
                     <span className="text-[11px] font-normal text-coastal-300/90 shrink-0">
                       {activeThinkingLabel}
                     </span>
                   )}
-                  {!isAgyAcp && nightDiscountActive && activeModelMeta?.nightDiscountPercent && (
+                  {isTokenPlan && nightDiscountActive && activeModelMeta?.nightDiscountPercent && (
                     <span className="text-[10px] font-mono text-amber-300/90 shrink-0">
                       -{activeModelMeta.nightDiscountPercent}%
                     </span>
@@ -1445,7 +1607,7 @@ export const ChatComposer = memo(function ChatComposer({
                   <div
                     className={cn(
                       "agy-pop-in absolute left-2 bottom-full mb-2 max-w-[calc(100%-1rem)] sm:left-0 sm:max-w-[calc(100vw-2rem)] rounded-xl bg-agy-canvas border border-white/[0.12] shadow-[0_16px_44px_rgba(0,0,0,0.72)] overflow-hidden z-40",
-                      showAgySidePanel
+                      showSidePanel
                         ? "w-[min(548px,calc(100%-1rem))] sm:w-[min(548px,calc(100vw-2rem))] sm:h-[min(424px,calc(100dvh-7rem))] flex flex-col sm:flex-row"
                         : "w-80 p-1",
                     )}
@@ -1454,17 +1616,165 @@ export const ChatComposer = memo(function ChatComposer({
                     <div
                       className={cn(
                         "min-w-0 flex flex-col",
-                        showAgySidePanel && "sm:w-[292px] sm:h-full p-1",
+                        showSidePanel && "sm:w-[292px] sm:h-full p-1",
                       )}
                     >
                       <div
                         className={cn(
                           "overflow-y-auto space-y-px",
-                          showAgySidePanel ? "max-h-56 sm:max-h-none sm:flex-1 sm:min-h-0" : "max-h-56 sm:max-h-80",
+                          showSidePanel ? "max-h-56 sm:max-h-none sm:flex-1 sm:min-h-0" : "max-h-56 sm:max-h-80",
                         )}
                       >
-                        {/* Group 1: Antigravity */}
+                        {/* Group 1: Codex Official (ChatGPT) */}
                         <div className="flex items-center justify-between px-2 pt-1.5 pb-1">
+                          <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-coastal-300">
+                            <Cpu className="w-3 h-3" />
+                            <span>Codex Official (ChatGPT)</span>
+                            {codexOpenAiStatus?.authenticated &&
+                              codexOpenAiStatus.account?.planType && (
+                                <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9px] font-medium normal-case text-amber-200">
+                                  {codexOpenAiStatus.account.planType}
+                                </span>
+                              )}
+                          </span>
+                          {onRefreshCodexOpenAiStatus && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onRefreshCodexOpenAiStatus(true);
+                              }}
+                              disabled={codexOpenAiStatusLoading}
+                              title="Kiểm tra lại trạng thái & model Codex Official"
+                              className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
+                            >
+                              <RefreshCw
+                                className={cn("w-3 h-3", codexOpenAiStatusLoading && "animate-spin")}
+                              />
+                            </button>
+                          )}
+                        </div>
+
+                        {codexOpenAiStatusLoading && codexOpenAiModels.length === 0 ? (
+                          <div className="px-2.5 py-2 text-[11px] text-zinc-500 flex items-center gap-1.5">
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            <span>Đang tải model Codex Official...</span>
+                          </div>
+                        ) : codexOpenAiModels.length > 0 ? (
+                          <>
+                            {isCodexOpenAi &&
+                              !codexOpenAiModels.some((m) => m.id === model) &&
+                              model && (
+                                <Button
+                                  align="between"
+                                  variant="ghost"
+                                  size="sm"
+                                  fullWidth
+                                  onClick={() => setOpenMenu(null)}
+                                  className="gap-2 bg-white/[0.07] text-zinc-200"
+                                >
+                                  <span className="truncate">{model}</span>
+                                  <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                </Button>
+                              )}
+                            {codexOpenAiModels.map((m) => {
+                              const selected = isCodexOpenAi && m.id === model;
+                              const inspected =
+                                activeSideProvider === "codex-openai" &&
+                                inspectedCodexOpenAiModel?.id === m.id;
+                              const disabled = engineLocked && !isCodexOpenAi;
+                              const levels = m.thinkingLevels ?? [];
+                              const rowEffort =
+                                levels.length > 0
+                                  ? selected
+                                    ? activeThinkingLabel
+                                    : (levels.find(
+                                        (l) =>
+                                          l.value ===
+                                          (thinkingLevel &&
+                                          levels.some((x) => x.value === thinkingLevel)
+                                            ? thinkingLevel
+                                            : m.defaultThinkingLevel),
+                                      )?.name ?? levels[0]?.name)
+                                  : null;
+                              return (
+                                <Button
+                                  align="between"
+                                  key={`codex-openai:${m.id}`}
+                                  variant="ghost"
+                                  size="sm"
+                                  fullWidth
+                                  disabled={disabled}
+                                  onMouseEnter={() =>
+                                    setInspectedPanel({ provider: "codex-openai", modelId: m.id })
+                                  }
+                                  onFocus={() =>
+                                    setInspectedPanel({ provider: "codex-openai", modelId: m.id })
+                                  }
+                                  title={
+                                    disabled
+                                      ? "Tạo phiên mới để chuyển sang Codex Official"
+                                      : m.description
+                                  }
+                                  onClick={() => selectCodexOpenAiModel(m)}
+                                  className={cn(
+                                    "gap-2",
+                                    selected
+                                      ? "bg-white/[0.08] text-zinc-50 font-medium"
+                                      : inspected
+                                        ? "bg-white/[0.045] text-zinc-100"
+                                        : "text-zinc-300 hover:text-zinc-100",
+                                  )}
+                                >
+                                  <span className="truncate">{m.label}</span>
+                                  <span className="flex items-center gap-1.5 shrink-0">
+                                    {rowEffort && (
+                                      <span
+                                        className={cn(
+                                          "text-[10.5px]",
+                                          selected ? "text-coastal-300" : "text-zinc-500",
+                                        )}
+                                      >
+                                        {rowEffort}
+                                      </span>
+                                    )}
+                                    {selected && <Check className="w-3.5 h-3.5 text-amber-400" />}
+                                    {levels.length > 0 && (
+                                      <ChevronRight className="w-3 h-3 text-zinc-500" />
+                                    )}
+                                  </span>
+                                </Button>
+                              );
+                            })}
+                          </>
+                        ) : (
+                          <div className="mx-1.5 mb-1 px-2.5 py-2 rounded-lg bg-agy-surface border border-white/[0.06] text-[11px] text-zinc-400 leading-snug space-y-1.5">
+                            <div>
+                              {codexOpenAiStatus && !codexOpenAiStatus.installed
+                                ? "Cài `@openai/codex` trên Hub server rồi đăng nhập ChatGPT để dùng Codex chính chủ."
+                                : "Đăng nhập tài khoản ChatGPT Plus / Pro để dùng Codex chính chủ trực tiếp từ Hub."}
+                            </div>
+                            {codexOpenAiStatus?.error && (
+                              <div className="font-mono text-[10px] text-amber-300/80 break-words">
+                                {codexOpenAiStatus.error}
+                              </div>
+                            )}
+                            <Button
+                              variant="coastal"
+                              size="sm"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                onOpenSettings("runtime");
+                              }}
+                              className="w-full justify-center text-[11px] py-1"
+                            >
+                              Đăng nhập ChatGPT...
+                            </Button>
+                          </div>
+                        )}
+
+                        {/* Group 2: Antigravity */}
+                        <div className="flex items-center justify-between px-2 pt-2.5 pb-1 mt-1 border-t border-white/[0.06]">
                           <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-agy-accent">
                             <Sparkles className="w-3 h-3" />
                             Antigravity
@@ -1501,7 +1811,8 @@ export const ChatComposer = memo(function ChatComposer({
                             )}
                             {agyModels.map((m) => {
                               const selected = isAgyAcp && m.id === model;
-                              const inspected = inspectedAgyModel?.id === m.id;
+                              const inspected =
+                                activeSideProvider === "agy" && inspectedAgyModel?.id === m.id;
                               const disabled = engineLocked && !isAgyAcp;
                               const levels = getModelThinkingLevels(m);
                               const rowEffort =
@@ -1524,8 +1835,12 @@ export const ChatComposer = memo(function ChatComposer({
                                   size="sm"
                                   fullWidth
                                   disabled={disabled}
-                                  onMouseEnter={() => setInspectedAgyModelId(m.id)}
-                                  onFocus={() => setInspectedAgyModelId(m.id)}
+                                  onMouseEnter={() =>
+                                    setInspectedPanel({ provider: "agy", modelId: m.id })
+                                  }
+                                  onFocus={() =>
+                                    setInspectedPanel({ provider: "agy", modelId: m.id })
+                                  }
                                   title={
                                     disabled
                                       ? "Tạo phiên mới để chuyển sang Antigravity"
@@ -1574,14 +1889,14 @@ export const ChatComposer = memo(function ChatComposer({
                           </div>
                         )}
 
-                        {/* Group 2: Token Plan (Codex) */}
+                        {/* Group 3: Token Plan (Codex) */}
                         <div className="px-2 pt-2.5 pb-1 mt-1 border-t border-white/[0.06]">
                           <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
                             Token Plan (Codex)
                           </span>
                         </div>
 
-                        {!isAgyAcp && !models.some((m) => m.id === model) && model && (
+                        {isTokenPlan && !models.some((m) => m.id === model) && model && (
                           <Button
                             align="between"
                             variant="ghost"
@@ -1595,8 +1910,8 @@ export const ChatComposer = memo(function ChatComposer({
                           </Button>
                         )}
                         {models.map((m) => {
-                          const selected = !isAgyAcp && m.id === model;
-                          const disabled = engineLocked && isAgyAcp;
+                          const selected = isTokenPlan && m.id === model;
+                          const disabled = engineLocked && !isTokenPlan;
                           return (
                             <Button
                               align="between"
@@ -1619,10 +1934,12 @@ export const ChatComposer = memo(function ChatComposer({
                                     : undefined;
                                 setAdapterId("codex");
                                 setModel(m.id);
+                                setThinkingLevel(undefined);
                                 if (nextPerm) setPermissionMode(nextPerm);
                                 onUpdatePrefs({
                                   adapterId: "codex",
                                   model: m.id,
+                                  thinkingLevel: null,
                                   ...(nextPerm ? { permissionMode: nextPerm } : {}),
                                 });
                                 setOpenMenu(null);
@@ -1664,6 +1981,204 @@ export const ChatComposer = memo(function ChatComposer({
                         </Button>
                       </div>
                     </div>
+
+                    {/* Right Column: Codex Official Reasoning Effort + ChatGPT Quota */}
+                    {activeSideProvider === "codex-openai" && (
+                      <div className="sm:w-[256px] sm:h-full shrink-0 border-t sm:border-t-0 sm:border-l border-white/[0.08] bg-agy-sidebar/55 p-2 flex flex-col justify-between gap-2">
+                        {/* Section A: Reasoning effort for hovered/active Codex Official model */}
+                        <div className="min-h-[164px] sm:min-h-0 sm:flex-1 flex flex-col gap-1 overflow-hidden">
+                          <div className="flex items-center justify-between gap-2 px-1.5 pt-0.5 shrink-0">
+                            <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                              Reasoning effort
+                            </span>
+                            {inspectedCodexOpenAiModel && (
+                              <span
+                                className="text-[10.5px] text-zinc-400 truncate max-w-[120px]"
+                                title={inspectedCodexOpenAiModel.label}
+                              >
+                                {inspectedCodexOpenAiModel.label}
+                              </span>
+                            )}
+                          </div>
+
+                          {inspectedCodexOpenAiModel &&
+                          inspectedCodexOpenAiModel.thinkingLevels.length > 0 ? (
+                            <div className="overflow-y-auto space-y-px">
+                              {inspectedCodexOpenAiModel.thinkingLevels.map((opt) => {
+                                const isActiveModel =
+                                  isCodexOpenAi && inspectedCodexOpenAiModel.id === model;
+                                const selected = isActiveModel && opt.value === activeThinkingValue;
+                                const isDefaultForHovered =
+                                  !isActiveModel &&
+                                  opt.value ===
+                                    (thinkingLevel &&
+                                    inspectedCodexOpenAiModel.thinkingLevels.some(
+                                      (l) => l.value === thinkingLevel,
+                                    )
+                                      ? thinkingLevel
+                                      : inspectedCodexOpenAiModel.defaultThinkingLevel);
+                                const disabled = engineLocked && !isCodexOpenAi;
+                                return (
+                                  <Button
+                                    key={`${inspectedCodexOpenAiModel.id}:${opt.value}`}
+                                    align="between"
+                                    variant="ghost"
+                                    size="sm"
+                                    fullWidth
+                                    disabled={disabled}
+                                    title={opt.description}
+                                    onClick={() =>
+                                      selectCodexOpenAiModel(inspectedCodexOpenAiModel, opt.value)
+                                    }
+                                    className={cn(
+                                      "gap-2",
+                                      selected
+                                        ? "bg-white/[0.08] text-zinc-50 font-medium"
+                                        : "text-zinc-300 hover:text-zinc-100",
+                                    )}
+                                  >
+                                    <span className="truncate">{opt.name}</span>
+                                    {selected ? (
+                                      <Check className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+                                    ) : isDefaultForHovered ? (
+                                      <span className="text-[10px] text-zinc-500 shrink-0">
+                                        default
+                                      </span>
+                                    ) : null}
+                                  </Button>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div className="px-1.5 py-1 text-[11px] text-zinc-500">
+                              {inspectedCodexOpenAiModel
+                                ? "Fixed reasoning budget"
+                                : "Chọn model Codex Official để tuỳ chỉnh"}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Section B: ChatGPT Quota */}
+                        <div className="pt-2 border-t border-white/[0.08] space-y-2 shrink-0">
+                          <div className="flex items-center justify-between gap-1.5 px-1">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                                ChatGPT Quota
+                              </span>
+                              {(codexOpenAiStatus?.account?.planType ??
+                                codexOpenAiStatus?.quota?.planType) && (
+                                <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9.5px] font-medium text-amber-200 truncate">
+                                  {codexOpenAiStatus?.account?.planType ??
+                                    codexOpenAiStatus?.quota?.planType}
+                                </span>
+                              )}
+                            </div>
+                            {onRefreshCodexOpenAiQuota && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onRefreshCodexOpenAiQuota(true);
+                                }}
+                                disabled={codexOpenAiQuotaLoading}
+                                title="Làm mới quota ChatGPT"
+                                className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50 shrink-0"
+                              >
+                                <RefreshCw
+                                  className={cn(
+                                    "w-3 h-3",
+                                    codexOpenAiQuotaLoading && "animate-spin",
+                                  )}
+                                />
+                              </button>
+                            )}
+                          </div>
+
+                          {codexOpenAiQuotaLoading && !codexOpenAiStatus?.quota?.available ? (
+                            <div className="px-1 py-1 text-[10.5px] text-zinc-500 flex items-center gap-1.5">
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                              <span>Đang tải quota...</span>
+                            </div>
+                          ) : codexOpenAiStatus?.quota?.available &&
+                            codexOpenAiStatus.quota.buckets.length > 0 ? (
+                            <div className="space-y-2 px-1 max-h-36 overflow-y-auto">
+                              {codexOpenAiStatus.quota.buckets.map((bucket) => (
+                                <div key={bucket.limitId} className="space-y-1">
+                                  {codexOpenAiStatus.quota!.buckets.length > 1 && (
+                                    <div className="text-[10px] font-medium text-zinc-400 truncate">
+                                      {bucket.limitName}
+                                    </div>
+                                  )}
+                                  {bucket.windows.map((w) => {
+                                    const rem = Math.max(
+                                      0,
+                                      Math.min(100, Math.round(w.remainingPercent)),
+                                    );
+                                    const barTone =
+                                      rem >= 50
+                                        ? "bg-emerald-400"
+                                        : rem >= 15
+                                          ? "bg-amber-400"
+                                          : "bg-rose-400";
+                                    const pctTone =
+                                      rem >= 50
+                                        ? "text-emerald-300"
+                                        : rem >= 15
+                                          ? "text-amber-300"
+                                          : "text-rose-300";
+                                    const resetLabel = w.resetsAt
+                                      ? formatQuotaReset(new Date(w.resetsAt).toISOString())
+                                      : undefined;
+                                    return (
+                                      <div key={`${bucket.limitId}:${w.id}`} className="space-y-1">
+                                        <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                                          <span className="text-zinc-300 truncate">{w.label}</span>
+                                          <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px]">
+                                            {resetLabel && (
+                                              <span className="text-zinc-500">{resetLabel}</span>
+                                            )}
+                                            <span className={pctTone}>{rem}%</span>
+                                          </div>
+                                        </div>
+                                        <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                                          <div
+                                            className={cn(
+                                              "h-full rounded-full transition-all",
+                                              barTone,
+                                            )}
+                                            style={{ width: `${rem}%` }}
+                                          />
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="px-1 py-1 text-[10.5px] text-zinc-500 flex items-center justify-between gap-2">
+                              <span>
+                                {codexOpenAiStatus?.quota?.error
+                                  ? codexOpenAiStatus.quota.error
+                                  : "Chưa có dữ liệu quota"}
+                              </span>
+                              {onRefreshCodexOpenAiQuota && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onRefreshCodexOpenAiQuota(true);
+                                  }}
+                                  className="text-amber-200 hover:text-amber-100 shrink-0"
+                                >
+                                  Tải
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
 
                     {/* Right Column: Thinking Effort + Antigravity Quota */}
                     {showAgySidePanel && (
