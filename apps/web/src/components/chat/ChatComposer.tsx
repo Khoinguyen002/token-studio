@@ -256,6 +256,56 @@ function ProviderLogo({ src, className }: { src: string; className: string }) {
   return <img src={src} alt="" className={className} />;
 }
 
+function InlineEffortSelect({
+  value,
+  options,
+  selected,
+  disabled,
+  ariaLabel,
+  onChange,
+}: {
+  value: string;
+  options: Array<{ value: string; name: string; description?: string }>;
+  selected: boolean;
+  disabled: boolean;
+  ariaLabel: string;
+  onChange: (nextValue: string) => void;
+}) {
+  return (
+    <div
+      className={cn(
+        "relative inline-flex items-center rounded-full border transition-colors",
+        selected
+          ? "border-white/[0.1] bg-white/[0.06] text-coastal-300 hover:bg-white/[0.11] hover:border-white/[0.16]"
+          : "border-transparent bg-transparent text-zinc-400 hover:border-white/[0.09] hover:bg-white/[0.07] hover:text-zinc-200",
+        disabled && "pointer-events-none",
+      )}
+      onClick={(e) => e.stopPropagation()}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <select
+        aria-label={ariaLabel}
+        disabled={disabled}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="appearance-none bg-transparent pl-2 pr-5 h-[26px] md:h-[22px] text-[11px] font-medium text-current cursor-pointer focus:outline-none [color-scheme:dark] disabled:cursor-not-allowed"
+      >
+        {options.map((level) => (
+          <option
+            key={level.value}
+            value={level.value}
+            title={level.description}
+            className="bg-agy-surface text-zinc-100"
+          >
+            {level.name}
+          </option>
+        ))}
+      </select>
+      <ChevronDown className="w-3 h-3 pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 opacity-70" />
+    </div>
+  );
+}
+
 export const ChatComposer = memo(function ChatComposer({
   session,
   isMobile = false,
@@ -1784,10 +1834,10 @@ export const ChatComposer = memo(function ChatComposer({
                               const selected = isCodexOpenAi && m.id === model;
                               const disabled = engineLocked && !isCodexOpenAi;
                               const levels = m.thinkingLevels ?? [];
-                              const rowEffort =
+                              const rowEffortValue =
                                 levels.length > 0
                                   ? selected
-                                    ? activeThinkingLabel
+                                    ? activeThinkingValue
                                     : (levels.find(
                                         (l) =>
                                           l.value ===
@@ -1795,44 +1845,61 @@ export const ChatComposer = memo(function ChatComposer({
                                           levels.some((x) => x.value === thinkingLevel)
                                             ? thinkingLevel
                                             : m.defaultThinkingLevel),
-                                      )?.name ?? levels[0]?.name)
-                                  : null;
+                                      )?.value ??
+                                        levels.find((l) => l.value === "medium")?.value ??
+                                        levels[0]?.value)
+                                  : undefined;
+                              const rowEffortLabel = rowEffortValue
+                                ? (levels.find((l) => l.value === rowEffortValue)?.name ??
+                                    rowEffortValue)
+                                : null;
                               return (
-                                <Button
-                                  align="between"
+                                <div
                                   key={`codex-openai:${m.id}`}
-                                  variant="ghost"
-                                  size="sm"
-                                  fullWidth
-                                  disabled={disabled}
-                                  title={
-                                    disabled
-                                      ? "Tạo phiên mới để chuyển sang Codex"
-                                      : m.description
-                                  }
-                                  onClick={() => selectCodexOpenAiModel(m)}
                                   className={cn(
-                                    "gap-2",
+                                    "group flex items-center justify-between gap-1 rounded-full h-[34px] md:h-[32px] transition-colors duration-150",
                                     selected
                                       ? "bg-white/[0.08] text-zinc-50 font-medium"
-                                        : "text-zinc-300 hover:text-zinc-100",
+                                      : "text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100",
+                                    disabled && "opacity-45",
                                   )}
                                 >
-                                  <span className="truncate">{m.label}</span>
-                                  <span className="flex items-center gap-1.5 shrink-0">
-                                    {rowEffort && (
+                                  <button
+                                    type="button"
+                                    disabled={disabled}
+                                    title={
+                                      disabled
+                                        ? "Tạo phiên mới để chuyển sang Codex"
+                                        : m.description
+                                    }
+                                    onClick={() => selectCodexOpenAiModel(m)}
+                                    className="flex-1 min-w-0 h-full inline-flex items-center pl-[12px] pr-1 text-left text-[12px] font-medium truncate outline-none rounded-l-full focus-visible:ring-2 focus-visible:ring-agy-accent/40 disabled:pointer-events-none"
+                                  >
+                                    <span className="truncate">{m.label}</span>
+                                  </button>
+                                  <div className="flex items-center gap-1 pr-2 shrink-0">
+                                    {levels.length > 1 && rowEffortValue ? (
+                                      <InlineEffortSelect
+                                        value={rowEffortValue}
+                                        options={levels}
+                                        selected={selected}
+                                        disabled={disabled}
+                                        ariaLabel={`Reasoning effort cho ${m.label}`}
+                                        onChange={(val) => selectCodexOpenAiModel(m, val)}
+                                      />
+                                    ) : rowEffortLabel ? (
                                       <span
                                         className={cn(
-                                          "text-[10.5px]",
+                                          "text-[10.5px] px-1",
                                           selected ? "text-coastal-300" : "text-zinc-500",
                                         )}
                                       >
-                                        {rowEffort}
+                                        {rowEffortLabel}
                                       </span>
-                                    )}
-                                    {selected && <Check className="w-3.5 h-3.5 text-amber-400" />}
-                                  </span>
-                                </Button>
+                                    ) : null}
+                                    {selected && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                                  </div>
+                                </div>
                               );
                             })}
                           </>
@@ -1909,54 +1976,72 @@ export const ChatComposer = memo(function ChatComposer({
                               const selected = isAgyAcp && m.id === model;
                               const disabled = engineLocked && !isAgyAcp;
                               const levels = getModelThinkingLevels(m);
-                              const rowEffort =
+                              const rowEffortValue =
                                 levels.length > 0
                                   ? selected
-                                    ? activeThinkingLabel
+                                    ? activeThinkingValue
                                     : (levels.find(
                                         (l) =>
                                           l.value ===
-                                          (thinkingLevel && levels.some((x) => x.value === thinkingLevel)
+                                          (thinkingLevel &&
+                                          levels.some((x) => x.value === thinkingLevel)
                                             ? thinkingLevel
                                             : m.defaultThinkingLevel),
-                                      )?.name ?? levels[0]?.name)
-                                  : null;
+                                      )?.value ??
+                                        levels.find((l) => l.value === "high")?.value ??
+                                        levels[0]?.value)
+                                  : undefined;
+                              const rowEffortLabel = rowEffortValue
+                                ? (levels.find((l) => l.value === rowEffortValue)?.name ??
+                                    rowEffortValue)
+                                : null;
                               return (
-                                <Button
-                                  align="between"
+                                <div
                                   key={`agy:${m.id}`}
-                                  variant="ghost"
-                                  size="sm"
-                                  fullWidth
-                                  disabled={disabled}
-                                  title={
-                                    disabled
-                                      ? "Tạo phiên mới để chuyển sang Antigravity"
-                                      : m.description
-                                  }
-                                  onClick={() => selectAgyModel(m)}
                                   className={cn(
-                                    "gap-2",
+                                    "group flex items-center justify-between gap-1 rounded-full h-[34px] md:h-[32px] transition-colors duration-150",
                                     selected
                                       ? "bg-white/[0.08] text-zinc-50 font-medium"
-                                        : "text-zinc-300 hover:text-zinc-100",
+                                      : "text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100",
+                                    disabled && "opacity-45",
                                   )}
                                 >
-                                  <span className="truncate">{m.label}</span>
-                                  <span className="flex items-center gap-1.5 shrink-0">
-                                    {rowEffort && (
+                                  <button
+                                    type="button"
+                                    disabled={disabled}
+                                    title={
+                                      disabled
+                                        ? "Tạo phiên mới để chuyển sang Antigravity"
+                                        : m.description
+                                    }
+                                    onClick={() => selectAgyModel(m)}
+                                    className="flex-1 min-w-0 h-full inline-flex items-center pl-[12px] pr-1 text-left text-[12px] font-medium truncate outline-none rounded-l-full focus-visible:ring-2 focus-visible:ring-agy-accent/40 disabled:pointer-events-none"
+                                  >
+                                    <span className="truncate">{m.label}</span>
+                                  </button>
+                                  <div className="flex items-center gap-1 pr-2 shrink-0">
+                                    {levels.length > 1 && rowEffortValue ? (
+                                      <InlineEffortSelect
+                                        value={rowEffortValue}
+                                        options={levels}
+                                        selected={selected}
+                                        disabled={disabled}
+                                        ariaLabel={`Thinking level cho ${m.label}`}
+                                        onChange={(val) => selectAgyModel(m, val)}
+                                      />
+                                    ) : rowEffortLabel ? (
                                       <span
                                         className={cn(
-                                          "text-[10.5px]",
+                                          "text-[10.5px] px-1",
                                           selected ? "text-coastal-300" : "text-zinc-500",
                                         )}
                                       >
-                                        {rowEffort}
+                                        {rowEffortLabel}
                                       </span>
-                                    )}
-                                    {selected && <Check className="w-3.5 h-3.5 text-amber-400" />}
-                                  </span>
-                                </Button>
+                                    ) : null}
+                                    {selected && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                                  </div>
+                                </div>
                               );
                             })}
                           </>
@@ -2052,25 +2137,6 @@ export const ChatComposer = memo(function ChatComposer({
                         </>
                       )}
                     </div>
-                    {!accountView && modelTab === adapterId && activeModelThinkingLevels.length > 0 && (
-                      <label className="flex items-center justify-between border-t border-white/10 px-2 py-1 text-xs text-zinc-400">
-                        {isAgyAcp ? "Thinking" : "Reasoning"}
-                        <select
-                          className="rounded-md bg-agy-canvas p-1.5 text-zinc-100 [color-scheme:dark]"
-                          value={activeThinkingValue}
-                          onChange={(e) => {
-                            if (isCodexOpenAi && activeCodexOpenAiModelMeta)
-                              selectCodexOpenAiModel(activeCodexOpenAiModelMeta, e.target.value);
-                            if (isAgyAcp && activeAgyModelMeta)
-                              selectAgyModel(activeAgyModelMeta, e.target.value);
-                          }}
-                        >
-                          {activeModelThinkingLevels.map((level) => (
-                            <option key={level.value} value={level.value} title={level.description}>{level.name}</option>
-                          ))}
-                        </select>
-                      </label>
-                    )}
                     {modelTab !== "codex" && (
                       <button
                         type="button"
