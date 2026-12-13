@@ -569,6 +569,14 @@ export class AgyAcpRuntimeManager {
     return this.profileStore.getDefaultAccountId() ?? undefined;
   }
 
+  getCachedDefaultModel(nodeId?: string | null, accountId?: string | null): string | undefined {
+    const key = this.hubMode
+      ? this.hubCacheKey(accountId)
+      : nodeId?.trim() || HUB_CACHE_KEY;
+    const status = this.probeCache.get(key)?.status;
+    return status?.defaultModel ?? status?.models[0]?.id;
+  }
+
   resolveHubAccountId(accountId?: string | null): string {
     return this.profileStore.resolveAccountId(accountId);
   }

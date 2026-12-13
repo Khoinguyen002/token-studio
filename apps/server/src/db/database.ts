@@ -3,7 +3,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 17;
+const CURRENT_SCHEMA_VERSION = 18;
+
+function ensureProjectDefaultModelColumns(db: DatabaseSync): void {
+  const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;
+  const colNames = new Set(projCols.map((c) => String(c.name ?? "")));
+  if (!colNames.has("default_adapter")) {
+    db.exec("ALTER TABLE projects ADD COLUMN default_adapter TEXT;");
+  }
+  if (!colNames.has("default_thinking_level")) {
+    db.exec("ALTER TABLE projects ADD COLUMN default_thinking_level TEXT;");
+  }
+}
 
 function ensureAccountIdColumns(db: DatabaseSync): void {
   const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
@@ -548,6 +559,10 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         ensureAccountIdColumns(db);
       }
 
+      if (currentVersion < 18) {
+        ensureProjectDefaultModelColumns(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -571,6 +586,7 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureThinkingLevelColumns(db);
   ensureTitleLockedColumn(db);
   ensureAccountIdColumns(db);
+  ensureProjectDefaultModelColumns(db);
   repairLocalProjectScratchWorkDirs(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;

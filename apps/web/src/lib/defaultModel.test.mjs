@@ -1,0 +1,188 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildProviderModelsCatalog,
+  formatDefaultModelSummary,
+  normalizePermissionModeForAdapter,
+  resolveEffectiveDefaultSelection,
+  resolveThinkingForUnifiedModel,
+} from "./defaultModel.ts";
+
+const sampleCatalog = buildProviderModelsCatalog({
+  tokenPlanModels: [
+    {
+      id: "deepseek-v4.1-flash",
+      label: "DeepSeek V4.1 Flash",
+      vendor: "DeepSeek",
+      tier: "fast",
+      capabilities: ["text", "reasoning", "vision"],
+    },
+    {
+      id: "glm-5.3",
+      label: "GLM 5.3",
+      vendor: "Zhipu",
+      tier: "flagship",
+      capabilities: ["text", "reasoning"],
+    },
+  ],
+  codexOpenAiStatus: {
+    installed: true,
+    codexHome: "/tmp/codex",
+    authenticated: true,
+    defaultAccountId: "acc1",
+    accounts: [
+      {
+        id: "acc1",
+        authenticated: true,
+        isDefault: true,
+        models: [
+          {
+            id: "gpt-5.4",
+            label: "GPT-5.4",
+            defaultThinkingLevel: "medium",
+            thinkingLevels: [
+              { value: "low", name: "Low" },
+              { value: "medium", name: "Medium" },
+              { value: "high", name: "High" },
+              { value: "xhigh", name: "XHigh" },
+            ],
+          },
+        ],
+      },
+    ],
+    models: [],
+    login: { status: "idle" },
+    fetchedAt: Date.now(),
+  },
+  agyStatus: {
+    nodeId: "node-1",
+    online: true,
+    installed: true,
+    versionSupported: true,
+    authenticated: true,
+    defaultAccountId: "agy1",
+    accounts: [
+      {
+        id: "agy1",
+        authenticated: true,
+        isDefault: true,
+        models: [
+          {
+            id: "gemini-4-neon",
+            label: "Gemini 4 Neon",
+            defaultThinkingLevel: "high",
+            thinkingLevels: [
+              { value: "low", name: "Low" },
+              { value: "high", name: "High" },
+              { value: "xhigh", name: "XHigh" },
+            ],
+          },
+        ],
+        thinkingLevels: [],
+      },
+    ],
+    models: [],
+    thinkingLevels: [],
+    modes: [],
+    supportsListSessions: false,
+    fetchedAt: Date.now(),
+  },
+});
+
+test("buildProviderModelsCatalog aggregates models from all 3 providers", () => {
+  assert.equal(sampleCatalog.codexOpenAi.length, 1);
+  assert.equal(sampleCatalog.codexOpenAi[0].id, "gpt-5.4");
+  assert.equal(sampleCatalog.agy.length, 1);
+  assert.equal(sampleCatalog.agy[0].id, "gemini-4-neon");
+  assert.equal(sampleCatalog.tokenPlan.length, 2);
+});
+
+test("resolveEffectiveDefaultSelection enforces Project > Node > Global bundle inheritance", () => {
+  const globalOnly = resolveEffectiveDefaultSelection({
+    global: {
+      defaultAdapter: "agy-acp",
+      defaultModel: "gemini-4-neon",
+      defaultThinkingLevel: "xhigh",
+    },
+    catalog: sampleCatalog,
+  });
+  assert.deepEqual(globalOnly, {
+    adapterId: "agy-acp",
+    model: "gemini-4-neon",
+    thinkingLevel: "xhigh",
+    source: "global",
+  });
+
+  // Node overrides global with Codex Official + high reasoning
+  const nodeOverride = resolveEffectiveDefaultSelection({
+    global: {
+      defaultAdapter: "agy-acp",
+      defaultModel: "gemini-4-neon",
+      defaultThinkingLevel: "xhigh",
+    },
+    nodeOverride: {
+      defaultAdapter: "codex-openai",
+      defaultModel: "gpt-5.4",
+      defaultThinkingLevel: "high",
+    },
+    catalog: sampleCatalog,
+  });
+  assert.deepEqual(nodeOverride, {
+    adapterId: "codex-openai",
+    model: "gpt-5.4",
+    thinkingLevel: "high",
+    source: "node",
+  });
+
+  // Project overrides to legacy Token Plan (no defaultAdapter stored) -> does NOT leak thinkingLevel or agy adapter
+  const legacyProject = resolveEffectiveDefaultSelection({
+    global: {
+      defaultAdapter: "agy-acp",
+      defaultModel: "gemini-4-neon",
+      defaultThinkingLevel: "xhigh",
+    },
+    nodeOverride: {
+      defaultAdapter: "codex-openai",
+      defaultModel: "gpt-5.4",
+      defaultThinkingLevel: "high",
+    },
+    project: {
+      defaultAdapter: null,
+      defaultModel: "deepseek-v4.1-flash",
+      defaultThinkingLevel: null,
+    },
+    catalog: sampleCatalog,
+  });
+  assert.deepEqual(legacyProject, {
+    adapterId: "codex",
+    model: "deepseek-v4.1-flash",
+    thinkingLevel: null,
+    source: "project",
+  });
+});
+
+test("resolveThinkingForUnifiedModel falls back to model default when preferred level is unsupported", () => {
+  const neon = sampleCatalog.agy[0];
+  assert.equal(resolveThinkingForUnifiedModel(neon, "xhigh"), "xhigh");
+  assert.equal(resolveThinkingForUnifiedModel(neon, "medium"), "high");
+  assert.equal(resolveThinkingForUnifiedModel(sampleCatalog.tokenPlan[0], "high"), null);
+});
+
+test("formatDefaultModelSummary & normalizePermissionModeForAdapter produce expected labels and modes", () => {
+  const summary = formatDefaultModelSummary(
+    { adapterId: "agy-acp", model: "gemini-4-neon", thinkingLevel: "xhigh" },
+    sampleCatalog,
+  );
+  assert.equal(summary.fullText, "Antigravity · Gemini 4 Neon · XHigh");
+
+  const tokenPlanSummary = formatDefaultModelSummary(
+    { adapterId: "codex", model: "deepseek-v4.1-flash", thinkingLevel: null },
+    sampleCatalog,
+  );
+  assert.equal(tokenPlanSummary.fullText, "Token Plan · DeepSeek V4.1 Flash");
+
+  assert.equal(normalizePermissionModeForAdapter("codex", "auto"), "acceptEdits");
+  assert.equal(normalizePermissionModeForAdapter("codex-openai", "default"), "acceptEdits");
+  assert.equal(normalizePermissionModeForAdapter("agy-acp", "auto"), "auto");
+  assert.equal(normalizePermissionModeForAdapter("agy-acp", "dontAsk"), "acceptEdits");
+});

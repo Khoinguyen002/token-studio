@@ -4,6 +4,7 @@ import {
   AdapterIdSchema,
   AttachedContextSchema,
   PermissionModeSchema,
+  type AdapterId,
   type UsageMetrics,
 } from "./events.js";
 import type { AttachedContext } from "./adapter.js";
@@ -30,7 +31,9 @@ export interface ProjectRecord {
   nodeId: string | null;
   exists: boolean;
   pinned: boolean;
+  defaultAdapter: AdapterId | null;
   defaultModel: string | null;
+  defaultThinkingLevel: string | null;
   systemPrompt: string | null;
   /** true = global system prompt is prepended and `systemPrompt` is appended after it. */
   appendToGlobalPrompt: boolean;
@@ -233,7 +236,9 @@ export const CreateProjectSchema = z.object({
 export const UpdateProjectSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   pinned: z.boolean().optional(),
+  defaultAdapter: AdapterIdSchema.nullable().optional(),
   defaultModel: z.string().trim().min(1).max(120).nullable().optional(),
+  defaultThinkingLevel: z.string().trim().min(1).max(60).nullable().optional(),
   systemPrompt: z.string().max(32_000).nullable().optional(),
   appendToGlobalPrompt: z.boolean().optional(),
 });
@@ -243,7 +248,7 @@ export const CreateSessionSchema = z.object({
   projectId: z.string().min(1).optional(),
   workDir: z.string().min(1).optional(),
   title: z.string().trim().min(1).max(160).optional(),
-  adapterId: AdapterIdSchema.default("codex"),
+  adapterId: AdapterIdSchema.optional(),
   accountId: z.string().trim().min(1).max(64).optional(),
   model: z.string().min(1).optional(),
   thinkingLevel: z.string().trim().min(1).max(60).optional(),

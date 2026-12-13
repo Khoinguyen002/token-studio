@@ -2,19 +2,23 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type {
-  InlineCodeColor,
-  McpPrefOverride,
-  McpServerConfig,
-  McpTestCacheEntry,
-  NodeConfigOverride,
-  RulePreference,
-  SkillPreference,
+import {
+  AdapterIdSchema,
+  type AdapterId,
+  type InlineCodeColor,
+  type McpPrefOverride,
+  type McpServerConfig,
+  type McpTestCacheEntry,
+  type NodeConfigOverride,
+  type RulePreference,
+  type SkillPreference,
 } from "@studio/protocol";
 
 export interface StoredConfig {
   tokenPlanApiKey?: string;
+  defaultAdapter?: AdapterId;
   defaultModel?: string;
+  defaultThinkingLevel?: string | null;
   systemPrompt?: string;
   maxConcurrentAgents?: number;
   openCodeServerUrl?: string;
@@ -63,7 +67,9 @@ export interface StudioRuntimeConfig {
   workspaceRoot: string;
   tokenPlanApiKey: string;
   apiKeySource: ApiKeySource;
+  defaultAdapter: AdapterId;
   defaultModel: string;
+  defaultThinkingLevel: string | null;
   systemPrompt: string;
   maxConcurrentAgents: number;
   openCodeServerUrl: string;
@@ -264,6 +270,17 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
         ? false
         : Boolean(stored.egressProxyRequired);
 
+  const rawDefaultAdapter =
+    stored.defaultAdapter?.trim() || process.env.STUDIO_DEFAULT_ADAPTER?.trim() || "codex";
+  const parsedDefaultAdapter = AdapterIdSchema.safeParse(rawDefaultAdapter);
+  const defaultAdapter: AdapterId = parsedDefaultAdapter.success
+    ? parsedDefaultAdapter.data
+    : "codex";
+  const defaultThinkingLevel =
+    stored.defaultThinkingLevel !== undefined
+      ? stored.defaultThinkingLevel?.trim() || null
+      : process.env.STUDIO_DEFAULT_THINKING_LEVEL?.trim() || null;
+
   return {
     port,
     authToken,
@@ -278,8 +295,10 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     workspaceRoot: fs.realpathSync(initialWorkspace),
     tokenPlanApiKey,
     apiKeySource,
+    defaultAdapter,
     defaultModel:
       stored.defaultModel?.trim() || process.env.STUDIO_DEFAULT_MODEL?.trim() || "glm-5.3",
+    defaultThinkingLevel,
     systemPrompt: stored.systemPrompt ?? process.env.STUDIO_SYSTEM_PROMPT ?? "",
     maxConcurrentAgents:
       stored.maxConcurrentAgents ?? Number(process.env.MAX_CONCURRENT_AGENTS ?? 2),

@@ -21,6 +21,10 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { NotifyFn } from "../components/ToastViewport";
 import { api, buildWsUrl } from "../lib/api";
+import {
+  normalizeDefaultAdapter,
+  normalizePermissionModeForAdapter,
+} from "../lib/defaultModel";
 import { reportClientLog, setClientTelemetryContext } from "../lib/telemetry";
 
 export type UnreadStatus = "completed" | "error";
@@ -366,6 +370,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
       api.listSessions({ view: "all", limit: 300 }),
       api.health(),
     ]);
+    projectsRef.current = projRes.projects;
     setAllProjects(projRes.projects);
     setAllSessions(sessRes.sessions);
     setConcurrency(healthRes.concurrency);
@@ -1057,16 +1062,47 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     (opts: {
       kind: "conversation" | "project";
       projectId?: string | null;
+      project?: ProjectRecord;
       title?: string;
       adapterId?: AdapterId;
+      accountId?: string | null;
       model?: string;
+      thinkingLevel?: string | null;
       permissionMode?: PermissionMode;
     }): SessionDetail => {
       const currentActive = activeSessionRef.current;
-      const project = opts.projectId
-        ? projectsRef.current.find((p) => p.id === opts.projectId)
-        : undefined;
+      const project =
+        opts.project ??
+        (opts.projectId
+          ? projectsRef.current.find((p) => p.id === opts.projectId)
+          : undefined);
       const now = Date.now();
+      const nextAdapterId: AdapterId =
+        opts.adapterId ?? (opts.model ? "codex" : (currentActive?.adapterId ?? "codex"));
+      const normalizedAdapter = normalizeDefaultAdapter(nextAdapterId);
+      const sameAdapterAsCurrent =
+        currentActive != null &&
+        normalizeDefaultAdapter(currentActive.adapterId) === normalizedAdapter;
+      const nextModel =
+        opts.model ?? (sameAdapterAsCurrent ? currentActive?.model : undefined) ?? "glm-5.3";
+      const nextAccountId =
+        opts.accountId !== undefined
+          ? (opts.accountId ?? undefined)
+          : sameAdapterAsCurrent
+            ? currentActive?.accountId
+            : undefined;
+      const nextThinkingLevel =
+        normalizedAdapter === "codex"
+          ? undefined
+          : opts.thinkingLevel !== undefined
+            ? (opts.thinkingLevel ?? undefined)
+            : sameAdapterAsCurrent && !opts.model
+              ? currentActive?.thinkingLevel
+              : undefined;
+      const nextPermissionMode = normalizePermissionModeForAdapter(
+        normalizedAdapter,
+        opts.permissionMode ?? currentActive?.permissionMode ?? "acceptEdits",
+      );
       return {
         id: DRAFT_SESSION_ID,
         kind: project ? "project" : "conversation",
@@ -1077,10 +1113,11 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         isScratch: !project,
         nodeId: project ? (project.nodeId ?? null) : workspaceNodeId,
         title: opts.title ?? (project ? "New Project Chat" : "New Conversation"),
-        adapterId: opts.adapterId ?? currentActive?.adapterId ?? "codex",
-        model: opts.model ?? currentActive?.model ?? "glm-5.3",
-        thinkingLevel: currentActive?.thinkingLevel,
-        permissionMode: opts.permissionMode ?? currentActive?.permissionMode ?? "acceptEdits",
+        adapterId: nextAdapterId,
+        accountId: nextAccountId,
+        model: nextModel,
+        thinkingLevel: nextThinkingLevel,
+        permissionMode: nextPermissionMode,
         pinned: false,
         archived: false,
         createdAt: now,
@@ -1098,7 +1135,9 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
       workDir?: string;
       title?: string;
       adapterId?: AdapterId;
+      accountId?: string | null;
       model?: string;
+      thinkingLevel?: string | null;
       permissionMode?: PermissionMode;
     }) => {
       fetchAbortRef.current?.abort();
@@ -1107,6 +1146,9 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         projectId: null,
         ...opts,
       });
+      explicitSelectionRef.current = true;
+      activeSessionIdRef.current = DRAFT_SESSION_ID;
+      activeSessionRef.current = draftSession;
       setActiveSessionId(DRAFT_SESSION_ID);
       setActiveSession(draftSession);
       return draftSession;
@@ -1118,9 +1160,12 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     async (
       projectId: string,
       opts?: {
+        project?: ProjectRecord;
         title?: string;
         adapterId?: AdapterId;
+        accountId?: string | null;
         model?: string;
+        thinkingLevel?: string | null;
         permissionMode?: PermissionMode;
       },
     ) => {
@@ -1130,6 +1175,9 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         projectId,
         ...opts,
       });
+      explicitSelectionRef.current = true;
+      activeSessionIdRef.current = DRAFT_SESSION_ID;
+      activeSessionRef.current = draftSession;
       setActiveSessionId(DRAFT_SESSION_ID);
       setActiveSession(draftSession);
       return draftSession;
@@ -1141,6 +1189,9 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     async (targetPath: string, name?: string, nodeId?: string | null) => {
       const targetNodeId = nodeId ?? workspaceNodeId;
       const { project } = await api.createProject({ path: targetPath, name, nodeId: targetNodeId });
+      if (!projectsRef.current.some((p) => p.id === project.id)) {
+        projectsRef.current = [project, ...projectsRef.current];
+      }
       await refreshLists();
       return project;
     },

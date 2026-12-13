@@ -1,0 +1,269 @@
+import type {
+  AdapterId,
+  AgyNodeModelOption,
+  AgyNodeStatus,
+  CodexOpenAiModelOption,
+  CodexOpenAiStatus,
+  PermissionMode,
+  TokenPlanModel,
+} from "@studio/protocol";
+
+export type ComposerAdapterId = "codex" | "codex-openai" | "agy-acp";
+
+export interface DefaultModelSelection {
+  adapterId: ComposerAdapterId;
+  model: string;
+  thinkingLevel: string | null;
+}
+
+export interface DefaultModelLayerLike {
+  defaultAdapter?: AdapterId | null;
+  defaultModel?: string | null;
+  defaultThinkingLevel?: string | null;
+}
+
+export interface ProviderThinkingOption {
+  value: string;
+  name: string;
+  description?: string;
+}
+
+export interface UnifiedModelOption {
+  adapterId: ComposerAdapterId;
+  id: string;
+  label: string;
+  suffix?: string;
+  thinkingLevels: ProviderThinkingOption[];
+  defaultThinkingLevel?: string;
+}
+
+export interface ProviderModelsCatalog {
+  codexOpenAi: UnifiedModelOption[];
+  agy: UnifiedModelOption[];
+  tokenPlan: UnifiedModelOption[];
+}
+
+export function normalizeDefaultAdapter(id?: AdapterId | string | null): ComposerAdapterId {
+  if (id === "agy-acp") return "agy-acp";
+  if (id === "codex-openai") return "codex-openai";
+  return "codex";
+}
+
+export function providerDisplayName(adapterId: ComposerAdapterId): string {
+  if (adapterId === "codex-openai") return "Codex";
+  if (adapterId === "agy-acp") return "Antigravity";
+  return "Token Plan";
+}
+
+export function normalizePermissionModeForAdapter(
+  adapterId: ComposerAdapterId,
+  mode?: PermissionMode,
+): PermissionMode {
+  if (!mode || mode === "dontAsk") return "acceptEdits";
+  if (adapterId !== "agy-acp" && (mode === "default" || mode === "auto")) {
+    return "acceptEdits";
+  }
+  return mode;
+}
+
+export function collectCodexOpenAiModels(
+  status?: CodexOpenAiStatus | null,
+): CodexOpenAiModelOption[] {
+  if (!status) return [];
+  const byId = new Map<string, CodexOpenAiModelOption>();
+  const accounts = status.accounts ?? [];
+  const defaultAcc =
+    accounts.find((a) => a.id === (status.defaultAccountId ?? status.accountId)) ??
+    accounts.find((a) => a.isDefault) ??
+    accounts[0];
+  const lists = [
+    defaultAcc?.models ?? [],
+    status.models ?? [],
+    ...accounts.map((a) => a.models ?? []),
+  ];
+  for (const list of lists) {
+    for (const m of list) {
+      if (!byId.has(m.id)) byId.set(m.id, m);
+    }
+  }
+  return [...byId.values()];
+}
+
+export function collectAgyModels(status?: AgyNodeStatus | null): AgyNodeModelOption[] {
+  if (!status) return [];
+  const byId = new Map<string, AgyNodeModelOption>();
+  const accounts = status.accounts ?? [];
+  const defaultAcc =
+    accounts.find((a) => a.id === (status.defaultAccountId ?? status.accountId)) ??
+    accounts.find((a) => a.isDefault) ??
+    accounts[0];
+  const fallbackLevels = defaultAcc?.thinkingLevels?.length
+    ? defaultAcc.thinkingLevels
+    : (status.thinkingLevels ?? []);
+  const fallbackDefaultThinking =
+    defaultAcc?.defaultThinkingLevel ?? status.defaultThinkingLevel;
+  const lists = [
+    defaultAcc?.models ?? [],
+    status.models ?? [],
+    ...accounts.map((a) => a.models ?? []),
+  ];
+  for (const list of lists) {
+    for (const m of list) {
+      if (!byId.has(m.id)) {
+        byId.set(m.id, {
+          ...m,
+          thinkingLevels: Array.isArray(m.thinkingLevels) ? m.thinkingLevels : fallbackLevels,
+          defaultThinkingLevel: m.defaultThinkingLevel ?? fallbackDefaultThinking,
+        });
+      }
+    }
+  }
+  return [...byId.values()];
+}
+
+export function buildProviderModelsCatalog(params: {
+  tokenPlanModels: TokenPlanModel[];
+  codexOpenAiStatus?: CodexOpenAiStatus | null;
+  agyStatus?: AgyNodeStatus | null;
+}): ProviderModelsCatalog {
+  const codexOpenAi: UnifiedModelOption[] = collectCodexOpenAiModels(
+    params.codexOpenAiStatus,
+  ).map((m) => ({
+    adapterId: "codex-openai",
+    id: m.id,
+    label: m.label,
+    thinkingLevels: m.thinkingLevels ?? [],
+    defaultThinkingLevel: m.defaultThinkingLevel,
+  }));
+
+  const agy: UnifiedModelOption[] = collectAgyModels(params.agyStatus).map((m) => ({
+    adapterId: "agy-acp",
+    id: m.id,
+    label: m.label,
+    thinkingLevels: m.thinkingLevels ?? [],
+    defaultThinkingLevel: m.defaultThinkingLevel,
+  }));
+
+  const tokenPlan: UnifiedModelOption[] = params.tokenPlanModels.map((m) => ({
+    adapterId: "codex",
+    id: m.id,
+    label: m.label,
+    suffix: m.tier,
+    thinkingLevels: [],
+  }));
+
+  return { codexOpenAi, agy, tokenPlan };
+}
+
+export function findUnifiedModel(
+  catalog: ProviderModelsCatalog,
+  adapterId: ComposerAdapterId,
+  modelId: string,
+): UnifiedModelOption | undefined {
+  const list =
+    adapterId === "codex-openai"
+      ? catalog.codexOpenAi
+      : adapterId === "agy-acp"
+        ? catalog.agy
+        : catalog.tokenPlan;
+  return list.find((m) => m.id === modelId);
+}
+
+export function resolveThinkingForUnifiedModel(
+  modelMeta: UnifiedModelOption | undefined,
+  preferred?: string | null,
+): string | null {
+  if (!modelMeta) {
+    return preferred?.trim() || null;
+  }
+  const levels = modelMeta.thinkingLevels;
+  if (!levels || levels.length === 0) return null;
+  if (preferred && levels.some((l) => l.value === preferred)) {
+    return preferred;
+  }
+  if (
+    modelMeta.defaultThinkingLevel &&
+    levels.some((l) => l.value === modelMeta.defaultThinkingLevel)
+  ) {
+    return modelMeta.defaultThinkingLevel;
+  }
+  const fallbackValue =
+    modelMeta.adapterId === "agy-acp"
+      ? levels.find((l) => l.value === "high")?.value
+      : levels.find((l) => l.value === "medium")?.value;
+  return fallbackValue ?? levels[0]?.value ?? null;
+}
+
+export function resolveEffectiveDefaultSelection(params: {
+  global?: DefaultModelLayerLike | null;
+  nodeOverride?: DefaultModelLayerLike | null;
+  project?: DefaultModelLayerLike | null;
+  fallbackModel?: string;
+  catalog?: ProviderModelsCatalog;
+}): DefaultModelSelection & { source: "project" | "node" | "global" } {
+  let source: "project" | "node" | "global" = "global";
+  let rawAdapter: AdapterId | null | undefined;
+  let rawModel: string | null | undefined;
+  let rawThinking: string | null | undefined;
+
+  if (params.project?.defaultModel) {
+    source = "project";
+    rawAdapter = params.project.defaultAdapter;
+    rawModel = params.project.defaultModel;
+    rawThinking = params.project.defaultThinkingLevel;
+  } else if (params.nodeOverride?.defaultModel) {
+    source = "node";
+    rawAdapter = params.nodeOverride.defaultAdapter;
+    rawModel = params.nodeOverride.defaultModel;
+    rawThinking = params.nodeOverride.defaultThinkingLevel;
+  } else {
+    source = "global";
+    rawAdapter = params.global?.defaultAdapter;
+    rawModel = params.global?.defaultModel;
+    rawThinking = params.global?.defaultThinkingLevel;
+  }
+
+  const adapterId = normalizeDefaultAdapter(rawAdapter);
+  const model = rawModel?.trim() || params.fallbackModel || "glm-5.3";
+  let thinkingLevel: string | null = null;
+
+  if (adapterId === "agy-acp" || adapterId === "codex-openai") {
+    const meta = params.catalog ? findUnifiedModel(params.catalog, adapterId, model) : undefined;
+    thinkingLevel = meta
+      ? resolveThinkingForUnifiedModel(meta, rawThinking)
+      : (rawThinking?.trim() || null);
+  }
+
+  return { adapterId, model, thinkingLevel, source };
+}
+
+export function formatDefaultModelSummary(
+  selection: DefaultModelSelection,
+  catalog: ProviderModelsCatalog,
+): {
+  providerLabel: string;
+  modelLabel: string;
+  thinkingLabel: string | null;
+  fullText: string;
+} {
+  const providerLabel = providerDisplayName(selection.adapterId);
+  const meta = findUnifiedModel(catalog, selection.adapterId, selection.model);
+  const modelLabel = meta?.label ?? selection.model;
+  let thinkingLabel: string | null = null;
+  if (selection.adapterId !== "codex") {
+    const effThinking = meta
+      ? resolveThinkingForUnifiedModel(meta, selection.thinkingLevel)
+      : selection.thinkingLevel;
+    if (effThinking) {
+      thinkingLabel =
+        meta?.thinkingLevels.find((l) => l.value === effThinking)?.name ?? effThinking;
+    }
+  }
+  const parts = [providerLabel, modelLabel, ...(thinkingLabel ? [thinkingLabel] : [])];
+  return {
+    providerLabel,
+    modelLabel,
+    thinkingLabel,
+    fullText: parts.join(" · "),
+  };
+}

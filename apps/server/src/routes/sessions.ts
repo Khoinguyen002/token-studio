@@ -6,7 +6,9 @@ import {
   EnqueueMessageSchema,
   RevertSessionSchema,
   UpdateSessionSchema,
+  type AdapterId,
   type AttachedContext,
+  type ProjectRecord,
 } from "@studio/protocol";
 import type { Hono } from "hono";
 import {
@@ -54,6 +56,84 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
     return c.json({ sessions });
   });
 
+  const adapterFamilyOf = (id: string) =>
+    id === "agy-acp" ? "agy-acp" : id === "codex-openai" ? "codex-openai" : "token-plan";
+
+  const resolveNewSessionDefaults = (opts: {
+    project?: ProjectRecord | null;
+    nodeId?: string | null;
+    adapterId?: AdapterId;
+    accountId?: string;
+    model?: string;
+    thinkingLevel?: string;
+  }): {
+    adapterId: AdapterId;
+    accountId: string | null;
+    model: string;
+    thinkingLevel: string | null;
+  } => {
+    const nodeOv = opts.nodeId ? config.nodeOverrides?.[opts.nodeId] : undefined;
+    const configured: {
+      adapterId: AdapterId;
+      model: string;
+      thinkingLevel: string | null;
+    } = opts.project?.defaultModel
+      ? {
+          adapterId: opts.project.defaultAdapter ?? "codex",
+          model: opts.project.defaultModel,
+          thinkingLevel: opts.project.defaultThinkingLevel ?? null,
+        }
+      : nodeOv?.defaultModel
+        ? {
+            adapterId: nodeOv.defaultAdapter ?? "codex",
+            model: nodeOv.defaultModel,
+            thinkingLevel: nodeOv.defaultThinkingLevel ?? null,
+          }
+        : {
+            adapterId: config.defaultAdapter ?? "codex",
+            model: config.defaultModel,
+            thinkingLevel: config.defaultThinkingLevel ?? null,
+          };
+
+    const adapterId: AdapterId = opts.adapterId ?? configured.adapterId;
+    const accountId =
+      opts.accountId ??
+      (adapterId === "codex-openai"
+        ? deps.codexOpenAiService?.getDefaultAccountId()
+        : adapterId === "agy-acp"
+          ? deps.agyManager?.getDefaultHubAccountId()
+          : undefined) ??
+      null;
+
+    const sameFamily = adapterFamilyOf(adapterId) === adapterFamilyOf(configured.adapterId);
+    const supportsThinking = adapterId === "agy-acp" || adapterId === "codex-openai";
+
+    let model: string;
+    if (opts.model) {
+      model = opts.model;
+    } else if (sameFamily) {
+      model = configured.model;
+    } else if (adapterId === "codex-openai") {
+      model = deps.codexOpenAiService?.getCachedDefaultModel(accountId ?? undefined) ?? "gpt-5.4";
+    } else if (adapterId === "agy-acp") {
+      model =
+        deps.agyManager?.getCachedDefaultModel(opts.nodeId, accountId) ??
+        "gemini-2.5-pro";
+    } else {
+      model =
+        !config.defaultAdapter || adapterFamilyOf(config.defaultAdapter) === "token-plan"
+          ? config.defaultModel
+          : "glm-5.3";
+    }
+
+    const thinkingLevel = supportsThinking
+      ? (opts.thinkingLevel ??
+          (sameFamily && model === configured.model ? configured.thinkingLevel : null))
+      : null;
+
+    return { adapterId, accountId, model, thinkingLevel };
+  };
+
   app.post("/api/sessions", async (c) => {
     const parsed = CreateSessionSchema.safeParse(await c.req.json());
     if (!parsed.success) {
@@ -93,13 +173,14 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           return c.json({ error: "nodeId does not match the project's node." }, 400);
         }
 
-        const defaultAccountId =
-          d.accountId ??
-          (d.adapterId === "codex-openai"
-            ? deps.codexOpenAiService.getDefaultAccountId()
-            : d.adapterId === "agy-acp"
-              ? deps.agyManager.getDefaultHubAccountId()
-              : undefined);
+        const resolved = resolveNewSessionDefaults({
+          project,
+          nodeId: project.nodeId,
+          adapterId: d.adapterId,
+          accountId: d.accountId,
+          model: d.model,
+          thinkingLevel: d.thinkingLevel,
+        });
         const session = repo.createSession({
           id,
           kind: "project",
@@ -108,17 +189,10 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           isScratch: true,
           nodeId: project.nodeId,
           title: d.title ?? "New Project Chat",
-          adapterId: d.adapterId,
-          accountId: defaultAccountId ?? null,
-          model:
-            d.model ??
-            (d.adapterId === "codex-openai"
-              ? (deps.codexOpenAiService.getCachedDefaultModel(defaultAccountId) ?? "gpt-5.4")
-              : undefined) ??
-            project.defaultModel ??
-            (project.nodeId ? config.nodeOverrides[project.nodeId]?.defaultModel : undefined) ??
-            config.defaultModel,
-          thinkingLevel: d.thinkingLevel ?? null,
+          adapterId: resolved.adapterId,
+          accountId: resolved.accountId,
+          model: resolved.model,
+          thinkingLevel: resolved.thinkingLevel,
           permissionMode: d.permissionMode,
           externalSessionId: d.externalSessionId ?? null,
         });
@@ -136,13 +210,13 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         return c.json({ error: "nodeId is required (Pure Hub mode)." }, 400);
       }
 
-      const defaultAccountId =
-        d.accountId ??
-        (d.adapterId === "codex-openai"
-          ? deps.codexOpenAiService.getDefaultAccountId()
-          : d.adapterId === "agy-acp"
-            ? deps.agyManager.getDefaultHubAccountId()
-            : undefined);
+      const resolved = resolveNewSessionDefaults({
+        nodeId: d.nodeId,
+        adapterId: d.adapterId,
+        accountId: d.accountId,
+        model: d.model,
+        thinkingLevel: d.thinkingLevel,
+      });
       const session = repo.createSession({
         id,
         kind: "conversation",
@@ -151,16 +225,10 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         isScratch: true,
         nodeId: d.nodeId,
         title: d.title ?? "New Conversation",
-        adapterId: d.adapterId,
-        accountId: defaultAccountId ?? null,
-        model:
-          d.model ??
-          (d.adapterId === "codex-openai"
-            ? (deps.codexOpenAiService.getCachedDefaultModel(defaultAccountId) ?? "gpt-5.4")
-            : undefined) ??
-          config.nodeOverrides[d.nodeId]?.defaultModel ??
-          config.defaultModel,
-        thinkingLevel: d.thinkingLevel ?? null,
+        adapterId: resolved.adapterId,
+        accountId: resolved.accountId,
+        model: resolved.model,
+        thinkingLevel: resolved.thinkingLevel,
         permissionMode: d.permissionMode,
         externalSessionId: d.externalSessionId ?? null,
       });

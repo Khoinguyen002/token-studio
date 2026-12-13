@@ -5,6 +5,7 @@ import {
   type AgyNodeStatus,
   type CodexOpenAiStatus,
   type FleetHubInfo,
+  type ProjectRecord,
   type SessionContextStats,
   type RemoteNodeSummary,
   type SlashCommandItem,
@@ -30,6 +31,10 @@ import { Button } from "./components/ui/Button";
 import { DRAFT_SESSION_ID, useStudioSessions } from "./hooks/useStudioSessions";
 import { useVisualViewport } from "./hooks/useVisualViewport";
 import { api, initClientToken, type HealthResponse } from "./lib/api";
+import {
+  buildProviderModelsCatalog,
+  resolveEffectiveDefaultSelection,
+} from "./lib/defaultModel";
 import { lazyWithRetry } from "./lib/lazyWithRetry";
 
 const AddProjectModal = lazyWithRetry(() =>
@@ -1105,10 +1110,50 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const isSubmittingActive = Boolean(
     activeSession && studio.submittingSessionId === activeSession.id,
   );
-  const defaultNewModel =
-    health?.nodeOverrides?.[workspaceNodeId]?.defaultModel ||
-    health?.defaultModel ||
-    visibleModels[0]?.id;
+  const providerModelsCatalog = useMemo(
+    () =>
+      buildProviderModelsCatalog({
+        tokenPlanModels: models,
+        codexOpenAiStatus,
+        agyStatus: activeAgyNodeStatus,
+      }),
+    [models, codexOpenAiStatus, activeAgyNodeStatus],
+  );
+
+  const resolveNewChatDefaults = useCallback(
+    (project?: ProjectRecord | null) => {
+      const targetNodeId = project?.nodeId ?? workspaceNodeId;
+      const resolved = resolveEffectiveDefaultSelection({
+        global: health,
+        nodeOverride: targetNodeId ? health?.nodeOverrides?.[targetNodeId] : null,
+        project,
+        fallbackModel: visibleModels[0]?.id ?? "glm-5.3",
+        catalog: providerModelsCatalog,
+      });
+      const accountId =
+        resolved.adapterId === "agy-acp"
+          ? (activeAgyNodeStatus?.defaultAccountId ?? activeAgyNodeStatus?.accountId ?? null)
+          : resolved.adapterId === "codex-openai"
+            ? (codexOpenAiStatus?.defaultAccountId ?? codexOpenAiStatus?.accountId ?? null)
+            : null;
+      return {
+        adapterId: resolved.adapterId,
+        accountId,
+        model: resolved.model,
+        thinkingLevel: resolved.thinkingLevel,
+      };
+    },
+    [
+      workspaceNodeId,
+      health,
+      visibleModels,
+      providerModelsCatalog,
+      activeAgyNodeStatus?.defaultAccountId,
+      activeAgyNodeStatus?.accountId,
+      codexOpenAiStatus?.defaultAccountId,
+      codexOpenAiStatus?.accountId,
+    ],
+  );
 
   useEffect(() => {
     const mode = health?.inlineCodeColor ?? "amber";
@@ -1274,7 +1319,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         onSelectSession={(id) => studio.selectSession(id)}
         onCreateConversation={async () => {
           try {
-            await studio.createConversation({ model: defaultNewModel });
+            await studio.createConversation(resolveNewChatDefaults(null));
           } catch (err) {
             showToast(
               err instanceof Error ? err.message : "Failed to create conversation",
@@ -1284,9 +1329,10 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         }}
         onCreateProjectChat={async (projectId) => {
           try {
-            const proj = studio.projects.find((p) => p.id === projectId);
+            const proj = studio.projects.find((p) => p.id === projectId) ?? null;
             await studio.createProjectChat(projectId, {
-              model: proj?.defaultModel || defaultNewModel,
+              project: proj ?? undefined,
+              ...resolveNewChatDefaults(proj),
             });
           } catch (err) {
             showToast(
@@ -1473,7 +1519,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         }}
         onCreateConversation={async () => {
           try {
-            await studio.createConversation({ model: defaultNewModel });
+            await studio.createConversation(resolveNewChatDefaults(null));
           } catch (err) {
             showToast(
               err instanceof Error ? err.message : "Failed to create conversation",
@@ -1687,7 +1733,10 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             onToast={showToast}
             onConfirm={async (targetPath, name) => {
               const project = await studio.addProject(targetPath, name, workspaceNodeId);
-              await studio.createProjectChat(project.id, { model: defaultNewModel });
+              await studio.createProjectChat(project.id, {
+                project,
+                ...resolveNewChatDefaults(project),
+              });
               showToast(`Đã thêm project "${project.name}".`, "success");
             }}
           />
@@ -1731,6 +1780,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
               setCodexOpenAiStatus(next);
               persistCodexOpenAiStatus(next);
             }}
+            agyStatus={activeAgyNodeStatus}
+            agyStatusLoading={agyStatusLoading}
+            onRefreshAgyStatus={(force) => void refreshAgyNodeStatus(force ?? true)}
             onAgyHubChanged={() => {
               void refreshAgyNodeStatus(true);
               void refreshAgyQuota(true);

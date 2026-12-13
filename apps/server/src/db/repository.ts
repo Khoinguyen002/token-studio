@@ -35,7 +35,9 @@ interface RawProjectRow {
   path: string;
   node_id?: string | null;
   pinned: number;
+  default_adapter?: string | null;
   default_model?: string | null;
+  default_thinking_level?: string | null;
   system_prompt?: string | null;
   append_to_global?: number | null;
   created_at: number;
@@ -125,7 +127,9 @@ function mapProjectRow(row: RawProjectRow, activeCounts?: Map<string, number>): 
     nodeId,
     exists,
     pinned: Boolean(row.pinned),
+    defaultAdapter: row.default_adapter ? (String(row.default_adapter) as AdapterId) : null,
     defaultModel: row.default_model ? String(row.default_model) : null,
+    defaultThinkingLevel: row.default_thinking_level ? String(row.default_thinking_level) : null,
     systemPrompt: row.system_prompt != null ? String(row.system_prompt) : null,
     appendToGlobalPrompt: row.append_to_global == null ? true : Boolean(row.append_to_global),
     createdAt: Number(row.created_at),
@@ -405,7 +409,9 @@ export class StudioRepository {
     patch: {
       name?: string;
       pinned?: boolean;
+      defaultAdapter?: AdapterId | null;
       defaultModel?: string | null;
+      defaultThinkingLevel?: string | null;
       systemPrompt?: string | null;
       appendToGlobalPrompt?: boolean;
     },
@@ -417,6 +423,18 @@ export class StudioRepository {
       patch.defaultModel !== undefined
         ? patch.defaultModel?.trim() || null
         : current.defaultModel;
+    const nextDefaultAdapter: AdapterId | null =
+      nextDefaultModel === null
+        ? null
+        : patch.defaultAdapter !== undefined
+          ? patch.defaultAdapter ?? null
+          : current.defaultAdapter;
+    const nextDefaultThinkingLevel =
+      nextDefaultModel === null
+        ? null
+        : patch.defaultThinkingLevel !== undefined
+          ? patch.defaultThinkingLevel?.trim() || null
+          : current.defaultThinkingLevel;
     const nextSystemPrompt =
       patch.systemPrompt !== undefined ? patch.systemPrompt : current.systemPrompt;
     const nextAppendToGlobal =
@@ -426,13 +444,15 @@ export class StudioRepository {
     this.db
       .prepare(
         `UPDATE projects
-         SET name = ?, pinned = ?, default_model = ?, system_prompt = ?, append_to_global = ?, updated_at = ?
+         SET name = ?, pinned = ?, default_adapter = ?, default_model = ?, default_thinking_level = ?, system_prompt = ?, append_to_global = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
         patch.name !== undefined ? patch.name.trim() : current.name,
         patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : current.pinned ? 1 : 0,
+        nextDefaultAdapter,
         nextDefaultModel,
+        nextDefaultThinkingLevel,
         nextSystemPrompt,
         nextAppendToGlobal ? 1 : 0,
         now,

@@ -1,9 +1,11 @@
 import type {
   AdapterStatus,
+  AgyNodeStatus,
   CodexOpenAiStatus,
   DiscoveredRule,
   DiscoveredSkill,
   McpScope,
+  NodeConfigOverride,
   ProjectRecord,
   PublicMcpSecretEntry,
   PublicMcpServerConfig,
@@ -37,8 +39,18 @@ import {
 } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { api, type SettingsResponse } from "../lib/api";
+import {
+  buildProviderModelsCatalog,
+  findUnifiedModel,
+  formatDefaultModelSummary,
+  normalizeDefaultAdapter,
+  resolveEffectiveDefaultSelection,
+  resolveThinkingForUnifiedModel,
+  type DefaultModelSelection,
+} from "../lib/defaultModel";
 import { lazyWithRetry } from "../lib/lazyWithRetry";
 import { AndroidAppSettingsTab } from "./AndroidAppSettingsTab";
+import { DefaultModelPicker, DefaultProviderLogo } from "./DefaultModelPicker";
 import { McpSettingsTab, RulesSettingsTab, SkillsSettingsTab } from "./ExtensionsSettingsTabs";
 import { ModalShell } from "./ModalShell";
 import { NotificationsSettingsTab } from "./NotificationsSettingsTab";
@@ -78,6 +90,9 @@ interface SettingsModalProps {
   codexOpenAiQuotaLoading?: boolean;
   onRefreshCodexOpenAiQuota?: (force?: boolean, accountId?: string) => void;
   onCodexOpenAiStatusChange?: (status: CodexOpenAiStatus | null) => void;
+  agyStatus?: AgyNodeStatus | null;
+  agyStatusLoading?: boolean;
+  onRefreshAgyStatus?: (force?: boolean) => void;
   onAgyHubChanged?: () => void;
   nightDiscountActive: boolean;
   onRefreshModels?: () => Promise<void>;
@@ -207,6 +222,9 @@ export function SettingsModal({
   codexOpenAiQuotaLoading = false,
   onRefreshCodexOpenAiQuota,
   onCodexOpenAiStatusChange,
+  agyStatus = null,
+  agyStatusLoading = false,
+  onRefreshAgyStatus,
   onAgyHubChanged,
   nightDiscountActive,
   onRefreshModels,
@@ -318,7 +336,11 @@ export function SettingsModal({
   };
 
   // Global draft state
-  const [defaultModel, setDefaultModel] = useState("glm-5.3");
+  const [defaultSelection, setDefaultSelection] = useState<DefaultModelSelection>({
+    adapterId: "codex",
+    model: "glm-5.3",
+    thinkingLevel: null,
+  });
   const [systemPrompt, setSystemPrompt] = useState("");
   const [maxConcurrent, setMaxConcurrent] = useState(2);
 
@@ -333,7 +355,11 @@ export function SettingsModal({
   // Project-level override draft state
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [projInheritModel, setProjInheritModel] = useState(true);
-  const [projModelOverride, setProjModelOverride] = useState("glm-5.3");
+  const [projModelSelection, setProjModelSelection] = useState<DefaultModelSelection>({
+    adapterId: "codex",
+    model: "glm-5.3",
+    thinkingLevel: null,
+  });
   const [projInheritPrompt, setProjInheritPrompt] = useState(true);
   const [projPromptOverride, setProjPromptOverride] = useState("");
 
@@ -341,20 +367,14 @@ export function SettingsModal({
   const [saving, setSaving] = useState(false);
 
   // Node-level config layer (global > node > project)
-  const [nodeOverrides, setNodeOverrides] = useState<
-    Record<
-      string,
-      {
-        defaultModel?: string | null;
-        systemPrompt?: string | null;
-        appendToGlobalPrompt?: boolean;
-        agyAcpBinary?: string | null;
-      }
-    >
-  >({});
+  const [nodeOverrides, setNodeOverrides] = useState<Record<string, NodeConfigOverride>>({});
   const [selectedNodeId, setSelectedNodeId] = useState("");
   const [nodeInheritModel, setNodeInheritModel] = useState(true);
-  const [nodeModelOverride, setNodeModelOverride] = useState("");
+  const [nodeModelSelection, setNodeModelSelection] = useState<DefaultModelSelection>({
+    adapterId: "codex",
+    model: "glm-5.3",
+    thinkingLevel: null,
+  });
   const [nodeInheritPrompt, setNodeInheritPrompt] = useState(true);
   const [nodePromptOverride, setNodePromptOverride] = useState("");
   const [nodeAgyBinary, setNodeAgyBinary] = useState("");
@@ -364,6 +384,15 @@ export function SettingsModal({
   const [inlineCodeCustomColor, setInlineCodeCustomColor] = useState("#cabca5");
 
   const modelById = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
+  const providerModelsCatalog = useMemo(
+    () =>
+      buildProviderModelsCatalog({
+        tokenPlanModels: models,
+        codexOpenAiStatus,
+        agyStatus,
+      }),
+    [models, codexOpenAiStatus, agyStatus],
+  );
 
   const loadGlobalExtensions = useCallback(async (refresh = false) => {
     setLoadingGlobalExtensions(true);
@@ -448,6 +477,14 @@ export function SettingsModal({
   loadGlobalExtensionsRef.current = loadGlobalExtensions;
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
+  const codexStatusRef = useRef(codexOpenAiStatus);
+  codexStatusRef.current = codexOpenAiStatus;
+  const agyStatusRef = useRef(agyStatus);
+  agyStatusRef.current = agyStatus;
+  const onRefreshCodexRef = useRef(onRefreshCodexOpenAiStatus);
+  onRefreshCodexRef.current = onRefreshCodexOpenAiStatus;
+  const onRefreshAgyRef = useRef(onRefreshAgyStatus);
+  onRefreshAgyRef.current = onRefreshAgyStatus;
 
   // Load global settings & initialize active tab/project ONLY when the modal opens
   // (or when caller explicitly requests a new initialTab/initialProjectId).
@@ -466,6 +503,12 @@ export function SettingsModal({
     );
     setLeftSearch("");
     void loadGlobalExtensionsRef.current(false);
+    if (!codexStatusRef.current) {
+      onRefreshCodexRef.current?.(false);
+    }
+    if (!agyStatusRef.current) {
+      onRefreshAgyRef.current?.(false);
+    }
 
     const curProjects = projectsRef.current;
     const curNodes = nodesRef.current;
@@ -486,7 +529,12 @@ export function SettingsModal({
       .settings()
       .then((s) => {
         setSettings(s);
-        setDefaultModel(s.defaultModel || "glm-5.3");
+        const normAdapter = normalizeDefaultAdapter(s.defaultAdapter);
+        setDefaultSelection({
+          adapterId: normAdapter,
+          model: s.defaultModel || "glm-5.3",
+          thinkingLevel: normAdapter === "codex" ? null : (s.defaultThinkingLevel ?? null),
+        });
         setSystemPrompt(s.systemPrompt ?? "");
         setMaxConcurrent(s.maxConcurrentAgents);
         setNodeOverrides(s.nodeOverrides ?? {});
@@ -546,16 +594,44 @@ export function SettingsModal({
     void loadNodeExtensions(selectedNode.id, false);
   }, [open, activeTab, selectedNode?.id, loadNodeExtensions]);
 
+  const projInheritedSelection = useMemo(
+    () =>
+      resolveEffectiveDefaultSelection({
+        global: {
+          defaultAdapter: defaultSelection.adapterId,
+          defaultModel: defaultSelection.model,
+          defaultThinkingLevel: defaultSelection.thinkingLevel,
+        },
+        nodeOverride: selectedProject?.nodeId ? nodeOverrides[selectedProject.nodeId] : null,
+        catalog: providerModelsCatalog,
+      }),
+    [defaultSelection, nodeOverrides, selectedProject?.nodeId, providerModelsCatalog],
+  );
+
   // Hydrate project override fields whenever the selected project changes
   const projSyncKey = selectedProject
-    ? `${selectedProject.id}|${selectedProject.defaultModel ?? ""}|${selectedProject.systemPrompt ?? ""}|${selectedProject.appendToGlobalPrompt !== false}`
+    ? `${selectedProject.id}|${selectedProject.defaultAdapter ?? ""}|${selectedProject.defaultModel ?? ""}|${selectedProject.defaultThinkingLevel ?? ""}|${selectedProject.systemPrompt ?? ""}|${selectedProject.appendToGlobalPrompt !== false}`
     : "";
   const [prevProjSyncKey, setPrevProjSyncKey] = useState("");
   if (selectedProject && prevProjSyncKey !== projSyncKey) {
     setPrevProjSyncKey(projSyncKey);
     const hasModelOverride = Boolean(selectedProject.defaultModel);
+    const projAdapter = normalizeDefaultAdapter(selectedProject.defaultAdapter);
     setProjInheritModel(!hasModelOverride);
-    setProjModelOverride(selectedProject.defaultModel ?? defaultModel);
+    setProjModelSelection(
+      hasModelOverride
+        ? {
+            adapterId: projAdapter,
+            model: selectedProject.defaultModel!,
+            thinkingLevel:
+              projAdapter === "codex" ? null : (selectedProject.defaultThinkingLevel ?? null),
+          }
+        : {
+            adapterId: projInheritedSelection.adapterId,
+            model: projInheritedSelection.model,
+            thinkingLevel: projInheritedSelection.thinkingLevel,
+          },
+    );
     setProjInheritPrompt(selectedProject.appendToGlobalPrompt !== false);
     setProjPromptOverride(selectedProject.systemPrompt ?? "");
   }
@@ -563,13 +639,24 @@ export function SettingsModal({
   // Hydrate node override fields whenever the selected node (or saved overrides) change
   const selectedNodeOv = selectedNode ? nodeOverrides[selectedNode.id] : undefined;
   const nodeSyncKey = selectedNode
-    ? `${selectedNode.id}|${selectedNodeOv?.defaultModel ?? ""}|${selectedNodeOv?.systemPrompt ?? ""}|${selectedNodeOv?.appendToGlobalPrompt !== false}|${selectedNodeOv?.agyAcpBinary ?? ""}`
+    ? `${selectedNode.id}|${selectedNodeOv?.defaultAdapter ?? ""}|${selectedNodeOv?.defaultModel ?? ""}|${selectedNodeOv?.defaultThinkingLevel ?? ""}|${selectedNodeOv?.systemPrompt ?? ""}|${selectedNodeOv?.appendToGlobalPrompt !== false}|${selectedNodeOv?.agyAcpBinary ?? ""}`
     : "";
   const [prevNodeSyncKey, setPrevNodeSyncKey] = useState("");
   if (selectedNode && prevNodeSyncKey !== nodeSyncKey) {
     setPrevNodeSyncKey(nodeSyncKey);
-    setNodeInheritModel(!selectedNodeOv?.defaultModel);
-    setNodeModelOverride(selectedNodeOv?.defaultModel ?? defaultModel);
+    const hasNodeModel = Boolean(selectedNodeOv?.defaultModel);
+    const nodeAdapter = normalizeDefaultAdapter(selectedNodeOv?.defaultAdapter);
+    setNodeInheritModel(!hasNodeModel);
+    setNodeModelSelection(
+      hasNodeModel
+        ? {
+            adapterId: nodeAdapter,
+            model: selectedNodeOv!.defaultModel!,
+            thinkingLevel:
+              nodeAdapter === "codex" ? null : (selectedNodeOv?.defaultThinkingLevel ?? null),
+          }
+        : defaultSelection,
+    );
     setNodeInheritPrompt(selectedNodeOv?.appendToGlobalPrompt !== false);
     setNodePromptOverride(selectedNodeOv?.systemPrompt ?? "");
     setNodeAgyBinary(selectedNodeOv?.agyAcpBinary ?? "");
@@ -682,6 +769,22 @@ export function SettingsModal({
     }
   };
 
+  const handleRefreshAllProviders = async () => {
+    setRefreshingModels(true);
+    try {
+      await Promise.all([
+        onRefreshModels?.(),
+        Promise.resolve(onRefreshCodexOpenAiStatus?.(true)),
+        Promise.resolve(onRefreshAgyStatus?.(true)),
+      ]);
+      onToast("Đã đồng bộ danh sách model từ tất cả providers.", "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to refresh provider models", "error");
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
+
   const handleSaveGlobal = async () => {
     if (emptySelection) {
       onToast("Chọn ít nhất 1 model sang cột Selected hoặc bấm All trước khi lưu.", "warning");
@@ -689,8 +792,21 @@ export function SettingsModal({
     }
     setSaving(true);
     try {
+      const savedThinking =
+        defaultSelection.adapterId === "codex"
+          ? null
+          : resolveThinkingForUnifiedModel(
+              findUnifiedModel(
+                providerModelsCatalog,
+                defaultSelection.adapterId,
+                defaultSelection.model,
+              ),
+              defaultSelection.thinkingLevel,
+            );
       await api.updateSettings({
-        defaultModel,
+        defaultAdapter: defaultSelection.adapterId,
+        defaultModel: defaultSelection.model,
+        defaultThinkingLevel: savedThinking,
         systemPrompt,
         maxConcurrentAgents: maxConcurrent,
         enabledModels: isDefaultAllOrder ? null : selectedModels.map((m) => m.id),
@@ -710,8 +826,21 @@ export function SettingsModal({
     if (!selectedProject) return;
     setSaving(true);
     try {
+      const savedProjThinking =
+        projInheritModel || projModelSelection.adapterId === "codex"
+          ? null
+          : resolveThinkingForUnifiedModel(
+              findUnifiedModel(
+                providerModelsCatalog,
+                projModelSelection.adapterId,
+                projModelSelection.model,
+              ),
+              projModelSelection.thinkingLevel,
+            );
       await api.updateProject(selectedProject.id, {
-        defaultModel: projInheritModel ? null : projModelOverride,
+        defaultAdapter: projInheritModel ? null : projModelSelection.adapterId,
+        defaultModel: projInheritModel ? null : projModelSelection.model,
+        defaultThinkingLevel: savedProjThinking,
         systemPrompt: projPromptOverride.trim() ? projPromptOverride : null,
         appendToGlobalPrompt: projInheritPrompt,
       });
@@ -728,10 +857,23 @@ export function SettingsModal({
     if (!selectedNode) return;
     setSaving(true);
     try {
-      const next = {
+      const savedNodeThinking =
+        nodeInheritModel || nodeModelSelection.adapterId === "codex"
+          ? null
+          : resolveThinkingForUnifiedModel(
+              findUnifiedModel(
+                providerModelsCatalog,
+                nodeModelSelection.adapterId,
+                nodeModelSelection.model,
+              ),
+              nodeModelSelection.thinkingLevel,
+            );
+      const next: Record<string, NodeConfigOverride> = {
         ...nodeOverrides,
         [selectedNode.id]: {
-          defaultModel: nodeInheritModel ? null : nodeModelOverride,
+          defaultAdapter: nodeInheritModel ? null : nodeModelSelection.adapterId,
+          defaultModel: nodeInheritModel ? null : nodeModelSelection.model,
+          defaultThinkingLevel: savedNodeThinking,
           systemPrompt: nodePromptOverride.trim() ? nodePromptOverride : null,
           appendToGlobalPrompt: nodeInheritPrompt,
           agyAcpBinary: nodeAgyBinary.trim() ? nodeAgyBinary.trim() : null,
@@ -748,8 +890,17 @@ export function SettingsModal({
     }
   };
 
-  const globalModelLabel =
-    models.find((m) => m.id === defaultModel)?.label ?? defaultModel;
+  const globalDefaultSummary = useMemo(
+    () => formatDefaultModelSummary(defaultSelection, providerModelsCatalog),
+    [defaultSelection, providerModelsCatalog],
+  );
+  const projInheritedSummary = useMemo(
+    () => formatDefaultModelSummary(projInheritedSelection, providerModelsCatalog),
+    [projInheritedSelection, providerModelsCatalog],
+  );
+  const providersLoading = Boolean(
+    refreshingModels || codexOpenAiStatusLoading || agyStatusLoading,
+  );
 
   const tabs: Array<{ id: SettingsTab; label: string; icon: typeof Globe; badge?: string }> = [
     { id: "global", label: "Global", icon: Globe },
@@ -915,24 +1066,17 @@ export function SettingsModal({
                     <label className="text-xs font-medium text-zinc-200">
                       Global Default Model
                     </label>
-                    <select
-                      value={defaultModel}
-                      onChange={(e) => setDefaultModel(e.target.value)}
-                      className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                    >
-                      {!models.some((m) => m.id === defaultModel) && defaultModel && (
-                        <option value={defaultModel} className="bg-agy-surface">
-                          {defaultModel}
-                        </option>
-                      )}
-                      {models.map((m) => (
-                        <option key={m.id} value={m.id} className="bg-agy-surface">
-                          {m.label} ({m.tier})
-                        </option>
-                      ))}
-                    </select>
+                    <DefaultModelPicker
+                      value={defaultSelection}
+                      catalog={providerModelsCatalog}
+                      onChange={setDefaultSelection}
+                      variant="global"
+                      loadingProviders={providersLoading}
+                      onRefreshProviders={() => void handleRefreshAllProviders()}
+                      ariaLabelPrefix="Global default"
+                    />
                     <p className="text-[11px] text-zinc-500">
-                      Dùng mặc định cho mọi Conversation mới và mọi Project đang kế thừa Global.
+                      Dùng mặc định cho mọi Conversation mới và mọi Node / Project đang kế thừa Global.
                     </p>
                   </div>
 
@@ -1190,8 +1334,15 @@ export function SettingsModal({
                                 Default Model
                               </span>
                               {projInheritModel ? (
-                                <span className="text-[11px] font-mono text-zinc-300 px-2 py-0.5 rounded-md bg-agy-code/80 border border-white/[0.06] truncate">
-                                  {globalModelLabel}
+                                <span
+                                  title={projInheritedSummary.fullText}
+                                  className="inline-flex items-center gap-1.5 text-[11px] font-mono text-zinc-300 px-2 py-0.5 rounded-md bg-agy-code/80 border border-white/[0.06] truncate max-w-64"
+                                >
+                                  <DefaultProviderLogo
+                                    adapterId={projInheritedSelection.adapterId}
+                                    className="size-3.5 shrink-0"
+                                  />
+                                  <span className="truncate">{projInheritedSummary.fullText}</span>
                                 </span>
                               ) : (
                                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-full border bg-amber-500/15 border-amber-400/35 text-amber-300">
@@ -1218,7 +1369,16 @@ export function SettingsModal({
                                 variant="bare"
                                 size="auto"
                                 aria-pressed={!projInheritModel}
-                                onClick={() => setProjInheritModel(false)}
+                                onClick={() => {
+                                  if (projInheritModel) {
+                                    setProjModelSelection({
+                                      adapterId: projInheritedSelection.adapterId,
+                                      model: projInheritedSelection.model,
+                                      thinkingLevel: projInheritedSelection.thinkingLevel,
+                                    });
+                                  }
+                                  setProjInheritModel(false);
+                                }}
                                 className={`min-h-8 sm:min-h-0 px-2.5 py-1 ${
                                   !projInheritModel
                                     ? "bg-agy-elevated text-zinc-100"
@@ -1231,22 +1391,14 @@ export function SettingsModal({
                           </div>
 
                           {!projInheritModel && (
-                            <select
-                              value={projModelOverride}
-                              onChange={(e) => setProjModelOverride(e.target.value)}
-                              className="w-full bg-agy-canvas border border-white/[0.09] rounded-lg px-2.5 py-2 sm:py-1.5 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                            >
-                              {!models.some((m) => m.id === projModelOverride) && projModelOverride && (
-                                <option value={projModelOverride} className="bg-agy-surface">
-                                  {projModelOverride}
-                                </option>
-                              )}
-                              {models.map((m) => (
-                                <option key={m.id} value={m.id} className="bg-agy-surface">
-                                  {m.label} ({m.tier})
-                                </option>
-                              ))}
-                            </select>
+                            <DefaultModelPicker
+                              value={projModelSelection}
+                              catalog={providerModelsCatalog}
+                              onChange={setProjModelSelection}
+                              variant="card"
+                              loadingProviders={providersLoading}
+                              ariaLabelPrefix="Project default"
+                            />
                           )}
                         </div>
 
@@ -1728,8 +1880,15 @@ export function SettingsModal({
                         Default Model
                       </span>
                       {nodeInheritModel ? (
-                        <span className="text-[11px] font-mono text-zinc-300 px-2 py-0.5 rounded-md bg-agy-code/80 border border-white/[0.06] truncate">
-                          {globalModelLabel}
+                        <span
+                          title={globalDefaultSummary.fullText}
+                          className="inline-flex items-center gap-1.5 text-[11px] font-mono text-zinc-300 px-2 py-0.5 rounded-md bg-agy-code/80 border border-white/[0.06] truncate max-w-52"
+                        >
+                          <DefaultProviderLogo
+                            adapterId={defaultSelection.adapterId}
+                            className="size-3.5 shrink-0"
+                          />
+                          <span className="truncate">{globalDefaultSummary.fullText}</span>
                         </span>
                       ) : (
                         <span className="text-[10px] font-mono px-2 py-0.5 rounded-full border bg-amber-500/15 border-amber-400/35 text-amber-300">
@@ -1756,7 +1915,12 @@ export function SettingsModal({
                         variant="bare"
                         size="auto"
                         aria-pressed={!nodeInheritModel}
-                        onClick={() => setNodeInheritModel(false)}
+                        onClick={() => {
+                          if (nodeInheritModel) {
+                            setNodeModelSelection(defaultSelection);
+                          }
+                          setNodeInheritModel(false);
+                        }}
                         className={`min-h-8 sm:min-h-0 px-2.5 py-1 ${
                           !nodeInheritModel
                             ? "bg-agy-elevated text-zinc-100"
@@ -1769,22 +1933,14 @@ export function SettingsModal({
                   </div>
 
                   {!nodeInheritModel && (
-                    <select
-                      value={nodeModelOverride}
-                      onChange={(e) => setNodeModelOverride(e.target.value)}
-                      className="w-full bg-agy-canvas border border-white/[0.09] rounded-lg px-2.5 py-2 sm:py-1.5 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                    >
-                      {!models.some((m) => m.id === nodeModelOverride) && nodeModelOverride && (
-                        <option value={nodeModelOverride} className="bg-agy-surface">
-                          {nodeModelOverride}
-                        </option>
-                      )}
-                      {models.map((m) => (
-                        <option key={m.id} value={m.id} className="bg-agy-surface">
-                          {m.label} ({m.tier})
-                        </option>
-                      ))}
-                    </select>
+                    <DefaultModelPicker
+                      value={nodeModelSelection}
+                      catalog={providerModelsCatalog}
+                      onChange={setNodeModelSelection}
+                      variant="card"
+                      loadingProviders={providersLoading}
+                      ariaLabelPrefix="Node default"
+                    />
                   )}
                 </div>
 

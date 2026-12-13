@@ -27,6 +27,7 @@ import type {
   McpRunOn,
   McpScope,
   McpToolSummary,
+  NodeConfigOverride,
   NodePowerAction,
   NodePowerResult,
   NodeUnlockKeyringResult,
@@ -158,11 +159,10 @@ export interface HealthResponse {
   apiKeyConfigured: boolean;
   apiKeySource: "env" | "config" | "none";
   authMode: "token" | "cf-access";
+  defaultAdapter?: AdapterId;
   defaultModel?: string;
-  nodeOverrides?: Record<
-    string,
-    { defaultModel?: string | null; systemPrompt?: string | null; appendToGlobalPrompt?: boolean }
-  >;
+  defaultThinkingLevel?: string | null;
+  nodeOverrides?: Record<string, NodeConfigOverride>;
   inlineCodeColor?: "coastal" | "amber" | "zinc" | "accent" | "custom";
   inlineCodeCustomColor?: string;
   region: string;
@@ -194,17 +194,16 @@ export interface SettingsResponse {
   apiKeyConfigured: boolean;
   apiKeySource: "env" | "config" | "none";
   authMode: "token" | "cf-access";
+  defaultAdapter?: AdapterId;
   defaultModel: string;
+  defaultThinkingLevel?: string | null;
   systemPrompt: string;
   maxConcurrentAgents: number;
   openCodeServerUrl: string;
   acpCommand: string;
   acpArgs: string;
   enabledModels: string[] | null;
-  nodeOverrides: Record<
-    string,
-    { defaultModel?: string | null; systemPrompt?: string | null; appendToGlobalPrompt?: boolean }
-  >;
+  nodeOverrides: Record<string, NodeConfigOverride>;
   inlineCodeColor: "coastal" | "amber" | "zinc" | "accent" | "custom";
   inlineCodeCustomColor: string;
   egressProxyConfigured: boolean;
@@ -251,17 +250,16 @@ export const api = {
     }>(refresh ? "/api/models?refresh=1" : "/api/models"),
   settings: () => requestJson<SettingsResponse>("/api/settings"),
   updateSettings: (payload: {
+    defaultAdapter?: AdapterId;
     defaultModel?: string;
+    defaultThinkingLevel?: string | null;
     systemPrompt?: string;
     maxConcurrentAgents?: number;
     openCodeServerUrl?: string;
     acpCommand?: string;
     acpArgs?: string;
     enabledModels?: string[] | null;
-    nodeOverrides?: Record<
-      string,
-      { defaultModel?: string | null; systemPrompt?: string | null; appendToGlobalPrompt?: boolean }
-    >;
+    nodeOverrides?: Record<string, NodeConfigOverride>;
     inlineCodeColor?: "coastal" | "amber" | "zinc" | "accent" | "custom";
     inlineCodeCustomColor?: string;
     egressProxyUrl?: string | null;
@@ -293,7 +291,9 @@ export const api = {
     payload: {
       name?: string;
       pinned?: boolean;
+      defaultAdapter?: AdapterId | null;
       defaultModel?: string | null;
+      defaultThinkingLevel?: string | null;
       systemPrompt?: string | null;
       appendToGlobalPrompt?: boolean;
     },

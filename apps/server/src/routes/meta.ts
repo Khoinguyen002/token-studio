@@ -73,7 +73,9 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       apiKeyConfigured: Boolean(config.tokenPlanApiKey),
       apiKeySource: config.apiKeySource,
       authMode: config.authMode,
+      defaultAdapter: config.defaultAdapter,
       defaultModel: config.defaultModel,
+      defaultThinkingLevel: config.defaultThinkingLevel,
       nodeOverrides: config.nodeOverrides,
       inlineCodeColor: config.inlineCodeColor,
       inlineCodeCustomColor: config.inlineCodeCustomColor,
@@ -111,7 +113,9 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       apiKeyConfigured: Boolean(config.tokenPlanApiKey),
       apiKeySource: config.apiKeySource,
       authMode: config.authMode,
+      defaultAdapter: config.defaultAdapter,
       defaultModel: config.defaultModel,
+      defaultThinkingLevel: config.defaultThinkingLevel,
       systemPrompt: config.systemPrompt,
       maxConcurrentAgents: config.maxConcurrentAgents,
       openCodeServerUrl: config.openCodeServerUrl,
@@ -197,9 +201,22 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
 
     const d = body.data;
     const toSave: Record<string, unknown> = {};
+    if (d.defaultAdapter !== undefined) {
+      config.defaultAdapter = d.defaultAdapter;
+      toSave.defaultAdapter = d.defaultAdapter;
+      if (d.defaultAdapter === "codex" && d.defaultThinkingLevel === undefined) {
+        config.defaultThinkingLevel = null;
+        toSave.defaultThinkingLevel = null;
+      }
+    }
     if (d.defaultModel !== undefined) {
       config.defaultModel = d.defaultModel;
       toSave.defaultModel = d.defaultModel;
+    }
+    if (d.defaultThinkingLevel !== undefined) {
+      const normalizedThinking = d.defaultThinkingLevel?.trim() || null;
+      config.defaultThinkingLevel = normalizedThinking;
+      toSave.defaultThinkingLevel = normalizedThinking;
     }
     if (d.systemPrompt !== undefined) {
       config.systemPrompt = d.systemPrompt;
@@ -283,7 +300,9 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       apiKeyConfigured: Boolean(config.tokenPlanApiKey),
       apiKeySource: config.apiKeySource,
       authMode: config.authMode,
+      defaultAdapter: config.defaultAdapter,
       defaultModel: config.defaultModel,
+      defaultThinkingLevel: config.defaultThinkingLevel,
       systemPrompt: config.systemPrompt,
       maxConcurrentAgents: config.maxConcurrentAgents,
       openCodeServerUrl: config.openCodeServerUrl,
