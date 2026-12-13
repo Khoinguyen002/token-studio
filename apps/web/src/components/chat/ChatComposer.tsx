@@ -26,7 +26,6 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
-  ChevronRight,
   FileCode2,
   FileText,
   Folder,
@@ -361,7 +360,6 @@ export const ChatComposer = memo(function ChatComposer({
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
   const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | null>(null);
   const [modelTab, setModelTab] = useState<AdapterId>("codex");
-  const [accountView, setAccountView] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -577,10 +575,6 @@ export const ChatComposer = memo(function ChatComposer({
     ? (activeModelThinkingLevels.find((t) => t.value === activeThinkingValue)?.name ??
        activeThinkingValue)
     : undefined;
-
-  const accountName = modelTab === "codex-openai"
-    ? activeCodexAccount?.account?.email || activeCodexAccount?.label
-    : activeAgyAccount?.email || activeAgyAccount?.label;
 
   const selectAgyModel = (
     targetModel: AgyNodeModelOption,
@@ -1692,7 +1686,6 @@ export const ChatComposer = memo(function ChatComposer({
                     setOpenMenu(opening ? "model" : null);
                     if (opening) {
                       setModelTab(isCodexOpenAi ? "codex-openai" : isAgyAcp ? "agy-acp" : "codex");
-                      setAccountView(false);
                       if (
                         codexOpenAiStatus?.installed &&
                         codexOpenAiStatus?.authenticated &&
@@ -1747,9 +1740,9 @@ export const ChatComposer = memo(function ChatComposer({
                   <div
                     role="dialog"
                     aria-label="Chọn model"
-                    className="fixed inset-x-0 bottom-0 z-50 flex h-[min(480px,85dvh)] flex-col overflow-hidden rounded-t-2xl border border-white/10 bg-agy-canvas p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:absolute sm:inset-x-auto sm:left-0 sm:bottom-full sm:mb-2 sm:h-[min(420px,calc(100dvh-7rem))] sm:w-[360px] sm:max-w-[calc(100vw-2rem)] sm:rounded-xl"
+                    className="fixed inset-x-0 bottom-0 z-50 flex h-[min(540px,85dvh)] flex-col overflow-hidden rounded-t-2xl border border-white/10 bg-agy-canvas p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:absolute sm:inset-x-auto sm:left-0 sm:bottom-full sm:mb-2 sm:h-[min(520px,calc(100dvh-7rem))] sm:w-[360px] sm:max-w-[calc(100vw-2rem)] sm:rounded-xl"
                   >
-                    <div className="mb-2 flex items-center gap-1">
+                    <div className="mb-2 flex items-center gap-1 shrink-0">
                       <div className="grid min-w-0 flex-1 grid-cols-3 gap-1 rounded-lg bg-white/5 p-1">
                         {([
                           ["codex-openai", "Codex", chatGptLogo],
@@ -1762,7 +1755,6 @@ export const ChatComposer = memo(function ChatComposer({
                             aria-pressed={modelTab === id}
                             onClick={() => {
                               setModelTab(id);
-                              setAccountView(false);
                             }}
                             className="flex flex-col items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-medium text-zinc-400 hover:text-white aria-pressed:bg-white/10 aria-pressed:text-white sm:flex-row"
                           >
@@ -1775,7 +1767,7 @@ export const ChatComposer = memo(function ChatComposer({
                         <X className="size-4" />
                       </button>
                     </div>
-                    <div key={modelTab} hidden={accountView} className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
+                    <div key={modelTab} className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
                       {modelTab === "codex-openai" && (
                         <>
                         <div className="flex items-center justify-between gap-1.5 px-2 pt-1.5 pb-1">
@@ -2137,25 +2129,9 @@ export const ChatComposer = memo(function ChatComposer({
                         </>
                       )}
                     </div>
-                    {modelTab !== "codex" && (
-                      <button
-                        type="button"
-                        aria-expanded={accountView}
-                        onClick={() => setAccountView(!accountView)}
-                        className="flex items-center gap-2 border-t border-white/10 px-2 py-2.5 text-xs text-zinc-300 hover:bg-white/5"
-                      >
-                        <span className="flex-1 truncate text-left">{accountView ? "Quay lại danh sách model" : accountName || "Tài khoản"}</span>
-                        <ChevronRight className={cn("size-4", accountView && "rotate-90")} />
-                      </button>
-                    )}
                     {modelTab === "codex-openai" && (
-                      <div
-                        className={cn(
-                          "min-h-0 overflow-y-auto overscroll-contain",
-                          accountView ? "flex-1" : "max-h-[38%] shrink-0",
-                        )}
-                      >
-                        {accountView && codexAccounts.length > 0 && (
+                      <div className="min-h-0 max-h-[48%] shrink-0 space-y-2 overflow-y-auto overscroll-contain">
+                        {codexAccounts.length > 0 && (
                           <div className="pt-2 border-t border-white/[0.08] space-y-1 shrink-0">
                             <div className="flex items-center justify-between gap-1.5 px-1">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -2345,13 +2321,8 @@ export const ChatComposer = memo(function ChatComposer({
                       </div>
                     )}
                     {modelTab === "agy-acp" && (
-                      <div
-                        className={cn(
-                          "min-h-0 overflow-y-auto overscroll-contain",
-                          accountView ? "flex-1" : "max-h-[38%] shrink-0",
-                        )}
-                      >
-                        {accountView && agyAccounts.length > 0 && (
+                      <div className="min-h-0 max-h-[48%] shrink-0 space-y-2 overflow-y-auto overscroll-contain">
+                        {agyAccounts.length > 0 && (
                           <div className="pt-2 border-t border-white/[0.08] space-y-1 shrink-0">
                             <div className="flex items-center justify-between gap-1.5 px-1">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -2564,7 +2535,7 @@ export const ChatComposer = memo(function ChatComposer({
                         </div>
                       </div>
                     )}
-                    {modelTab === "codex" && !accountView && (
+                    {modelTab === "codex" && (
                       <div className="mt-1 pt-1 border-t border-white/[0.07] shrink-0">
                         <Button
                           align="start"
