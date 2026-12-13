@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   assertEgressProxyReady,
@@ -18,6 +19,7 @@ import {
   CodexOpenAiAccountSchema,
   CodexOpenAiModelOptionSchema,
   CodexOpenAiQuotaSchema,
+  type AttachedContext,
   type CodexOpenAiAccount,
   type CodexOpenAiAccountSummary,
   type CodexOpenAiLoginState,
@@ -31,12 +33,21 @@ import {
   ensureSharedDirSymlink,
   unlinkIfSymlink,
 } from "../accounts/profile-store.js";
+import {
+  buildCodexTitlePrompt,
+  SessionTitleError,
+  TITLE_SYSTEM_INSTRUCTION,
+  validateGeneratedTitle,
+} from "../agent/title.js";
 import type { LoggerBus } from "../logging/bus.js";
 
 const STATUS_CACHE_TTL_MS = 5 * 60_000;
 const QUOTA_CACHE_TTL_MS = 2 * 60_000;
 const LOGIN_TIMEOUT_MS = 15 * 60_000;
+const TITLE_TIMEOUT_MS = 20_000;
 const MAX_MODEL_PAGES = 5;
+const LIGHTWEIGHT_MODEL_RE = /(?:^|[-_])(mini|spark|nano|lite|flash|fast)(?:$|[-_])/i;
+const LIGHTEST_EFFORT_ORDER = ["none", "minimal", "low", "medium"] as const;
 
 const DiskAccountCacheSchema = z.object({
   account: CodexOpenAiAccountSchema.nullable().optional(),
@@ -127,6 +138,7 @@ export class CodexOpenAiService {
   private activeLoginAccountId: string | null = null;
   private activeLoginLabel?: string;
   private activeLoginIsNew = false;
+  private readonly activeTitleClients = new Set<CodexAppServerClient>();
 
   constructor(opts: CodexOpenAiServiceOptions = {}) {
     this.cacheFilePath = opts.cacheFilePath;
@@ -1052,7 +1064,295 @@ export class CodexOpenAiService {
     return this.getStatus({ force: true });
   }
 
+  private pickTitleModelAndEffort(
+    accountId: string,
+    fallbackModel?: string,
+  ): { model: string; effort?: string; supportsVision: boolean } {
+    const models =
+      this.probeCache.get(accountId)?.status.models ?? this.diskCache.get(accountId)?.models ?? [];
+    const lightweight = models.find((m) => !m.hidden && LIGHTWEIGHT_MODEL_RE.test(m.id));
+    const trimmedFallback = fallbackModel?.trim();
+    const chosenId =
+      lightweight?.id ??
+      (trimmedFallback || undefined) ??
+      this.getCachedDefaultModel(accountId) ??
+      models[0]?.id ??
+      "gpt-5.4";
+    const meta = models.find((m) => m.id === chosenId);
+
+    let effort: string | undefined = "low";
+    if (meta && meta.thinkingLevels.length > 0) {
+      const supported = new Set(meta.thinkingLevels.map((lvl) => lvl.value));
+      const lightest = LIGHTEST_EFFORT_ORDER.find((candidate) => supported.has(candidate));
+      effort = lightest ?? meta.defaultThinkingLevel ?? meta.thinkingLevels[0]?.value;
+    }
+
+    return {
+      model: chosenId,
+      ...(effort ? { effort } : {}),
+      supportsVision: meta?.supportsVision ?? true,
+    };
+  }
+
+  /**
+   * Generates an ultra-short session title directly via an isolated, ephemeral
+   * `codex app-server` turn (read-only, no shell/web_search/MCP tools, no retry loop).
+   * Always routes through the configured egress proxy (fail-closed) and uses the
+   * exact Codex account profile associated with the session.
+   */
+  async generateSessionTitle(params: {
+    prompt: string;
+    attachedContext?: AttachedContext[];
+    accountId?: string | null;
+    fallbackModel?: string;
+    workDir?: string;
+    timeoutMs?: number;
+  }): Promise<{ title: string; model: string }> {
+    const binaryPath = this.resolveBinary();
+    if (!binaryPath) {
+      throw new SessionTitleError("Binary `codex` not found on Hub server.");
+    }
+
+    const { accountId, codexHome } = this.resolveAccountHome(params.accountId);
+    const startEpoch = this.accountEpoch.get(accountId) ?? 0;
+    const { model, effort, supportsVision } = this.pickTitleModelAndEffort(
+      accountId,
+      params.fallbackModel,
+    );
+
+    const titlePrompt = buildCodexTitlePrompt(params.prompt, params.attachedContext, {
+      includeImages: supportsVision,
+    });
+    if (!titlePrompt) {
+      throw new SessionTitleError("No prompt text or readable attachments to title.");
+    }
+
+    const proxyEnv = await this.ensureEgressProxyReady();
+
+    let cwd = "";
+    let tempCwd: string | null = null;
+    if (params.workDir?.trim()) {
+      try {
+        if (fs.statSync(params.workDir).isDirectory()) {
+          cwd = params.workDir;
+        }
+      } catch {
+        // fall through to temp scratch dir
+      }
+    }
+    if (!cwd) {
+      tempCwd = fs.mkdtempSync(path.join(os.tmpdir(), "studio-codex-title-"));
+      cwd = tempCwd;
+    }
+
+    const timeoutMs = Math.max(2_000, params.timeoutMs ?? TITLE_TIMEOUT_MS);
+    const deadline = Date.now() + timeoutMs;
+    const remainingMs = () => Math.max(1_000, deadline - Date.now());
+
+    let deltaText = "";
+    let completedItemText = "";
+    let activeThreadId: string | undefined;
+    let activeTurnId: string | undefined;
+    let settled = false;
+    let resolveTurn!: (turnObj: Record<string, unknown>) => void;
+    let rejectTurn!: (err: Error) => void;
+    const turnDone = new Promise<Record<string, unknown>>((resolve, reject) => {
+      resolveTurn = resolve;
+      rejectTurn = reject;
+    });
+    // Prevent unhandledRejection if handshake fails and triggers onClose before `await turnDone`.
+    turnDone.catch(() => {});
+
+    const settleSuccess = (turnObj: Record<string, unknown>) => {
+      if (settled) return;
+      settled = true;
+      resolveTurn(turnObj);
+    };
+    const settleFailure = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      rejectTurn(err);
+    };
+
+    const client = new CodexAppServerClient({
+      binaryPath,
+      args: [
+        "-c",
+        `cli_auth_credentials_store="file"`,
+        "-c",
+        `approval_policy="never"`,
+        "-c",
+        `sandbox_mode="read-only"`,
+        "-c",
+        `web_search="disabled"`,
+        "-c",
+        "features.shell_tool=false",
+        "-c",
+        "features.view_image=false",
+        "-c",
+        "mcp_servers={}",
+        "app-server",
+        "--listen",
+        "stdio://",
+      ],
+      cwd,
+      env: buildCodexOpenAiEnv(codexHome, proxyEnv),
+      spawner: this.spawner,
+      onServerRequest: (method) => {
+        if (
+          method === "item/commandExecution/requestApproval" ||
+          method === "item/fileChange/requestApproval"
+        ) {
+          return { decision: "decline" };
+        }
+        if (method === "execCommandApproval" || method === "applyPatchApproval") {
+          return { decision: "denied" };
+        }
+        if (method === "mcpServer/elicitation/request") {
+          return { action: "cancel" };
+        }
+        if (method === "item/permissions/requestApproval") {
+          return { permissions: {}, scope: "turn" };
+        }
+        return {};
+      },
+      onNotification: (method, rawParams) => {
+        const p =
+          rawParams && typeof rawParams === "object"
+            ? (rawParams as Record<string, unknown>)
+            : {};
+        if (method === "item/agentMessage/delta") {
+          const delta = typeof p.delta === "string" ? p.delta : "";
+          if (delta) deltaText += delta;
+          return;
+        }
+        if (method === "item/completed") {
+          const item =
+            p.item && typeof p.item === "object" ? (p.item as Record<string, unknown>) : null;
+          if (item && item.type === "agentMessage" && typeof item.text === "string" && item.text) {
+            completedItemText = item.text;
+          }
+          return;
+        }
+        if (method === "error") {
+          if (p.willRetry === true) return;
+          const errObj =
+            p.error && typeof p.error === "object" ? (p.error as Record<string, unknown>) : {};
+          const msg =
+            (typeof errObj.message === "string" && errObj.message) ||
+            (typeof p.message === "string" && p.message) ||
+            "Codex title generation error.";
+          settleFailure(new SessionTitleError(msg));
+          return;
+        }
+        if (method === "turn/completed") {
+          const turnObj =
+            p.turn && typeof p.turn === "object" ? (p.turn as Record<string, unknown>) : {};
+          const completedId = typeof turnObj.id === "string" ? turnObj.id : undefined;
+          if (!activeTurnId || !completedId || completedId === activeTurnId) {
+            settleSuccess(turnObj);
+          }
+        }
+      },
+      onClose: ({ code, stderr, error }) => {
+        settleFailure(
+          error ??
+            new SessionTitleError(
+              stderr ||
+                `Codex title app-server closed before turn completed (code=${code === null ? "null" : String(code)}).`,
+            ),
+        );
+      },
+    });
+
+    this.activeTitleClients.add(client);
+    const timer = setTimeout(() => {
+      settleFailure(new SessionTitleError(`Codex title generation timed out after ${timeoutMs}ms.`));
+      client.close();
+    }, timeoutMs);
+    timer.unref?.();
+
+    try {
+      await client.initialize();
+
+      const startRes = await client.request<{ thread?: { id?: string } }>(
+        "thread/start",
+        {
+          model,
+          cwd,
+          approvalPolicy: "never",
+          sandbox: "read-only",
+          ephemeral: true,
+          developerInstructions: TITLE_SYSTEM_INSTRUCTION,
+        },
+        { timeoutMs: remainingMs(), retriesOnOverload: 0 },
+      );
+      activeThreadId = startRes?.thread?.id;
+      if (!activeThreadId) {
+        throw new SessionTitleError("Codex App Server did not return thread.id for title turn.");
+      }
+
+      const userInputs: Array<Record<string, unknown>> = [];
+      for (const imgPath of titlePrompt.imagePaths) {
+        userInputs.push({ type: "localImage", path: imgPath });
+      }
+      userInputs.push({ type: "text", text: titlePrompt.text, text_elements: [] });
+
+      const turnStartRes = await client.request<{ turn?: { id?: string } }>(
+        "turn/start",
+        {
+          threadId: activeThreadId,
+          model,
+          cwd,
+          approvalPolicy: "never",
+          ...(effort ? { effort } : {}),
+          input: userInputs,
+        },
+        { timeoutMs: remainingMs(), retriesOnOverload: 0 },
+      );
+      if (turnStartRes?.turn?.id) {
+        activeTurnId = turnStartRes.turn.id;
+      }
+
+      const completedTurn = await turnDone;
+      const status = typeof completedTurn.status === "string" ? completedTurn.status : "completed";
+      if (status !== "completed") {
+        const turnErr =
+          completedTurn.error && typeof completedTurn.error === "object"
+            ? (completedTurn.error as Record<string, unknown>)
+            : undefined;
+        const msg =
+          (typeof turnErr?.message === "string" && turnErr.message) ||
+          `Codex title turn ended with status=${status}.`;
+        throw new SessionTitleError(msg);
+      }
+
+      if ((this.accountEpoch.get(accountId) ?? 0) !== startEpoch) {
+        throw new SessionTitleError("Codex account state changed during title generation.");
+      }
+
+      const rawText = (completedItemText || deltaText).trim();
+      const title = validateGeneratedTitle(rawText);
+      return { title, model };
+    } finally {
+      clearTimeout(timer);
+      this.activeTitleClients.delete(client);
+      client.close();
+      if (tempCwd) {
+        try {
+          fs.rmSync(tempCwd, { recursive: true, force: true });
+        } catch {
+          // ignore temp cleanup failure
+        }
+      }
+    }
+  }
+
   disposeAll(): void {
     this.clearActiveLoginHandle();
+    for (const client of this.activeTitleClients) {
+      client.close();
+    }
+    this.activeTitleClients.clear();
   }
 }

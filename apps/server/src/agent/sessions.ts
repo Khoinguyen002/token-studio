@@ -1356,6 +1356,7 @@ export class AgentSessionManager {
       (DEFAULT_UNTITLED.has(session.title) ||
         session.title.startsWith("Session ") ||
         (truncatedPrompt.length > 0 && session.title === truncatedPrompt));
+    let codexTitlePlaceholder: string | undefined;
     if (trigger === "user" && storedTurn.seq === 1 && titleIsAuto) {
       const autoTitle = truncatedPrompt || session.title;
       this.repo.updateSession(session.id, { title: autoTitle, lastMessageAt: startedAt });
@@ -1366,7 +1367,9 @@ export class AgentSessionManager {
         updatedAt: startedAt,
         lastMessageAt: startedAt,
       });
-      // For agy-acp and codex-openai, rely on native provider titles instead of sending prompts to Alibaba LLM
+      // For agy-acp, rely on native provider titles. For codex-openai, generate a
+      // lightweight ephemeral title via Codex itself after Turn #1 completes so we
+      // never leak prompts to Alibaba or contend with Turn #1 on CODEX_HOME.
       if (requiresTokenPlanKey(params.adapterId) && Boolean(params.apiKey?.trim())) {
         this.maybeGenerateTitle({
           sessionId: session.id,
@@ -1376,6 +1379,8 @@ export class AgentSessionManager {
           apiKey: params.apiKey,
           sessionModel: session.model,
         });
+      } else if (params.adapterId === "codex-openai" && this.taskServices?.codexOpenAiService) {
+        codexTitlePlaceholder = autoTitle;
       }
     } else {
       this.broadcast({
@@ -1386,6 +1391,7 @@ export class AgentSessionManager {
       });
     }
 
+    let resolvedAttachedContext = params.attachedContext;
     let resolveDone!: () => void;
     const donePromise = new Promise<void>((resolve) => {
       resolveDone = resolve;
@@ -2080,6 +2086,7 @@ export class AgentSessionManager {
           }),
         );
       }
+      resolvedAttachedContext = turnAttachedContext;
 
       if (isHubAgyAcp) {
         const agyManager = this.taskServices?.agyManager;
@@ -2472,6 +2479,23 @@ export class AgentSessionManager {
         lastMessageAt: finishedAt,
       });
 
+      if (
+        codexTitlePlaceholder &&
+        finalStatus === "completed" &&
+        !this.shuttingDown &&
+        !this.deletingSessions.has(session.id)
+      ) {
+        this.maybeGenerateCodexTitle({
+          sessionId: session.id,
+          placeholderTitle: codexTitlePlaceholder,
+          prompt: params.prompt,
+          attachedContext: resolvedAttachedContext,
+          accountId: resolvedAccountId,
+          sessionModel: params.model,
+          workDir: session.workDir,
+        });
+      }
+
       this.scheduleQueueDrain(session.id);
       this.taskServices?.wakeupDispatcher?.onTurnFinished(session.id);
       resolveDone();
@@ -2528,6 +2552,68 @@ export class AgentSessionManager {
           "agent",
           "session.title_gen_failed",
           `Auto-title failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300),
+          { sessionId },
+        );
+      } finally {
+        this.titlingSessions.delete(sessionId);
+      }
+    })();
+  }
+
+  // Fire-and-forget Codex-native ephemeral title generation after Turn #1 finishes.
+  // Independent from Alibaba Token Plan; skips if user renamed or provider already set a title.
+  private maybeGenerateCodexTitle(params: {
+    sessionId: string;
+    placeholderTitle: string;
+    prompt: string;
+    attachedContext?: AttachedContext[];
+    accountId?: string;
+    sessionModel: string;
+    workDir?: string;
+  }): void {
+    const service = this.taskServices?.codexOpenAiService;
+    const { sessionId, placeholderTitle, prompt, attachedContext, accountId, sessionModel, workDir } = params;
+    if (!service || this.titlingSessions.has(sessionId)) return;
+    if (!prompt.trim() && !(attachedContext && attachedContext.length > 0)) return;
+
+    const pre = this.repo.getSession(sessionId);
+    if (!pre || pre.archived || pre.titleLocked || pre.title !== placeholderTitle) return;
+
+    this.titlingSessions.add(sessionId);
+    const startedAt = Date.now();
+    void (async () => {
+      try {
+        const { title, model } = await service.generateSessionTitle({
+          prompt,
+          attachedContext,
+          accountId,
+          fallbackModel: sessionModel,
+          workDir,
+        });
+        if (this.shuttingDown || this.deletingSessions.has(sessionId)) return;
+        const current = this.repo.getSession(sessionId);
+        // Only replace our own placeholder: user may have renamed/deleted/archived meanwhile.
+        if (!current || current.archived || current.titleLocked || current.title !== placeholderTitle) return;
+        const now = Date.now();
+        this.repo.updateSession(sessionId, { title });
+        this.broadcast({
+          type: "session_updated",
+          sessionId,
+          title,
+          updatedAt: now,
+          lastMessageAt: current.lastMessageAt,
+        });
+        this.obs?.bus.info(
+          "agent",
+          "session.title_generated",
+          `Auto-title via codex-openai/${model} (${now - startedAt}ms): ${title}`,
+          { sessionId, durationMs: now - startedAt, data: { model, titleChars: title.length, adapterId: "codex-openai" } },
+        );
+      } catch (err) {
+        this.obs?.bus.warn(
+          "agent",
+          "session.title_gen_failed",
+          `Codex auto-title failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300),
           { sessionId },
         );
       } finally {

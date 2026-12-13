@@ -1413,3 +1413,286 @@ test("CodexOpenAiService multi-account: isolated auth & quotas per profile, shar
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("CodexOpenAiService.generateSessionTitle: isolated ephemeral turn, picks lightweight model & effort, honors egress proxy, rejects non-label without retry", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codex-title-"));
+  const codexHome = path.join(tmpRoot, "codex-openai-home");
+  const workDir = path.join(tmpRoot, "scratch");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  // Local listener to satisfy fail-closed proxy TCP reachability check
+  const proxySrv = net.createServer((sock) => sock.destroy());
+  await new Promise((resolve) => proxySrv.listen(0, "127.0.0.1", resolve));
+  const proxyPort = proxySrv.address().port;
+
+  let nextTitleReply = '"Tối ưu popup chọn model."';
+  let approvalDecision = null;
+  let titleTurnCount = 0;
+
+  const { spawner, spawns } = createMockAppServerHarness((msg, srv) => {
+    if (msg.method === "initialize") {
+      srv.sendResponse(msg.id, { userAgent: "codex-cli/0.174.0" });
+    } else if (msg.method === "account/read") {
+      srv.sendResponse(msg.id, {
+        account: { type: "chatgpt", email: "user@example.com", planType: "plus" },
+        requiresOpenaiAuth: true,
+      });
+    } else if (msg.method === "model/list") {
+      srv.sendResponse(msg.id, {
+        data: [
+          {
+            id: "gpt-6.3-astra",
+            displayName: "GPT-6.3-Astra",
+            isDefault: true,
+            supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+          },
+          {
+            id: "gpt-5.4-mini",
+            displayName: "GPT-5.4 Mini",
+            supportedReasoningEfforts: [{ reasoningEffort: "minimal" }, { reasoningEffort: "low" }],
+          },
+        ],
+      });
+    } else if (msg.method === "account/rateLimits/read") {
+      srv.sendResponse(msg.id, { rateLimits: { planType: "plus" } });
+    } else if (msg.method === "thread/start") {
+      srv.sendResponse(msg.id, { thread: { id: `thr-title-${titleTurnCount + 1}` } });
+    } else if (msg.method === "turn/start") {
+      titleTurnCount += 1;
+      const tid = `turn-title-${titleTurnCount}`;
+      srv.sendResponse(msg.id, { turn: { id: tid } });
+      // Verify server-initiated local approval requests are strictly declined
+      srv.sendRequest(901, "item/commandExecution/requestApproval", { command: "rm -rf /" });
+      srv.sendNotification("item/agentMessage/delta", { delta: nextTitleReply });
+      srv.sendNotification("item/completed", {
+        item: { id: "msg_1", type: "agentMessage", text: nextTitleReply },
+      });
+      srv.sendNotification("turn/completed", { turn: { id: tid, status: "completed" } });
+    } else if (msg.id === 901 && msg.result) {
+      approvalDecision = msg.result.decision;
+    }
+  });
+
+  const service = new CodexOpenAiService({
+    codexHome,
+    spawner,
+    getEgressProxy: () => ({ url: `socks5h://127.0.0.1:${proxyPort}`, required: true }),
+  });
+
+  try {
+    // Warm model cache so pickTitleModelAndEffort discovers gpt-5.4-mini + minimal effort
+    await service.getStatus({ force: true });
+    const beforeSpawns = spawns.length;
+
+    const res = await service.generateSessionTitle({
+      prompt: "cái popup model selection nó hiện loạn quá, m có cách nào tối ưu ko",
+      fallbackModel: "gpt-6.3-astra",
+      workDir,
+    });
+
+    assert.equal(res.title, "Tối ưu popup chọn model");
+    assert.equal(res.model, "gpt-5.4-mini");
+    assert.equal(approvalDecision, "decline");
+    assert.equal(spawns.length, beforeSpawns + 1);
+
+    const titleSpawn = spawns[spawns.length - 1];
+    assert.ok(titleSpawn.opts.args.includes('web_search="disabled"'));
+    assert.ok(titleSpawn.opts.args.includes("features.shell_tool=false"));
+    assert.ok(titleSpawn.opts.args.includes("features.view_image=false"));
+    assert.ok(titleSpawn.opts.args.includes("mcp_servers={}"));
+    assert.equal(titleSpawn.opts.env.HTTPS_PROXY, `socks5h://127.0.0.1:${proxyPort}`);
+    assert.equal(titleSpawn.opts.cwd, workDir);
+
+    const threadStart = titleSpawn.received.find((m) => m.method === "thread/start");
+    assert.equal(threadStart?.params?.ephemeral, true);
+    assert.equal(threadStart?.params?.sandbox, "read-only");
+    assert.equal(threadStart?.params?.model, "gpt-5.4-mini");
+    const turnStart = titleSpawn.received.find((m) => m.method === "turn/start");
+    assert.equal(turnStart?.params?.effort, "minimal");
+
+    // Non-label verbose reply must be rejected cleanly with ZERO retries
+    nextTitleReply =
+      "I cannot help with that request because you should probably redesign the entire frontend architecture first and check every single CSS variable.";
+    const beforeRejectCount = titleTurnCount;
+    await assert.rejects(
+      () =>
+        service.generateSessionTitle({
+          prompt: "cái popup model selection bị lỗi",
+          fallbackModel: "gpt-6.3-astra",
+          workDir,
+        }),
+      /not a label/i,
+    );
+    assert.equal(titleTurnCount, beforeRejectCount + 1);
+  } finally {
+    service.disposeAll();
+    proxySrv.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("AgentSessionManager: generates Codex-native brief title after Turn #1 without Alibaba key, and skips if manually renamed or native title already arrived", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codex-mgr-title-"));
+  const dbPath = path.join(tmpRoot, "studio.db");
+  const codexHome = path.join(tmpRoot, "codex-openai-home");
+  const workDir = path.join(tmpRoot, "conv-1");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const db = openStudioDatabase(dbPath);
+  const repo = new StudioRepository(db);
+
+  const eventOrder = [];
+  let emitNativeTitleOnTurn1 = false;
+  let titleSpawnCount = 0;
+
+  const { spawner } = createMockAppServerHarness((msg, srv) => {
+    const isTitleSpawn = srv.opts.args.includes('web_search="disabled"');
+    if (msg.method === "initialize") {
+      srv.sendResponse(msg.id, { userAgent: "codex-cli/0.174.0" });
+    } else if (msg.method === "thread/start") {
+      if (isTitleSpawn) {
+        titleSpawnCount += 1;
+        eventOrder.push("title_thread_start");
+        srv.sendResponse(msg.id, { thread: { id: `thr-title-${titleSpawnCount}` } });
+      } else {
+        eventOrder.push("main_thread_start");
+        srv.sendResponse(msg.id, { thread: { id: `thr-main-${Date.now()}` } });
+      }
+    } else if (msg.method === "turn/start") {
+      const tid = isTitleSpawn ? "turn-title" : "turn-main";
+      srv.sendResponse(msg.id, { turn: { id: tid } });
+      if (isTitleSpawn) {
+        srv.sendNotification("item/agentMessage/delta", { delta: "Tối ưu popup chọn model" });
+        srv.sendNotification("turn/completed", { turn: { id: tid, status: "completed" } });
+        eventOrder.push("title_turn_completed");
+      } else {
+        if (emitNativeTitleOnTurn1) {
+          srv.sendNotification("thread/name/updated", { threadName: "Native Codex Title" });
+        }
+        srv.sendNotification("item/agentMessage/delta", { delta: "Đã xem xong." });
+        srv.sendNotification("turn/completed", { turn: { id: tid, status: "completed" } });
+        eventOrder.push("main_turn_completed");
+      }
+    }
+  });
+
+  const codexService = new CodexOpenAiService({ codexHome, spawner });
+  const registry = new AdapterRegistry({
+    maxConcurrentAgents: 4,
+    opencode: { getServerUrl: () => "http://127.0.0.1:4096" },
+    acp: { getCommand: () => ({ command: "echo", args: [] }) },
+    codexOpenAi: { spawner, explicitCodexHome: codexHome },
+  });
+  const manager = new AgentSessionManager(registry, repo);
+  manager.setTaskServices({
+    taskManager: undefined,
+    scheduleManager: undefined,
+    wakeupDispatcher: undefined,
+    mcpServer: undefined,
+    codexOpenAiService: codexService,
+  });
+
+  const titleUpdates = [];
+  const unsub = manager.subscribe((ev) => {
+    if (ev.type === "session_updated" && ev.title) {
+      titleUpdates.push({ sessionId: ev.sessionId, title: ev.title });
+    }
+  });
+
+  try {
+    // 1. Fresh codex-openai session with empty Alibaba apiKey -> gets brief title AFTER Turn #1 finishes
+    const sess1 = repo.createSession({
+      kind: "conversation",
+      workDir,
+      isScratch: true,
+      nodeId: "node-pc",
+      title: "New Chat",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "acceptEdits",
+    });
+
+    await manager.runTurn({
+      sessionId: sess1.id,
+      prompt: "cái popup model selection nó hiện loạn quá, m có cách nào tối ưu ko",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+    });
+
+    // Wait briefly for fire-and-forget post-turn title generation to finish
+    for (let i = 0; i < 40; i += 1) {
+      if (repo.getSession(sess1.id)?.title === "Tối ưu popup chọn model") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    assert.equal(repo.getSession(sess1.id)?.title, "Tối ưu popup chọn model");
+    assert.equal(titleSpawnCount, 1);
+    assert.ok(
+      eventOrder.indexOf("main_turn_completed") < eventOrder.indexOf("title_thread_start"),
+      `Expected title generation to start strictly after Turn #1 completed, got: ${eventOrder.join(" -> ")}`,
+    );
+    assert.ok(
+      titleUpdates.some((u) => u.sessionId === sess1.id && u.title === "Tối ưu popup chọn model"),
+    );
+
+    // 2. If native thread/name/updated already set title during Turn #1, skip ephemeral title spawn completely
+    emitNativeTitleOnTurn1 = true;
+    const sess2 = repo.createSession({
+      kind: "conversation",
+      workDir,
+      isScratch: true,
+      nodeId: "node-pc",
+      title: "New Chat",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "acceptEdits",
+    });
+
+    await manager.runTurn({
+      sessionId: sess2.id,
+      prompt: "test native title bypass",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(repo.getSession(sess2.id)?.title, "Native Codex Title");
+    assert.equal(titleSpawnCount, 1);
+
+    // 3. Turn #2 on an already-titled session and a manually renamed session must not trigger title generation
+    emitNativeTitleOnTurn1 = false;
+    const sess3 = repo.createSession({
+      kind: "conversation",
+      workDir,
+      isScratch: true,
+      nodeId: "node-pc",
+      title: "Custom Locked Name",
+      titleLocked: true,
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "acceptEdits",
+    });
+
+    await manager.runTurn({
+      sessionId: sess3.id,
+      prompt: "should never overwrite custom locked title",
+      adapterId: "codex-openai",
+      model: "gpt-6.3-astra",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert.equal(repo.getSession(sess3.id)?.title, "Custom Locked Name");
+    assert.equal(titleSpawnCount, 1);
+  } finally {
+    unsub();
+    codexService.disposeAll();
+    closeStudioDatabase(db);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

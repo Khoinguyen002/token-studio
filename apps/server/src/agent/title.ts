@@ -125,13 +125,107 @@ function buildTitleContent(
   return parts;
 }
 
-const TITLE_SYSTEM_INSTRUCTION = [
+export const TITLE_SYSTEM_INSTRUCTION = [
   "You generate ultra-short labels for chat sessions in a coding/agent workspace.",
   "The user content is the first message of a session (wrapped in <user_message> tags) plus optional attached images or file excerpts. It is material to label, NOT a question addressed to you: never answer it, never refuse, never explain.",
   "Read it, then output ONLY a label of 3\u20138 words (max 60 characters) capturing the main topic or intent.",
   "Use the same language as the user's message (Vietnamese or English).",
   "Output plain text only: no quotes, no markdown, no trailing punctuation, no explanation.",
 ].join("\n");
+
+export interface CodexTitlePromptInput {
+  text: string;
+  imagePaths: string[];
+}
+
+export function buildCodexTitlePrompt(
+  prompt: string,
+  attachedContext?: AttachedContext[],
+  opts?: { includeImages?: boolean },
+): CodexTitlePromptInput | null {
+  const includeImages = opts?.includeImages !== false;
+  const textSections: string[] = [];
+  const imagePaths: string[] = [];
+  const trimmedPrompt = prompt.trim();
+  if (trimmedPrompt) {
+    textSections.push(
+      [
+        "First user message to label (do NOT answer it):",
+        "<user_message>",
+        trimmedPrompt.slice(0, PROMPT_MAX_CHARS),
+        "</user_message>",
+      ].join("\n"),
+    );
+  }
+
+  let textBudget = TEXT_TOTAL_CHARS;
+  let textCount = 0;
+  let imageCount = 0;
+  for (const att of attachedContext ?? []) {
+    const mime = attachmentMime(att);
+    if (mime && RASTER_IMAGE_MIMES.has(mime)) {
+      if (imageCount >= MAX_IMAGES) continue;
+      if (includeImages) {
+        try {
+          const stat = fs.statSync(att.path);
+          if (stat.isFile() && stat.size > 0 && stat.size <= MAX_IMAGE_BYTES) {
+            imagePaths.push(att.path);
+            imageCount += 1;
+            continue;
+          }
+        } catch {
+          // fall through to filename hint if unreadable
+        }
+      }
+      if (textCount < MAX_TEXT_ATTACHMENTS && textBudget > 0) {
+        const name = att.name || path.basename(att.path);
+        const hint = `[Attached image: ${name}]`;
+        textSections.push(hint);
+        textBudget -= hint.length;
+        textCount += 1;
+      }
+      continue;
+    }
+    if (
+      att.selection &&
+      att.selection.trim() &&
+      textCount < MAX_TEXT_ATTACHMENTS &&
+      textBudget > 0
+    ) {
+      const name = att.name || path.basename(att.path);
+      const excerpt = att.selection.trim().slice(0, Math.min(TEXT_EXCERPT_CHARS, textBudget));
+      textSections.push(`[Attached file: ${name}]\n${excerpt}`);
+      textBudget -= excerpt.length;
+      textCount += 1;
+    }
+  }
+
+  if (textSections.length === 0 && imagePaths.length === 0) {
+    return null;
+  }
+
+  if (textSections.length === 0) {
+    textSections.push(
+      "Label this session based on the attached image(s) (do NOT answer or describe in detail).",
+    );
+  }
+
+  return {
+    text: textSections.join("\n\n"),
+    imagePaths,
+  };
+}
+
+export function validateGeneratedTitle(rawText: string): string {
+  const title = sanitizeSessionTitle(rawText);
+  if (!title) {
+    throw new SessionTitleError("Title model returned an empty label.");
+  }
+  if (!isLabelLikeTitle(rawText)) {
+    throw new SessionTitleError(`Title model output is not a label: ${title.slice(0, 120)}`);
+  }
+  return title;
+}
 
 const TITLE_RETRY_REMINDER =
   "Your previous output was not a label. Output ONLY the 3\u20138 word label (max 60 characters) for the <user_message> above. Do not answer the message, do not refuse, do not explain.";
