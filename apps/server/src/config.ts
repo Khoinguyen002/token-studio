@@ -32,6 +32,8 @@ export interface StoredConfig {
   mcpPrefs?: Record<string, McpPrefOverride>;
   mcpSecrets?: Record<string, Record<string, string>>;
   mcpTestCache?: Record<string, McpTestCacheEntry>;
+  egressProxyUrl?: string;
+  egressProxyRequired?: boolean;
 }
 
 export type StudioAuthMode = "token" | "cf-access";
@@ -71,6 +73,9 @@ export interface StudioRuntimeConfig {
   nodeOverrides: Record<string, NodeConfigOverride>;
   inlineCodeColor: InlineCodeColor;
   inlineCodeCustomColor: string;
+  egressProxyUrl: string;
+  egressProxySource: ApiKeySource;
+  egressProxyRequired: boolean;
   sfHub: StudioSfHubConfig;
 }
 
@@ -243,6 +248,22 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     }
   }
 
+  const envEgressProxyUrl = process.env.STUDIO_EGRESS_PROXY_URL?.trim() || "";
+  const storedEgressProxyUrl = stored.egressProxyUrl?.trim() || "";
+  const egressProxyUrl = envEgressProxyUrl || storedEgressProxyUrl;
+  const egressProxySource: ApiKeySource = envEgressProxyUrl
+    ? "env"
+    : storedEgressProxyUrl
+      ? "config"
+      : "none";
+  const envEgressRequiredRaw = process.env.STUDIO_EGRESS_PROXY_REQUIRED?.trim().toLowerCase();
+  const egressProxyRequired =
+    envEgressRequiredRaw === "true" || envEgressRequiredRaw === "1"
+      ? true
+      : envEgressRequiredRaw === "false" || envEgressRequiredRaw === "0"
+        ? false
+        : Boolean(stored.egressProxyRequired);
+
   return {
     port,
     authToken,
@@ -270,6 +291,9 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     nodeOverrides: stored.nodeOverrides ?? {},
     inlineCodeColor: stored.inlineCodeColor ?? "amber",
     inlineCodeCustomColor: stored.inlineCodeCustomColor ?? "#cabca5",
+    egressProxyUrl,
+    egressProxySource,
+    egressProxyRequired,
     sfHub: {
       url: envSfUrl || fallbackSfUrl || "http://127.0.0.1:8090",
       token: envSfToken || fallbackSfToken,
@@ -278,4 +302,48 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
       cfClientSecret: envSfCfSecret || fallbackSfCfSecret,
     },
   };
+}
+
+/**
+ * Re-reads env-backed secrets (e.g. after hot-reloading Infisical Cloud) and
+ * updates the live `StudioRuntimeConfig` object in place without restarting.
+ */
+export function refreshRuntimeSecretsFromEnv(config: StudioRuntimeConfig): void {
+  const stored = loadStoredConfig();
+
+  const envApiKey =
+    process.env.TOKEN_PLAN_API_KEY?.trim() ||
+    process.env.ALIBABA_TOKEN_PLAN_API_KEY?.trim() ||
+    "";
+  const storedApiKey = stored.tokenPlanApiKey?.trim() || "";
+  config.tokenPlanApiKey = envApiKey || storedApiKey;
+  config.apiKeySource = envApiKey ? "env" : storedApiKey ? "config" : "none";
+
+  const envEgressProxyUrl = process.env.STUDIO_EGRESS_PROXY_URL?.trim() || "";
+  const storedEgressProxyUrl = stored.egressProxyUrl?.trim() || "";
+  config.egressProxyUrl = envEgressProxyUrl || storedEgressProxyUrl;
+  config.egressProxySource = envEgressProxyUrl
+    ? "env"
+    : storedEgressProxyUrl
+      ? "config"
+      : "none";
+
+  const envEgressRequiredRaw = process.env.STUDIO_EGRESS_PROXY_REQUIRED?.trim().toLowerCase();
+  config.egressProxyRequired =
+    envEgressRequiredRaw === "true" || envEgressRequiredRaw === "1"
+      ? true
+      : envEgressRequiredRaw === "false" || envEgressRequiredRaw === "0"
+        ? false
+        : Boolean(stored.egressProxyRequired);
+
+  const envSfUrl = process.env.SF_HUB_URL?.trim().replace(/\/+$/, "");
+  const envSfToken = process.env.SF_HUB_TOKEN?.trim();
+  const envSfPublicUrl = process.env.SF_HUB_PUBLIC_URL?.trim().replace(/\/+$/, "");
+  const envSfCfId = process.env.SF_CF_CLIENT_ID?.trim();
+  const envSfCfSecret = process.env.SF_CF_CLIENT_SECRET?.trim();
+  if (envSfUrl) config.sfHub.url = envSfUrl;
+  if (envSfToken) config.sfHub.token = envSfToken;
+  if (envSfPublicUrl) config.sfHub.publicUrl = envSfPublicUrl;
+  if (envSfCfId) config.sfHub.cfClientId = envSfCfId;
+  if (envSfCfSecret) config.sfHub.cfClientSecret = envSfCfSecret;
 }

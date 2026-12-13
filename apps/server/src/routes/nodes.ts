@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import {
   CreateWakeRelayBodySchema,
   NodeExecBodySchema,
@@ -11,6 +12,7 @@ import {
   type RemoteDirEntry,
 } from "@studio/protocol";
 import type { Hono } from "hono";
+import { resolveSafeHubBrainArtifactPath } from "../agy/hub-env.js";
 import {
   assertSafeNodeId,
   isLikelyBinaryBuffer,
@@ -430,18 +432,28 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
     if (!rawPath) return c.json({ error: "path query parameter is required" }, 400);
 
     try {
-      const resolved = await resolveNodeArtifactPath(id, rawPath);
-      if (!resolved.ok) return c.json({ error: resolved.error }, resolved.status);
-      const normPath = resolved.normPath;
+      let buf: Buffer;
+      let normPath: string;
+      const hubBrainPath = deps.agyManager.isHubMode()
+        ? resolveSafeHubBrainArtifactPath(deps.agyManager.getHubHome(), rawPath)
+        : null;
+      if (hubBrainPath && fs.existsSync(hubBrainPath)) {
+        buf = fs.readFileSync(hubBrainPath);
+        normPath = hubBrainPath.replace(/\\/g, "/");
+      } else {
+        const resolved = await resolveNodeArtifactPath(id, rawPath);
+        if (!resolved.ok) return c.json({ error: resolved.error }, resolved.status);
+        normPath = resolved.normPath;
 
-      const res = await sfClient.fsRequest(
-        id,
-        { op: "read", path: normPath },
-        NODE_FS_TIMEOUT_MS,
-        c.req.raw.signal,
-      );
-      if (!res.ok) return c.json({ error: res.error || "Failed to read artifact" }, 404);
-      const buf = Buffer.from(res.content_b64 ?? "", "base64");
+        const res = await sfClient.fsRequest(
+          id,
+          { op: "read", path: normPath },
+          NODE_FS_TIMEOUT_MS,
+          c.req.raw.signal,
+        );
+        if (!res.ok) return c.json({ error: res.error || "Failed to read artifact" }, 404);
+        buf = Buffer.from(res.content_b64 ?? "", "base64");
+      }
       if (buf.length > 5 * 1024 * 1024) {
         return c.json({ error: "Artifact exceeds 5 MB preview limit." }, 413);
       }
@@ -489,18 +501,28 @@ export function registerNodeRoutes(app: Hono, deps: ServerDeps): void {
     if (!rawPath) return c.json({ error: "path query parameter is required" }, 400);
 
     try {
-      const resolved = await resolveNodeArtifactPath(id, rawPath);
-      if (!resolved.ok) return c.json({ error: resolved.error }, resolved.status);
-      const normPath = resolved.normPath;
+      let buf: Buffer;
+      let normPath: string;
+      const hubBrainPath = deps.agyManager.isHubMode()
+        ? resolveSafeHubBrainArtifactPath(deps.agyManager.getHubHome(), rawPath)
+        : null;
+      if (hubBrainPath && fs.existsSync(hubBrainPath)) {
+        buf = fs.readFileSync(hubBrainPath);
+        normPath = hubBrainPath.replace(/\\/g, "/");
+      } else {
+        const resolved = await resolveNodeArtifactPath(id, rawPath);
+        if (!resolved.ok) return c.json({ error: resolved.error }, resolved.status);
+        normPath = resolved.normPath;
 
-      const res = await sfClient.fsRequest(
-        id,
-        { op: "read", path: normPath, allow_binary: true },
-        NODE_FS_TIMEOUT_MS,
-        c.req.raw.signal,
-      );
-      if (!res.ok) return c.json({ error: res.error || "Failed to read artifact" }, 404);
-      const buf = Buffer.from(res.content_b64 ?? "", "base64");
+        const res = await sfClient.fsRequest(
+          id,
+          { op: "read", path: normPath, allow_binary: true },
+          NODE_FS_TIMEOUT_MS,
+          c.req.raw.signal,
+        );
+        if (!res.ok) return c.json({ error: res.error || "Failed to read artifact" }, 404);
+        buf = Buffer.from(res.content_b64 ?? "", "base64");
+      }
       const total = buf.length;
       const fileName = normPath.split("/").pop() || "file";
       const asciiFallback =

@@ -153,10 +153,26 @@ export const AgyNodeStatusSchema = z.object({
   defaultThinkingLevel: z.string().optional(),
   modes: z.array(AcpConfigSelectOptionSchema).default([]),
   supportsListSessions: z.boolean().default(false),
+  hubMode: z.boolean().optional(),
+  agyHome: z.string().optional(),
   fetchedAt: z.number(),
   error: z.string().optional(),
 });
 export type AgyNodeStatus = z.infer<typeof AgyNodeStatusSchema>;
+
+export const AgyHubLoginStateSchema = z.object({
+  status: z.enum(["idle", "pending", "succeeded", "failed", "cancelled"]),
+  authUrl: z.string().optional(),
+  startedAt: z.number().optional(),
+  completedAt: z.number().optional(),
+  error: z.string().optional(),
+});
+export type AgyHubLoginState = z.infer<typeof AgyHubLoginStateSchema>;
+
+export const AgyHubLoginCompleteBodySchema = z.object({
+  code: z.string().trim().min(1),
+});
+export type AgyHubLoginCompleteBody = z.infer<typeof AgyHubLoginCompleteBodySchema>;
 
 export const AgyQuotaBucketSchema = z.object({
   id: z.string(),

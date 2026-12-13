@@ -2,6 +2,7 @@ import type {
   ActiveSessionRuntimeSummary,
   AdapterId,
   AdapterStatus,
+  AgyHubLoginState,
   AgyNodeQuota,
   AgyNodeStatus,
   AgyRemoteSessionSummary,
@@ -206,6 +207,30 @@ export interface SettingsResponse {
   >;
   inlineCodeColor: "coastal" | "amber" | "zinc" | "accent" | "custom";
   inlineCodeCustomColor: string;
+  egressProxyConfigured: boolean;
+  egressProxyMaskedUrl: string | null;
+  egressProxySource: "env" | "config" | "none";
+  egressProxyRequired: boolean;
+  infisical?: {
+    configured: boolean;
+    siteUrl?: string;
+    environment?: string;
+    secretPath?: string;
+    loadedCount: number;
+    loadedKeys: string[];
+    lastSyncedAt: number | null;
+    error?: string;
+  };
+}
+
+export interface EgressProxyProbeResponse {
+  ok: boolean;
+  maskedUrl: string | null;
+  egressIp?: string;
+  country?: string;
+  colo?: string;
+  latencyMs: number;
+  error?: string;
 }
 
 export const api = {
@@ -239,10 +264,21 @@ export const api = {
     >;
     inlineCodeColor?: "coastal" | "amber" | "zinc" | "accent" | "custom";
     inlineCodeCustomColor?: string;
+    egressProxyUrl?: string | null;
+    egressProxyRequired?: boolean;
   }) =>
-    requestJson<{ ok: boolean }>("/api/settings", {
+    requestJson<{ ok: boolean } & Partial<SettingsResponse>>("/api/settings", {
       method: "PUT",
       body: JSON.stringify(payload),
+    }),
+  testEgressProxy: (proxyUrl?: string) =>
+    requestJson<EgressProxyProbeResponse>("/api/settings/egress-proxy/test", {
+      method: "POST",
+      body: JSON.stringify(proxyUrl?.trim() ? { proxyUrl: proxyUrl.trim() } : {}),
+    }),
+  reloadInfisicalSecrets: () =>
+    requestJson<{ ok: boolean } & Partial<SettingsResponse>>("/api/settings/infisical/reload", {
+      method: "POST",
     }),
 
   // Projects
@@ -991,7 +1027,32 @@ export const api = {
       currentEmail: string | null;
     }>("/api/notifications/access-ips"),
 
-  // Antigravity ACP (Node-side Strict Thin Client)
+  // Antigravity ACP (Hub Centralized Auth & Status)
+  getAgyHubStatus: (refresh = false) =>
+    requestJson<{ status: AgyNodeStatus; login: AgyHubLoginState }>(
+      `/api/agy/status${refresh ? "?refresh=1" : ""}`,
+    ),
+  getAgyHubQuota: (refresh = false) =>
+    requestJson<{ quota: AgyNodeQuota }>(`/api/agy/quota${refresh ? "?refresh=1" : ""}`),
+  startAgyHubLogin: () =>
+    requestJson<{ login: AgyHubLoginState }>("/api/agy/login/start", {
+      method: "POST",
+    }),
+  completeAgyHubLogin: (code: string) =>
+    requestJson<{ login: AgyHubLoginState; status: AgyNodeStatus }>("/api/agy/login/complete", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }),
+  cancelAgyHubLogin: () =>
+    requestJson<{ login: AgyHubLoginState }>("/api/agy/login/cancel", {
+      method: "POST",
+    }),
+  logoutAgyHub: () =>
+    requestJson<{ status: AgyNodeStatus; login: AgyHubLoginState }>("/api/agy/logout", {
+      method: "POST",
+    }),
+
+  // Antigravity ACP (Per-node endpoint; transparently backed by Hub in Hub mode)
   getNodeAgyStatus: (nodeId: string, refresh = false) =>
     requestJson<{ status: AgyNodeStatus }>(
       `/api/nodes/${encodeURIComponent(nodeId)}/agy/status${refresh ? "?refresh=1" : ""}`,

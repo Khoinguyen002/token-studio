@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  assertEgressProxyReady,
   buildCodexOpenAiEnv,
+  buildEgressProxyEnv,
   CodexAppServerClient,
   ensureCodexOpenAiHomeConfig,
   findBinary,
@@ -45,6 +47,7 @@ export interface CodexOpenAiServiceOptions {
   spawner?: CodexAppServerSpawner;
   codexHome?: string;
   binaryPathOverride?: string;
+  getEgressProxy?: () => { url: string; required: boolean };
 }
 
 function normalizeAccount(raw: unknown): CodexOpenAiAccount | null {
@@ -74,12 +77,16 @@ export class CodexOpenAiService {
   private readonly spawner?: CodexAppServerSpawner;
   private readonly explicitCodexHome?: string;
   private readonly binaryPathOverride?: string;
+  private readonly getEgressProxy?: () => { url: string; required: boolean };
 
   private probeCache: { expiresAt: number; status: CodexOpenAiStatus } | null = null;
   private probeInFlight: Promise<CodexOpenAiStatus> | null = null;
   private quotaCache: { expiresAt: number; quota: CodexOpenAiQuota } | null = null;
   private quotaInFlight: Promise<CodexOpenAiQuota> | null = null;
   private diskCache: CodexOpenAiDiskCache | null = null;
+  private stateEpoch = 0;
+  private probeSeq = 0;
+  private quotaSeq = 0;
 
   private loginState: CodexOpenAiLoginState = { status: "idle" };
   private activeLoginClient: CodexAppServerClient | null = null;
@@ -92,6 +99,7 @@ export class CodexOpenAiService {
     this.spawner = opts.spawner;
     this.explicitCodexHome = opts.codexHome;
     this.binaryPathOverride = opts.binaryPathOverride;
+    this.getEgressProxy = opts.getEgressProxy;
     this.loadDiskCache();
   }
 
@@ -148,21 +156,36 @@ export class CodexOpenAiService {
     }
   }
 
+  private async ensureEgressProxyReady(): Promise<Record<string, string>> {
+    const cfg = this.getEgressProxy?.();
+    if (!cfg) return {};
+    await assertEgressProxyReady({
+      proxyUrl: cfg.url,
+      required: cfg.required,
+    });
+    return buildEgressProxyEnv(cfg.url);
+  }
+
   private spawnShortLivedClient(
     binaryPath: string,
     codexHome: string,
+    extraEnv?: Record<string, string>,
   ): CodexAppServerClient {
     return new CodexAppServerClient({
       binaryPath,
       args: ["-c", `cli_auth_credentials_store="file"`, "app-server", "--listen", "stdio://"],
       cwd: codexHome,
-      env: buildCodexOpenAiEnv(codexHome),
+      env: buildCodexOpenAiEnv(codexHome, extraEnv),
       spawner: this.spawner,
     });
   }
 
   getCachedDefaultModel(): string | undefined {
     return this.probeCache?.status.defaultModel ?? this.diskCache?.defaultModel;
+  }
+
+  getCachedAccountType(): CodexOpenAiAccount["type"] | null {
+    return this.probeCache?.status.account?.type ?? this.diskCache?.account?.type ?? null;
   }
 
   getModelSupportsVision(modelId: string): boolean {
@@ -187,16 +210,25 @@ export class CodexOpenAiService {
       return this.probeInFlight;
     }
 
-    const promise = this.probeStatusInternal(Boolean(opts?.refreshToken)).finally(() => {
-      if (this.probeInFlight === promise) {
-        this.probeInFlight = null;
-      }
-    });
+    const myEpoch = this.stateEpoch;
+    const mySeq = ++this.probeSeq;
+    const promise = this.probeStatusInternal(Boolean(opts?.refreshToken), myEpoch, mySeq).finally(
+      () => {
+        if (this.probeInFlight === promise) {
+          this.probeInFlight = null;
+        }
+      },
+    );
     this.probeInFlight = promise;
     return promise;
   }
 
-  private async probeStatusInternal(refreshToken: boolean): Promise<CodexOpenAiStatus> {
+  private async probeStatusInternal(
+    refreshToken: boolean,
+    expectedEpoch: number,
+    expectedSeq: number,
+  ): Promise<CodexOpenAiStatus> {
+    const isLatest = () => expectedEpoch === this.stateEpoch && expectedSeq === this.probeSeq;
     const now = Date.now();
     const codexHome = getCodexOpenAiHome(this.explicitCodexHome);
     const binaryPath = this.resolveBinary();
@@ -213,7 +245,9 @@ export class CodexOpenAiService {
         fetchedAt: now,
         error: "Binary `codex` not found in PATH on Hub server.",
       };
-      this.probeCache = { expiresAt: now + 30_000, status };
+      if (isLatest()) {
+        this.probeCache = { expiresAt: now + 30_000, status };
+      }
       return status;
     }
 
@@ -223,9 +257,11 @@ export class CodexOpenAiService {
         : await getBinaryVersion(binaryPath);
 
     ensureCodexOpenAiHomeConfig(this.explicitCodexHome);
-    const client = this.spawnShortLivedClient(binaryPath, codexHome);
+    let client: CodexAppServerClient | null = null;
 
     try {
+      const proxyEnv = await this.ensureEgressProxyReady();
+      client = this.spawnShortLivedClient(binaryPath, codexHome, proxyEnv);
       await client.initialize();
 
       const accountRes = await client.request<Record<string, unknown>>("account/read", {
@@ -269,10 +305,12 @@ export class CodexOpenAiService {
         try {
           const rateRes = await client.request<Record<string, unknown>>("account/rateLimits/read");
           quota = normalizeCodexRateLimits(rateRes, Date.now());
-          this.quotaCache = {
-            expiresAt: quota.fetchedAt + QUOTA_CACHE_TTL_MS,
-            quota,
-          };
+          if (isLatest()) {
+            this.quotaCache = {
+              expiresAt: quota.fetchedAt + QUOTA_CACHE_TTL_MS,
+              quota,
+            };
+          }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           quota = {
@@ -283,13 +321,18 @@ export class CodexOpenAiService {
           };
         }
 
-        this.saveDiskCache({
-          account,
-          models,
-          defaultModel,
-          quota,
-          fetchedAt: now,
-        });
+        if (isLatest()) {
+          this.saveDiskCache({
+            account,
+            models,
+            defaultModel,
+            quota,
+            fetchedAt: now,
+          });
+        }
+      } else if (isLatest()) {
+        this.quotaCache = null;
+        this.clearDiskCache();
       }
 
       const status: CodexOpenAiStatus = {
@@ -306,10 +349,12 @@ export class CodexOpenAiService {
         login: { ...this.loginState },
         fetchedAt: now,
       };
-      this.probeCache = {
-        expiresAt: now + (authenticated ? STATUS_CACHE_TTL_MS : 30_000),
-        status,
-      };
+      if (isLatest()) {
+        this.probeCache = {
+          expiresAt: now + (authenticated ? STATUS_CACHE_TTL_MS : 30_000),
+          status,
+        };
+      }
       return status;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -327,10 +372,12 @@ export class CodexOpenAiService {
         fetchedAt: now,
         error: msg,
       };
-      this.probeCache = { expiresAt: now + 15_000, status };
+      if (isLatest()) {
+        this.probeCache = { expiresAt: now + 15_000, status };
+      }
       return status;
     } finally {
-      client.close();
+      client?.close();
     }
   }
 
@@ -343,7 +390,9 @@ export class CodexOpenAiService {
       return this.quotaInFlight;
     }
 
-    const promise = this.fetchQuotaInternal().finally(() => {
+    const myEpoch = this.stateEpoch;
+    const myQuotaSeq = ++this.quotaSeq;
+    const promise = this.fetchQuotaInternal(myEpoch, myQuotaSeq).finally(() => {
       if (this.quotaInFlight === promise) {
         this.quotaInFlight = null;
       }
@@ -352,7 +401,12 @@ export class CodexOpenAiService {
     return promise;
   }
 
-  private async fetchQuotaInternal(): Promise<CodexOpenAiQuota> {
+  private async fetchQuotaInternal(
+    expectedEpoch: number,
+    expectedQuotaSeq: number,
+  ): Promise<CodexOpenAiQuota> {
+    const isLatest = () =>
+      expectedEpoch === this.stateEpoch && expectedQuotaSeq === this.quotaSeq;
     const now = Date.now();
     const binaryPath = this.resolveBinary();
     if (!binaryPath) {
@@ -365,23 +419,27 @@ export class CodexOpenAiService {
     }
 
     const codexHome = ensureCodexOpenAiHomeConfig(this.explicitCodexHome);
-    const client = this.spawnShortLivedClient(binaryPath, codexHome);
+    let client: CodexAppServerClient | null = null;
     try {
+      const proxyEnv = await this.ensureEgressProxyReady();
+      client = this.spawnShortLivedClient(binaryPath, codexHome, proxyEnv);
       await client.initialize();
       const raw = await client.request<Record<string, unknown>>("account/rateLimits/read");
       const quota = normalizeCodexRateLimits(raw, Date.now());
-      this.quotaCache = {
-        expiresAt: quota.fetchedAt + QUOTA_CACHE_TTL_MS,
-        quota,
-      };
-      if (this.probeCache) {
-        this.probeCache = {
-          ...this.probeCache,
-          status: { ...this.probeCache.status, quota },
+      if (isLatest()) {
+        this.quotaCache = {
+          expiresAt: quota.fetchedAt + QUOTA_CACHE_TTL_MS,
+          quota,
         };
-      }
-      if (this.diskCache) {
-        this.saveDiskCache({ ...this.diskCache, quota });
+        if (this.probeCache) {
+          this.probeCache = {
+            ...this.probeCache,
+            status: { ...this.probeCache.status, quota },
+          };
+        }
+        if (this.diskCache) {
+          this.saveDiskCache({ ...this.diskCache, quota });
+        }
       }
       return quota;
     } catch (err) {
@@ -393,7 +451,7 @@ export class CodexOpenAiService {
         error: msg,
       };
     } finally {
-      client.close();
+      client?.close();
     }
   }
 
@@ -443,13 +501,14 @@ export class CodexOpenAiService {
     }
 
     const codexHome = ensureCodexOpenAiHomeConfig(this.explicitCodexHome);
+    const proxyEnv = await this.ensureEgressProxyReady();
 
     if (params.mode === "apiKey") {
       const key = params.apiKey?.trim() ?? "";
       if (!key) {
         throw new Error("API Key is required for mode 'apiKey'.");
       }
-      const client = this.spawnShortLivedClient(binaryPath, codexHome);
+      const client = this.spawnShortLivedClient(binaryPath, codexHome, proxyEnv);
       try {
         await client.initialize();
         await client.request("account/login/start", {
@@ -459,6 +518,7 @@ export class CodexOpenAiService {
       } finally {
         client.close();
       }
+      this.stateEpoch += 1;
       this.probeCache = null;
       this.quotaCache = null;
       this.loginState = {
@@ -471,11 +531,12 @@ export class CodexOpenAiService {
     }
 
     // Device Code login (headless-friendly ChatGPT Plus/Pro OAuth)
-    const client = this.spawnShortLivedClient(binaryPath, codexHome);
+    const client = this.spawnShortLivedClient(binaryPath, codexHome, proxyEnv);
     this.activeLoginClient = client;
 
     client.setHandlers({
       onNotification: (method, notifParams) => {
+        if (this.activeLoginClient !== client) return;
         if (method !== "account/login/completed") return;
         const notifLoginId =
           typeof notifParams.loginId === "string" ? notifParams.loginId : null;
@@ -498,6 +559,7 @@ export class CodexOpenAiService {
           ...(success ? { error: undefined } : { error: errMsg || "Login failed." }),
         };
         this.clearActiveLoginHandle();
+        this.stateEpoch += 1;
         this.probeCache = null;
         this.quotaCache = null;
         if (success) {
@@ -526,9 +588,17 @@ export class CodexOpenAiService {
 
     try {
       await client.initialize();
+      if (this.activeLoginClient !== client) {
+        client.close();
+        throw new Error("Login flow was superseded by a newer login request.");
+      }
       const res = await client.request<Record<string, unknown>>("account/login/start", {
         type: "chatgptDeviceCode",
       });
+      if (this.activeLoginClient !== client) {
+        client.close();
+        throw new Error("Login flow was superseded by a newer login request.");
+      }
       const loginId = typeof res?.loginId === "string" ? res.loginId : "";
       const verificationUrl =
         (typeof res?.verificationUrl === "string" && res.verificationUrl) ||
@@ -559,6 +629,10 @@ export class CodexOpenAiService {
 
       return { login: { ...this.loginState } };
     } catch (err) {
+      if (this.activeLoginClient !== client) {
+        client.close();
+        throw err;
+      }
       this.clearActiveLoginHandle();
       const rawMsg = err instanceof Error ? err.message : String(err);
       const isDisabledHint = /not enabled|disabled|404|device|unsupported|-32600/i.test(rawMsg);
@@ -597,11 +671,17 @@ export class CodexOpenAiService {
   }
 
   async logout(): Promise<CodexOpenAiStatus> {
+    this.stateEpoch += 1;
     this.clearActiveLoginHandle();
+    this.probeCache = null;
+    this.quotaCache = null;
+    this.clearDiskCache();
+    this.loginState = { status: "idle" };
     const binaryPath = this.resolveBinary();
     if (binaryPath) {
       const codexHome = ensureCodexOpenAiHomeConfig(this.explicitCodexHome);
-      const client = this.spawnShortLivedClient(binaryPath, codexHome);
+      const proxyEnv = await this.ensureEgressProxyReady();
+      const client = this.spawnShortLivedClient(binaryPath, codexHome, proxyEnv);
       try {
         await client.initialize();
         await client.request("account/logout");
@@ -609,6 +689,7 @@ export class CodexOpenAiService {
         client.close();
       }
     }
+    this.stateEpoch += 1;
     this.probeCache = null;
     this.quotaCache = null;
     this.clearDiskCache();

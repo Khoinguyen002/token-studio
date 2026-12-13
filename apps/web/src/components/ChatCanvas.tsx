@@ -1046,7 +1046,12 @@ export function ChatCanvas({
     isSwitching && activeSessionSummary ? activeSessionSummary.projectName : session.projectName;
   const headerTitle =
     isSwitching && activeSessionSummary ? activeSessionSummary.title : session.title;
-  const headerModelLabel = models.find((m) => m.id === session.model)?.label ?? session.model;
+  const headerModelLabel =
+    (session.adapterId === "codex-openai"
+      ? codexOpenAiStatus?.models.find((m) => m.id === session.model)?.label
+      : session.adapterId === "agy-acp"
+        ? agyNodeStatus?.models.find((m) => m.id === session.model)?.label
+        : models.find((m) => m.id === session.model)?.label) ?? session.model;
   // Branch chỉ hiện khi đã load xong session đang xem (lúc chuyển session thì ẩn).
   const headerBranch = isSwitching ? null : (gitBranch ?? projectRecord?.gitBranch ?? null);
   const headerModeId = session.permissionMode === "dontAsk" ? "acceptEdits" : session.permissionMode;

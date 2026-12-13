@@ -1,0 +1,275 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { ExtMcpTurnConfig, NodeMcpConfig, TaskMcpConfig } from "@studio/protocol";
+
+export interface AcpHttpMcpServerSpec {
+  type: "http";
+  name: string;
+  url: string;
+  headers: Array<{ name: string; value: string }>;
+}
+
+const PURE_HUB_DENY_RULES = ["command(*)", "execute_url(*)"] as const;
+const PURE_HUB_ALLOW_RULES = ["mcp(studio_node)", "mcp(studio_tasks)"] as const;
+
+export function getAgyHubHome(explicitHome?: string): string {
+  if (explicitHome?.trim()) return explicitHome.trim();
+  const cfgBase =
+    process.env.STUDIO_CONFIG_DIR?.trim() || path.join(os.homedir(), ".config", "token-studio");
+  return path.join(cfgBase, "agy-home");
+}
+
+export function getAgyHubBrainRoot(agyHome: string): string {
+  return path.join(agyHome, ".gemini", "antigravity-cli", "brain");
+}
+
+/**
+ * Ensures the isolated Hub `agy` HOME exists and enforces Pure Hub permission
+ * guardrails inside `<agyHome>/.gemini/antigravity-cli/settings.json` so Hub-side
+ * `agy acp` cannot execute VPS shell commands or browse outside MCP.
+ */
+export function ensureAgyHubHome(explicitHome?: string): string {
+  const agyHome = getAgyHubHome(explicitHome);
+  const cliDir = path.join(agyHome, ".gemini", "antigravity-cli");
+  fs.mkdirSync(cliDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(agyHome, ".config"), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(agyHome, ".local", "share"), { recursive: true, mode: 0o700 });
+
+  const settingsPath = path.join(cliDir, "settings.json");
+  let existing: Record<string, unknown> = {};
+  if (fs.existsSync(settingsPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existing = parsed as Record<string, unknown>;
+      }
+    } catch {
+      existing = {};
+    }
+  }
+
+  const existingPerms =
+    existing.permissions &&
+    typeof existing.permissions === "object" &&
+    !Array.isArray(existing.permissions)
+      ? (existing.permissions as Record<string, unknown>)
+      : {};
+  const existingDeny = Array.isArray(existingPerms.deny)
+    ? existingPerms.deny.filter((v): v is string => typeof v === "string")
+    : [];
+  const existingAllow = Array.isArray(existingPerms.allow)
+    ? existingPerms.allow.filter((v): v is string => typeof v === "string")
+    : [];
+
+  const mergedDeny = [...new Set([...PURE_HUB_DENY_RULES, ...existingDeny])];
+  const mergedAllow = [...new Set([...PURE_HUB_ALLOW_RULES, ...existingAllow])];
+
+  const nextSettings: Record<string, unknown> = {
+    ...existing,
+    toolPermission: "request-review",
+    enableTerminalSandbox: false,
+    allowNonWorkspaceAccess: false,
+    permissions: {
+      ...existingPerms,
+      deny: mergedDeny,
+      allow: mergedAllow,
+    },
+  };
+
+  fs.writeFileSync(settingsPath, `${JSON.stringify(nextSettings, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+
+  return agyHome;
+}
+
+/**
+ * Builds an isolated environment for Hub-hosted `agy` processes:
+ * - Isolated `HOME` / `XDG_*` inside `agyHome`
+ * - `DBUS_SESSION_BUS_ADDRESS=""` so headless VPS never hangs waiting for desktop keyring
+ * - Strips unrelated third-party provider API keys
+ * - Merges fail-closed Egress Proxy env (with `NO_PROXY=127.0.0.1,localhost,::1`)
+ */
+export function buildAgyHubEnv(
+  agyHome: string,
+  extraEnv?: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v === "string") out[k] = v;
+  }
+
+  delete out.OPENAI_API_KEY;
+  delete out.OPENAI_BASE_URL;
+  delete out.ANTHROPIC_API_KEY;
+  delete out.ANTHROPIC_AUTH_TOKEN;
+  delete out.TOKEN_STUDIO_CODEX_KEY;
+  delete out.TOKEN_PLAN_API_KEY;
+  delete out.ALIBABA_TOKEN_PLAN_API_KEY;
+  delete out.STUDIO_TASK_MCP_TOKEN;
+  delete out.STUDIO_NODE_MCP_TOKEN;
+  delete out.STUDIO_EXT_MCP_TOKEN;
+  delete out.CODEX_HOME;
+
+  out.HOME = agyHome;
+  out.XDG_CONFIG_HOME = path.join(agyHome, ".config");
+  out.XDG_DATA_HOME = path.join(agyHome, ".local", "share");
+  out.DBUS_SESSION_BUS_ADDRESS = "";
+
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+/**
+ * Converts Token Studio's per-turn internal HTTP MCP configs into the ACP
+ * `session/new` & `session/resume` `mcpServers` specification accepted by `agy acp`.
+ */
+export function buildAgyMcpServers(opts: {
+  nodeMcp?: NodeMcpConfig;
+  taskMcp?: TaskMcpConfig;
+  extMcp?: ExtMcpTurnConfig;
+}): AcpHttpMcpServerSpec[] {
+  const out: AcpHttpMcpServerSpec[] = [];
+
+  if (opts.nodeMcp) {
+    out.push({
+      type: "http",
+      name: "studio_node",
+      url: opts.nodeMcp.url,
+      headers: [{ name: "Authorization", value: `Bearer ${opts.nodeMcp.bearerToken}` }],
+    });
+  }
+
+  if (opts.taskMcp) {
+    out.push({
+      type: "http",
+      name: "studio_tasks",
+      url: opts.taskMcp.url,
+      headers: [{ name: "Authorization", value: `Bearer ${opts.taskMcp.bearerToken}` }],
+    });
+  }
+
+  if (opts.extMcp && opts.extMcp.servers.length > 0) {
+    for (const srv of opts.extMcp.servers) {
+      if (srv.name === "studio_node" || srv.name === "studio_tasks") continue;
+      out.push({
+        type: "http",
+        name: srv.name,
+        url: srv.url,
+        headers: [{ name: "Authorization", value: `Bearer ${opts.extMcp.bearerToken}` }],
+      });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Returns the resolved canonical path if `rawPath` is strictly inside the Hub's
+ * isolated AGY brain directory (`<agyHome>/.gemini/antigravity-cli/brain/...`),
+ * or `null` otherwise (preventing arbitrary Hub disk reads).
+ */
+export function resolveSafeHubBrainArtifactPath(
+  agyHome: string,
+  rawPath: string,
+): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed || trimmed.includes("\0")) return null;
+  const brainRoot = path.resolve(getAgyHubBrainRoot(agyHome));
+  const candidate = path.resolve(trimmed);
+  if (candidate === brainRoot || !candidate.startsWith(`${brainRoot}${path.sep}`)) {
+    return null;
+  }
+  try {
+    const realRoot = fs.existsSync(brainRoot) ? fs.realpathSync(brainRoot) : brainRoot;
+    const realCandidate = fs.existsSync(candidate) ? fs.realpathSync(candidate) : candidate;
+    if (realCandidate === realRoot || !realCandidate.startsWith(`${realRoot}${path.sep}`)) {
+      return null;
+    }
+    return realCandidate;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Evaluates a Hub-mode `session/request_permission` tool call against Pure Hub
+ * boundaries:
+ * - `"allow"`: MCP tools (`studio_node`, `studio_tasks`, or configured external MCP)
+ *   or artifact files strictly inside `<agyHome>/.gemini/antigravity-cli/brain/`.
+ * - `"deny"`: Any local VPS shell command or host FS access outside the brain dir.
+ */
+export function classifyHubAgyPermission(
+  agyHome: string,
+  toolCall: Record<string, unknown>,
+  toolName: string,
+  allowedMcpServers: ReadonlySet<string>,
+): "allow" | "deny" {
+  const lowerName = toolName.trim().toLowerCase();
+  const kind = typeof toolCall.kind === "string" ? toolCall.kind.trim().toLowerCase() : "";
+
+  // 1. Always allow configured MCP servers (studio_node, studio_tasks, extMcp)
+  if (
+    lowerName.startsWith("studio_node") ||
+    lowerName.startsWith("studio_tasks") ||
+    lowerName.startsWith("mcp_studio_node") ||
+    lowerName.startsWith("mcp_studio_tasks") ||
+    lowerName.startsWith("node_") ||
+    lowerName === "run_background_command" ||
+    lowerName === "manage_task" ||
+    lowerName === "schedule"
+  ) {
+    return "allow";
+  }
+  for (const srvName of allowedMcpServers) {
+    const lowerSrv = srvName.toLowerCase();
+    if (
+      lowerName.startsWith(`${lowerSrv}:`) ||
+      lowerName.startsWith(`${lowerSrv}_`) ||
+      lowerName.startsWith(`mcp_${lowerSrv}_`)
+    ) {
+      return "allow";
+    }
+  }
+
+  // 2. Always deny local VPS shell/command/browser execution
+  if (
+    kind === "execute" ||
+    kind === "command" ||
+    /^(run_command|bash|shell|terminal|exec|command|browser|execute_url)/i.test(lowerName)
+  ) {
+    return "deny";
+  }
+
+  // 3. Allow file reads/writes ONLY if every referenced path is inside AGY's isolated brain dir
+  const rawInput =
+    toolCall.rawInput && typeof toolCall.rawInput === "object"
+      ? (toolCall.rawInput as Record<string, unknown>)
+      : {};
+  const locations = Array.isArray(toolCall.locations) ? toolCall.locations : [];
+  const candidatePaths: string[] = [];
+  for (const key of ["path", "Path", "file_path", "filePath", "TargetFile", "AbsolutePath"]) {
+    const v = rawInput[key];
+    if (typeof v === "string" && v.trim()) candidatePaths.push(v.trim());
+  }
+  for (const loc of locations) {
+    if (loc && typeof loc === "object" && typeof (loc as { path?: unknown }).path === "string") {
+      candidatePaths.push(String((loc as { path: string }).path));
+    }
+  }
+
+  if (
+    candidatePaths.length > 0 &&
+    candidatePaths.every((p) => resolveSafeHubBrainArtifactPath(agyHome, p) !== null)
+  ) {
+    return "allow";
+  }
+
+  return "deny";
+}

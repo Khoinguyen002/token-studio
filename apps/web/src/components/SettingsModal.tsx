@@ -1,5 +1,8 @@
 import type {
   AdapterStatus,
+  AgyHubLoginState,
+  AgyNodeQuota,
+  AgyNodeStatus,
   CodexOpenAiStatus,
   DiscoveredRule,
   DiscoveredSkill,
@@ -45,7 +48,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { api, type SettingsResponse } from "../lib/api";
+import { api, type EgressProxyProbeResponse, type SettingsResponse } from "../lib/api";
 import { lazyWithRetry } from "../lib/lazyWithRetry";
 import { McpSettingsTab, RulesSettingsTab, SkillsSettingsTab } from "./ExtensionsSettingsTabs";
 import { ModalShell } from "./ModalShell";
@@ -87,6 +90,7 @@ interface SettingsModalProps {
   codexOpenAiQuotaLoading?: boolean;
   onRefreshCodexOpenAiQuota?: (force?: boolean) => void;
   onCodexOpenAiStatusChange?: (status: CodexOpenAiStatus | null) => void;
+  onAgyHubChanged?: () => void;
   nightDiscountActive: boolean;
   onRefreshModels?: () => Promise<void>;
   onExtensionsChanged?: () => void;
@@ -229,6 +233,7 @@ export function SettingsModal({
   codexOpenAiQuotaLoading = false,
   onRefreshCodexOpenAiQuota,
   onCodexOpenAiStatusChange,
+  onAgyHubChanged,
   nightDiscountActive,
   onRefreshModels,
   onExtensionsChanged,
@@ -243,41 +248,20 @@ export function SettingsModal({
   const [codexOpenAiKeyOpen, setCodexOpenAiKeyOpen] = useState(false);
   const [codexOpenAiKeyInput, setCodexOpenAiKeyInput] = useState("");
   const [codexCodeCopied, setCodexCodeCopied] = useState(false);
-  const lastCodexLoginNotifRef = useRef<string | null>(null);
+  const [egressProxyInput, setEgressProxyInput] = useState("");
+  const [egressProxyRequired, setEgressProxyRequired] = useState(false);
+  const [egressProxyBusy, setEgressProxyBusy] = useState<"save" | "clear" | "test" | null>(null);
+  const [egressProxyProbe, setEgressProxyProbe] = useState<EgressProxyProbeResponse | null>(null);
+  const [infisicalReloading, setInfisicalReloading] = useState(false);
+  const [agyHubStatus, setAgyHubStatus] = useState<AgyNodeStatus | null>(null);
+  const [agyHubQuota, setAgyHubQuota] = useState<AgyNodeQuota | null>(null);
+  const [agyHubLogin, setAgyHubLogin] = useState<AgyHubLoginState>({ status: "idle" });
+  const [agyHubCodeInput, setAgyHubCodeInput] = useState("");
+  const [agyHubBusy, setAgyHubBusy] = useState<
+    "refresh" | "quota" | "login-start" | "login-complete" | "cancel" | "logout" | null
+  >(null);
   const codexOpenAiStatusRef = useRef(codexOpenAiStatus);
   codexOpenAiStatusRef.current = codexOpenAiStatus;
-
-  const codexLoginStatus = codexOpenAiStatus?.login.status ?? "idle";
-  const codexLoginId = codexOpenAiStatus?.login.loginId ?? "";
-  useEffect(() => {
-    if (!open || activeTab !== "runtime" || codexLoginStatus !== "pending") return;
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const res = await api.getCodexOpenAiStatus(false);
-        if (cancelled) return;
-        onCodexOpenAiStatusChange?.(res.status);
-        const st = res.status.login;
-        const key = `${st.loginId ?? ""}:${st.status}`;
-        if (st.status === "succeeded" && lastCodexLoginNotifRef.current !== key) {
-          lastCodexLoginNotifRef.current = key;
-          onToast("Đã đăng nhập Codex Official (ChatGPT) thành công.", "success");
-        } else if (st.status === "failed" && lastCodexLoginNotifRef.current !== key) {
-          lastCodexLoginNotifRef.current = key;
-          onToast(st.error || "Đăng nhập ChatGPT thất bại.", "error");
-        }
-      } catch {
-        // ignore transient polling errors
-      }
-    };
-    const timer = window.setInterval(() => {
-      void poll();
-    }, 2500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [open, activeTab, codexLoginStatus, codexLoginId, onCodexOpenAiStatusChange, onToast]);
 
   const handleStartCodexDeviceLogin = useCallback(async () => {
     setCodexOpenAiBusy("login-device");
@@ -361,10 +345,241 @@ export function SettingsModal({
       setCodexOpenAiBusy(null);
     }
   }, [onCodexOpenAiStatusChange, onToast]);
+
+  const [settings, setSettings] = useState<SettingsResponse | null>(null);
+
+  const handleSaveEgressProxy = useCallback(async () => {
+    setEgressProxyBusy("save");
+    try {
+      const payload: { egressProxyUrl?: string | null; egressProxyRequired: boolean } = {
+        egressProxyRequired,
+      };
+      if (settings?.egressProxySource !== "env" && egressProxyInput.trim()) {
+        payload.egressProxyUrl = egressProxyInput.trim();
+      }
+      const res = await api.updateSettings(payload);
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              egressProxyConfigured:
+                res.egressProxyConfigured ?? prev.egressProxyConfigured,
+              egressProxyMaskedUrl:
+                res.egressProxyMaskedUrl !== undefined
+                  ? res.egressProxyMaskedUrl
+                  : prev.egressProxyMaskedUrl,
+              egressProxySource: res.egressProxySource ?? prev.egressProxySource,
+              egressProxyRequired:
+                res.egressProxyRequired ?? prev.egressProxyRequired,
+            }
+          : prev,
+      );
+      setEgressProxyInput("");
+      setEgressProxyProbe(null);
+      onToast("Đã lưu cấu hình Egress Proxy (VPN Gate).", "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không thể lưu Egress Proxy.", "error");
+    } finally {
+      setEgressProxyBusy(null);
+    }
+  }, [egressProxyInput, egressProxyRequired, onToast, settings?.egressProxySource]);
+
+  const handleClearEgressProxy = useCallback(async () => {
+    setEgressProxyBusy("clear");
+    try {
+      const res = await api.updateSettings({
+        egressProxyUrl: "",
+        egressProxyRequired: false,
+      });
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              egressProxyConfigured: Boolean(res.egressProxyConfigured),
+              egressProxyMaskedUrl: res.egressProxyMaskedUrl ?? null,
+              egressProxySource: res.egressProxySource ?? "none",
+              egressProxyRequired: Boolean(res.egressProxyRequired),
+            }
+          : prev,
+      );
+      setEgressProxyInput("");
+      setEgressProxyRequired(false);
+      setEgressProxyProbe(null);
+      onToast("Đã tắt Egress Proxy (VPN Gate).", "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không thể tắt Egress Proxy.", "error");
+    } finally {
+      setEgressProxyBusy(null);
+    }
+  }, [onToast]);
+
+  const handleTestEgressProxy = useCallback(async () => {
+    setEgressProxyBusy("test");
+    setEgressProxyProbe(null);
+    try {
+      const res = await api.testEgressProxy(egressProxyInput.trim() || undefined);
+      setEgressProxyProbe(res);
+      if (res.ok) {
+        onToast(
+          `VPN Gate OK${res.egressIp ? ` · IP ra: ${res.egressIp}` : ""} (${res.latencyMs}ms)`,
+          "success",
+        );
+      } else {
+        onToast(res.error || "Kiểm tra VPN Gate thất bại.", "error");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Không thể kiểm tra VPN Gate.";
+      setEgressProxyProbe({ ok: false, maskedUrl: null, latencyMs: 0, error: msg });
+      onToast(msg, "error");
+    } finally {
+      setEgressProxyBusy(null);
+    }
+  }, [egressProxyInput, onToast]);
+
+  const refreshAgyHubStatus = useCallback(
+    async (force = false) => {
+      setAgyHubBusy("refresh");
+      try {
+        const res = await api.getAgyHubStatus(force);
+        setAgyHubStatus(res.status);
+        setAgyHubLogin(res.login);
+        if (res.status.authenticated) {
+          void api
+            .getAgyHubQuota(force)
+            .then((q) => setAgyHubQuota(q.quota))
+            .catch(() => {});
+        } else {
+          setAgyHubQuota(null);
+        }
+        if (force) onAgyHubChanged?.();
+      } catch (err) {
+        onToast(
+          err instanceof Error ? err.message : "Không kiểm tra được trạng thái Antigravity Hub.",
+          "error",
+        );
+      } finally {
+        setAgyHubBusy(null);
+      }
+    },
+    [onAgyHubChanged, onToast],
+  );
+
+  const handleStartAgyHubLogin = useCallback(async () => {
+    setAgyHubBusy("login-start");
+    try {
+      const res = await api.startAgyHubLogin();
+      setAgyHubLogin(res.login);
+      setAgyHubCodeInput("");
+      if (res.login.authUrl) {
+        window.open(res.login.authUrl, "_blank", "noopener,noreferrer");
+      }
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : "Không khởi tạo được đăng nhập Antigravity.",
+        "error",
+      );
+    } finally {
+      setAgyHubBusy(null);
+    }
+  }, [onToast]);
+
+  const handleCompleteAgyHubLogin = useCallback(async () => {
+    const code = agyHubCodeInput.trim();
+    if (!code) {
+      onToast("Dán mã xác nhận (hoặc callback URL) từ Google trước.", "warning");
+      return;
+    }
+    setAgyHubBusy("login-complete");
+    try {
+      const res = await api.completeAgyHubLogin(code);
+      setAgyHubLogin(res.login);
+      setAgyHubStatus(res.status);
+      setAgyHubCodeInput("");
+      onAgyHubChanged?.();
+      onToast("Đã đăng nhập Antigravity (Hub) thành công.", "success");
+      void api
+        .getAgyHubQuota(true)
+        .then((q) => setAgyHubQuota(q.quota))
+        .catch(() => {});
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Đăng nhập Antigravity thất bại.", "error");
+    } finally {
+      setAgyHubBusy(null);
+    }
+  }, [agyHubCodeInput, onAgyHubChanged, onToast]);
+
+  const handleCancelAgyHubLogin = useCallback(async () => {
+    setAgyHubBusy("cancel");
+    try {
+      const res = await api.cancelAgyHubLogin();
+      setAgyHubLogin(res.login);
+      setAgyHubCodeInput("");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không huỷ được đăng nhập Antigravity.", "error");
+    } finally {
+      setAgyHubBusy(null);
+    }
+  }, [onToast]);
+
+  const handleLogoutAgyHub = useCallback(async () => {
+    setAgyHubBusy("logout");
+    try {
+      const res = await api.logoutAgyHub();
+      setAgyHubStatus(res.status);
+      setAgyHubLogin(res.login);
+      setAgyHubQuota(null);
+      onAgyHubChanged?.();
+      onToast("Đã đăng xuất Antigravity trên Hub.", "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không đăng xuất được Antigravity.", "error");
+    } finally {
+      setAgyHubBusy(null);
+    }
+  }, [onAgyHubChanged, onToast]);
+
+  useEffect(() => {
+    if (!open || activeTab !== "runtime") return;
+    if (agyHubStatus !== null) return;
+    void refreshAgyHubStatus(false);
+  }, [open, activeTab, agyHubStatus, refreshAgyHubStatus]);
+
+  const handleReloadInfisical = useCallback(async () => {
+    setInfisicalReloading(true);
+    try {
+      const res = await api.reloadInfisicalSecrets();
+      setSettings((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...(res.infisical ? { infisical: res.infisical } : {}),
+              apiKeyConfigured: res.apiKeyConfigured ?? prev.apiKeyConfigured,
+              apiKeySource: res.apiKeySource ?? prev.apiKeySource,
+              egressProxyConfigured: res.egressProxyConfigured ?? prev.egressProxyConfigured,
+              egressProxyMaskedUrl:
+                res.egressProxyMaskedUrl !== undefined
+                  ? res.egressProxyMaskedUrl
+                  : prev.egressProxyMaskedUrl,
+              egressProxySource: res.egressProxySource ?? prev.egressProxySource,
+              egressProxyRequired: res.egressProxyRequired ?? prev.egressProxyRequired,
+            }
+          : prev,
+      );
+      if (res.egressProxyRequired !== undefined) {
+        setEgressProxyRequired(res.egressProxyRequired);
+      }
+      onToast(
+        `Đã đồng bộ ${res.infisical?.loadedCount ?? 0} secret từ Infisical Cloud.`,
+        "success",
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Đồng bộ Infisical thất bại.", "error");
+    } finally {
+      setInfisicalReloading(false);
+    }
+  }, [onToast]);
   const [globalSubTab, setGlobalSubTab] = useState<SettingsDomainSubTab>("general");
   const [nodeSubTab, setNodeSubTab] = useState<SettingsDomainSubTab>("general");
   const [projectSubTab, setProjectSubTab] = useState<SettingsDomainSubTab>("general");
-  const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [globalSkills, setGlobalSkills] = useState<DiscoveredSkill[]>([]);
   const [globalSkillsDir, setGlobalSkillsDir] = useState("~/.agents/skills");
   const [globalRules, setGlobalRules] = useState<DiscoveredRule[]>([]);
@@ -641,6 +856,9 @@ export function SettingsModal({
         setNodeOverrides(s.nodeOverrides ?? {});
         setInlineCodeColor(s.inlineCodeColor ?? "amber");
         setInlineCodeCustomColor(s.inlineCodeCustomColor ?? "#cabca5");
+        setEgressProxyRequired(Boolean(s.egressProxyRequired));
+        setEgressProxyInput("");
+        setEgressProxyProbe(null);
         const latestModels = modelsRef.current;
         if (s.enabledModels && s.enabledModels.length > 0) {
           const knownIds = new Set(latestModels.map((m) => m.id));
@@ -2100,6 +2318,263 @@ export function SettingsModal({
               </div>
             </div>
 
+            {/* Antigravity ACP (Hub Centralized) */}
+            <div className="p-3.5 rounded-xl bg-agy-surface/75 border border-white/[0.08] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Sparkles className="w-4 h-4 text-agy-accent shrink-0" />
+                  <span className="text-xs font-semibold text-zinc-100">
+                    Antigravity ACP (Hub Centralized)
+                  </span>
+                  {agyHubStatus?.authenticated && agyHubStatus.tier?.name && (
+                    <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[10px] font-medium text-amber-200">
+                      {agyHubStatus.tier.name}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {agyHubStatus ? (
+                    <span
+                      className={`inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full border ${
+                        !agyHubStatus.installed
+                          ? "bg-rose-500/12 border-rose-400/25 text-rose-300"
+                          : agyHubLogin.status === "pending"
+                            ? "bg-amber-500/12 border-amber-400/25 text-amber-300"
+                            : agyHubStatus.authenticated
+                              ? "bg-emerald-500/12 border-emerald-400/25 text-emerald-300"
+                              : "bg-white/[0.04] border-white/[0.08] text-zinc-400"
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          !agyHubStatus.installed
+                            ? "bg-rose-400"
+                            : agyHubLogin.status === "pending"
+                              ? "bg-amber-400 animate-pulse"
+                              : agyHubStatus.authenticated
+                                ? "bg-emerald-400"
+                                : "bg-zinc-500"
+                        }`}
+                      />
+                      {!agyHubStatus.installed
+                        ? "CLI chưa cài"
+                        : agyHubLogin.status === "pending"
+                          ? "Chờ dán mã"
+                          : agyHubStatus.authenticated
+                            ? "Đã kết nối"
+                            : "Chưa đăng nhập"}
+                    </span>
+                  ) : null}
+
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={agyHubBusy !== null}
+                    onClick={() => void refreshAgyHubStatus(true)}
+                    className="gap-1.5 text-[11px]"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 ${agyHubBusy === "refresh" ? "animate-spin" : ""}`}
+                    />
+                    <span>Làm mới</span>
+                  </Button>
+                </div>
+              </div>
+
+              {agyHubStatus && (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-400">
+                  {agyHubStatus.authenticated && agyHubStatus.accountEmail && (
+                    <span>
+                      Tài khoản:{" "}
+                      <strong className="text-zinc-200 font-medium">
+                        {agyHubStatus.accountEmail}
+                      </strong>
+                    </span>
+                  )}
+                  {agyHubStatus.version && (
+                    <span>
+                      CLI: <span className="font-mono text-zinc-300">{agyHubStatus.version}</span>
+                    </span>
+                  )}
+                  {agyHubStatus.models.length > 0 && (
+                    <span>
+                      Models:{" "}
+                      <span className="font-mono text-zinc-300">{agyHubStatus.models.length}</span>
+                    </span>
+                  )}
+                  {agyHubStatus.agyHome && (
+                    <span className="truncate max-w-full" title={agyHubStatus.agyHome}>
+                      AGY_HOME:{" "}
+                      <span className="font-mono text-[10.5px] text-zinc-300">
+                        {agyHubStatus.agyHome}
+                      </span>
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {agyHubStatus && !agyHubStatus.installed && (
+                <div className="p-2.5 rounded-lg bg-agy-code border border-amber-400/20 text-[11px] text-amber-200/90">
+                  {agyHubStatus.authHint || "Chưa tìm thấy binary `agy` trên Hub server."}
+                </div>
+              )}
+
+              {agyHubStatus?.error && agyHubStatus.installed && !agyHubStatus.authenticated && (
+                <div className="p-2.5 rounded-lg bg-agy-code border border-white/[0.08] text-[11px] text-zinc-400 break-words">
+                  {agyHubStatus.authHint || agyHubStatus.error}
+                </div>
+              )}
+
+              {agyHubLogin.status === "pending" && (
+                <div className="p-3 rounded-xl bg-agy-code border border-amber-400/25 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-medium text-amber-200">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
+                      <span>Đăng nhập Google trên trình duyệt rồi dán mã xác nhận vào đây</span>
+                    </div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={agyHubBusy === "cancel"}
+                      onClick={() => void handleCancelAgyHubLogin()}
+                      className="text-[11px]"
+                    >
+                      Huỷ
+                    </Button>
+                  </div>
+
+                  {agyHubLogin.authUrl && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href={agyHubLogin.authUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-medium bg-coastal-900 border border-coastal-400/30 text-coastal-200 hover:text-coastal-100"
+                      >
+                        <span>Mở trang đăng nhập Google</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  )}
+
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                    <input
+                      type="text"
+                      value={agyHubCodeInput}
+                      onChange={(e) => setAgyHubCodeInput(e.target.value)}
+                      placeholder="Dán authorization code hoặc full callback URL..."
+                      autoComplete="off"
+                      className="flex-1 bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                    />
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={agyHubBusy === "login-complete" || !agyHubCodeInput.trim()}
+                      onClick={() => void handleCompleteAgyHubLogin()}
+                      className="gap-1.5 justify-center"
+                    >
+                      {agyHubBusy === "login-complete" && (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      )}
+                      <span>Xác nhận mã</span>
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {agyHubLogin.status === "failed" && agyHubLogin.error && (
+                <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-400/25 text-[11px] text-rose-300 break-words">
+                  {agyHubLogin.error}
+                </div>
+              )}
+
+              {agyHubStatus?.authenticated && agyHubQuota?.available && agyHubQuota.groups.length > 0 && (
+                <div className="p-2.5 rounded-xl bg-agy-code/80 border border-white/[0.06] space-y-2">
+                  <div className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Antigravity Quota (Hub)
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {agyHubQuota.groups.flatMap((g) =>
+                      g.buckets.map((b) => {
+                        const rem = Math.max(
+                          0,
+                          Math.min(100, Math.round((b.remainingFraction ?? 0) * 100)),
+                        );
+                        const barTone =
+                          rem >= 50
+                            ? "bg-emerald-400"
+                            : rem >= 15
+                              ? "bg-amber-400"
+                              : "bg-rose-400";
+                        const pctTone =
+                          rem >= 50
+                            ? "text-emerald-300"
+                            : rem >= 15
+                              ? "text-amber-300"
+                              : "text-rose-300";
+                        return (
+                          <div
+                            key={`${g.name}:${b.id}`}
+                            className="p-2 rounded-lg bg-agy-surface/70 border border-white/[0.06] space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="text-zinc-300 font-medium truncate">
+                                {b.name || g.name}
+                              </span>
+                              <span className={`font-mono font-medium ${pctTone}`}>{rem}%</span>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                              <div
+                                className={`h-full rounded-full transition-all ${barTone}`}
+                                style={{ width: `${rem}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      }),
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={!agyHubStatus?.installed || agyHubBusy !== null}
+                  onClick={() => void handleStartAgyHubLogin()}
+                  className="gap-1.5 font-medium"
+                >
+                  {agyHubBusy === "login-start" && (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  )}
+                  <span>
+                    {agyHubStatus?.authenticated
+                      ? "Đăng nhập lại Google (Hub)"
+                      : "Đăng nhập Google (No-browser OAuth)"}
+                  </span>
+                </Button>
+
+                {agyHubStatus?.authenticated && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={agyHubBusy !== null}
+                    onClick={() => void handleLogoutAgyHub()}
+                    className="gap-1.5 ml-auto text-rose-300 border-rose-400/20 hover:border-rose-400/40"
+                  >
+                    {agyHubBusy === "logout" ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <LogOut className="w-3.5 h-3.5" />
+                    )}
+                    <span>Đăng xuất</span>
+                  </Button>
+                )}
+              </div>
+            </div>
+
             {/* Codex Official (ChatGPT Plus / App Server) */}
             <div className="p-3.5 rounded-xl bg-agy-surface/75 border border-white/[0.08] space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2434,6 +2909,277 @@ export function SettingsModal({
                     <span>Lưu API Key</span>
                   </Button>
                 </div>
+              )}
+            </div>
+
+            {/* Egress Proxy / VPN Gate for Hub Engines */}
+            <div className="p-3.5 rounded-xl bg-agy-surface/75 border border-white/[0.08] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Globe className="w-4 h-4 text-coastal-300 shrink-0" />
+                  <span className="text-xs font-semibold text-zinc-100">
+                    Egress Proxy / VPN Gate (Hub Engines)
+                  </span>
+                  {settings?.egressProxySource === "env" && (
+                    <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[10px] font-mono text-amber-200">
+                      ENV
+                    </span>
+                  )}
+                </div>
+
+                <span
+                  className={`inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full border ${
+                    settings?.egressProxyConfigured
+                      ? "bg-emerald-500/12 border-emerald-400/25 text-emerald-300"
+                      : egressProxyRequired
+                        ? "bg-amber-500/12 border-amber-400/25 text-amber-300"
+                        : "bg-white/[0.04] border-white/[0.08] text-zinc-400"
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      settings?.egressProxyConfigured
+                        ? "bg-emerald-400"
+                        : egressProxyRequired
+                          ? "bg-amber-400"
+                          : "bg-zinc-500"
+                    }`}
+                  />
+                  {settings?.egressProxyConfigured
+                    ? "Đang route qua Gate"
+                    : egressProxyRequired
+                      ? "Thiếu Gate (Fail-closed)"
+                      : "Trực tiếp (VPS IP)"}
+                </span>
+              </div>
+
+              <p className="text-[11px] text-zinc-400 leading-relaxed">
+                Đẩy riêng outbound traffic của{" "}
+                <span className="font-mono text-zinc-300">codex-openai</span> /{" "}
+                <span className="font-mono text-zinc-300">codex</span> trên VPS qua proxy ở máy
+                nhà (<span className="font-mono text-zinc-300">socks5h://</span> hoặc{" "}
+                <span className="font-mono text-zinc-300">http://</span>) để ra cùng 1 IP
+                residential. Loopback MCP (<span className="font-mono text-zinc-300">127.0.0.1</span>
+                ) luôn đi local.
+              </p>
+
+              {settings?.egressProxyMaskedUrl && (
+                <div className="text-[11px] text-zinc-400 flex items-center gap-1.5 flex-wrap">
+                  <span>Đang dùng:</span>
+                  <span className="font-mono text-zinc-200 bg-agy-code px-2 py-0.5 rounded border border-white/[0.07]">
+                    {settings.egressProxyMaskedUrl}
+                  </span>
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <input
+                  type="text"
+                  value={egressProxyInput}
+                  onChange={(e) => setEgressProxyInput(e.target.value)}
+                  disabled={settings?.egressProxySource === "env"}
+                  placeholder={
+                    settings?.egressProxySource === "env"
+                      ? "Cố định bởi STUDIO_EGRESS_PROXY_URL"
+                      : settings?.egressProxyConfigured
+                        ? "Nhập URL mới để thay thế (vd: socks5h://127.0.0.1:10808)"
+                        : "socks5h://127.0.0.1:10808 hoặc http://user:pass@100.x.y.z:8080"
+                  }
+                  autoComplete="off"
+                  className="flex-1 bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50 disabled:opacity-60"
+                />
+                <Button
+                  variant="coastal"
+                  size="sm"
+                  disabled={
+                    egressProxyBusy !== null ||
+                    (!egressProxyInput.trim() && !settings?.egressProxyConfigured)
+                  }
+                  onClick={() => void handleTestEgressProxy()}
+                  className="gap-1.5 justify-center shrink-0"
+                >
+                  {egressProxyBusy === "test" ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  <span>Kiểm tra IP ra</span>
+                </Button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <label className="inline-flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={egressProxyRequired}
+                    onChange={(e) => setEgressProxyRequired(e.target.checked)}
+                    className="rounded border-white/20 bg-agy-code accent-agy-accent"
+                  />
+                  <span>Fail-closed: chặn chạy nếu VPN Gate không sẵn sàng (không fallback ra IP VPS)</span>
+                </label>
+
+                <div className="flex items-center gap-2">
+                  {settings?.egressProxyConfigured && settings.egressProxySource !== "env" && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={egressProxyBusy !== null}
+                      onClick={() => void handleClearEgressProxy()}
+                      className="text-rose-300 border-rose-400/20 hover:border-rose-400/40"
+                    >
+                      {egressProxyBusy === "clear" ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <span>Tắt Gate</span>
+                      )}
+                    </Button>
+                  )}
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={
+                      egressProxyBusy !== null ||
+                      (!egressProxyInput.trim() &&
+                        egressProxyRequired === Boolean(settings?.egressProxyRequired))
+                    }
+                    onClick={() => void handleSaveEgressProxy()}
+                    className="gap-1.5"
+                  >
+                    {egressProxyBusy === "save" && (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    )}
+                    <span>Lưu Gate</span>
+                  </Button>
+                </div>
+              </div>
+
+              {egressProxyProbe && (
+                <div
+                  className={`p-2.5 rounded-lg border text-[11px] font-mono break-words ${
+                    egressProxyProbe.ok
+                      ? "bg-emerald-500/10 border-emerald-400/25 text-emerald-300"
+                      : "bg-rose-500/10 border-rose-400/25 text-rose-300"
+                  }`}
+                >
+                  {egressProxyProbe.ok ? (
+                    <span>
+                      OK · IP ra: <strong>{egressProxyProbe.egressIp ?? "unknown"}</strong>
+                      {egressProxyProbe.country ? ` (${egressProxyProbe.country})` : ""}
+                      {egressProxyProbe.colo ? ` · CF ${egressProxyProbe.colo}` : ""} ·{" "}
+                      {egressProxyProbe.latencyMs}ms
+                    </span>
+                  ) : (
+                    <span>{egressProxyProbe.error || "Probe failed"}</span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Infisical Cloud Static Secrets */}
+            <div className="p-3.5 rounded-xl bg-agy-surface/75 border border-white/[0.08] space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <KeyRound className="w-4 h-4 text-agy-accent shrink-0" />
+                  <span className="text-xs font-semibold text-zinc-100">
+                    Infisical Cloud (Static Secrets)
+                  </span>
+                  {settings?.infisical?.configured && settings.infisical.environment && (
+                    <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[10px] font-mono text-amber-200">
+                      {settings.infisical.environment}
+                      {settings.infisical.secretPath && settings.infisical.secretPath !== "/"
+                        ? `:${settings.infisical.secretPath}`
+                        : ""}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <span
+                    className={`inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full border ${
+                      settings?.infisical?.configured
+                        ? settings.infisical.error
+                          ? "bg-rose-500/12 border-rose-400/25 text-rose-300"
+                          : "bg-emerald-500/12 border-emerald-400/25 text-emerald-300"
+                        : "bg-white/[0.04] border-white/[0.08] text-zinc-400"
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        settings?.infisical?.configured
+                          ? settings.infisical.error
+                            ? "bg-rose-400"
+                            : "bg-emerald-400"
+                          : "bg-zinc-500"
+                      }`}
+                    />
+                    {settings?.infisical?.configured
+                      ? settings.infisical.error
+                        ? "Lỗi đồng bộ"
+                        : `${settings.infisical.loadedCount} keys`
+                      : "Chưa bật"}
+                  </span>
+
+                  {settings?.infisical?.configured && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={infisicalReloading}
+                      onClick={() => void handleReloadInfisical()}
+                      className="gap-1.5 text-[11px]"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${infisicalReloading ? "animate-spin" : ""}`}
+                      />
+                      <span>Đồng bộ</span>
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {settings?.infisical?.configured ? (
+                <div className="space-y-1.5 text-[11px] text-zinc-400">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    {settings.infisical.siteUrl && (
+                      <span className="font-mono text-zinc-300">{settings.infisical.siteUrl}</span>
+                    )}
+                    {settings.infisical.lastSyncedAt && (
+                      <span>
+                        Sync gần nhất:{" "}
+                        <span className="font-mono text-zinc-300">
+                          {new Date(settings.infisical.lastSyncedAt).toLocaleTimeString()}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+                  {settings.infisical.loadedKeys.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {settings.infisical.loadedKeys.map((k) => (
+                        <span
+                          key={k}
+                          className="px-1.5 py-0.5 rounded bg-agy-code border border-white/[0.07] font-mono text-[10px] text-zinc-300"
+                        >
+                          {k}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {settings.infisical.error && (
+                    <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-400/25 text-rose-300 font-mono text-[10.5px] break-words">
+                      {settings.infisical.error}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className="text-[11px] text-zinc-400 leading-relaxed">
+                  Đặt{" "}
+                  <span className="font-mono text-zinc-300">
+                    INFISICAL_CLIENT_ID / INFISICAL_CLIENT_SECRET / INFISICAL_PROJECT_ID
+                  </span>{" "}
+                  trong <span className="font-mono text-zinc-300">/etc/token-studio/env</span> để
+                  kéo tập trung các static secrets (API keys, proxy URL, SF token…) từ Infisical
+                  Cloud lúc boot và hỗ trợ đồng bộ nóng. OAuth session của Codex/AGY vẫn tự refresh
+                  local trên Hub.
+                </p>
               )}
             </div>
 

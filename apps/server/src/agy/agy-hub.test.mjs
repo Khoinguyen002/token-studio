@@ -1,0 +1,352 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  buildAgyHubEnv,
+  buildAgyMcpServers,
+  classifyHubAgyPermission,
+  ensureAgyHubHome,
+  getAgyHubBrainRoot,
+  resolveSafeHubBrainArtifactPath,
+} from "../../dist/agy/hub-env.js";
+import { AgyAcpRuntimeManager } from "../../dist/agy/runtime-manager.js";
+
+function createMockHubAcpSpawner(onMsg) {
+  const spawns = [];
+  const spawner = async (opts, callbacks) => {
+    const received = [];
+    let closed = false;
+    const handle = {
+      opts,
+      received,
+      send(obj) {
+        if (closed) return;
+        callbacks.onStdout(Buffer.from(`${JSON.stringify(obj)}\n`, "utf8"));
+      },
+      exit(code = 0) {
+        if (closed) return;
+        closed = true;
+        callbacks.onExit(code);
+      },
+    };
+    spawns.push(handle);
+    return {
+      get closed() {
+        return closed;
+      },
+      writeStdin(data) {
+        if (closed) return;
+        const lines = data.toString("utf8").split("\n").filter(Boolean);
+        for (const line of lines) {
+          const parsed = JSON.parse(line);
+          received.push(parsed);
+          queueMicrotask(() => onMsg(parsed, handle, spawns.length - 1));
+        }
+      },
+      closeStdin() {},
+      cancel() {
+        handle.exit(0);
+      },
+    };
+  };
+  return { spawner, spawns };
+}
+
+test("agy/hub-env: isolated settings, Pure Hub deny rules, env stripping, MCP specs, brain path guard, and permission classification", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-hub-env-"));
+  const agyHome = path.join(tmpRoot, "agy-home");
+
+  try {
+    ensureAgyHubHome(agyHome);
+    const settingsPath = path.join(agyHome, ".gemini", "antigravity-cli", "settings.json");
+    assert.equal(fs.existsSync(settingsPath), true);
+    const cfg = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+    assert.equal(cfg.allowNonWorkspaceAccess, false);
+    assert.equal(cfg.enableTerminalSandbox, false);
+    assert.ok(cfg.permissions.deny.includes("command(*)"));
+    assert.ok(cfg.permissions.deny.includes("execute_url(*)"));
+    assert.ok(cfg.permissions.allow.includes("mcp(studio_node)"));
+    assert.ok(cfg.permissions.allow.includes("mcp(studio_tasks)"));
+
+    // Preserve user keys while keeping deny rules enforced
+    fs.writeFileSync(settingsPath, JSON.stringify({ verbosity: "high", permissions: { deny: [] } }));
+    ensureAgyHubHome(agyHome);
+    const cfg2 = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+    assert.equal(cfg2.verbosity, "high");
+    assert.ok(cfg2.permissions.deny.includes("command(*)"));
+
+    // Env isolation
+    const env = buildAgyHubEnv(agyHome, {
+      HTTPS_PROXY: "socks5h://127.0.0.1:10808",
+      NO_PROXY: "127.0.0.1,localhost,::1",
+    });
+    assert.equal(env.HOME, agyHome);
+    assert.equal(env.DBUS_SESSION_BUS_ADDRESS, "");
+    assert.equal(env.HTTPS_PROXY, "socks5h://127.0.0.1:10808");
+    assert.equal(env.NO_PROXY, "127.0.0.1,localhost,::1");
+    assert.equal(env.OPENAI_API_KEY, undefined);
+    assert.equal(env.TOKEN_PLAN_API_KEY, undefined);
+
+    // MCP specs
+    const mcpServers = buildAgyMcpServers({
+      nodeMcp: {
+        url: "http://127.0.0.1:4310/internal/node-mcp",
+        bearerToken: "n-tok",
+        envVarName: "STUDIO_NODE_MCP_TOKEN",
+        nodeName: "PC",
+      },
+      taskMcp: {
+        url: "http://127.0.0.1:4310/internal/mcp",
+        bearerToken: "t-tok",
+        envVarName: "STUDIO_TASK_MCP_TOKEN",
+      },
+      extMcp: {
+        bearerToken: "e-tok",
+        envVarName: "STUDIO_EXT_MCP_TOKEN",
+        servers: [{ name: "context7", url: "http://127.0.0.1:4310/internal/ext-mcp/context7" }],
+      },
+    });
+    assert.equal(mcpServers.length, 3);
+    assert.deepEqual(mcpServers[0], {
+      type: "http",
+      name: "studio_node",
+      url: "http://127.0.0.1:4310/internal/node-mcp",
+      headers: [{ name: "Authorization", value: "Bearer n-tok" }],
+    });
+
+    // Safe brain artifact path guard
+    const brainDir = path.join(getAgyHubBrainRoot(agyHome), "conv-1");
+    fs.mkdirSync(brainDir, { recursive: true });
+    const goodArtifact = path.join(brainDir, "plan.md");
+    fs.writeFileSync(goodArtifact, "# Plan");
+    assert.equal(resolveSafeHubBrainArtifactPath(agyHome, goodArtifact), fs.realpathSync(goodArtifact));
+    assert.equal(resolveSafeHubBrainArtifactPath(agyHome, "/etc/passwd"), null);
+    assert.equal(resolveSafeHubBrainArtifactPath(agyHome, path.join(brainDir, "../../settings.json")), null);
+
+    // Pure Hub permission classification
+    const allowedMcp = new Set(["studio_node", "studio_tasks", "context7"]);
+    assert.equal(classifyHubAgyPermission(agyHome, {}, "studio_node:node_read", allowedMcp), "allow");
+    assert.equal(classifyHubAgyPermission(agyHome, {}, "context7:query-docs", allowedMcp), "allow");
+    assert.equal(
+      classifyHubAgyPermission(agyHome, { rawInput: { path: goodArtifact } }, "write_file", allowedMcp),
+      "allow",
+    );
+    assert.equal(
+      classifyHubAgyPermission(agyHome, { kind: "execute", rawInput: { command: "id" } }, "run_command", allowedMcp),
+      "deny",
+    );
+    assert.equal(
+      classifyHubAgyPermission(agyHome, { rawInput: { path: "/etc/hosts" } }, "write_file", allowedMcp),
+      "deny",
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("AgyAcpRuntimeManager (Hub mode): shared probe cache across nodes, fail-closed proxy, MCP + systemPrompt injection, permission guard, and post-turn slot cleanup", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-hub-mgr-"));
+  const agyHome = path.join(tmpRoot, "agy-home");
+  const scratchDir = path.join(tmpRoot, "conv-1");
+  fs.mkdirSync(scratchDir, { recursive: true });
+
+  // Open a dummy local proxy listener so assertEgressProxyReady succeeds
+  const proxySrv = net.createServer((s) => s.destroy());
+  const proxyPort = await new Promise((r) => proxySrv.listen(0, "127.0.0.1", () => r(proxySrv.address().port)));
+  const closedPort = await new Promise((r) => {
+    const t = net.createServer();
+    t.listen(0, "127.0.0.1", () => {
+      const p = t.address().port;
+      t.close(() => r(p));
+    });
+  });
+
+  const permDecisions = [];
+  const { spawner, spawns } = createMockHubAcpSpawner((msg, srv) => {
+    if (msg.method === "initialize") {
+      srv.send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            sessionCapabilities: { resume: {}, close: {} },
+            mcpCapabilities: { http: true },
+          },
+        },
+      });
+    } else if (msg.method === "session/new") {
+      srv.send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          sessionId: "agy-hub-sess-1",
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              currentValue: "gemini-3.1-pro",
+              options: [{ value: "gemini-3.1-pro", name: "Gemini 3.1 Pro" }],
+            },
+          ],
+        },
+      });
+    } else if (msg.method === "session/prompt") {
+      // Request 1: local VPS bash -> MUST be auto-denied in Hub mode
+      srv.send({
+        jsonrpc: "2.0",
+        id: 501,
+        method: "session/request_permission",
+        params: {
+          toolCall: { kind: "execute", title: "run_command", rawInput: { command: "whoami" } },
+          options: [
+            { optionId: "allow_once", kind: "allow_once", name: "Allow" },
+            { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+          ],
+        },
+      });
+      // Request 2: studio_node MCP -> MUST be auto-allowed in Hub mode
+      srv.send({
+        jsonrpc: "2.0",
+        id: 502,
+        method: "session/request_permission",
+        params: {
+          toolCall: { title: "studio_node:node_read", rawInput: { path: "README.md" } },
+          options: [
+            { optionId: "allow_once", kind: "allow_once", name: "Allow" },
+            { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+          ],
+        },
+      });
+      setTimeout(() => {
+        srv.send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "agy-hub-sess-1",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Hub AGY via MCP ok" },
+            },
+          },
+        });
+        srv.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { stopReason: "end_turn" },
+        });
+      }, 20);
+    } else if (msg.method === "session/close") {
+      srv.send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if ((msg.id === 501 || msg.id === 502) && !msg.method) {
+      permDecisions.push({ id: msg.id, result: msg.result });
+    }
+  });
+
+  let proxyCfg = { url: `socks5://127.0.0.1:${proxyPort}`, required: true };
+  const manager = new AgyAcpRuntimeManager({
+    hubMode: true,
+    agyHome,
+    hubBinaryPathOverride: "/usr/local/bin/agy",
+    getEgressProxy: () => proxyCfg,
+    spawner,
+  });
+
+  try {
+    // 1. Centralized probe shared across multiple remote nodes (only 1 spawn!)
+    const statusA = await manager.probeNode("node-win", true);
+    assert.equal(statusA.installed, true);
+    assert.equal(statusA.authenticated, true);
+    assert.equal(statusA.hubMode, true);
+    assert.equal(statusA.nodeId, "node-win");
+    assert.equal(statusA.models[0]?.id, "gemini-3.1-pro");
+
+    const statusB = await manager.probeNode("node-mac", false);
+    assert.equal(statusB.nodeId, "node-mac");
+    assert.equal(statusB.models[0]?.id, "gemini-3.1-pro");
+    assert.equal(spawns.length, 1);
+
+    // 2. Run turn in Hub mode: passes mcpServers + systemPrompt + proxy env + closes slot after turn
+    const events = [];
+    const res = await manager.runTurn({
+      sessionId: "sess-hub-1",
+      turnId: "t1",
+      nodeId: "node-win",
+      projectPath: "repo",
+      workDir: scratchDir,
+      systemPrompt: "Always use studio_node MCP tools.",
+      nodeMcp: {
+        url: "http://127.0.0.1:4310/internal/node-mcp",
+        bearerToken: "turn-node-tok",
+        envVarName: "STUDIO_NODE_MCP_TOKEN",
+        nodeName: "Windows-PC",
+      },
+      taskMcp: {
+        url: "http://127.0.0.1:4310/internal/mcp",
+        bearerToken: "turn-task-tok",
+        envVarName: "STUDIO_TASK_MCP_TOKEN",
+      },
+      prompt: "Read README.md",
+      model: "gemini-3.1-pro",
+      permissionMode: "bypassPermissions",
+      emit: (ev) => events.push(ev),
+      signal: new AbortController().signal,
+    });
+    assert.equal(res.externalSessionId, "agy-hub-sess-1");
+    assert.equal(res.aborted, false);
+
+    const turnSpawn = spawns[1];
+    assert.ok(turnSpawn);
+    assert.equal(turnSpawn.opts.dir, scratchDir);
+    assert.deepEqual(turnSpawn.opts.args, ["acp"]); // NEVER --dangerously-skip-permissions in Hub mode
+    assert.equal(turnSpawn.opts.env.HOME, agyHome);
+    assert.equal(turnSpawn.opts.env.HTTPS_PROXY, `socks5h://127.0.0.1:${proxyPort}`);
+    assert.equal(turnSpawn.opts.env.NO_PROXY, "127.0.0.1,localhost,::1");
+
+    const sessionNewReq = turnSpawn.received.find((m) => m.method === "session/new");
+    assert.ok(sessionNewReq);
+    assert.equal(sessionNewReq.params.mcpServers.length, 2);
+    assert.equal(sessionNewReq.params.mcpServers[0].name, "studio_node");
+    assert.equal(
+      sessionNewReq.params._meta?.antigravity?.systemPrompt?.append,
+      "Always use studio_node MCP tools.",
+    );
+
+    // Local VPS bash denied, studio_node allowed
+    assert.deepEqual(permDecisions.find((d) => d.id === 501)?.result, {
+      outcome: { outcome: "selected", optionId: "reject_once" },
+    });
+    assert.deepEqual(permDecisions.find((d) => d.id === 502)?.result, {
+      outcome: { outcome: "selected", optionId: "allow_once" },
+    });
+
+    // Slot closed after turn so per-turn MCP bearer tokens can be safely revoked
+    assert.equal(manager.getRuntimeState("sess-hub-1"), null);
+
+    // 3. Fail-closed when Egress Proxy is unreachable
+    proxyCfg = { url: `http://127.0.0.1:${closedPort}`, required: true };
+    await assert.rejects(
+      () =>
+        manager.runTurn({
+          sessionId: "sess-hub-2",
+          turnId: "t2",
+          nodeId: "node-win",
+          projectPath: "repo",
+          workDir: scratchDir,
+          prompt: "Hi",
+          model: "gemini-3.1-pro",
+          permissionMode: "acceptEdits",
+          emit: () => {},
+          signal: new AbortController().signal,
+        }),
+      /từ chối fallback ra IP VPS/i,
+    );
+  } finally {
+    await manager.shutdownAll();
+    proxySrv.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

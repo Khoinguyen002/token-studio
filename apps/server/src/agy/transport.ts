@@ -1,4 +1,5 @@
-import { LineBuffer, RingBuffer } from "@studio/adapters";
+import { spawn } from "node:child_process";
+import { killProcessTree, LineBuffer, RingBuffer } from "@studio/adapters";
 import type { SfClient, SfExecStream } from "../nodes/sf-client.js";
 
 export interface JsonRpcMessage {
@@ -53,6 +54,89 @@ export function createSfAcpSpawner(sfClient: SfClient): AcpStreamSpawner {
       onExit: callbacks.onExit,
       onError: callbacks.onError,
     });
+}
+
+/**
+ * Spawns `agy acp` directly on the local VPS Hub host with isolated env & cwd,
+ * adapting Node's `ChildProcess` to the exact `SfExecStream` interface used by
+ * `JsonRpcAcpConnection`.
+ */
+export function createLocalAcpSpawner(): AcpStreamSpawner {
+  return async (opts, callbacks) => {
+    const child = spawn(opts.command, opts.args, {
+      cwd: opts.dir || process.cwd(),
+      env: opts.env ?? process.env,
+      detached: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let closed = false;
+    let exitEmitted = false;
+
+    const emitExitOnce = (code: number, error?: string) => {
+      if (exitEmitted) return;
+      exitEmitted = true;
+      closed = true;
+      callbacks.onExit(code, error);
+    };
+
+    child.stdin.on("error", () => {
+      // ignore EPIPE on shutdown
+    });
+    child.stdout.on("data", (chunk: Buffer | string) => {
+      callbacks.onStdout(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8"));
+    });
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      callbacks.onStderr(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8"));
+    });
+    child.on("error", (err) => {
+      closed = true;
+      callbacks.onError(err);
+      emitExitOnce(-1, err.message);
+    });
+    child.on("close", (code, signal) => {
+      emitExitOnce(
+        typeof code === "number" ? code : -1,
+        signal ? `terminated by signal ${signal}` : undefined,
+      );
+    });
+
+    const stream: SfExecStream = {
+      get closed() {
+        return closed;
+      },
+      writeStdin(data: Buffer | string) {
+        if (closed || child.stdin.destroyed || !child.stdin.writable) return;
+        try {
+          child.stdin.write(data);
+        } catch {
+          // ignore write race during shutdown
+        }
+      },
+      closeStdin() {
+        if (child.stdin.destroyed) return;
+        try {
+          child.stdin.end();
+        } catch {
+          // ignore
+        }
+      },
+      cancel() {
+        if (closed) return;
+        closed = true;
+        try {
+          if (!child.stdin.destroyed) child.stdin.end();
+        } catch {
+          // ignore
+        }
+        if (child.exitCode === null) {
+          killProcessTree(child);
+        }
+      },
+    };
+
+    return stream;
+  };
 }
 
 export interface JsonRpcAcpConnectionOptions {

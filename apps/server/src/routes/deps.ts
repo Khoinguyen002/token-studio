@@ -22,6 +22,7 @@ import type { AgyAcpRuntimeManager } from "../agy/runtime-manager.js";
 import type { AndroidReleaseService } from "../android/release-service.js";
 import type { CodexOpenAiService } from "../codex-openai/service.js";
 import type { ExtMcpProxy } from "../extensions/mcp-proxy.js";
+import type { InfisicalSecretManager } from "../vault/infisical.js";
 import type { NotificationService } from "../notifications/service.js";
 import type { SfClient } from "../nodes/sf-client.js";
 import type { TaskMcpServer } from "../tasks/mcp-server.js";
@@ -39,6 +40,7 @@ export interface ServerDeps {
   sfClient: SfClient;
   agyManager: AgyAcpRuntimeManager;
   codexOpenAiService: CodexOpenAiService;
+  infisicalSecrets?: InfisicalSecretManager;
   registry: AdapterRegistry;
   logStore: LogStore;
   loggerBus: LoggerBus;

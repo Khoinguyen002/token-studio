@@ -135,6 +135,8 @@ export const UpdateSettingsSchema = z.object({
   nodeOverrides: z.record(z.string().min(1), NodeConfigOverrideSchema).optional(),
   inlineCodeColor: InlineCodeColorSchema.optional(),
   inlineCodeCustomColor: InlineCodeCustomColorSchema.optional(),
+  egressProxyUrl: z.string().trim().max(512).nullable().optional(),
+  egressProxyRequired: z.boolean().optional(),
 });
 
 export const ChangeWorkspaceSchema = z.object({

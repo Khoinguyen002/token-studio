@@ -3,7 +3,7 @@ import { AcpAdapter, type AcpAdapterOptions } from "./acp.js";
 import { AgyAcpAdapter } from "./agy-acp.js";
 import { ClaudeCodeAdapter } from "./claude-code.js";
 import { CodexOpenAiAdapter, type CodexOpenAiAdapterOptions } from "./codex-openai.js";
-import { CodexAdapter } from "./codex.js";
+import { CodexAdapter, type CodexAdapterOptions } from "./codex.js";
 import { OpenCodeAdapter, type OpenCodeAdapterOptions } from "./opencode.js";
 import { ConcurrencySemaphore } from "./semaphore.js";
 
@@ -11,6 +11,7 @@ export interface AdapterRegistryOptions {
   maxConcurrentAgents: number;
   opencode: OpenCodeAdapterOptions;
   acp: AcpAdapterOptions;
+  codex?: CodexAdapterOptions;
   codexOpenAi?: CodexOpenAiAdapterOptions;
 }
 
@@ -22,7 +23,7 @@ export class AdapterRegistry {
     this.semaphore = new ConcurrencySemaphore(options.maxConcurrentAgents);
     this.adapters = new Map<AdapterId, AgentEngine>([
       ["claude-code", new ClaudeCodeAdapter()],
-      ["codex", new CodexAdapter()],
+      ["codex", new CodexAdapter(options.codex)],
       ["codex-openai", new CodexOpenAiAdapter(options.codexOpenAi)],
       ["opencode", new OpenCodeAdapter(options.opencode)],
       ["acp", new AcpAdapter(options.acp)],

@@ -16,6 +16,8 @@ import {
   type StudioEvent,
 } from "@studio/protocol";
 import {
+  assertEgressProxyReady,
+  buildEgressProxyEnv,
   findBinary,
   formatPromptWithContext,
   getBinaryVersion,
@@ -184,6 +186,10 @@ function mapSandboxMode(permissionMode: PermissionMode): {
   }
 }
 
+export interface CodexAdapterOptions {
+  getEgressProxy?: () => { url: string; required: boolean };
+}
+
 export class CodexAdapter implements AgentEngine {
   readonly id = "codex" as const;
   readonly label = "Codex CLI (Alibaba Responses API + OS Sandbox)";
@@ -191,6 +197,12 @@ export class CodexAdapter implements AgentEngine {
     "OpenAI Codex CLI routed to Alibaba Token Plan Responses API with built-in Web Search, Code Interpreter, Subagents, and macOS Seatbelt sandbox.";
   readonly protocol = "codex exec --json (NDJSON stdio)";
   readonly supportsResume = true;
+
+  private readonly options: CodexAdapterOptions;
+
+  constructor(options: CodexAdapterOptions = {}) {
+    this.options = options;
+  }
 
   async checkAvailability(): Promise<AdapterStatus> {
     const binaryPath = findBinary("codex");
@@ -233,6 +245,14 @@ export class CodexAdapter implements AgentEngine {
       throw new Error(
         "Missing Alibaba Token Plan API Key (sk-sp-...). Configure it in Settings or TOKEN_PLAN_API_KEY.",
       );
+    }
+
+    const proxyCfg = this.options.getEgressProxy?.();
+    if (proxyCfg) {
+      await assertEgressProxyReady({
+        proxyUrl: proxyCfg.url,
+        required: proxyCfg.required,
+      });
     }
 
     const codexHome = ensureCodexHomeConfig(input.model);
@@ -350,6 +370,9 @@ export class CodexAdapter implements AgentEngine {
     childEnv.TOKEN_STUDIO_CODEX_KEY = input.proxyConfig
       ? input.proxyConfig.ephemeralToken
       : input.apiKey;
+    for (const [k, v] of Object.entries(buildEgressProxyEnv(proxyCfg?.url))) {
+      childEnv[k] = v;
+    }
 
     const child = spawn(binaryPath, args, {
       cwd: input.workspaceRoot,

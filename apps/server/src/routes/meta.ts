@@ -1,5 +1,10 @@
 import fs from "node:fs";
 import {
+  parseEgressProxyUrl,
+  probeEgressProxy,
+  redactProxyUrl,
+} from "@studio/adapters";
+import {
   isNightDiscountActive,
   McpScopeSchema,
   ReplaceMcpSecretsBodySchema,
@@ -22,7 +27,12 @@ import {
   type RulePreference,
 } from "@studio/protocol";
 import type { Hono } from "hono";
-import { loadStoredConfig, saveStoredConfig, type StoredConfig } from "../config.js";
+import {
+  loadStoredConfig,
+  refreshRuntimeSecretsFromEnv,
+  saveStoredConfig,
+  type StoredConfig,
+} from "../config.js";
 import {
   buildMcpPrefKey,
   buildMcpSecretScopeKey,
@@ -111,7 +121,72 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       nodeOverrides: config.nodeOverrides,
       inlineCodeColor: config.inlineCodeColor,
       inlineCodeCustomColor: config.inlineCodeCustomColor,
+      egressProxyConfigured: Boolean(config.egressProxyUrl),
+      egressProxyMaskedUrl: redactProxyUrl(config.egressProxyUrl),
+      egressProxySource: config.egressProxySource,
+      egressProxyRequired: config.egressProxyRequired,
+      infisical: deps.infisicalSecrets?.getStatus() ?? {
+        configured: false,
+        loadedCount: 0,
+        loadedKeys: [],
+        lastSyncedAt: null,
+      },
     });
+  });
+
+  app.post("/api/settings/infisical/reload", async (c) => {
+    if (!deps.infisicalSecrets?.isConfigured()) {
+      return c.json(
+        {
+          error:
+            "Infisical chưa được cấu hình (thiếu INFISICAL_CLIENT_ID / INFISICAL_CLIENT_SECRET / INFISICAL_PROJECT_ID trong env).",
+        },
+        400,
+      );
+    }
+    try {
+      const { status } = await deps.infisicalSecrets.sync();
+      refreshRuntimeSecretsFromEnv(config);
+      return c.json({
+        ok: true,
+        infisical: status,
+        apiKeyConfigured: Boolean(config.tokenPlanApiKey),
+        apiKeySource: config.apiKeySource,
+        egressProxyConfigured: Boolean(config.egressProxyUrl),
+        egressProxyMaskedUrl: redactProxyUrl(config.egressProxyUrl),
+        egressProxySource: config.egressProxySource,
+        egressProxyRequired: config.egressProxyRequired,
+      });
+    } catch (err) {
+      return c.json(
+        {
+          error: err instanceof Error ? err.message : String(err),
+          infisical: deps.infisicalSecrets.getStatus(),
+        },
+        502,
+      );
+    }
+  });
+
+  app.post("/api/settings/egress-proxy/test", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { proxyUrl?: unknown };
+    const candidate =
+      typeof body?.proxyUrl === "string" && body.proxyUrl.trim()
+        ? body.proxyUrl.trim()
+        : config.egressProxyUrl;
+    if (!candidate) {
+      return c.json(
+        {
+          ok: false,
+          maskedUrl: null,
+          latencyMs: 0,
+          error: "Chưa có URL Egress Proxy để kiểm tra.",
+        },
+        400,
+      );
+    }
+    const result = await probeEgressProxy(candidate);
+    return c.json(result, result.ok ? 200 : 502);
   });
 
   app.put("/api/settings", async (c) => {
@@ -171,6 +246,36 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       config.inlineCodeCustomColor = d.inlineCodeCustomColor;
       toSave.inlineCodeCustomColor = d.inlineCodeCustomColor;
     }
+    if (d.egressProxyUrl !== undefined) {
+      if (config.egressProxySource === "env") {
+        return c.json(
+          {
+            error:
+              "Egress Proxy URL đang được cố định qua biến môi trường STUDIO_EGRESS_PROXY_URL.",
+          },
+          400,
+        );
+      }
+      const nextUrl = (d.egressProxyUrl ?? "").trim();
+      if (!nextUrl) {
+        config.egressProxyUrl = "";
+        config.egressProxySource = "none";
+        toSave.egressProxyUrl = "";
+      } else {
+        try {
+          const parsed = parseEgressProxyUrl(nextUrl);
+          config.egressProxyUrl = parsed.url;
+          config.egressProxySource = "config";
+          toSave.egressProxyUrl = parsed.url;
+        } catch (err) {
+          return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+        }
+      }
+    }
+    if (d.egressProxyRequired !== undefined) {
+      config.egressProxyRequired = d.egressProxyRequired;
+      toSave.egressProxyRequired = d.egressProxyRequired;
+    }
 
     saveStoredConfig(toSave);
     return c.json({
@@ -188,6 +293,16 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       nodeOverrides: config.nodeOverrides,
       inlineCodeColor: config.inlineCodeColor,
       inlineCodeCustomColor: config.inlineCodeCustomColor,
+      egressProxyConfigured: Boolean(config.egressProxyUrl),
+      egressProxyMaskedUrl: redactProxyUrl(config.egressProxyUrl),
+      egressProxySource: config.egressProxySource,
+      egressProxyRequired: config.egressProxyRequired,
+      infisical: deps.infisicalSecrets?.getStatus() ?? {
+        configured: false,
+        loadedCount: 0,
+        loadedKeys: [],
+        lastSyncedAt: null,
+      },
     });
   });
 

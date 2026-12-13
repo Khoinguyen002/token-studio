@@ -71,6 +71,7 @@ export interface RunTurnInput {
   systemPrompt?: string;
   externalSessionId?: string;
   onExternalSessionId?: (externalSessionId: string) => void;
+  onSessionTitle?: (title: string) => void;
   attachedContext?: AttachedContext[];
   proxyConfig?: ProxyConfig;
   taskMcp?: TaskMcpConfig;

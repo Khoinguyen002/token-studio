@@ -1,20 +1,28 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
   AdapterRegistry,
+  assertEgressProxyReady,
   buildCodexOpenAiEnv,
   buildCodexOpenAiTurnArgs,
+  buildEgressProxyEnv,
   CodexAppServerClient,
   CodexOpenAiAdapter,
   ensureCodexOpenAiHomeConfig,
+  parseEgressProxyUrl,
+  probeEgressProxy,
+  redactProxyUrl,
 } from "@studio/adapters";
+import { Hono } from "hono";
 import { AgentSessionManager, SessionCompactionError } from "../../dist/agent/sessions.js";
 import { CodexOpenAiService } from "../../dist/codex-openai/service.js";
 import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
 import { StudioRepository } from "../../dist/db/repository.js";
+import { registerSessionRoutes } from "../../dist/routes/sessions.js";
 
 function createMockAppServerHarness(handler) {
   const spawns = [];
@@ -624,6 +632,8 @@ test("CodexOpenAiService: status/pagination, rate-limit normalization, live quot
       }
     } else if (msg.method === "account/login/cancel") {
       srv.sendResponse(msg.id, { status: "canceled" });
+    } else if (msg.method === "account/login/cancel") {
+      srv.sendResponse(msg.id, { status: "canceled" });
     } else if (msg.method === "account/logout") {
       authAccount = null;
       srv.sendResponse(msg.id, {});
@@ -680,15 +690,28 @@ test("CodexOpenAiService: status/pagination, rate-limit normalization, live quot
     // Disk cache written
     assert.equal(fs.existsSync(cachePath), true);
 
-    // Live rate limit merge updates cached quota
+    // Live rate limit merge updates matching 5h window while preserving Weekly window
     service.applyLiveRateLimits({
       limitId: "codex",
       planType: "plus",
       primary: { usedPercent: 60, windowDurationMins: 300, resetsAt: 1735699999 },
     });
     const afterMerge = await service.getStatus({ force: false });
-    assert.equal(afterMerge.quota?.buckets[0]?.windows[0]?.label, "5h");
-    assert.equal(afterMerge.quota?.buckets[0]?.windows[0]?.remainingPercent, 40);
+    const mergedWindows = afterMerge.quota?.buckets[0]?.windows ?? [];
+    assert.equal(mergedWindows.length, 2);
+    assert.equal(mergedWindows.find((w) => w.label === "Weekly")?.remainingPercent, 85);
+    assert.equal(mergedWindows.find((w) => w.label === "5h")?.remainingPercent, 40);
+
+    // Unauthenticated probe clears disk cache and stale defaultModel
+    authAccount = null;
+    const afterExpired = await service.getStatus({ force: true });
+    assert.equal(afterExpired.authenticated, false);
+    assert.equal(service.getCachedDefaultModel(), undefined);
+    assert.equal(fs.existsSync(cachePath), false);
+    authAccount = { type: "chatgpt", email: "plus@example.com", planType: "plus" };
+    await service.getStatus({ force: true });
+    assert.equal(service.getCachedDefaultModel(), "gpt-5.4");
+    assert.equal(fs.existsSync(cachePath), true);
 
     // Cancel login flow
     const pending2 = await service.startLogin({ mode: "chatgptDeviceCode" });
@@ -736,6 +759,10 @@ test("AgentSessionManager: codex-openai works without Alibaba API key, persists 
           planType: "plus",
           primary: { usedPercent: 30, windowDurationMins: 300, resetsAt: 1735700000 },
         },
+      });
+      srv.sendNotification("thread/name/updated", {
+        threadId: "thr-mgr-1",
+        threadName: "Codex Native Title",
       });
       srv.sendNotification("item/agentMessage/delta", {
         threadId: "thr-mgr-1",
@@ -816,6 +843,7 @@ test("AgentSessionManager: codex-openai works without Alibaba API key, persists 
     assert.equal(detail.turns[0].adapterId, "codex-openai");
     assert.equal(detail.turns[0].thinkingLevel, "xhigh");
     assert.equal(detail.turns[0].text, "Codex Plus ready.");
+    assert.equal(detail.title, "Codex Native Title");
     assert.equal(detail.externalSessionId, "thr-mgr-1");
     assert.equal(
       events.some((e) => e.type === "turn_done" && e.status === "completed"),
@@ -864,6 +892,421 @@ test("AgentSessionManager: codex-openai works without Alibaba API key, persists 
     service.disposeAll();
     await manager.abortAllAndShutdown();
     closeStudioDatabase(db);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("CodexOpenAiService: concurrent startLogin does not kill newer login, and stale in-flight probe does not overwrite logout", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codex-openai-race-"));
+  const codexHome = path.join(tmpRoot, "codex-openai-home");
+  const cachePath = path.join(tmpRoot, "codex-openai-cache.json");
+
+  let authAccount = { type: "chatgpt", email: "race@example.com", planType: "plus" };
+  let holdFirstInit = true;
+  let releaseStaleProbe = null;
+  let probeCallCount = 0;
+
+  const { spawner } = createMockAppServerHarness((msg, srv) => {
+    if (msg.method === "initialize") {
+      if (holdFirstInit) {
+        holdFirstInit = false;
+        // Keep first login init pending so the second concurrent startLogin supersedes it
+        return;
+      }
+      srv.sendResponse(msg.id, {});
+    } else if (msg.method === "account/login/start") {
+      srv.sendResponse(msg.id, {
+        type: "chatgptDeviceCode",
+        loginId: "login-winner",
+        verificationUrl: "https://auth.openai.com/codex/device",
+        userCode: "WIN-9999",
+      });
+    } else if (msg.method === "account/read") {
+      probeCallCount += 1;
+      if (probeCallCount === 1) {
+        // Delay first authenticated probe so logout() can race ahead of it
+        const snapAccount = authAccount;
+        releaseStaleProbe = () => {
+          srv.sendResponse(msg.id, { account: snapAccount, requiresOpenaiAuth: true });
+        };
+      } else {
+        srv.sendResponse(msg.id, { account: authAccount, requiresOpenaiAuth: true });
+      }
+    } else if (msg.method === "model/list") {
+      srv.sendResponse(msg.id, { data: [{ id: "gpt-5.4", isDefault: true }], nextCursor: null });
+    } else if (msg.method === "account/rateLimits/read") {
+      srv.sendResponse(msg.id, {
+        rateLimitsByLimitId: {
+          codex: {
+            limitId: "codex",
+            planType: "plus",
+            primary: { usedPercent: 10, windowDurationMins: 300, resetsAt: 1735700000 },
+          },
+        },
+      });
+    } else if (msg.method === "account/login/cancel") {
+      srv.sendResponse(msg.id, { status: "canceled" });
+    } else if (msg.method === "account/logout") {
+      authAccount = null;
+      srv.sendResponse(msg.id, {});
+    }
+  });
+
+  const service = new CodexOpenAiService({
+    cacheFilePath: cachePath,
+    codexHome,
+    spawner,
+    binaryPathOverride: "/usr/local/bin/codex",
+  });
+
+  try {
+    // 1. Overlapping startLogin: first fails when superseded, second remains pending & intact
+    const firstPromise = service.startLogin({ mode: "chatgptDeviceCode" });
+    const firstRejection = assert.rejects(firstPromise);
+    await new Promise((r) => setTimeout(r, 15));
+    const secondPromise = service.startLogin({ mode: "chatgptDeviceCode" });
+
+    await firstRejection;
+    const secondRes = await secondPromise;
+    assert.equal(secondRes.login.status, "pending");
+    assert.equal(secondRes.login.loginId, "login-winner");
+    assert.equal(secondRes.login.userCode, "WIN-9999");
+
+    // Cancel login before testing logout race
+    await service.cancelLogin();
+
+    // 2. Stale in-flight probe finishing after logout must NOT re-populate cache/disk
+    const staleProbePromise = service.getStatus({ force: true });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(releaseStaleProbe);
+
+    const logoutStatus = await service.logout();
+    assert.equal(logoutStatus.authenticated, false);
+    assert.equal(fs.existsSync(cachePath), false);
+
+    releaseStaleProbe();
+    await staleProbePromise;
+
+    const cachedAfterRace = await service.getStatus({ force: false });
+    assert.equal(cachedAfterRace.authenticated, false);
+    assert.equal(fs.existsSync(cachePath), false);
+    assert.equal(service.getCachedDefaultModel(), undefined);
+  } finally {
+    service.disposeAll();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("CodexOpenAiAdapter: apiKey cost note and clean abort during handshake", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codex-openai-edge-"));
+  const codexHome = path.join(tmpRoot, "codex-openai-home");
+  const workDir = path.join(tmpRoot, "workspace");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  let callNum = 0;
+  const { spawner } = createMockAppServerHarness((msg, srv) => {
+    if (msg.method === "initialize") {
+      callNum += 1;
+      if (callNum === 2) {
+        // Hang initialize on second run to test abort during handshake
+        return;
+      }
+      srv.sendResponse(msg.id, {});
+    } else if (msg.method === "thread/start") {
+      srv.sendResponse(msg.id, { thread: { id: "thr-apikey" } });
+    } else if (msg.method === "turn/start") {
+      srv.sendResponse(msg.id, { turn: { id: "t-apikey" } });
+      srv.sendNotification("thread/tokenUsage/updated", {
+        threadId: "thr-apikey",
+        tokenUsage: {
+          total: { totalTokens: 100, inputTokens: 80, outputTokens: 20, cachedInputTokens: 0 },
+          last: { totalTokens: 100, inputTokens: 80, outputTokens: 20, cachedInputTokens: 0 },
+        },
+      });
+      srv.sendNotification("turn/completed", {
+        threadId: "thr-apikey",
+        turn: { id: "t-apikey", status: "completed" },
+      });
+    }
+  });
+
+  const adapter = new CodexOpenAiAdapter({
+    spawner,
+    explicitCodexHome: codexHome,
+    getAccountType: () => "apiKey",
+  });
+
+  try {
+    // 1. API Key account type uses API billing note
+    const events = [];
+    await adapter.runTurn(
+      {
+        sessionId: "s-key",
+        turnId: "t-key",
+        prompt: "hi",
+        workspaceRoot: workDir,
+        model: "gpt-5.4",
+        permissionMode: "acceptEdits",
+        apiKey: "",
+      },
+      (ev) => events.push(ev),
+      new AbortController().signal,
+    );
+    const usageEv = events.find((e) => e.type === "usage");
+    assert.ok(usageEv);
+    assert.match(usageEv.usage.totalCostNote, /OpenAI API Key/i);
+
+    // 2. Abort during initialize returns { aborted: true } instead of rejecting
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 15);
+    const abortRes = await adapter.runTurn(
+      {
+        sessionId: "s-abort",
+        turnId: "t-abort",
+        prompt: "hi",
+        workspaceRoot: workDir,
+        model: "gpt-5.4",
+        permissionMode: "acceptEdits",
+        apiKey: "",
+      },
+      () => {},
+      ac.signal,
+    );
+    assert.equal(abortRes.aborted, true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Session routes: codex-openai defaults to gpt-5.4 when cache is empty and /compact returns native compaction error without Alibaba API key", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codex-openai-routes-"));
+  const dbPath = path.join(tmpRoot, "studio.db");
+  const db = openStudioDatabase(dbPath);
+  const repo = new StudioRepository(db);
+  const service = new CodexOpenAiService({ codexHome: path.join(tmpRoot, "home") });
+  const registry = new AdapterRegistry({
+    maxConcurrentAgents: 2,
+    opencode: { serverUrl: "" },
+    acp: { command: "" },
+  });
+  const sessionManager = new AgentSessionManager(registry, repo);
+
+  const app = new Hono();
+  registerSessionRoutes(app, {
+    config: {
+      tokenPlanApiKey: "",
+      defaultModel: "glm-5.3",
+      nodeOverrides: {},
+    },
+    repo,
+    sfClient: {
+      getNode: async (id) => ({ id, name: "Node PC" }),
+    },
+    codexOpenAiService: service,
+    sessionManager,
+    logStore: { getSessionContextStats: () => null },
+    modelCatalog: { getModels: async () => ({ models: [] }) },
+  });
+
+  try {
+    const createRes = await app.request("/api/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kind: "conversation",
+        nodeId: "node-pc",
+        adapterId: "codex-openai",
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    assert.equal(created.session.model, "gpt-5.4");
+
+    const compactRes = await app.request(`/api/sessions/${created.session.id}/compact`, {
+      method: "POST",
+    });
+    assert.equal(compactRes.status, 400);
+    const compactBody = await compactRes.json();
+    assert.match(compactBody.error, /Codex Official/i);
+    assert.doesNotMatch(compactBody.error, /Alibaba Token Plan API Key/i);
+  } finally {
+    service.disposeAll();
+    await sessionManager.abortAllAndShutdown();
+    closeStudioDatabase(db);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Egress Proxy (VPN Gate): socks5->socks5h upgrade, NO_PROXY loopback preservation, redaction, fail-closed, and live HTTP CONNECT / SOCKS5h probe", async () => {
+  // 1. Normalization, redaction & env injection
+  const parsed = parseEgressProxyUrl("socks5://alice:supersecret@100.64.0.2:10808");
+  assert.equal(parsed.protocol, "socks5h:");
+  assert.equal(parsed.url, "socks5h://alice:supersecret@100.64.0.2:10808");
+  assert.equal(redactProxyUrl(parsed.url), "socks5h://alice:****@100.64.0.2:10808");
+
+  const env = buildEgressProxyEnv("socks5://100.64.0.2:10808");
+  assert.equal(env.HTTPS_PROXY, "socks5h://100.64.0.2:10808");
+  assert.equal(env.ALL_PROXY, "socks5h://100.64.0.2:10808");
+  assert.equal(env.NO_PROXY, "127.0.0.1,localhost,::1");
+  assert.equal(env.no_proxy, "127.0.0.1,localhost,::1");
+
+  // 2. Fail-closed when required but unconfigured
+  await assert.rejects(
+    () => assertEgressProxyReady({ proxyUrl: "", required: true }),
+    /fail-closed/i,
+  );
+
+  // 3. Fail-closed when configured proxy port is unreachable (closed ephemeral port)
+  const closedPort = await new Promise((resolve, reject) => {
+    const tmp = net.createServer();
+    tmp.listen(0, "127.0.0.1", () => {
+      const addr = tmp.address();
+      tmp.close(() => resolve(addr.port));
+    });
+    tmp.on("error", reject);
+  });
+  await assert.rejects(
+    () =>
+      assertEgressProxyReady({
+        proxyUrl: `http://127.0.0.1:${closedPort}`,
+        required: true,
+        timeoutMs: 800,
+      }),
+    /từ chối fallback ra IP VPS/i,
+  );
+
+  // 4. Local mock HTTP CONNECT proxy -> probeEgressProxy parses trace response
+  const httpProxy = net.createServer((clientSock) => {
+    clientSock.once("data", (buf) => {
+      const reqText = buf.toString("latin1");
+      assert.match(reqText, /^CONNECT example\.test:80 HTTP\/1\.1/);
+      assert.match(reqText, /Proxy-Authorization: Basic /);
+      clientSock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      clientSock.once("data", () => {
+        clientSock.end(
+          "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nip=203.0.113.42\nloc=VN\ncolo=SGN\n",
+        );
+      });
+    });
+  });
+  const httpProxyPort = await new Promise((resolve) => {
+    httpProxy.listen(0, "127.0.0.1", () => resolve(httpProxy.address().port));
+  });
+
+  // 5. Local mock SOCKS5h proxy (IPv4 ATYP=0x01) -> probeEgressProxy parses trace response
+  const socksProxy = net.createServer((clientSock) => {
+    let stage = 0;
+    clientSock.on("data", (buf) => {
+      if (stage === 0) {
+        stage = 1;
+        assert.equal(buf[0], 0x05);
+        clientSock.write(Buffer.from([0x05, 0x00]));
+      } else if (stage === 1) {
+        stage = 2;
+        assert.equal(buf[0], 0x05);
+        assert.equal(buf[1], 0x01);
+        assert.equal(buf[3], 0x03); // remote domain resolution
+        clientSock.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80]));
+      } else {
+        clientSock.end(
+          "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nip=198.51.100.77\nloc=VN\ncolo=HAN\n",
+        );
+      }
+    });
+  });
+  const socksProxyPort = await new Promise((resolve) => {
+    socksProxy.listen(0, "127.0.0.1", () => resolve(socksProxy.address().port));
+  });
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codex-proxy-"));
+  const codexHome = path.join(tmpRoot, "home");
+  const workDir = path.join(tmpRoot, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  try {
+    const httpProbe = await probeEgressProxy(`http://user:pass@127.0.0.1:${httpProxyPort}`, {
+      targetHost: "example.test",
+      targetPort: 80,
+      targetPath: "/cdn-cgi/trace",
+      useTls: false,
+      timeoutMs: 3000,
+    });
+    assert.equal(httpProbe.ok, true);
+    assert.equal(httpProbe.egressIp, "203.0.113.42");
+    assert.equal(httpProbe.country, "VN");
+    assert.equal(httpProbe.colo, "SGN");
+    assert.equal(httpProbe.maskedUrl, `http://user:****@127.0.0.1:${httpProxyPort}`);
+
+    const socksProbe = await probeEgressProxy(`socks5://127.0.0.1:${socksProxyPort}`, {
+      targetHost: "example.test",
+      targetPort: 80,
+      targetPath: "/cdn-cgi/trace",
+      useTls: false,
+      timeoutMs: 3000,
+    });
+    assert.equal(socksProbe.ok, true);
+    assert.equal(socksProbe.egressIp, "198.51.100.77");
+    assert.equal(socksProbe.colo, "HAN");
+
+    // 6. CodexOpenAiAdapter injects proxy env & refuses to start when proxy is dead
+    const { spawner, spawns } = createMockAppServerHarness((msg, srv) => {
+      if (msg.method === "initialize") srv.sendResponse(msg.id, {});
+      else if (msg.method === "thread/start") srv.sendResponse(msg.id, { thread: { id: "thr-p" } });
+      else if (msg.method === "turn/start") {
+        srv.sendResponse(msg.id, { turn: { id: "t-p" } });
+        srv.sendNotification("turn/completed", {
+          threadId: "thr-p",
+          turn: { id: "t-p", status: "completed" },
+        });
+      }
+    });
+
+    const adapterOk = new CodexOpenAiAdapter({
+      spawner,
+      explicitCodexHome: codexHome,
+      getEgressProxy: () => ({ url: `socks5://127.0.0.1:${socksProxyPort}`, required: true }),
+    });
+    await adapterOk.runTurn(
+      {
+        sessionId: "s-proxy",
+        turnId: "t-proxy",
+        prompt: "hi",
+        workspaceRoot: workDir,
+        model: "gpt-5.4",
+        permissionMode: "acceptEdits",
+        apiKey: "",
+      },
+      () => {},
+      new AbortController().signal,
+    );
+    assert.equal(spawns[0].opts.env.HTTPS_PROXY, `socks5h://127.0.0.1:${socksProxyPort}`);
+    assert.equal(spawns[0].opts.env.NO_PROXY, "127.0.0.1,localhost,::1");
+
+    const adapterBlocked = new CodexOpenAiAdapter({
+      spawner,
+      explicitCodexHome: codexHome,
+      getEgressProxy: () => ({ url: `http://127.0.0.1:${closedPort}`, required: true }),
+    });
+    await assert.rejects(
+      () =>
+        adapterBlocked.runTurn(
+          {
+            sessionId: "s-proxy-fail",
+            turnId: "t-proxy-fail",
+            prompt: "hi",
+            workspaceRoot: workDir,
+            model: "gpt-5.4",
+            permissionMode: "acceptEdits",
+            apiKey: "",
+          },
+          () => {},
+          new AbortController().signal,
+        ),
+      /từ chối fallback ra IP VPS/i,
+    );
+  } finally {
+    httpProxy.close();
+    socksProxy.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

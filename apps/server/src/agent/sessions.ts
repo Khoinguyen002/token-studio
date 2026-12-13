@@ -1162,6 +1162,8 @@ export class AgentSessionManager {
   }, opts?: { fromQueue?: boolean }): Promise<void> {
     const trigger: TurnTrigger = params.trigger ?? "user";
     const isAgyAcp = params.adapterId === "agy-acp";
+    const isHubAgyAcp = isAgyAcp && Boolean(this.taskServices?.agyManager?.isHubMode());
+    const isNodeThinClientAgy = isAgyAcp && !isHubAgyAcp;
     // An explicit send (user or Send-now) resumes queue auto-drain after a manual Stop.
     if (trigger === "user" && !opts?.fromQueue) this.queuePaused.delete(params.sessionId);
     if (this.shuttingDown) {
@@ -1247,7 +1249,7 @@ export class AgentSessionManager {
       return;
     }
 
-    if (isAgyAcp && trigger !== "user") {
+    if (isNodeThinClientAgy && trigger !== "user") {
       this.broadcast({
         type: "error",
         sessionId: params.sessionId,
@@ -1298,7 +1300,7 @@ export class AgentSessionManager {
     const startedAt = Date.now();
     const statsBefore = this.registry.semaphore.stats();
     const initialStatus: "queued" | "running" =
-      !isAgyAcp && statsBefore.active >= statsBefore.max ? "queued" : "running";
+      !isNodeThinClientAgy && statsBefore.active >= statsBefore.max ? "queued" : "running";
 
     const resolvedThinkingLevel =
       params.thinkingLevel === "" || params.thinkingLevel === null
@@ -1346,8 +1348,8 @@ export class AgentSessionManager {
         updatedAt: startedAt,
         lastMessageAt: startedAt,
       });
-      // For agy-acp, let Antigravity emit its own native session_info_update title instead of calling Alibaba LLM
-      if (!isAgyAcp && Boolean(params.apiKey?.trim())) {
+      // For agy-acp and codex-openai, rely on native provider titles instead of sending prompts to Alibaba LLM
+      if (requiresTokenPlanKey(params.adapterId) && Boolean(params.apiKey?.trim())) {
         this.maybeGenerateTitle({
           sessionId: session.id,
           placeholderTitle: autoTitle,
@@ -1758,7 +1760,7 @@ export class AgentSessionManager {
         : undefined;
 
     try {
-      if (isAgyAcp) {
+      if (isNodeThinClientAgy) {
         const agyManager = this.taskServices?.agyManager;
         if (!agyManager) {
           throw new Error("Antigravity ACP runtime manager is not initialized.");
@@ -1796,6 +1798,7 @@ export class AgentSessionManager {
           nextExternalSessionId = result.externalSessionId;
         }
       } else {
+      const useHubMcp = isCodexHubAdapter(params.adapterId) || isHubAgyAcp;
       release = await this.registry.semaphore.acquire(abortController.signal);
 
       if (rt.status !== "running") {
@@ -1842,7 +1845,7 @@ export class AgentSessionManager {
       const resolvedNodePlatform = nodeRecord?.platform ?? nodeRecord?.os ?? null;
 
       taskMcp =
-        isCodexHubAdapter(params.adapterId) && this.taskServices?.mcpServer
+        useHubMcp && this.taskServices?.mcpServer
           ? this.taskServices.mcpServer.registerTurnToken({
               sessionId: session.id,
               turnId,
@@ -1855,11 +1858,13 @@ export class AgentSessionManager {
             })
           : undefined;
 
-      if (session.nodeId && isCodexHubAdapter(params.adapterId) && this.taskServices?.nodeMcpServer) {
+      if (session.nodeId && useHubMcp && this.taskServices?.nodeMcpServer) {
         let modelSupportsVision = true;
         if (params.adapterId === "codex-openai") {
           modelSupportsVision =
             this.taskServices.codexOpenAiService?.getModelSupportsVision(params.model) ?? true;
+        } else if (params.adapterId === "agy-acp") {
+          modelSupportsVision = true;
         } else {
           const catalogModel = TOKEN_PLAN_MODELS.find((m) => m.id === params.model);
           modelSupportsVision = catalogModel
@@ -1903,7 +1908,7 @@ export class AgentSessionManager {
         signal: rt.abortController.signal,
       });
 
-      if (isCodexHubAdapter(params.adapterId) && this.taskServices?.extMcpProxy) {
+      if (useHubMcp && this.taskServices?.extMcpProxy) {
         extMcp = this.taskServices.extMcpProxy.registerTurnToken({
           sessionId: session.id,
           turnId,
@@ -2055,6 +2060,46 @@ export class AgentSessionManager {
         );
       }
 
+      if (isHubAgyAcp) {
+        const agyManager = this.taskServices?.agyManager;
+        if (!agyManager) {
+          throw new Error("Antigravity ACP runtime manager is not initialized.");
+        }
+        const result = await agyManager.runTurn({
+          sessionId: session.id,
+          turnId,
+          nodeId: session.nodeId!,
+          projectPath: nodeProjectPath,
+          workDir,
+          systemPrompt: effectiveSystemPrompt || undefined,
+          nodeMcp,
+          taskMcp,
+          extMcp,
+          prompt: adapterPrompt,
+          model: params.model,
+          thinkingLevel: resolvedThinkingLevel,
+          permissionMode: params.permissionMode,
+          externalSessionId,
+          attachedContext: turnAttachedContext,
+          onExternalSessionId: (extId) => {
+            if (!extId || extId === nextExternalSessionId) return;
+            nextExternalSessionId = extId;
+            if (!this.deletingSessions.has(session.id)) {
+              try {
+                this.repo.updateSession(session.id, { externalSessionId: extId });
+              } catch {
+                // ignore if session removed concurrently
+              }
+            }
+          },
+          emit: adapterEmit,
+          signal: abortController.signal,
+        });
+        aborted = Boolean(result.aborted) || abortController.signal.aborted;
+        if (result.externalSessionId) {
+          nextExternalSessionId = result.externalSessionId;
+        }
+      } else {
       const adapter = this.registry.get(params.adapterId);
       const result = await adapter.runTurn(
         {
@@ -2079,6 +2124,25 @@ export class AgentSessionManager {
               }
             }
           },
+          onSessionTitle: (rawTitle) => {
+            const title = rawTitle.replace(/\s+/g, " ").trim().slice(0, 80);
+            if (!title || this.deletingSessions.has(session.id)) return;
+            try {
+              const current = this.repo.getSession(session.id);
+              if (!current || current.archived || current.titleLocked || current.title === title) return;
+              const now = Date.now();
+              this.repo.updateSession(session.id, { title });
+              this.broadcast({
+                type: "session_updated",
+                sessionId: session.id,
+                title,
+                updatedAt: now,
+                lastMessageAt: current.lastMessageAt,
+              });
+            } catch {
+              // ignore if session removed concurrently
+            }
+          },
           attachedContext: turnAttachedContext,
           proxyConfig,
           taskMcp,
@@ -2097,6 +2161,7 @@ export class AgentSessionManager {
       // keeps full context after Stop / Send-now (verified against codex-cli 0.164.0).
       if (adapter.supportsResume && result.externalSessionId) {
         nextExternalSessionId = result.externalSessionId;
+      }
       }
       }
     } catch (err) {

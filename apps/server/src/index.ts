@@ -37,6 +37,7 @@ import { NotificationService } from "./notifications/service.js";
 import { NodeMcpServer } from "./nodes/mcp-server.js";
 import { SfClient } from "./nodes/sf-client.js";
 import { registerApiAuthMiddleware } from "./routes/auth-middleware.js";
+import { registerAgyRoutes } from "./routes/agy.js";
 import { registerCodexOpenAiRoutes } from "./routes/codex-openai.js";
 import type { ServerDeps } from "./routes/deps.js";
 import { registerLogRoutes } from "./routes/logs.js";
@@ -48,6 +49,7 @@ import { registerProjectRoutes } from "./routes/projects.js";
 import { registerSessionRoutes } from "./routes/sessions.js";
 import { registerTaskRoutes } from "./routes/tasks.js";
 import { registerWorkspaceRoutes } from "./routes/workspace.js";
+import { InfisicalSecretManager } from "./vault/infisical.js";
 import { TaskMcpServer } from "./tasks/mcp-server.js";
 import { ScheduleManager } from "./tasks/schedule-manager.js";
 import { BackgroundTaskManager } from "./tasks/task-manager.js";
@@ -55,6 +57,19 @@ import { WakeupDispatcher } from "./tasks/wakeup-dispatcher.js";
 import { attachWebSocketHandler } from "./ws/handler.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const infisicalSecrets = new InfisicalSecretManager();
+if (infisicalSecrets.isConfigured()) {
+  try {
+    const { status } = await infisicalSecrets.sync();
+    console.log(
+      `[token-studio] Synced ${status.loadedCount} static secret(s) from Infisical (${status.environment}${status.secretPath}).`,
+    );
+  } catch (err) {
+    console.warn(
+      `[token-studio] Infisical sync failed at boot (continuing with local env/config): ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
 const config = initRuntimeConfig();
 
 // Open SQLite database & recover any turns interrupted by a previous server crash/restart
@@ -90,6 +105,10 @@ const repo = new StudioRepository(db);
 const sfClient = new SfClient(config.sfHub);
 
 let codexOpenAiRef: CodexOpenAiService | null = null;
+const getEgressProxy = () => ({
+  url: config.egressProxyUrl,
+  required: config.egressProxyRequired,
+});
 const registry = new AdapterRegistry({
   maxConcurrentAgents: config.maxConcurrentAgents,
   opencode: { getServerUrl: () => config.openCodeServerUrl },
@@ -99,9 +118,14 @@ const registry = new AdapterRegistry({
       args: config.acpArgs.split(/\s+/).filter(Boolean),
     }),
   },
+  codex: {
+    getEgressProxy,
+  },
   codexOpenAi: {
     onRateLimitsUpdated: (snap) => codexOpenAiRef?.applyLiveRateLimits(snap),
     getModelSupportsVision: (id) => codexOpenAiRef?.getModelSupportsVision(id) ?? true,
+    getAccountType: () => codexOpenAiRef?.getCachedAccountType(),
+    getEgressProxy,
   },
 });
 
@@ -133,6 +157,26 @@ const redactContext: RedactContext = {
         value: config.sfHub.cfClientSecret,
         mask: "[REDACTED_CF_SECRET]",
       });
+    }
+    if (config.egressProxyUrl) {
+      try {
+        const parsedProxy = new URL(config.egressProxyUrl);
+        if (parsedProxy.password) {
+          out.push({
+            value: decodeURIComponent(parsedProxy.password),
+            mask: "[REDACTED_PROXY_PASSWORD]",
+          });
+          out.push({
+            value: parsedProxy.password,
+            mask: "[REDACTED_PROXY_PASSWORD]",
+          });
+        }
+      } catch {
+        // ignore invalid url
+      }
+    }
+    for (const secretVal of infisicalSecrets.getSecretValuesForRedaction()) {
+      out.push({ value: secretVal, mask: maskSecretValue(secretVal) });
     }
     if (llmProxyRef) {
       out.push(...llmProxyRef.getActiveEphemeralSecrets());
@@ -273,6 +317,9 @@ extMcpRef = extMcpProxy;
 const agyManager = new AgyAcpRuntimeManager({
   sfClient,
   loggerBus,
+  hubMode: true,
+  agyHome: path.join(STUDIO_CONFIG_DIR, "agy-home"),
+  getEgressProxy,
   cacheFilePath: path.join(STUDIO_CONFIG_DIR, "agy-cache.json"),
   getNodeBinary: (nodeId) => config.nodeOverrides[nodeId]?.agyAcpBinary ?? undefined,
 });
@@ -280,6 +327,7 @@ const agyManager = new AgyAcpRuntimeManager({
 const codexOpenAiService = new CodexOpenAiService({
   cacheFilePath: path.join(STUDIO_CONFIG_DIR, "codex-openai-cache.json"),
   loggerBus,
+  getEgressProxy,
 });
 codexOpenAiRef = codexOpenAiService;
 
@@ -324,6 +372,7 @@ const deps: ServerDeps = {
   sfClient,
   agyManager,
   codexOpenAiService,
+  infisicalSecrets,
   registry,
   logStore,
   loggerBus,
@@ -346,6 +395,7 @@ const app = new Hono();
 
 registerApiAuthMiddleware(app, deps);
 registerMetaRoutes(app, deps);
+registerAgyRoutes(app, deps);
 registerCodexOpenAiRoutes(app, deps);
 registerProjectRoutes(app, deps);
 registerSessionRoutes(app, deps);

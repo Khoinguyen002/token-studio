@@ -105,7 +105,7 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           model:
             d.model ??
             (d.adapterId === "codex-openai"
-              ? (deps.codexOpenAiService.getCachedDefaultModel() ?? "gpt-6.1-sol")
+              ? (deps.codexOpenAiService.getCachedDefaultModel() ?? "gpt-5.4")
               : undefined) ??
             project.defaultModel ??
             (project.nodeId ? config.nodeOverrides[project.nodeId]?.defaultModel : undefined) ??
@@ -140,7 +140,7 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         model:
           d.model ??
           (d.adapterId === "codex-openai"
-            ? (deps.codexOpenAiService.getCachedDefaultModel() ?? "gpt-6.1-sol")
+            ? (deps.codexOpenAiService.getCachedDefaultModel() ?? "gpt-5.4")
             : undefined) ??
           config.nodeOverrides[d.nodeId]?.defaultModel ??
           config.defaultModel,
@@ -445,12 +445,6 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
 
   app.post("/api/sessions/:id/compact", async (c) => {
     const sessionId = c.req.param("id");
-    if (!config.tokenPlanApiKey) {
-      return c.json(
-        { error: "Missing Alibaba Token Plan API Key. Configure it in Settings first." },
-        400,
-      );
-    }
 
     let preferredModel: string | undefined;
     try {
@@ -463,11 +457,13 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
     }
 
     let availableModels: string[] | undefined;
-    try {
-      const catalog = await modelCatalog.getModels(config.tokenPlanApiKey);
-      availableModels = catalog.models.map((m) => m.id);
-    } catch {
-      // fallback to default flash selection
+    if (config.tokenPlanApiKey) {
+      try {
+        const catalog = await modelCatalog.getModels(config.tokenPlanApiKey);
+        availableModels = catalog.models.map((m) => m.id);
+      } catch {
+        // fallback to default flash selection
+      }
     }
 
     try {

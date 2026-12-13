@@ -868,6 +868,40 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     [persistCodexOpenAiStatus],
   );
 
+  const lastCodexLoginNotifRef = useRef<string | null>(null);
+  const codexLoginStatus = codexOpenAiStatus?.login.status ?? "idle";
+  const codexLoginId = codexOpenAiStatus?.login.loginId ?? "";
+  useEffect(() => {
+    if (codexLoginStatus !== "pending") return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await api.getCodexOpenAiStatus(false);
+        if (cancelled) return;
+        setCodexOpenAiStatus(res.status);
+        persistCodexOpenAiStatus(res.status);
+        const st = res.status.login;
+        const key = `${st.loginId ?? ""}:${st.status}`;
+        if (st.status === "succeeded" && lastCodexLoginNotifRef.current !== key) {
+          lastCodexLoginNotifRef.current = key;
+          showToast("Đã đăng nhập Codex Official (ChatGPT) thành công.", "success");
+        } else if (st.status === "failed" && lastCodexLoginNotifRef.current !== key) {
+          lastCodexLoginNotifRef.current = key;
+          showToast(st.error || "Đăng nhập ChatGPT thất bại.", "error");
+        }
+      } catch {
+        // ignore transient polling errors
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [codexLoginStatus, codexLoginId, persistCodexOpenAiStatus, showToast]);
+
   useEffect(() => {
     const cached = codexOpenAiStatusRef.current;
     const isFresh =
@@ -1646,6 +1680,10 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             onCodexOpenAiStatusChange={(next) => {
               setCodexOpenAiStatus(next);
               persistCodexOpenAiStatus(next);
+            }}
+            onAgyHubChanged={() => {
+              void refreshAgyNodeStatus(true);
+              void refreshAgyQuota(true);
             }}
             nightDiscountActive={nightDiscountActive}
             onRefreshModels={() => refreshMeta(true)}

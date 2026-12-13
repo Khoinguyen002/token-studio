@@ -1,11 +1,22 @@
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
+import {
+  assertEgressProxyReady,
+  buildEgressProxyEnv,
+  findBinary,
+  getBinaryVersion,
+  killProcessTree,
+} from "@studio/adapters";
 import {
   AgyNodeQuotaSchema,
   AgyNodeStatusSchema,
   type AcpConfigOption,
   type AgyAccountTier,
   type AgyAvailableCommand,
+  type AgyHubLoginState,
   type AgyNativeArtifact,
   type AgyNativeSubagent,
   type AgyNativeTask,
@@ -16,15 +27,25 @@ import {
   type AgyRemoteSessionSummary,
   type AgySessionRuntimeState,
   type AttachedContext,
+  type ExtMcpTurnConfig,
+  type NodeMcpConfig,
   type PermissionMode,
   type PermissionOption,
   type RunTurnResult,
   type StudioEvent,
+  type TaskMcpConfig,
   type UsageMetrics,
 } from "@studio/protocol";
 import type { LoggerBus } from "../logging/bus.js";
 import { resolveNodeScopedPath } from "../nodes/paths.js";
 import type { SfClient } from "../nodes/sf-client.js";
+import {
+  buildAgyHubEnv,
+  buildAgyMcpServers,
+  classifyHubAgyPermission,
+  ensureAgyHubHome,
+  getAgyHubHome,
+} from "./hub-env.js";
 import {
   buildArtifactRecord,
   buildThinClientPromptBlocks,
@@ -53,10 +74,15 @@ import {
 } from "./helpers.js";
 import {
   AcpJsonRpcError,
+  createLocalAcpSpawner,
   createSfAcpSpawner,
   JsonRpcAcpConnection,
   type AcpStreamSpawner,
 } from "./transport.js";
+
+const execFileAsync = promisify(execFile);
+const HUB_CACHE_KEY = "__hub__";
+const HUB_LOGIN_TIMEOUT_MS = 10 * 60_000;
 
 const PROBE_CACHE_TTL_MS = 10 * 60_000;
 const QUOTA_CACHE_TTL_MS = 5 * 60_000;
@@ -97,6 +123,8 @@ interface PendingElicitationEntry {
 interface AgySessionSlot {
   sessionId: string;
   nodeId: string;
+  hubMode: boolean;
+  allowedMcpServers: Set<string>;
   platform?: string | null;
   projectPath: string;
   absCwd: string;
@@ -146,6 +174,14 @@ export interface AgyRuntimeManagerOptions {
   sfClient?: SfClient;
   loggerBus?: LoggerBus;
   getNodeBinary?: (nodeId: string) => string | undefined;
+  /** Run `agy acp` centrally on the Hub through the Egress Proxy + studio_node MCP. */
+  hubMode?: boolean;
+  /** Isolated HOME directory for Hub-hosted `agy` auth/settings/brain. */
+  agyHome?: string;
+  /** Optional override for Hub `agy` binary path (used in tests). */
+  hubBinaryPathOverride?: string;
+  /** Fail-closed Egress Proxy getter for Hub-hosted `agy` processes. */
+  getEgressProxy?: () => { url: string; required: boolean };
   /** Optional path to persist AGY probe/quota/email cache across server restarts. */
   cacheFilePath?: string;
   /** Optional overrides for testing without a live sf hub. */
@@ -168,6 +204,12 @@ export interface AgyRunTurnParams {
   turnId: string;
   nodeId: string;
   projectPath: string;
+  /** Empty per-session Hub scratch dir used as cwd when running in Hub mode. */
+  workDir?: string;
+  systemPrompt?: string;
+  nodeMcp?: NodeMcpConfig;
+  taskMcp?: TaskMcpConfig;
+  extMcp?: ExtMcpTurnConfig;
   prompt: string;
   model: string;
   thinkingLevel?: string;
@@ -202,6 +244,10 @@ export class AgyAcpRuntimeManager {
   private readonly sfClient?: SfClient;
   private readonly loggerBus?: LoggerBus;
   private readonly getNodeBinary?: (nodeId: string) => string | undefined;
+  private readonly hubMode: boolean;
+  private readonly agyHome: string;
+  private readonly hubBinaryPathOverride?: string;
+  private readonly getEgressProxy?: () => { url: string; required: boolean };
   private readonly cacheFilePath?: string;
   private readonly spawner?: AcpStreamSpawner;
   private readonly customResolveAbsCwd?: AgyRuntimeManagerOptions["resolveNodeAbsCwd"];
@@ -229,12 +275,28 @@ export class AgyAcpRuntimeManager {
   private readonly nodeAuthGeneration = new Map<string, number>();
   private readonly idleSweepTimer: NodeJS.Timeout;
 
+  // Hub centralized OAuth login state (`agy login --no-browser`)
+  private hubLoginState: AgyHubLoginState = { status: "idle" };
+  private activeHubLoginChild: ChildProcess | null = null;
+  private activeHubLoginTimer: NodeJS.Timeout | null = null;
+  private activeHubLoginDone: Promise<{ exitCode: number | null; output: string }> | null = null;
+
   constructor(opts: AgyRuntimeManagerOptions = {}) {
     this.sfClient = opts.sfClient;
     this.loggerBus = opts.loggerBus;
     this.getNodeBinary = opts.getNodeBinary;
+    this.hubMode = Boolean(opts.hubMode);
+    this.agyHome = getAgyHubHome(opts.agyHome);
+    this.hubBinaryPathOverride = opts.hubBinaryPathOverride;
+    this.getEgressProxy = opts.getEgressProxy;
     this.cacheFilePath = opts.cacheFilePath;
-    this.spawner = opts.spawner ?? (opts.sfClient ? createSfAcpSpawner(opts.sfClient) : undefined);
+    this.spawner =
+      opts.spawner ??
+      (this.hubMode
+        ? createLocalAcpSpawner()
+        : opts.sfClient
+          ? createSfAcpSpawner(opts.sfClient)
+          : undefined);
     this.customResolveAbsCwd = opts.resolveNodeAbsCwd;
     this.customExecVersionCheck = opts.execVersionCheck;
     this.customExecQuotaCheck = opts.execQuotaCheck;
@@ -248,6 +310,42 @@ export class AgyAcpRuntimeManager {
       this.sweepIdleSlots();
     }, IDLE_SWEEP_INTERVAL_MS);
     this.idleSweepTimer.unref?.();
+  }
+
+  isHubMode(): boolean {
+    return this.hubMode;
+  }
+
+  getHubHome(): string {
+    return this.agyHome;
+  }
+
+  getHubLoginState(): AgyHubLoginState {
+    return { ...this.hubLoginState };
+  }
+
+  private cacheKeyFor(nodeId: string): string {
+    return this.hubMode ? HUB_CACHE_KEY : nodeId;
+  }
+
+  private resolveHubBinary(): string | undefined {
+    if (this.hubBinaryPathOverride?.trim()) return this.hubBinaryPathOverride.trim();
+    const found = findBinary("agy");
+    if (found) return found;
+    return this.spawner && this.hubMode && !this.sfClient ? "agy" : undefined;
+  }
+
+  private async prepareHubExecEnv(): Promise<{ agyHome: string; env: Record<string, string> }> {
+    const proxyCfg = this.getEgressProxy?.();
+    if (proxyCfg) {
+      await assertEgressProxyReady({
+        proxyUrl: proxyCfg.url,
+        required: proxyCfg.required,
+      });
+    }
+    const agyHome = ensureAgyHubHome(this.agyHome);
+    const proxyEnv = buildEgressProxyEnv(proxyCfg?.url);
+    return { agyHome, env: buildAgyHubEnv(agyHome, proxyEnv) };
   }
 
   private loadPersistentCache(): void {
@@ -377,25 +475,22 @@ export class AgyAcpRuntimeManager {
   }
 
   private getNodeAuthGeneration(nodeId: string): number {
-    return this.nodeAuthGeneration.get(nodeId) ?? 0;
+    return this.nodeAuthGeneration.get(this.cacheKeyFor(nodeId)) ?? 0;
   }
 
   /**
-   * Close all idle ACP session processes on a node and mark any active slots
-   * to close as soon as their current turn/background work settles.
-   *
-   * Critical for account switching: `agy acp` caches its OAuth TokenSource in
-   * RAM at process startup and will refresh & overwrite the OS keyring ~5m
-   * before expiry, clobbering a newly-switched account if old idle slots linger.
+   * Close all idle ACP session processes on a node (or all Hub slots in Hub mode)
+   * and mark any active slots to close as soon as their current turn/background work settles.
    */
   async recycleNodeSlots(nodeId: string, reason: string): Promise<number> {
+    const key = this.cacheKeyFor(nodeId);
     const nextGen = this.getNodeAuthGeneration(nodeId) + 1;
-    this.nodeAuthGeneration.set(nodeId, nextGen);
+    this.nodeAuthGeneration.set(key, nextGen);
 
     const idleSessionIds: string[] = [];
     let markedBusy = 0;
     for (const [sessionId, slot] of this.slots) {
-      if (slot.nodeId !== nodeId) continue;
+      if (!this.hubMode && slot.nodeId !== nodeId) continue;
       if (this.slotHasActiveWork(slot)) {
         slot.recycleWhenIdle = true;
         markedBusy += 1;
@@ -518,6 +613,9 @@ export class AgyAcpRuntimeManager {
   }
 
   private async checkNodeOnline(nodeId: string): Promise<{ online: boolean; platform?: string | null }> {
+    if (this.hubMode) {
+      return { online: true, platform: process.platform };
+    }
     if (this.customIsNodeOnline) {
       return this.customIsNodeOnline(nodeId);
     }
@@ -564,6 +662,21 @@ export class AgyAcpRuntimeManager {
   ): Promise<{ installed: boolean; version?: string; binaryPath?: string; error?: string }> {
     if (this.customExecVersionCheck) {
       return this.customExecVersionCheck(nodeId, binary);
+    }
+    if (this.hubMode) {
+      const bin = this.resolveHubBinary();
+      if (!bin) {
+        return {
+          installed: false,
+          error: "Binary `agy` not found in PATH on Hub server.",
+        };
+      }
+      const version =
+        this.hubBinaryPathOverride && !fs.existsSync(bin)
+          ? undefined
+          : await getBinaryVersion(bin);
+      this.discoveredBinary.set(HUB_CACHE_KEY, bin);
+      return { installed: true, version, binaryPath: bin };
     }
     if (!this.sfClient?.isConfigured()) {
       return { installed: false, error: "ssh-fleet is not configured." };
@@ -629,21 +742,36 @@ export class AgyAcpRuntimeManager {
     nodeId: string,
     projectPath: string,
     binary: string,
-    opts?: { skipPermissions?: boolean },
+    opts?: { skipPermissions?: boolean; hubCwd?: string },
   ): Promise<JsonRpcAcpConnection> {
     if (!this.spawner) {
       throw new Error("ACP node spawner is not available.");
     }
-    const nodePath = this.discoveredPath.get(nodeId);
-    const args = opts?.skipPermissions ? ["acp", "--dangerously-skip-permissions"] : ["acp"];
+    let dir = projectPath;
+    let env: Record<string, string> | undefined;
+    let args: string[];
+
+    if (this.hubMode) {
+      const { agyHome, env: hubEnv } = await this.prepareHubExecEnv();
+      dir = opts?.hubCwd || agyHome;
+      env = hubEnv;
+      // Never pass --dangerously-skip-permissions in Hub mode so Pure Hub permission
+      // guardrails always evaluate tool requests before execution.
+      args = ["acp"];
+    } else {
+      const nodePath = this.discoveredPath.get(nodeId);
+      if (nodePath) env = { PATH: nodePath };
+      args = opts?.skipPermissions ? ["acp", "--dangerously-skip-permissions"] : ["acp"];
+    }
+
     let connRef: JsonRpcAcpConnection | null = null;
     const stream = await this.spawner(
       {
         nodeId,
         command: binary,
         args,
-        dir: projectPath,
-        ...(nodePath ? { env: { PATH: nodePath } } : {}),
+        dir,
+        ...(env ? { env } : {}),
       },
       {
         onStdout: (chunk) => connRef?.feedStdout(chunk),
@@ -657,26 +785,36 @@ export class AgyAcpRuntimeManager {
   }
 
   /**
-   * Probe a remote node for Antigravity CLI (`agy acp`), version, native sign-in status,
-   * available Gemini models, thinking levels, and session modes.
+   * Probe Antigravity CLI (`agy acp`), version, sign-in status, available Gemini models,
+   * thinking levels, and session modes. In Hub mode, probes once centrally on the Hub
+   * through the Egress Proxy and shares the result across all remote nodes.
    */
+  async probeHub(force = false): Promise<AgyNodeStatus> {
+    return this.probeNode(HUB_CACHE_KEY, force);
+  }
+
   async probeNode(nodeId: string, force = false): Promise<AgyNodeStatus> {
+    const key = this.cacheKeyFor(nodeId);
     const now = Date.now();
-    const cached = this.probeCache.get(nodeId);
+    const cached = this.probeCache.get(key);
     if (!force && cached && now < cached.expiresAt) {
-      return cached.status;
+      return this.hubMode ? { ...cached.status, nodeId } : cached.status;
     }
     if (force) {
-      await this.recycleNodeSlots(nodeId, "probe_refresh");
+      await this.recycleNodeSlots(key, "probe_refresh");
     }
-    const existingInFlight = this.probeInFlight.get(nodeId);
-    if (existingInFlight) return existingInFlight;
+    const existingInFlight = this.probeInFlight.get(key);
+    if (existingInFlight) {
+      const res = await existingInFlight;
+      return this.hubMode ? { ...res, nodeId } : res;
+    }
 
-    const promise = this.runProbeNode(nodeId, force).finally(() => {
-      this.probeInFlight.delete(nodeId);
+    const promise = this.runProbeNode(key, force).finally(() => {
+      this.probeInFlight.delete(key);
     });
-    this.probeInFlight.set(nodeId, promise);
-    return promise;
+    this.probeInFlight.set(key, promise);
+    const res = await promise;
+    return this.hubMode ? { ...res, nodeId } : res;
   }
 
   private async runProbeNode(nodeId: string, alreadyRecycled = false): Promise<AgyNodeStatus> {
@@ -694,12 +832,15 @@ export class AgyAcpRuntimeManager {
         thinkingLevels: [],
         modes: [],
         supportsListSessions: false,
+        ...(this.hubMode ? { hubMode: true, agyHome: this.agyHome } : {}),
         fetchedAt,
         error: "Node is offline.",
       };
     }
 
-    const binary = this.resolveBinaryForNode(nodeId);
+    const binary = this.hubMode
+      ? (this.resolveHubBinary() ?? "agy")
+      : this.resolveBinaryForNode(nodeId);
     const verInfo = await this.checkAgyVersionOnNode(nodeId, binary, platform);
     if (!verInfo.installed) {
       const status: AgyNodeStatus = {
@@ -708,11 +849,14 @@ export class AgyAcpRuntimeManager {
         installed: false,
         versionSupported: true,
         authenticated: false,
-        authHint: "Install Antigravity CLI (>= 1.5.10) on this machine and sign in with `agy`.",
+        authHint: this.hubMode
+          ? "Cài Antigravity CLI (`agy` >= 1.5.10) trên VPS Hub rồi đăng nhập ở Settings → Runtime."
+          : "Install Antigravity CLI (>= 1.5.10) on this machine and sign in with `agy`.",
         models: [],
         thinkingLevels: [],
         modes: [],
         supportsListSessions: false,
+        ...(this.hubMode ? { hubMode: true, agyHome: this.agyHome } : {}),
         fetchedAt,
         error: verInfo.error,
       };
@@ -727,8 +871,15 @@ export class AgyAcpRuntimeManager {
 
     let conn: JsonRpcAcpConnection | null = null;
     try {
-      const absCwd = await this.resolveNodeAbsCwd(nodeId, "", platform);
-      conn = await this.spawnAcpConnection(nodeId, "", this.resolveBinaryForNode(nodeId));
+      const absCwd = this.hubMode
+        ? ensureAgyHubHome(this.agyHome)
+        : await this.resolveNodeAbsCwd(nodeId, "", platform);
+      const spawnBin = this.hubMode
+        ? (verInfo.binaryPath ?? binary)
+        : this.resolveBinaryForNode(nodeId);
+      conn = await this.spawnAcpConnection(nodeId, "", spawnBin, {
+        ...(this.hubMode ? { hubCwd: absCwd } : {}),
+      });
 
       const initRes = await conn.sendRequest(
         "initialize",
@@ -830,6 +981,7 @@ export class AgyAcpRuntimeManager {
         defaultThinkingLevel,
         modes,
         supportsListSessions,
+        ...(this.hubMode ? { hubMode: true, agyHome: this.agyHome } : {}),
         fetchedAt,
       };
       const statusChanged = Boolean(
@@ -871,14 +1023,21 @@ export class AgyAcpRuntimeManager {
         versionWarning,
         authenticated: !authMissing,
         authHint: authMissing
-          ? "Not signed in on this node. Run `agy` or `agy acp --login` directly on this machine, then refresh."
+          ? this.hubMode
+            ? "Chưa đăng nhập Antigravity trên Hub. Mở Settings → Runtime để đăng nhập Google (No-browser OAuth)."
+            : "Not signed in on this node. Run `agy` or `agy acp --login` directly on this machine, then refresh."
           : undefined,
         models: [],
         thinkingLevels: [],
         modes: [],
         supportsListSessions: false,
+        ...(this.hubMode ? { hubMode: true, agyHome: this.agyHome } : {}),
         fetchedAt,
-        error: authMissing ? "Authentication required on node." : msg,
+        error: authMissing
+          ? this.hubMode
+            ? "Authentication required on Hub."
+            : "Authentication required on node."
+          : msg,
       };
       this.probeCache.set(nodeId, { expiresAt: fetchedAt + 30_000, status });
       if (authMissing) {
@@ -891,31 +1050,41 @@ export class AgyAcpRuntimeManager {
   }
 
   invalidateQuotaCache(nodeId: string): void {
-    if (this.quotaCache.delete(nodeId)) {
+    if (this.quotaCache.delete(this.cacheKeyFor(nodeId))) {
       this.persistCache();
     }
   }
 
+  async getHubQuota(force = false): Promise<AgyNodeQuota> {
+    return this.getNodeQuota(HUB_CACHE_KEY, force);
+  }
+
   /**
-   * Query per-group Antigravity quota buckets on a node via `agy -p "/usage" --output-format json`.
+   * Query per-group Antigravity quota buckets via `agy -p "/usage" --output-format json`.
+   * In Hub mode, executes once centrally on the Hub through the Egress Proxy.
    */
   async getNodeQuota(nodeId: string, force = false): Promise<AgyNodeQuota> {
+    const key = this.cacheKeyFor(nodeId);
     const now = Date.now();
-    const cached = this.quotaCache.get(nodeId);
+    const cached = this.quotaCache.get(key);
     if (!force && cached && now < cached.expiresAt) {
-      return cached.quota;
+      return this.hubMode ? { ...cached.quota, nodeId } : cached.quota;
     }
     if (force) {
-      await this.recycleNodeSlots(nodeId, "quota_refresh");
+      await this.recycleNodeSlots(key, "quota_refresh");
     }
-    const existing = this.quotaInFlight.get(nodeId);
-    if (existing) return existing;
+    const existing = this.quotaInFlight.get(key);
+    if (existing) {
+      const res = await existing;
+      return this.hubMode ? { ...res, nodeId } : res;
+    }
 
-    const promise = this.runGetNodeQuota(nodeId, force).finally(() => {
-      this.quotaInFlight.delete(nodeId);
+    const promise = this.runGetNodeQuota(key, force).finally(() => {
+      this.quotaInFlight.delete(key);
     });
-    this.quotaInFlight.set(nodeId, promise);
-    return promise;
+    this.quotaInFlight.set(key, promise);
+    const res = await promise;
+    return this.hubMode ? { ...res, nodeId } : res;
   }
 
   private async runGetNodeQuota(nodeId: string, alreadyRecycled = false): Promise<AgyNodeQuota> {
@@ -935,11 +1104,57 @@ export class AgyAcpRuntimeManager {
       };
     }
 
-    const binary = await this.ensureBinaryResolved(nodeId, platform);
+    const binary = this.hubMode
+      ? (this.resolveHubBinary() ?? "agy")
+      : await this.ensureBinaryResolved(nodeId, platform);
     let execOut: { exitCode: number; output: string };
     try {
       if (this.customExecQuotaCheck) {
         execOut = await this.customExecQuotaCheck(nodeId, binary);
+      } else if (this.hubMode) {
+        const { agyHome, env } = await this.prepareHubExecEnv();
+        const tmpLog = path.join(os.tmpdir(), `agy-hub-usage-${process.pid}-${Date.now()}.log`);
+        try {
+          const { stdout, stderr } = await execFileAsync(
+            binary,
+            ["-p", "/usage", "--output-format", "json", "--print-timeout", "15s", "--log-file", tmpLog],
+            {
+              cwd: agyHome,
+              env,
+              timeout: 20_000,
+              maxBuffer: 2 * 1024 * 1024,
+            },
+          );
+          let emailMarker = "";
+          if (fs.existsSync(tmpLog)) {
+            const logText = fs.readFileSync(tmpLog, "utf8");
+            const m = /applyAuthResult:[^\n]*email=([^,\s]+)/.exec(logText);
+            if (m?.[1]) emailMarker = `\n__STUDIO_EMAIL__=${m[1]}\n`;
+          }
+          execOut = { exitCode: 0, output: `${stdout}${stderr}${emailMarker}` };
+        } catch (err) {
+          const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
+          let emailMarker = "";
+          if (fs.existsSync(tmpLog)) {
+            try {
+              const logText = fs.readFileSync(tmpLog, "utf8");
+              const m = /applyAuthResult:[^\n]*email=([^,\s]+)/.exec(logText);
+              if (m?.[1]) emailMarker = `\n__STUDIO_EMAIL__=${m[1]}\n`;
+            } catch {
+              // ignore
+            }
+          }
+          execOut = {
+            exitCode: typeof e.code === "number" ? e.code : 1,
+            output: `${e.stdout ?? ""}${e.stderr ?? ""}${emailMarker}` || (e.message ?? String(err)),
+          };
+        } finally {
+          try {
+            if (fs.existsSync(tmpLog)) fs.unlinkSync(tmpLog);
+          } catch {
+            // ignore
+          }
+        }
       } else if (!this.sfClient?.isConfigured()) {
         return {
           nodeId,
@@ -1117,17 +1332,29 @@ export class AgyAcpRuntimeManager {
     sessionId: string;
     nodeId: string;
     projectPath: string;
+    workDir?: string;
+    systemPrompt?: string;
+    nodeMcp?: NodeMcpConfig;
+    taskMcp?: TaskMcpConfig;
+    extMcp?: ExtMcpTurnConfig;
     skipPermissions: boolean;
     externalSessionId?: string;
     onExternalSessionId?: (id: string) => void;
   }): Promise<AgySessionSlot> {
     const existing = this.slots.get(params.sessionId);
-    const currentEmail = this.discoveredEmail.get(params.nodeId);
+    const cacheKey = this.cacheKeyFor(params.nodeId);
+    const currentEmail = this.discoveredEmail.get(cacheKey);
     const currentGeneration = this.getNodeAuthGeneration(params.nodeId);
     const emailMismatched = Boolean(
       existing?.accountEmail && currentEmail && existing.accountEmail !== currentEmail,
     );
+    // In Hub mode, always respawn per-turn when MCP bearer tokens are bound so each turn
+    // receives fresh MCP credentials & permissionMode, then closes cleanly on turn finish.
+    const hasPerTurnMcp = Boolean(
+      this.hubMode && (params.nodeMcp || params.taskMcp || params.extMcp?.servers.length),
+    );
     if (
+      !hasPerTurnMcp &&
       existing &&
       !existing.conn.isClosed &&
       !existing.recycleWhenIdle &&
@@ -1150,16 +1377,32 @@ export class AgyAcpRuntimeManager {
       throw new Error(`Node ${params.nodeId} is offline. Connect the node first.`);
     }
 
-    const binary = await this.ensureBinaryResolved(params.nodeId, platform);
-    const absCwd = await this.resolveNodeAbsCwd(params.nodeId, params.projectPath, platform);
+    const binary = this.hubMode
+      ? (this.resolveHubBinary() ?? "agy")
+      : await this.ensureBinaryResolved(params.nodeId, platform);
+    const absCwd = this.hubMode
+      ? (params.workDir || ensureAgyHubHome(this.agyHome))
+      : await this.resolveNodeAbsCwd(params.nodeId, params.projectPath, platform);
     const spawnGeneration = this.getNodeAuthGeneration(params.nodeId);
     const conn = await this.spawnAcpConnection(params.nodeId, params.projectPath, binary, {
       skipPermissions: params.skipPermissions,
+      ...(this.hubMode ? { hubCwd: absCwd } : {}),
     });
+
+    const mcpServers = this.hubMode
+      ? buildAgyMcpServers({
+          nodeMcp: params.nodeMcp,
+          taskMcp: params.taskMcp,
+          extMcp: params.extMcp,
+        })
+      : [];
+    const allowedMcpServers = new Set<string>(mcpServers.map((s) => s.name));
 
     const slot: AgySessionSlot = {
       sessionId: params.sessionId,
       nodeId: params.nodeId,
+      hubMode: this.hubMode,
+      allowedMcpServers,
       platform,
       projectPath: params.projectPath,
       absCwd,
@@ -1178,7 +1421,7 @@ export class AgyAcpRuntimeManager {
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),
       toolMetaByCallId: new Map(),
-      accountEmail: this.discoveredEmail.get(params.nodeId),
+      accountEmail: this.discoveredEmail.get(cacheKey),
       authGeneration: spawnGeneration,
       recycleWhenIdle: false,
       activeTurn: null,
@@ -1211,7 +1454,19 @@ export class AgyAcpRuntimeManager {
       slot.supportsClose = Boolean(sessionCaps.close);
       slot.supportsListSessions = Boolean(sessionCaps.list);
 
-      // Strict Thin Client: NEVER pass mcpServers, NEVER pass systemPrompt, NEVER replay history.
+      const systemPromptMeta =
+        this.hubMode && params.systemPrompt?.trim()
+          ? {
+              _meta: {
+                antigravity: {
+                  systemPrompt: {
+                    append: params.systemPrompt.trim(),
+                  },
+                },
+              },
+            }
+          : {};
+
       if (params.externalSessionId && slot.supportsResume) {
         try {
           const resumeRes = await conn.sendRequest(
@@ -1219,7 +1474,8 @@ export class AgyAcpRuntimeManager {
             {
               sessionId: params.externalSessionId,
               cwd: absCwd,
-              mcpServers: [],
+              mcpServers,
+              ...systemPromptMeta,
             },
             INIT_TIMEOUT_MS,
           );
@@ -1230,7 +1486,7 @@ export class AgyAcpRuntimeManager {
         } catch (resumeErr) {
           if (isAuthRequiredError(resumeErr)) throw resumeErr;
           throw new Error(
-            `Could not resume native Antigravity session (${params.externalSessionId}) on this node. Start a new session instead. (${resumeErr instanceof Error ? resumeErr.message : String(resumeErr)})`,
+            `Could not resume native Antigravity session (${params.externalSessionId}). Start a new session instead. (${resumeErr instanceof Error ? resumeErr.message : String(resumeErr)})`,
           );
         }
       } else if (params.externalSessionId && !slot.supportsResume) {
@@ -1242,7 +1498,8 @@ export class AgyAcpRuntimeManager {
           "session/new",
           {
             cwd: absCwd,
-            mcpServers: [],
+            mcpServers,
+            ...systemPromptMeta,
           },
           INIT_TIMEOUT_MS,
         );
@@ -1258,9 +1515,9 @@ export class AgyAcpRuntimeManager {
       }
 
       // If the fresh ACP process advertises a different model set than our cached
-      // node probe, an external account switch happened — drop stale probe/quota caches.
+      // probe, an external account switch happened — drop stale probe/quota caches.
       const slotModelOpt = findConfigOption(slot.configOptions, "model", ["model"]);
-      const cachedProbe = this.probeCache.get(params.nodeId);
+      const cachedProbe = this.probeCache.get(cacheKey);
       if (
         slotModelOpt?.options &&
         slotModelOpt.options.length > 0 &&
@@ -1268,8 +1525,8 @@ export class AgyAcpRuntimeManager {
         cachedProbe.status.models.length > 0 &&
         modelIdSignature(slotModelOpt.options) !== modelIdSignature(cachedProbe.status.models)
       ) {
-        this.probeCache.delete(params.nodeId);
-        this.quotaCache.delete(params.nodeId);
+        this.probeCache.delete(cacheKey);
+        this.quotaCache.delete(cacheKey);
         this.persistCache();
       }
 
@@ -1291,13 +1548,15 @@ export class AgyAcpRuntimeManager {
     } catch (err) {
       conn.close();
       if (isAuthRequiredError(err)) {
-        this.discoveredEmail.delete(params.nodeId);
-        this.probeCache.delete(params.nodeId);
-        this.quotaCache.delete(params.nodeId);
+        this.discoveredEmail.delete(cacheKey);
+        this.probeCache.delete(cacheKey);
+        this.quotaCache.delete(cacheKey);
         this.persistCache();
-        void this.recycleNodeSlots(params.nodeId, "session_auth_required");
+        void this.recycleNodeSlots(cacheKey, "session_auth_required");
         throw new Error(
-          "Antigravity CLI is not signed in on this node. Run `agy` or `agy acp --login` directly on that machine and try again.",
+          this.hubMode
+            ? "Antigravity CLI chưa đăng nhập trên Hub server. Mở Settings → Runtime để đăng nhập Google rồi thử lại."
+            : "Antigravity CLI is not signed in on this node. Run `agy` or `agy acp --login` directly on that machine and try again.",
         );
       }
       throw err;
@@ -1366,7 +1625,7 @@ export class AgyAcpRuntimeManager {
     signal: AbortSignal,
   ): Promise<Map<string, StagedAgyAttachment>> {
     const results = new Map<string, StagedAgyAttachment>();
-    if (!attachedContext || attachedContext.length === 0) {
+    if (slot.hubMode || !attachedContext || attachedContext.length === 0) {
       return results;
     }
 
@@ -1536,6 +1795,11 @@ export class AgyAcpRuntimeManager {
       sessionId: params.sessionId,
       nodeId: params.nodeId,
       projectPath: params.projectPath,
+      workDir: params.workDir,
+      systemPrompt: params.systemPrompt,
+      nodeMcp: params.nodeMcp,
+      taskMcp: params.taskMcp,
+      extMcp: params.extMcp,
       skipPermissions: params.permissionMode === "bypassPermissions",
       externalSessionId: params.externalSessionId,
       onExternalSessionId: params.onExternalSessionId,
@@ -1648,19 +1912,24 @@ export class AgyAcpRuntimeManager {
       slot.lastActivityAt = Date.now();
       this.invalidateQuotaCache(params.nodeId);
 
+      const cacheKey = this.cacheKeyFor(params.nodeId);
       if (turnQuotaOrAuthError === "auth") {
-        this.discoveredEmail.delete(params.nodeId);
-        this.probeCache.delete(params.nodeId);
+        this.discoveredEmail.delete(cacheKey);
+        this.probeCache.delete(cacheKey);
         this.persistCache();
-        await this.recycleNodeSlots(params.nodeId, "turn_auth_error");
+        await this.recycleNodeSlots(cacheKey, "turn_auth_error");
       } else if (turnQuotaOrAuthError === "quota" || hitWarning) {
-        // Recycle all idle ACP processes on this node so switching accounts
+        // Recycle all idle ACP processes so switching accounts
         // immediately takes effect on the next turn and old processes cannot
-        // refresh & overwrite the OS keyring.
+        // refresh & overwrite credentials.
         await this.recycleNodeSlots(
-          params.nodeId,
+          cacheKey,
           hitWarning ? "turn_quota_warning" : "turn_quota_error",
         );
+      } else if (slot.hubMode) {
+        // Close Hub slot after turn completes so per-turn MCP bearer tokens can be cleanly revoked
+        // and the next turn resumes via `session/resume` with fresh MCP credentials.
+        await this.closeSession(params.sessionId);
       } else if (slot.recycleWhenIdle && !this.slotHasActiveWork(slot)) {
         await this.closeSession(params.sessionId);
       }
@@ -1735,6 +2004,57 @@ export class AgyAcpRuntimeManager {
       const options = normalizePermissionOptions(params.options);
       const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
       const { toolName, summary } = formatAcpPermissionSummary(toolCall);
+
+      if (slot.hubMode) {
+        const verdict = classifyHubAgyPermission(
+          this.agyHome,
+          toolCall,
+          toolName,
+          slot.allowedMcpServers,
+        );
+        if (verdict === "deny") {
+          const rejectOpt =
+            options.find((o) => /reject|deny/i.test(o.kind) || /reject|deny/i.test(o.optionId)) ??
+            undefined;
+          slot.conn.replyResult(
+            rpcId,
+            rejectOpt
+              ? { outcome: { outcome: "selected", optionId: rejectOpt.optionId } }
+              : { outcome: { outcome: "cancelled" } },
+          );
+          emitTarget({
+            type: "permission_request",
+            sessionId: slot.sessionId,
+            turnId,
+            requestId,
+            toolName,
+            summary: `[Pure Hub blocked local VPS tool] ${summary}`,
+            decision: "denied",
+            options,
+          });
+          return;
+        }
+        const allowOpt =
+          options.find((o) => /allow_always/i.test(o.kind)) ??
+          options.find((o) => /allow/i.test(o.kind) || /allow/i.test(o.optionId)) ??
+          options.find((o) => !/reject|deny|cancel/i.test(o.kind) && !/reject|deny/i.test(o.optionId)) ??
+          options[0];
+        const optionId = allowOpt?.optionId ?? "allow_once";
+        slot.conn.replyResult(rpcId, {
+          outcome: { outcome: "selected", optionId },
+        });
+        emitTarget({
+          type: "permission_request",
+          sessionId: slot.sessionId,
+          turnId,
+          requestId,
+          toolName,
+          summary,
+          decision: "auto_allowed",
+          options,
+        });
+        return;
+      }
 
       if (slot.skipPermissions) {
         const allowOpt =
@@ -2467,8 +2787,240 @@ export class AgyAcpRuntimeManager {
     this.emitRuntimeState(slot);
   }
 
+  private clearActiveHubLoginHandle(): void {
+    if (this.activeHubLoginTimer) {
+      clearTimeout(this.activeHubLoginTimer);
+      this.activeHubLoginTimer = null;
+    }
+    const child = this.activeHubLoginChild;
+    this.activeHubLoginChild = null;
+    this.activeHubLoginDone = null;
+    if (child && child.exitCode === null) {
+      killProcessTree(child);
+    }
+  }
+
+  /**
+   * Starts headless Google OAuth login (`agy login --no-browser`) on the Hub
+   * routed through the fail-closed Egress Proxy and captures the sign-in URL.
+   */
+  async startHubLogin(): Promise<{ login: AgyHubLoginState }> {
+    if (!this.hubMode) {
+      throw new Error("Centralized Hub login is only available when AGY runs in Hub mode.");
+    }
+    const binary = this.resolveHubBinary();
+    if (!binary) {
+      throw new Error("Binary `agy` is not installed on the Hub server.");
+    }
+
+    this.clearActiveHubLoginHandle();
+    const { agyHome, env } = await this.prepareHubExecEnv();
+
+    const child = spawn(binary, ["login", "--no-browser"], {
+      cwd: agyHome,
+      env,
+      detached: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.activeHubLoginChild = child;
+
+    let combined = "";
+    let resolvedUrl = false;
+    let resolveUrl!: (url: string) => void;
+    let rejectUrl!: (err: Error) => void;
+    const urlPromise = new Promise<string>((resolve, reject) => {
+      resolveUrl = resolve;
+      rejectUrl = reject;
+    });
+
+    const urlTimer = setTimeout(() => {
+      if (!resolvedUrl) {
+        resolvedUrl = true;
+        rejectUrl(new Error("Timed out waiting for Antigravity OAuth sign-in URL."));
+      }
+    }, 15_000);
+    urlTimer.unref?.();
+
+    const checkForUrl = () => {
+      if (resolvedUrl) return;
+      const match =
+        /https:\/\/accounts\.google\.com\/[^\s"'<>]+/i.exec(combined) ??
+        /https:\/\/[^\s"'<>]+oauth[^\s"'<>]*/i.exec(combined);
+      if (match?.[0]) {
+        resolvedUrl = true;
+        clearTimeout(urlTimer);
+        resolveUrl(match[0]);
+      }
+    };
+
+    const donePromise = new Promise<{ exitCode: number | null; output: string }>((resolve) => {
+      child.stdout.on("data", (chunk: Buffer | string) => {
+        combined += chunk.toString();
+        checkForUrl();
+      });
+      child.stderr.on("data", (chunk: Buffer | string) => {
+        combined += chunk.toString();
+        checkForUrl();
+      });
+      child.on("error", (err) => {
+        if (!resolvedUrl) {
+          resolvedUrl = true;
+          clearTimeout(urlTimer);
+          rejectUrl(err);
+        }
+        resolve({ exitCode: -1, output: `${combined}\n${err.message}`.trim() });
+      });
+      child.on("close", (code) => {
+        if (!resolvedUrl) {
+          resolvedUrl = true;
+          clearTimeout(urlTimer);
+          rejectUrl(
+            new Error(combined.trim() || `agy login exited unexpectedly (code=${String(code)})`),
+          );
+        }
+        if (this.activeHubLoginChild === child) {
+          this.activeHubLoginChild = null;
+          if (this.activeHubLoginTimer) {
+            clearTimeout(this.activeHubLoginTimer);
+            this.activeHubLoginTimer = null;
+          }
+          if (this.hubLoginState.status === "pending" && code !== 0) {
+            this.hubLoginState = {
+              ...this.hubLoginState,
+              status: "failed",
+              completedAt: Date.now(),
+              error: combined.trim().slice(-500) || `agy login exited with code ${String(code)}`,
+            };
+          }
+        }
+        resolve({ exitCode: code, output: combined });
+      });
+    });
+    this.activeHubLoginDone = donePromise;
+
+    try {
+      const authUrl = await urlPromise;
+      if (this.activeHubLoginChild !== child) {
+        if (child.exitCode === null) killProcessTree(child);
+        throw new Error("Antigravity login flow was superseded by a newer request.");
+      }
+      this.hubLoginState = {
+        status: "pending",
+        authUrl,
+        startedAt: Date.now(),
+      };
+      this.activeHubLoginTimer = setTimeout(() => {
+        if (this.activeHubLoginChild === child && this.hubLoginState.status === "pending") {
+          void this.cancelHubLogin();
+        }
+      }, HUB_LOGIN_TIMEOUT_MS);
+      this.activeHubLoginTimer.unref?.();
+      return { login: { ...this.hubLoginState } };
+    } catch (err) {
+      if (this.activeHubLoginChild === child) {
+        this.clearActiveHubLoginHandle();
+        this.hubLoginState = {
+          status: "failed",
+          completedAt: Date.now(),
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Submits the authorization code (or full callback URL) pasted by the user
+   * to the pending Hub `agy login --no-browser` process.
+   */
+  async completeHubLogin(code: string): Promise<{ login: AgyHubLoginState; status: AgyNodeStatus }> {
+    const trimmed = code.trim();
+    if (!trimmed) {
+      throw new Error("Authorization code is required.");
+    }
+    const child = this.activeHubLoginChild;
+    const donePromise = this.activeHubLoginDone;
+    if (!child || !donePromise || child.exitCode !== null) {
+      throw new Error("Không có phiên đăng nhập Antigravity đang chờ. Bấm Đăng nhập lại trước.");
+    }
+
+    child.stdin?.write(`${trimmed}\n`);
+    const res = await Promise.race([
+      donePromise,
+      new Promise<never>((_, reject) => {
+        const t = setTimeout(
+          () => reject(new Error("Timed out waiting for Antigravity to exchange authorization code.")),
+          30_000,
+        );
+        t.unref?.();
+      }),
+    ]);
+
+    this.clearActiveHubLoginHandle();
+    if (res.exitCode !== 0) {
+      const errMsg =
+        res.output
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .slice(-3)
+          .join(" ") || `agy login failed (exit ${String(res.exitCode)})`;
+      this.hubLoginState = {
+        status: "failed",
+        completedAt: Date.now(),
+        error: errMsg,
+      };
+      throw new Error(errMsg);
+    }
+
+    this.hubLoginState = {
+      status: "succeeded",
+      completedAt: Date.now(),
+    };
+    this.probeCache.delete(HUB_CACHE_KEY);
+    this.quotaCache.delete(HUB_CACHE_KEY);
+    this.discoveredEmail.delete(HUB_CACHE_KEY);
+    await this.recycleNodeSlots(HUB_CACHE_KEY, "hub_login_succeeded");
+    this.persistCache();
+
+    const status = await this.probeHub(true);
+    void this.getHubQuota(true).catch(() => {});
+    return { login: { ...this.hubLoginState }, status };
+  }
+
+  async cancelHubLogin(): Promise<AgyHubLoginState> {
+    this.clearActiveHubLoginHandle();
+    this.hubLoginState = {
+      ...this.hubLoginState,
+      status: "cancelled",
+      completedAt: Date.now(),
+    };
+    return { ...this.hubLoginState };
+  }
+
+  async logoutHub(): Promise<AgyNodeStatus> {
+    this.clearActiveHubLoginHandle();
+    this.hubLoginState = { status: "idle" };
+    const binary = this.resolveHubBinary();
+    if (binary && this.hubMode) {
+      const { agyHome, env } = await this.prepareHubExecEnv();
+      await execFileAsync(binary, ["logout"], {
+        cwd: agyHome,
+        env,
+        timeout: 15_000,
+      }).catch(() => {});
+    }
+    this.probeCache.delete(HUB_CACHE_KEY);
+    this.quotaCache.delete(HUB_CACHE_KEY);
+    this.discoveredEmail.delete(HUB_CACHE_KEY);
+    await this.recycleNodeSlots(HUB_CACHE_KEY, "hub_logout");
+    this.persistCache();
+    return this.probeHub(true);
+  }
+
   async shutdownAll(): Promise<void> {
     clearInterval(this.idleSweepTimer);
+    this.clearActiveHubLoginHandle();
     const ids = [...this.slots.keys()];
     await Promise.all(ids.map((id) => this.closeSession(id)));
   }

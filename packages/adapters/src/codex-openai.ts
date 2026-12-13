@@ -18,7 +18,13 @@ import {
   CodexAppServerClient,
   type CodexAppServerSpawner,
 } from "./codex-app-server-client.js";
-import { findBinary, formatPromptWithContext, getBinaryVersion } from "./process-utils.js";
+import {
+  assertEgressProxyReady,
+  buildEgressProxyEnv,
+  findBinary,
+  formatPromptWithContext,
+  getBinaryVersion,
+} from "./process-utils.js";
 
 const DEFAULT_CODEX_OPENAI_CONFIG_TOML = [
   `cli_auth_credentials_store = "file"`,
@@ -422,8 +428,28 @@ export function mergeCodexLiveRateLimitSnapshot(
 
   const existingBuckets = prev?.buckets ? [...prev.buckets] : [];
   const idx = existingBuckets.findIndex((b) => b.limitId === incomingBucket.limitId);
+  let mergedWindows = incomingBucket.windows;
+  if (idx >= 0) {
+    const nextWindows = [...existingBuckets[idx]!.windows];
+    for (const incomingWin of incomingBucket.windows) {
+      const matchIdx = nextWindows.findIndex(
+        (ew) =>
+          (typeof incomingWin.windowDurationMins === "number" &&
+            incomingWin.windowDurationMins > 0 &&
+            ew.windowDurationMins === incomingWin.windowDurationMins) ||
+          ew.id === incomingWin.id,
+      );
+      if (matchIdx >= 0) {
+        nextWindows[matchIdx] = incomingWin;
+      } else {
+        nextWindows.push(incomingWin);
+      }
+    }
+    mergedWindows = nextWindows;
+  }
   const mergedBucket: CodexOpenAiRateLimitBucket = {
     ...incomingBucket,
+    windows: mergedWindows,
     planType: incomingBucket.planType ?? (idx >= 0 ? existingBuckets[idx]!.planType : prev?.planType) ?? null,
   };
   if (idx >= 0) {
@@ -502,6 +528,8 @@ export interface CodexOpenAiAdapterOptions {
   explicitCodexHome?: string;
   onRateLimitsUpdated?: (rawSnapshot: unknown) => void;
   getModelSupportsVision?: (modelId: string) => boolean;
+  getAccountType?: () => "chatgpt" | "apiKey" | "other" | null | undefined;
+  getEgressProxy?: () => { url: string; required: boolean };
 }
 
 export class CodexOpenAiAdapter implements AgentEngine {
@@ -556,6 +584,14 @@ export class CodexOpenAiAdapter implements AgentEngine {
       throw new Error("Codex CLI (`codex`) is not installed.");
     }
 
+    const proxyCfg = this.options.getEgressProxy?.();
+    if (proxyCfg) {
+      await assertEgressProxyReady({
+        proxyUrl: proxyCfg.url,
+        required: proxyCfg.required,
+      });
+    }
+
     const codexHome = ensureCodexOpenAiHomeConfig(this.options.explicitCodexHome);
     const modelSupportsVision = this.options.getModelSupportsVision
       ? this.options.getModelSupportsVision(input.model)
@@ -574,7 +610,9 @@ export class CodexOpenAiAdapter implements AgentEngine {
       ? ("read-only" as const)
       : mapSandboxMode(input.permissionMode);
 
-    const extraEnv: Record<string, string> = {};
+    const extraEnv: Record<string, string> = {
+      ...buildEgressProxyEnv(proxyCfg?.url),
+    };
     if (input.taskMcp) {
       extraEnv[input.taskMcp.envVarName] = input.taskMcp.bearerToken;
     }
@@ -1074,6 +1112,12 @@ export class CodexOpenAiAdapter implements AgentEngine {
               ? tokenUsage.modelContextWindow
               : undefined;
 
+          const accountType = this.options.getAccountType?.();
+          const totalCostNote =
+            accountType === "apiKey"
+              ? "Billed via OpenAI API Key (Codex App Server)"
+              : "Included in ChatGPT Subscription (Codex App Server)";
+
           emit({
             type: "usage",
             sessionId: input.sessionId,
@@ -1085,7 +1129,7 @@ export class CodexOpenAiAdapter implements AgentEngine {
               cacheWriteTokens: turnCacheWriteTokens,
               contextUsedTokens,
               ...(modelContextWindow !== undefined ? { contextWindowTokens: modelContextWindow } : {}),
-              totalCostNote: "Included in ChatGPT Subscription (Codex App Server)",
+              totalCostNote,
             },
           });
           return;
@@ -1133,6 +1177,19 @@ export class CodexOpenAiAdapter implements AgentEngine {
           return;
         }
 
+        if (method === "thread/name/updated") {
+          const rawName =
+            (typeof params.threadName === "string" && params.threadName) ||
+            (typeof params.name === "string" && params.name) ||
+            (typeof params.title === "string" && params.title) ||
+            "";
+          const trimmedName = rawName.trim();
+          if (trimmedName) {
+            input.onSessionTitle?.(trimmedName);
+          }
+          return;
+        }
+
         if (
           method !== "turn/started" &&
           method !== "account/updated" &&
@@ -1143,7 +1200,6 @@ export class CodexOpenAiAdapter implements AgentEngine {
           method !== "turn/diff/updated" &&
           method !== "turn/plan/updated" &&
           method !== "thread/status/changed" &&
-          method !== "thread/name/updated" &&
           method !== "rawResponse/completed" &&
           method !== "rawResponseItem/completed"
         ) {
@@ -1234,6 +1290,10 @@ export class CodexOpenAiAdapter implements AgentEngine {
         throw new Error("Missing Codex thread ID.");
       }
 
+      if (aborted || signal.aborted) {
+        return { externalSessionId: activeThreadId, aborted: true };
+      }
+
       const userInputs: Array<Record<string, unknown>> = [];
       for (const img of imageAttachments) {
         userInputs.push({ type: "localImage", path: img.path });
@@ -1290,6 +1350,11 @@ export class CodexOpenAiAdapter implements AgentEngine {
       }
 
       return { externalSessionId: activeThreadId, aborted: false, diagnostics };
+    } catch (err) {
+      if (aborted || signal.aborted) {
+        return { externalSessionId: activeThreadId, aborted: true };
+      }
+      throw err;
     } finally {
       signal.removeEventListener("abort", onAbort);
       client.close();
