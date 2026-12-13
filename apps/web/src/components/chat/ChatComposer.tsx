@@ -1680,26 +1680,6 @@ export const ChatComposer = memo(function ChatComposer({
                       {activeThinkingLabel}
                     </span>
                   )}
-                  {isAgyAcp && agyAccounts.length > 1 && activeAgyAccount && (
-                    <span
-                      className="hidden sm:inline-block text-[10px] font-mono text-zinc-400 bg-white/[0.06] px-1.5 py-px rounded truncate max-w-[92px] shrink-0"
-                      title={activeAgyAccount.email ?? activeAgyAccount.label ?? activeAgyAccount.id}
-                    >
-                      {shortAccountLabel(activeAgyAccount.label, activeAgyAccount.email, activeAgyAccount.id)}
-                    </span>
-                  )}
-                  {isCodexOpenAi && codexAccounts.length > 1 && activeCodexAccount && (
-                    <span
-                      className="hidden sm:inline-block text-[10px] font-mono text-zinc-400 bg-white/[0.06] px-1.5 py-px rounded truncate max-w-[92px] shrink-0"
-                      title={activeCodexAccount.account?.email ?? activeCodexAccount.label ?? activeCodexAccount.id}
-                    >
-                      {shortAccountLabel(
-                        activeCodexAccount.label,
-                        activeCodexAccount.account?.email,
-                        activeCodexAccount.id,
-                      )}
-                    </span>
-                  )}
                   {isTokenPlan && nightDiscountActive && activeModelMeta?.nightDiscountPercent && (
                     <span className="text-[10px] font-mono text-amber-300/90 shrink-0">
                       -{activeModelMeta.nightDiscountPercent}%
