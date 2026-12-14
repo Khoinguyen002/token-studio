@@ -1,7 +1,7 @@
 import alibabaLogo from "@lobehub/icons-static-svg/icons/alibabacloud-color.svg";
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
-import { Loader2, RefreshCw } from "lucide-react";
+import { ChevronDown, Loader2, RefreshCw } from "lucide-react";
 import { cn } from "../lib/cn";
 import {
   findUnifiedModel,
@@ -40,7 +40,10 @@ export function DefaultProviderLogo({
       <span
         aria-hidden="true"
         className={cn("inline-block bg-current text-zinc-200", className)}
-        style={{ mask: `url("${chatGptLogo}") center / contain no-repeat` }}
+        style={{
+          mask: `url("${chatGptLogo}") center / contain no-repeat`,
+          WebkitMask: `url("${chatGptLogo}") center / contain no-repeat`,
+        }}
       />
     );
   }
@@ -86,12 +89,14 @@ export function DefaultModelPicker({
       : "bg-agy-canvas border border-white/[0.09] rounded-lg text-base sm:text-xs text-zinc-100 focus-within:border-amber-400/50";
 
   const selectPaddingClass =
-    variant === "global" ? "py-2.5 sm:py-2 pr-3 pl-8" : "py-2 sm:py-1.5 pr-2.5 pl-8";
+    variant === "global" ? "py-2.5 sm:py-2 pl-9 pr-8" : "py-2 sm:py-1.5 pl-8 pr-8";
+
+  const logoLeftClass = variant === "global" ? "left-3" : "left-2.5";
 
   const thinkingSelectClass =
     variant === "global"
-      ? "w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
-      : "w-full bg-agy-canvas border border-white/[0.09] rounded-lg px-2.5 py-2 sm:py-1.5 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50";
+      ? "w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-xl pl-3 pr-8 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
+      : "w-full appearance-none bg-agy-canvas border border-white/[0.09] rounded-lg pl-2.5 pr-8 py-2 sm:py-1.5 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50";
 
   const handleModelChange = (raw: string) => {
     const { adapterId, modelId } = decodeOptionValue(raw);
@@ -114,7 +119,12 @@ export function DefaultModelPicker({
     <div className="space-y-2">
       <div className="flex items-center gap-1.5">
         <div className={cn("relative flex-1 min-w-0 transition-colors", selectShellClass)}>
-          <span className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 flex items-center">
+          <span
+            className={cn(
+              "pointer-events-none absolute top-1/2 -translate-y-1/2 flex items-center",
+              logoLeftClass,
+            )}
+          >
             <DefaultProviderLogo adapterId={value.adapterId} className="size-4 shrink-0" />
           </span>
           <select
@@ -122,7 +132,7 @@ export function DefaultModelPicker({
             value={compositeValue}
             onChange={(e) => handleModelChange(e.target.value)}
             className={cn(
-              "w-full bg-transparent text-zinc-100 focus:outline-none [color-scheme:dark]",
+              "appearance-none w-full truncate bg-transparent text-zinc-100 focus:outline-none [color-scheme:dark]",
               selectPaddingClass,
             )}
           >
@@ -175,6 +185,10 @@ export function DefaultModelPicker({
               </optgroup>
             )}
           </select>
+          <ChevronDown
+            aria-hidden="true"
+            className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 size-3.5 text-zinc-400"
+          />
         </div>
 
         {onRefreshProviders && (
@@ -205,34 +219,40 @@ export function DefaultModelPicker({
               </span>
             )}
           </div>
-          <select
-            aria-label={`${ariaLabelPrefix} ${value.adapterId === "agy-acp" ? "thinking level" : "reasoning effort"}`}
-            value={resolvedThinking}
-            onChange={(e) =>
-              onChange({
-                ...value,
-                thinkingLevel: e.target.value || null,
-              })
-            }
-            className={cn(thinkingSelectClass, "[color-scheme:dark]")}
-          >
-            {resolvedThinking && !thinkingLevels.some((l) => l.value === resolvedThinking) && (
-              <option value={resolvedThinking} className="bg-agy-surface">
-                {resolvedThinking}
-              </option>
-            )}
-            {thinkingLevels.map((lvl) => (
-              <option
-                key={lvl.value}
-                value={lvl.value}
-                title={lvl.description}
-                className="bg-agy-surface"
-              >
-                {lvl.name}
-                {lvl.value === selectedMeta?.defaultThinkingLevel ? " (default)" : ""}
-              </option>
-            ))}
-          </select>
+          <div className="relative">
+            <select
+              aria-label={`${ariaLabelPrefix} ${value.adapterId === "agy-acp" ? "thinking level" : "reasoning effort"}`}
+              value={resolvedThinking}
+              onChange={(e) =>
+                onChange({
+                  ...value,
+                  thinkingLevel: e.target.value || null,
+                })
+              }
+              className={cn(thinkingSelectClass, "truncate [color-scheme:dark]")}
+            >
+              {resolvedThinking && !thinkingLevels.some((l) => l.value === resolvedThinking) && (
+                <option value={resolvedThinking} className="bg-agy-surface">
+                  {resolvedThinking}
+                </option>
+              )}
+              {thinkingLevels.map((lvl) => (
+                <option
+                  key={lvl.value}
+                  value={lvl.value}
+                  title={lvl.description}
+                  className="bg-agy-surface"
+                >
+                  {lvl.name}
+                  {lvl.value === selectedMeta?.defaultThinkingLevel ? " (default)" : ""}
+                </option>
+              ))}
+            </select>
+            <ChevronDown
+              aria-hidden="true"
+              className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 size-3.5 text-zinc-400"
+            />
+          </div>
         </div>
       )}
 
