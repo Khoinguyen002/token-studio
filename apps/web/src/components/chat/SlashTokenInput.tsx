@@ -22,6 +22,14 @@ import {
   type SerializedDomPart,
   type TextRange,
 } from "./slash-tokens";
+import {
+  createUndoHistory,
+  pushUndoSnapshot,
+  redoHistory,
+  undoHistory,
+  type EditSource,
+  type UndoHistoryState,
+} from "./input-history";
 
 const ZWS = "\u200B";
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -31,15 +39,24 @@ export interface SlashTokenInputHandle {
   setCaretOffset: (offset: number) => void;
   focusAndSetCaret: (offset: number) => void;
   containsNode: (node: Node | null) => boolean;
+  setValueWithHistory: (nextValue: string, nextCaret: number, source?: EditSource) => void;
+  resetHistory: (initialValue?: string) => void;
+  getSelectionOffsets: () => { start: number; end: number; collapsed: boolean } | null;
 }
 
 export interface SlashTokenInputProps {
   value: string;
-  onChange: (nextValue: string, nextCursorPos: number, meta?: { onChipEdge?: boolean }) => void;
+  onChange: (
+    nextValue: string,
+    nextCursorPos: number,
+    meta?: { onChipEdge?: boolean; source?: EditSource },
+  ) => void;
   onCursorChange: (pos: number, meta?: { onChipEdge?: boolean }) => void;
   slashCommands: SlashCommandItem[];
   activeTriggerRange: TextRange | null;
   placeholder: string;
+  resetKey?: string;
+  scrollClassName?: string;
   isMobile?: boolean;
   enterKeyHint?: "enter" | "send";
   onKeyDown?: (e: ReactKeyboardEvent<HTMLDivElement>) => void;
@@ -169,7 +186,7 @@ function renderSegmentsToDom(root: HTMLDivElement, draft: string, segments: Draf
     frag.appendChild(document.createTextNode(ZWS));
   }
 
-  if (draft.endsWith("\n")) {
+  if (draft.length === 0 || draft.endsWith("\n")) {
     const sentinel = document.createElement("br");
     sentinel.dataset.sentinel = "true";
     frag.appendChild(sentinel);
@@ -515,6 +532,8 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
       slashCommands,
       activeTriggerRange,
       placeholder,
+      resetKey,
+      scrollClassName,
       isMobile = false,
       enterKeyHint = "send",
       onKeyDown,
@@ -531,6 +550,9 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
     const lastDomChipSigRef = useRef<string>("");
     const renderedChipKeysRef = useRef<Set<string>>(new Set());
     const desiredCaretRef = useRef<number | null>(null);
+    const historyRef = useRef<UndoHistoryState>(createUndoHistory(value));
+    const lastResetKeyRef = useRef<string | undefined>(resetKey);
+    const applyingHistoryRef = useRef(false);
     const [hasComposingText, setHasComposingText] = useState(false);
 
     const lookup = useMemo(() => buildSlashCommandLookup(slashCommands), [slashCommands]);
@@ -555,6 +577,58 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
     const checkOnChipEdge = (offset: number, segs: DraftSegment[]): boolean =>
       segs.some((s) => s.type === "chip" && s.end === offset);
 
+    const applyValueImperatively = (
+      nextDraft: string,
+      nextCaret: number,
+      source: EditSource,
+      recordInHistory: boolean,
+    ) => {
+      if (recordInHistory) {
+        historyRef.current = pushUndoSnapshot(historyRef.current, nextDraft, nextCaret, source);
+      }
+      const nextTrigger =
+        source === "chip" || source === "history"
+          ? null
+          : getActiveSlashTriggerRange(nextDraft, nextCaret);
+      const nextSegs = tokenizeDraftWithSlashCommands(nextDraft, lookup, nextTrigger);
+      const nextSig = chipSignature(nextSegs);
+      lastDomDraftRef.current = nextDraft;
+      lastDomChipSigRef.current = nextSig;
+      renderedChipKeysRef.current = chipKeySet(nextSegs);
+      desiredCaretRef.current =
+        nextDraft !== value || nextSig !== chipSignature(segments) ? nextCaret : null;
+
+      const el = editorRef.current;
+      if (el) {
+        renderSegmentsToDom(el, nextDraft, nextSegs);
+        if (document.activeElement !== el) {
+          el.focus();
+        }
+        applyCaretOffset(el, nextCaret);
+      }
+
+      onChange(nextDraft, nextCaret, {
+        onChipEdge: checkOnChipEdge(nextCaret, nextSegs),
+        source,
+      });
+    };
+
+    const performUndo = () => {
+      const res = undoHistory(historyRef.current);
+      if (!res) return;
+      historyRef.current = res.state;
+      applyingHistoryRef.current = res.snapshot.value !== value;
+      applyValueImperatively(res.snapshot.value, res.snapshot.caret, "undo", false);
+    };
+
+    const performRedo = () => {
+      const res = redoHistory(historyRef.current);
+      if (!res) return;
+      historyRef.current = res.state;
+      applyingHistoryRef.current = res.snapshot.value !== value;
+      applyValueImperatively(res.snapshot.value, res.snapshot.caret, "redo", false);
+    };
+
     useImperativeHandle(
       ref,
       () => ({
@@ -577,13 +651,36 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
           applyCaretOffset(el, offset);
         },
         containsNode: (node: Node | null) => Boolean(node && editorRef.current?.contains(node)),
+        setValueWithHistory: (nextValue: string, nextCaret: number, source: EditSource = "external") => {
+          applyValueImperatively(nextValue, nextCaret, source, true);
+        },
+        resetHistory: (initialValue = "") => {
+          historyRef.current = createUndoHistory(initialValue, initialValue.length);
+        },
+        getSelectionOffsets: () => (editorRef.current ? getSelectionOffsets(editorRef.current) : null),
       }),
-      [],
+      [value, segments, lookup],
     );
 
     useLayoutEffect(() => {
       const el = editorRef.current;
       if (!el || isComposingRef.current) return;
+
+      if (resetKey !== lastResetKeyRef.current) {
+        lastResetKeyRef.current = resetKey;
+        historyRef.current = createUndoHistory(value, value.length);
+      } else if (
+        !applyingHistoryRef.current &&
+        historyRef.current.stack[historyRef.current.index]?.value !== value
+      ) {
+        historyRef.current = pushUndoSnapshot(
+          historyRef.current,
+          value,
+          desiredCaretRef.current ?? value.length,
+          "external",
+        );
+      }
+      applyingHistoryRef.current = false;
 
       const sig = chipSignature(segments);
       if (value === lastDomDraftRef.current && sig === lastDomChipSigRef.current) {
@@ -607,7 +704,7 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
         applyCaretOffset(el, existingCaret);
       }
       desiredCaretRef.current = null;
-    }, [value, segments]);
+    }, [value, segments, resetKey]);
 
     const syncFromDom = () => {
       const el = editorRef.current;
@@ -646,16 +743,17 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
       const nextSig = chipSignature(nextSegs);
       const hasSentinel = el.querySelector('[data-sentinel="true"]') !== null;
       const hasUnmarkedBr = el.querySelector("br:not([data-newline]):not([data-sentinel])") !== null;
-      const needsDomNormalize =
+      const needsSentinel = nextDraft.length === 0 || nextDraft.endsWith("\n");
+      const needsFullDomNormalize =
         nextSig !== lastDomChipSigRef.current ||
         serialized.hadBoundaryInsert ||
         hasUnmarkedBr ||
         el.querySelector("div, p") !== null ||
-        hasSentinel !== nextDraft.endsWith("\n");
+        (needsSentinel && !hasSentinel);
 
       lastDomDraftRef.current = nextDraft;
 
-      if (needsDomNormalize) {
+      if (needsFullDomNormalize) {
         renderSegmentsToDom(el, nextDraft, nextSegs);
         lastDomChipSigRef.current = nextSig;
         renderedChipKeysRef.current = chipKeySet(nextSegs);
@@ -663,11 +761,17 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
           applyCaretOffset(el, nextCaret);
         }
       } else {
+        if (hasSentinel && !needsSentinel) {
+          el.querySelectorAll('br[data-sentinel="true"]').forEach((n) => n.remove());
+        }
         renderedChipKeysRef.current = chipKeySet(nextSegs);
       }
 
-      desiredCaretRef.current = nextCaret;
-      onChange(nextDraft, nextCaret, { onChipEdge: checkOnChipEdge(nextCaret, nextSegs) });
+      historyRef.current = pushUndoSnapshot(historyRef.current, nextDraft, nextCaret, "type");
+      onChange(nextDraft, nextCaret, {
+        onChipEdge: checkOnChipEdge(nextCaret, nextSegs),
+        source: "type",
+      });
     };
 
     const reportSelectionCursor = () => {
@@ -680,9 +784,7 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
 
     const removeChipAt = (chip: Extract<DraftSegment, { type: "chip" }>) => {
       const { nextDraft, nextCaret } = removeSlashTokenRange(value, chip.start, chip.end);
-      desiredCaretRef.current = nextCaret;
-      const nextSegs = tokenizeDraftWithSlashCommands(nextDraft, lookup, null);
-      onChange(nextDraft, nextCaret, { onChipEdge: checkOnChipEdge(nextCaret, nextSegs) });
+      applyValueImperatively(nextDraft, nextCaret, "chip", true);
     };
 
     const handleRootBeforeInput = (e: ReactFormEvent<HTMLDivElement>) => {
@@ -690,6 +792,18 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
       const el = editorRef.current;
       if (!el) return;
       const inputType = (e.nativeEvent as InputEvent).inputType;
+
+      if (inputType === "historyUndo") {
+        e.preventDefault();
+        performUndo();
+        return;
+      }
+
+      if (inputType === "historyRedo") {
+        e.preventDefault();
+        performRedo();
+        return;
+      }
 
       if (inputType === "deleteContentBackward") {
         const sel = getSelectionOffsets(el);
@@ -716,12 +830,29 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
         };
         const nextDraft = `${value.slice(0, sel.start)}\n${value.slice(sel.end)}`;
         const nextCaret = sel.start + 1;
-        desiredCaretRef.current = nextCaret;
-        onChange(nextDraft, nextCaret, { onChipEdge: false });
+        applyValueImperatively(nextDraft, nextCaret, "newline", true);
       }
     };
 
     const handleRootKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      const mod = e.metaKey || e.ctrlKey;
+      const lowerKey = e.key.toLowerCase();
+      if (!e.nativeEvent.isComposing && !isComposingRef.current && mod && !e.altKey) {
+        if (lowerKey === "z" && !e.shiftKey) {
+          e.preventDefault();
+          performUndo();
+          return;
+        }
+        if (
+          (lowerKey === "z" && e.shiftKey) ||
+          (lowerKey === "y" && e.ctrlKey && !e.metaKey && !e.shiftKey)
+        ) {
+          e.preventDefault();
+          performRedo();
+          return;
+        }
+      }
+
       onKeyDown?.(e);
       if (e.defaultPrevented) return;
       if (e.nativeEvent.isComposing || isComposingRef.current) return;
@@ -757,8 +888,7 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
         const sel = getSelectionOffsets(el) ?? { start: value.length, end: value.length, collapsed: true };
         const nextDraft = `${value.slice(0, sel.start)}\n${value.slice(sel.end)}`;
         const nextCaret = sel.start + 1;
-        desiredCaretRef.current = nextCaret;
-        onChange(nextDraft, nextCaret, { onChipEdge: false });
+        applyValueImperatively(nextDraft, nextCaret, "newline", true);
       }
     };
 
@@ -795,14 +925,13 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
       const end = sel?.end ?? value.length;
       const nextDraft = `${value.slice(0, start)}${text}${value.slice(end)}`;
       const nextCaret = start + text.length;
-      desiredCaretRef.current = nextCaret;
-      onChange(nextDraft, nextCaret, { onChipEdge: false });
+      applyValueImperatively(nextDraft, nextCaret, "paste", true);
     };
 
     const showPlaceholder = value.length === 0 && !hasComposingText;
 
     return (
-      <div className="relative">
+      <div className={cn("relative overflow-y-auto [transform:translateZ(0)]", scrollClassName)}>
         {showPlaceholder && (
           <div
             aria-hidden="true"
@@ -826,9 +955,11 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
           onInput={syncFromDom}
           onCompositionStart={() => {
             isComposingRef.current = true;
+            if (editorRef.current) editorRef.current.dataset.composing = "true";
           }}
           onCompositionEnd={() => {
             isComposingRef.current = false;
+            if (editorRef.current) delete editorRef.current.dataset.composing;
             syncFromDom();
           }}
           onClick={reportSelectionCursor}
@@ -837,7 +968,7 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
           onPaste={handleRootPaste}
           onBlur={onBlur}
           className={cn(
-            "relative z-[1] whitespace-pre-wrap break-words text-zinc-100 outline-none focus:outline-none overflow-y-auto",
+            "relative z-[1] whitespace-pre-wrap break-words text-zinc-100 caret-zinc-100 outline-none focus:outline-none",
             className,
           )}
         />

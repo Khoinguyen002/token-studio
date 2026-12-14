@@ -70,11 +70,19 @@ export const TurnNavDots = memo(function TurnNavDots({ turns, scrollRef }: TurnN
 
   // Keep the active dot scrolled into view inside the dot rail for very long chats.
   useEffect(() => {
-    if (!activeId || !listRef.current) return;
-    const dotEl = listRef.current.querySelector<HTMLElement>(
+    const list = listRef.current;
+    if (!activeId || !list) return;
+    const dotEl = list.querySelector<HTMLElement>(
       `[data-dot-turn-id="${CSS.escape(activeId)}"]`,
     );
-    dotEl?.scrollIntoView({ block: "nearest" });
+    if (!dotEl) return;
+    const dotTop = dotEl.offsetTop;
+    const dotBottom = dotTop + dotEl.offsetHeight;
+    if (dotTop < list.scrollTop) {
+      list.scrollTop = dotTop;
+    } else if (dotBottom > list.scrollTop + list.clientHeight) {
+      list.scrollTop = dotBottom - list.clientHeight;
+    }
   }, [activeId]);
 
   const jumpToTurn = useCallback(
@@ -102,7 +110,7 @@ export const TurnNavDots = memo(function TurnNavDots({ turns, scrollRef }: TurnN
     >
       <div
         ref={listRef}
-        className="flex flex-col items-center max-h-[52vh] overflow-y-auto py-1.5 px-1 rounded-full [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="relative flex flex-col items-center max-h-[52vh] overflow-y-auto py-1.5 px-1 rounded-full [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {questionTurns.map((turn, idx) => {
           const isActive = turn.id === effectiveActiveId;

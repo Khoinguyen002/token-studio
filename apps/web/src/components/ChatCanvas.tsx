@@ -754,12 +754,21 @@ export function ChatCanvas({
   const headerRef = useRef<HTMLElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
+  const scrollCaretTimerRef = useRef<number | null>(null);
   const prependAnchorRef = useRef<{
     sessionId: string;
     prevScrollHeight: number;
     prevScrollTop: number;
     prevFirstTurnId: string | undefined;
   } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (scrollCaretTimerRef.current !== null) {
+        window.clearTimeout(scrollCaretTimerRef.current);
+      }
+    };
+  }, []);
 
   const triggerLoadOlderTurns = useCallback(() => {
     if (!session?.hasMoreTurns || loadingOlderTurns || !onLoadOlderTurns) return;
@@ -786,6 +795,37 @@ export function ChatCanvas({
     if (el.scrollTop < 120 && session?.hasMoreTurns && !loadingOlderTurns && !loading) {
       triggerLoadOlderTurns();
     }
+
+    // Wake suspended contentEditable caret blink timers after scroll settles
+    if (scrollCaretTimerRef.current !== null) {
+      window.clearTimeout(scrollCaretTimerRef.current);
+    }
+    scrollCaretTimerRef.current = window.setTimeout(() => {
+      scrollCaretTimerRef.current = null;
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement) || !active.isContentEditable) return;
+      if (active.dataset.composing === "true") return;
+      const sel = window.getSelection();
+      if (!sel) return;
+      if (sel.rangeCount > 0 && sel.isCollapsed && active.contains(sel.anchorNode)) {
+        const range = sel.getRangeAt(0).cloneRange();
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } else if (sel.rangeCount === 0) {
+        const sentinel = active.querySelector('br[data-sentinel="true"]');
+        const range = document.createRange();
+        if (sentinel && sentinel.parentNode === active) {
+          const idx = Array.prototype.indexOf.call(active.childNodes, sentinel);
+          range.setStart(active, Math.max(0, idx));
+        } else {
+          range.selectNodeContents(active);
+          range.collapse(false);
+        }
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    }, 120);
   };
 
   // Preserve exact visual scroll position after older turns are prepended at top

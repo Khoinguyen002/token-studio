@@ -68,6 +68,7 @@ import { Button, TOOLBAR_BTN } from "../ui/Button";
 import { OverflowTooltip } from "../ui/OverflowTooltip";
 import { formatBytes } from "./formatters";
 import type { PreviewImageItem } from "./ImagePreviewModal";
+import { extractUserPromptHistory, stepPromptHistory } from "./input-history";
 import { SlashTokenInput, type SlashTokenInputHandle } from "./SlashTokenInput";
 
 export interface ChatComposerProps {
@@ -394,6 +395,18 @@ export const ChatComposer = memo(function ChatComposer({
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
+  const historyCursorRef = useRef<number | null>(null);
+  const historyStashRef = useRef<string>("");
+
+  const userPromptHistory = useMemo(
+    () => extractUserPromptHistory(session.turns),
+    [session.turns],
+  );
+
+  useEffect(() => {
+    historyCursorRef.current = null;
+    historyStashRef.current = "";
+  }, [session.id]);
 
   const [prevSessionSync, setPrevSessionSync] = useState(
     `${session.id}:${session.adapterId}:${session.accountId ?? ""}:${session.model}:${session.thinkingLevel ?? ""}:${session.permissionMode}`,
@@ -817,6 +830,9 @@ export const ChatComposer = memo(function ChatComposer({
       return;
     }
     setOpenMenu(null);
+    historyCursorRef.current = null;
+    historyStashRef.current = "";
+    editorRef.current?.resetHistory("");
     onSend(trimmed, {
       adapterId,
       accountId: isAgyAcp
@@ -934,10 +950,8 @@ export const ChatComposer = memo(function ChatComposer({
     const inserted = `${item.command}${spacer}`;
     const nextDraft = `${before}${inserted}${after}`;
     const nextPos = before.length + inserted.length;
-    onDraftChange(nextDraft);
     setSlashDismissed(false);
-    setCursorPos(nextPos);
-    editorRef.current?.focusAndSetCaret(nextPos);
+    editorRef.current?.setValueWithHistory(nextDraft, nextPos, "chip");
   };
 
   return (
@@ -1576,13 +1590,17 @@ export const ChatComposer = memo(function ChatComposer({
           <SlashTokenInput
             ref={editorRef}
             value={draft}
+            resetKey={session.id}
             slashCommands={slashCommands}
             activeTriggerRange={slashTrigger ? { start: slashTrigger.start, end: slashTrigger.end } : null}
             isMobile={isMobile}
             enterKeyHint={isMobile ? "enter" : "send"}
             onChange={(nextVal, nextPos, meta) => {
               setCursorPos(nextPos);
-              setSlashDismissed(Boolean(meta?.onChipEdge));
+              setSlashDismissed(Boolean(meta?.onChipEdge) || meta?.source === "history");
+              if (meta?.source !== "history") {
+                historyCursorRef.current = null;
+              }
               onDraftChange(nextVal);
             }}
             onCursorChange={(nextPos, meta) => {
@@ -1622,6 +1640,38 @@ export const ChatComposer = memo(function ChatComposer({
                   return;
                 }
               }
+
+              if (
+                !e.nativeEvent.isComposing &&
+                !e.altKey &&
+                !e.ctrlKey &&
+                !e.metaKey &&
+                !e.shiftKey &&
+                (e.key === "ArrowUp" || e.key === "ArrowDown")
+              ) {
+                const sel = editorRef.current?.getSelectionOffsets();
+                if (sel && !sel.collapsed) return;
+                const result = stepPromptHistory({
+                  direction: e.key === "ArrowUp" ? "up" : "down",
+                  history: userPromptHistory,
+                  cursor: historyCursorRef.current,
+                  stash: historyStashRef.current,
+                  draft,
+                  caret: sel?.end ?? cursorPos,
+                });
+                if (result?.handled) {
+                  e.preventDefault();
+                  historyCursorRef.current = result.nextCursor;
+                  historyStashRef.current = result.nextStash;
+                  if (result.nextDraft !== draft) {
+                    editorRef.current?.setValueWithHistory(
+                      result.nextDraft,
+                      result.nextDraft.length,
+                      "history",
+                    );
+                  }
+                }
+              }
             }}
             placeholder={
               dragActive
@@ -1630,7 +1680,8 @@ export const ChatComposer = memo(function ChatComposer({
                   ? `Ask anything in ${session.projectName ?? "project"}...`
                   : "Ask anything..."
             }
-            className="block w-full px-3 pt-3.5 pb-3 sm:px-4 sm:pt-3.5 sm:pb-1.5 text-[14px] md:text-[15px] leading-snug sm:leading-relaxed min-h-[34px] sm:min-h-[44px] max-h-[120px] md:max-h-[200px]"
+            scrollClassName="max-h-[120px] md:max-h-[200px]"
+            className="block w-full px-3 pt-3.5 pb-3 sm:px-4 sm:pt-3.5 sm:pb-1.5 text-[14px] md:text-[15px] leading-snug sm:leading-relaxed min-h-[34px] sm:min-h-[44px]"
           />
 
           <div className="relative px-1.5 sm:px-2.5 pb-1.5 sm:pb-2.5 pt-1.5 sm:pt-1 flex items-center justify-between gap-1.5 sm:gap-2">
