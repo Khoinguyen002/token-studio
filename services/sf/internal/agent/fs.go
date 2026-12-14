@@ -69,6 +69,7 @@ func isIgnoredWalkDir(name string) bool {
 }
 
 type fsConfig struct {
+	ExtraRoots  map[string]string
 	DefaultRoot string
 	MultiDrive  bool
 	ListDrives  func() []driveRoot
@@ -98,9 +99,27 @@ func (c *Client) fsRoot() string {
 	return "."
 }
 
+// SF_FS_ROOTS is an opt-in JSON map of names to absolute directories.
+// Keep the default root flat so stored project paths remain valid.
+func extraFSRoots(raw string) map[string]string {
+	var roots map[string]string
+	if json.Unmarshal([]byte(raw), &roots) != nil {
+		return nil
+	}
+	for name, root := range roots {
+		if !rootNamePattern.MatchString(name) || !filepath.IsAbs(root) {
+			return nil
+		}
+	}
+	return roots
+}
+
+var rootNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
 func (c *Client) fsConfig() fsConfig {
 	return fsConfig{
 		DefaultRoot: c.fsRoot(),
+		ExtraRoots:  extraFSRoots(os.Getenv("SF_FS_ROOTS")),
 		MultiDrive:  defaultMultiDriveMode(c.opts.FSRoot),
 		ListDrives:  enumerateWindowsDrives,
 		TmpRoot:     defaultPosixTmpRoot(),
@@ -422,6 +441,16 @@ func resolveFSPathWithConfig(cfg fsConfig, rel string, allowRoot bool) ([]string
 		return allowedRoots, realRoot, realRoot, false, nil
 	}
 
+	// Only the first component selects a root. Never remap a real home entry.
+	if strings.HasPrefix(segs[0], "@") {
+		if root, ok := cfg.ExtraRoots[segs[0][1:]]; ok {
+			_, statErr := os.Lstat(filepath.Join(realRoot, segs[0]))
+			if os.IsNotExist(statErr) {
+				return resolveFSPathWithConfig(fsConfig{DefaultRoot: root}, strings.Join(segs[1:], "/"), allowRoot)
+			}
+		}
+	}
+
 	target, err := resolveCandidateInsideRoots(allowedRoots, realRoot, segs)
 	if err != nil {
 		return nil, "", "", false, err
@@ -632,6 +661,17 @@ func executeFSRequestWithConfig(cfg fsConfig, req protocol.FSRequest) protocol.F
 			return fail(err.Error())
 		}
 		entries := make([]protocol.FSEntry, 0, len(dirEntries))
+		if p := strings.TrimSpace(req.Path); p == "" || p == "." {
+			for name, root := range cfg.ExtraRoots {
+				alias := "@" + name
+				if _, err := os.Lstat(filepath.Join(target, alias)); !os.IsNotExist(err) {
+					continue
+				}
+				if info, err := os.Stat(root); err == nil && info.IsDir() {
+					entries = append(entries, protocol.FSEntry{Name: alias, Path: alias, Type: "directory", MtimeMs: info.ModTime().UnixMilli()})
+				}
+			}
+		}
 		for _, de := range dirEntries {
 			info, ok := resolveSafeDirEntry(allowedRoots, filepath.Join(target, de.Name()), de)
 			if !ok {

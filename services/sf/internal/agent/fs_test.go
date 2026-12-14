@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,55 @@ import (
 
 	"ssh-fleet/internal/protocol"
 )
+
+func TestExtraFSRoots(t *testing.T) {
+	home, services := t.TempDir(), t.TempDir()
+	project := filepath.Join(services, "bds-dev")
+	if err := os.Mkdir(project, 0755); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]string{"Services": services})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SF_FS_ROOTS", string(raw))
+	client := &Client{opts: Options{FSRoot: home}}
+	cfg := client.fsConfig()
+	for path, want := range map[string]string{"": "@Services", "@Services": "bds-dev"} {
+		res := executeFSRequestWithConfig(cfg, protocol.FSRequest{Op: "list", Path: path})
+		if !res.OK || len(res.Entries) != 1 || res.Entries[0].Name != want {
+			t.Fatalf("list %q: %+v", path, res)
+		}
+	}
+	for path, want := range map[string]string{"@Services/bds-dev": project, "token-studio": filepath.Join(home, "token-studio")} {
+		got, err := resolveExecDirWithConfig(cfg, path)
+		root, _ := filepath.EvalSymlinks(filepath.Dir(want))
+		if err != nil || got != filepath.Join(root, filepath.Base(want)) {
+			t.Fatalf("cwd %q: %s %v", path, got, err)
+		}
+	}
+	for _, path := range []string{"@Services", "@Services/../other"} {
+		if _, _, _, _, err := resolveFSPathWithConfig(cfg, path, false); err == nil {
+			t.Fatalf("accepted %q", path)
+		}
+	}
+	write := executeFSRequestWithConfig(cfg, protocol.FSRequest{
+		Op: "write", Path: "@Services/bds-dev/test.txt", ContentB64: base64.StdEncoding.EncodeToString([]byte("test")),
+	})
+	if got, err := os.ReadFile(filepath.Join(project, "test.txt")); !write.OK || err != nil || string(got) != "test" {
+		t.Fatalf("write: %+v %v", write, err)
+	}
+	if err := os.Mkdir(filepath.Join(home, "@Services"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	res := executeFSRequestWithConfig(cfg, protocol.FSRequest{Op: "list", Path: "@Services"})
+	if !res.OK || len(res.Entries) != 0 {
+		t.Fatalf("shadowed home directory: %+v", res)
+	}
+	if extraFSRoots(`{"Services":"relative"}`) != nil || extraFSRoots(`{"../bad":"relative"}`) != nil {
+		t.Fatal("invalid roots accepted")
+	}
+}
 
 func TestExecuteFSRequestOperationsAndJail(t *testing.T) {
 	root := t.TempDir()
