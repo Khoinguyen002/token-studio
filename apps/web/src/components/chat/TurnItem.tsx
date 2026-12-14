@@ -29,13 +29,14 @@ import {
 } from "../../lib/media";
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
-import { ActivityBatchView, SmoothTextBlock } from "./ActivityBatchView";
+import { ActivityRunView, SmoothTextBlock } from "./ActivityBatchView";
 import { AgyPermissionCard } from "./AgyPanels";
 import {
   buildTurnTimelineSegments,
   formatBytes,
   formatElapsed,
   formatRelativeAgo,
+  groupTurnTimelineSegments,
   parseSystemWakeupPrompt,
   type OpenFileOptions,
 } from "./formatters";
@@ -88,7 +89,7 @@ export const TurnItem = memo(function TurnItem({
   const [copiedAnswer, setCopiedAnswer] = useState(false);
 
   const isLive = turn.status === "running" || turn.status === "queued";
-  const segments = buildTurnTimelineSegments(turn);
+  const segments = groupTurnTimelineSegments(buildTurnTimelineSegments(turn));
 
   const handleCopyAnswer = () => {
     if (!turn.text) return;
@@ -419,13 +420,13 @@ export const TurnItem = memo(function TurnItem({
           }
 
           return (
-            <ActivityBatchView
+            <ActivityRunView
               key={`${turn.id}:a:${seg.id}`}
               turnId={turn.id}
-              batch={seg}
+              run={seg}
               workDir={workDir}
               isLive={isLive}
-              isActiveBatch={isLive && isLastSegment}
+              isActiveRun={isLive && isLastSegment}
               onOpenFile={onOpenFile}
               onStreamProgress={onStreamProgress}
             />
@@ -453,7 +454,7 @@ export const TurnItem = memo(function TurnItem({
 
         {/* Initial Working indicator before first segment arrives */}
         {isLive && segments.length === 0 && (
-          <div className="py-1">
+          <div className="py-1 min-h-[28px] flex items-center">
             <span className="agy-shimmer-text text-[13.5px] font-medium tracking-[-0.01em]">
               {turn.status === "queued"
                 ? "Waiting for available slot"
@@ -463,7 +464,7 @@ export const TurnItem = memo(function TurnItem({
         )}
 
         {/* Understated AGY-style Turn Action & Metadata Bar */}
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-zinc-500 pt-0.5">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-h-[34px] md:min-h-[32px] text-[11px] text-zinc-500 pt-0.5">
           {!isLive && turn.text && (
             <Button
               variant="ghost"

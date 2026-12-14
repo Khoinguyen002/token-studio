@@ -223,6 +223,18 @@ function matchSessionMedia(items: PreviewImageItem[], ref: string): PreviewImage
   );
 }
 
+function hasScrollableUpAncestor(target: EventTarget | null, root: HTMLElement): boolean {
+  let node = target instanceof HTMLElement ? target : null;
+  while (node && node !== root) {
+    if (node.scrollTop > 1 && node.scrollHeight > node.clientHeight + 1) {
+      const oy = window.getComputedStyle(node).overflowY;
+      if (oy === "auto" || oy === "scroll" || oy === "overlay") return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
 function ChatTurnsSkeleton() {
   return (
     <div className="space-y-6 animate-pulse" aria-label="Loading conversation">
@@ -753,8 +765,12 @@ export function ChatCanvas({
 
   const headerRef = useRef<HTMLElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
+  const prevScrollTopRef = useRef(0);
+  const touchStartYRef = useRef<number | null>(null);
   const scrollCaretTimerRef = useRef<number | null>(null);
+  const [runwaySessionId, setRunwaySessionId] = useState<string | null>(null);
   const prependAnchorRef = useRef<{
     sessionId: string;
     prevScrollHeight: number;
@@ -788,11 +804,17 @@ export function ChatCanvas({
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    isNearBottomRef.current = distanceFromBottom < 96;
+    const currScrollTop = el.scrollTop;
+    const distanceFromBottom = el.scrollHeight - currScrollTop - el.clientHeight;
+    if (distanceFromBottom <= 48) {
+      isNearBottomRef.current = true;
+    } else if (currScrollTop < prevScrollTopRef.current - 2) {
+      isNearBottomRef.current = false;
+    }
+    prevScrollTopRef.current = currScrollTop;
 
     // Auto-load older turns when scrolling near top
-    if (el.scrollTop < 120 && session?.hasMoreTurns && !loadingOlderTurns && !loading) {
+    if (currScrollTop < 120 && session?.hasMoreTurns && !loadingOlderTurns && !loading) {
       triggerLoadOlderTurns();
     }
 
@@ -842,40 +864,146 @@ export function ChatCanvas({
       const delta = el.scrollHeight - anchor.prevScrollHeight;
       if (delta > 0) {
         el.scrollTop = anchor.prevScrollTop + delta;
+        prevScrollTopRef.current = el.scrollTop;
       }
       prependAnchorRef.current = null;
     }
   }, [session?.id, firstTurnId, session?.turns.length]);
 
-  const scrollToBottomIfNear = useRef(() => {
+  const pinToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el || !isNearBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
-  }).current;
+    const target = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (Math.abs(el.scrollTop - target) > 1) {
+      el.scrollTop = target;
+    }
+    prevScrollTopRef.current = el.scrollTop;
+  }, []);
+
+  const handleSendFromCanvas = useCallback(
+    (prompt: string, opts: Parameters<ChatCanvasProps["onSendPrompt"]>[1]) => {
+      isNearBottomRef.current = true;
+      if (session?.id) {
+        setRunwaySessionId(session.id);
+      }
+      onSendPrompt(prompt, opts);
+    },
+    [session?.id, onSendPrompt],
+  );
 
   const lastTurn = session?.turns[session.turns.length - 1];
-  const scrollSignal = `${session?.id ?? ""}:${lastTurn?.id ?? ""}:${lastTurn?.blocks?.length ?? 0}:${lastTurn?.thinking.length ?? 0}:${lastTurn?.text.length ?? 0}:${lastTurn?.tools.length ?? 0}`;
+  const hasLiveTurn = Boolean(
+    lastTurn && (lastTurn.status === "running" || lastTurn.status === "queued"),
+  );
+  const isSwitching = Boolean(
+    loading && activeSessionSummary && session && session.id !== activeSessionSummary.id,
+  );
+  const showChatSkeleton = Boolean(
+    isSwitching || (loading && session && session.turns.length === 0),
+  );
+  const runwayActive = Boolean(
+    session &&
+      session.turns.length > 0 &&
+      !showChatSkeleton &&
+      !loading &&
+      (hasLiveTurn || runwaySessionId === session.id),
+  );
+
+  const scrollSignal = `${session?.id ?? ""}:${session?.turns.length ?? 0}:${lastTurn?.id ?? ""}:${lastTurn?.blocks?.length ?? 0}:${lastTurn?.thinking.length ?? 0}:${lastTurn?.text.length ?? 0}:${lastTurn?.tools.length ?? 0}`;
+
+  useLayoutEffect(() => {
+    pinToBottom();
+  }, [scrollSignal, pinToBottom]);
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el || !isNearBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
-  }, [scrollSignal]);
+    if (!el) return;
 
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
-      if (isNearBottomRef.current) {
-        el.scrollTop = el.scrollHeight;
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY < 0 && el.scrollTop > 0 && !hasScrollableUpAncestor(e.target, el)) {
+        isNearBottomRef.current = false;
       }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      touchStartYRef.current = e.touches[0]?.clientY ?? null;
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (touchStartYRef.current === null) return;
+      const currY = e.touches[0]?.clientY;
+      if (currY === undefined) return;
+      if (
+        currY - touchStartYRef.current > 8 &&
+        el.scrollTop > 0 &&
+        !hasScrollableUpAncestor(e.target, el)
+      ) {
+        isNearBottomRef.current = false;
+      }
+    };
+
+    const clearTouch = () => {
+      touchStartYRef.current = null;
+    };
+
+    el.addEventListener("wheel", onWheel, { passive: true });
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: true });
+    el.addEventListener("touchend", clearTouch, { passive: true });
+    el.addEventListener("touchcancel", clearTouch, { passive: true });
+
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", clearTouch);
+      el.removeEventListener("touchcancel", clearTouch);
+    };
   }, [session?.id]);
 
   useEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+
+    const syncRunwayHeight = () => {
+      const runwayPx = Math.max(0, Math.floor(scroller.clientHeight) - 36);
+      scroller.style.setProperty("--chat-runway-h", `${runwayPx}px`);
+    };
+
+    syncRunwayHeight();
+    if (typeof ResizeObserver === "undefined") return;
+
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.target === scroller) {
+          syncRunwayHeight();
+          break;
+        }
+      }
+      if (isNearBottomRef.current) {
+        pinToBottom();
+      }
+    });
+    ro.observe(scroller);
+    if (contentRef.current) {
+      ro.observe(contentRef.current);
+    }
+    return () => ro.disconnect();
+  }, [session?.id, showChatSkeleton, pinToBottom]);
+
+  useEffect(() => {
+    if (session && hasLiveTurn) {
+      setRunwaySessionId(session.id);
+    } else if (session && session.turns.length === 0 && runwaySessionId === session.id) {
+      setRunwaySessionId(null);
+    } else if (runwaySessionId && session?.id !== runwaySessionId) {
+      setRunwaySessionId(null);
+    }
+  }, [session?.id, session?.turns.length, hasLiveTurn, runwaySessionId]);
+
+  useEffect(() => {
     isNearBottomRef.current = true;
+    prevScrollTopRef.current = 0;
     if (session && !session.workDirExists) {
       onNotify(`Thư mục làm việc không còn tồn tại trên đĩa: ${session.workDir}`, "error");
     }
@@ -1100,9 +1228,6 @@ export function ChatCanvas({
     }
   };
 
-  const isSwitching = Boolean(
-    loading && activeSessionSummary && session.id !== activeSessionSummary.id,
-  );
   const headerKind = isSwitching && activeSessionSummary ? activeSessionSummary.kind : session.kind;
   const headerProjectName =
     isSwitching && activeSessionSummary ? activeSessionSummary.projectName : session.projectName;
@@ -1118,7 +1243,6 @@ export function ChatCanvas({
   const headerBranch = isSwitching ? null : (gitBranch ?? projectRecord?.gitBranch ?? null);
   const headerModeId = session.permissionMode === "dontAsk" ? "acceptEdits" : session.permissionMode;
   const headerModeMeta = SANDBOX_MODES.find((m) => m.id === headerModeId) ?? SANDBOX_MODES[1]!;
-  const showChatSkeleton = isSwitching || (loading && session.turns.length === 0);
   const agyRunningTaskCount = agyRuntime?.tasks.filter((t) => t.status === "running").length ?? 0;
   const agyRunningSubagentCount =
     agyRuntime?.subagents.filter((s) => s.status === "running").length ?? 0;
@@ -1994,6 +2118,7 @@ export function ChatCanvas({
           className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-2.5 sm:px-4 md:pl-8 py-2.5 sm:py-4"
         >
         <div
+          ref={contentRef}
           className={`max-w-3xl mx-auto ${
             !showChatSkeleton && !loading && session.turns.length === 0
               ? "min-h-full flex flex-col items-center justify-center"
@@ -2059,7 +2184,19 @@ export function ChatCanvas({
                   (turn.status === "aborted" || turn.status === "error");
 
                 return (
-                  <div key={turn.id} data-turn-id={turn.id} className="space-y-3 scroll-mt-3">
+                  <div
+                    key={turn.id}
+                    data-turn-id={turn.id}
+                    className={cn(
+                      "space-y-3 scroll-mt-3",
+                      isLastTurn && hasLiveTurn && "[overflow-anchor:none]",
+                    )}
+                    style={
+                      isLastTurn && runwayActive
+                        ? { minHeight: "var(--chat-runway-h, 0px)" }
+                        : undefined
+                    }
+                  >
                     {switchedProviderFromPrev && (
                       <div
                         role="separator"
@@ -2089,7 +2226,7 @@ export function ChatCanvas({
                         const resumePrompt = hasMatchingExternalSession
                           ? "Continue from where you stopped and finish answering my previous request."
                           : stoppedTurn.prompt;
-                        onSendPrompt(resumePrompt, {
+                        handleSendFromCanvas(resumePrompt, {
                           adapterId: session.adapterId,
                           accountId: session.accountId,
                           model: session.model || stoppedTurn.model,
@@ -2098,7 +2235,7 @@ export function ChatCanvas({
                         });
                       }}
                       onPreviewImages={openImagePreview}
-                      onStreamProgress={scrollToBottomIfNear}
+                      onStreamProgress={pinToBottom}
                       onNotify={onNotify}
                       onRevertTurn={
                         onRevertTurn && !isAgyTurnSession ? handleRevertTurn : undefined
@@ -2155,7 +2292,7 @@ export function ChatCanvas({
         onAddFiles={onAddFiles}
         onRemovePendingFile={onRemovePendingFile}
         onUpdatePrefs={(p) => onUpdateSessionPrefs(p)}
-        onSend={onSendPrompt}
+        onSend={handleSendFromCanvas}
         queue={queue}
         onSendQueuedNow={onSendQueuedNow}
         onRemoveQueued={onRemoveQueued}
