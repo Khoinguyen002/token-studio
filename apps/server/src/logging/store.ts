@@ -1300,7 +1300,11 @@ export class LogStore {
     return { deletedLogs, deletedLlm, deletedBlobs };
   }
 
-  getSessionContextStats(sessionId: string): SessionContextStats {
+  getSessionContextStats(
+    sessionId: string,
+    adapterId?: string,
+    sinceTs?: number,
+  ): SessionContextStats {
     if (this.closed) {
       return {
         sessionId,
@@ -1316,6 +1320,17 @@ export class LogStore {
         lastRequestAt: null,
         coldMissCount: 0,
       };
+    }
+
+    let filterSql = "";
+    const queryParams: Array<string | number> = [sessionId];
+    if (adapterId) {
+      filterSql += " AND adapter_id = ?";
+      queryParams.push(adapterId);
+    }
+    if (sinceTs !== undefined && Number.isFinite(sinceTs) && sinceTs > 0) {
+      filterSql += " AND started_at >= ?";
+      queryParams.push(sinceTs);
     }
 
     const agg = this.db
@@ -1334,9 +1349,9 @@ export class LogStore {
              END
            ), 0) AS cold_miss_count
          FROM llm_requests
-         WHERE session_id = ? AND status = 'completed'`,
+         WHERE session_id = ? AND status = 'completed'${filterSql}`,
       )
-      .get(sessionId) as
+      .get(...queryParams) as
       | {
           request_count?: number;
           total_input?: number;
@@ -1352,12 +1367,12 @@ export class LogStore {
                 context_used_tokens, context_window_tokens,
                 source, tool_call_count, started_at
          FROM llm_requests
-         WHERE session_id = ? AND status = 'completed'
+         WHERE session_id = ? AND status = 'completed'${filterSql}
            AND (input_tokens IS NOT NULL OR context_used_tokens IS NOT NULL)
          ORDER BY started_at DESC
          LIMIT 1`,
       )
-      .get(sessionId) as
+      .get(...queryParams) as
       | {
           input_tokens?: number | null;
           cached_tokens?: number | null;

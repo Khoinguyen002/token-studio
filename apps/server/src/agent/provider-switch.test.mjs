@@ -9,7 +9,9 @@ import { ConcurrencySemaphore } from "@studio/adapters";
 import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
 import { StudioRepository } from "../../dist/db/repository.js";
 import { AgentSessionManager } from "../../dist/agent/sessions.js";
+import { LogStore } from "../../dist/logging/store.js";
 import { registerSessionRoutes } from "../../dist/routes/sessions.js";
+import { TaskMcpServer } from "../../dist/tasks/mcp-server.js";
 import { ensureScratchDir } from "../../dist/workspace/security.js";
 
 function createFakeAdapter(id, calls, handler) {
@@ -100,6 +102,7 @@ function createTestHarness() {
     forgetSession: (sid) => {
       agyForgotten.push(sid);
     },
+    shutdownAll: async () => {},
     runTurn: async (opts) => {
       agyCalls.push({
         prompt: opts.prompt,
@@ -156,7 +159,8 @@ function createTestHarness() {
     nextBehavior,
     sessionManager,
     session,
-    cleanup() {
+    async cleanup() {
+      await sessionManager.abortAllAndShutdown();
       closeStudioDatabase(db);
       fs.rmSync(root, { recursive: true, force: true });
     },
@@ -252,7 +256,7 @@ test("lazy handover preserves native thread when toggling A -> B -> A before sen
     assert.equal(env.calls[1].externalSessionId, "codex-ext-1");
     assert.ok(!env.calls[1].prompt.includes("[CONVERSATION CONTEXT HANDOVER"));
   } finally {
-    env.cleanup();
+    await env.cleanup();
   }
 });
 
@@ -374,7 +378,7 @@ test("cross-provider switch hands over transcript, supports codex-openai cross-a
     assert.equal(afterRecovered.externalSessionAdapterId, "codex");
     assert.equal(afterRecovered.hasCompactedSummary, false);
   } finally {
-    env.cleanup();
+    await env.cleanup();
   }
 });
 
@@ -461,7 +465,7 @@ test("PATCH /api/sessions/:id allows cross-provider switch when idle and rejects
     });
     assert.equal(resAcc409.status, 409);
   } finally {
-    env.cleanup();
+    await env.cleanup();
   }
 });
 
@@ -477,9 +481,15 @@ test("post-switch error AFTER onExternalSessionId clears stale handover on next 
       apiKey: "sk-test",
     });
 
-    // Switch to codex-openai: emits onExternalSessionId, then throws mid-turn
-    env.nextBehavior["codex-openai"] = async (opts) => {
+    // Switch to codex-openai: emits onExternalSessionId + partial text progress, then throws mid-turn
+    env.nextBehavior["codex-openai"] = async (opts, emit) => {
       opts.onExternalSessionId?.("openai-partial-1");
+      emit({
+        type: "text_delta",
+        sessionId: opts.sessionId,
+        turnId: opts.turnId,
+        delta: "partial progress before crash",
+      });
       throw new Error("Mid-turn crash after thread.started");
     };
     await env.sessionManager.runTurn({
@@ -544,7 +554,7 @@ test("post-switch error AFTER onExternalSessionId clears stale handover on next 
     assert.ok(!env.agyCalls[0].prompt.includes("Codex unavailable"));
     assert.ok(env.agyCalls[0].prompt.includes("Origin turn on codex"));
   } finally {
-    env.cleanup();
+    await env.cleanup();
   }
 });
 
@@ -580,6 +590,7 @@ test("leaving agy-acp registers activeTurns synchronously before awaiting closeS
           forgetSession: (sid) => {
             env.agyForgotten.push(sid);
           },
+          shutdownAll: async () => {},
           runTurn: async () => ({ externalSessionId: "unused" }),
         },
         codexOpenAiService: {
@@ -623,6 +634,577 @@ test("leaving agy-acp registers activeTurns synchronously before awaiting closeS
     assert.deepEqual(env.agyForgotten, [env.session.id]);
     assert.equal(env.repo.getSessionWithTurns(env.session.id).turns.length, 2);
   } finally {
-    env.cleanup();
+    await env.cleanup();
+  }
+});
+
+test("zero-progress crash after onExternalSessionId drops unconfirmed thread ID so retry re-injects handover", async () => {
+  const env = createTestHarness();
+  try {
+    await env.sessionManager.runTurn({
+      sessionId: env.session.id,
+      prompt: "Keep secret ZERO-PROG-99",
+      adapterId: "codex",
+      model: "glm-5.3",
+      permissionMode: "acceptEdits",
+      apiKey: "sk-test",
+    });
+
+    // Post-switch turn emits onExternalSessionId at thread init, then crashes with ZERO output/tools
+    env.nextBehavior["codex-openai"] = async (opts) => {
+      opts.onExternalSessionId?.("openai-empty-thread");
+      throw new Error("Transport died before prompt accepted");
+    };
+    await env.sessionManager.runTurn({
+      sessionId: env.session.id,
+      prompt: "First switch attempt",
+      adapterId: "codex-openai",
+      accountId: "codex-acc-1",
+      model: "gpt-5.4",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+    });
+    const afterZeroCrash = env.repo.getSession(env.session.id);
+    assert.equal(afterZeroCrash.externalSessionId, undefined);
+    assert.equal(afterZeroCrash.hasCompactedSummary, true);
+
+    // Retry on codex-openai must start fresh and re-inject handover containing ZERO-PROG-99
+    env.nextBehavior["codex-openai"] = async (opts, emit) => {
+      opts.onExternalSessionId?.("openai-real-thread");
+      emit({
+        type: "text_delta",
+        sessionId: opts.sessionId,
+        turnId: opts.turnId,
+        delta: "got it",
+      });
+      return { externalSessionId: "openai-real-thread" };
+    };
+    await env.sessionManager.runTurn({
+      sessionId: env.session.id,
+      prompt: "Retry switch",
+      adapterId: "codex-openai",
+      accountId: "codex-acc-1",
+      model: "gpt-5.4",
+      permissionMode: "acceptEdits",
+      apiKey: "",
+    });
+    const retryCall = env.calls[env.calls.length - 1];
+    assert.equal(retryCall.externalSessionId, undefined);
+    assert.ok(retryCall.prompt.includes("[CONVERSATION CONTEXT HANDOVER AFTER PROVIDER SWITCH]"));
+    assert.ok(retryCall.prompt.includes("ZERO-PROG-99"));
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("handover preserves head+tail conclusions, attachments, important tool outputs, provider labels, and blocks title overwrite on switch", async () => {
+  const env = createTestHarness();
+  try {
+    // Seed 4 prior turns so turn #1 is outside the 3-recent window
+    const longHead = "PLAN_HEAD_MARKER " + "x".repeat(4000);
+    const longTail = "y".repeat(2000) + " FINAL_CONCLUSION_MARKER";
+    env.repo.updateSession(env.session.id, { title: "ISB Interview Prep" });
+    const t1 = env.repo.createTurn({
+      id: "t1",
+      sessionId: env.session.id,
+      prompt: "Analyze screenshot and plan",
+      attachedContext: [
+        { path: "/tmp/devtools.png", name: "devtools.png", mimeType: "image/png", kind: "upload" },
+      ],
+      adapterId: "codex-openai",
+      accountId: "codex-acc-1",
+      model: "gpt-5.4",
+      permissionMode: "acceptEdits",
+      status: "completed",
+      startedAt: Date.now() - 4000,
+    });
+    const manyTools = Array.from({ length: 30 }, (_, idx) => ({
+      id: `tc-${idx}`,
+      name: idx === 28 ? "node_edit" : idx === 29 ? "node_exec" : "node_read",
+      input: idx === 28 ? { path: "src/app.ts" } : idx === 29 ? { command: "pnpm test" } : { path: `f${idx}.ts` },
+      output: idx === 29 ? "FAIL: expected 2 got 1" : "ok",
+      isError: idx === 29,
+    }));
+    env.repo.finishTurn(t1.id, {
+      thinking: "",
+      text: `${longHead}\n${longTail}`,
+      tools: manyTools,
+      blocks: [],
+      permissions: [],
+      status: "completed",
+      finishedAt: Date.now() - 3500,
+      durationMs: 500,
+    });
+    for (let i = 2; i <= 4; i += 1) {
+      const ti = env.repo.createTurn({
+        id: `t${i}`,
+        sessionId: env.session.id,
+        prompt: `Follow-up ${i}`,
+        adapterId: "codex-openai",
+        accountId: "codex-acc-1",
+        model: "gpt-5.4",
+        permissionMode: "acceptEdits",
+        status: "completed",
+        startedAt: Date.now() - (4 - i) * 500,
+      });
+      env.repo.finishTurn(ti.id, {
+        thinking: "",
+        text: `Reply ${i}`,
+        tools: [],
+        blocks: [],
+        permissions: [],
+        status: "completed",
+        finishedAt: Date.now() - (4 - i) * 400,
+        durationMs: 100,
+      });
+    }
+    env.repo.updateSession(env.session.id, {
+      adapterId: "codex-openai",
+      accountId: "codex-acc-1",
+      externalSessionId: "openai-seed-4",
+      externalSessionAdapterId: "codex-openai",
+      externalSessionAccountId: "codex-acc-1",
+    });
+
+    // Switch to codex -> triggers smart handover AND tries to overwrite title via onSessionTitle
+    env.nextBehavior.codex = async (opts, emit) => {
+      opts.onExternalSessionId?.("codex-new-5");
+      opts.onSessionTitle?.("Bogus Post-Switch Title");
+      emit({
+        type: "text_delta",
+        sessionId: opts.sessionId,
+        turnId: opts.turnId,
+        delta: "switched ok",
+      });
+      return { externalSessionId: "codex-new-5" };
+    };
+    await env.sessionManager.runTurn({
+      sessionId: env.session.id,
+      prompt: "Continue on codex",
+      adapterId: "codex",
+      model: "glm-5.3",
+      permissionMode: "acceptEdits",
+      apiKey: "sk-test",
+    });
+
+    const handoverPrompt = env.calls[0].prompt;
+    assert.ok(handoverPrompt.includes("codex-openai / gpt-5.4"));
+    assert.ok(handoverPrompt.includes("PLAN_HEAD_MARKER"));
+    assert.ok(handoverPrompt.includes("FINAL_CONCLUSION_MARKER"));
+    assert.ok(handoverPrompt.includes("ATTACHMENTS: devtools.png (image/png)"));
+    assert.ok(handoverPrompt.includes("node_edit"));
+    assert.ok(handoverPrompt.includes("FAIL: expected 2 got 1"));
+
+    // Existing real title must NOT be overwritten after switching providers!
+    assert.equal(env.repo.getSession(env.session.id).title, "ISB Interview Prep");
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("TaskMcpServer conversation_search and conversation_read_turn retrieve prior turns scoped to current session", async () => {
+  const env = createTestHarness();
+  try {
+    // Create another session to verify strict session isolation
+    const otherSession = env.repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: env.session.workDir,
+      isScratch: true,
+      nodeId: "test-node",
+      title: "Other Secret Session",
+      adapterId: "codex",
+      model: "glm-5.3",
+      permissionMode: "acceptEdits",
+    });
+    const otherTurn = env.repo.createTurn({
+      id: "other-t1",
+      sessionId: otherSession.id,
+      prompt: "OTHER_SESSION_SECRET_TOKEN",
+      adapterId: "codex",
+      model: "glm-5.3",
+      permissionMode: "acceptEdits",
+      status: "completed",
+      startedAt: Date.now() - 2000,
+    });
+    env.repo.finishTurn(otherTurn.id, {
+      thinking: "",
+      text: "Secret reply in other session",
+      tools: [],
+      blocks: [],
+      permissions: [],
+      status: "completed",
+      finishedAt: Date.now() - 1500,
+      durationMs: 100,
+    });
+
+    const t1 = env.repo.createTurn({
+      id: "hist-t1",
+      sessionId: env.session.id,
+      prompt: "Design hybrid handoff plan",
+      attachedContext: [{ path: "/tmp/arch.md", name: "arch.md", mimeType: "text/markdown", kind: "upload" }],
+      adapterId: "codex-openai",
+      model: "gpt-5.4",
+      permissionMode: "acceptEdits",
+      status: "completed",
+      startedAt: Date.now() - 1000,
+    });
+    env.repo.finishTurn(t1.id, {
+      thinking: "",
+      text: "Phase 1: head+tail truncation. Phase 2: UNIQUE_HYBRID_PLAN_KEYWORD.",
+      tools: [{ id: "tc1", name: "node_read", input: { path: "README.md" }, output: "readme text" }],
+      blocks: [],
+      permissions: [],
+      status: "completed",
+      finishedAt: Date.now() - 500,
+      durationMs: 500,
+    });
+    const activeTurn = env.repo.createTurn({
+      id: "hist-t2-active",
+      sessionId: env.session.id,
+      prompt: "Current turn prompt CURRENT_TURN_ONLY",
+      adapterId: "agy-acp",
+      model: "gemini-4-neon",
+      permissionMode: "default",
+      status: "running",
+      startedAt: Date.now(),
+    });
+
+    const mcp = new TaskMcpServer({
+      portProvider: () => 4310,
+      taskManager: { listTasks: () => [] },
+      scheduleManager: { listJobs: () => [] },
+      repo: env.repo,
+    });
+    const cfg = mcp.registerTurnToken({
+      sessionId: env.session.id,
+      turnId: activeTurn.id,
+      workDir: env.session.workDir,
+      permissionMode: "plan",
+    });
+
+    const app = new Hono();
+    app.all("/internal/mcp", (c) => mcp.handleRequest(c));
+    const rpc = async (method, params) => {
+      const res = await app.request("/internal/mcp", {
+        method: "POST",
+        headers: {
+          host: "127.0.0.1:4310",
+          authorization: `Bearer ${cfg.bearerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      return res.json();
+    };
+
+    // tools/list advertises both history tools
+    const listRes = await rpc("tools/list", {});
+    const toolNames = listRes.result.tools.map((t) => t.name);
+    assert.ok(toolNames.includes("conversation_search"));
+    assert.ok(toolNames.includes("conversation_read_turn"));
+
+    // conversation_search finds Turn #1, never leaks other session or active turn
+    const searchOk = await rpc("tools/call", {
+      name: "conversation_search",
+      arguments: { query: "UNIQUE_HYBRID_PLAN_KEYWORD" },
+    });
+    const parsedSearch = JSON.parse(searchOk.result.content[0].text);
+    assert.equal(parsedSearch.matchCount, 1);
+    assert.equal(parsedSearch.matches[0].seq, 1);
+    assert.deepEqual(parsedSearch.matches[0].matchedIn, ["response"]);
+
+    const searchOther = await rpc("tools/call", {
+      name: "conversation_search",
+      arguments: { query: "OTHER_SESSION_SECRET_TOKEN" },
+    });
+    assert.equal(JSON.parse(searchOther.result.content[0].text).matchCount, 0);
+
+    const searchActive = await rpc("tools/call", {
+      name: "conversation_search",
+      arguments: { query: "CURRENT_TURN_ONLY" },
+    });
+    assert.equal(JSON.parse(searchActive.result.content[0].text).matchCount, 0);
+
+    // conversation_read_turn reads Turn #1 (works even in plan mode) and rejects Turn #2 (active)
+    const readRes = await rpc("tools/call", {
+      name: "conversation_read_turn",
+      arguments: { seq: 1 },
+    });
+    const parsedRead = JSON.parse(readRes.result.content[0].text);
+    assert.equal(parsedRead.seq, 1);
+    assert.equal(parsedRead.adapterId, "codex-openai");
+    assert.equal(parsedRead.attachments[0].name, "arch.md");
+    assert.ok(parsedRead.text.includes("UNIQUE_HYBRID_PLAN_KEYWORD"));
+    assert.equal(parsedRead.toolCount, 1);
+
+    const readActive = await rpc("tools/call", {
+      name: "conversation_read_turn",
+      arguments: { seq: 2 },
+    });
+    assert.equal(readActive.result.isError, true);
+
+    mcp.disposeAll();
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("AGY account switch fallback zero-progress crash drops unconfirmed thread ID so retry keeps handover", async () => {
+  const env = createTestHarness();
+  try {
+    // Turn 1 on AGY acc-1
+    await env.sessionManager.runTurn({
+      sessionId: env.session.id,
+      prompt: "Important AGY secret AGY-FALLBACK-77",
+      adapterId: "agy-acp",
+      accountId: "agy-acc-1",
+      model: "gemini-4-neon",
+      permissionMode: "default",
+      apiKey: "",
+    });
+
+    // Switch to agy-acc-2: resume throws -> fallback starts fresh thread, emits onExternalSessionId, then crashes with ZERO progress!
+    let agyAttempt = 0;
+    const captured = [];
+    env.sessionManager.setTaskServices({
+      agyManager: {
+        isHubMode: () => true,
+        setCallbacks: () => {},
+        resolveHubAccountId: (id) => id ?? "agy-acc-2",
+        closeSession: async () => {},
+        forgetSession: () => {},
+        shutdownAll: async () => {},
+        runTurn: async (opts) => {
+          agyAttempt += 1;
+          captured.push({ externalSessionId: opts.externalSessionId, prompt: opts.prompt });
+          if (agyAttempt === 1) {
+            throw new Error("Could not resume native Antigravity session (agy-ext-1)");
+          }
+          if (agyAttempt === 2) {
+            opts.onExternalSessionId?.("agy-unconfirmed-fallback");
+            throw new Error("Fallback transport died before any output");
+          }
+          opts.onExternalSessionId?.("agy-confirmed-retry");
+          opts.emit({
+            type: "text_delta",
+            sessionId: opts.sessionId,
+            turnId: opts.turnId,
+            delta: "recovered AGY reply",
+          });
+          return { externalSessionId: "agy-confirmed-retry" };
+        },
+      },
+    });
+
+    await env.sessionManager.runTurn({
+      sessionId: env.session.id,
+      prompt: "Switch to AGY acc-2",
+      adapterId: "agy-acp",
+      accountId: "agy-acc-2",
+      model: "gemini-4-neon",
+      permissionMode: "default",
+      apiKey: "",
+    });
+    const afterFallbackCrash = env.repo.getSession(env.session.id);
+    assert.equal(afterFallbackCrash.externalSessionId, undefined);
+    assert.equal(afterFallbackCrash.hasCompactedSummary, true);
+
+    // Retry on agy-acc-2 must start fresh (externalSessionId === undefined) and re-inject AGY-FALLBACK-77
+    await env.sessionManager.runTurn({
+      sessionId: env.session.id,
+      prompt: "Retry on AGY acc-2",
+      adapterId: "agy-acp",
+      accountId: "agy-acc-2",
+      model: "gemini-4-neon",
+      permissionMode: "default",
+      apiKey: "",
+    });
+    assert.equal(captured.length, 3);
+    assert.equal(captured[2].externalSessionId, undefined);
+    assert.ok(captured[2].prompt.includes("AGY-FALLBACK-77"));
+    assert.equal(env.repo.getSession(env.session.id).externalSessionId, "agy-confirmed-retry");
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("redaction before truncation, tool pagination >60 tools, history-tool exclusion, and thread-scoped context stats", async () => {
+  const env = createTestHarness();
+  try {
+    const fakeSecret = "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+    const t1 = env.repo.createTurn({
+      id: "big-t1",
+      sessionId: env.session.id,
+      prompt: `Check key ${fakeSecret}`,
+      adapterId: "codex-openai",
+      accountId: "codex-acc-1",
+      model: "gpt-5.4",
+      permissionMode: "acceptEdits",
+      status: "completed",
+      startedAt: 1000,
+    });
+    const tools116 = Array.from({ length: 116 }, (_, idx) => ({
+      id: `tl-${idx}`,
+      name:
+        idx === 10
+          ? "studio_tasks:conversation_search"
+          : idx === 115
+            ? "node_exec"
+            : "node_read",
+      input:
+        idx === 10
+          ? { query: "ECHO_LOOP_MARKER" }
+          : idx === 115
+            ? { command: "pnpm test" }
+            : { path: `file-${idx}.ts` },
+      output:
+        idx === 10
+          ? "MATCHED ECHO_LOOP_MARKER IN OLD LOOKUP"
+          : idx === 115
+            ? `FINAL_VERIFY_TOOL_115 token=${fakeSecret}`
+            : "ok",
+    }));
+    env.repo.finishTurn(t1.id, {
+      thinking: "",
+      text: `Done checking ${fakeSecret}`,
+      tools: tools116,
+      blocks: [],
+      permissions: [],
+      status: "completed",
+      finishedAt: 2000,
+      durationMs: 1000,
+    });
+    env.repo.updateSession(env.session.id, {
+      adapterId: "codex-openai",
+      accountId: "codex-acc-1",
+      externalSessionId: "openai-big-1",
+      externalSessionAdapterId: "codex-openai",
+      externalSessionAccountId: "codex-acc-1",
+    });
+
+    // Switch to codex -> handover MUST redact secret and exclude conversation_search trace
+    await env.sessionManager.runTurn({
+      sessionId: env.session.id,
+      prompt: "Continue after big turn",
+      adapterId: "codex",
+      model: "glm-5.3",
+      permissionMode: "acceptEdits",
+      apiKey: "sk-test",
+    });
+    const handover = env.calls[0].prompt;
+    assert.ok(!handover.includes(fakeSecret));
+    assert.ok(!handover.includes("ECHO_LOOP_MARKER"));
+    assert.ok(handover.includes("FINAL_VERIFY_TOOL_115"));
+
+    // History MCP: paginate tools past index 60 to reach tool #115, redact secret, and skip history tool traces in search
+    const mcp = new TaskMcpServer({
+      portProvider: () => 4310,
+      taskManager: { listTasks: () => [] },
+      scheduleManager: { listJobs: () => [] },
+      repo: env.repo,
+    });
+    const cfg = mcp.registerTurnToken({
+      sessionId: env.session.id,
+      turnId: "synthetic-active",
+      workDir: env.session.workDir,
+      permissionMode: "acceptEdits",
+    });
+    const app = new Hono();
+    app.all("/internal/mcp", (c) => mcp.handleRequest(c));
+    const rpc = async (method, params) => {
+      const res = await app.request("/internal/mcp", {
+        method: "POST",
+        headers: {
+          host: "127.0.0.1:4310",
+          authorization: `Bearer ${cfg.bearerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      return res.json();
+    };
+
+    // Search must NOT match ECHO_LOOP_MARKER inside conversation_search tool trace
+    const echoSearch = await rpc("tools/call", {
+      name: "conversation_search",
+      arguments: { query: "ECHO_LOOP_MARKER" },
+    });
+    assert.equal(JSON.parse(echoSearch.result.content[0].text).matchCount, 0);
+
+    // Read turn #1 with toolOffset=90, toolLimit=30 reaches tool index 115 and redacts secret
+    const page2 = await rpc("tools/call", {
+      name: "conversation_read_turn",
+      arguments: { seq: 1, toolOffset: 90, toolLimit: 30 },
+    });
+    const parsedPage2 = JSON.parse(page2.result.content[0].text);
+    assert.equal(parsedPage2.toolCount, 116);
+    assert.equal(parsedPage2.toolOffset, 90);
+    assert.equal(parsedPage2.nextToolOffset, null);
+    assert.equal(parsedPage2.tools.length, 26);
+    const lastTool = parsedPage2.tools[parsedPage2.tools.length - 1];
+    assert.equal(lastTool.index, 115);
+    assert.ok(lastTool.output.includes("FINAL_VERIFY_TOOL_115"));
+    assert.ok(!lastTool.output.includes(fakeSecret));
+    mcp.disposeAll();
+
+    // Context stats scoping across A -> B -> A using adapterId + sinceTs
+    const logDir = path.join(env.root, "logs");
+    const logStore = new LogStore({ logsDir: logDir, redactContext: { getExactSecrets: () => [] } });
+    try {
+      // Thread A (codex) at t=1000: 90% cache hit
+      logStore.createLlmRequest({
+        id: "req-a",
+        traceId: "tr-a",
+        sessionId: env.session.id,
+        turnId: "t-a",
+        stepIndex: 1,
+        adapterId: "codex",
+        source: "wire_proxy",
+        provider: "openai",
+        endpoint: "http://mock",
+        requestedModel: "glm-5.3",
+        streaming: true,
+        startedAt: 1000,
+        nightDiscountActive: false,
+      });
+      logStore.finishLlmRequest("req-a", {
+        status: "completed",
+        finishedAt: 1100,
+        durationMs: 100,
+        usage: { inputTokens: 10_000, cachedTokens: 9_000, outputTokens: 100 },
+      });
+
+      // Thread C (codex after switch at t=5000): 0% cache hit
+      logStore.createLlmRequest({
+        id: "req-c",
+        traceId: "tr-c",
+        sessionId: env.session.id,
+        turnId: "t-c",
+        stepIndex: 1,
+        adapterId: "codex",
+        source: "wire_proxy",
+        provider: "openai",
+        endpoint: "http://mock",
+        requestedModel: "glm-5.3",
+        streaming: true,
+        startedAt: 5500,
+        nightDiscountActive: false,
+      });
+      logStore.finishLlmRequest("req-c", {
+        status: "completed",
+        finishedAt: 5600,
+        durationMs: 100,
+        usage: { inputTokens: 10_000, cachedTokens: 0, outputTokens: 100 },
+      });
+
+      const scopedStats = logStore.getSessionContextStats(env.session.id, "codex", 5000);
+      assert.equal(scopedStats.requestCount, 1);
+      assert.equal(scopedStats.cacheHitRate, 0);
+    } finally {
+      logStore.close();
+    }
+  } finally {
+    await env.cleanup();
   }
 });

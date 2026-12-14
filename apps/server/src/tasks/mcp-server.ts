@@ -4,6 +4,8 @@ import path from "node:path";
 import type { PermissionMode, TaskMcpConfig } from "@studio/protocol";
 import type { Context } from "hono";
 import { z } from "zod";
+import type { StudioRepository } from "../db/repository.js";
+import { redactString } from "../logging/redact.js";
 import { resolveNodeScopedPath } from "../nodes/paths.js";
 import { PathSecurityError } from "../workspace/fs.js";
 import { isInsideRoot } from "../workspace/security.js";
@@ -57,6 +59,34 @@ const ScheduleArgsSchema = z.object({
   isDaemon: z.boolean().optional(),
   maxIterations: z.number().int().positive().max(10000).optional(),
 });
+
+const ConversationSearchArgsSchema = z.object({
+  query: z.string().trim().min(1).max(200),
+  limit: z.number().int().min(1).max(20).optional(),
+});
+
+const ConversationReadTurnArgsSchema = z.object({
+  seq: z.number().int().min(1),
+  includeTools: z.boolean().optional(),
+  maxChars: z.number().int().min(500).max(40_000).optional(),
+  offset: z.number().int().min(0).optional(),
+  toolOffset: z.number().int().min(0).optional(),
+  toolLimit: z.number().int().min(1).max(60).optional(),
+  toolOutputMaxChars: z.number().int().min(200).max(4000).optional(),
+});
+
+const HISTORY_MCP_TOOL_RE = /(?:^|:)conversation_(?:search|read_turn)$/i;
+const SEARCH_BATCH_SIZE = 25;
+
+function extractMatchSnippet(text: string, needleLower: string, radius = 140): string {
+  const idx = text.toLowerCase().indexOf(needleLower);
+  if (idx < 0) return "";
+  const start = Math.max(0, idx - radius);
+  const end = Math.min(text.length, idx + needleLower.length + radius);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < text.length ? "…" : "";
+  return `${prefix}${text.slice(start, end).replace(/\s+/g, " ").trim()}${suffix}`;
+}
 
 function resolveTaskCwd(
   workspaceRoot: string,
@@ -112,16 +142,19 @@ export class TaskMcpServer {
   private readonly portProvider: () => number;
   private readonly taskManager: BackgroundTaskManager;
   private readonly scheduleManager: ScheduleManager;
+  private readonly repo?: StudioRepository;
   private readonly tokens = new Map<string, TaskMcpTurnContext>();
 
   constructor(opts: {
     portProvider: () => number;
     taskManager: BackgroundTaskManager;
     scheduleManager: ScheduleManager;
+    repo?: StudioRepository;
   }) {
     this.portProvider = opts.portProvider;
     this.taskManager = opts.taskManager;
     this.scheduleManager = opts.scheduleManager;
+    this.repo = opts.repo;
   }
 
   registerTurnToken(params: {
@@ -205,8 +238,96 @@ export class TaskMcpServer {
       },
     };
 
+    const historyTools: Array<Record<string, unknown>> = this.repo
+      ? [
+          {
+            name: "conversation_search",
+            description:
+              "Search earlier turns in THIS conversation (prompts, responses, attachments, and tool calls/outputs) by keyword. Use after a provider switch or compaction when you need exact details from earlier turns.",
+            annotations: {
+              readOnlyHint: true,
+              destructiveHint: false,
+              openWorldHint: false,
+            },
+            inputSchema: {
+              type: "object",
+              properties: {
+                query: {
+                  type: "string",
+                  description: "Case-insensitive keyword or phrase to search for in prior turns",
+                },
+                limit: {
+                  type: "integer",
+                  minimum: 1,
+                  maximum: 20,
+                  description: "Max matching turns to return (default 8, most recent first)",
+                },
+              },
+              required: ["query"],
+            },
+          },
+          {
+            name: "conversation_read_turn",
+            description:
+              "Read the full prompt, attachment metadata, assistant response, and tool summary of a specific earlier turn (`seq`) in THIS conversation. Supports offset/maxChars pagination for very long turns.",
+            annotations: {
+              readOnlyHint: true,
+              destructiveHint: false,
+              openWorldHint: false,
+            },
+            inputSchema: {
+              type: "object",
+              properties: {
+                seq: {
+                  type: "integer",
+                  minimum: 1,
+                  description:
+                    "1-based turn sequence number (e.g. from the handover transcript or conversation_search)",
+                },
+                includeTools: {
+                  type: "boolean",
+                  description: "Include tool call summaries and error/output snippets (default true)",
+                },
+                maxChars: {
+                  type: "integer",
+                  minimum: 500,
+                  maximum: 40000,
+                  description:
+                    "Max characters of assistant response text to return per call (default 16000)",
+                },
+                offset: {
+                  type: "integer",
+                  minimum: 0,
+                  description:
+                    "Character offset into assistant response text for pagination (default 0)",
+                },
+                toolOffset: {
+                  type: "integer",
+                  minimum: 0,
+                  description:
+                    "0-based offset into the turn's tool list for paginating large tool histories (default 0)",
+                },
+                toolLimit: {
+                  type: "integer",
+                  minimum: 1,
+                  maximum: 60,
+                  description: "Max tools to return per call (default 30, max 60)",
+                },
+                toolOutputMaxChars: {
+                  type: "integer",
+                  minimum: 200,
+                  maximum: 4000,
+                  description: "Max characters per tool output snippet (default 600)",
+                },
+              },
+              required: ["seq"],
+            },
+          },
+        ]
+      : [];
+
     if (permissionMode === "plan") {
-      return [manageTool];
+      return [manageTool, ...historyTools];
     }
 
     let runDescription =
@@ -294,7 +415,7 @@ export class TaskMcpServer {
       },
     };
 
-    return [runTool, manageTool, scheduleTool];
+    return [runTool, manageTool, scheduleTool, ...historyTools];
   }
 
   private async handleToolCall(
@@ -438,6 +559,174 @@ export class TaskMcpServer {
       } catch (err) {
         return mcpToolErr(err instanceof Error ? err.message : String(err));
       }
+    }
+
+    if (toolName === "conversation_search") {
+      if (!this.repo) {
+        return mcpToolErr("Conversation history retrieval is not enabled on this server.");
+      }
+      const parsed = ConversationSearchArgsSchema.safeParse(rawArgs ?? {});
+      if (!parsed.success) {
+        return mcpToolErr(`Invalid arguments: ${parsed.error.issues.map((i) => i.message).join("; ")}`);
+      }
+      const needle = parsed.data.query.toLowerCase();
+      const limit = parsed.data.limit ?? 8;
+      const totalPriorTurns = this.repo.countSessionTurns(ctx.sessionId, ctx.turnId);
+      const matches: Array<{
+        seq: number;
+        adapterId: string;
+        model: string;
+        status: string;
+        startedAt: number;
+        matchedIn: string[];
+        snippet: string;
+      }> = [];
+      for (let offset = 0; matches.length < limit; offset += SEARCH_BATCH_SIZE) {
+        const batch = this.repo.listTurnSearchBatch(ctx.sessionId, {
+          excludeTurnId: ctx.turnId,
+          limit: SEARCH_BATCH_SIZE,
+          offset,
+        });
+        if (batch.length === 0) break;
+        for (const t of batch) {
+          if (matches.length >= limit) break;
+          const matchedIn: string[] = [];
+          let snippet = "";
+          const redactedPrompt = redactString(t.prompt);
+          const redactedText = redactString(t.text);
+          const redactedError = t.error ? redactString(t.error) : "";
+          if (redactedPrompt.toLowerCase().includes(needle)) {
+            matchedIn.push("prompt");
+            snippet = extractMatchSnippet(redactedPrompt, needle);
+          }
+          if (redactedText.toLowerCase().includes(needle)) {
+            matchedIn.push("response");
+            if (!snippet) snippet = extractMatchSnippet(redactedText, needle);
+          }
+          if (redactedError && redactedError.toLowerCase().includes(needle)) {
+            matchedIn.push("error");
+            if (!snippet) snippet = extractMatchSnippet(redactedError, needle);
+          }
+          const attNames = (t.attachedContext ?? [])
+            .map((a) => a.name || a.path)
+            .join(", ");
+          if (attNames && attNames.toLowerCase().includes(needle)) {
+            matchedIn.push("attachments");
+            if (!snippet) snippet = extractMatchSnippet(attNames, needle);
+          }
+          for (const tl of t.tools) {
+            // Skip self-referential history lookups so repeated searches don't echo old matches.
+            if (HISTORY_MCP_TOOL_RE.test(tl.name)) continue;
+            const inputText = redactString(
+              typeof tl.input === "string" ? tl.input : JSON.stringify(tl.input ?? {}),
+            );
+            const outputText = tl.output ? redactString(tl.output) : "";
+            const hay = `${tl.name} ${inputText} ${outputText}`;
+            if (hay.toLowerCase().includes(needle)) {
+              matchedIn.push("tools");
+              if (!snippet) snippet = extractMatchSnippet(hay, needle);
+              break;
+            }
+          }
+          if (matchedIn.length > 0) {
+            matches.push({
+              seq: t.seq,
+              adapterId: t.adapterId,
+              model: t.model,
+              status: t.status,
+              startedAt: t.startedAt,
+              matchedIn,
+              snippet,
+            });
+          }
+        }
+        if (batch.length < SEARCH_BATCH_SIZE) break;
+      }
+      return mcpToolOk({
+        query: parsed.data.query,
+        totalPriorTurns,
+        matchCount: matches.length,
+        matches,
+      });
+    }
+
+    if (toolName === "conversation_read_turn") {
+      if (!this.repo) {
+        return mcpToolErr("Conversation history retrieval is not enabled on this server.");
+      }
+      const parsed = ConversationReadTurnArgsSchema.safeParse(rawArgs ?? {});
+      if (!parsed.success) {
+        return mcpToolErr(`Invalid arguments: ${parsed.error.issues.map((i) => i.message).join("; ")}`);
+      }
+      const turn = this.repo.getTurnBySeq(ctx.sessionId, parsed.data.seq);
+      const totalPriorTurns = this.repo.countSessionTurns(ctx.sessionId, ctx.turnId);
+      if (!turn || turn.id === ctx.turnId) {
+        return mcpToolErr(
+          `Turn #${parsed.data.seq} not found among prior turns in this conversation (totalPriorTurns: ${totalPriorTurns}).`,
+        );
+      }
+      const maxChars = parsed.data.maxChars ?? 16_000;
+      const offset = parsed.data.offset ?? 0;
+      const redactedText = redactString(turn.text);
+      const slice = redactedText.slice(offset, offset + maxChars);
+      const truncated = offset + slice.length < redactedText.length;
+      const includeTools = parsed.data.includeTools ?? true;
+      const toolOffset = parsed.data.toolOffset ?? 0;
+      const toolLimit = parsed.data.toolLimit ?? 30;
+      const toolOutputMaxChars = parsed.data.toolOutputMaxChars ?? 600;
+      const toolSlice = includeTools ? turn.tools.slice(toolOffset, toolOffset + toolLimit) : [];
+      const nextToolOffset =
+        includeTools && toolOffset + toolSlice.length < turn.tools.length
+          ? toolOffset + toolSlice.length
+          : null;
+      return mcpToolOk({
+        seq: turn.seq,
+        totalPriorTurns,
+        adapterId: turn.adapterId,
+        model: turn.model,
+        thinkingLevel: turn.thinkingLevel ?? null,
+        status: turn.status,
+        startedAt: turn.startedAt,
+        durationMs: turn.durationMs ?? null,
+        prompt: redactString(turn.prompt),
+        attachments: (turn.attachedContext ?? []).map((a) => ({
+          name: a.name ?? path.basename(a.path),
+          mimeType: a.mimeType ?? null,
+          size: a.size ?? null,
+        })),
+        text: slice,
+        textTotalChars: redactedText.length,
+        truncated,
+        nextOffset: truncated ? offset + slice.length : null,
+        error: turn.error ? redactString(turn.error) : null,
+        ...(includeTools
+          ? {
+              toolCount: turn.tools.length,
+              toolOffset,
+              nextToolOffset,
+              tools: toolSlice.map((tl, idx) => {
+                const rawIn = redactString(
+                  typeof tl.input === "string" ? tl.input : JSON.stringify(tl.input ?? {}),
+                );
+                const rawOut = tl.output ? redactString(tl.output) : "";
+                return {
+                  index: toolOffset + idx,
+                  name: tl.name,
+                  isError: Boolean(tl.isError),
+                  input: rawIn.length > 350 ? `${rawIn.slice(0, 350)}…` : rawIn,
+                  ...(rawOut
+                    ? {
+                        output:
+                          rawOut.length > toolOutputMaxChars
+                            ? `${rawOut.slice(0, toolOutputMaxChars)}…`
+                            : rawOut,
+                      }
+                    : {}),
+                };
+              }),
+            }
+          : {}),
+      });
     }
 
     return mcpToolErr(`Unknown tool: ${toolName}`);

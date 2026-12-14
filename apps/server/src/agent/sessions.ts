@@ -5,6 +5,7 @@ import type { AdapterRegistry } from "@studio/adapters";
 import {
   appendTurnBlockDelta,
   appendTurnToolBlock,
+  getModelContextWindow,
   isNightDiscountActive,
   mergeUsageMetrics,
   TOKEN_PLAN_ENDPOINTS,
@@ -37,6 +38,7 @@ import type { StudioRepository } from "../db/repository.js";
 import { resolveTurnExtensions, type SkillProjectTarget } from "../extensions/manager.js";
 import type { LoggerBus } from "../logging/bus.js";
 import type { LlmProxyLiveEvent, LlmProxyManager } from "../logging/llm-proxy.js";
+import { redactString } from "../logging/redact.js";
 import type { LogStore } from "../logging/store.js";
 import { resolveNodeScopedPath } from "../nodes/paths.js";
 import {
@@ -219,12 +221,92 @@ function formatArchiveMarkdown(session: SessionDetail): string {
   return lines.join("\n");
 }
 
-function buildCompactInputTranscript(session: SessionDetail): string {
-  const MAX_CHARS = 100_000;
+const IMPORTANT_TOOL_RE =
+  /(?:edit|write|delete|exec|bash|command|run_background|schedule|mkdir|apply_patch|patch)/i;
+const HISTORY_MCP_TOOL_RE = /(?:^|:)conversation_(?:search|read_turn)$/i;
+
+function truncateHeadTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const headChars = Math.max(200, Math.floor(maxChars * 0.4));
+  const tailChars = Math.max(200, maxChars - headChars);
+  const omitted = text.length - headChars - tailChars;
+  if (omitted <= 64) return text;
+  return `${text.slice(0, headChars)}\n...[middle ${omitted} chars omitted — use conversation_read_turn(seq) for full text]...\n${text.slice(-tailChars)}`;
+}
+
+function compactSingleLine(raw: string, maxLen: number): string {
+  const flat = raw.replace(/\s+/g, " ").trim();
+  return flat.length > maxLen ? `${flat.slice(0, maxLen)}…` : flat;
+}
+
+function summarizeTurnTools(tools: StoredToolTrace[], isRecent: boolean): string {
+  // Exclude self-referential history retrieval tool calls so repeated switches don't echo old lookups.
+  const filteredTools = tools.filter((tl) => !HISTORY_MCP_TOOL_RE.test(tl.name));
+  if (filteredTools.length === 0) return "";
+  const cap = isRecent ? 24 : 14;
+  const selectedIndices = new Set<number>();
+  if (filteredTools.length <= cap) {
+    for (let i = 0; i < filteredTools.length; i += 1) selectedIndices.add(i);
+  } else {
+    // Always prioritize errors and mutating/shell tools (preferring recent ones),
+    // then fill remaining slots with head + tail coverage so late verification steps are never lost.
+    const important: number[] = [];
+    for (let i = 0; i < filteredTools.length; i += 1) {
+      const tl = filteredTools[i]!;
+      if (tl.isError || IMPORTANT_TOOL_RE.test(tl.name)) {
+        important.push(i);
+      }
+    }
+    const maxImportant = Math.max(4, Math.floor(cap * 0.65));
+    const importantSlice =
+      important.length > maxImportant ? important.slice(-maxImportant) : important;
+    for (const idx of importantSlice) selectedIndices.add(idx);
+
+    const headTarget = Math.min(4, Math.floor((cap - selectedIndices.size) / 2));
+    for (let i = 0; i < filteredTools.length && selectedIndices.size < cap && i < headTarget; i += 1) {
+      selectedIndices.add(i);
+    }
+    for (let i = filteredTools.length - 1; i >= 0 && selectedIndices.size < cap; i -= 1) {
+      selectedIndices.add(i);
+    }
+  }
+
+  const ordered = [...selectedIndices].sort((a, b) => a - b);
+  const rendered = ordered.map((idx) => {
+    const tl = filteredTools[idx]!;
+    const rawIn = redactString(
+      typeof tl.input === "string" ? tl.input : JSON.stringify(tl.input ?? {}),
+    );
+    const inSnippet = compactSingleLine(rawIn, 120);
+    const includeOutput =
+      Boolean(tl.output?.trim()) &&
+      (tl.isError || (isRecent && IMPORTANT_TOOL_RE.test(tl.name)));
+    const outSnippet = includeOutput
+      ? ` -> ${compactSingleLine(redactString(tl.output!), tl.isError ? 160 : 90)}`
+      : "";
+    return `${tl.name}${tl.isError ? "(err)" : ""}(${inSnippet})${outSnippet}`;
+  });
+  const omittedCount = filteredTools.length - ordered.length;
+  const suffix = omittedCount > 0 ? ` [...+${omittedCount} more tool calls]` : "";
+  return `Tools (${filteredTools.length}): ${rendered.join("; ")}${suffix}`;
+}
+
+function handoverBudgetForModel(model: string): number {
+  const ctxWindow = getModelContextWindow(model);
+  if (!ctxWindow || ctxWindow <= 0) return 100_000;
+  // ~0.25 chars per context token (~6-7% of model window) clamped to [48k, 140k] chars.
+  return Math.min(140_000, Math.max(48_000, Math.round(ctxWindow * 0.25)));
+}
+
+function buildCompactInputTranscript(
+  session: SessionDetail,
+  opts?: { maxChars?: number },
+): string {
+  const MAX_CHARS = opts?.maxChars ?? 100_000;
   const parts: string[] = [];
 
   if (session.compactedSummary?.trim()) {
-    parts.push(`[PREVIOUS COMPACTED SUMMARY]\n${session.compactedSummary.trim()}`);
+    parts.push(`[PREVIOUS COMPACTED SUMMARY]\n${redactString(session.compactedSummary.trim())}`);
   }
 
   const turns = session.turns;
@@ -233,29 +315,28 @@ function buildCompactInputTranscript(session: SessionDetail): string {
     const t = turns[i]!;
     const isRecent = i >= recentStart;
     const promptCap = isRecent ? 6000 : 1800;
-    const textCap = isRecent ? 10_000 : 2500;
-    const promptPart =
-      t.prompt.length > promptCap ? `${t.prompt.slice(0, promptCap)}\n...[truncated]` : t.prompt;
-    const textPart =
-      t.text.length > textCap ? `${t.text.slice(0, textCap)}\n...[truncated]` : t.text;
-    const toolSummary =
-      t.tools.length > 0
-        ? `Tools (${t.tools.length}): ${t.tools
-            .slice(0, 20)
-            .map((tl) => {
-              const rawIn = typeof tl.input === "string" ? tl.input : JSON.stringify(tl.input ?? {});
-              const snippet = rawIn.length > 140 ? `${rawIn.slice(0, 140)}…` : rawIn;
-              return `${tl.name}${tl.isError ? "(err)" : ""}(${snippet})`;
+    const textCap = isRecent ? 10_000 : 2800;
+    // Redact secrets BEFORE truncating so partial tokens are never leaked across providers.
+    const promptPart = truncateHeadTail(redactString(t.prompt), promptCap);
+    const textPart = truncateHeadTail(redactString(t.text), textCap);
+    const attachmentsLine =
+      t.attachedContext && t.attachedContext.length > 0
+        ? `ATTACHMENTS: ${t.attachedContext
+            .map((a) => {
+              const label = a.name || a.path;
+              return a.mimeType ? `${label} (${a.mimeType})` : label;
             })
-            .join("; ")}`
+            .join(", ")}`
         : "";
+    const toolSummary = summarizeTurnTools(t.tools, isRecent);
 
     const block = [
-      `=== Turn #${t.seq} [${t.status}] ===`,
+      `=== Turn #${t.seq} [${t.adapterId} / ${t.model} | ${t.status}] ===`,
       `USER: ${promptPart}`,
+      attachmentsLine,
       toolSummary,
       textPart ? `ASSISTANT: ${textPart}` : "",
-      t.error ? `ERROR: ${t.error}` : "",
+      t.error ? `ERROR: ${redactString(t.error)}` : "",
     ]
       .filter(Boolean)
       .join("\n");
@@ -264,7 +345,18 @@ function buildCompactInputTranscript(session: SessionDetail): string {
 
   const joined = parts.join("\n\n");
   if (joined.length <= MAX_CHARS) return joined;
-  return `${joined.slice(0, 20_000)}\n\n...[middle turns truncated due to length]...\n\n${joined.slice(-(MAX_CHARS - 20_100))}`;
+  const headBudget = Math.floor(MAX_CHARS * 0.25);
+  const tailBudget = Math.max(10_000, MAX_CHARS - headBudget - 120);
+  return `${joined.slice(0, headBudget)}\n\n...[middle turns truncated due to length — use conversation_search / conversation_read_turn(seq) for exact earlier details]...\n\n${joined.slice(-tailBudget)}`;
+}
+
+function canAutoUpdateSessionTitle(session: SessionSummary): boolean {
+  if (session.archived || session.titleLocked) return false;
+  const trimmed = session.title.trim();
+  if (!trimmed || DEFAULT_UNTITLED.has(trimmed) || trimmed.startsWith("Session ")) {
+    return true;
+  }
+  return session.turnCount <= 1;
 }
 
 function pickCompactModel(
@@ -381,7 +473,7 @@ export class AgentSessionManager {
       onSessionTitleUpdated: (sessionId, title) => {
         if (this.deletingSessions.has(sessionId)) return;
         const session = this.repo.getSession(sessionId);
-        if (!session || session.titleLocked || session.title === title) return;
+        if (!session || !canAutoUpdateSessionTitle(session) || session.title === title) return;
         const now = Date.now();
         this.repo.updateSession(sessionId, { title });
         this.broadcast({
@@ -1404,11 +1496,14 @@ export class AgentSessionManager {
               externalSessionAccountId: null,
             });
           } else {
-            const transcript = buildCompactInputTranscript({
-              ...detail,
-              turns: meaningfulTurns,
-              compactedSummary: undefined,
-            });
+            const transcript = buildCompactInputTranscript(
+              {
+                ...detail,
+                turns: meaningfulTurns,
+                compactedSummary: undefined,
+              },
+              { maxChars: handoverBudgetForModel(params.model) },
+            );
             this.repo.setSessionCompaction(session.id, {
               summary: transcript,
               archivePath: existingCompaction?.archivePath ?? null,
@@ -1423,11 +1518,14 @@ export class AgentSessionManager {
             ? meaningfulTurns.filter((t) => t.seq > (existingCompaction!.compactedUpToSeq ?? 0))
             : meaningfulTurns;
           if (!hasPendingSummary || transcriptTurns.length > 0) {
-            const transcript = buildCompactInputTranscript({
-              ...detail,
-              turns: transcriptTurns,
-              compactedSummary: hasPendingSummary ? (existingCompaction!.summary ?? undefined) : undefined,
-            });
+            const transcript = buildCompactInputTranscript(
+              {
+                ...detail,
+                turns: transcriptTurns,
+                compactedSummary: hasPendingSummary ? (existingCompaction!.summary ?? undefined) : undefined,
+              },
+              { maxChars: handoverBudgetForModel(params.model) },
+            );
             this.repo.setSessionCompaction(session.id, {
               summary: transcript,
               archivePath: existingCompaction?.archivePath ?? null,
@@ -1949,6 +2047,7 @@ export class AgentSessionManager {
 
     let release: (() => void) | undefined;
     let aborted = false;
+    let createdFreshThread = !externalSessionId;
     let nextExternalSessionId = externalSessionId;
     let adapterDiagnostics: AdapterTurnDiagnostics | undefined;
     let usedPendingCompaction = false;
@@ -2263,15 +2362,19 @@ export class AgentSessionManager {
           compaction.archivePath && !isRevertHandover && !isSwitchHandover
             ? `\n(Bản archive đầy đủ các turn cũ được lưu tại: ${compaction.archivePath})`
             : "";
+        const historyToolHint = taskMcp
+          ? "\n(Need full untruncated text or tool details from an earlier turn? Use `studio_tasks:conversation_search` or `studio_tasks:conversation_read_turn`.)"
+          : "";
         adapterPrompt = [
           header,
           compaction.summary.trim(),
           archiveHint,
+          historyToolHint,
           "",
           "[NEW USER MESSAGE]",
           adapterPrompt,
         ]
-          .filter((part) => part !== undefined)
+          .filter((part) => part !== undefined && part !== "")
           .join("\n");
       }
 
@@ -2377,7 +2480,9 @@ export class AgentSessionManager {
             : null;
           let handoverPrompt = adapterPrompt;
           if (priorTurns && priorTurns.turns.length > 0) {
-            const summary = buildCompactInputTranscript(priorTurns);
+            const summary = buildCompactInputTranscript(priorTurns, {
+              maxChars: handoverBudgetForModel(params.model),
+            });
             const lastPriorSeq = priorTurns.turns[priorTurns.turns.length - 1]!.seq;
             this.repo.setSessionCompaction(session.id, {
               summary,
@@ -2397,6 +2502,7 @@ export class AgentSessionManager {
             });
           }
           nextExternalSessionId = undefined;
+          createdFreshThread = true;
           result = await runHubAgy(undefined, handoverPrompt);
         }
         aborted = Boolean(result.aborted) || abortController.signal.aborted;
@@ -2443,7 +2549,7 @@ export class AgentSessionManager {
             if (!title || this.deletingSessions.has(session.id)) return;
             try {
               const current = this.repo.getSession(session.id);
-              if (!current || current.archived || current.titleLocked || current.title === title) return;
+              if (!current || !canAutoUpdateSessionTitle(current) || current.title === title) return;
               const now = Date.now();
               this.repo.updateSession(session.id, { title });
               this.broadcast({
@@ -2520,6 +2626,19 @@ export class AgentSessionManager {
         : rt.error
           ? "error"
           : "completed";
+      const madeProgress =
+        rt.text.trim().length > 0 || rt.thinking.trim().length > 0 || rt.tools.length > 0;
+      if (
+        usedPendingCompaction &&
+        createdFreshThread &&
+        finalStatus !== "completed" &&
+        !madeProgress
+      ) {
+        // Provider emitted an externalSessionId at thread init, then failed/aborted
+        // before producing any progress. Drop the unconfirmed thread ID so the retry
+        // re-injects the pending handover context cleanly.
+        nextExternalSessionId = undefined;
+      }
 
       if (!this.deletingSessions.has(session.id)) {
         try {

@@ -548,7 +548,9 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
     if (!session) {
       return c.json({ error: "Session not found" }, 404);
     }
-    return c.json({ stats: logStore.getSessionContextStats(sessionId) });
+    return c.json({
+      stats: logStore.getSessionContextStats(sessionId, session.adapterId, session.compactedAt),
+    });
   });
 
   app.post("/api/sessions/:id/compact", async (c) => {

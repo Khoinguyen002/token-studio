@@ -305,6 +305,7 @@ const taskMcpServer = new TaskMcpServer({
   portProvider: getListeningPort,
   taskManager,
   scheduleManager,
+  repo,
 });
 taskMcpRef = taskMcpServer;
 

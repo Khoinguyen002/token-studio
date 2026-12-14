@@ -682,6 +682,76 @@ export class StudioRepository {
     };
   }
 
+  getTurnBySeq(sessionId: string, seq: number): StoredTurn | null {
+    const row = this.db
+      .prepare(`SELECT * FROM turns WHERE session_id = ? AND seq = ? LIMIT 1`)
+      .get(sessionId, seq) as unknown as RawTurnRow | undefined;
+    return row ? mapTurnRow(row) : null;
+  }
+
+  countSessionTurns(sessionId: string, excludeTurnId?: string): number {
+    const row = excludeTurnId
+      ? (this.db
+          .prepare(`SELECT COUNT(*) AS c FROM turns WHERE session_id = ? AND id != ?`)
+          .get(sessionId, excludeTurnId) as { c?: number } | undefined)
+      : (this.db
+          .prepare(`SELECT COUNT(*) AS c FROM turns WHERE session_id = ?`)
+          .get(sessionId) as { c?: number } | undefined);
+    return Number(row?.c ?? 0);
+  }
+
+  listTurnSearchBatch(
+    sessionId: string,
+    opts: { excludeTurnId?: string; limit: number; offset: number },
+  ): Array<{
+    id: string;
+    seq: number;
+    adapterId: AdapterId;
+    model: string;
+    status: TurnStatus;
+    startedAt: number;
+    prompt: string;
+    text: string;
+    error?: string;
+    attachedContext?: AttachedContext[];
+    tools: StoredToolTrace[];
+  }> {
+    const rows = opts.excludeTurnId
+      ? (this.db
+          .prepare(
+            `SELECT id, seq, adapter_id, model, status, started_at,
+                    prompt, text, error, attached_context_json, tools_json
+             FROM turns
+             WHERE session_id = ? AND id != ?
+             ORDER BY seq DESC
+             LIMIT ? OFFSET ?`,
+          )
+          .all(sessionId, opts.excludeTurnId, opts.limit, opts.offset) as unknown as RawTurnRow[])
+      : (this.db
+          .prepare(
+            `SELECT id, seq, adapter_id, model, status, started_at,
+                    prompt, text, error, attached_context_json, tools_json
+             FROM turns
+             WHERE session_id = ?
+             ORDER BY seq DESC
+             LIMIT ? OFFSET ?`,
+          )
+          .all(sessionId, opts.limit, opts.offset) as unknown as RawTurnRow[]);
+    return rows.map((r) => ({
+      id: String(r.id),
+      seq: Number(r.seq),
+      adapterId: r.adapter_id as AdapterId,
+      model: String(r.model),
+      status: r.status as TurnStatus,
+      startedAt: Number(r.started_at),
+      prompt: String(r.prompt ?? ""),
+      text: String(r.text ?? ""),
+      error: r.error ? String(r.error) : undefined,
+      attachedContext: safeJsonParse<AttachedContext[] | undefined>(r.attached_context_json, undefined),
+      tools: safeJsonParse<StoredToolTrace[]>(r.tools_json, []),
+    }));
+  }
+
   listTurnsBefore(
     sessionId: string,
     beforeSeq: number,
