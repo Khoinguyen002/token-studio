@@ -11,6 +11,7 @@ const PDF_EXT_RE = /\.pdf$/i;
 const SPREADSHEET_EXT_RE = /\.(xlsx|csv|tsv)$/i;
 const WORKSPACE_SPREADSHEET_EXT_RE = /\.xlsx$/i;
 const DOCX_EXT_RE = /\.docx$/i;
+const MARKDOWN_EXT_RE = /\.(md|markdown|mdx)$/i;
 const TEXT_EXT_RE =
   /\.(txt|md|markdown|mdx|json|jsonl|log|yaml|yml|toml|ini|xml|sql|sh|zsh|bash|py|ts|tsx|mts|cts|js|jsx|mjs|cjs|go|rs|java|kt|swift|c|cpp|h|hpp|cs|rb|php|css|scss|graphql|env|html|htm)$/i;
 const BINARY_EXT_RE =
@@ -38,6 +39,13 @@ export function mediaKindFromMime(mime: string | undefined): MediaKind | null {
   if (m.startsWith("video/")) return "video";
   if (m.startsWith("audio/")) return "audio";
   return null;
+}
+
+export function isMarkdownFile(nameOrPath: string, mimeType?: string): boolean {
+  const base = mediaBaseName(nameOrPath);
+  if (base && MARKDOWN_EXT_RE.test(base)) return true;
+  const m = mimeType?.split(";")[0]?.trim().toLowerCase();
+  return m === "text/markdown" || m === "text/x-markdown";
 }
 
 export function previewKindFromName(nameOrPath: string): PreviewFileKind | null {

@@ -1,5 +1,8 @@
-import { Check, Copy, FileWarning, Loader2 } from "lucide-react";
+import { Check, Code2, Copy, Eye, FileWarning, Loader2 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { cn } from "../../../lib/cn";
+import { isMarkdownFile } from "../../../lib/media";
+import { MarkdownView } from "../../MarkdownView";
 import { Button } from "../../ui/Button";
 
 const MAX_DISPLAY_CHARS = 512 * 1024;
@@ -7,15 +10,19 @@ const MAX_DISPLAY_CHARS = 512 * 1024;
 export default function TextFilePreview({
   src,
   name,
+  mimeType,
 }: {
   src: string;
   name: string;
+  mimeType?: string;
 }) {
+  const isMarkdown = isMarkdownFile(name, mimeType);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [content, setContent] = useState("");
   const [truncated, setTruncated] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [viewMode, setViewMode] = useState<"preview" | "raw">(isMarkdown ? "preview" : "raw");
 
   useEffect(() => {
     const controller = new AbortController();
@@ -24,6 +31,7 @@ export default function TextFilePreview({
     setContent("");
     setTruncated(false);
     setCopied(false);
+    setViewMode(isMarkdown ? "preview" : "raw");
 
     void (async () => {
       try {
@@ -52,7 +60,7 @@ export default function TextFilePreview({
     })();
 
     return () => controller.abort();
-  }, [src]);
+  }, [src, isMarkdown]);
 
   const handleCopy = () => {
     if (!content) return;
@@ -63,6 +71,7 @@ export default function TextFilePreview({
   };
 
   const lineCount = content ? content.split("\n").length : 0;
+  const showRenderedMarkdown = isMarkdown && viewMode === "preview" && !loading && !error;
 
   return (
     <div className="flex flex-col w-full h-full min-h-0 bg-agy-canvas text-zinc-200">
@@ -70,25 +79,69 @@ export default function TextFilePreview({
         <span className="text-[11px] font-mono text-zinc-400 truncate">
           {name} {content ? `· ${lineCount} dòng` : ""}
         </span>
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={loading || !content}
-          onClick={handleCopy}
-          className="h-6 px-2 text-[11px]"
-        >
-          {copied ? (
-            <>
-              <Check className="w-3 h-3 text-emerald-400" />
-              <span>Đã chép</span>
-            </>
-          ) : (
-            <>
-              <Copy className="w-3 h-3" />
-              <span>Sao chép</span>
-            </>
+        <div className="flex items-center gap-2 shrink-0">
+          {isMarkdown && (
+            <div
+              role="tablist"
+              aria-label="Chế độ xem Markdown"
+              className="inline-flex items-center gap-0.5 p-0.5 rounded-full bg-black/25 border border-white/[0.06]"
+            >
+              <Button
+                variant="bare"
+                size="auto"
+                role="tab"
+                aria-selected={viewMode === "preview"}
+                disabled={loading}
+                onClick={() => setViewMode("preview")}
+                className={cn(
+                  "h-6 px-2.5 text-[11px] gap-1",
+                  viewMode === "preview"
+                    ? "bg-agy-elevated text-zinc-100 shadow-xs"
+                    : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]",
+                )}
+              >
+                <Eye className="w-3 h-3" />
+                <span>Preview</span>
+              </Button>
+              <Button
+                variant="bare"
+                size="auto"
+                role="tab"
+                aria-selected={viewMode === "raw"}
+                disabled={loading}
+                onClick={() => setViewMode("raw")}
+                className={cn(
+                  "h-6 px-2.5 text-[11px] gap-1",
+                  viewMode === "raw"
+                    ? "bg-agy-elevated text-zinc-100 shadow-xs"
+                    : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]",
+                )}
+              >
+                <Code2 className="w-3 h-3" />
+                <span>Raw</span>
+              </Button>
+            </div>
           )}
-        </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={loading || !content}
+            onClick={handleCopy}
+            className="h-6 px-2 text-[11px]"
+          >
+            {copied ? (
+              <>
+                <Check className="w-3 h-3 text-emerald-400" />
+                <span>Đã chép</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3 h-3" />
+                <span>Sao chép</span>
+              </>
+            )}
+          </Button>
+        </div>
       </div>
 
       {truncated && (
@@ -97,7 +150,12 @@ export default function TextFilePreview({
         </div>
       )}
 
-      <div className="flex-1 min-h-0 overflow-auto bg-agy-code p-3 sm:p-4">
+      <div
+        className={cn(
+          "flex-1 min-h-0 overflow-auto",
+          showRenderedMarkdown ? "bg-agy-canvas" : "bg-agy-code p-3 sm:p-4",
+        )}
+      >
         {loading ? (
           <div className="h-full flex flex-col items-center justify-center gap-2 text-xs text-zinc-400">
             <Loader2 className="w-5 h-5 animate-spin text-agy-accent" />
@@ -109,6 +167,10 @@ export default function TextFilePreview({
               <FileWarning className="w-6 h-6 text-rose-300 mx-auto" />
               <p className="text-rose-200">{error}</p>
             </div>
+          </div>
+        ) : showRenderedMarkdown ? (
+          <div className="max-w-3xl mx-auto px-4 py-4 sm:px-7 sm:py-6">
+            <MarkdownView content={content} />
           </div>
         ) : (
           <pre className="text-xs font-mono leading-relaxed text-zinc-200 whitespace-pre-wrap break-words">

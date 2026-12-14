@@ -97,7 +97,7 @@ function MediaViewer({ item }: { item: PreviewImageItem }) {
           ) : kind === "docx" ? (
             <DocxPreview src={item.src} downloadSrc={downloadHref} name={item.name} />
           ) : (
-            <TextFilePreview src={item.src} name={item.name} />
+            <TextFilePreview src={item.src} name={item.name} mimeType={item.mimeType} />
           )}
         </Suspense>
       </div>

@@ -2,13 +2,17 @@ import Editor, { DiffEditor, type BeforeMount, type OnMount } from "@monaco-edit
 import type { AttachedContext } from "@studio/protocol";
 import {
   AlertTriangle,
+  Code2,
   Columns2,
+  Eye,
   RefreshCw,
   Save,
   X,
 } from "lucide-react";
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { cn } from "../lib/cn";
+import { isMarkdownFile } from "../lib/media";
+import { MarkdownView } from "./MarkdownView";
 import { TabRail } from "./ui/TabRail";
 import { Button } from "./ui/Button";
 
@@ -104,6 +108,13 @@ export function CodeWorkspace({
   const diffOrigPath = `diff-orig://${instanceId}`;
   const diffModPath = `diff-mod://${instanceId}`;
   const isMountedRef = useRef(true);
+  const [previewPaths, setPreviewPaths] = useState<Record<string, boolean>>({});
+  const isMarkdownTab = activeTab
+    ? activeTab.language === "markdown" || isMarkdownFile(activeTab.path)
+    : false;
+  const showPreview = Boolean(
+    activeTab && isMarkdownTab && !activeTab.showDiff && previewPaths[activeTab.path],
+  );
 
   const applyRevealToEditor = (
     editor: MonacoEditorInstance,
@@ -170,10 +181,16 @@ export function CodeWorkspace({
     }
   }, [activeTab?.showDiff]);
 
+  useEffect(() => {
+    if (showPreview) {
+      editorRef.current = null;
+    }
+  }, [showPreview]);
+
   // Sync clean reloads via executeEdits so Monaco preserves Cmd+Z Undo stack
   useEffect(() => {
     const editor = editorRef.current;
-    if (!editor || !activeTab || activeTab.showDiff) return;
+    if (!editor || !activeTab || activeTab.showDiff || showPreview) return;
     const model = editor.getModel();
     if (!model) return;
     if (
@@ -190,22 +207,26 @@ export function CodeWorkspace({
       editor.pushUndoStop();
     }
     lastExternalHashRef.current = activeTab.hash;
-  }, [activeTab?.path, activeTab?.hash, activeTab?.content, activeTab?.showDiff]);
+  }, [activeTab?.path, activeTab?.hash, activeTab?.content, activeTab?.showDiff, showPreview]);
 
   useEffect(() => {
     const target = activeTab?.revealTarget;
     if (!target || target.nonce === lastRevealedNonceRef.current) return;
+    if (showPreview && activeTab) {
+      setPreviewPaths((prev) => ({ ...prev, [activeTab.path]: false }));
+      return;
+    }
     const editor = activeTab.showDiff
       ? diffEditorRef.current?.getModifiedEditor()
       : editorRef.current;
     if (!editor) return;
     applyRevealToEditor(editor, target);
-  }, [activeTab?.path, activeTab?.showDiff, activeTab?.revealTarget?.nonce]);
+  }, [activeTab?.path, activeTab?.showDiff, activeTab?.revealTarget?.nonce, showPreview]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
-        if (!activeTab) return;
+        if (!activeTab || showPreview) return;
         // Multiple CodeWorkspace instances can be mounted (local drawer + remote
         // nodes modal); only the focused editor should capture the save hotkey.
         if (!editorRef.current?.hasTextFocus()) return;
@@ -215,7 +236,7 @@ export function CodeWorkspace({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeTab, onSaveTab]);
+  }, [activeTab, showPreview, onSaveTab]);
 
   if (tabs.length === 0) {
     return (
@@ -278,11 +299,43 @@ export function CodeWorkspace({
 
         {activeTab && (
           <div className="flex items-center gap-1 px-2 shrink-0">
+            {isMarkdownTab && (
+              <Button
+                variant="bare"
+                size="sm"
+                onClick={() => {
+                  const next = !showPreview;
+                  setPreviewPaths((prev) => ({ ...prev, [activeTab.path]: next }));
+                  if (next && activeTab.showDiff && onToggleDiff) {
+                    void onToggleDiff(activeTab.path);
+                  }
+                }}
+                title={showPreview ? "Quay lại Editor" : "Xem trước Markdown"}
+                className={cn(
+                  "gap-1 border transition-colors",
+                  showPreview
+                    ? "border-amber-400/35 bg-amber-500/15 text-amber-200"
+                    : "border-white/[0.08] bg-agy-surface text-zinc-300 hover:bg-agy-elevated",
+                )}
+              >
+                {showPreview ? (
+                  <Code2 className="w-4 h-4 sm:w-3 sm:h-3" />
+                ) : (
+                  <Eye className="w-4 h-4 sm:w-3 sm:h-3" />
+                )}
+                <span className="hidden sm:inline">{showPreview ? "Editor" : "Preview"}</span>
+              </Button>
+            )}
             {onToggleDiff && (
             <Button
               variant="bare"
               size="sm"
-              onClick={() => void onToggleDiff(activeTab.path)}
+              onClick={() => {
+                if (showPreview) {
+                  setPreviewPaths((prev) => ({ ...prev, [activeTab.path]: false }));
+                }
+                void onToggleDiff(activeTab.path);
+              }}
               title="Toggle Git HEAD Diff"
               className={cn(
                 "gap-1 border transition-colors",
@@ -345,10 +398,16 @@ export function CodeWorkspace({
         </div>
       )}
 
-      {/* Monaco Editor / DiffEditor */}
+      {/* Monaco Editor / DiffEditor / Markdown Preview */}
       <div className="flex-1 min-h-0">
         {activeTab &&
-          (activeTab.showDiff ? (
+          (showPreview ? (
+            <div className="h-full overflow-auto bg-agy-canvas">
+              <div className="max-w-3xl mx-auto px-4 py-4 sm:px-8 sm:py-6">
+                <MarkdownView content={activeTab.content} />
+              </div>
+            </div>
+          ) : activeTab.showDiff ? (
             <DiffEditor
               beforeMount={(monaco) => {
                 monacoRef.current = monaco;
