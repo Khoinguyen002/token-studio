@@ -25,6 +25,7 @@ import {
 } from "@studio/protocol";
 import {
   Activity,
+  ArrowLeftRight,
   Check,
   ChevronDown,
   Clock,
@@ -73,6 +74,7 @@ import {
 } from "../lib/media";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 import { cn } from "../lib/cn";
+import { normalizeDefaultAdapter, providerDisplayName } from "../lib/defaultModel";
 import {
   AgyArtifactModal,
   AgyElicitationStrip,
@@ -148,7 +150,7 @@ interface ChatCanvasProps {
     thinkingLevel?: string | null;
     permissionMode?: PermissionMode;
     projectId?: string | null;
-  }) => Promise<void>;
+  }) => Promise<boolean | void>;
   onSendPrompt: (
     prompt: string,
     opts: {
@@ -949,10 +951,24 @@ export function ChatCanvas({
     : undefined;
 
   const isAgySession = session.adapterId === "agy-acp";
+  const sessionFamily = normalizeDefaultAdapter(session.adapterId);
+  const externalOwnerAdapter = session.externalSessionAdapterId ?? lastTurn?.adapterId;
+  const externalOwnerAccount = session.externalSessionAccountId ?? lastTurn?.accountId;
+  const hasMatchingExternalSession = Boolean(
+    session.externalSessionId &&
+      (!externalOwnerAdapter || normalizeDefaultAdapter(externalOwnerAdapter) === sessionFamily) &&
+      (session.adapterId !== "codex-openai" ||
+        !externalOwnerAccount ||
+        !session.accountId ||
+        externalOwnerAccount === session.accountId),
+  );
 
   const latestTurnContextWindow = (() => {
     for (let i = session.turns.length - 1; i >= 0; i -= 1) {
-      const cw = session.turns[i]?.usage?.contextWindowTokens;
+      const t = session.turns[i];
+      if (!t) continue;
+      if (normalizeDefaultAdapter(t.adapterId) !== sessionFamily) break;
+      const cw = t.usage?.contextWindowTokens;
       if (cw && cw > 0) return cw;
     }
     return undefined;
@@ -960,7 +976,9 @@ export function ChatCanvas({
 
   const modelContextWindow =
     latestTurnContextWindow ??
-    (contextStats?.contextWindowTokens && contextStats.contextWindowTokens > 0
+    (hasMatchingExternalSession &&
+    contextStats?.contextWindowTokens &&
+    contextStats.contextWindowTokens > 0
       ? contextStats.contextWindowTokens
       : undefined) ??
     models.find((m) => m.id === session.model)?.contextWindow ??
@@ -1012,6 +1030,7 @@ export function ChatCanvas({
   const isColdResumeRisk =
     !isDraftSession &&
     session.adapterId === "codex" &&
+    hasMatchingExternalSession &&
     !isRunning &&
     session.turns.length > 0 &&
     !session.hasCompactedSummary &&
@@ -1361,12 +1380,20 @@ export function ChatCanvas({
                                 ? showSummaryPreview
                                   ? "Ẩn context sau revert"
                                   : "Xem context sau revert"
-                                : showSummaryPreview
-                                  ? "Ẩn tóm tắt đã nén"
-                                  : "Xem tóm tắt đã nén"}
+                                : session.handoverKind === "switch"
+                                  ? showSummaryPreview
+                                    ? "Ẩn ngữ cảnh chuyển provider"
+                                    : "Xem ngữ cảnh chuyển provider"
+                                  : showSummaryPreview
+                                    ? "Ẩn tóm tắt đã nén"
+                                    : "Xem tóm tắt đã nén"}
                             </div>
                             <div className="text-[10px] text-zinc-500 mt-0.5 leading-snug">
-                              {session.handoverKind === "revert" ? "Revert lúc" : "Bản nén lúc"}{" "}
+                              {session.handoverKind === "revert"
+                                ? "Revert lúc"
+                                : session.handoverKind === "switch"
+                                  ? "Chuyển provider lúc"
+                                  : "Bản nén lúc"}{" "}
                               {session.compactedAt
                                 ? new Date(session.compactedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
                                 : "—"}
@@ -1970,6 +1997,10 @@ export function ChatCanvas({
                 </div>
               )}
               {session.turns.map((turn, idx) => {
+                const prevTurn = idx > 0 ? session.turns[idx - 1] : null;
+                const prevFamily = prevTurn ? normalizeDefaultAdapter(prevTurn.adapterId) : null;
+                const turnFamily = normalizeDefaultAdapter(turn.adapterId);
+                const switchedProviderFromPrev = Boolean(prevFamily && prevFamily !== turnFamily);
                 const isLastTurn = idx === session.turns.length - 1;
                 const isHistorical =
                   !isLastTurn && turn.status !== "running" && turn.status !== "queued";
@@ -1983,39 +2014,54 @@ export function ChatCanvas({
                   (turn.status === "aborted" || turn.status === "error");
 
                 return (
-                  <TurnItem
-                    key={turn.id}
-                    turn={turn}
-                    workDir={session.workDir}
-                    llmCount={turnLlmCounts[turn.id]}
-                    canResume={canResume}
-                    hasExternalSession={Boolean(session.externalSessionId)}
-                    isHistorical={isHistorical}
-                    onOpenFile={onOpenFileInDrawer}
-                    onOpenFileRef={session ? handleOpenFileRef : undefined}
-                    onOpenMediaRef={handleOpenMediaRef}
-                    onInspectTurn={onInspectTurn}
-                    onResumeTurn={(stoppedTurn) => {
-                      const resumePrompt = session.externalSessionId
-                        ? "Continue from where you stopped and finish answering my previous request."
-                        : stoppedTurn.prompt;
-                      onSendPrompt(resumePrompt, {
-                        adapterId: session.adapterId,
-                        accountId: session.accountId,
-                        model: session.model || stoppedTurn.model,
-                        thinkingLevel: session.thinkingLevel,
-                        permissionMode: session.permissionMode ?? stoppedTurn.permissionMode,
-                      });
-                    }}
-                    onPreviewImages={openImagePreview}
-                    onStreamProgress={scrollToBottomIfNear}
-                    onNotify={onNotify}
-                    onRevertTurn={
-                      onRevertTurn && !isAgyTurnSession ? handleRevertTurn : undefined
-                    }
-                    onRespondPermission={onRespondPermission}
-                    revertDisabled={isRunning || isCompacting}
-                  />
+                  <div key={turn.id} className="space-y-3">
+                    {switchedProviderFromPrev && (
+                      <div
+                        role="separator"
+                        aria-label={`Chuyển sang ${providerDisplayName(turnFamily)}`}
+                        className="flex items-center gap-2.5 py-0.5 text-[11px] text-zinc-500 select-none"
+                      >
+                        <div className="h-px flex-1 bg-white/[0.07]" />
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-agy-surface border border-white/[0.08] text-zinc-300 font-medium">
+                          <ArrowLeftRight className="w-3 h-3 text-agy-accent" />
+                          <span>Chuyển sang {providerDisplayName(turnFamily)}</span>
+                        </span>
+                        <div className="h-px flex-1 bg-white/[0.07]" />
+                      </div>
+                    )}
+                    <TurnItem
+                      turn={turn}
+                      workDir={session.workDir}
+                      llmCount={turnLlmCounts[turn.id]}
+                      canResume={canResume}
+                      hasExternalSession={hasMatchingExternalSession}
+                      isHistorical={isHistorical}
+                      onOpenFile={onOpenFileInDrawer}
+                      onOpenFileRef={session ? handleOpenFileRef : undefined}
+                      onOpenMediaRef={handleOpenMediaRef}
+                      onInspectTurn={onInspectTurn}
+                      onResumeTurn={(stoppedTurn) => {
+                        const resumePrompt = hasMatchingExternalSession
+                          ? "Continue from where you stopped and finish answering my previous request."
+                          : stoppedTurn.prompt;
+                        onSendPrompt(resumePrompt, {
+                          adapterId: session.adapterId,
+                          accountId: session.accountId,
+                          model: session.model || stoppedTurn.model,
+                          thinkingLevel: session.thinkingLevel,
+                          permissionMode: session.permissionMode ?? stoppedTurn.permissionMode,
+                        });
+                      }}
+                      onPreviewImages={openImagePreview}
+                      onStreamProgress={scrollToBottomIfNear}
+                      onNotify={onNotify}
+                      onRevertTurn={
+                        onRevertTurn && !isAgyTurnSession ? handleRevertTurn : undefined
+                      }
+                      onRespondPermission={onRespondPermission}
+                      revertDisabled={isRunning || isCompacting}
+                    />
+                  </div>
                 );
               })}
             </>
@@ -2062,7 +2108,7 @@ export function ChatCanvas({
         onRemoveContext={onRemoveContext}
         onAddFiles={onAddFiles}
         onRemovePendingFile={onRemovePendingFile}
-        onUpdatePrefs={(p) => void onUpdateSessionPrefs(p)}
+        onUpdatePrefs={(p) => onUpdateSessionPrefs(p)}
         onSend={onSendPrompt}
         queue={queue}
         onSendQueuedNow={onSendQueuedNow}

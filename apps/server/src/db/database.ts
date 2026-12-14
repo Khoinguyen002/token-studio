@@ -3,7 +3,27 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 18;
+const CURRENT_SCHEMA_VERSION = 19;
+
+function ensureExternalSessionOwnerColumns(db: DatabaseSync): void {
+  const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
+  const colNames = new Set(sessionCols.map((c) => String(c.name ?? "")));
+  if (!colNames.has("external_session_adapter_id")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN external_session_adapter_id TEXT;");
+  }
+  if (!colNames.has("external_session_account_id")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN external_session_account_id TEXT;");
+  }
+  // Backfill pre-v19 sessions that already have a native external_session_id so
+  // lazy handover knows which provider/account owns that thread.
+  db.exec(`
+    UPDATE sessions
+    SET external_session_adapter_id = adapter_id,
+        external_session_account_id = account_id
+    WHERE external_session_id IS NOT NULL
+      AND external_session_adapter_id IS NULL;
+  `);
+}
 
 function ensureProjectDefaultModelColumns(db: DatabaseSync): void {
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;
@@ -563,6 +583,10 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         ensureProjectDefaultModelColumns(db);
       }
 
+      if (currentVersion < 19) {
+        ensureExternalSessionOwnerColumns(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -587,6 +611,7 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureTitleLockedColumn(db);
   ensureAccountIdColumns(db);
   ensureProjectDefaultModelColumns(db);
+  ensureExternalSessionOwnerColumns(db);
   repairLocalProjectScratchWorkDirs(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;

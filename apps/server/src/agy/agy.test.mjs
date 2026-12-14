@@ -894,7 +894,20 @@ test("AgentSessionManager + DB v16: agy-acp works without Alibaba API key, persi
     assert.equal(afterRenameTurn?.title, "My Custom Renamed Title");
     assert.equal(afterRenameTurn?.titleLocked, true);
 
-    // Guard 1: Cross-engine switch after Turn #1 emits error event and does NOT create a turn
+    // Guard 1: Hub compaction is blocked for agy-acp
+    await assert.rejects(
+      () => manager.compactSession({ sessionId: session.id, apiKey: "dummy" }),
+      (err) => err instanceof SessionCompactionError,
+    );
+
+    // Guard 2: Hub revert/replay is blocked for agy-acp
+    await assert.rejects(
+      () => manager.revertToTurn(session.id, completedTurn.id),
+      /Antigravity|agy-acp|revert/i,
+    );
+
+    // Cross-provider switch from agy-acp -> codex is allowed via transcript handover
+    // (must NOT emit ENGINE_SWITCH_BLOCKED and must create a new turn).
     const switchEvents = [];
     const unsubSwitch = manager.subscribe((ev) => switchEvents.push(ev));
     await manager.runTurn({
@@ -902,27 +915,16 @@ test("AgentSessionManager + DB v16: agy-acp works without Alibaba API key, persi
       prompt: "Switch to codex",
       adapterId: "codex",
       model: "glm-5.3",
-      permissionMode: "default",
+      permissionMode: "acceptEdits",
       apiKey: "dummy-key",
     });
     unsubSwitch();
     assert.equal(
-      switchEvents.some((e) => e.type === "error" && /engine|agy-acp/i.test(e.message)),
-      true,
+      switchEvents.some((e) => e.type === "error" && e.code === "ENGINE_SWITCH_BLOCKED"),
+      false,
     );
-    assert.equal(repo.getSessionWithTurns(session.id)?.turns.length, 2);
-
-    // Guard 2: Hub compaction is blocked for agy-acp
-    await assert.rejects(
-      () => manager.compactSession({ sessionId: session.id, apiKey: "dummy" }),
-      (err) => err instanceof SessionCompactionError,
-    );
-
-    // Guard 3: Hub revert/replay is blocked for agy-acp
-    await assert.rejects(
-      () => manager.revertToTurn(session.id, completedTurn.id),
-      /Antigravity|agy-acp|revert/i,
-    );
+    assert.equal(repo.getSessionWithTurns(session.id)?.turns.length, 3);
+    assert.equal(repo.getSession(session.id)?.adapterId, "codex");
 
     assert.equal(
       receivedEvents.some((e) => e.type === "turn_done" && e.status === "completed"),

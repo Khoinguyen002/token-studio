@@ -372,19 +372,42 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       }
       const familyOf = (id: string) =>
         id === "agy-acp" ? "agy-acp" : id === "codex-openai" ? "codex-openai" : "token-plan";
+      const nextAdapterId = d.adapterId ?? current.adapterId;
+      const switchingFamily =
+        d.adapterId !== undefined && familyOf(current.adapterId) !== familyOf(d.adapterId);
+      const switchingCodexAccount =
+        !switchingFamily &&
+        nextAdapterId === "codex-openai" &&
+        d.accountId !== undefined &&
+        (d.accountId ?? undefined) !== current.accountId;
       if (
-        d.adapterId !== undefined &&
-        current.turnCount > 0 &&
-        familyOf(current.adapterId) !== familyOf(d.adapterId)
+        (switchingFamily || switchingCodexAccount) &&
+        (sessionManager.isSessionActive(sessionId) ||
+          sessionManager.isSessionCompacting?.(sessionId))
       ) {
         return c.json(
           {
-            error:
-              "Cannot switch AI provider/engine in an existing conversation. Start a new session instead.",
+            error: switchingCodexAccount
+              ? "Cannot switch Codex account while a turn or compaction is running."
+              : "Cannot switch AI provider while a turn or compaction is running.",
           },
-          400,
+          409,
         );
       }
+
+      const effectivePerm = d.permissionMode ?? current.permissionMode;
+      const normalizedPermissionMode =
+        switchingFamily &&
+        nextAdapterId !== "agy-acp" &&
+        (effectivePerm === "default" || effectivePerm === "auto" || effectivePerm === "dontAsk")
+          ? "acceptEdits"
+          : d.permissionMode;
+      const normalizedThinkingLevel =
+        d.thinkingLevel !== undefined
+          ? d.thinkingLevel
+          : switchingFamily
+            ? null
+            : undefined;
 
       const nextWorkDir = ensureScratchDir(current.id);
       const nextIsScratch = true;
@@ -399,8 +422,8 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         adapterId: d.adapterId,
         accountId: d.accountId,
         model: d.model,
-        thinkingLevel: d.thinkingLevel,
-        permissionMode: d.permissionMode,
+        thinkingLevel: normalizedThinkingLevel,
+        permissionMode: normalizedPermissionMode,
         kind: nextKind,
         projectId: nextProjectId,
         workDir: nextWorkDir,

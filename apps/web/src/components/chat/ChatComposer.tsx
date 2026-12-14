@@ -110,7 +110,7 @@ export interface ChatComposerProps {
     thinkingLevel?: string | null;
     permissionMode?: PermissionMode;
     projectId?: string | null;
-  }) => void;
+  }) => void | Promise<boolean | void>;
   onSend: (
     prompt: string,
     opts: {
@@ -440,7 +440,30 @@ export const ChatComposer = memo(function ChatComposer({
   const isAgyAcp = adapterId === "agy-acp";
   const isCodexOpenAi = adapterId === "codex-openai";
   const isTokenPlan = !isAgyAcp && !isCodexOpenAi;
-  const engineLocked = session.turnCount > 0;
+  const engineSwitchBlocked = isRunning;
+  const lastTurn =
+    session.turns.length > 0 ? session.turns[session.turns.length - 1] : undefined;
+  const threadOwnerAdapter = normalizeComposerAdapter(
+    session.externalSessionAdapterId ?? lastTurn?.adapterId ?? session.adapterId,
+  );
+  const threadOwnerAccount = session.externalSessionAccountId ?? lastTurn?.accountId;
+  const viewingOtherProviderWithHistory =
+    session.turnCount > 0 && normalizeComposerAdapter(modelTab) !== threadOwnerAdapter;
+
+  const commitPrefsUpdate = (patch: Parameters<ChatComposerProps["onUpdatePrefs"]>[0]) => {
+    const res = onUpdatePrefs(patch);
+    if (res && typeof (res as Promise<boolean | void>).then === "function") {
+      void (res as Promise<boolean | void>).then((ok) => {
+        if (ok === false) {
+          setAdapterId(normalizeComposerAdapter(session.adapterId));
+          setAccountId(session.accountId);
+          setModel(session.model);
+          setThinkingLevel(session.thinkingLevel);
+          setPermissionMode(session.permissionMode);
+        }
+      });
+    }
+  };
 
   const codexAccounts: CodexOpenAiAccountSummary[] = codexOpenAiStatus?.accounts ?? [];
   const agyAccounts: AgyAccountSummary[] = agyNodeStatus?.accounts ?? [];
@@ -597,7 +620,7 @@ export const ChatComposer = memo(function ChatComposer({
     setAccountId(nextAccountId);
     setModel(targetModel.id);
     setThinkingLevel(nextThinking ?? undefined);
-    onUpdatePrefs({
+    commitPrefsUpdate({
       adapterId: "agy-acp",
       accountId: nextAccountId ?? null,
       model: targetModel.id,
@@ -627,7 +650,7 @@ export const ChatComposer = memo(function ChatComposer({
     setAccountId(acc.id);
     if (nextModelId) setModel(nextModelId);
     setThinkingLevel(nextThinking ?? undefined);
-    onUpdatePrefs({
+    commitPrefsUpdate({
       adapterId: "agy-acp",
       accountId: acc.id,
       ...(nextModelId ? { model: nextModelId } : {}),
@@ -666,7 +689,7 @@ export const ChatComposer = memo(function ChatComposer({
     setModel(targetModel.id);
     setThinkingLevel(nextThinking ?? undefined);
     if (nextPerm) setPermissionMode(nextPerm);
-    onUpdatePrefs({
+    commitPrefsUpdate({
       adapterId: "codex-openai",
       accountId: nextAccountId ?? null,
       model: targetModel.id,
@@ -705,7 +728,7 @@ export const ChatComposer = memo(function ChatComposer({
     if (nextModelId) setModel(nextModelId);
     setThinkingLevel(nextThinking ?? undefined);
     if (nextPerm) setPermissionMode(nextPerm);
-    onUpdatePrefs({
+    commitPrefsUpdate({
       adapterId: "codex-openai",
       accountId: acc.id,
       ...(nextModelId ? { model: nextModelId } : {}),
@@ -1767,6 +1790,24 @@ export const ChatComposer = memo(function ChatComposer({
                         <X className="size-4" />
                       </button>
                     </div>
+                    {viewingOtherProviderWithHistory ? (
+                      <div className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-agy-secondary-surface/55 border border-agy-secondary/25 text-[10.5px] text-coastal-200/95 leading-snug shrink-0">
+                        {engineSwitchBlocked
+                          ? "Đang chạy turn — chờ hoàn tất để đổi provider."
+                          : "Đổi provider sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."}
+                      </div>
+                    ) : (
+                      session.turnCount > 0 &&
+                      modelTab === "codex-openai" &&
+                      threadOwnerAdapter === "codex-openai" &&
+                      threadOwnerAccount &&
+                      activeCodexAccountId &&
+                      threadOwnerAccount !== activeCodexAccountId && (
+                        <div className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-agy-secondary-surface/55 border border-agy-secondary/25 text-[10.5px] text-coastal-200/95 leading-snug shrink-0">
+                          Đổi tài khoản Codex sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới.
+                        </div>
+                      )
+                    )}
                     <div key={modelTab} className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
                       {modelTab === "codex-openai" && (
                         <>
@@ -1824,7 +1865,7 @@ export const ChatComposer = memo(function ChatComposer({
                               )}
                             {codexOpenAiModels.map((m) => {
                               const selected = isCodexOpenAi && m.id === model;
-                              const disabled = engineLocked && !isCodexOpenAi;
+                              const disabled = engineSwitchBlocked && !isCodexOpenAi;
                               const levels = m.thinkingLevels ?? [];
                               const rowEffortValue =
                                 levels.length > 0
@@ -1861,7 +1902,7 @@ export const ChatComposer = memo(function ChatComposer({
                                     disabled={disabled}
                                     title={
                                       disabled
-                                        ? "Tạo phiên mới để chuyển sang Codex"
+                                        ? "Đang chạy turn — chờ hoàn tất để chuyển sang Codex"
                                         : m.description
                                     }
                                     onClick={() => selectCodexOpenAiModel(m)}
@@ -1966,7 +2007,7 @@ export const ChatComposer = memo(function ChatComposer({
                             )}
                             {agyModels.map((m) => {
                               const selected = isAgyAcp && m.id === model;
-                              const disabled = engineLocked && !isAgyAcp;
+                              const disabled = engineSwitchBlocked && !isAgyAcp;
                               const levels = getModelThinkingLevels(m);
                               const rowEffortValue =
                                 levels.length > 0
@@ -2003,7 +2044,7 @@ export const ChatComposer = memo(function ChatComposer({
                                     disabled={disabled}
                                     title={
                                       disabled
-                                        ? "Tạo phiên mới để chuyển sang Antigravity"
+                                        ? "Đang chạy turn — chờ hoàn tất để chuyển sang Antigravity"
                                         : m.description
                                     }
                                     onClick={() => selectAgyModel(m)}
@@ -2072,7 +2113,7 @@ export const ChatComposer = memo(function ChatComposer({
                         )}
                         {models.map((m) => {
                           const selected = isTokenPlan && m.id === model;
-                          const disabled = engineLocked && !isTokenPlan;
+                          const disabled = engineSwitchBlocked && !isTokenPlan;
                           return (
                             <Button
                               align="between"
@@ -2083,7 +2124,7 @@ export const ChatComposer = memo(function ChatComposer({
                               disabled={disabled}
                               title={
                                 disabled
-                                  ? "Tạo phiên mới để chuyển sang Token Plan (Codex)"
+                                  ? "Đang chạy turn — chờ hoàn tất để chuyển sang Token Plan (Codex)"
                                   : undefined
                               }
                               onClick={() => {
@@ -2098,7 +2139,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 setModel(m.id);
                                 setThinkingLevel(undefined);
                                 if (nextPerm) setPermissionMode(nextPerm);
-                                onUpdatePrefs({
+                                commitPrefsUpdate({
                                   adapterId: "codex",
                                   accountId: null,
                                   model: m.id,
@@ -2154,7 +2195,7 @@ export const ChatComposer = memo(function ChatComposer({
                             <div className="max-h-24 overflow-y-auto space-y-0.5">
                               {codexAccounts.map((acc) => {
                                 const isSel = acc.id === activeCodexAccountId;
-                                const disabled = engineLocked && !isCodexOpenAi;
+                                const disabled = engineSwitchBlocked && (!isCodexOpenAi || !isSel);
                                 return (
                                   <button
                                     key={acc.id}
@@ -2345,7 +2386,7 @@ export const ChatComposer = memo(function ChatComposer({
                             <div className="max-h-24 overflow-y-auto space-y-0.5">
                               {agyAccounts.map((acc) => {
                                 const isSel = acc.id === activeAgyAccountId;
-                                const disabled = engineLocked && !isAgyAcp;
+                                const disabled = engineSwitchBlocked && !isAgyAcp;
                                 return (
                                   <button
                                     key={acc.id}

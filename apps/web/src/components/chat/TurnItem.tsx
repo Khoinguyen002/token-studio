@@ -20,6 +20,7 @@ import {
 import { memo, useState } from "react";
 import { useMinuteNow } from "../../hooks/useMinuteNow";
 import { buildApiAssetUrl } from "../../lib/api";
+import { normalizeDefaultAdapter, providerDisplayName } from "../../lib/defaultModel";
 import {
   appendDownloadParam,
   mediaKindFromMime,
@@ -482,9 +483,15 @@ export const TurnItem = memo(function TurnItem({
             </Button>
           )}
 
-          <span className="font-mono text-zinc-500">
-            {turn.model}
-            {turn.thinkingLevel ? ` · ${turn.thinkingLevel}` : ""}
+          <span className="inline-flex flex-wrap items-center gap-x-1 gap-y-0.5 min-w-0 max-w-full font-mono text-zinc-500">
+            <span className="text-zinc-400">
+              {providerDisplayName(normalizeDefaultAdapter(turn.adapterId))}
+            </span>
+            <span className="text-zinc-700">·</span>
+            <span className="break-all sm:break-normal">
+              {turn.model}
+              {turn.thinkingLevel ? ` · ${turn.thinkingLevel}` : ""}
+            </span>
           </span>
           {segments.length > 0 && turn.status === "queued" && (
             <span className="agy-shimmer-text font-medium">Queued</span>

@@ -1490,11 +1490,13 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           }
         }}
         onUpdateSessionPrefs={async (patch) => {
-          if (!activeSession) return;
+          if (!activeSession) return false;
           try {
             await studio.updateSession(activeSession.id, patch);
+            return true;
           } catch (err) {
             showToast(err instanceof Error ? err.message : "Failed to update session", "error");
+            return false;
           }
         }}
         onSendPrompt={(prompt, opts) => {

@@ -716,6 +716,10 @@ export class AgentSessionManager {
     return this.activeTurns.has(sessionId);
   }
 
+  isSessionCompacting(sessionId: string): boolean {
+    return this.compactingSessions.has(sessionId);
+  }
+
   listActiveSummaries(): ActiveSessionRuntimeSummary[] {
     const out: ActiveSessionRuntimeSummary[] = [];
     for (const rt of this.activeTurns.values()) {
@@ -847,7 +851,10 @@ export class AgentSessionManager {
         prompt: next.prompt,
         adapterId: next.adapterId,
         model: next.model,
-        thinkingLevel: session.thinkingLevel,
+        thinkingLevel:
+          engineFamily(next.adapterId) === engineFamily(session.adapterId)
+            ? session.thinkingLevel
+            : undefined,
         permissionMode: next.permissionMode,
         trigger: next.trigger ?? "user",
         apiKey: defaults?.apiKey ?? "",
@@ -944,7 +951,10 @@ export class AgentSessionManager {
       prompt: taken.prompt,
       adapterId: taken.adapterId,
       model: taken.model,
-      thinkingLevel: session.thinkingLevel,
+      thinkingLevel:
+        engineFamily(taken.adapterId) === engineFamily(session.adapterId)
+          ? session.thinkingLevel
+          : undefined,
       permissionMode: taken.permissionMode,
       apiKey: defaults?.apiKey ?? "",
       globalSystemPrompt: defaults?.globalSystemPrompt,
@@ -982,6 +992,20 @@ export class AgentSessionManager {
     }
     const target = detail.turns.find((t) => t.id === turnId);
     if (!target) throw new SessionRevertError("Turn not found in this session.", 404);
+
+    if (
+      this.autonomousTurns.has(sessionId) ||
+      detail.externalSessionAdapterId === "agy-acp" ||
+      this.taskServices?.agyManager?.getRuntimeState?.(sessionId)
+    ) {
+      this.settleAgyAutonomousTurn(sessionId);
+      try {
+        await this.taskServices?.agyManager?.closeSession(sessionId);
+      } catch {
+        // ignore close failure on stale AGY slot
+      }
+      this.taskServices?.agyManager?.forgetSession(sessionId);
+    }
 
     const removed = detail.turns.filter((t) => t.seq >= target.seq);
     const remaining = detail.turns.filter((t) => t.seq < target.seq);
@@ -1246,22 +1270,6 @@ export class AgentSessionManager {
       return;
     }
 
-    // Strict engine boundary: never mix or replay cross-provider thread history between Token Plan, Codex Official, and Antigravity ACP.
-    if (
-      session.turnCount > 0 &&
-      engineFamily(session.adapterId) !== engineFamily(params.adapterId)
-    ) {
-      this.broadcast({
-        type: "error",
-        sessionId: params.sessionId,
-        turnId: "engine-locked",
-        code: "ENGINE_SWITCH_BLOCKED",
-        message:
-          "Cannot switch AI provider/engine in an existing conversation. Start a new session to switch engine.",
-      });
-      return;
-    }
-
     if (isNodeThinClientAgy && trigger !== "user") {
       this.broadcast({
         type: "error",
@@ -1274,8 +1282,9 @@ export class AgentSessionManager {
       return;
     }
 
-    // Settle any autonomous native wakeup turn before starting the new user turn
-    if (isAgyAcp && this.autonomousTurns.has(params.sessionId)) {
+    // Settle any autonomous native wakeup turn synchronously before building handover
+    // or switching away from agy-acp so its content is flushed and no running row leaks.
+    if (this.autonomousTurns.has(params.sessionId)) {
       this.settleAgyAutonomousTurn(params.sessionId);
     }
 
@@ -1299,13 +1308,194 @@ export class AgentSessionManager {
       return;
     }
 
-    // Reset externalSessionId if adapter changed (only reachable when turnCount === 0)
+    const supportsThinking = params.adapterId === "agy-acp" || params.adapterId === "codex-openai";
+    const sameSessionFamily = engineFamily(session.adapterId) === engineFamily(params.adapterId);
+    const resolvedThinkingLevel = !supportsThinking
+      ? undefined
+      : params.thinkingLevel === "" || params.thinkingLevel === null
+        ? undefined
+        : params.thinkingLevel !== undefined
+          ? params.thinkingLevel
+          : sameSessionFamily
+            ? session.thinkingLevel
+            : undefined;
+
+    const requestedAccountId =
+      params.accountId === null || params.accountId === ""
+        ? undefined
+        : params.accountId !== undefined
+          ? params.accountId
+          : sameSessionFamily
+            ? session.accountId
+            : undefined;
+    const resolvedAccountId = isHubAgyAcp
+      ? this.taskServices?.agyManager?.resolveHubAccountId(requestedAccountId)
+      : params.adapterId === "codex-openai"
+        ? this.taskServices?.codexOpenAiService?.resolveAccountId(requestedAccountId)
+        : undefined;
+
+    // Lazy cross-provider / cross-account handover: only reset native thread
+    // when a turn actually starts on a different engine family (or different
+    // Codex Official account, whose CODEX_HOME is isolated on disk).
     let externalSessionId = session.externalSessionId;
-    if (session.adapterId !== params.adapterId) {
+    let priorDetail: SessionDetail | null = null;
+    const getPriorDetail = (): SessionDetail | null => {
+      if (!priorDetail) priorDetail = this.repo.getSessionWithTurns(session.id);
+      return priorDetail;
+    };
+    const lastPriorTurn =
+      session.turnCount > 0
+        ? (() => {
+            const turns = getPriorDetail()?.turns;
+            return turns && turns.length > 0 ? turns[turns.length - 1] : undefined;
+          })()
+        : undefined;
+
+    const ownerAdapterId: AdapterId =
+      session.externalSessionAdapterId ?? lastPriorTurn?.adapterId ?? session.adapterId;
+    const ownerAccountId: string | undefined =
+      session.externalSessionAccountId ??
+      (lastPriorTurn && engineFamily(ownerAdapterId) === engineFamily(lastPriorTurn.adapterId)
+        ? lastPriorTurn.accountId
+        : undefined) ??
+      (engineFamily(ownerAdapterId) === engineFamily(session.adapterId)
+        ? session.accountId
+        : undefined);
+
+    const isCrossProviderSwitch =
+      session.turnCount > 0 && engineFamily(ownerAdapterId) !== engineFamily(params.adapterId);
+    const isCrossAccountSwitch = Boolean(
+      externalSessionId &&
+        !isCrossProviderSwitch &&
+        ownerAccountId &&
+        resolvedAccountId &&
+        ownerAccountId !== resolvedAccountId,
+    );
+    const shouldProactiveHandover =
+      isCrossProviderSwitch ||
+      (isCrossAccountSwitch && params.adapterId === "codex-openai");
+
+    const shouldClosePreviousAgy =
+      shouldProactiveHandover &&
+      (ownerAdapterId === "agy-acp" ||
+        Boolean(this.taskServices?.agyManager?.getRuntimeState?.(session.id))) &&
+      params.adapterId !== "agy-acp";
+
+    if (shouldProactiveHandover) {
+      const detail = getPriorDetail();
+      if (detail && detail.turns.length > 0) {
+        const existingCompaction = this.repo.getSessionCompactionState(session.id);
+        const meaningfulTurns = detail.turns.filter(
+          (t) => !(t.status === "error" && !t.text.trim() && t.tools.length === 0),
+        );
+        const hasPendingSummary = Boolean(
+          existingCompaction?.summary?.trim() && existingCompaction.compactedUpToSeq !== null,
+        );
+        const lastSeq = detail.turns[detail.turns.length - 1]!.seq;
+        if (hasPendingSummary && existingCompaction!.handoverKind === "switch") {
+          const newMeaningful = meaningfulTurns.filter(
+            (t) => t.seq > (existingCompaction!.compactedUpToSeq ?? 0),
+          );
+          if (newMeaningful.length === 0) {
+            // Prior switch handover already captures all meaningful history; avoid nesting wrappers.
+            this.repo.updateSession(session.id, {
+              externalSessionId: null,
+              externalSessionAdapterId: null,
+              externalSessionAccountId: null,
+            });
+          } else {
+            const transcript = buildCompactInputTranscript({
+              ...detail,
+              turns: meaningfulTurns,
+              compactedSummary: undefined,
+            });
+            this.repo.setSessionCompaction(session.id, {
+              summary: transcript,
+              archivePath: existingCompaction?.archivePath ?? null,
+              compactedAt: Date.now(),
+              compactedUpToSeq: lastSeq,
+              resetExternalSessionId: true,
+              handoverKind: "switch",
+            });
+          }
+        } else {
+          const transcriptTurns = hasPendingSummary
+            ? meaningfulTurns.filter((t) => t.seq > (existingCompaction!.compactedUpToSeq ?? 0))
+            : meaningfulTurns;
+          if (!hasPendingSummary || transcriptTurns.length > 0) {
+            const transcript = buildCompactInputTranscript({
+              ...detail,
+              turns: transcriptTurns,
+              compactedSummary: hasPendingSummary ? (existingCompaction!.summary ?? undefined) : undefined,
+            });
+            this.repo.setSessionCompaction(session.id, {
+              summary: transcript,
+              archivePath: existingCompaction?.archivePath ?? null,
+              compactedAt: Date.now(),
+              compactedUpToSeq: lastSeq,
+              resetExternalSessionId: true,
+              handoverKind: "switch",
+            });
+          } else {
+            this.repo.updateSession(session.id, {
+              externalSessionId: null,
+              externalSessionAdapterId: null,
+              externalSessionAccountId: null,
+            });
+          }
+        }
+      } else {
+        this.repo.updateSession(session.id, {
+          externalSessionId: null,
+          externalSessionAdapterId: null,
+          externalSessionAccountId: null,
+        });
+      }
+      externalSessionId = undefined;
+      this.obs?.bus.info(
+        "agent",
+        "session.provider_switched",
+        `Handing over session ${session.id} from ${ownerAdapterId}${ownerAccountId ? `(${ownerAccountId})` : ""} to ${params.adapterId}${resolvedAccountId ? `(${resolvedAccountId})` : ""}`,
+        {
+          sessionId: session.id,
+          adapterId: params.adapterId,
+          data: {
+            fromAdapterId: ownerAdapterId,
+            toAdapterId: params.adapterId,
+            fromAccountId: ownerAccountId ?? null,
+            toAccountId: resolvedAccountId ?? null,
+            reason: isCrossProviderSwitch ? "provider_switch" : "account_switch",
+          },
+        },
+      );
+    } else if (
+      externalSessionId &&
+      engineFamily(ownerAdapterId) !== engineFamily(params.adapterId)
+    ) {
+      // Fresh session (turnCount === 0) with an adopted externalSessionId from another provider
       externalSessionId = undefined;
       this.repo.updateSession(session.id, {
-        adapterId: params.adapterId,
         externalSessionId: null,
+        externalSessionAdapterId: null,
+        externalSessionAccountId: null,
+      });
+    }
+
+    // Keep session preference columns in sync with the turn actually being run
+    // (covers direct WS sends and queued messages).
+    if (
+      session.adapterId !== params.adapterId ||
+      session.accountId !== resolvedAccountId ||
+      session.model !== params.model ||
+      session.thinkingLevel !== resolvedThinkingLevel ||
+      session.permissionMode !== params.permissionMode
+    ) {
+      this.repo.updateSession(session.id, {
+        adapterId: params.adapterId,
+        accountId: resolvedAccountId ?? null,
+        model: params.model,
+        thinkingLevel: resolvedThinkingLevel ?? null,
+        permissionMode: params.permissionMode,
       });
     }
 
@@ -1316,33 +1506,7 @@ export class AgentSessionManager {
       : this.registry.semaphore.stats();
     const initialStatus: "queued" | "running" =
       !isNodeThinClientAgy && statsBefore.active >= statsBefore.max ? "queued" : "running";
-
-    const resolvedThinkingLevel =
-      params.thinkingLevel === "" || params.thinkingLevel === null
-        ? undefined
-        : (params.thinkingLevel ?? session.thinkingLevel);
-    if (
-      (params.thinkingLevel === "" || params.thinkingLevel === null) &&
-      session.thinkingLevel !== undefined
-    ) {
-      this.repo.updateSession(session.id, { thinkingLevel: null });
-    }
-
-    const requestedAccountId =
-      params.accountId === null || params.accountId === ""
-        ? undefined
-        : (params.accountId ?? session.accountId);
-    const resolvedAccountId = isHubAgyAcp
-      ? this.taskServices?.agyManager?.resolveHubAccountId(requestedAccountId)
-      : params.adapterId === "codex-openai"
-        ? this.taskServices?.codexOpenAiService?.resolveAccountId(requestedAccountId)
-        : undefined;
-    const switchedAccount = Boolean(
-      externalSessionId &&
-        session.accountId &&
-        resolvedAccountId &&
-        session.accountId !== resolvedAccountId,
-    );
+    const switchedAccount = isCrossAccountSwitch;
 
     const storedTurn = this.repo.createTurn({
       id: turnId,
@@ -1391,7 +1555,7 @@ export class AgentSessionManager {
           prompt: params.prompt,
           attachedContext: params.attachedContext,
           apiKey: params.apiKey,
-          sessionModel: session.model,
+          sessionModel: params.model,
         });
       } else if (params.adapterId === "codex-openai" && this.taskServices?.codexOpenAiService) {
         codexTitlePlaceholder = autoTitle;
@@ -1622,6 +1786,7 @@ export class AgentSessionManager {
       prompt: params.prompt,
       attachedContext: params.attachedContext,
       adapterId: params.adapterId,
+      accountId: resolvedAccountId,
       model: params.model,
       permissionMode: params.permissionMode,
       status: initialStatus,
@@ -1804,6 +1969,15 @@ export class AgentSessionManager {
         : undefined;
 
     try {
+      if (shouldClosePreviousAgy) {
+        try {
+          await this.taskServices?.agyManager?.closeSession(session.id);
+        } catch {
+          // Closing a stale AGY runtime should never block switching to the new provider
+        }
+        this.taskServices?.agyManager?.forgetSession(session.id);
+      }
+
       if (isNodeThinClientAgy) {
         const agyManager = this.taskServices?.agyManager;
         if (!agyManager) {
@@ -1812,12 +1986,27 @@ export class AgentSessionManager {
         const project = session.projectId ? this.repo.getProject(session.projectId) : null;
         const nodeProjectPath =
           session.nodeId && project && project.nodeId === session.nodeId ? project.path : "";
+        const thinCompaction = this.repo.getSessionCompactionState(session.id);
+        let thinPrompt = params.prompt;
+        if (!externalSessionId && thinCompaction?.summary) {
+          usedPendingCompaction = true;
+          const isSwitchHandover = thinCompaction.handoverKind === "switch";
+          const isRevertHandover = thinCompaction.handoverKind === "revert";
+          const header = isSwitchHandover
+            ? "[CONVERSATION CONTEXT HANDOVER AFTER PROVIDER SWITCH]"
+            : isRevertHandover
+              ? "[CONVERSATION CONTEXT HANDOVER AFTER REVERT]"
+              : "[COMPACTED CONTEXT HANDOVER FROM PREVIOUS TURNS]";
+          thinPrompt = [header, thinCompaction.summary.trim(), "", "[NEW USER MESSAGE]", params.prompt].join(
+            "\n",
+          );
+        }
         const result = await agyManager.runTurn({
           sessionId: session.id,
           turnId,
           nodeId: session.nodeId!,
           projectPath: nodeProjectPath,
-          prompt: params.prompt,
+          prompt: thinPrompt,
           model: params.model,
           thinkingLevel: resolvedThinkingLevel,
           permissionMode: params.permissionMode,
@@ -1828,7 +2017,11 @@ export class AgentSessionManager {
             nextExternalSessionId = extId;
             if (!this.deletingSessions.has(session.id)) {
               try {
-                this.repo.updateSession(session.id, { externalSessionId: extId });
+                this.repo.updateSession(session.id, {
+                  externalSessionId: extId,
+                  externalSessionAdapterId: params.adapterId,
+                  externalSessionAccountId: resolvedAccountId ?? null,
+                });
               } catch {
                 // ignore if session removed concurrently
               }
@@ -2058,13 +2251,20 @@ export class AgentSessionManager {
       let adapterPrompt = absorbedWakeup ? `${absorbedWakeup}\n\n${userTurnPrompt}` : userTurnPrompt;
       if (!externalSessionId && compaction?.summary) {
         usedPendingCompaction = true;
-        // Revert handovers must not point the agent at the archive of deleted turns.
+        const isSwitchHandover = compaction.handoverKind === "switch";
+        const isRevertHandover = compaction.handoverKind === "revert";
+        const header = isSwitchHandover
+          ? "[CONVERSATION CONTEXT HANDOVER AFTER PROVIDER SWITCH]"
+          : isRevertHandover
+            ? "[CONVERSATION CONTEXT HANDOVER AFTER REVERT]"
+            : "[COMPACTED CONTEXT HANDOVER FROM PREVIOUS TURNS]";
+        // Revert/switch handovers must not point the agent at an old compact archive.
         const archiveHint =
-          compaction.archivePath && compaction.handoverKind !== "revert"
+          compaction.archivePath && !isRevertHandover && !isSwitchHandover
             ? `\n(Bản archive đầy đủ các turn cũ được lưu tại: ${compaction.archivePath})`
             : "";
         adapterPrompt = [
-          "[COMPACTED CONTEXT HANDOVER FROM PREVIOUS TURNS]",
+          header,
           compaction.summary.trim(),
           archiveHint,
           "",
@@ -2138,7 +2338,11 @@ export class AgentSessionManager {
               nextExternalSessionId = extId;
               if (!this.deletingSessions.has(session.id)) {
                 try {
-                  this.repo.updateSession(session.id, { externalSessionId: extId });
+                  this.repo.updateSession(session.id, {
+                    externalSessionId: extId,
+                    externalSessionAdapterId: params.adapterId,
+                    externalSessionAccountId: resolvedAccountId ?? null,
+                  });
                 } catch {
                   // ignore if session removed concurrently
                 }
@@ -2158,21 +2362,41 @@ export class AgentSessionManager {
             !abortController.signal.aborted &&
             /Could not resume native Antigravity session/i.test(msg);
           if (!canHandoverFallback) throw err;
-          // Fallback: if switching accounts prevented native resume, start a fresh native
-          // thread with prior conversation transcript context so the chat never deadlocks.
+          // Fallback: if switching accounts prevented native resume, persist a switch
+          // handover transcript so retries never lose history, then start a fresh thread.
           const detailForHandover = this.repo.getSessionWithTurns(session.id);
           const priorTurns = detailForHandover
             ? {
                 ...detailForHandover,
-                turns: detailForHandover.turns.filter((t) => t.id !== turnId),
+                turns: detailForHandover.turns.filter(
+                  (t) =>
+                    t.id !== turnId &&
+                    !(t.status === "error" && !t.text.trim() && t.tools.length === 0),
+                ),
               }
             : null;
-          const handoverPrompt =
-            priorTurns && priorTurns.turns.length > 0
-              ? `[CONVERSATION CONTEXT HANDOVER AFTER ACCOUNT SWITCH]\n${buildCompactInputTranscript(priorTurns)}\n\n[NEW USER MESSAGE]\n${adapterPrompt}`
-              : adapterPrompt;
+          let handoverPrompt = adapterPrompt;
+          if (priorTurns && priorTurns.turns.length > 0) {
+            const summary = buildCompactInputTranscript(priorTurns);
+            const lastPriorSeq = priorTurns.turns[priorTurns.turns.length - 1]!.seq;
+            this.repo.setSessionCompaction(session.id, {
+              summary,
+              archivePath: null,
+              compactedAt: Date.now(),
+              compactedUpToSeq: lastPriorSeq,
+              resetExternalSessionId: true,
+              handoverKind: "switch",
+            });
+            usedPendingCompaction = true;
+            handoverPrompt = `[CONVERSATION CONTEXT HANDOVER AFTER ACCOUNT SWITCH]\n${summary}\n\n[NEW USER MESSAGE]\n${adapterPrompt}`;
+          } else {
+            this.repo.updateSession(session.id, {
+              externalSessionId: null,
+              externalSessionAdapterId: null,
+              externalSessionAccountId: null,
+            });
+          }
           nextExternalSessionId = undefined;
-          this.repo.updateSession(session.id, { externalSessionId: null });
           result = await runHubAgy(undefined, handoverPrompt);
         }
         aborted = Boolean(result.aborted) || abortController.signal.aborted;
@@ -2204,7 +2428,11 @@ export class AgentSessionManager {
             nextExternalSessionId = extId;
             if (!this.deletingSessions.has(session.id)) {
               try {
-                this.repo.updateSession(session.id, { externalSessionId: extId });
+                this.repo.updateSession(session.id, {
+                  externalSessionId: extId,
+                  externalSessionAdapterId: params.adapterId,
+                  externalSessionAccountId: resolvedAccountId ?? null,
+                });
               } catch {
                 // ignore if session removed concurrently
               }
@@ -2309,9 +2537,11 @@ export class AgentSessionManager {
           });
           this.repo.updateSession(session.id, {
             externalSessionId: nextExternalSessionId ?? null,
+            externalSessionAdapterId: nextExternalSessionId ? params.adapterId : null,
+            externalSessionAccountId: nextExternalSessionId ? (resolvedAccountId ?? null) : null,
             lastMessageAt: finishedAt,
           });
-          if (usedPendingCompaction && finalStatus === "completed") {
+          if (finalStatus === "completed" && (usedPendingCompaction || Boolean(externalSessionId))) {
             this.repo.clearPendingCompactedSummary(session.id);
           }
 
@@ -2692,6 +2922,20 @@ export class AgentSessionManager {
     this.compactingSessions.add(params.sessionId);
     const startedAt = Date.now();
     try {
+      if (
+        this.autonomousTurns.has(params.sessionId) ||
+        session.externalSessionAdapterId === "agy-acp" ||
+        this.taskServices?.agyManager?.getRuntimeState?.(params.sessionId)
+      ) {
+        this.settleAgyAutonomousTurn(params.sessionId);
+        try {
+          await this.taskServices?.agyManager?.closeSession(params.sessionId);
+        } catch {
+          // ignore close failure on stale AGY slot
+        }
+        this.taskServices?.agyManager?.forgetSession(params.sessionId);
+      }
+
       const compactModel = pickCompactModel(
         params.preferredModel,
         params.availableModels,

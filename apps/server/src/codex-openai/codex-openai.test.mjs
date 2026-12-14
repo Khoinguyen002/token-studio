@@ -855,7 +855,14 @@ test("AgentSessionManager: codex-openai works without Alibaba API key, persists 
     assert.equal(quota.available, true);
     assert.equal(quota.buckets[0]?.windows[0]?.remainingPercent, 70);
 
-    // Engine lock: cannot switch codex-openai -> codex or agy-acp after Turn #1
+    // Compaction guard: blocked with 400 SessionCompactionError on codex-openai
+    await assert.rejects(
+      () => manager.compactSession({ sessionId: session.id, apiKey: "" }),
+      (err) => err instanceof SessionCompactionError && err.status === 400,
+    );
+
+    // Cross-provider switch is now allowed and stages a lazy transcript handover
+    // (without attempting to resume codex-openai's native thread on codex).
     const switchEvents = [];
     const unsubSwitch = manager.subscribe((ev) => switchEvents.push(ev));
     await manager.runTurn({
@@ -866,28 +873,14 @@ test("AgentSessionManager: codex-openai works without Alibaba API key, persists 
       permissionMode: "acceptEdits",
       apiKey: "dummy-key",
     });
-    await manager.runTurn({
-      sessionId: session.id,
-      prompt: "Switch to Agy",
-      adapterId: "agy-acp",
-      model: "gemini-3.1-pro",
-      permissionMode: "default",
-      apiKey: "",
-    });
     unsubSwitch();
 
     assert.equal(
-      switchEvents.filter((e) => e.type === "error" && /engine|codex-openai/i.test(e.message))
-        .length,
-      2,
+      switchEvents.some((e) => e.type === "error" && e.code === "ENGINE_SWITCH_BLOCKED"),
+      false,
     );
-    assert.equal(repo.getSessionWithTurns(session.id)?.turns.length, 1);
-
-    // Compaction guard: blocked with 400 SessionCompactionError even without Alibaba API key
-    await assert.rejects(
-      () => manager.compactSession({ sessionId: session.id, apiKey: "" }),
-      (err) => err instanceof SessionCompactionError && err.status === 400,
-    );
+    assert.equal(repo.getSessionWithTurns(session.id)?.turns.length, 2);
+    assert.equal(repo.getSession(session.id)?.adapterId, "codex");
   } finally {
     service.disposeAll();
     await manager.abortAllAndShutdown();

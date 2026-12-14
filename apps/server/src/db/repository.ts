@@ -61,6 +61,8 @@ interface RawSessionRow {
   thinking_level?: string | null;
   permission_mode: PermissionMode;
   external_session_id: string | null;
+  external_session_adapter_id?: AdapterId | null;
+  external_session_account_id?: string | null;
   compacted_summary?: string | null;
   compacted_archive_path?: string | null;
   compacted_at?: number | null;
@@ -161,11 +163,23 @@ function mapSessionRow(row: RawSessionRow): SessionSummary {
     thinkingLevel: row.thinking_level ? String(row.thinking_level) : undefined,
     permissionMode: row.permission_mode as PermissionMode,
     externalSessionId: row.external_session_id ? String(row.external_session_id) : undefined,
+    externalSessionAdapterId: row.external_session_adapter_id
+      ? (String(row.external_session_adapter_id) as AdapterId)
+      : undefined,
+    externalSessionAccountId: row.external_session_account_id
+      ? String(row.external_session_account_id)
+      : undefined,
     compactedAt: row.compacted_at != null ? Number(row.compacted_at) : undefined,
     compactedUpToSeq: row.compacted_up_to_seq != null ? Number(row.compacted_up_to_seq) : undefined,
     hasCompactedSummary: Boolean(row.compacted_summary && String(row.compacted_summary).trim().length > 0),
     handoverKind:
-      row.handover_kind === "revert" ? "revert" : row.handover_kind === "compact" ? "compact" : undefined,
+      row.handover_kind === "revert"
+        ? "revert"
+        : row.handover_kind === "switch"
+          ? "switch"
+          : row.handover_kind === "compact"
+            ? "compact"
+            : undefined,
     pinned: Boolean(row.pinned),
     archived: Boolean(row.archived),
     createdAt: Number(row.created_at),
@@ -595,7 +609,7 @@ export class StudioRepository {
     archivePath: string | null;
     compactedAt: number | null;
     compactedUpToSeq: number | null;
-    handoverKind: "compact" | "revert" | null;
+    handoverKind: "compact" | "revert" | "switch" | null;
   } | null {
     const row = this.db
       .prepare(
@@ -619,7 +633,13 @@ export class StudioRepository {
       compactedAt: row.compacted_at != null ? Number(row.compacted_at) : null,
       compactedUpToSeq: row.compacted_up_to_seq != null ? Number(row.compacted_up_to_seq) : null,
       handoverKind:
-        row.handover_kind === "revert" ? "revert" : row.handover_kind === "compact" ? "compact" : null,
+        row.handover_kind === "revert"
+          ? "revert"
+          : row.handover_kind === "switch"
+            ? "switch"
+            : row.handover_kind === "compact"
+              ? "compact"
+              : null,
     };
   }
 
@@ -731,9 +751,10 @@ export class StudioRepository {
         .prepare(
           `INSERT INTO sessions (
              id, kind, project_id, work_dir, is_scratch, node_id, title,
-             adapter_id, account_id, model, thinking_level, permission_mode, external_session_id,
+             adapter_id, account_id, model, thinking_level, permission_mode,
+             external_session_id, external_session_adapter_id, external_session_account_id,
              pinned, archived, created_at, updated_at, last_message_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
         )
         .run(
           id,
@@ -749,6 +770,8 @@ export class StudioRepository {
           input.thinkingLevel ?? null,
           input.permissionMode,
           input.externalSessionId ?? null,
+          input.externalSessionId ? input.adapterId : null,
+          input.externalSessionId ? (input.accountId ?? null) : null,
           now,
           now,
           now,
@@ -777,6 +800,8 @@ export class StudioRepository {
       thinkingLevel?: string | null;
       permissionMode?: PermissionMode;
       externalSessionId?: string | null;
+      externalSessionAdapterId?: AdapterId | null;
+      externalSessionAccountId?: string | null;
       kind?: SessionKind;
       projectId?: string | null;
       workDir?: string;
@@ -795,10 +820,11 @@ export class StudioRepository {
     const nextWorkDir = patch.workDir ?? current.workDir;
     const nextAdapterId = patch.adapterId ?? current.adapterId;
 
-    // Reset externalSessionId whenever adapterId or workDir changes
+    // Preserve externalSessionId across adapterId preference changes so lazy
+    // handover only fires when a turn actually runs on the new provider.
+    // Still reset immediately if workDir or nodeId changes.
     const nextNodeId = patch.nodeId !== undefined ? patch.nodeId : (current.nodeId ?? null);
     const resetResume =
-      nextAdapterId !== current.adapterId ||
       nextWorkDir !== current.workDir ||
       nextNodeId !== (current.nodeId ?? null);
     const nextExternalSessionId =
@@ -817,6 +843,20 @@ export class StudioRepository {
         : nextAdapterId !== current.adapterId
           ? null
           : (current.accountId ?? null);
+    const nextExternalSessionAdapterId = !nextExternalSessionId
+      ? null
+      : patch.externalSessionAdapterId !== undefined
+        ? patch.externalSessionAdapterId
+        : patch.externalSessionId !== undefined
+          ? nextAdapterId
+          : (current.externalSessionAdapterId ?? null);
+    const nextExternalSessionAccountId = !nextExternalSessionId
+      ? null
+      : patch.externalSessionAccountId !== undefined
+        ? patch.externalSessionAccountId
+        : patch.externalSessionId !== undefined
+          ? nextAccountId
+          : (current.externalSessionAccountId ?? null);
 
     this.db
       .prepare(
@@ -834,6 +874,8 @@ export class StudioRepository {
              thinking_level = ?,
              permission_mode = ?,
              external_session_id = ?,
+             external_session_adapter_id = ?,
+             external_session_account_id = ?,
              pinned = ?,
              archived = ?,
              updated_at = ?,
@@ -860,6 +902,8 @@ export class StudioRepository {
         nextThinkingLevel,
         patch.permissionMode ?? current.permissionMode,
         nextExternalSessionId ?? null,
+        nextExternalSessionAdapterId ?? null,
+        nextExternalSessionAccountId ?? null,
         patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : current.pinned ? 1 : 0,
         patch.archived !== undefined ? (patch.archived ? 1 : 0) : current.archived ? 1 : 0,
         now,
@@ -878,7 +922,7 @@ export class StudioRepository {
       compactedAt?: number | null;
       compactedUpToSeq?: number | null;
       resetExternalSessionId?: boolean;
-      handoverKind?: "compact" | "revert" | null;
+      handoverKind?: "compact" | "revert" | "switch" | null;
     },
   ): SessionSummary | null {
     const current = this.getSession(id);
@@ -902,6 +946,8 @@ export class StudioRepository {
     }
     if (data.resetExternalSessionId) {
       sets.push("external_session_id = NULL");
+      sets.push("external_session_adapter_id = NULL");
+      sets.push("external_session_account_id = NULL");
     }
     if (data.handoverKind !== undefined) {
       sets.push("handover_kind = ?");

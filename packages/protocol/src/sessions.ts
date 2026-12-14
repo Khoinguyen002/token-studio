@@ -165,11 +165,14 @@ export interface SessionSummary {
   thinkingLevel?: string;
   permissionMode: z.infer<typeof PermissionModeSchema>;
   externalSessionId?: string;
+  /** Adapter/account that owns `externalSessionId`, used for lazy handover on cross-provider switches. */
+  externalSessionAdapterId?: z.infer<typeof AdapterIdSchema>;
+  externalSessionAccountId?: string;
   compactedAt?: number;
   compactedUpToSeq?: number;
   hasCompactedSummary?: boolean;
-  /** "compact" = LLM summary handover; "revert" = transcript handover after rolling turns back. */
-  handoverKind?: "compact" | "revert";
+  /** "compact" = LLM summary handover; "revert" = transcript handover after rollback; "switch" = transcript handover after provider/account switch. */
+  handoverKind?: "compact" | "revert" | "switch";
   pinned: boolean;
   archived: boolean;
   createdAt: number;

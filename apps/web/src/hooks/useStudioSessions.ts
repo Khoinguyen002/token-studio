@@ -838,6 +838,11 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
                 },
               }));
             }
+            if (event.adapterId !== "agy-acp") {
+              setAgyRuntimeBySession((prevRt) =>
+                prevRt[sid] ? { ...prevRt, [sid]: null } : prevRt,
+              );
+            }
             return prev.map((s) =>
               s.id === sid
                 ? {
@@ -845,6 +850,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
                     activeStatus: event.status ?? "running",
                     activeTurnId: event.turnId,
                     adapterId: event.adapterId,
+                    accountId: event.accountId !== undefined ? event.accountId : s.accountId,
                     model: event.model,
                     permissionMode: event.permissionMode ?? s.permissionMode,
                     turnCount: Math.max(s.turnCount, event.seq ?? s.turnCount + 1),
@@ -868,21 +874,51 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             return next;
           });
           setAllSessions((prev) =>
-            prev.map((s) =>
-              s.id === sid
-                ? {
-                    ...s,
-                    activeStatus: undefined,
-                    activeTurnId: undefined,
-                    externalSessionId: event.externalSessionId ?? s.externalSessionId,
-                  }
-                : s,
-            ),
+            prev.map((s) => {
+              if (s.id !== sid) return s;
+              const switchedProvider =
+                s.externalSessionAdapterId &&
+                normalizeDefaultAdapter(s.adapterId) !==
+                  normalizeDefaultAdapter(s.externalSessionAdapterId);
+              const switchedCodexAccount =
+                !switchedProvider &&
+                s.adapterId === "codex-openai" &&
+                s.externalSessionAccountId &&
+                s.accountId &&
+                s.externalSessionAccountId !== s.accountId;
+              const nextExtId = event.externalSessionId
+                ? event.externalSessionId
+                : switchedProvider || switchedCodexAccount
+                  ? undefined
+                  : s.externalSessionId;
+              return {
+                ...s,
+                activeStatus: undefined,
+                activeTurnId: undefined,
+                externalSessionId: nextExtId,
+                externalSessionAdapterId: event.externalSessionId
+                  ? s.adapterId
+                  : nextExtId
+                    ? s.externalSessionAdapterId
+                    : undefined,
+                externalSessionAccountId: event.externalSessionId
+                  ? s.accountId
+                  : nextExtId
+                    ? s.externalSessionAccountId
+                    : undefined,
+              };
+            }),
           );
           // Mark unread badge if a background session completed or errored
           if (activeSessionIdRef.current !== sid) {
             const badge: UnreadStatus = event.status === "error" ? "error" : "completed";
             setUnreadMap((prev) => ({ ...prev, [sid]: badge }));
+          } else if (
+            !event.externalSessionId &&
+            (event.status === "error" || event.status === "aborted")
+          ) {
+            // Hydrate any pending switch/revert handover summary persisted by server
+            void loadSessionDetail(sid);
           }
         }
 
@@ -955,10 +991,23 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           if (!prev || prev.id !== sid) return prev;
 
           if (event.type === "turn_start") {
+            const nextSessionMeta = {
+              adapterId: event.adapterId,
+              accountId:
+                event.accountId !== undefined
+                  ? event.accountId
+                  : normalizeDefaultAdapter(event.adapterId) !==
+                      normalizeDefaultAdapter(prev.adapterId)
+                    ? undefined
+                    : prev.accountId,
+              model: event.model,
+              permissionMode: event.permissionMode ?? prev.permissionMode,
+            };
             const existsById = prev.turns.some((t) => t.id === event.turnId);
             if (existsById) {
               return {
                 ...prev,
+                ...nextSessionMeta,
                 activeStatus: event.status ?? "running",
                 activeTurnId: event.turnId,
               };
@@ -973,12 +1022,16 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
                   ...existing,
                   id: event.turnId,
                   seq: event.seq ?? existing.seq,
+                  adapterId: event.adapterId,
+                  accountId: event.accountId ?? existing.accountId,
+                  model: event.model,
                   attachedContext: existing.attachedContext ?? event.attachedContext,
                   status: event.status ?? "running",
                   liveEventSeq: event.eventSeq,
                 };
                 return {
                   ...prev,
+                  ...nextSessionMeta,
                   activeStatus: event.status ?? "running",
                   activeTurnId: event.turnId,
                   turns: updatedTurns,
@@ -993,6 +1046,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
               prompt: event.prompt ?? "",
               attachedContext: event.attachedContext,
               adapterId: event.adapterId,
+              accountId: event.accountId,
               model: event.model,
               permissionMode: event.permissionMode ?? prev.permissionMode,
               thinking: "",
@@ -1005,6 +1059,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             };
             return {
               ...prev,
+              ...nextSessionMeta,
               activeStatus: event.status ?? "running",
               activeTurnId: event.turnId,
               turnCount: Math.max(prev.turnCount, appended.seq),
@@ -1019,11 +1074,49 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           if (event.type === "turn_done") {
             const completedCleanly =
               event.status === "completed" || (!event.status && !event.aborted);
+            const finishedTurn = prev.turns.find((t) => t.id === event.turnId);
+            const priorTurnBeforeFinished =
+              finishedTurn && prev.turns.length > 1
+                ? prev.turns[prev.turns.findIndex((t) => t.id === finishedTurn.id) - 1]
+                : undefined;
+            const prevOwnerAdapter =
+              prev.externalSessionAdapterId ?? priorTurnBeforeFinished?.adapterId;
+            const prevOwnerAccount =
+              prev.externalSessionAccountId ?? priorTurnBeforeFinished?.accountId;
+            const switchedProvider = Boolean(
+              finishedTurn &&
+                prevOwnerAdapter &&
+                normalizeDefaultAdapter(finishedTurn.adapterId) !==
+                  normalizeDefaultAdapter(prevOwnerAdapter),
+            );
+            const switchedCodexAccount = Boolean(
+              !switchedProvider &&
+                finishedTurn &&
+                finishedTurn.adapterId === "codex-openai" &&
+                prevOwnerAccount &&
+                finishedTurn.accountId &&
+                finishedTurn.accountId !== prevOwnerAccount,
+            );
+            const nextExtId = event.externalSessionId
+              ? event.externalSessionId
+              : switchedProvider || switchedCodexAccount
+                ? undefined
+                : prev.externalSessionId;
             return {
               ...prev,
               activeStatus: undefined,
               activeTurnId: undefined,
-              externalSessionId: event.externalSessionId ?? prev.externalSessionId,
+              externalSessionId: nextExtId,
+              externalSessionAdapterId: event.externalSessionId
+                ? (finishedTurn?.adapterId ?? prev.adapterId)
+                : nextExtId
+                  ? prev.externalSessionAdapterId
+                  : undefined,
+              externalSessionAccountId: event.externalSessionId
+                ? (finishedTurn?.accountId ?? prev.accountId)
+                : nextExtId
+                  ? prev.externalSessionAccountId
+                  : undefined,
               hasCompactedSummary: completedCleanly ? false : prev.hasCompactedSummary,
               compactedSummary: completedCleanly ? undefined : prev.compactedSummary,
               handoverKind: completedCleanly ? undefined : prev.handoverKind,
