@@ -133,8 +133,13 @@ export function clearProjectExtensionsCache(): void {
   projectMcpCache.clear();
 }
 
+export function getGlobalAgentsRootDir(): string {
+  const override = process.env.STUDIO_AGENTS_DIR?.trim();
+  return override ? path.resolve(override) : path.join(os.homedir(), ".agents");
+}
+
 export function getGlobalSkillsDir(): string {
-  return path.join(os.homedir(), ".agents", "skills");
+  return path.join(getGlobalAgentsRootDir(), "skills");
 }
 
 export function getProjectSkillsDir(workDir: string): string {
@@ -142,7 +147,7 @@ export function getProjectSkillsDir(workDir: string): string {
 }
 
 export function getGlobalRulesDir(): string {
-  return path.join(os.homedir(), ".agents", "rules");
+  return path.join(getGlobalAgentsRootDir(), "rules");
 }
 
 export function getProjectRulesDir(workDir: string): string {
@@ -1998,6 +2003,43 @@ async function scanRemoteProjectAgents(params: {
     type: e.type,
   }));
 
+  // Fallback for symlinked `.agents/skills` directory (Go filepath.WalkDir skips symlink children).
+  let skillTreeEntries = treeEntries;
+  const hasSkillsDirEntry = treeEntries.some(
+    (e) =>
+      e.type === "directory" &&
+      e.path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase() === "skills",
+  );
+  const hasSkillsChildrenInTree = treeEntries.some((e) =>
+    e.path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase().startsWith("skills/"),
+  );
+  if ((hasSkillsDirEntry || treeEntries.length === 0) && !hasSkillsChildrenInTree) {
+    try {
+      const listRes = await params.sfClient.fsRequest(
+        params.nodeId,
+        { op: "list", path: `${scoped.nodePath}/skills` },
+        REMOTE_SKILLS_TIMEOUT_MS,
+        params.signal,
+      );
+      if (listRes.ok && Array.isArray(listRes.entries)) {
+        const extraEntries: TreeFsEntry[] = [];
+        for (const entry of listRes.entries) {
+          if (!entry.name || isIgnoredSegment(entry.name)) continue;
+          extraEntries.push({
+            path: `skills/${entry.name}`,
+            name: entry.name,
+            type: entry.type,
+          });
+        }
+        if (extraEntries.length > 0) {
+          skillTreeEntries = [...treeEntries, ...extraEntries];
+        }
+      }
+    } catch {
+      // Best-effort symlink fallback; keep original tree entries
+    }
+  }
+
   // Fallback for symlinked `.agents/rules` directory (Go filepath.WalkDir skips symlink children).
   let ruleTreeEntries = treeEntries;
   const hasRulesDirEntry = treeEntries.some(
@@ -2008,7 +2050,7 @@ async function scanRemoteProjectAgents(params: {
   const hasRulesChildrenInTree = treeEntries.some((e) =>
     e.path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase().startsWith("rules/"),
   );
-  if (hasRulesDirEntry && !hasRulesChildrenInTree) {
+  if ((hasRulesDirEntry || treeEntries.length === 0) && !hasRulesChildrenInTree) {
     try {
       const listRes = await params.sfClient.fsRequest(
         params.nodeId,
@@ -2035,7 +2077,7 @@ async function scanRemoteProjectAgents(params: {
     }
   }
 
-  const skillCandidates = collectSkillCandidatesFromTree(treeEntries);
+  const skillCandidates = collectSkillCandidatesFromTree(skillTreeEntries);
   const ruleCandidates = collectRuleCandidatesFromTree(ruleTreeEntries);
 
   const [loadedSkills, loadedRules] = await Promise.all([

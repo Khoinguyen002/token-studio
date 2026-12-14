@@ -1206,7 +1206,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     return () => {
       cancelled = true;
     };
-  }, [activeSession?.id, completedTurnKey, activeSession?.compactedAt]);
+  }, [activeSession?.id, activeSession?.adapterId, completedTurnKey, activeSession?.compactedAt]);
 
   const fetchSlashCommands = useCallback(
     async (
@@ -1543,31 +1543,36 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           setSettingsInitialProjectId(projId);
           setSettingsOpen(true);
         }}
-        slashCommands={
-          activeSession?.adapterId === "agy-acp"
-            ? (
-                (activeSession.id !== DRAFT_SESSION_ID
-                  ? studio.agyRuntimeBySession[activeSession.id]?.availableCommands
-                  : undefined) ?? []
-              ).map((cmd) => {
-                const normalized = cmd.name.startsWith("/") ? cmd.name : `/${cmd.name}`;
-                return {
-                  id: `agy:${cmd.name}`,
-                  command: normalized,
-                  label: normalized,
-                  kind: "skill" as const,
-                  description:
-                    cmd.description ||
-                    (cmd.inputHint ? `Input: ${cmd.inputHint}` : "Antigravity native command"),
-                  source: "node" as const,
-                  loadMode: "on-demand" as const,
-                };
-              })
-            : slashCommands
-        }
-        slashCommandsLoading={activeSession?.adapterId === "agy-acp" ? false : slashCommandsLoading}
-        slashCommandsError={activeSession?.adapterId === "agy-acp" ? undefined : slashCommandsError}
-        onSlashPaletteOpen={activeSession?.adapterId === "agy-acp" ? undefined : handleSlashPaletteOpen}
+        slashCommands={(() => {
+          if (activeSession?.adapterId !== "agy-acp") return slashCommands;
+          const nativeCmds = (
+            (activeSession.id !== DRAFT_SESSION_ID
+              ? studio.agyRuntimeBySession[activeSession.id]?.availableCommands
+              : undefined) ?? []
+          ).map((cmd) => {
+            const normalized = cmd.name.startsWith("/") ? cmd.name : `/${cmd.name}`;
+            return {
+              id: `agy:${cmd.name}`,
+              command: normalized,
+              label: normalized,
+              kind: "skill" as const,
+              description:
+                cmd.description ||
+                (cmd.inputHint ? `Input: ${cmd.inputHint}` : "Antigravity native command"),
+              source: "node" as const,
+              loadMode: "on-demand" as const,
+            };
+          });
+          if (nativeCmds.length === 0) return slashCommands;
+          const seen = new Set(slashCommands.map((c) => c.command.toLowerCase()));
+          return [
+            ...slashCommands,
+            ...nativeCmds.filter((c) => !seen.has(c.command.toLowerCase())),
+          ];
+        })()}
+        slashCommandsLoading={slashCommandsLoading}
+        slashCommandsError={slashCommandsError}
+        onSlashPaletteOpen={handleSlashPaletteOpen}
         turnLlmCounts={turnLlmCounts}
         contextStats={sessionContextStats}
         isCompacting={Boolean(activeSession && studio.compactingSessionId === activeSession.id)}
