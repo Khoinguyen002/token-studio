@@ -99,6 +99,7 @@ import {
   resolveProjectRelFromAbsPath,
 } from "./markdown-links";
 import { TurnItem } from "./chat/TurnItem";
+import { TurnNavDots } from "./chat/TurnNavDots";
 import { ModalShell } from "./ModalShell";
 import { PullToRefresh } from "./PullToRefresh";
 import type { NotifyFn } from "./ToastViewport";
@@ -1943,11 +1944,15 @@ export function ChatCanvas({
       </header>
 
       {/* Turns Stream */}
-      <div
-        ref={scrollRef}
-        onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-2.5 sm:px-4 py-2.5 sm:py-4"
-      >
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        {!showChatSkeleton && !loading && session.turns.length >= 2 && (
+          <TurnNavDots turns={session.turns} scrollRef={scrollRef} />
+        )}
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-y-contain px-2.5 sm:px-4 md:pl-8 py-2.5 sm:py-4"
+        >
         <div
           className={`max-w-3xl mx-auto ${
             !showChatSkeleton && !loading && session.turns.length === 0
@@ -2014,7 +2019,7 @@ export function ChatCanvas({
                   (turn.status === "aborted" || turn.status === "error");
 
                 return (
-                  <div key={turn.id} className="space-y-3">
+                  <div key={turn.id} data-turn-id={turn.id} className="space-y-3 scroll-mt-3">
                     {switchedProviderFromPrev && (
                       <div
                         role="separator"
@@ -2066,6 +2071,7 @@ export function ChatCanvas({
               })}
             </>
           )}
+        </div>
         </div>
       </div>
       <PullToRefresh scrollRef={scrollRef} headerRef={headerRef} />
