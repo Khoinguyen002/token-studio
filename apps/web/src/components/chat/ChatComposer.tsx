@@ -372,11 +372,11 @@ export const ChatComposer = memo(function ChatComposer({
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
   const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | null>(null);
   const [modelTab, setModelTab] = useState<AdapterId>("codex");
-  const [orchestratorConfigOverride, setOrchestratorConfigOverride] = useState<boolean | null>(null);
+  const [orchestratorConfigOpen, setOrchestratorConfigOpen] = useState(false);
 
   useEffect(() => {
     if (openMenu !== "model") {
-      setOrchestratorConfigOverride(null);
+      setOrchestratorConfigOpen(false);
     }
   }, [openMenu]);
   const [dragActive, setDragActive] = useState(false);
@@ -2112,8 +2112,7 @@ export const ChatComposer = memo(function ChatComposer({
                               );
                               const orchSelected = isAgyAcp && isAgyOrchestratorModel(model);
                               const showOrchestratorConfig =
-                                canConfigOrchestrator &&
-                                (orchestratorConfigOverride ?? orchSelected);
+                                canConfigOrchestrator && orchestratorConfigOpen;
                               const hasCustomOrchestrator = Boolean(
                                 agyNodeStatus?.orchestrator?.planner ||
                                   agyNodeStatus?.orchestrator?.executor,
@@ -2166,9 +2165,7 @@ export const ChatComposer = memo(function ChatComposer({
                                               aria-expanded={showOrchestratorConfig}
                                               onClick={(e) => {
                                                 e.stopPropagation();
-                                                setOrchestratorConfigOverride(
-                                                  !showOrchestratorConfig,
-                                                );
+                                                setOrchestratorConfigOpen((prev) => !prev);
                                               }}
                                               onPointerDown={(e) => e.stopPropagation()}
                                               title="Cấu hình Planner & Executor cho Orchestrator"
