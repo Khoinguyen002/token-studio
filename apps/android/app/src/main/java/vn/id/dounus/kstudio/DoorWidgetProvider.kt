@@ -477,10 +477,18 @@ class DoorWidgetProvider : AppWidgetProvider() {
             val state = DoorWidgetStore.load(context)
             val confirm = DoorWidgetStore.getPendingConfirm(context)
             val nonce = DoorWidgetStore.getOrCreateNonce(context)
-            val widgetScenes = DoorSceneStore.getWidgetScenes(context)
+            val sceneConfig = DoorSceneStore.load(context)
+            val widgetScenes = sceneConfig.scenes.filter { it.showOnWidget }
             val needsDoorAuth = widgetScenes.any { it.hasDoorStep() }
             val doorBlockedOrUnset = needsDoorAuth && (state.authRequired || !state.configured || state.deviceId.isBlank() || state.blocked)
             val showCta = widgetScenes.isEmpty() || doorBlockedOrUnset
+
+            val cardBgRes = when (sceneConfig.widgetBg) {
+                "dark" -> R.drawable.widget_bg
+                "glass" -> R.drawable.widget_bg_glass
+                else -> R.drawable.widget_bg_transparent
+            }
+            views.setInt(R.id.widget_card, "setBackgroundResource", cardBgRes)
 
             val runningScene = ScenePipelineService.runningSceneName
             val runningDetail = ScenePipelineService.runningDetail

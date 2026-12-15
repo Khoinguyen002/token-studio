@@ -6,6 +6,7 @@ import org.json.JSONObject
 
 data class DoorSceneConfig(
     val version: Int = 1,
+    val widgetBg: String = "transparent",
     val scenes: List<DoorScene> = emptyList(),
 )
 
@@ -88,6 +89,7 @@ object DoorSceneJson {
         "unlock",
     )
     private val VALID_COLORS = setOf("primary", "stop", "emerald", "amber", "neutral")
+    private val VALID_WIDGET_BGS = setOf("transparent", "glass", "dark")
     private const val MAX_SCENES = 24
     private const val MAX_STEPS_PER_SCENE = 20
     private const val MAX_NOTIFY_ACTIONS = 3
@@ -113,8 +115,12 @@ object DoorSceneJson {
             scenes.add(scene)
         }
 
+        val rawBg = root.optString("widgetBg", "transparent").trim().lowercase()
+        val widgetBg = if (rawBg in VALID_WIDGET_BGS) rawBg else "transparent"
+
         return DoorSceneConfig(
             version = (optNullableInt(root, "version") ?: 1).coerceAtLeast(1),
+            widgetBg = widgetBg,
             scenes = scenes,
         )
     }
@@ -267,6 +273,7 @@ object DoorSceneJson {
     fun toJson(config: DoorSceneConfig): String =
         JSONObject().apply {
             put("version", config.version)
+            put("widgetBg", config.widgetBg)
             val scenesArr = JSONArray()
             for (scene in config.scenes) {
                 scenesArr.put(

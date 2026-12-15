@@ -21,6 +21,7 @@ import { cn } from "../lib/cn";
 import { Button } from "./ui/Button";
 
 type SceneColor = "primary" | "stop" | "emerald" | "amber" | "neutral";
+type WidgetBgStyle = "transparent" | "glass" | "dark";
 type DoorAction = "open" | "close" | "stop" | "percent" | "open_timed" | "lock" | "unlock";
 
 type NotifyTarget =
@@ -52,6 +53,7 @@ interface DoorScene {
 
 interface DoorSceneConfig {
   version: number;
+  widgetBg?: WidgetBgStyle;
   scenes: DoorScene[];
 }
 
@@ -117,6 +119,12 @@ const DELAY_PRESETS = [
   { label: "5p", seconds: 300 },
 ];
 
+const WIDGET_BG_OPTIONS: Array<{ id: WidgetBgStyle; label: string }> = [
+  { id: "transparent", label: "Trong suốt" },
+  { id: "glass", label: "Kính mờ" },
+  { id: "dark", label: "Tối đặc" },
+];
+
 function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
@@ -125,6 +133,7 @@ function buildDefaultConfig(presetPercent: number): DoorSceneConfig {
   const pct = Math.max(1, Math.min(99, Math.round(presetPercent || 40)));
   return {
     version: 1,
+    widgetBg: "transparent",
     scenes: [
       {
         id: "default_open",
@@ -175,8 +184,13 @@ function parseSceneConfig(raw: string | undefined, fallbackPct: number): DoorSce
   try {
     const parsed = JSON.parse(raw) as Partial<DoorSceneConfig>;
     if (!parsed || !Array.isArray(parsed.scenes)) return buildDefaultConfig(fallbackPct);
+    const widgetBg: WidgetBgStyle =
+      parsed.widgetBg === "glass" || parsed.widgetBg === "dark" || parsed.widgetBg === "transparent"
+        ? parsed.widgetBg
+        : "transparent";
     return {
       version: typeof parsed.version === "number" ? parsed.version : 1,
+      widgetBg,
       scenes: parsed.scenes,
     };
   } catch {
@@ -508,6 +522,7 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
 
   const previewLimit = previewSize === "4x1" ? 4 : 8;
   const previewItems = widgetScenes.slice(0, previewLimit);
+  const widgetBg: WidgetBgStyle = config.widgetBg ?? "transparent";
 
   return (
     <section className="rounded-2xl border border-white/[0.08] bg-agy-surface p-4 md:p-5 space-y-4">
@@ -580,23 +595,51 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
       )}
 
       {/* Visual Widget Slot Preview */}
-      <div className="rounded-xl bg-agy-canvas border border-white/[0.08] p-3 space-y-2.5">
-        <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+      <div
+        className={cn(
+          "rounded-xl border p-3 space-y-2.5 transition-colors",
+          widgetBg === "transparent"
+            ? "bg-transparent border-dashed border-white/[0.14]"
+            : widgetBg === "glass"
+              ? "bg-agy-surface/65 border-white/[0.15]"
+              : "bg-agy-canvas border-white/[0.08]",
+        )}
+      >
+        <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] text-zinc-400">
           <span>Xem trước nút trên Widget ({previewItems.length}/{previewLimit})</span>
-          <div className="inline-flex rounded-lg bg-agy-surface border border-white/[0.08] p-0.5">
-            {(["4x1", "4x2"] as const).map((sz) => (
-              <button
-                key={sz}
-                type="button"
-                onClick={() => setPreviewSize(sz)}
-                className={cn(
-                  "px-2 py-0.5 rounded-md font-mono transition-colors",
-                  previewSize === sz ? "bg-agy-accent text-zinc-950 font-semibold" : "text-zinc-400",
-                )}
-              >
-                {sz}
-              </button>
-            ))}
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="inline-flex rounded-lg bg-agy-surface border border-white/[0.08] p-0.5">
+              {WIDGET_BG_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() =>
+                    commitConfig({ ...config, widgetBg: opt.id }, `Đã đổi nền Widget: ${opt.label}`)
+                  }
+                  className={cn(
+                    "px-2 py-0.5 rounded-md transition-colors",
+                    widgetBg === opt.id ? "bg-agy-accent text-zinc-950 font-semibold" : "text-zinc-400",
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <div className="inline-flex rounded-lg bg-agy-surface border border-white/[0.08] p-0.5">
+              {(["4x1", "4x2"] as const).map((sz) => (
+                <button
+                  key={sz}
+                  type="button"
+                  onClick={() => setPreviewSize(sz)}
+                  className={cn(
+                    "px-2 py-0.5 rounded-md font-mono transition-colors",
+                    previewSize === sz ? "bg-agy-accent text-zinc-950 font-semibold" : "text-zinc-400",
+                  )}
+                >
+                  {sz}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
         {previewItems.length === 0 ? (
