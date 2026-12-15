@@ -26,6 +26,9 @@ import {
   normalizePermissionModeForAdapter,
 } from "../lib/defaultModel";
 import { reportClientLog, setClientTelemetryContext } from "../lib/telemetry";
+import { createSendTracer } from "../lib/sendTrace";
+
+const sendTracer = createSendTracer(reportClientLog);
 
 export type UnreadStatus = "completed" | "error";
 
@@ -660,6 +663,10 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             data: { preview: String(raw.data ?? "").slice(0, 200) },
           });
           return;
+        }
+
+        if (event.type === "turn_start" && event.clientTurnId) {
+          sendTracer.ack(event.clientTurnId, event.turnId);
         }
 
         if (event.type === "concurrency_updated") {
@@ -1540,19 +1547,29 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         attachedContext?: AttachedContext[];
       },
     ): Promise<boolean> => {
+      const pendingFiles = pendingFilesRef.current[sessionId] ?? [];
+      const trace = sendTracer.start(sessionId, pendingFiles.map((f) => f.file));
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) {
+        trace.stage("ws_offline");
+        trace.finish("failed");
         onToast("WebSocket đang mất kết nối — đang tự động kết nối lại...", "warning");
         return false;
       }
       if (creatingDraftRef.current || submittingSessionId === sessionId) {
+        trace.stage("busy");
+        trace.finish("failed");
         return false;
       }
-      const pendingFiles = pendingFilesRef.current[sessionId] ?? [];
+
       const effectivePrompt =
         promptText.trim() ||
         (pendingFiles.length > 0 ? "Phân tích các tệp đính kèm giúp mình." : "");
-      if (!effectivePrompt) return false;
+      if (!effectivePrompt) {
+        trace.stage("empty");
+        trace.finish("failed");
+        return false;
+      }
 
       // Session busy -> queue the message (auto-sends when the active turn ends).
       if (runningMap[sessionId]) {
@@ -1560,10 +1577,13 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         try {
           let uploaded: AttachedContext[] = [];
           if (pendingFiles.length > 0) {
+            trace.stage("upload_start");
             const up = await api.uploadAttachments(sessionId, pendingFiles.map((f) => f.file));
+            trace.stage("upload_done");
             uploaded = up.attachments;
           }
           const merged = [...(opts.attachedContext ?? []), ...uploaded];
+          trace.stage("queue_start");
           await api.enqueueMessage(sessionId, {
             prompt: effectivePrompt,
             attachedContext: merged.length > 0 ? merged : undefined,
@@ -1571,12 +1591,14 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             model: opts.model,
             permissionMode: opts.permissionMode,
           });
+          trace.finish("queued");
           setDrafts((prev) => ({ ...prev, [sessionId]: "" }));
           setAttachedBySession((prev) => ({ ...prev, [sessionId]: [] }));
           clearPendingFilesFor(sessionId);
           onToast("Đã xếp hàng — tin nhắn sẽ tự gửi khi turn hiện tại xong.", "success");
           return true;
         } catch (err) {
+          trace.finish("failed");
           onToast(err instanceof Error ? err.message : "Không thể xếp hàng tin nhắn.", "error");
           return false;
         } finally {
@@ -1601,6 +1623,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
               ? draftMeta.title
               : undefined;
 
+          trace.stage("session_start");
           const { session } = await api.createSession({
             kind: draftMeta?.kind ?? "conversation",
             projectId: draftMeta?.projectId ?? undefined,
@@ -1618,6 +1641,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
                 : (opts.thinkingLevel ?? draftMeta?.thinkingLevel),
             permissionMode: opts.permissionMode,
           });
+          trace.created(session.id);
           createdSession = session;
           targetSessionId = session.id;
 
@@ -1636,10 +1660,12 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
 
         let uploadedAttachments: AttachedContext[] = [];
         if (pendingFiles.length > 0) {
+          trace.stage("upload_start");
           const uploadRes = await api.uploadAttachments(
             targetSessionId,
             pendingFiles.map((f) => f.file),
           );
+          trace.stage("upload_done");
           uploadedAttachments = uploadRes.attachments;
         }
 
@@ -1648,7 +1674,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           ...uploadedAttachments,
         ];
 
-        const clientTurnId = `opt-${crypto.randomUUID()}`;
+        const clientTurnId = trace.traceId;
         const now = Date.now();
 
         const optimistic: StoredTurn = {
@@ -1703,6 +1729,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         });
         clearPendingFilesFor(sessionId);
 
+        trace.stage("ws_send");
         ws.send(
           JSON.stringify({
             type: "run_turn",
@@ -1717,8 +1744,10 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             attachedContext: mergedContext.length > 0 ? mergedContext : undefined,
           }),
         );
+        trace.sent();
         return true;
       } catch (err) {
+        trace.finish("failed");
         onToast(err instanceof Error ? err.message : "Không thể gửi tin nhắn / tải tệp lên.", "error");
         return false;
       } finally {
