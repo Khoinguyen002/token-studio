@@ -56,6 +56,7 @@ import { TaskMcpServer } from "./tasks/mcp-server.js";
 import { ScheduleManager } from "./tasks/schedule-manager.js";
 import { BackgroundTaskManager } from "./tasks/task-manager.js";
 import { WakeupDispatcher } from "./tasks/wakeup-dispatcher.js";
+import { ensureAttachmentsDir } from "./workspace/security.js";
 import { attachWebSocketHandler } from "./ws/handler.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -129,6 +130,7 @@ const registry = new AdapterRegistry({
     getModelSupportsVision: (id) => codexOpenAiRef?.getModelSupportsVision(id) ?? true,
     getAccountType: () => codexOpenAiRef?.getCachedAccountType(),
     getEgressProxy,
+    getSessionAttachmentsDir: ensureAttachmentsDir,
   },
 });
 

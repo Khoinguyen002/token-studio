@@ -862,6 +862,11 @@ export function describeSingleToolRow(tool: StoredToolTrace, workDir: string, is
     const head = isRunningTool ? `Scheduling ${kind}` : `Scheduled ${kind}`;
     return [head, when, prompt].filter(Boolean).join(" · ");
   }
+  if (toolBaseName(tool.name) === "imagegeneration") {
+    if (isRunningTool) return "Generating image…";
+    if (tool.isError) return "Image generation failed";
+    return "Generated image";
+  }
   if (cat === "command") {
     if (summary) {
       return isRunningTool ? `${summary}…` : summary;

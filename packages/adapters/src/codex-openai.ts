@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -529,6 +530,167 @@ function toFiniteNonNeg(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
+const MAX_GENERATED_IMAGE_BYTES = 15 * 1024 * 1024;
+const MAX_GENERATED_IMAGE_B64_CHARS = 21 * 1024 * 1024;
+
+export function detectGeneratedImageFormat(buf: Buffer): { mimeType: string; ext: string } | null {
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return { mimeType: "image/png", ext: ".png" };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mimeType: "image/jpeg", ext: ".jpg" };
+  }
+  if (buf.length >= 6) {
+    const hdr6 = buf.subarray(0, 6).toString("ascii");
+    if (hdr6 === "GIF87a" || hdr6 === "GIF89a") {
+      return { mimeType: "image/gif", ext: ".gif" };
+    }
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return { mimeType: "image/webp", ext: ".webp" };
+  }
+  return null;
+}
+
+function isInsideRealDir(rootDir: string, candidatePath: string): boolean {
+  try {
+    const realRoot = fs.realpathSync(rootDir);
+    const realCandidate = fs.realpathSync(candidatePath);
+    const rel = path.relative(realRoot, realCandidate);
+    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+function readTrustedImageFile(filePath: string, allowedRoots: string[]): Buffer | null {
+  try {
+    const realCandidate = fs.realpathSync(filePath);
+    if (!allowedRoots.some((root) => isInsideRealDir(root, realCandidate))) {
+      return null;
+    }
+    const st = fs.statSync(realCandidate);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_GENERATED_IMAGE_BYTES) {
+      return null;
+    }
+    return fs.readFileSync(realCandidate);
+  } catch {
+    return null;
+  }
+}
+
+export function persistCodexGeneratedImage(opts: {
+  item: Record<string, unknown>;
+  sessionId: string;
+  callId: string;
+  codexHome: string;
+  activeThreadId?: string;
+  workspaceRoot: string;
+  getSessionAttachmentsDir?: (sessionId: string) => string;
+}): { url: string; storedName: string; diskPath: string; mimeType: string; size: number } | null {
+  if (!opts.getSessionAttachmentsDir) return null;
+
+  const { item, codexHome, workspaceRoot, activeThreadId, callId } = opts;
+  const allowedRoots = [codexHome, workspaceRoot, os.tmpdir()];
+  let buf: Buffer | null = null;
+
+  if (typeof item.savedPath === "string" && item.savedPath.trim()) {
+    buf = readTrustedImageFile(item.savedPath.trim(), allowedRoots);
+  }
+
+  if (!buf && typeof item.result === "string" && item.result.trim()) {
+    const raw = item.result.trim();
+    const rawB64 = raw.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/i, "").replace(/\s+/g, "");
+    if (rawB64.length > 0 && rawB64.length <= MAX_GENERATED_IMAGE_B64_CHARS) {
+      const decoded = Buffer.from(rawB64, "base64");
+      if (decoded.length > 0 && decoded.length <= MAX_GENERATED_IMAGE_BYTES) {
+        buf = decoded;
+      }
+    }
+  }
+
+  if (
+    !buf &&
+    activeThreadId &&
+    callId &&
+    /^[a-zA-Z0-9._-]+$/.test(activeThreadId) &&
+    /^[a-zA-Z0-9._-]+$/.test(callId)
+  ) {
+    for (const ext of [".png", ".jpg", ".jpeg", ".webp", ".gif"]) {
+      const candidate = path.join(codexHome, "generated_images", activeThreadId, `${callId}${ext}`);
+      buf = readTrustedImageFile(candidate, [codexHome]);
+      if (buf) break;
+    }
+  }
+
+  if (!buf) return null;
+  const fmt = detectGeneratedImageFormat(buf);
+  if (!fmt) return null;
+
+  let dir: string;
+  try {
+    dir = opts.getSessionAttachmentsDir(opts.sessionId);
+  } catch {
+    return null;
+  }
+
+  const rawId = (typeof item.id === "string" && item.id.trim()) || callId || "generated-image";
+  const cleanedBase =
+    rawId
+      .replace(/[^a-zA-Z0-9._-]/g, "_")
+      .replace(/\.(png|jpe?g|webp|gif)$/i, "")
+      .slice(0, 64) || "generated-image";
+  const storedName = `${crypto.randomBytes(4).toString("hex")}-${cleanedBase}${fmt.ext}`;
+  const diskPath = path.join(dir, storedName);
+  try {
+    fs.writeFileSync(diskPath, buf, { mode: 0o600 });
+  } catch {
+    return null;
+  }
+
+  return {
+    url: `/api/sessions/${encodeURIComponent(opts.sessionId)}/attachments/${encodeURIComponent(storedName)}`,
+    storedName,
+    diskPath,
+    mimeType: fmt.mimeType,
+    size: buf.byteLength,
+  };
+}
+
+function formatImageGenerationFailure(item: Record<string, unknown>): string {
+  const failure =
+    item.failure && typeof item.failure === "object"
+      ? (item.failure as Record<string, unknown>)
+      : undefined;
+  if (failure) {
+    const msg = typeof failure.message === "string" && failure.message.trim();
+    if (msg) return msg;
+    const type = typeof failure.type === "string" ? failure.type : "unknown";
+    const limitId = typeof failure.limitId === "string" ? failure.limitId : "";
+    const resetsAt = typeof failure.resetsAt === "number" ? failure.resetsAt : null;
+    const parts = [`Image generation failed (${type})`];
+    if (limitId) parts.push(`limit=${limitId}`);
+    if (resetsAt !== null) parts.push(`resetsAt=${resetsAt}`);
+    return parts.join(", ");
+  }
+  const status = typeof item.status === "string" ? item.status : "";
+  return `Image generation failed (status=${status || "failed"}).`;
+}
+
 export interface CodexOpenAiAdapterOptions {
   spawner?: CodexAppServerSpawner;
   explicitCodexHome?: string;
@@ -536,6 +698,7 @@ export interface CodexOpenAiAdapterOptions {
   getModelSupportsVision?: (modelId: string) => boolean;
   getAccountType?: () => "chatgpt" | "apiKey" | "other" | null | undefined;
   getEgressProxy?: () => { url: string; required: boolean };
+  getSessionAttachmentsDir?: (sessionId: string) => string;
 }
 
 export class CodexOpenAiAdapter implements AgentEngine {
@@ -753,6 +916,19 @@ export class CodexOpenAiAdapter implements AgentEngine {
           toolCallId: callId,
           toolName: "ImageView",
           input: { path: item.path ?? "" },
+        });
+      } else if (itemType === "imageGeneration") {
+        emittedToolCalls.add(callId);
+        emit({
+          type: "tool_call",
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          toolCallId: callId,
+          toolName: "ImageGeneration",
+          input:
+            typeof item.revisedPrompt === "string" && item.revisedPrompt
+              ? { prompt: item.revisedPrompt }
+              : {},
         });
       }
     };
@@ -1060,6 +1236,79 @@ export class CodexOpenAiAdapter implements AgentEngine {
               output: String(itemObj.path ?? ""),
               isError: false,
             });
+            return;
+          }
+
+          if (itemType === "imageGeneration") {
+            emitToolStartIfNeeded(callId, itemObj);
+            const genStatus = typeof itemObj.status === "string" ? itemObj.status.toLowerCase() : "";
+            const isFailed = genStatus === "failed" || Boolean(itemObj.failure);
+            if (isFailed) {
+              emit({
+                type: "tool_result",
+                sessionId: input.sessionId,
+                turnId: input.turnId,
+                toolCallId: callId,
+                toolName: "ImageGeneration",
+                output: formatImageGenerationFailure(itemObj),
+                isError: true,
+              });
+              return;
+            }
+
+            const persisted = persistCodexGeneratedImage({
+              item: itemObj,
+              sessionId: input.sessionId,
+              callId,
+              codexHome,
+              activeThreadId,
+              workspaceRoot: input.workspaceRoot,
+              getSessionAttachmentsDir: this.options.getSessionAttachmentsDir,
+            });
+            const markdown = persisted ? `![Generated image](${persisted.url})` : undefined;
+            const revisedPrompt =
+              typeof itemObj.revisedPrompt === "string" && itemObj.revisedPrompt.trim()
+                ? itemObj.revisedPrompt.trim().slice(0, 1500)
+                : undefined;
+
+            emit({
+              type: "tool_result",
+              sessionId: input.sessionId,
+              turnId: input.turnId,
+              toolCallId: callId,
+              toolName: "ImageGeneration",
+              output: JSON.stringify(
+                persisted
+                  ? {
+                      url: persisted.url,
+                      markdown,
+                      mimeType: persisted.mimeType,
+                      size: persisted.size,
+                      ...(revisedPrompt ? { revisedPrompt } : {}),
+                    }
+                  : {
+                      ...(revisedPrompt ? { revisedPrompt } : {}),
+                      note: "Image generated but could not be persisted to session attachments.",
+                    },
+                null,
+                2,
+              ),
+              isError: false,
+            });
+
+            if (markdown) {
+              const blockId = `imagegen:${callId}`;
+              if (!streamedTextIds.has(blockId)) {
+                streamedTextIds.add(blockId);
+                emit({
+                  type: "text_delta",
+                  sessionId: input.sessionId,
+                  turnId: input.turnId,
+                  delta: markdown,
+                  blockId,
+                });
+              }
+            }
             return;
           }
 

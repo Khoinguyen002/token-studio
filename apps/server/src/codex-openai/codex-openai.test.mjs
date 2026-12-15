@@ -1747,3 +1747,203 @@ test("resolveCodexOpenAiReasoningSummary & turn/start respect thinkingLevel none
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("CodexOpenAiAdapter handles imageGeneration (savedPath, base64 result, failure, untrusted path)", async () => {
+  const SAMPLE_PNG_B64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const pngBuf = Buffer.from(SAMPLE_PNG_B64, "base64");
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codex-openai-imagegen-"));
+  const codexHome = path.join(tmpRoot, "codex-openai-home");
+  const workDir = path.join(tmpRoot, "work");
+  const attachmentsDir = path.join(tmpRoot, "attachments");
+  const genDir = path.join(codexHome, "generated_images", "thr-img");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(attachmentsDir, { recursive: true });
+  fs.mkdirSync(genDir, { recursive: true });
+
+  const savedPngPath = path.join(genDir, "exec-img-1.png");
+  fs.writeFileSync(savedPngPath, pngBuf);
+
+  let scenario = 0;
+  try {
+    const { spawner } = createMockAppServerHarness((msg, srv) => {
+      if (msg.method === "initialize") {
+        srv.sendResponse(msg.id, {});
+      } else if (msg.method === "thread/start") {
+        srv.sendResponse(msg.id, { thread: { id: "thr-img" } });
+      } else if (msg.method === "turn/start") {
+        scenario += 1;
+        const tid = `turn-img-${scenario}`;
+        srv.sendResponse(msg.id, { turn: { id: tid } });
+
+        if (scenario === 1) {
+          srv.sendNotification("item/started", {
+            threadId: "thr-img",
+            turnId: tid,
+            item: { type: "imageGeneration", id: "exec-img-1", status: "inProgress" },
+          });
+          srv.sendNotification("item/completed", {
+            threadId: "thr-img",
+            turnId: tid,
+            item: {
+              type: "imageGeneration",
+              id: "exec-img-1",
+              status: "completed",
+              revisedPrompt: "Warm Japandi kitchen corner",
+              savedPath: savedPngPath,
+              result: SAMPLE_PNG_B64,
+            },
+          });
+        } else if (scenario === 2) {
+          srv.sendNotification("item/completed", {
+            threadId: "thr-img",
+            turnId: tid,
+            item: {
+              type: "imageGeneration",
+              id: "exec-img-2",
+              status: "completed",
+              result: `data:image/png;base64,${SAMPLE_PNG_B64}`,
+            },
+          });
+        } else if (scenario === 3) {
+          srv.sendNotification("item/started", {
+            threadId: "thr-img",
+            turnId: tid,
+            item: { type: "imageGeneration", id: "exec-img-3", status: "inProgress" },
+          });
+          srv.sendNotification("item/completed", {
+            threadId: "thr-img",
+            turnId: tid,
+            item: {
+              type: "imageGeneration",
+              id: "exec-img-3",
+              status: "failed",
+              failure: { type: "usageLimitExceeded", limitId: "imagegen" },
+            },
+          });
+        } else if (scenario === 4) {
+          srv.sendNotification("item/completed", {
+            threadId: "thr-img",
+            turnId: tid,
+            item: {
+              type: "imageGeneration",
+              id: "exec-img-4",
+              status: "completed",
+              savedPath: "/etc/hosts",
+            },
+          });
+        }
+
+        srv.sendNotification("turn/completed", {
+          threadId: "thr-img",
+          turn: { id: tid, status: "completed" },
+        });
+      }
+    });
+
+    const adapter = new CodexOpenAiAdapter({
+      spawner,
+      explicitCodexHome: codexHome,
+      getSessionAttachmentsDir: () => attachmentsDir,
+    });
+
+    // 1. savedPath inside codexHome -> copied to attachmentsDir, markdown image emitted, no base64 leak
+    const ev1 = [];
+    const res1 = await adapter.runTurn(
+      {
+        sessionId: "sess-img-1",
+        turnId: "t-img-1",
+        prompt: "decor",
+        workspaceRoot: workDir,
+        model: "gpt-6.3-astra",
+        permissionMode: "acceptEdits",
+      },
+      (ev) => ev1.push(ev),
+      new AbortController().signal,
+    );
+    assert.equal(res1.diagnostics?.unknownEvents?.includes("item/completed:imageGeneration") ?? false, false);
+    const tc1 = ev1.find((e) => e.type === "tool_call" && e.toolName === "ImageGeneration");
+    assert.ok(tc1);
+    const tr1 = ev1.find((e) => e.type === "tool_result" && e.toolName === "ImageGeneration");
+    assert.ok(tr1);
+    assert.equal(tr1.isError, false);
+    assert.equal(tr1.output.includes(SAMPLE_PNG_B64), false);
+    const tr1Parsed = JSON.parse(tr1.output);
+    assert.match(tr1Parsed.url, /^\/api\/sessions\/sess-img-1\/attachments\/[0-9a-f]{8}-exec-img-1\.png$/);
+    assert.equal(tr1Parsed.revisedPrompt, "Warm Japandi kitchen corner");
+    const td1 = ev1.find((e) => e.type === "text_delta");
+    assert.ok(td1);
+    assert.equal(td1.delta, `![Generated image](${tr1Parsed.url})`);
+    const storedName1 = decodeURIComponent(tr1Parsed.url.split("/").pop());
+    assert.deepEqual(fs.readFileSync(path.join(attachmentsDir, storedName1)), pngBuf);
+
+    // 2. Inline base64 result only (no savedPath) -> decoded and persisted
+    const ev2 = [];
+    await adapter.runTurn(
+      {
+        sessionId: "sess-img-2",
+        turnId: "t-img-2",
+        prompt: "decor 2",
+        workspaceRoot: workDir,
+        model: "gpt-6.3-astra",
+        permissionMode: "acceptEdits",
+      },
+      (ev) => ev2.push(ev),
+      new AbortController().signal,
+    );
+    const tr2 = ev2.find((e) => e.type === "tool_result" && e.toolName === "ImageGeneration");
+    assert.ok(tr2);
+    assert.equal(tr2.isError, false);
+    const tr2Parsed = JSON.parse(tr2.output);
+    assert.match(tr2Parsed.url, /^\/api\/sessions\/sess-img-2\/attachments\/[0-9a-f]{8}-exec-img-2\.png$/);
+    const td2 = ev2.find((e) => e.type === "text_delta");
+    assert.equal(td2?.delta, `![Generated image](${tr2Parsed.url})`);
+    const storedName2 = decodeURIComponent(tr2Parsed.url.split("/").pop());
+    assert.deepEqual(fs.readFileSync(path.join(attachmentsDir, storedName2)), pngBuf);
+
+    // 3. Failure -> isError true and no inline text_delta image
+    const ev3 = [];
+    await adapter.runTurn(
+      {
+        sessionId: "sess-img-3",
+        turnId: "t-img-3",
+        prompt: "decor 3",
+        workspaceRoot: workDir,
+        model: "gpt-6.3-astra",
+        permissionMode: "acceptEdits",
+      },
+      (ev) => ev3.push(ev),
+      new AbortController().signal,
+    );
+    const tr3 = ev3.find((e) => e.type === "tool_result" && e.toolName === "ImageGeneration");
+    assert.ok(tr3);
+    assert.equal(tr3.isError, true);
+    assert.match(tr3.output, /usageLimitExceeded/);
+    assert.equal(ev3.filter((e) => e.type === "text_delta").length, 0);
+
+    // 4. Untrusted savedPath outside allowed roots -> never copied, no inline text_delta
+    const filesBefore4 = fs.readdirSync(attachmentsDir);
+    const ev4 = [];
+    await adapter.runTurn(
+      {
+        sessionId: "sess-img-4",
+        turnId: "t-img-4",
+        prompt: "decor 4",
+        workspaceRoot: workDir,
+        model: "gpt-6.3-astra",
+        permissionMode: "acceptEdits",
+      },
+      (ev) => ev4.push(ev),
+      new AbortController().signal,
+    );
+    assert.deepEqual(fs.readdirSync(attachmentsDir), filesBefore4);
+    const tr4 = ev4.find((e) => e.type === "tool_result" && e.toolName === "ImageGeneration");
+    assert.ok(tr4);
+    assert.equal(tr4.isError, false);
+    assert.match(tr4.output, /could not be persisted/);
+    assert.equal(ev4.filter((e) => e.type === "text_delta").length, 0);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
