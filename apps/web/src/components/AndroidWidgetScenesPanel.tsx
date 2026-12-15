@@ -2,25 +2,45 @@ import {
   ArrowDown,
   ArrowUp,
   Bell,
+  Camera,
   Clock,
   DoorOpen,
   ExternalLink,
   Layers,
+  Lock,
   Pencil,
   Play,
   Plus,
   RotateCcw,
   Save,
   ShieldAlert,
+  SlidersHorizontal,
   Smartphone,
+  Square,
+  Timer,
   Trash2,
+  Unlock,
   X,
+  Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { cn } from "../lib/cn";
 import { Button } from "./ui/Button";
 
 type SceneColor = "primary" | "stop" | "emerald" | "amber" | "neutral";
+type SceneIcon =
+  | "auto"
+  | "open"
+  | "close"
+  | "stop"
+  | "percent"
+  | "timer"
+  | "lock"
+  | "unlock"
+  | "camera"
+  | "app"
+  | "bell"
+  | "bolt";
 type WidgetBgStyle = "transparent" | "glass" | "dark";
 type DoorAction = "open" | "close" | "stop" | "percent" | "open_timed" | "lock" | "unlock";
 
@@ -46,6 +66,7 @@ interface DoorScene {
   id: string;
   name: string;
   color: SceneColor;
+  icon?: SceneIcon;
   showOnWidget: boolean;
   confirm2Tap: boolean;
   steps: SceneStep[];
@@ -124,6 +145,66 @@ const WIDGET_BG_OPTIONS: Array<{ id: WidgetBgStyle; label: string }> = [
   { id: "glass", label: "Kính mờ" },
   { id: "dark", label: "Tối đặc" },
 ];
+
+const ICON_OPTIONS: Array<{ id: SceneIcon; label: string }> = [
+  { id: "auto", label: "Tự động" },
+  { id: "open", label: "Mở lên" },
+  { id: "close", label: "Đóng xuống" },
+  { id: "stop", label: "Dừng" },
+  { id: "percent", label: "% Cửa" },
+  { id: "timer", label: "Hẹn giờ" },
+  { id: "camera", label: "Camera" },
+  { id: "app", label: "Mở App" },
+  { id: "bell", label: "Thông báo" },
+  { id: "lock", label: "Khóa" },
+  { id: "unlock", label: "Mở khóa" },
+  { id: "bolt", label: "Tự động hóa" },
+];
+
+function resolveSceneIconKey(scene: DoorScene): Exclude<SceneIcon, "auto"> {
+  if (scene.icon && scene.icon !== "auto") return scene.icon;
+  const firstDoor = scene.steps.find((s) => s.type === "door");
+  const openApp = scene.steps.find((s) => s.type === "open_app");
+  if (openApp && openApp.type === "open_app" && !firstDoor) {
+    const hay = `${openApp.packageName} ${openApp.appLabel ?? ""} ${scene.name}`.toLowerCase();
+    if (/(cam|ezviz|imou|tapo|hik|mihome|delivery)/.test(hay)) return "camera";
+    return "app";
+  }
+  if (firstDoor && firstDoor.type === "door" && scene.steps.length === 1) {
+    if (firstDoor.action === "open_timed") return "timer";
+    return firstDoor.action;
+  }
+  if (scene.steps.some((s) => s.type === "notify") && !firstDoor) return "bell";
+  return "bolt";
+}
+
+function SceneGlyph({ iconKey, className }: { iconKey: Exclude<SceneIcon, "auto">; className?: string }) {
+  const cls = cn("w-4 h-4", className);
+  switch (iconKey) {
+    case "open":
+      return <ArrowUp className={cls} />;
+    case "close":
+      return <ArrowDown className={cls} />;
+    case "stop":
+      return <Square className={cls} />;
+    case "percent":
+      return <SlidersHorizontal className={cls} />;
+    case "timer":
+      return <Timer className={cls} />;
+    case "lock":
+      return <Lock className={cls} />;
+    case "unlock":
+      return <Unlock className={cls} />;
+    case "camera":
+      return <Camera className={cls} />;
+    case "app":
+      return <ExternalLink className={cls} />;
+    case "bell":
+      return <Bell className={cls} />;
+    case "bolt":
+      return <Zap className={cls} />;
+  }
+}
 
 function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -650,16 +731,17 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
           <div className="grid grid-cols-4 gap-1.5">
             {previewItems.map((s) => {
               const style = COLOR_OPTIONS.find((c) => c.id === s.color) ?? COLOR_OPTIONS[4]!;
+              const iconKey = resolveSceneIconKey(s);
               return (
                 <div
                   key={s.id}
                   className={cn(
-                    "h-9 px-1.5 rounded-xl border flex items-center justify-center gap-1 text-xs font-semibold truncate",
+                    "min-h-[54px] px-1.5 py-1.5 rounded-2xl border flex flex-col items-center justify-center gap-1 text-[11px] font-medium text-center",
                     style.btnClass,
                   )}
                 >
-                  <span className="truncate">{s.name}</span>
-                  {s.confirm2Tap && <span className="text-[9px] opacity-70">•2</span>}
+                  <SceneGlyph iconKey={iconKey} className="w-4 h-4 shrink-0" />
+                  <span className="leading-tight line-clamp-2 text-zinc-100">{s.name}</span>
                 </div>
               );
             })}
@@ -718,6 +800,35 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
                   </button>
                 ))}
               </div>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-[11px] text-zinc-400">Icon nút trên Widget</label>
+            <div className="flex flex-wrap gap-1.5">
+              {ICON_OPTIONS.map((opt) => {
+                const selected = (draft.icon ?? "auto") === opt.id;
+                const previewKey =
+                  opt.id === "auto"
+                    ? resolveSceneIconKey({ ...draft, icon: "auto" })
+                    : opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setDraft({ ...draft, icon: opt.id })}
+                    className={cn(
+                      "px-2.5 py-1.5 rounded-lg border text-[11px] inline-flex items-center gap-1.5 transition-colors",
+                      selected
+                        ? "bg-agy-accent/15 border-agy-accent/40 text-agy-accent"
+                        : "bg-agy-canvas border-white/[0.08] text-zinc-400 hover:text-zinc-200",
+                    )}
+                  >
+                    <SceneGlyph iconKey={previewKey} className="w-3.5 h-3.5" />
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 

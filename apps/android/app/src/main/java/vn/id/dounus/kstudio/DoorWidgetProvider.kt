@@ -323,6 +323,18 @@ class DoorWidgetProvider : AppWidgetProvider() {
             R.id.slot_2,
             R.id.slot_3,
         )
+        private val COMPACT_SLOT_ICON_IDS = intArrayOf(
+            R.id.slot_0_icon,
+            R.id.slot_1_icon,
+            R.id.slot_2_icon,
+            R.id.slot_3_icon,
+        )
+        private val COMPACT_SLOT_LABEL_IDS = intArrayOf(
+            R.id.slot_0_label,
+            R.id.slot_1_label,
+            R.id.slot_2_label,
+            R.id.slot_3_label,
+        )
         private val EXPANDED_SLOT_IDS = intArrayOf(
             R.id.slot_0,
             R.id.slot_1,
@@ -333,6 +345,26 @@ class DoorWidgetProvider : AppWidgetProvider() {
             R.id.slot_6,
             R.id.slot_7,
         )
+        private val EXPANDED_SLOT_ICON_IDS = intArrayOf(
+            R.id.slot_0_icon,
+            R.id.slot_1_icon,
+            R.id.slot_2_icon,
+            R.id.slot_3_icon,
+            R.id.slot_4_icon,
+            R.id.slot_5_icon,
+            R.id.slot_6_icon,
+            R.id.slot_7_icon,
+        )
+        private val EXPANDED_SLOT_LABEL_IDS = intArrayOf(
+            R.id.slot_0_label,
+            R.id.slot_1_label,
+            R.id.slot_2_label,
+            R.id.slot_3_label,
+            R.id.slot_4_label,
+            R.id.slot_5_label,
+            R.id.slot_6_label,
+            R.id.slot_7_label,
+        )
 
         private val COLOR_TEXT_PRIMARY = Color.parseColor("#f4f4f6")
         private val COLOR_TEXT_MUTED = Color.parseColor("#a1a1aa")
@@ -342,6 +374,12 @@ class DoorWidgetProvider : AppWidgetProvider() {
         private val COLOR_TEXT_AMBER = Color.parseColor("#fbbf24")
         private val COLOR_TEXT_ROSE = Color.parseColor("#fda4af")
         private val COLOR_TEXT_DARK = Color.parseColor("#09090b")
+
+        private val COLOR_ICON_ACCENT = Color.parseColor("#e5d8c3")
+        private val COLOR_ICON_EMERALD = Color.parseColor("#6ee7b7")
+        private val COLOR_ICON_AMBER = Color.parseColor("#fcd34d")
+        private val COLOR_ICON_ROSE = Color.parseColor("#fda4af")
+        private val COLOR_ICON_NEUTRAL = Color.parseColor("#e4e4e7")
 
         private val ioExecutor = Executors.newSingleThreadExecutor()
         private val mainHandler = Handler(Looper.getMainLooper())
@@ -531,12 +569,12 @@ class DoorWidgetProvider : AppWidgetProvider() {
             )
             if (runningScene != null) {
                 views.setOnClickPendingIntent(
-                    R.id.widget_status,
+                    R.id.widget_status_pill,
                     cancelPipelinePendingIntent(context, reqCode(widgetId, 4)),
                 )
             } else {
                 views.setOnClickPendingIntent(
-                    R.id.widget_status,
+                    R.id.widget_status_pill,
                     openSmartHomePendingIntent(context, reqCode(widgetId, 4)),
                 )
             }
@@ -571,6 +609,8 @@ class DoorWidgetProvider : AppWidgetProvider() {
                 views.setViewVisibility(R.id.widget_controls_row, View.VISIBLE)
 
                 val slotIds = if (expanded) EXPANDED_SLOT_IDS else COMPACT_SLOT_IDS
+                val iconIds = if (expanded) EXPANDED_SLOT_ICON_IDS else COMPACT_SLOT_ICON_IDS
+                val labelIds = if (expanded) EXPANDED_SLOT_LABEL_IDS else COMPACT_SLOT_LABEL_IDS
                 val visibleLimit = slotIds.size.coerceAtMost(widgetScenes.size)
 
                 for (i in slotIds.indices) {
@@ -579,7 +619,8 @@ class DoorWidgetProvider : AppWidgetProvider() {
                         val scene = widgetScenes[i]
                         views.setViewVisibility(viewId, View.VISIBLE)
                         val armed = confirm?.actionKey == "scene:${scene.id}"
-                        val (bgRes, fgColor) = resolveSceneButtonStyle(scene.color)
+                        val (bgRes, iconTint) = resolveSceneButtonStyle(scene.color)
+                        val iconRes = resolveSceneIconRes(scene.resolvedIconKey())
                         val pi = scenePendingIntent(
                             context = context,
                             scene = scene,
@@ -589,10 +630,13 @@ class DoorWidgetProvider : AppWidgetProvider() {
                         )
                         bindButton(
                             views = views,
-                            viewId = viewId,
-                            normalText = scene.name,
+                            containerId = viewId,
+                            iconId = iconIds[i],
+                            labelId = labelIds[i],
+                            iconRes = iconRes,
+                            iconTint = iconTint,
+                            labelText = scene.name,
                             normalBg = bgRes,
-                            normalTextColor = fgColor,
                             armed = armed,
                             pi = pi,
                         )
@@ -653,11 +697,26 @@ class DoorWidgetProvider : AppWidgetProvider() {
 
         private fun resolveSceneButtonStyle(color: String): Pair<Int, Int> =
             when (color) {
-                "primary" -> R.drawable.widget_btn_primary to COLOR_TEXT_ACCENT
-                "stop" -> R.drawable.widget_btn_stop to COLOR_TEXT_ROSE
-                "emerald" -> R.drawable.widget_btn_emerald to COLOR_TEXT_EMERALD
-                "amber" -> R.drawable.widget_btn_amber to COLOR_TEXT_AMBER
-                else -> R.drawable.widget_btn_neutral to COLOR_TEXT_NEUTRAL
+                "primary" -> R.drawable.widget_btn_primary to COLOR_ICON_ACCENT
+                "stop" -> R.drawable.widget_btn_stop to COLOR_ICON_ROSE
+                "emerald" -> R.drawable.widget_btn_emerald to COLOR_ICON_EMERALD
+                "amber" -> R.drawable.widget_btn_amber to COLOR_ICON_AMBER
+                else -> R.drawable.widget_btn_neutral to COLOR_ICON_NEUTRAL
+            }
+
+        private fun resolveSceneIconRes(iconKey: String): Int =
+            when (iconKey) {
+                "open" -> R.drawable.ic_scene_open
+                "close" -> R.drawable.ic_scene_close
+                "stop" -> R.drawable.ic_scene_stop
+                "percent" -> R.drawable.ic_scene_percent
+                "timer" -> R.drawable.ic_scene_timer
+                "lock" -> R.drawable.ic_scene_lock
+                "unlock" -> R.drawable.ic_scene_unlock
+                "camera" -> R.drawable.ic_scene_camera
+                "app" -> R.drawable.ic_scene_app
+                "bell" -> R.drawable.ic_scene_bell
+                else -> R.drawable.ic_scene_bolt
             }
 
         private fun bindExpandedMeta(
@@ -704,23 +763,30 @@ class DoorWidgetProvider : AppWidgetProvider() {
 
         private fun bindButton(
             views: RemoteViews,
-            viewId: Int,
-            normalText: String,
+            containerId: Int,
+            iconId: Int,
+            labelId: Int,
+            iconRes: Int,
+            iconTint: Int,
+            labelText: String,
             normalBg: Int,
-            normalTextColor: Int,
             armed: Boolean,
             pi: PendingIntent,
         ) {
             if (armed) {
-                views.setTextViewText(viewId, "Xác nhận")
-                views.setInt(viewId, "setBackgroundResource", R.drawable.widget_btn_armed)
-                views.setTextColor(viewId, COLOR_TEXT_DARK)
+                views.setInt(containerId, "setBackgroundResource", R.drawable.widget_btn_armed)
+                views.setImageViewResource(iconId, R.drawable.ic_scene_check)
+                views.setInt(iconId, "setColorFilter", COLOR_TEXT_DARK)
+                views.setTextViewText(labelId, "Xác nhận")
+                views.setTextColor(labelId, COLOR_TEXT_DARK)
             } else {
-                views.setTextViewText(viewId, normalText)
-                views.setInt(viewId, "setBackgroundResource", normalBg)
-                views.setTextColor(viewId, normalTextColor)
+                views.setInt(containerId, "setBackgroundResource", normalBg)
+                views.setImageViewResource(iconId, iconRes)
+                views.setInt(iconId, "setColorFilter", iconTint)
+                views.setTextViewText(labelId, labelText)
+                views.setTextColor(labelId, COLOR_TEXT_PRIMARY)
             }
-            views.setOnClickPendingIntent(viewId, pi)
+            views.setOnClickPendingIntent(containerId, pi)
         }
 
         private fun computeStatusUi(state: DoorWidgetData): Triple<String, Int, Int> {

@@ -14,10 +14,47 @@ data class DoorScene(
     val id: String,
     val name: String,
     val color: String = "neutral",
+    val icon: String = "auto",
     val showOnWidget: Boolean = true,
     val confirm2Tap: Boolean = true,
     val steps: List<SceneStep> = emptyList(),
 ) {
+    fun resolvedIconKey(): String {
+        if (icon != "auto" && icon.isNotBlank()) return icon
+        val firstDoor = steps.firstOrNull { it is SceneStep.DoorCommand } as? SceneStep.DoorCommand
+        val openApp = steps.firstOrNull { it is SceneStep.OpenApp } as? SceneStep.OpenApp
+        if (openApp != null && firstDoor == null) {
+            val hay = "${openApp.packageName} ${openApp.appLabel} $name".lowercase()
+            return if (
+                hay.contains("cam") ||
+                hay.contains("ezviz") ||
+                hay.contains("imou") ||
+                hay.contains("tapo") ||
+                hay.contains("hik") ||
+                hay.contains("mihome") ||
+                hay.contains("delivery")
+            ) {
+                "camera"
+            } else {
+                "app"
+            }
+        }
+        if (firstDoor != null && steps.size == 1) {
+            return when (firstDoor.action) {
+                "open" -> "open"
+                "close" -> "close"
+                "stop" -> "stop"
+                "percent" -> "percent"
+                "open_timed" -> "timer"
+                "lock" -> "lock"
+                "unlock" -> "unlock"
+                else -> "bolt"
+            }
+        }
+        if (steps.any { it is SceneStep.Notify } && firstDoor == null) return "bell"
+        return "bolt"
+    }
+
     fun immediateOpenAppPackage(): String? {
         for (step in steps) {
             when (step) {
@@ -89,6 +126,20 @@ object DoorSceneJson {
         "unlock",
     )
     private val VALID_COLORS = setOf("primary", "stop", "emerald", "amber", "neutral")
+    private val VALID_ICONS = setOf(
+        "auto",
+        "open",
+        "close",
+        "stop",
+        "percent",
+        "timer",
+        "lock",
+        "unlock",
+        "camera",
+        "app",
+        "bell",
+        "bolt",
+    )
     private val VALID_WIDGET_BGS = setOf("transparent", "glass", "dark")
     private const val MAX_SCENES = 24
     private const val MAX_STEPS_PER_SCENE = 20
@@ -131,6 +182,8 @@ object DoorSceneJson {
         if (name.isEmpty()) return null
         val rawColor = obj.optString("color", "neutral").trim().lowercase()
         val color = if (rawColor in VALID_COLORS) rawColor else "neutral"
+        val rawIcon = obj.optString("icon", "auto").trim().lowercase()
+        val icon = if (rawIcon in VALID_ICONS) rawIcon else "auto"
         val showOnWidget = obj.optBoolean("showOnWidget", true)
         val confirm2Tap = obj.optBoolean("confirm2Tap", true)
 
@@ -148,6 +201,7 @@ object DoorSceneJson {
             id = id,
             name = name.take(40),
             color = color,
+            icon = icon,
             showOnWidget = showOnWidget,
             confirm2Tap = confirm2Tap,
             steps = steps,
@@ -281,6 +335,7 @@ object DoorSceneJson {
                         put("id", scene.id)
                         put("name", scene.name)
                         put("color", scene.color)
+                        put("icon", scene.icon)
                         put("showOnWidget", scene.showOnWidget)
                         put("confirm2Tap", scene.confirm2Tap)
                         val stepsArr = JSONArray()

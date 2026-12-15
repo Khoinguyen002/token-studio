@@ -22,11 +22,11 @@
             android:orientation="horizontal">
 
             <ImageView
-                android:id="@+id/widget_dot"
-                android:layout_width="8dp"
-                android:layout_height="8dp"
+                android:id="@+id/widget_emblem"
+                android:layout_width="15dp"
+                android:layout_height="15dp"
                 android:contentDescription="@null"
-                android:src="@drawable/widget_dot_zinc" />
+                android:src="@drawable/ic_widget_door" />
 
             <TextView
                 android:id="@+id/widget_title"
@@ -35,38 +35,56 @@
                 android:layout_marginStart="6dp"
                 android:layout_weight="1"
                 android:ellipsize="end"
+                android:fontFamily="sans-serif-medium"
                 android:maxLines="1"
                 android:shadowColor="#CC000000"
                 android:shadowDy="1"
                 android:shadowRadius="3"
                 android:text="Cửa cuốn"
                 android:textColor="#f4f4f6"
-                android:textSize="13sp"
-                android:textStyle="bold" />
+                android:textSize="13sp" />
 
-            <TextView
-                android:id="@+id/widget_status"
+            <LinearLayout
+                android:id="@+id/widget_status_pill"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="6dp"
                 android:background="@drawable/widget_pill_bg"
-                android:ellipsize="end"
-                android:maxLines="1"
-                android:paddingStart="9dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="8dp"
                 android:paddingTop="3dp"
                 android:paddingEnd="9dp"
-                android:paddingBottom="3dp"
-                android:text="Sẵn sàng"
-                android:textColor="#a1a1aa"
-                android:textSize="11sp" />
+                android:paddingBottom="3dp">
+
+                <ImageView
+                    android:id="@+id/widget_dot"
+                    android:layout_width="7dp"
+                    android:layout_height="7dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/widget_dot_emerald" />
+
+                <TextView
+                    android:id="@+id/widget_status"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="5dp"
+                    android:ellipsize="end"
+                    android:fontFamily="sans-serif-medium"
+                    android:maxLines="1"
+                    android:text="Sẵn sàng"
+                    android:textColor="#a1a1aa"
+                    android:textSize="11sp" />
+            </LinearLayout>
 
             <ImageView
                 android:id="@+id/widget_refresh"
                 android:layout_width="26dp"
                 android:layout_height="26dp"
-                android:layout_marginStart="4dp"
+                android:layout_marginStart="5dp"
+                android:background="@drawable/widget_refresh_bg"
                 android:contentDescription="Làm mới"
-                android:padding="4dp"
+                android:padding="5.5dp"
                 android:src="@drawable/ic_widget_refresh" />
         </LinearLayout>
 
@@ -118,176 +136,288 @@
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <TextView
+            <LinearLayout
                 android:id="@+id/slot_0"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
                 android:background="@drawable/widget_btn_primary"
-                android:ellipsize="end"
                 android:gravity="center"
-                android:lineSpacingMultiplier="0.92"
-                android:maxLines="2"
-                android:paddingStart="6dp"
-                android:paddingTop="4dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="4dp"
-                android:text="Mở"
-                android:textColor="#cabca5"
-                android:textSize="11.5sp"
-                android:textStyle="bold" />
+                android:orientation="vertical"
+                android:padding="5dp">
 
-            <TextView
+                <ImageView
+                    android:id="@+id/slot_0_icon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_scene_open"
+                    android:tint="#e5d8c3" />
+
+                <TextView
+                    android:id="@+id/slot_0_label"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:ellipsize="end"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:lineSpacingMultiplier="0.92"
+                    android:maxLines="2"
+                    android:text="Mở"
+                    android:textColor="#f4f4f6"
+                    android:textSize="10.5sp" />
+            </LinearLayout>
+
+            <LinearLayout
                 android:id="@+id/slot_1"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
-                android:layout_marginStart="6dp"
+                android:layout_marginStart="7dp"
                 android:layout_weight="1"
                 android:background="@drawable/widget_btn_stop"
-                android:ellipsize="end"
                 android:gravity="center"
-                android:lineSpacingMultiplier="0.92"
-                android:maxLines="2"
-                android:paddingStart="6dp"
-                android:paddingTop="4dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="4dp"
-                android:text="Dừng"
-                android:textColor="#fda4af"
-                android:textSize="11.5sp"
-                android:textStyle="bold" />
+                android:orientation="vertical"
+                android:padding="5dp">
 
-            <TextView
+                <ImageView
+                    android:id="@+id/slot_1_icon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_scene_stop"
+                    android:tint="#fda4af" />
+
+                <TextView
+                    android:id="@+id/slot_1_label"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:ellipsize="end"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:lineSpacingMultiplier="0.92"
+                    android:maxLines="2"
+                    android:text="Dừng"
+                    android:textColor="#f4f4f6"
+                    android:textSize="10.5sp" />
+            </LinearLayout>
+
+            <LinearLayout
                 android:id="@+id/slot_2"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
-                android:layout_marginStart="6dp"
+                android:layout_marginStart="7dp"
                 android:layout_weight="1"
                 android:background="@drawable/widget_btn_neutral"
-                android:ellipsize="end"
                 android:gravity="center"
-                android:lineSpacingMultiplier="0.92"
-                android:maxLines="2"
-                android:paddingStart="6dp"
-                android:paddingTop="4dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="4dp"
-                android:text="40%"
-                android:textColor="#e4e4e7"
-                android:textSize="11.5sp"
-                android:textStyle="bold" />
+                android:orientation="vertical"
+                android:padding="5dp">
 
-            <TextView
+                <ImageView
+                    android:id="@+id/slot_2_icon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_scene_percent"
+                    android:tint="#e4e4e7" />
+
+                <TextView
+                    android:id="@+id/slot_2_label"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:ellipsize="end"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:lineSpacingMultiplier="0.92"
+                    android:maxLines="2"
+                    android:text="40%"
+                    android:textColor="#f4f4f6"
+                    android:textSize="10.5sp" />
+            </LinearLayout>
+
+            <LinearLayout
                 android:id="@+id/slot_3"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
-                android:layout_marginStart="6dp"
+                android:layout_marginStart="7dp"
                 android:layout_weight="1"
                 android:background="@drawable/widget_btn_neutral"
-                android:ellipsize="end"
                 android:gravity="center"
-                android:lineSpacingMultiplier="0.92"
-                android:maxLines="2"
-                android:paddingStart="6dp"
-                android:paddingTop="4dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="4dp"
-                android:text="Đóng"
-                android:textColor="#e4e4e7"
-                android:textSize="11.5sp"
-                android:textStyle="bold" />
+                android:orientation="vertical"
+                android:padding="5dp">
+
+                <ImageView
+                    android:id="@+id/slot_3_icon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_scene_close"
+                    android:tint="#e4e4e7" />
+
+                <TextView
+                    android:id="@+id/slot_3_label"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:ellipsize="end"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:lineSpacingMultiplier="0.92"
+                    android:maxLines="2"
+                    android:text="Đóng"
+                    android:textColor="#f4f4f6"
+                    android:textSize="10.5sp" />
+            </LinearLayout>
         </LinearLayout>
 
         <LinearLayout
             android:id="@+id/widget_secondary_row"
             android:layout_width="match_parent"
             android:layout_height="0dp"
-            android:layout_marginTop="6dp"
+            android:layout_marginTop="7dp"
             android:layout_weight="1"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <TextView
+            <LinearLayout
                 android:id="@+id/slot_4"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:background="@drawable/widget_btn_neutral"
-                android:ellipsize="end"
+                android:background="@drawable/widget_btn_amber"
                 android:gravity="center"
-                android:lineSpacingMultiplier="0.92"
-                android:maxLines="2"
-                android:paddingStart="6dp"
-                android:paddingTop="4dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="4dp"
-                android:text="Mở 10s"
-                android:textColor="#fbbf24"
-                android:textSize="11.5sp"
-                android:textStyle="bold" />
+                android:orientation="vertical"
+                android:padding="5dp">
 
-            <TextView
+                <ImageView
+                    android:id="@+id/slot_4_icon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_scene_timer"
+                    android:tint="#fcd34d" />
+
+                <TextView
+                    android:id="@+id/slot_4_label"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:ellipsize="end"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:lineSpacingMultiplier="0.92"
+                    android:maxLines="2"
+                    android:text="Mở 10s"
+                    android:textColor="#f4f4f6"
+                    android:textSize="10.5sp" />
+            </LinearLayout>
+
+            <LinearLayout
                 android:id="@+id/slot_5"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
-                android:layout_marginStart="6dp"
+                android:layout_marginStart="7dp"
                 android:layout_weight="1"
                 android:background="@drawable/widget_btn_neutral"
-                android:ellipsize="end"
                 android:gravity="center"
-                android:lineSpacingMultiplier="0.92"
-                android:maxLines="2"
-                android:paddingStart="6dp"
-                android:paddingTop="4dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="4dp"
-                android:text=""
-                android:textColor="#e4e4e7"
-                android:textSize="11.5sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
+                android:orientation="vertical"
+                android:padding="5dp"
+                android:visibility="gone">
 
-            <TextView
+                <ImageView
+                    android:id="@+id/slot_5_icon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_scene_bolt"
+                    android:tint="#e4e4e7" />
+
+                <TextView
+                    android:id="@+id/slot_5_label"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:ellipsize="end"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:lineSpacingMultiplier="0.92"
+                    android:maxLines="2"
+                    android:text=""
+                    android:textColor="#f4f4f6"
+                    android:textSize="10.5sp" />
+            </LinearLayout>
+
+            <LinearLayout
                 android:id="@+id/slot_6"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
-                android:layout_marginStart="6dp"
+                android:layout_marginStart="7dp"
                 android:layout_weight="1"
                 android:background="@drawable/widget_btn_neutral"
-                android:ellipsize="end"
                 android:gravity="center"
-                android:lineSpacingMultiplier="0.92"
-                android:maxLines="2"
-                android:paddingStart="6dp"
-                android:paddingTop="4dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="4dp"
-                android:text=""
-                android:textColor="#e4e4e7"
-                android:textSize="11.5sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
+                android:orientation="vertical"
+                android:padding="5dp"
+                android:visibility="gone">
 
-            <TextView
+                <ImageView
+                    android:id="@+id/slot_6_icon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_scene_bolt"
+                    android:tint="#e4e4e7" />
+
+                <TextView
+                    android:id="@+id/slot_6_label"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:ellipsize="end"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:lineSpacingMultiplier="0.92"
+                    android:maxLines="2"
+                    android:text=""
+                    android:textColor="#f4f4f6"
+                    android:textSize="10.5sp" />
+            </LinearLayout>
+
+            <LinearLayout
                 android:id="@+id/slot_7"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
-                android:layout_marginStart="6dp"
+                android:layout_marginStart="7dp"
                 android:layout_weight="1"
                 android:background="@drawable/widget_btn_neutral"
-                android:ellipsize="end"
                 android:gravity="center"
-                android:lineSpacingMultiplier="0.92"
-                android:maxLines="2"
-                android:paddingStart="6dp"
-                android:paddingTop="4dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="4dp"
-                android:text=""
-                android:textColor="#e4e4e7"
-                android:textSize="11.5sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
+                android:orientation="vertical"
+                android:padding="5dp"
+                android:visibility="gone">
+
+                <ImageView
+                    android:id="@+id/slot_7_icon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_scene_bolt"
+                    android:tint="#e4e4e7" />
+
+                <TextView
+                    android:id="@+id/slot_7_label"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="3dp"
+                    android:ellipsize="end"
+                    android:fontFamily="sans-serif-medium"
+                    android:gravity="center"
+                    android:lineSpacingMultiplier="0.92"
+                    android:maxLines="2"
+                    android:text=""
+                    android:textColor="#f4f4f6"
+                    android:textSize="10.5sp" />
+            </LinearLayout>
 
             <TextView
                 android:id="@+id/btn_open_app"
@@ -296,12 +426,12 @@
                 android:layout_weight="1"
                 android:background="@drawable/widget_btn_neutral"
                 android:ellipsize="end"
+                android:fontFamily="sans-serif-medium"
                 android:gravity="center"
                 android:maxLines="1"
                 android:text="Tùy chỉnh ngữ cảnh · Smart Home"
                 android:textColor="#cabca5"
                 android:textSize="11.5sp"
-                android:textStyle="bold"
                 android:visibility="gone" />
         </LinearLayout>
 
@@ -312,12 +442,12 @@
             android:layout_marginTop="8dp"
             android:background="@drawable/widget_btn_accent"
             android:ellipsize="end"
+            android:fontFamily="sans-serif-medium"
             android:gravity="center"
             android:maxLines="1"
             android:text="Mở K Studio"
             android:textColor="#09090b"
             android:textSize="12.5sp"
-            android:textStyle="bold"
             android:visibility="gone" />
     </LinearLayout>
 </FrameLayout>
