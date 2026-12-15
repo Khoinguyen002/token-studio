@@ -582,6 +582,10 @@ class DoorWidgetProvider : AppWidgetProvider() {
                 R.id.widget_refresh,
                 refreshPendingIntent(context, nonce, reqCode(widgetId, 2)),
             )
+            views.setOnClickPendingIntent(
+                R.id.widget_settings,
+                openSmartHomePendingIntent(context, reqCode(widgetId, 6), "/smart-home?section=widget"),
+            )
 
             if (expanded) {
                 bindExpandedMeta(views, state, confirm, runningScene, runningDetail)
@@ -602,7 +606,11 @@ class DoorWidgetProvider : AppWidgetProvider() {
                 views.setTextViewText(R.id.widget_cta_btn, ctaText)
                 views.setOnClickPendingIntent(
                     R.id.widget_cta_btn,
-                    openSmartHomePendingIntent(context, reqCode(widgetId, 3)),
+                    openSmartHomePendingIntent(
+                        context,
+                        reqCode(widgetId, 3),
+                        if (widgetScenes.isEmpty()) "/smart-home?section=widget" else "/smart-home",
+                    ),
                 )
             } else {
                 views.setViewVisibility(R.id.widget_cta_btn, View.GONE)
@@ -651,7 +659,7 @@ class DoorWidgetProvider : AppWidgetProvider() {
                         views.setViewVisibility(R.id.btn_open_app, View.VISIBLE)
                         views.setOnClickPendingIntent(
                             R.id.btn_open_app,
-                            openSmartHomePendingIntent(context, reqCode(widgetId, 5)),
+                            openSmartHomePendingIntent(context, reqCode(widgetId, 5), "/smart-home?section=widget"),
                         )
                     } else {
                         views.setViewVisibility(R.id.btn_open_app, View.GONE)
@@ -810,9 +818,13 @@ class DoorWidgetProvider : AppWidgetProvider() {
 
         private fun reqCode(widgetId: Int, slot: Int): Int = (widgetId * 32) + slot
 
-        private fun openSmartHomePendingIntent(context: Context, requestCode: Int): PendingIntent {
+        private fun openSmartHomePendingIntent(
+            context: Context,
+            requestCode: Int,
+            path: String = "/smart-home",
+        ): PendingIntent {
             val intent = Intent(context, MainActivity::class.java).apply {
-                putExtra(MainActivity.EXTRA_URL, "/smart-home")
+                putExtra(MainActivity.EXTRA_URL, path)
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
             return PendingIntent.getActivity(

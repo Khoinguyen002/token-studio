@@ -23,7 +23,8 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { cn } from "../lib/cn";
 import { Button } from "./ui/Button";
 
@@ -389,6 +390,68 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
   const [installedApps, setInstalledApps] = useState<InstalledAppInfo[]>([]);
   const [canOverlay, setCanOverlay] = useState<boolean>(() => bridge?.canDrawOverlays?.() ?? true);
   const [confirmReset, setConfirmReset] = useState(false);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const scrollTimerRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const [focusHighlight, setFocusHighlight] = useState(false);
+
+  const focusPanel = useCallback(() => {
+    if (scrollTimerRef.current !== null) {
+      window.clearTimeout(scrollTimerRef.current);
+    }
+    scrollTimerRef.current = window.setTimeout(() => {
+      scrollTimerRef.current = null;
+      sectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 60);
+    setFocusHighlight(true);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setFocusHighlight(false);
+    }, 1800);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollTimerRef.current !== null) {
+        window.clearTimeout(scrollTimerRef.current);
+      }
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    if (params.get("section") !== "widget") return;
+    focusPanel();
+    params.delete("section");
+    const nextSearch = params.toString();
+    navigate(nextSearch ? `${location.pathname}?${nextSearch}` : location.pathname, {
+      replace: true,
+    });
+  }, [location.pathname, location.search, navigate, focusPanel]);
+
+  useEffect(() => {
+    const onOpenUrl = (e: Event) => {
+      const raw = String((e as CustomEvent).detail ?? "");
+      try {
+        const u = new URL(raw, window.location.origin);
+        if (u.pathname === "/smart-home" && u.searchParams.get("section") === "widget") {
+          focusPanel();
+        }
+      } catch {
+        // ignore invalid url detail
+      }
+    };
+    window.addEventListener("studio-open-url", onOpenUrl);
+    return () => window.removeEventListener("studio-open-url", onOpenUrl);
+  }, [focusPanel]);
 
   const refreshDeviceState = useCallback(() => {
     const b = window.TokenStudioAndroid;
@@ -448,7 +511,14 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
 
   if (!hasBridge) {
     return (
-      <section className="rounded-2xl border border-white/[0.08] bg-agy-surface p-4 md:p-5 space-y-2">
+      <section
+        id="widget-scenes"
+        ref={sectionRef}
+        className={cn(
+          "scroll-mt-4 rounded-2xl border border-white/[0.08] bg-agy-surface p-4 md:p-5 space-y-2 transition-all duration-300",
+          focusHighlight && "border-agy-accent/50 ring-1 ring-agy-accent/40",
+        )}
+      >
         <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
           <Smartphone className="w-3.5 h-3.5 text-agy-accent" />
           <span>Widget Android & Ngữ cảnh tùy chỉnh</span>
@@ -606,7 +676,14 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
   const widgetBg: WidgetBgStyle = config.widgetBg ?? "transparent";
 
   return (
-    <section className="rounded-2xl border border-white/[0.08] bg-agy-surface p-4 md:p-5 space-y-4">
+    <section
+      id="widget-scenes"
+      ref={sectionRef}
+      className={cn(
+        "scroll-mt-4 rounded-2xl border border-white/[0.08] bg-agy-surface p-4 md:p-5 space-y-4 transition-all duration-300",
+        focusHighlight && "border-agy-accent/50 ring-1 ring-agy-accent/40",
+      )}
+    >
       <div className="flex items-start justify-between gap-3 flex-wrap">
         <div>
           <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-2">
