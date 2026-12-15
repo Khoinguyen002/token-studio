@@ -299,6 +299,7 @@ export class AgyAcpRuntimeManager {
   private activeHubLoginAccountId: string | null = null;
   private activeHubLoginLabel?: string;
   private activeHubLoginIsNew = false;
+  private orchestratorUpdateQueue: Promise<unknown> = Promise.resolve();
 
   constructor(opts: AgyRuntimeManagerOptions = {}) {
     this.sfClient = opts.sfClient;
@@ -365,55 +366,71 @@ export class AgyAcpRuntimeManager {
   async setHubOrchestratorConfig(
     patch: AgyOrchestratorUpdateBody,
   ): Promise<{ orchestrator: AgyOrchestratorConfig; status: AgyNodeStatus }> {
-    const current = this.getHubOrchestratorConfig();
-    const next = normalizeAgyOrchestratorConfig({
-      planner: patch.planner !== undefined ? patch.planner : current.planner,
-      executor: patch.executor !== undefined ? patch.executor : current.executor,
-    });
-
-    // Write to base Hub home and sync across every registered AGY account profile.
-    writeAgyOrchestratorConfig(this.agyHome, next);
-    const homes = new Set<string>([path.resolve(this.agyHome)]);
-    const accountKeys = new Set<string>();
-    for (const acc of this.profileStore.listAccounts()) {
-      accountKeys.add(`${HUB_CACHE_KEY}:${acc.id}`);
-      const profileHome = path.resolve(this.profileStore.getProfileHome(acc.id));
-      if (homes.has(profileHome)) continue;
-      homes.add(profileHome);
-      if (fs.existsSync(profileHome)) {
-        writeAgyOrchestratorConfig(profileHome, next);
-      }
+    if (!this.hubMode) {
+      throw new Error("Orchestrator configuration is only available in Hub mode.");
     }
 
-    // Update cached statuses in place so UI reflects the new config immediately.
-    for (const [key, entry] of this.probeCache) {
-      if (!key.startsWith(`${HUB_CACHE_KEY}:`)) continue;
-      entry.status = {
-        ...entry.status,
-        orchestrator: next,
-      };
-    }
-    this.persistCache();
+    const run = async (): Promise<{ orchestrator: AgyOrchestratorConfig; status: AgyNodeStatus }> => {
+      const current = this.getHubOrchestratorConfig();
+      const next = normalizeAgyOrchestratorConfig({
+        planner: patch.planner !== undefined ? patch.planner : current.planner,
+        executor: patch.executor !== undefined ? patch.executor : current.executor,
+      });
 
-    // Recycle idle ACP slots (and defer busy ones) so `agy acp` reloads settings.json.
-    if (this.hubMode) {
-      for (const slot of this.slots.values()) {
-        if (slot.accountId) accountKeys.add(`${HUB_CACHE_KEY}:${slot.accountId}`);
-      }
-      if (accountKeys.size === 0) {
-        accountKeys.add(`${HUB_CACHE_KEY}:${this.profileStore.getDefaultAccountId() ?? "default"}`);
-      }
-      await Promise.all(
-        [...accountKeys].map((key) => this.recycleNodeSlots(key, "orchestrator_config_changed")),
-      );
-    }
+      const changed = next.planner !== current.planner || next.executor !== current.executor;
 
-    const defaultAccountId = this.profileStore.getDefaultAccountId() ?? "default";
-    const cached = this.probeCache.get(`${HUB_CACHE_KEY}:${defaultAccountId}`)?.status;
-    const status = cached
-      ? this.attachHubAccountMetadata({ ...cached, orchestrator: next }, HUB_CACHE_KEY, defaultAccountId)
-      : await this.probeHub(false);
-    return { orchestrator: next, status };
+      if (changed) {
+        // Write to base Hub home and sync across every registered AGY account profile.
+        writeAgyOrchestratorConfig(this.agyHome, next);
+        const homes = new Set<string>([path.resolve(this.agyHome)]);
+        const accountKeys = new Set<string>();
+        for (const acc of this.profileStore.listAccounts()) {
+          accountKeys.add(`${HUB_CACHE_KEY}:${acc.id}`);
+          const profileHome = path.resolve(this.profileStore.getProfileHome(acc.id));
+          if (homes.has(profileHome)) continue;
+          homes.add(profileHome);
+          if (fs.existsSync(profileHome)) {
+            writeAgyOrchestratorConfig(profileHome, next);
+          }
+        }
+
+        // Update cached statuses in place so UI reflects the new config immediately.
+        for (const [key, entry] of this.probeCache) {
+          if (!key.startsWith(`${HUB_CACHE_KEY}:`)) continue;
+          entry.status = {
+            ...entry.status,
+            orchestrator: next,
+          };
+        }
+        this.persistCache();
+
+        // Recycle idle ACP slots (and defer busy ones) so `agy acp` reloads settings.json.
+        for (const slot of this.slots.values()) {
+          if (slot.accountId) accountKeys.add(`${HUB_CACHE_KEY}:${slot.accountId}`);
+        }
+        if (accountKeys.size === 0) {
+          accountKeys.add(`${HUB_CACHE_KEY}:${this.profileStore.getDefaultAccountId() ?? "default"}`);
+        }
+        await Promise.all(
+          [...accountKeys].map((key) => this.recycleNodeSlots(key, "orchestrator_config_changed")),
+        );
+      }
+
+      const latest = this.getHubOrchestratorConfig();
+      const defaultAccountId = this.profileStore.getDefaultAccountId() ?? "default";
+      const cached = this.probeCache.get(`${HUB_CACHE_KEY}:${defaultAccountId}`)?.status;
+      const status = cached
+        ? this.attachHubAccountMetadata({ ...cached, orchestrator: latest }, HUB_CACHE_KEY, defaultAccountId)
+        : await this.probeHub(false);
+      return { orchestrator: latest, status };
+    };
+
+    const nextTask = this.orchestratorUpdateQueue.then(run, run);
+    this.orchestratorUpdateQueue = nextTask.then(
+      () => undefined,
+      () => undefined,
+    );
+    return nextTask;
   }
 
   private hubCacheKey(accountId?: string | null): string {

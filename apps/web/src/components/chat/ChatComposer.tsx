@@ -368,7 +368,13 @@ export const ChatComposer = memo(function ChatComposer({
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
   const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | null>(null);
   const [modelTab, setModelTab] = useState<AdapterId>("codex");
-  const [orchestratorConfigOpen, setOrchestratorConfigOpen] = useState(false);
+  const [orchestratorConfigOverride, setOrchestratorConfigOverride] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    if (openMenu !== "model") {
+      setOrchestratorConfigOverride(null);
+    }
+  }, [openMenu]);
   const [dragActive, setDragActive] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -2064,113 +2070,142 @@ export const ChatComposer = memo(function ChatComposer({
                                 {agyNodeStatus.versionWarning}
                               </div>
                             )}
-                            {agyModels.map((m) => {
-                              const selected = isAgyAcp && m.id === model;
-                              const disabled = engineSwitchBlocked && !isAgyAcp;
-                              const levels = getModelThinkingLevels(m);
-                              const rowEffortValue =
-                                levels.length > 0
-                                  ? selected
-                                    ? activeThinkingValue
-                                    : (levels.find(
-                                        (l) =>
-                                          l.value ===
-                                          (thinkingLevel &&
-                                          levels.some((x) => x.value === thinkingLevel)
-                                            ? thinkingLevel
-                                            : m.defaultThinkingLevel),
-                                      )?.value ??
-                                        levels.find((l) => l.value === "high")?.value ??
-                                        levels[0]?.value)
-                                  : undefined;
-                              const rowEffortLabel = rowEffortValue
-                                ? (levels.find((l) => l.value === rowEffortValue)?.name ??
-                                    rowEffortValue)
-                                : null;
-                              return (
-                                <div
-                                  key={`agy:${m.id}`}
-                                  className={cn(
-                                    "group flex items-center justify-between gap-1 rounded-full h-[34px] md:h-[32px] transition-colors duration-150",
-                                    selected
-                                      ? "bg-white/[0.08] text-zinc-50 font-medium"
-                                      : "text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100",
-                                    disabled && "opacity-45",
-                                  )}
-                                >
-                                  <button
-                                    type="button"
-                                    disabled={disabled}
-                                    title={
-                                      disabled
-                                        ? "Đang chạy turn — chờ hoàn tất để chuyển sang Antigravity"
-                                        : m.description
-                                    }
-                                    onClick={() => selectAgyModel(m)}
-                                    className="flex-1 min-w-0 h-full inline-flex items-center pl-[12px] pr-1 text-left text-[12px] font-medium truncate outline-none rounded-l-full focus-visible:ring-2 focus-visible:ring-agy-accent/40 disabled:pointer-events-none"
-                                  >
-                                    <span className="truncate">{m.label}</span>
-                                  </button>
-                                  <div className="flex items-center gap-1 pr-2 shrink-0">
-                                    {levels.length > 1 && rowEffortValue ? (
-                                      <InlineEffortSelect
-                                        value={rowEffortValue}
-                                        options={levels}
-                                        selected={selected}
-                                        disabled={disabled}
-                                        ariaLabel={`Thinking level cho ${m.label}`}
-                                        onChange={(val) => selectAgyModel(m, val)}
-                                      />
-                                    ) : isAgyOrchestratorModel(m.id) && onUpdateAgyOrchestrator ? (
+                            {(() => {
+                              const canConfigOrchestrator = Boolean(
+                                onUpdateAgyOrchestrator && agyNodeStatus?.hubMode !== false,
+                              );
+                              const orchestratorIndexes: number[] = [];
+                              agyModels.forEach((item, idx) => {
+                                if (isAgyOrchestratorModel(item.id)) orchestratorIndexes.push(idx);
+                              });
+                              const selectedOrchestratorIdx = isAgyAcp
+                                ? agyModels.findIndex(
+                                    (item) => isAgyOrchestratorModel(item.id) && item.id === model,
+                                  )
+                                : -1;
+                              const configButtonIdx =
+                                selectedOrchestratorIdx >= 0
+                                  ? selectedOrchestratorIdx
+                                  : (orchestratorIndexes[0] ?? -1);
+                              const panelAnchorIdx =
+                                orchestratorIndexes[orchestratorIndexes.length - 1] ?? -1;
+                              const showOrchestratorConfig =
+                                canConfigOrchestrator &&
+                                orchestratorIndexes.length > 0 &&
+                                (orchestratorConfigOverride ?? selectedOrchestratorIdx >= 0);
+                              const hasCustomOrchestrator = Boolean(
+                                agyNodeStatus?.orchestrator?.planner ||
+                                  agyNodeStatus?.orchestrator?.executor,
+                              );
+
+                              return agyModels.map((m, mIdx) => {
+                                const selected = isAgyAcp && m.id === model;
+                                const disabled = engineSwitchBlocked && !isAgyAcp;
+                                const levels = getModelThinkingLevels(m);
+                                const rowEffortValue =
+                                  levels.length > 0
+                                    ? selected
+                                      ? activeThinkingValue
+                                      : (levels.find(
+                                          (l) =>
+                                            l.value ===
+                                            (thinkingLevel &&
+                                            levels.some((x) => x.value === thinkingLevel)
+                                              ? thinkingLevel
+                                              : m.defaultThinkingLevel),
+                                        )?.value ??
+                                          levels.find((l) => l.value === "high")?.value ??
+                                          levels[0]?.value)
+                                    : undefined;
+                                const rowEffortLabel = rowEffortValue
+                                  ? (levels.find((l) => l.value === rowEffortValue)?.name ??
+                                      rowEffortValue)
+                                  : null;
+                                return (
+                                  <div key={`agy:${m.id}`}>
+                                    <div
+                                      className={cn(
+                                        "group flex items-center justify-between gap-1 rounded-full h-[34px] md:h-[32px] transition-colors duration-150",
+                                        selected
+                                          ? "bg-white/[0.08] text-zinc-50 font-medium"
+                                          : "text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100",
+                                        disabled && "opacity-45",
+                                      )}
+                                    >
                                       <button
                                         type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          setOrchestratorConfigOpen((v) => !v);
-                                        }}
-                                        onPointerDown={(e) => e.stopPropagation()}
-                                        title="Cấu hình Planner & Executor cho Orchestrator"
-                                        aria-label="Cấu hình Planner và Executor"
-                                        className={cn(
-                                          "inline-flex items-center gap-1 rounded-full border px-2 h-[24px] md:h-[22px] text-[10.5px] font-medium transition-colors cursor-pointer",
-                                          orchestratorConfigOpen ||
-                                            Boolean(
-                                              agyNodeStatus?.orchestrator?.planner ||
-                                                agyNodeStatus?.orchestrator?.executor,
-                                            )
-                                            ? "border-agy-accent/35 bg-agy-accent/15 text-agy-accent"
-                                            : "border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:text-zinc-100 hover:border-white/[0.16]",
-                                        )}
+                                        disabled={disabled}
+                                        title={
+                                          disabled
+                                            ? "Đang chạy turn — chờ hoàn tất để chuyển sang Antigravity"
+                                            : m.description
+                                        }
+                                        onClick={() => selectAgyModel(m)}
+                                        className="flex-1 min-w-0 h-full inline-flex items-center pl-[12px] pr-1 text-left text-[12px] font-medium truncate outline-none rounded-l-full focus-visible:ring-2 focus-visible:ring-agy-accent/40 disabled:pointer-events-none"
                                       >
-                                        <SlidersHorizontal className="w-2.5 h-2.5 shrink-0" />
-                                        <span>Config</span>
+                                        <span className="truncate">{m.label}</span>
                                       </button>
-                                    ) : rowEffortLabel ? (
-                                      <span
-                                        className={cn(
-                                          "text-[10.5px] px-1",
-                                          selected ? "text-coastal-300" : "text-zinc-500",
+                                      <div className="flex items-center gap-1 pr-2 shrink-0">
+                                        {levels.length > 1 && rowEffortValue ? (
+                                          <InlineEffortSelect
+                                            value={rowEffortValue}
+                                            options={levels}
+                                            selected={selected}
+                                            disabled={disabled}
+                                            ariaLabel={`Thinking level cho ${m.label}`}
+                                            onChange={(val) => selectAgyModel(m, val)}
+                                          />
+                                        ) : canConfigOrchestrator && mIdx === configButtonIdx ? (
+                                          <button
+                                            type="button"
+                                            aria-expanded={showOrchestratorConfig}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setOrchestratorConfigOverride(!showOrchestratorConfig);
+                                            }}
+                                            onPointerDown={(e) => e.stopPropagation()}
+                                            title="Cấu hình Planner & Executor cho Orchestrator"
+                                            aria-label="Cấu hình Planner và Executor"
+                                            className={cn(
+                                              "inline-flex items-center gap-1 rounded-full border px-2 h-[24px] md:h-[22px] text-[10.5px] font-medium transition-colors cursor-pointer",
+                                              showOrchestratorConfig || hasCustomOrchestrator
+                                                ? "border-agy-accent/35 bg-agy-accent/15 text-agy-accent"
+                                                : "border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:text-zinc-100 hover:border-white/[0.16]",
+                                            )}
+                                          >
+                                            <SlidersHorizontal className="w-2.5 h-2.5 shrink-0" />
+                                            <span>Config</span>
+                                          </button>
+                                        ) : rowEffortLabel ? (
+                                          <span
+                                            className={cn(
+                                              "text-[10.5px] px-1",
+                                              selected ? "text-coastal-300" : "text-zinc-500",
+                                            )}
+                                          >
+                                            {rowEffortLabel}
+                                          </span>
+                                        ) : null}
+                                        {selected && (
+                                          <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                         )}
-                                      >
-                                        {rowEffortLabel}
-                                      </span>
-                                    ) : null}
-                                    {selected && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                                      </div>
+                                    </div>
+                                    {showOrchestratorConfig &&
+                                      mIdx === panelAnchorIdx &&
+                                      onUpdateAgyOrchestrator && (
+                                        <AgyOrchestratorConfigPanel
+                                          variant="compact"
+                                          config={agyNodeStatus?.orchestrator}
+                                          models={agyModels}
+                                          busy={agyNodeStatusLoading}
+                                          onUpdate={onUpdateAgyOrchestrator}
+                                        />
+                                      )}
                                   </div>
-                                </div>
-                              );
-                            })}
-                            {onUpdateAgyOrchestrator &&
-                              agyModels.some((m) => isAgyOrchestratorModel(m.id)) &&
-                              (orchestratorConfigOpen ||
-                                (isAgyAcp && isAgyOrchestratorModel(model))) && (
-                                <AgyOrchestratorConfigPanel
-                                  variant="compact"
-                                  config={agyNodeStatus?.orchestrator}
-                                  models={agyModels}
-                                  onUpdate={onUpdateAgyOrchestrator}
-                                />
-                              )}
+                                );
+                              });
+                            })()}
                           </>
                         ) : (
                           <div className="mx-1.5 mb-1 px-2.5 py-2 rounded-lg bg-agy-surface border border-white/[0.06] text-[11px] text-zinc-400 leading-snug">

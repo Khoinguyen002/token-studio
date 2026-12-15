@@ -7,6 +7,7 @@ import type {
   AgyHubLoginState,
   AgyNodeQuota,
   AgyNodeStatus,
+  AgyOrchestratorConfig,
   AgyOrchestratorUpdateBody,
   CodexOpenAiAccountSummary,
   CodexOpenAiStatus,
@@ -46,6 +47,7 @@ export interface RuntimeSettingsTabProps {
   onRefreshCodexOpenAiQuota?: (force?: boolean, accountId?: string) => void;
   onCodexOpenAiStatusChange?: (status: CodexOpenAiStatus | null) => void;
   onAgyHubChanged?: () => void;
+  onAgyOrchestratorChanged?: (orchestrator: AgyOrchestratorConfig, status?: AgyNodeStatus) => void;
   onSaved: () => Promise<void>;
   onToast: NotifyFn;
 }
@@ -210,6 +212,7 @@ export function RuntimeSettingsTab({
   onRefreshCodexOpenAiQuota,
   onCodexOpenAiStatusChange,
   onAgyHubChanged,
+  onAgyOrchestratorChanged,
   onSaved,
   onToast,
 }: RuntimeSettingsTabProps) {
@@ -438,7 +441,7 @@ export function RuntimeSettingsTab({
         const res = await api.updateAgyOrchestrator(patch);
         setAgyHubStatus(res.status);
         setAgyHubLogin(res.login);
-        onAgyHubChanged?.();
+        onAgyOrchestratorChanged?.(res.orchestrator, res.status);
         onToast("Đã cập nhật cấu hình Orchestrator cho toàn Hub.", "success");
       } catch (err) {
         onToast(
@@ -448,7 +451,7 @@ export function RuntimeSettingsTab({
         throw err;
       }
     },
-    [onAgyHubChanged, onToast],
+    [onAgyOrchestratorChanged, onToast],
   );
 
   const handleRefreshCodexAll = useCallback(() => {
@@ -1144,7 +1147,11 @@ export function RuntimeSettingsTab({
               <AgyOrchestratorConfigPanel
                 variant="settings"
                 config={agyHubStatus.orchestrator}
-                models={agyHubStatus.models}
+                models={
+                  agyHubStatus.models.length > 0
+                    ? agyHubStatus.models
+                    : (agyHubStatus.accounts?.find((a) => a.models.length > 0)?.models ?? [])
+                }
                 busy={agyHubBusy === "refresh"}
                 onUpdate={handleUpdateAgyOrchestrator}
               />

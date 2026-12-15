@@ -12,6 +12,13 @@ import { buildApiAssetUrl } from "../lib/api";
 import { appendDownloadParam, mediaKindFromName, previewKindFromName } from "../lib/media";
 import type { PreviewImageItem } from "./chat/ImagePreviewModal";
 import { createInlineMarkdownRegex, parseFileUriLink } from "./markdown-links";
+import {
+  buildNestedLists,
+  matchListLine,
+  measureLeadingIndent,
+  type ParsedListBlock,
+  type RawListEntry,
+} from "./markdown-lists";
 import { Button } from "./ui/Button";
 
 interface MarkdownViewProps {
@@ -428,18 +435,6 @@ function isTableSeparator(line: string): boolean {
   return /^\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(trimmed);
 }
 
-export interface ParsedListItem {
-  text: string;
-  children: ParsedListBlock[];
-}
-
-export interface ParsedListBlock {
-  kind: "list";
-  ordered: boolean;
-  start?: number;
-  items: ParsedListItem[];
-}
-
 type ParsedTextBlock =
   | { kind: "hr" }
   | { kind: "image"; alt: string; url: string }
@@ -449,77 +444,12 @@ type ParsedTextBlock =
   | { kind: "quote"; text: string }
   | { kind: "para"; text: string };
 
-interface RawListEntry {
-  indent: number;
-  ordered: boolean;
-  start: number;
-  text: string;
-}
-
-function matchListLine(line: string): RawListEntry | null {
-  const ulMatch = /^([ \t]*)[-*+]\s+(.+)$/.exec(line);
-  if (ulMatch) {
-    return {
-      indent: ulMatch[1]!.replace(/\t/g, "  ").length,
-      ordered: false,
-      start: 1,
-      text: ulMatch[2]!,
-    };
-  }
-  const olMatch = /^([ \t]*)(\d+)\.\s+(.+)$/.exec(line);
-  if (olMatch) {
-    return {
-      indent: olMatch[1]!.replace(/\t/g, "  ").length,
-      ordered: true,
-      start: Number(olMatch[2]),
-      text: olMatch[3]!,
-    };
-  }
-  return null;
-}
-
-function buildNestedLists(entries: RawListEntry[]): ParsedListBlock[] {
-  const roots: ParsedListBlock[] = [];
-  const stack: Array<{ indent: number; list: ParsedListBlock }> = [];
-
-  for (const entry of entries) {
-    while (stack.length > 0 && entry.indent < stack[stack.length - 1]!.indent) {
-      stack.pop();
-    }
-
-    const top = stack[stack.length - 1];
-    if (top && entry.indent === top.indent && top.list.ordered === entry.ordered) {
-      top.list.items.push({ text: entry.text, children: [] });
-      continue;
-    }
-
-    if (top && entry.indent === top.indent && top.list.ordered !== entry.ordered) {
-      stack.pop();
-    }
-
-    const newList: ParsedListBlock = {
-      kind: "list",
-      ordered: entry.ordered,
-      start: entry.ordered ? entry.start : undefined,
-      items: [{ text: entry.text, children: [] }],
-    };
-
-    const parent = stack[stack.length - 1];
-    if (parent && parent.list.items.length > 0) {
-      parent.list.items[parent.list.items.length - 1]!.children.push(newList);
-    } else {
-      roots.push(newList);
-    }
-    stack.push({ indent: entry.indent, list: newList });
-  }
-
-  return roots;
-}
-
 export function parseTextBlocks(text: string): ParsedTextBlock[] {
   const lines = text.split("\n");
   const blocks: ParsedTextBlock[] = [];
   let rawListEntries: RawListEntry[] = [];
+  let minListIndent = Infinity;
+  let rootListOrdered = false;
   let paraLines: string[] = [];
   let quoteLines: string[] = [];
 
@@ -539,13 +469,14 @@ export function parseTextBlocks(text: string): ParsedTextBlock[] {
     if (rawListEntries.length === 0) return;
     blocks.push(...buildNestedLists(rawListEntries));
     rawListEntries = [];
+    minListIndent = Infinity;
   };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
 
     const quoteMatch = /^\s{0,3}> ?(.*)$/.exec(line);
-    if (quoteMatch) {
+    if (quoteMatch && !(rawListEntries.length > 0 && measureLeadingIndent(line) >= minListIndent + 2)) {
       flushPara();
       flushList();
       quoteLines.push(quoteMatch[1]!);
@@ -596,10 +527,15 @@ export function parseTextBlocks(text: string): ParsedTextBlock[] {
     if (listEntry) {
       flushPara();
       if (rawListEntries.length > 0) {
-        const root = rawListEntries[0]!;
-        if (listEntry.indent <= root.indent && listEntry.ordered !== root.ordered) {
+        if (listEntry.indent < minListIndent + 2 && listEntry.ordered !== rootListOrdered) {
           flushList();
         }
+      }
+      if (rawListEntries.length === 0) {
+        minListIndent = listEntry.indent;
+        rootListOrdered = listEntry.ordered;
+      } else if (listEntry.indent < minListIndent) {
+        minListIndent = listEntry.indent;
       }
       rawListEntries.push(listEntry);
       continue;
@@ -612,12 +548,33 @@ export function parseTextBlocks(text: string): ParsedTextBlock[] {
       if (rawListEntries.length > 0) {
         const next = lines.slice(i + 1).find((l) => l.trim() !== "");
         const nextEntry = next ? matchListLine(next) : null;
-        const root = rawListEntries[0]!;
-        if (!nextEntry || (nextEntry.indent <= root.indent && nextEntry.ordered !== root.ordered)) {
+        const nextIndent = next ? measureLeadingIndent(next) : 0;
+        const isIndentedContinuation =
+          Boolean(next) &&
+          !nextEntry &&
+          nextIndent >= minListIndent + 2 &&
+          !/^[ \t]*#{1,4}\s+/.test(next!) &&
+          !/^[ \t]*([-*_])\1{2,}\s*$/.test(next!);
+        if (
+          !isIndentedContinuation &&
+          (!nextEntry ||
+            (nextEntry.indent < minListIndent + 2 && nextEntry.ordered !== rootListOrdered))
+        ) {
           flushList();
         }
       }
       continue;
+    }
+
+    // Keep indented continuation lines attached to the active list item instead of
+    // splitting the list and breaking parent <ol> numbering.
+    if (rawListEntries.length > 0) {
+      const lineIndent = measureLeadingIndent(line);
+      if (lineIndent >= minListIndent + 2) {
+        const last = rawListEntries[rawListEntries.length - 1]!;
+        last.text = `${last.text}\n${line.trim()}`;
+        continue;
+      }
     }
 
     flushList();
@@ -791,28 +748,39 @@ function renderTextBlocks(
             }
             className={`${spacingCls} ${listStyle} marker:text-zinc-500`}
           >
-            {listBlock.items.map((item, idx) => (
-              <li key={idx} className={thinking ? "leading-[1.55]" : "leading-[1.7]"}>
-                {renderInline(
-                  item.text,
-                  allowFade && fadePrefix && idx >= lastItemIdx - 1
-                    ? `${listKey}-li${idx}`
-                    : undefined,
-                  onOpenFile,
-                  onOpenImage,
-                  variant,
-                )}
-                {item.children.map((childList, cIdx) =>
-                  renderList(
-                    childList,
-                    `${listKey}-li${idx}-sub${cIdx}`,
-                    depth + 1,
-                    childList.ordered ? ulDepth : ulDepth + (listBlock.ordered ? 0 : 1),
-                    allowFade && idx === lastItemIdx && cIdx === item.children.length - 1,
-                  ),
-                )}
-              </li>
-            ))}
+            {listBlock.items.map((item, idx) => {
+              const itemLines = item.text.split("\n");
+              return (
+                <li key={idx} className={thinking ? "leading-[1.55]" : "leading-[1.7]"}>
+                  {itemLines.map((ln, lnIdx) => (
+                    <span key={lnIdx}>
+                      {lnIdx > 0 && <br />}
+                      {renderInline(
+                        ln,
+                        allowFade &&
+                          fadePrefix &&
+                          idx >= lastItemIdx - 1 &&
+                          lnIdx === itemLines.length - 1
+                          ? `${listKey}-li${idx}`
+                          : undefined,
+                        onOpenFile,
+                        onOpenImage,
+                        variant,
+                      )}
+                    </span>
+                  ))}
+                  {item.children.map((childList, cIdx) =>
+                    renderList(
+                      childList,
+                      `${listKey}-li${idx}-sub${cIdx}`,
+                      depth + 1,
+                      listBlock.ordered ? ulDepth : ulDepth + 1,
+                      allowFade && idx >= lastItemIdx - 1 && cIdx === item.children.length - 1,
+                    ),
+                  )}
+                </li>
+              );
+            })}
           </Tag>
         );
       };

@@ -62,6 +62,104 @@ export const SmoothTextBlock = memo(function SmoothTextBlock({
   );
 });
 
+/**
+ * Mounted ONLY while `ThinkingBlockView`'s `SmoothCollapse` keeps it alive.
+ * This prevents 60fps `useSmoothStream` RAF ticks while collapsed AND ensures
+ * `useLayoutEffect` pins `scrollTop` & top fade BEFORE Frame 0 paint on open.
+ */
+const ThinkingBlockBody = memo(function ThinkingBlockBody({
+  blockKey,
+  text,
+  isActiveThinking,
+  isOpen,
+  tallMaxHeight,
+  onStreamProgress,
+}: {
+  blockKey: string;
+  text: string;
+  isActiveThinking: boolean;
+  isOpen: boolean;
+  tallMaxHeight: boolean;
+  onStreamProgress?: () => void;
+}) {
+  const [showTopFade, setShowTopFade] = useState(false);
+  const thinkScrollRef = useRef<HTMLDivElement | null>(null);
+  const thinkInnerRef = useRef<HTMLDivElement | null>(null);
+  const isStickyRef = useRef(true);
+
+  const { text: smoothThinking, isStreamingVisual } = useSmoothStream(
+    text,
+    isActiveThinking && isOpen,
+    blockKey,
+  );
+
+  const pinScroll = () => {
+    const el = thinkScrollRef.current;
+    if (!el) return;
+    if (isStickyRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+    const nextFade = el.scrollHeight > el.clientHeight + 4 && el.scrollTop > 6;
+    setShowTopFade((prev) => (prev === nextFade ? prev : nextFade));
+  };
+
+  // Pin scrollTop & top-fade mask BEFORE first paint on open, and track inner growth with one RO.
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+    isStickyRef.current = true;
+    const el = thinkScrollRef.current;
+    const inner = thinkInnerRef.current;
+    if (!el || !inner) return;
+
+    pinScroll();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(pinScroll);
+    ro.observe(inner);
+    return () => ro.disconnect();
+  }, [isOpen, blockKey]);
+
+  const prevStreamLenRef = useRef(smoothThinking.length);
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+    if (prevStreamLenRef.current === smoothThinking.length) return;
+    prevStreamLenRef.current = smoothThinking.length;
+    pinScroll();
+  }, [isOpen, smoothThinking.length]);
+
+  useEffect(() => {
+    if (isOpen && isActiveThinking && onStreamProgress) {
+      onStreamProgress();
+    }
+  }, [isOpen, smoothThinking.length, isStreamingVisual, isActiveThinking, onStreamProgress]);
+
+  const handleThinkScroll = () => {
+    const el = thinkScrollRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isStickyRef.current = distFromBottom < 32;
+    const nextFade = el.scrollHeight > el.clientHeight + 4 && el.scrollTop > 6;
+    setShowTopFade((prev) => (prev === nextFade ? prev : nextFade));
+  };
+
+  return (
+    <div className="pt-1">
+      <div className="ml-1 pl-3 border-l border-white/[0.09] py-0.5">
+        <div
+          ref={thinkScrollRef}
+          onScroll={handleThinkScroll}
+          className={`overflow-y-auto overscroll-contain pr-1 ${
+            tallMaxHeight ? "max-h-48" : "max-h-28"
+          } ${showTopFade ? "agy-think-fade-top" : ""}`}
+        >
+          <div ref={thinkInnerRef}>
+            <MarkdownView content={smoothThinking} variant="thinking" />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+});
+
 const ThinkingBlockView = memo(function ThinkingBlockView({
   blockKey,
   text,
@@ -81,77 +179,20 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
 }) {
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const rawOpen = userOpen ?? autoExpand;
-  const prevOpenRef = useRef<boolean>(rawOpen);
-  // Freeze open state while an enclosing batch SmoothCollapse is gliding shut so
-  // we don't trigger a competing inner collapse (or pop open a closed thinking block).
-  const isOpen = parentClosing ? prevOpenRef.current : rawOpen;
-  prevOpenRef.current = isOpen;
+  const [committedOpen, setCommittedOpen] = useState<boolean>(rawOpen);
+  const [tallMaxHeight, setTallMaxHeight] = useState<boolean>(userOpen === true);
 
-  const [showTopFade, setShowTopFade] = useState(false);
-
-  const thinkScrollRef = useRef<HTMLDivElement | null>(null);
-  const thinkInnerRef = useRef<HTMLDivElement | null>(null);
-  const isStickyRef = useRef(true);
-
-  const { text: smoothThinking, isStreamingVisual } = useSmoothStream(
-    text,
-    isActiveThinking && isOpen,
-    blockKey,
-  );
-
-  // Reasoning goes through MarkdownView "thinking": real bold/lists/inline code
-  // plus a 6px paragraph rhythm. No more hand-rolled line normalisation.
-
-  // Pin scrollTop & top-fade mask BEFORE first paint on open (useLayoutEffect)
-  // so long thinking blocks never flash at scrollTop=0 before jumping to the bottom.
-  useLayoutEffect(() => {
-    if (!isOpen) return;
-    isStickyRef.current = true;
-    const el = thinkScrollRef.current;
-    const inner = thinkInnerRef.current;
-    if (!el || !inner) return;
-
-    const syncPin = () => {
-      if (isStickyRef.current) {
-        el.scrollTop = el.scrollHeight;
-      }
-      const nextFade = el.scrollHeight > el.clientHeight + 4 && el.scrollTop > 6;
-      setShowTopFade((prev) => (prev === nextFade ? prev : nextFade));
-    };
-
-    syncPin();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(syncPin);
-    ro.observe(inner);
-    return () => ro.disconnect();
-  }, [isOpen, blockKey]);
-
-  useLayoutEffect(() => {
-    if (!isOpen) return;
-    const el = thinkScrollRef.current;
-    if (el) {
-      if (isStickyRef.current) {
-        el.scrollTop = el.scrollHeight;
-      }
-      const nextFade = el.scrollHeight > el.clientHeight + 4 && el.scrollTop > 6;
-      setShowTopFade((prev) => (prev === nextFade ? prev : nextFade));
-    }
-  }, [isOpen, smoothThinking.length, isStreamingVisual]);
-
-  useEffect(() => {
-    if (isOpen && isActiveThinking && onStreamProgress) {
-      onStreamProgress();
-    }
-  }, [isOpen, smoothThinking.length, isStreamingVisual, isActiveThinking, onStreamProgress]);
-
-  const handleThinkScroll = () => {
-    const el = thinkScrollRef.current;
-    if (!el) return;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    isStickyRef.current = distFromBottom < 32;
-    const nextFade = el.scrollHeight > el.clientHeight + 4 && el.scrollTop > 6;
-    setShowTopFade((prev) => (prev === nextFade ? prev : nextFade));
-  };
+  // Latch open state while an enclosing batch SmoothCollapse is gliding shut so we don't
+  // run a competing inner collapse or pop open a previously-collapsed thinking block.
+  const isOpen = parentClosing ? committedOpen : rawOpen;
+  if (!parentClosing && committedOpen !== rawOpen) {
+    setCommittedOpen(rawOpen);
+  }
+  // Keep `max-h-48` latched while closing a user-expanded thinking block so closing never
+  // chops 80px off the scroll box on Frame 0 before the height animation begins.
+  if (isOpen && tallMaxHeight !== (userOpen === true)) {
+    setTallMaxHeight(userOpen === true);
+  }
 
   const title = isActiveThinking
     ? elapsedLabel
@@ -180,21 +221,14 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
       </button>
 
       <SmoothCollapse open={isOpen} lambda={13}>
-        <div className="pt-1">
-          <div className="ml-1 pl-3 border-l border-white/[0.09] py-0.5">
-            <div
-              ref={thinkScrollRef}
-              onScroll={handleThinkScroll}
-              className={`overflow-y-auto overscroll-contain pr-1 ${
-                userOpen === true ? "max-h-48" : "max-h-28"
-              } ${showTopFade ? "agy-think-fade-top" : ""}`}
-            >
-              <div ref={thinkInnerRef}>
-                <MarkdownView content={smoothThinking} variant="thinking" />
-              </div>
-            </div>
-          </div>
-        </div>
+        <ThinkingBlockBody
+          blockKey={blockKey}
+          text={text}
+          isActiveThinking={isActiveThinking}
+          isOpen={isOpen}
+          tallMaxHeight={tallMaxHeight}
+          onStreamProgress={onStreamProgress}
+        />
       </SmoothCollapse>
     </div>
   );
@@ -629,11 +663,16 @@ export const ActivityBatchView = memo(function ActivityBatchView({
   const hasAnyInterrupted = !isLive && batch.tools.some((t) => t.output === undefined);
   const displayItems = groupBatchToolsForDisplay(batch.tools);
   const showBody = !showParentHeader || isExpanded;
+  const [latchedSingleEditOpen, setLatchedSingleEditOpen] = useState(singleEditOpen);
+  if (showBody && latchedSingleEditOpen !== singleEditOpen) {
+    setLatchedSingleEditOpen(singleEditOpen);
+  }
+  const effectiveSingleEditOpen = showBody ? singleEditOpen : latchedSingleEditOpen;
 
   return (
     <div className="[overflow-anchor:none]">
-      {showParentHeader &&
-        (singleEditTool && singleEditInfo ? (
+      <SmoothCollapse open={showParentHeader} lambda={14}>
+        {singleEditTool && singleEditInfo ? (
           <EditToolRow
             tool={singleEditTool}
             editInfo={singleEditInfo}
@@ -682,14 +721,11 @@ export const ActivityBatchView = memo(function ActivityBatchView({
               <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/batch:text-zinc-300 shrink-0 transition-colors" />
             )}
           </button>
-        ))}
+        )}
+      </SmoothCollapse>
 
       <SmoothCollapse open={showBody} lambda={13}>
-        <div
-          className={`space-y-1 transition-[padding] duration-200 ease-out ${
-            showParentHeader ? "pt-1 pl-4" : ""
-          }`}
-        >
+        <div className={showParentHeader ? "pt-1 pl-4" : ""}>
           {batch.thinking && (
             <ThinkingBlockView
               key={batch.thinking.id}
@@ -704,16 +740,19 @@ export const ActivityBatchView = memo(function ActivityBatchView({
           )}
 
           {singleEditTool && singleEditInfo ? (
-            <SmoothCollapse open={singleEditOpen} lambda={14}>
-              <ToolTraceDetail
-                tool={singleEditTool}
-                relFile={singleEditInfo.relFile ?? extractRelativeToolFile(singleEditTool.input, workDir)}
-                editInfo={singleEditInfo}
-                onOpenFile={onOpenFile}
-              />
+            <SmoothCollapse open={effectiveSingleEditOpen} lambda={14}>
+              <div className={batch.thinking ? "pt-1" : undefined}>
+                <ToolTraceDetail
+                  tool={singleEditTool}
+                  relFile={singleEditInfo.relFile ?? extractRelativeToolFile(singleEditTool.input, workDir)}
+                  editInfo={singleEditInfo}
+                  onOpenFile={onOpenFile}
+                />
+              </div>
             </SmoothCollapse>
-          ) : (
-            displayItems.map((item) => {
+          ) : displayItems.length > 0 ? (
+            <div className={batch.thinking ? "pt-1 space-y-1" : "space-y-1"}>
+              {displayItems.map((item) => {
               if (item.kind === "read_group") {
                 const open = expandedItems[item.id] ?? false;
                 const anyPending = isActiveBatch && item.tools.some((t) => t.output === undefined);
@@ -861,8 +900,9 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                   </SmoothCollapse>
                 </div>
               );
-            })
-          )}
+            })}
+            </div>
+          ) : null}
         </div>
       </SmoothCollapse>
     </div>

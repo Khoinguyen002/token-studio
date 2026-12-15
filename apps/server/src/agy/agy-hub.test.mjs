@@ -602,6 +602,7 @@ test("AGY Hub orchestrator config writes settings.json and syncs across all prof
             configOptions: [
               {
                 id: "model",
+                name: "Model",
                 category: "model",
                 currentValue: "gemini-4-neon",
                 options: [
@@ -619,22 +620,29 @@ test("AGY Hub orchestrator config writes settings.json and syncs across all prof
     const mgr = new AgyAcpRuntimeManager({
       hubMode: true,
       agyHome: baseHome,
-      hubBinaryPath: "agy",
+      hubBinaryPathOverride: "/nonexistent/agy",
       spawner: mock.spawner,
-      emitEvent: () => {},
     });
 
     try {
-      const updated = await mgr.setHubOrchestratorConfig({
-        planner: "claude-opus-5-5-high",
-        executor: "gemini-4-hydrogen-medium",
-      });
+      const [first, second] = await Promise.all([
+        mgr.setHubOrchestratorConfig({
+          planner: "gemini-4-neon-xhigh",
+          executor: "gemini-4-hydrogen-high",
+        }),
+        mgr.setHubOrchestratorConfig({
+          planner: "claude-opus-5-5-high",
+          executor: "gemini-4-hydrogen-medium",
+        }),
+      ]);
 
-      assert.deepEqual(updated.orchestrator, {
+      assert.equal(first.status.installed, true);
+      assert.ok(first.status.models.length > 0);
+      assert.deepEqual(second.orchestrator, {
         planner: "claude-opus-5-5-high",
         executor: "gemini-4-hydrogen-medium",
       });
-      assert.deepEqual(updated.status.orchestrator, {
+      assert.deepEqual(second.status.orchestrator, {
         planner: "claude-opus-5-5-high",
         executor: "gemini-4-hydrogen-medium",
       });
@@ -646,6 +654,8 @@ test("AGY Hub orchestrator config writes settings.json and syncs across all prof
         planner: "claude-opus-5-5-high",
         executor: "gemini-4-hydrogen-medium",
       });
+      const stat = fs.statSync(path.join(baseHome, ".gemini", "antigravity-cli", "settings.json"));
+      assert.equal(stat.mode & 0o777, 0o600);
     } finally {
       await mgr.shutdownAll();
     }

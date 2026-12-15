@@ -125,7 +125,8 @@ export function registerAgyRoutes(app: Hono, deps: ServerDeps): void {
         login: agyManager.getHubLoginState(),
       });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+      const msg = err instanceof Error ? err.message : String(err);
+      return c.json({ error: msg }, msg.includes("Hub mode") ? 400 : 500);
     }
   });
 }

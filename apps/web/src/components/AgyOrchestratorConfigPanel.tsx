@@ -5,12 +5,17 @@ import type {
   AgyOrchestratorUpdateBody,
 } from "@studio/protocol";
 import { ChevronDown, GitBranch, Loader2, RotateCcw } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "../lib/cn";
 
 export type OrchestratorRole = "planner" | "executor";
 
-const PLANNER_CANONICAL_IDS = ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5"] as const;
+const PLANNER_CANONICAL_IDS = [
+  "gemini-4-neon",
+  "gemini-4-carbon",
+  "gemini-4-argon",
+  "claude-opus-5-5",
+] as const;
 const EXECUTOR_CANONICAL_IDS = ["gemini-4-hydrogen", "gemini-4-neon", "claude-sonnet-5-5"] as const;
 
 const EFFORT_LABELS: Record<string, string> = {
@@ -107,30 +112,6 @@ export function buildOrchestratorRoleValue(
   return cleanEff ? `${cleanId}-${cleanEff}` : cleanId;
 }
 
-function shortModelName(label: string): string {
-  return label.replace(/^Gemini\s+4\s+/i, "").replace(/^Claude\s+/i, "");
-}
-
-export function formatOrchestratorRoleSummary(
-  raw: string | undefined | null,
-  models: AgyNodeModelOption[],
-  short = false,
-): string {
-  const parsed = parseOrchestratorRoleValue(raw, models);
-  if (!parsed.modelId) {
-    return parsed.customRaw || "Mặc định";
-  }
-  const matched = models.find((m) => m.id === parsed.modelId);
-  const baseLabel = matched?.label ?? parsed.modelId;
-  const displayBase = short ? shortModelName(baseLabel) : baseLabel;
-  if (!parsed.effort) return displayBase;
-  const effLabel =
-    matched?.thinkingLevels?.find((l) => l.value === parsed.effort)?.name ??
-    EFFORT_LABELS[parsed.effort] ??
-    parsed.effort;
-  return `${displayBase} (${effLabel})`;
-}
-
 export interface AgyOrchestratorConfigPanelProps {
   config?: AgyOrchestratorConfig | null;
   models: AgyNodeModelOption[];
@@ -153,13 +134,22 @@ export function AgyOrchestratorConfigPanel({
     executor: config?.executor ?? "",
   });
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const panelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    if (savingRef.current) return;
     setDraft({
       planner: config?.planner ?? "",
       executor: config?.executor ?? "",
     });
   }, [config?.planner, config?.executor]);
+
+  useEffect(() => {
+    if (variant === "compact") {
+      panelRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }, [variant]);
 
   const plannerModels = useMemo(() => getOrchestratorRoleModels(models, "planner"), [models]);
   const executorModels = useMemo(() => getOrchestratorRoleModels(models, "executor"), [models]);
@@ -177,18 +167,22 @@ export function AgyOrchestratorConfigPanel({
   const isLocked = disabled || busy || saving;
 
   const commitPatch = async (patch: AgyOrchestratorUpdateBody) => {
+    if (savingRef.current) return;
     const prev = draft;
     const next: AgyOrchestratorConfig = {
       planner: patch.planner !== undefined ? patch.planner : prev.planner,
       executor: patch.executor !== undefined ? patch.executor : prev.executor,
     };
+    if (next.planner === prev.planner && next.executor === prev.executor) return;
     setDraft(next);
+    savingRef.current = true;
     setSaving(true);
     try {
       await onUpdate(patch);
     } catch {
       setDraft(prev);
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -197,14 +191,21 @@ export function AgyOrchestratorConfigPanel({
     role: OrchestratorRole,
     title: string,
     hint: string,
-    defaultHint: string,
     roleModels: AgyNodeModelOption[],
     parsed: ParsedOrchestratorRole,
   ) => {
     const selectedModel = parsed.modelId
       ? (models.find((m) => m.id === parsed.modelId) ?? null)
       : null;
-    const levels = selectedModel?.thinkingLevels ?? [];
+    const modelNotInRoleList =
+      Boolean(parsed.modelId) && !roleModels.some((m) => m.id === parsed.modelId);
+    const baseLevels = selectedModel?.thinkingLevels ?? [];
+    // Preserve an explicitly saved effort (e.g. `max`) even if ACP only advertises a subset.
+    const extraEffortOption: AcpConfigSelectOption | null =
+      parsed.effort && !baseLevels.some((l) => l.value === parsed.effort)
+        ? { value: parsed.effort, name: EFFORT_LABELS[parsed.effort] ?? parsed.effort }
+        : null;
+    const levels = extraEffortOption ? [...baseLevels, extraEffortOption] : baseLevels;
     const activeEffort =
       levels.length > 0
         ? pickDefaultEffortForModel(levels, parsed.effort, selectedModel?.defaultThinkingLevel)
@@ -256,6 +257,11 @@ export function AgyOrchestratorConfigPanel({
                     className="bg-agy-surface text-zinc-200"
                   >
                     {parsed.customRaw}
+                  </option>
+                )}
+                {modelNotInRoleList && (
+                  <option value={parsed.modelId} className="bg-agy-surface text-zinc-100">
+                    {selectedModel?.label ?? parsed.modelId}
                   </option>
                 )}
                 {roleModels.map((m) => (
@@ -318,7 +324,7 @@ export function AgyOrchestratorConfigPanel({
               className="w-full appearance-none rounded-lg border border-white/[0.09] bg-agy-surface pl-2.5 pr-6 h-8 text-xs font-medium text-zinc-100 cursor-pointer hover:border-white/[0.16] focus:outline-none focus:border-amber-400/50 [color-scheme:dark] disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <option value="" className="bg-agy-surface text-zinc-300">
-                Mặc định ({defaultHint})
+                Mặc định (theo gói)
               </option>
               {parsed.customRaw && (
                 <option
@@ -326,6 +332,11 @@ export function AgyOrchestratorConfigPanel({
                   className="bg-agy-surface text-zinc-200"
                 >
                   {parsed.customRaw}
+                </option>
+              )}
+              {modelNotInRoleList && (
+                <option value={parsed.modelId} className="bg-agy-surface text-zinc-100">
+                  {selectedModel?.label ?? parsed.modelId}
                 </option>
               )}
               {roleModels.map((m) => (
@@ -372,6 +383,7 @@ export function AgyOrchestratorConfigPanel({
   if (variant === "compact") {
     return (
       <div
+        ref={panelRef}
         className="mx-1.5 my-1 px-2.5 py-2 rounded-xl bg-agy-code/75 border border-white/[0.08] space-y-1.5"
         onClick={(e) => e.stopPropagation()}
         onPointerDown={(e) => e.stopPropagation()}
@@ -399,7 +411,6 @@ export function AgyOrchestratorConfigPanel({
           "planner",
           "Planner",
           "Lập kế hoạch & review",
-          "Neon",
           plannerModels,
           plannerParsed,
         )}
@@ -407,7 +418,6 @@ export function AgyOrchestratorConfigPanel({
           "executor",
           "Executor",
           "Tìm kiếm, sửa code, test",
-          "Hydrogen",
           executorModels,
           executorParsed,
         )}
@@ -449,7 +459,6 @@ export function AgyOrchestratorConfigPanel({
           "planner",
           "Planner",
           "Phân tích codebase, lập kế hoạch và review tiến độ",
-          "Gemini 4 Neon",
           plannerModels,
           plannerParsed,
         )}
@@ -457,7 +466,6 @@ export function AgyOrchestratorConfigPanel({
           "executor",
           "Executor",
           "Tìm kiếm, sửa file, chạy build và test",
-          "Gemini 4 Hydrogen",
           executorModels,
           executorParsed,
         )}

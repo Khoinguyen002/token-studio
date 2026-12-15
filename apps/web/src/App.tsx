@@ -3,6 +3,7 @@ import {
   type AdapterStatus,
   type AgyNodeQuota,
   type AgyNodeStatus,
+  type AgyOrchestratorConfig,
   type AgyOrchestratorUpdateBody,
   type CodexOpenAiStatus,
   type FleetHubInfo,
@@ -804,6 +805,27 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     [workspaceNodeId, refreshAgyNodeStatus],
   );
 
+  const applyAgyOrchestratorToCache = useCallback(
+    (orchestrator: AgyOrchestratorConfig, fallbackStatus?: AgyNodeStatus) => {
+      setAgyStatusByNode((prev) => {
+        const next: Record<string, AgyNodeStatus | null> = {};
+        for (const [k, existing] of Object.entries(prev)) {
+          next[k] = existing ? { ...existing, orchestrator } : existing;
+        }
+        if (workspaceNodeId && !next[workspaceNodeId] && fallbackStatus) {
+          next[workspaceNodeId] = { ...fallbackStatus, nodeId: workspaceNodeId, orchestrator };
+        }
+        writeCachedNodeMap(
+          AGY_STATUS_STORAGE_KEY,
+          next,
+          (s) => s.installed && s.authenticated,
+        );
+        return next;
+      });
+    },
+    [workspaceNodeId],
+  );
+
   useEffect(() => {
     if (!workspaceNodeId) return;
     const cached = agyStatusByNodeRef.current[workspaceNodeId];
@@ -813,10 +835,18 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       cached.authenticated &&
       Date.now() - cached.fetchedAt < AGY_STATUS_CLIENT_FRESH_MS
     ) {
+      // Cached status is fresh, but sync lightweight hub-wide orchestrator config in case it changed elsewhere
+      // (or pre-dates the `orchestrator` field).
+      if (cached.hubMode !== false) {
+        void api
+          .getAgyOrchestrator()
+          .then((res) => applyAgyOrchestratorToCache(res.orchestrator))
+          .catch(() => {});
+      }
       return;
     }
     void refreshAgyNodeStatus(false);
-  }, [workspaceNodeId, refreshAgyNodeStatus]);
+  }, [workspaceNodeId, refreshAgyNodeStatus, applyAgyOrchestratorToCache]);
 
   const activeAgyNodeStatus = agyStatusByNode[workspaceNodeId] ?? null;
 
@@ -824,21 +854,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     async (patch: AgyOrchestratorUpdateBody) => {
       try {
         const res = await api.updateAgyOrchestrator(patch);
-        setAgyStatusByNode((prev) => {
-          const next: Record<string, AgyNodeStatus | null> = {};
-          for (const [k, existing] of Object.entries(prev)) {
-            next[k] = existing ? { ...existing, orchestrator: res.orchestrator } : existing;
-          }
-          if (workspaceNodeId && !next[workspaceNodeId]) {
-            next[workspaceNodeId] = { ...res.status, nodeId: workspaceNodeId };
-          }
-          writeCachedNodeMap(
-            AGY_STATUS_STORAGE_KEY,
-            next,
-            (s) => s.installed && s.authenticated,
-          );
-          return next;
-        });
+        applyAgyOrchestratorToCache(res.orchestrator, res.status);
       } catch (err) {
         showToast(
           err instanceof Error ? err.message : "Không thể lưu cấu hình Orchestrator.",
@@ -847,7 +863,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         throw err;
       }
     },
-    [workspaceNodeId, showToast],
+    [applyAgyOrchestratorToCache, showToast],
   );
   const activeAgyQuota = agyQuotaByNode[workspaceNodeId] ?? null;
 
@@ -1826,6 +1842,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
               void refreshAgyNodeStatus(true);
               void refreshAgyQuota(true);
             }}
+            onAgyOrchestratorChanged={applyAgyOrchestratorToCache}
             nightDiscountActive={nightDiscountActive}
             onRefreshModels={() => refreshMeta(true)}
             onClose={() => setSettingsOpen(false)}

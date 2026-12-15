@@ -2,6 +2,7 @@ import {
   DEFAULT_PROVIDER_CONCURRENCY_LIMITS,
   type AdapterStatus,
   type AgyNodeStatus,
+  type AgyOrchestratorConfig,
   type CodexOpenAiStatus,
   type ConcurrencyProviderKey,
   type DiscoveredRule,
@@ -97,6 +98,7 @@ interface SettingsModalProps {
   agyStatusLoading?: boolean;
   onRefreshAgyStatus?: (force?: boolean) => void;
   onAgyHubChanged?: () => void;
+  onAgyOrchestratorChanged?: (orchestrator: AgyOrchestratorConfig, status?: AgyNodeStatus) => void;
   nightDiscountActive: boolean;
   onRefreshModels?: () => Promise<void>;
   onExtensionsChanged?: () => void;
@@ -229,6 +231,7 @@ export function SettingsModal({
   agyStatusLoading = false,
   onRefreshAgyStatus,
   onAgyHubChanged,
+  onAgyOrchestratorChanged,
   nightDiscountActive,
   onRefreshModels,
   onExtensionsChanged,
@@ -1313,6 +1316,7 @@ export function SettingsModal({
                 onRefreshCodexOpenAiQuota={onRefreshCodexOpenAiQuota}
                 onCodexOpenAiStatusChange={onCodexOpenAiStatusChange}
                 onAgyHubChanged={onAgyHubChanged}
+                onAgyOrchestratorChanged={onAgyOrchestratorChanged}
                 onSaved={onSaved}
                 onToast={onToast}
               />

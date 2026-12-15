@@ -177,10 +177,20 @@ export function ensureAgyHubHome(
     }
   }
 
-  fs.writeFileSync(settingsPath, `${JSON.stringify(nextSettings, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
+  const payload = `${JSON.stringify(nextSettings, null, 2)}\n`;
+  const tmpPath = `${settingsPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+    fs.chmodSync(tmpPath, 0o600);
+    fs.renameSync(tmpPath, settingsPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
+  }
 
   return agyHome;
 }

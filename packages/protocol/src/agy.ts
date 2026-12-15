@@ -152,16 +152,32 @@ export const AgyAccountSummarySchema = z.object({
 });
 export type AgyAccountSummary = z.infer<typeof AgyAccountSummarySchema>;
 
+const SAFE_ORCHESTRATOR_MODEL_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,119}$/;
+
+const AgyOrchestratorRoleValueSchema = z
+  .string()
+  .trim()
+  .max(120)
+  .refine(
+    (v) => v === "" || (SAFE_ORCHESTRATOR_MODEL_SLUG_RE.test(v) && !/orchestrator/i.test(v)),
+    "Invalid Orchestrator role model identifier.",
+  );
+
 export const AgyOrchestratorConfigSchema = z.object({
   planner: z.string().trim().max(120).default(""),
   executor: z.string().trim().max(120).default(""),
 });
 export type AgyOrchestratorConfig = z.infer<typeof AgyOrchestratorConfigSchema>;
 
-export const AgyOrchestratorUpdateBodySchema = z.object({
-  planner: z.string().trim().max(120).optional(),
-  executor: z.string().trim().max(120).optional(),
-});
+export const AgyOrchestratorUpdateBodySchema = z
+  .object({
+    planner: AgyOrchestratorRoleValueSchema.optional(),
+    executor: AgyOrchestratorRoleValueSchema.optional(),
+  })
+  .refine(
+    (d) => d.planner !== undefined || d.executor !== undefined,
+    "At least one of planner or executor must be provided.",
+  );
 export type AgyOrchestratorUpdateBody = z.infer<typeof AgyOrchestratorUpdateBodySchema>;
 
 export const AgyNodeStatusSchema = z.object({
