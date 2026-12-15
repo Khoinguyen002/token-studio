@@ -1,22 +1,68 @@
 import {
   Camera,
   Maximize2,
+  Minimize2,
   Pause,
   Play,
   RefreshCw,
+  RotateCw,
   Video,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, buildWsUrl, type CamerasStatusSnapshot } from "../lib/api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  api,
+  buildWsUrl,
+  type CameraSummary,
+  type CamerasStatusSnapshot,
+} from "../lib/api";
 import { cn } from "../lib/cn";
 import { Button } from "./ui/Button";
 
 type StreamPhase = "idle" | "connecting" | "live" | "paused" | "error";
+type StreamQuality = "hd" | "sd";
 
 interface Props {
   onToast: (message: string, kind?: "success" | "error" | "info" | "warning") => void;
+}
+
+interface LogicalCamera {
+  id: string;
+  name: string;
+  hdSrc: string;
+  sdSrc: string | null;
+  codecs: string[];
+}
+
+const QUALITY_STORAGE_KEY = "token_studio_camera_quality";
+
+function readInitialQuality(): StreamQuality {
+  try {
+    return localStorage.getItem(QUALITY_STORAGE_KEY) === "sd" ? "sd" : "hd";
+  } catch {
+    return "hd";
+  }
+}
+
+function groupLogicalCameras(raw: CameraSummary[]): LogicalCamera[] {
+  const byId = new Map(raw.map((c) => [c.id, c]));
+  const result: LogicalCamera[] = [];
+  for (const cam of raw) {
+    if (cam.id.endsWith("_sd") && byId.has(cam.id.slice(0, -3))) {
+      continue;
+    }
+    const sdPartner = byId.get(`${cam.id}_sd`);
+    result.push({
+      id: cam.id,
+      name: cam.name,
+      hdSrc: cam.id,
+      sdSrc: sdPartner ? sdPartner.id : null,
+      codecs: cam.codecs,
+    });
+  }
+  return result;
 }
 
 type ExtendedWindow = Window & {
@@ -25,7 +71,6 @@ type ExtendedWindow = Window & {
 
 type ExtendedVideoElement = HTMLVideoElement & {
   disableRemotePlayback?: boolean;
-  webkitEnterFullscreen?: () => void;
 };
 
 const VIDEO_MSE_CODECS = [
@@ -71,6 +116,11 @@ export function SmartHomeCameraCard({ onToast }: Props) {
   const [gateway, setGateway] = useState<CamerasStatusSnapshot | null>(null);
   const [loadingGateway, setLoadingGateway] = useState(true);
   const [selectedId, setSelectedId] = useState<string>("");
+  const [quality, setQuality] = useState<StreamQuality>(readInitialQuality);
+  const [videoDims, setVideoDims] = useState<{ w: number; h: number } | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [rotated, setRotated] = useState(false);
+  const [showOverlayControls, setShowOverlayControls] = useState(true);
   const [phase, setPhase] = useState<StreamPhase>("idle");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [muted, setMuted] = useState(true);
@@ -92,9 +142,10 @@ export function SmartHomeCameraCard({ onToast }: Props) {
     try {
       const res = await api.getCameras();
       setGateway(res);
+      const grouped = groupLogicalCameras(res.cameras);
       setSelectedId((prev) => {
-        if (prev && res.cameras.some((c) => c.id === prev)) return prev;
-        return res.cameras[0]?.id ?? "";
+        if (prev && grouped.some((c) => c.id === prev)) return prev;
+        return grouped[0]?.id ?? "";
       });
       if (forceReconnect) {
         retryCountRef.current = 0;
@@ -136,12 +187,35 @@ export function SmartHomeCameraCard({ onToast }: Props) {
     }
   }, [muted]);
 
-  const cameras = gateway?.cameras ?? [];
-  const activeCamera = cameras.find((c) => c.id === selectedId) ?? cameras[0] ?? null;
+  useEffect(() => {
+    if (!expanded) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setExpanded(false);
+        setRotated(false);
+        setShowOverlayControls(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [expanded]);
+
+  const logicalCameras = useMemo(
+    () => groupLogicalCameras(gateway?.cameras ?? []),
+    [gateway?.cameras],
+  );
+  const activeCamera =
+    logicalCameras.find((c) => c.id === selectedId) ?? logicalCameras[0] ?? null;
+  const activeSrc = activeCamera
+    ? quality === "sd" && activeCamera.sdSrc
+      ? activeCamera.sdSrc
+      : activeCamera.hdSrc
+    : "";
   const wantAudio = !muted && !audioUnsupported;
 
   useEffect(() => {
-    if (!gateway?.available || !activeCamera) {
+    setVideoDims(null);
+    if (!gateway?.available || !activeSrc) {
       setPhase("idle");
       return;
     }
@@ -268,13 +342,21 @@ export function SmartHomeCameraCard({ onToast }: Props) {
       appendNext();
     };
 
+    const syncDims = () => {
+      if (!disposed && video.videoWidth > 0 && video.videoHeight > 0) {
+        setVideoDims({ w: video.videoWidth, h: video.videoHeight });
+      }
+    };
+
     const onVideoTryPlay = () => {
       if (disposed) return;
+      syncDims();
       void video.play().catch(() => {});
     };
 
     const onVideoLive = () => {
       if (disposed) return;
+      syncDims();
       hasDecodedFrame = true;
       clearWatchdog();
       retryCountRef.current = 0;
@@ -297,13 +379,14 @@ export function SmartHomeCameraCard({ onToast }: Props) {
 
     video.addEventListener("loadedmetadata", onVideoTryPlay);
     video.addEventListener("canplay", onVideoTryPlay);
+    video.addEventListener("resize", syncDims);
     video.addEventListener("loadeddata", onVideoLive);
     video.addEventListener("playing", onVideoLive);
     video.addEventListener("error", onVideoError);
 
     const onSourceOpen = () => {
       if (disposed) return;
-      const wsUrl = buildWsUrl(`/ws/camera?src=${encodeURIComponent(activeCamera.id)}`);
+      const wsUrl = buildWsUrl(`/ws/camera?src=${encodeURIComponent(activeSrc)}`);
       ws = new WebSocket(wsUrl);
       ws.binaryType = "arraybuffer";
 
@@ -420,6 +503,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
       ms.removeEventListener("sourceopen", onSourceOpen);
       video.removeEventListener("loadedmetadata", onVideoTryPlay);
       video.removeEventListener("canplay", onVideoTryPlay);
+      video.removeEventListener("resize", syncDims);
       video.removeEventListener("loadeddata", onVideoLive);
       video.removeEventListener("playing", onVideoLive);
       video.removeEventListener("error", onVideoError);
@@ -457,7 +541,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
         URL.revokeObjectURL(objectUrl);
       }
     };
-  }, [gateway?.available, activeCamera, paused, pageVisible, connectNonce, wantAudio]);
+  }, [gateway?.available, activeSrc, paused, pageVisible, connectNonce, wantAudio]);
 
   const handleToggleMute = () => {
     if (muted && audioUnsupported) {
@@ -477,8 +561,32 @@ export function SmartHomeCameraCard({ onToast }: Props) {
     }
   };
 
+  const handleSelectQuality = (next: StreamQuality) => {
+    if (next === quality) return;
+    retryCountRef.current = 0;
+    setErrorMessage(null);
+    setPaused(false);
+    setQuality(next);
+    try {
+      localStorage.setItem(QUALITY_STORAGE_KEY, next);
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const handleToggleExpanded = () => {
+    setExpanded((prev) => {
+      const next = !prev;
+      if (!next) {
+        setRotated(false);
+      }
+      setShowOverlayControls(true);
+      return next;
+    });
+  };
+
   const handleReconnect = () => {
-    if (!gateway?.available || !activeCamera) {
+    if (!gateway?.available || !activeSrc) {
       void loadGateway(true);
       return;
     }
@@ -502,7 +610,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
     const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-    const filename = `${activeCamera?.id ?? "camera"}-${ts}.png`;
+    const filename = `${activeSrc || activeCamera?.id || "camera"}-${ts}.png`;
     const triggerDownload = (href: string, revoke: boolean) => {
       const a = document.createElement("a");
       a.href = href;
@@ -525,28 +633,6 @@ export function SmartHomeCameraCard({ onToast }: Props) {
     }, "image/png");
   };
 
-  const handleFullscreen = () => {
-    const stage = stageRef.current;
-    const video = videoRef.current as ExtendedVideoElement | null;
-    if (document.fullscreenElement) {
-      void document.exitFullscreen?.();
-      return;
-    }
-    if (stage?.requestFullscreen) {
-      void stage.requestFullscreen().catch(() => {
-        video?.webkitEnterFullscreen?.();
-      });
-      return;
-    }
-    if (video?.requestFullscreen) {
-      void video.requestFullscreen().catch(() => {
-        video.webkitEnterFullscreen?.();
-      });
-      return;
-    }
-    video?.webkitEnterFullscreen?.();
-  };
-
   if (loadingGateway && !gateway) {
     return (
       <section className="rounded-2xl border border-white/[0.08] bg-agy-surface p-4 flex items-center justify-between gap-3">
@@ -559,7 +645,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
     );
   }
 
-  if (!gateway?.available || cameras.length === 0) {
+  if (!gateway?.available || logicalCameras.length === 0) {
     return (
       <section className="rounded-2xl border border-white/[0.08] bg-agy-surface p-4 flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -592,143 +678,261 @@ export function SmartHomeCameraCard({ onToast }: Props) {
             ? "Mất kết nối"
             : "Sẵn sàng";
 
+  const effectiveQuality: StreamQuality =
+    quality === "sd" && activeCamera?.sdSrc ? "sd" : "hd";
+  const resolutionLabel = videoDims
+    ? `${videoDims.w}×${videoDims.h}`
+    : effectiveQuality === "sd"
+      ? "768×432"
+      : "2560×1440";
+  const codecSummary =
+    activeCamera && activeCamera.codecs.length > 0
+      ? activeCamera.codecs.join(" · ")
+      : "H265";
+
+  const qualitySwitch = activeCamera?.sdSrc ? (
+    <div className="inline-flex rounded-lg bg-agy-code border border-white/[0.08] p-0.5 shrink-0">
+      {(
+        [
+          { id: "hd" as const, label: "2K" },
+          { id: "sd" as const, label: "SD" },
+        ]
+      ).map((opt) => (
+        <button
+          key={opt.id}
+          type="button"
+          onClick={() => handleSelectQuality(opt.id)}
+          className={cn(
+            "px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors",
+            effectiveQuality === opt.id
+              ? "bg-agy-accent text-zinc-950 font-semibold"
+              : "text-zinc-400 hover:text-zinc-200",
+          )}
+        >
+          {opt.label}
+        </button>
+      ))}
+    </div>
+  ) : null;
+
+  const controlsCluster = (
+    <div className="flex items-center gap-1.5 flex-wrap justify-end shrink-0">
+      {qualitySwitch}
+      <Button
+        variant="secondary"
+        size="icon-sm"
+        onClick={handleTogglePause}
+        title={paused ? "Phát tiếp" : "Tạm dừng"}
+        aria-label={paused ? "Phát tiếp" : "Tạm dừng"}
+      >
+        {paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+      </Button>
+      <Button
+        variant="secondary"
+        size="icon-sm"
+        onClick={handleToggleMute}
+        title={muted ? "Bật tiếng" : "Tắt tiếng"}
+        aria-label={muted ? "Bật tiếng" : "Tắt tiếng"}
+      >
+        {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+      </Button>
+      <Button
+        variant="secondary"
+        size="icon-sm"
+        onClick={handleSnapshot}
+        title="Chụp ảnh lưu về máy"
+        aria-label="Chụp ảnh lưu về máy"
+      >
+        <Camera className="w-3.5 h-3.5" />
+      </Button>
+      <Button
+        variant="secondary"
+        size="icon-sm"
+        onClick={handleReconnect}
+        title="Kết nối lại camera"
+        aria-label="Kết nối lại camera"
+      >
+        <RefreshCw className={cn("w-3.5 h-3.5", phase === "connecting" && "animate-spin")} />
+      </Button>
+      {expanded && (
+        <Button
+          variant={rotated ? "coastal" : "secondary"}
+          size="icon-sm"
+          onClick={() => setRotated((v) => !v)}
+          title={rotated ? "Trả màn hình dọc" : "Xoay ngang 90°"}
+          aria-label={rotated ? "Trả màn hình dọc" : "Xoay ngang 90°"}
+        >
+          <RotateCw className="w-3.5 h-3.5" />
+        </Button>
+      )}
+      <Button
+        variant="secondary"
+        size="icon-sm"
+        onClick={handleToggleExpanded}
+        title={expanded ? "Thu nhỏ" : "Mở rộng toàn màn hình"}
+        aria-label={expanded ? "Thu nhỏ" : "Mở rộng toàn màn hình"}
+      >
+        {expanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+      </Button>
+      {expanded && (
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={handleToggleExpanded}
+          title="Đóng toàn màn hình"
+          aria-label="Đóng toàn màn hình"
+        >
+          <X className="w-4 h-4" />
+        </Button>
+      )}
+    </div>
+  );
+
+  const statusPill = (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium border shrink-0",
+        phase === "live"
+          ? "bg-emerald-500/12 text-emerald-300 border-emerald-400/25"
+          : phase === "connecting"
+            ? "bg-amber-500/12 text-amber-200 border-amber-400/25"
+            : phase === "error"
+              ? "bg-rose-500/12 text-rose-300 border-rose-400/25"
+              : "bg-white/[0.04] text-zinc-400 border-white/[0.08]",
+      )}
+    >
+      <span
+        className={cn(
+          "w-1.5 h-1.5 rounded-full",
+          phase === "live"
+            ? "bg-emerald-400 animate-pulse"
+            : phase === "connecting"
+              ? "bg-amber-400 animate-pulse"
+              : phase === "error"
+                ? "bg-rose-400"
+                : "bg-zinc-500",
+        )}
+      />
+      <span>{badgeLabel}</span>
+    </span>
+  );
+
+  const controlsVisibleInExpanded = showOverlayControls || phase !== "live";
+
   return (
-    <section className="rounded-2xl border border-white/[0.08] bg-agy-surface p-3.5 md:p-4 space-y-3">
-      <div className="flex items-center justify-between gap-2 flex-wrap">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-xl bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shrink-0">
-            <Video className="w-4 h-4 text-agy-accent" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold text-zinc-100 truncate">
-                {activeCamera?.name ?? "Camera"}
-              </h2>
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium border",
-                  phase === "live"
-                    ? "bg-emerald-500/12 text-emerald-300 border-emerald-400/25"
-                    : phase === "connecting"
-                      ? "bg-amber-500/12 text-amber-200 border-amber-400/25"
-                      : phase === "error"
-                        ? "bg-rose-500/12 text-rose-300 border-rose-400/25"
-                        : "bg-white/[0.04] text-zinc-400 border-white/[0.08]",
-                )}
-              >
-                <span
-                  className={cn(
-                    "w-1.5 h-1.5 rounded-full",
-                    phase === "live"
-                      ? "bg-emerald-400 animate-pulse"
-                      : phase === "connecting"
-                        ? "bg-amber-400 animate-pulse"
-                        : phase === "error"
-                          ? "bg-rose-400"
-                          : "bg-zinc-500",
-                  )}
-                />
-                <span>{badgeLabel}</span>
-              </span>
+    <section
+      className={cn(
+        expanded
+          ? "fixed inset-0 z-50 bg-black flex flex-col select-none safe-top safe-bottom"
+          : "rounded-2xl border border-white/[0.08] bg-agy-surface p-3.5 md:p-4 space-y-3",
+      )}
+    >
+      {!expanded && (
+        <>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-white/[0.04] border border-white/[0.08] flex items-center justify-center shrink-0">
+                <Video className="w-4 h-4 text-agy-accent" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-semibold text-zinc-100 truncate">
+                    {activeCamera?.name ?? "Camera"}
+                  </h2>
+                  {statusPill}
+                </div>
+                <p className="text-[10.5px] font-mono text-zinc-500 tabular-nums">
+                  {resolutionLabel} · {codecSummary} · MSE
+                </p>
+              </div>
             </div>
-            {activeCamera && activeCamera.codecs.length > 0 && (
-              <p className="text-[10.5px] font-mono text-zinc-500">
-                {activeCamera.codecs.join(" · ")} · MSE
-              </p>
-            )}
+
+            {controlsCluster}
           </div>
-        </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          <Button
-            variant="secondary"
-            size="icon-sm"
-            onClick={handleTogglePause}
-            title={paused ? "Phát tiếp" : "Tạm dừng"}
-            aria-label={paused ? "Phát tiếp" : "Tạm dừng"}
-          >
-            {paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-          </Button>
-          <Button
-            variant="secondary"
-            size="icon-sm"
-            onClick={handleToggleMute}
-            title={muted ? "Bật tiếng" : "Tắt tiếng"}
-            aria-label={muted ? "Bật tiếng" : "Tắt tiếng"}
-          >
-            {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-          </Button>
-          <Button
-            variant="secondary"
-            size="icon-sm"
-            onClick={handleSnapshot}
-            title="Chụp ảnh lưu về máy"
-            aria-label="Chụp ảnh lưu về máy"
-          >
-            <Camera className="w-3.5 h-3.5" />
-          </Button>
-          <Button
-            variant="secondary"
-            size="icon-sm"
-            onClick={handleReconnect}
-            title="Kết nối lại camera"
-            aria-label="Kết nối lại camera"
-          >
-            <RefreshCw className={cn("w-3.5 h-3.5", phase === "connecting" && "animate-spin")} />
-          </Button>
-          <Button
-            variant="secondary"
-            size="icon-sm"
-            onClick={handleFullscreen}
-            title="Toàn màn hình"
-            aria-label="Toàn màn hình"
-          >
-            <Maximize2 className="w-3.5 h-3.5" />
-          </Button>
-        </div>
-      </div>
-
-      {cameras.length > 1 && (
-        <div className="flex items-center gap-1.5 flex-wrap">
-          {cameras.map((cam) => (
-            <button
-              key={cam.id}
-              type="button"
-              onClick={() => {
-                retryCountRef.current = 0;
-                setPaused(false);
-                setAudioUnsupported(false);
-                setMuted(true);
-                setSelectedId(cam.id);
-              }}
-              className={cn(
-                "px-2.5 py-1 rounded-full text-xs border transition-colors",
-                activeCamera?.id === cam.id
-                  ? "bg-agy-accent/15 text-agy-accent border-agy-accent/35 font-medium"
-                  : "bg-agy-code text-zinc-400 border-white/[0.08] hover:text-zinc-200",
-              )}
-            >
-              {cam.name}
-            </button>
-          ))}
-        </div>
+          {logicalCameras.length > 1 && (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {logicalCameras.map((cam) => (
+                <button
+                  key={cam.id}
+                  type="button"
+                  onClick={() => {
+                    retryCountRef.current = 0;
+                    setPaused(false);
+                    setAudioUnsupported(false);
+                    setMuted(true);
+                    setSelectedId(cam.id);
+                  }}
+                  className={cn(
+                    "px-2.5 py-1 rounded-full text-xs border transition-colors",
+                    activeCamera?.id === cam.id
+                      ? "bg-agy-accent/15 text-agy-accent border-agy-accent/35 font-medium"
+                      : "bg-agy-code text-zinc-400 border-white/[0.08] hover:text-zinc-200",
+                  )}
+                >
+                  {cam.name}
+                </button>
+              ))}
+            </div>
+          )}
+        </>
       )}
 
       <div
         ref={stageRef}
-        className="relative aspect-video w-full rounded-xl bg-black border border-white/[0.08] overflow-hidden"
+        onClick={(e) => {
+          if (!expanded) return;
+          if ((e.target as HTMLElement).closest("button")) return;
+          setShowOverlayControls((v) => !v);
+        }}
+        className={cn(
+          "relative overflow-hidden bg-black",
+          expanded
+            ? "flex-1 min-h-0 w-full flex items-center justify-center"
+            : "aspect-video w-full rounded-xl border border-white/[0.08]",
+        )}
       >
+        {expanded && controlsVisibleInExpanded && (
+          <div className="absolute top-0 inset-x-0 z-20 p-3 flex items-start justify-between gap-2 flex-wrap bg-gradient-to-b from-black/85 via-black/50 to-transparent">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-zinc-100 truncate">
+                  {activeCamera?.name ?? "Camera"}
+                </h2>
+                {statusPill}
+              </div>
+              <p className="text-[10.5px] font-mono text-zinc-400 tabular-nums">
+                {resolutionLabel} · {codecSummary}
+              </p>
+            </div>
+            {controlsCluster}
+          </div>
+        )}
+
         <video
           ref={videoRef}
           autoPlay
           muted={muted}
           playsInline
           poster={TRANSPARENT_POSTER}
-          className="w-full h-full object-contain"
+          style={
+            expanded && rotated
+              ? {
+                  width: "100dvh",
+                  height: "100vw",
+                  transform: "rotate(90deg)",
+                }
+              : undefined
+          }
+          className={cn(
+            expanded && rotated
+              ? "max-w-none shrink-0 object-contain"
+              : "w-full h-full object-contain",
+          )}
         />
 
         {phase !== "live" && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-black/65 backdrop-blur-[2px] px-4 text-center">
+          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2.5 bg-black/65 backdrop-blur-[2px] px-4 text-center">
             {phase === "connecting" && (
               <>
                 <RefreshCw className="w-5 h-5 text-agy-accent animate-spin" />
