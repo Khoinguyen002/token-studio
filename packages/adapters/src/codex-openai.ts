@@ -177,6 +177,12 @@ export function buildCodexOpenAiTurnArgs(
   return args;
 }
 
+export function resolveCodexOpenAiReasoningSummary(
+  thinkingLevel?: string,
+): "detailed" | "none" {
+  return thinkingLevel?.trim().toLowerCase() === "none" ? "none" : "detailed";
+}
+
 function formatEffortLabel(raw: string): string {
   const lower = raw.trim().toLowerCase();
   switch (lower) {
@@ -1302,6 +1308,7 @@ export class CodexOpenAiAdapter implements AgentEngine {
       }
       userInputs.push({ type: "text", text: promptText, text_elements: [] });
 
+      const reasoningSummary = resolveCodexOpenAiReasoningSummary(input.thinkingLevel);
       const turnStartRes = await client.request<{ turn?: { id?: string } }>("turn/start", {
         threadId: activeThreadId,
         input: userInputs,
@@ -1309,6 +1316,7 @@ export class CodexOpenAiAdapter implements AgentEngine {
         cwd: input.workspaceRoot,
         approvalPolicy: "never",
         ...(input.thinkingLevel ? { effort: input.thinkingLevel } : {}),
+        summary: reasoningSummary,
       });
       if (turnStartRes?.turn?.id) {
         codexTurnId = turnStartRes.turn.id;

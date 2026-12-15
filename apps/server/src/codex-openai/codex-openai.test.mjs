@@ -16,6 +16,7 @@ import {
   parseEgressProxyUrl,
   probeEgressProxy,
   redactProxyUrl,
+  resolveCodexOpenAiReasoningSummary,
 } from "@studio/adapters";
 import { Hono } from "hono";
 import { AgentSessionManager, SessionCompactionError } from "../../dist/agent/sessions.js";
@@ -460,6 +461,7 @@ test("CodexOpenAiAdapter: config/env/args isolation, streaming, redaction, per-t
 
     const turnStart1 = spawns[0].received.find((m) => m.method === "turn/start");
     assert.equal(turnStart1.params.effort, "high");
+    assert.equal(turnStart1.params.summary, "detailed");
     assert.equal(turnStart1.params.input[0].type, "localImage");
     assert.equal(turnStart1.params.input[0].path, imgPath);
 
@@ -521,6 +523,8 @@ test("CodexOpenAiAdapter: config/env/args isolation, streaming, redaction, per-t
     );
     assert.equal(t2Res.externalSessionId, "thr-turn-1");
     assert.ok(spawns[1].received.some((m) => m.method === "thread/resume" && m.params.excludeTurns === true));
+    const turnStart2 = spawns[1].received.find((m) => m.method === "turn/start");
+    assert.equal(turnStart2.params.summary, "detailed");
     assert.deepEqual(approvalReplies, [{ decision: "decline" }]);
 
     const t2Usage = t2Events.find((e) => e.type === "usage");
@@ -1686,6 +1690,60 @@ test("AgentSessionManager: generates Codex-native brief title after Turn #1 with
     unsub();
     codexService.disposeAll();
     closeStudioDatabase(db);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("resolveCodexOpenAiReasoningSummary & turn/start respect thinkingLevel none", async () => {
+  assert.equal(resolveCodexOpenAiReasoningSummary(undefined), "detailed");
+  assert.equal(resolveCodexOpenAiReasoningSummary(""), "detailed");
+  assert.equal(resolveCodexOpenAiReasoningSummary("high"), "detailed");
+  assert.equal(resolveCodexOpenAiReasoningSummary("none"), "none");
+  assert.equal(resolveCodexOpenAiReasoningSummary(" NONE "), "none");
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codex-openai-summary-"));
+  const codexHome = path.join(tmpRoot, "codex-openai-home");
+  const workDir = path.join(tmpRoot, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  try {
+    const { spawner, spawns } = createMockAppServerHarness((msg, srv) => {
+      if (msg.method === "initialize") {
+        srv.sendResponse(msg.id, {});
+      } else if (msg.method === "thread/start") {
+        srv.sendResponse(msg.id, { thread: { id: "thr-none" } });
+      } else if (msg.method === "turn/start") {
+        srv.sendResponse(msg.id, { turn: { id: "t-none" } });
+        srv.sendNotification("turn/completed", {
+          threadId: "thr-none",
+          turn: { id: "t-none", status: "completed" },
+        });
+      }
+    });
+
+    const adapter = new CodexOpenAiAdapter({
+      spawner,
+      explicitCodexHome: codexHome,
+    });
+    const res = await adapter.runTurn(
+      {
+        sessionId: "sess-none",
+        turnId: "t-none",
+        prompt: "hi",
+        workspaceRoot: workDir,
+        model: "gpt-6.3-astra",
+        thinkingLevel: "none",
+        permissionMode: "acceptEdits",
+      },
+      () => {},
+      new AbortController().signal,
+    );
+    assert.equal(res.aborted, false);
+
+    const turnStart = spawns[0].received.find((m) => m.method === "turn/start");
+    assert.equal(turnStart.params.effort, "none");
+    assert.equal(turnStart.params.summary, "none");
+  } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
