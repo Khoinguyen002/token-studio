@@ -28,21 +28,27 @@ type ExtendedVideoElement = HTMLVideoElement & {
   webkitEnterFullscreen?: () => void;
 };
 
-const MSE_CODECS = [
+const VIDEO_MSE_CODECS = [
   "avc1.640029",
   "avc1.64002A",
   "avc1.640033",
   "hvc1.1.6.L153.B0",
+];
+
+const AUDIO_MSE_CODECS = [
   "mp4a.40.2",
   "mp4a.40.5",
   "flac",
   "opus",
 ];
 
+const TRANSPARENT_POSTER =
+  "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
 const MAX_RETRIES = 5;
 
-function getSupportedMseCodecs(msClass: typeof MediaSource): string[] {
-  const supported = MSE_CODECS.filter((c) =>
+function getSupportedMseCodecs(msClass: typeof MediaSource, wantAudio: boolean): string[] {
+  const supported = VIDEO_MSE_CODECS.filter((c) =>
     msClass.isTypeSupported(`video/mp4; codecs="${c}"`),
   );
   if (
@@ -50,6 +56,13 @@ function getSupportedMseCodecs(msClass: typeof MediaSource): string[] {
     msClass.isTypeSupported('video/mp4; codecs="hvc1.1.6.L120.90"')
   ) {
     supported.push("hvc1.1.6.L120.90");
+  }
+  if (supported.length > 0 && wantAudio) {
+    for (const c of AUDIO_MSE_CODECS) {
+      if (msClass.isTypeSupported(`video/mp4; codecs="${c}"`)) {
+        supported.push(c);
+      }
+    }
   }
   return supported;
 }
@@ -61,6 +74,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
   const [phase, setPhase] = useState<StreamPhase>("idle");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [muted, setMuted] = useState(true);
+  const [audioUnsupported, setAudioUnsupported] = useState(false);
   const [paused, setPaused] = useState(false);
   const [connectNonce, setConnectNonce] = useState(0);
   const [pageVisible, setPageVisible] = useState(() =>
@@ -70,6 +84,8 @@ export function SmartHomeCameraCard({ onToast }: Props) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const retryCountRef = useRef(0);
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
 
   const loadGateway = useCallback(async (forceReconnect = false) => {
     setLoadingGateway(true);
@@ -122,6 +138,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
 
   const cameras = gateway?.cameras ?? [];
   const activeCamera = cameras.find((c) => c.id === selectedId) ?? cameras[0] ?? null;
+  const wantAudio = !muted && !audioUnsupported;
 
   useEffect(() => {
     if (!gateway?.available || !activeCamera) {
@@ -144,7 +161,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
       return;
     }
 
-    const supportedCodecs = getSupportedMseCodecs(MediaSourceCtor);
+    const supportedCodecs = getSupportedMseCodecs(MediaSourceCtor, wantAudio);
     if (supportedCodecs.length === 0) {
       setPhase("error");
       setErrorMessage("Trình duyệt không hỗ trợ codec video fMP4 (H.264/H.265).");
@@ -152,19 +169,31 @@ export function SmartHomeCameraCard({ onToast }: Props) {
     }
 
     let disposed = false;
+    let manualClose = false;
     let ws: WebSocket | null = null;
     let sourceBuffer: SourceBuffer | null = null;
     let retryTimer: number | null = null;
+    let decodeWatchdog: number | null = null;
     let objectUrl: string | null = null;
-    let hasReceivedFrame = false;
+    let hasReceivedBinary = false;
+    let hasDecodedFrame = false;
+    let negotiatedMime = "";
     const queue: ArrayBuffer[] = [];
 
     const ms = new MediaSourceCtor();
     setPhase("connecting");
     setErrorMessage(null);
 
+    const clearWatchdog = () => {
+      if (decodeWatchdog !== null) {
+        window.clearTimeout(decodeWatchdog);
+        decodeWatchdog = null;
+      }
+    };
+
     const scheduleReconnect = (reason: string) => {
-      if (disposed) return;
+      if (disposed || manualClose) return;
+      clearWatchdog();
       setPhase("error");
       setErrorMessage(reason);
       if (retryCountRef.current >= MAX_RETRIES) return;
@@ -223,17 +252,54 @@ export function SmartHomeCameraCard({ onToast }: Props) {
     const onUpdateEnd = () => {
       if (disposed) return;
       if (video.buffered.length > 0) {
+        const start = video.buffered.start(0);
         const end = video.buffered.end(video.buffered.length - 1);
-        if (end - video.currentTime > 2.5) {
+        if (video.currentTime < start || end - video.currentTime > 2.5) {
           try {
-            video.currentTime = Math.max(0, end - 0.35);
+            video.currentTime = Math.max(start, end - 0.35);
           } catch {
             // ignore seek error before metadata ready
           }
         }
       }
+      if (video.paused && !paused && video.readyState >= 2) {
+        void video.play().catch(() => {});
+      }
       appendNext();
     };
+
+    const onVideoTryPlay = () => {
+      if (disposed) return;
+      void video.play().catch(() => {});
+    };
+
+    const onVideoLive = () => {
+      if (disposed) return;
+      hasDecodedFrame = true;
+      clearWatchdog();
+      retryCountRef.current = 0;
+      setPhase("live");
+      setErrorMessage(null);
+    };
+
+    const onVideoError = () => {
+      if (disposed) return;
+      clearWatchdog();
+      manualClose = true;
+      const code = video.error?.code ?? 0;
+      const detail = video.error?.message?.trim();
+      setPhase("error");
+      setErrorMessage(
+        `Lỗi giải mã video (code=${code}${detail ? `: ${detail}` : ""}${negotiatedMime ? ` · ${negotiatedMime}` : ""}).`,
+      );
+      ws?.close();
+    };
+
+    video.addEventListener("loadedmetadata", onVideoTryPlay);
+    video.addEventListener("canplay", onVideoTryPlay);
+    video.addEventListener("loadeddata", onVideoLive);
+    video.addEventListener("playing", onVideoLive);
+    video.addEventListener("error", onVideoError);
 
     const onSourceOpen = () => {
       if (disposed) return;
@@ -253,11 +319,14 @@ export function SmartHomeCameraCard({ onToast }: Props) {
             const msg = JSON.parse(ev.data) as { type?: string; value?: string };
             if (msg.type === "error") {
               scheduleReconnect(msg.value || "Camera gateway đang ngoại tuyến");
+              manualClose = true;
               ws?.close();
               return;
             }
             if (msg.type === "mse" && msg.value) {
+              negotiatedMime = msg.value;
               if (!MediaSourceCtor.isTypeSupported(msg.value)) {
+                manualClose = true;
                 retryCountRef.current = MAX_RETRIES;
                 setPhase("error");
                 setErrorMessage(
@@ -285,12 +354,32 @@ export function SmartHomeCameraCard({ onToast }: Props) {
         }
 
         if (ev.data instanceof ArrayBuffer) {
-          if (!hasReceivedFrame) {
-            hasReceivedFrame = true;
-            retryCountRef.current = 0;
-            setPhase("live");
-            setErrorMessage(null);
-            void video.play().catch(() => {});
+          if (!hasReceivedBinary) {
+            hasReceivedBinary = true;
+            decodeWatchdog = window.setTimeout(() => {
+              if (disposed || hasDecodedFrame) return;
+              if (video.readyState >= 2 || video.videoWidth > 0) {
+                onVideoLive();
+                return;
+              }
+              manualClose = true;
+              if (wantAudio) {
+                setAudioUnsupported(true);
+                setMuted(true);
+                onToastRef.current(
+                  "Camera này không có luồng tiếng RTSP — tự chuyển sang chỉ hình ảnh.",
+                  "warning",
+                );
+                ws?.close();
+                return;
+              }
+              retryCountRef.current = MAX_RETRIES;
+              setPhase("error");
+              setErrorMessage(
+                `Không giải mã được khung hình (${negotiatedMime || "MSE"}, readyState=${video.readyState}).`,
+              );
+              ws?.close();
+            }, wantAudio ? 4500 : 5000);
           }
           if (queue.length > 30) {
             queue.splice(0, queue.length - 10);
@@ -325,8 +414,15 @@ export function SmartHomeCameraCard({ onToast }: Props) {
 
     return () => {
       disposed = true;
+      manualClose = true;
+      clearWatchdog();
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       ms.removeEventListener("sourceopen", onSourceOpen);
+      video.removeEventListener("loadedmetadata", onVideoTryPlay);
+      video.removeEventListener("canplay", onVideoTryPlay);
+      video.removeEventListener("loadeddata", onVideoLive);
+      video.removeEventListener("playing", onVideoLive);
+      video.removeEventListener("error", onVideoError);
       if (sourceBuffer) {
         sourceBuffer.removeEventListener("updateend", onUpdateEnd);
         sourceBuffer = null;
@@ -361,7 +457,15 @@ export function SmartHomeCameraCard({ onToast }: Props) {
         URL.revokeObjectURL(objectUrl);
       }
     };
-  }, [gateway?.available, activeCamera, paused, pageVisible, connectNonce]);
+  }, [gateway?.available, activeCamera, paused, pageVisible, connectNonce, wantAudio]);
+
+  const handleToggleMute = () => {
+    if (muted && audioUnsupported) {
+      onToastRef.current("Camera này không gửi audio qua RTSP (chỉ xem hình).", "info");
+      return;
+    }
+    setMuted((v) => !v);
+  };
 
   const handleTogglePause = () => {
     if (paused) {
@@ -548,7 +652,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
           <Button
             variant="secondary"
             size="icon-sm"
-            onClick={() => setMuted((v) => !v)}
+            onClick={handleToggleMute}
             title={muted ? "Bật tiếng" : "Tắt tiếng"}
             aria-label={muted ? "Bật tiếng" : "Tắt tiếng"}
           >
@@ -593,6 +697,8 @@ export function SmartHomeCameraCard({ onToast }: Props) {
               onClick={() => {
                 retryCountRef.current = 0;
                 setPaused(false);
+                setAudioUnsupported(false);
+                setMuted(true);
                 setSelectedId(cam.id);
               }}
               className={cn(
@@ -617,6 +723,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
           autoPlay
           muted={muted}
           playsInline
+          poster={TRANSPARENT_POSTER}
           className="w-full h-full object-contain"
         />
 
