@@ -6,11 +6,11 @@ import {
   FileCode2,
   X,
 } from "lucide-react";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useSmoothStream } from "../../hooks/useSmoothStream";
 import { cn } from "../../lib/cn";
 import { MarkdownView } from "../MarkdownView";
-import { FadeExit } from "../ui/SmoothHeight";
+import { SmoothCollapse } from "../ui/SmoothHeight";
 import type { PreviewImageItem } from "./ImagePreviewModal";
 import {
   describeSingleToolRow,
@@ -68,7 +68,7 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
   elapsedLabel,
   isActiveThinking,
   autoExpand,
-  overlayOnExit = false,
+  parentClosing = false,
   onStreamProgress,
 }: {
   blockKey: string;
@@ -76,22 +76,22 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
   elapsedLabel?: string | null;
   isActiveThinking: boolean;
   autoExpand: boolean;
-  overlayOnExit?: boolean;
+  parentClosing?: boolean;
   onStreamProgress?: () => void;
 }) {
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const isOpen = userOpen ?? autoExpand;
+  const rawOpen = userOpen ?? autoExpand;
+  const prevOpenRef = useRef<boolean>(rawOpen);
+  // Freeze open state while an enclosing batch SmoothCollapse is gliding shut so
+  // we don't trigger a competing inner collapse (or pop open a closed thinking block).
+  const isOpen = parentClosing ? prevOpenRef.current : rawOpen;
+  prevOpenRef.current = isOpen;
+
   const [showTopFade, setShowTopFade] = useState(false);
 
   const thinkScrollRef = useRef<HTMLDivElement | null>(null);
   const thinkInnerRef = useRef<HTMLDivElement | null>(null);
   const isStickyRef = useRef(true);
-
-  useEffect(() => {
-    if (isOpen) {
-      isStickyRef.current = true;
-    }
-  }, [isOpen, blockKey]);
 
   const { text: smoothThinking, isStreamingVisual } = useSmoothStream(
     text,
@@ -102,9 +102,11 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
   // Reasoning goes through MarkdownView "thinking": real bold/lists/inline code
   // plus a 6px paragraph rhythm. No more hand-rolled line normalisation.
 
-  // Keep thinking viewport pinned to latest streamed line while inner markdown grows
-  useEffect(() => {
+  // Pin scrollTop & top-fade mask BEFORE first paint on open (useLayoutEffect)
+  // so long thinking blocks never flash at scrollTop=0 before jumping to the bottom.
+  useLayoutEffect(() => {
     if (!isOpen) return;
+    isStickyRef.current = true;
     const el = thinkScrollRef.current;
     const inner = thinkInnerRef.current;
     if (!el || !inner) return;
@@ -124,7 +126,7 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
     return () => ro.disconnect();
   }, [isOpen, blockKey]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isOpen) return;
     const el = thinkScrollRef.current;
     if (el) {
@@ -134,7 +136,10 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
       const nextFade = el.scrollHeight > el.clientHeight + 4 && el.scrollTop > 6;
       setShowTopFade((prev) => (prev === nextFade ? prev : nextFade));
     }
-    if (isActiveThinking && onStreamProgress) {
+  }, [isOpen, smoothThinking.length, isStreamingVisual]);
+
+  useEffect(() => {
+    if (isOpen && isActiveThinking && onStreamProgress) {
       onStreamProgress();
     }
   }, [isOpen, smoothThinking.length, isStreamingVisual, isActiveThinking, onStreamProgress]);
@@ -157,7 +162,7 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
       : "Thought";
 
   return (
-    <div className="space-y-1">
+    <div>
       <button
         type="button"
         aria-expanded={isOpen}
@@ -174,21 +179,23 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
         )}
       </button>
 
-      <FadeExit open={isOpen} overlayOnExit={overlayOnExit}>
-        <div className="ml-1 pl-3 border-l border-white/[0.09] py-0.5">
-          <div
-            ref={thinkScrollRef}
-            onScroll={handleThinkScroll}
-            className={`overflow-y-auto overscroll-contain pr-1 ${
-              userOpen === true ? "max-h-48" : "max-h-28"
-            } ${showTopFade ? "agy-think-fade-top" : ""}`}
-          >
-            <div ref={thinkInnerRef}>
-              <MarkdownView content={smoothThinking} variant="thinking" />
+      <SmoothCollapse open={isOpen} lambda={13}>
+        <div className="pt-1">
+          <div className="ml-1 pl-3 border-l border-white/[0.09] py-0.5">
+            <div
+              ref={thinkScrollRef}
+              onScroll={handleThinkScroll}
+              className={`overflow-y-auto overscroll-contain pr-1 ${
+                userOpen === true ? "max-h-48" : "max-h-28"
+              } ${showTopFade ? "agy-think-fade-top" : ""}`}
+            >
+              <div ref={thinkInnerRef}>
+                <MarkdownView content={smoothThinking} variant="thinking" />
+              </div>
             </div>
           </div>
         </div>
-      </FadeExit>
+      </SmoothCollapse>
     </div>
   );
 });
@@ -536,7 +543,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
 
     if (editInfo) {
       return (
-        <div className="space-y-1 [overflow-anchor:none]">
+        <div className="[overflow-anchor:none]">
           <EditToolRow
             tool={tool}
             editInfo={editInfo}
@@ -547,20 +554,22 @@ export const ActivityBatchView = memo(function ActivityBatchView({
             onToggle={() => toggleItem(tool.id)}
             onOpenFile={onOpenFile}
           />
-          <FadeExit open={open} overlayOnExit>
-            <ToolTraceDetail
-              tool={tool}
-              relFile={editInfo.relFile ?? relFile}
-              editInfo={editInfo}
-              onOpenFile={onOpenFile}
-            />
-          </FadeExit>
+          <SmoothCollapse open={open} lambda={14}>
+            <div className="pt-1">
+              <ToolTraceDetail
+                tool={tool}
+                relFile={editInfo.relFile ?? relFile}
+                editInfo={editInfo}
+                onOpenFile={onOpenFile}
+              />
+            </div>
+          </SmoothCollapse>
         </div>
       );
     }
 
     return (
-      <div className="space-y-1 [overflow-anchor:none]">
+      <div className="[overflow-anchor:none]">
         <button
           type="button"
           onClick={() => toggleItem(tool.id)}
@@ -598,12 +607,12 @@ export const ActivityBatchView = memo(function ActivityBatchView({
             <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/row:text-zinc-300 shrink-0 transition-colors" />
           )}
         </button>
-        <FadeExit open={open} overlayOnExit>
-          <div className="space-y-1">
+        <SmoothCollapse open={open} lambda={14}>
+          <div className="pt-1 space-y-1">
             {/(^|__|:)schedule$/.test(tool.name) && <ScheduleToolDetail tool={tool} />}
             <ToolTraceDetail tool={tool} relFile={relFile} onOpenFile={onOpenFile} />
           </div>
-        </FadeExit>
+        </SmoothCollapse>
       </div>
     );
   }
@@ -622,7 +631,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
   const showBody = !showParentHeader || isExpanded;
 
   return (
-    <div className="space-y-1 [overflow-anchor:none]">
+    <div className="[overflow-anchor:none]">
       {showParentHeader &&
         (singleEditTool && singleEditInfo ? (
           <EditToolRow
@@ -675,10 +684,10 @@ export const ActivityBatchView = memo(function ActivityBatchView({
           </button>
         ))}
 
-      <FadeExit open={showBody} overlayOnExit>
+      <SmoothCollapse open={showBody} lambda={13}>
         <div
           className={`space-y-1 transition-[padding] duration-200 ease-out ${
-            showParentHeader ? "pl-4" : ""
+            showParentHeader ? "pt-1 pl-4" : ""
           }`}
         >
           {batch.thinking && (
@@ -689,20 +698,20 @@ export const ActivityBatchView = memo(function ActivityBatchView({
               elapsedLabel={thinkingElapsed}
               isActiveThinking={isActiveBatch && batch.tools.length === 0}
               autoExpand={isActiveBatch}
-              overlayOnExit={!showParentHeader}
+              parentClosing={showParentHeader && !showBody}
               onStreamProgress={onStreamProgress}
             />
           )}
 
           {singleEditTool && singleEditInfo ? (
-            singleEditOpen && (
+            <SmoothCollapse open={singleEditOpen} lambda={14}>
               <ToolTraceDetail
                 tool={singleEditTool}
                 relFile={singleEditInfo.relFile ?? extractRelativeToolFile(singleEditTool.input, workDir)}
                 editInfo={singleEditInfo}
                 onOpenFile={onOpenFile}
               />
-            )
+            </SmoothCollapse>
           ) : (
             displayItems.map((item) => {
               if (item.kind === "read_group") {
@@ -711,7 +720,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                 const anyInterrupted = !isLive && item.tools.some((t) => t.output === undefined);
                 const anyErr = item.tools.some((t) => t.isError);
                 return (
-                  <div key={item.id} className="space-y-1">
+                  <div key={item.id}>
                     <button
                       type="button"
                       onClick={() => toggleItem(item.id)}
@@ -733,52 +742,56 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                       )}
                     </button>
 
-                    {open && (
-                      <div className="pl-3.5 border-l border-white/[0.08] space-y-1">
-                        {item.tools.map((t) => {
-                          const rel = extractRelativeToolFile(t.input, workDir);
-                          const subOpen = expandedItems[t.id] ?? false;
-                          const subInterrupted = !isLive && t.output === undefined;
-                          return (
-                            <div key={t.id}>
-                              <div className="flex items-center gap-2 py-0.5">
-                                <button
-                                  type="button"
-                                  onClick={() => toggleItem(t.id)}
-                                  className="inline-flex items-center gap-1.5 text-[12px] text-zinc-400 hover:text-zinc-200 transition-colors text-left min-w-0"
-                                >
-                                  <span className="truncate font-mono">
-                                    {rel ?? describeSingleToolRow(t, workDir, isActiveBatch)}
-                                  </span>
-                                  {t.isError && <AlertCircle className="w-3 h-3 text-rose-400 shrink-0" />}
-                                  {subInterrupted && (
-                                    <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
-                                      (interrupted)
-                                    </span>
-                                  )}
-                                  {subOpen ? (
-                                    <ChevronDown className="w-3 h-3 text-zinc-500 shrink-0" />
-                                  ) : (
-                                    <ChevronRight className="w-3 h-3 text-zinc-500/70 shrink-0" />
-                                  )}
-                                </button>
-                                {rel && (
+                    <SmoothCollapse open={open} lambda={14}>
+                      <div className="pt-1">
+                        <div className="pl-3.5 border-l border-white/[0.08] space-y-1">
+                          {item.tools.map((t) => {
+                            const rel = extractRelativeToolFile(t.input, workDir);
+                            const subOpen = expandedItems[t.id] ?? false;
+                            const subInterrupted = !isLive && t.output === undefined;
+                            return (
+                              <div key={t.id}>
+                                <div className="flex items-center gap-2 py-0.5">
                                   <button
                                     type="button"
-                                    onClick={() => onOpenFile(rel)}
-                                    title="Open file in Workspace Drawer"
-                                    className="text-[10.5px] text-zinc-500 hover:text-amber-300 transition-colors shrink-0"
+                                    onClick={() => toggleItem(t.id)}
+                                    className="inline-flex items-center gap-1.5 text-[12px] text-zinc-400 hover:text-zinc-200 transition-colors text-left min-w-0"
                                   >
-                                    Open
+                                    <span className="truncate font-mono">
+                                      {rel ?? describeSingleToolRow(t, workDir, isActiveBatch)}
+                                    </span>
+                                    {t.isError && <AlertCircle className="w-3 h-3 text-rose-400 shrink-0" />}
+                                    {subInterrupted && (
+                                      <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
+                                        (interrupted)
+                                      </span>
+                                    )}
+                                    {subOpen ? (
+                                      <ChevronDown className="w-3 h-3 text-zinc-500 shrink-0" />
+                                    ) : (
+                                      <ChevronRight className="w-3 h-3 text-zinc-500/70 shrink-0" />
+                                    )}
                                   </button>
-                                )}
+                                  {rel && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenFile(rel)}
+                                      title="Open file in Workspace Drawer"
+                                      className="text-[10.5px] text-zinc-500 hover:text-amber-300 transition-colors shrink-0"
+                                    >
+                                      Open
+                                    </button>
+                                  )}
+                                </div>
+                                <SmoothCollapse open={subOpen} lambda={15}>
+                                  <ToolTraceDetail tool={t} relFile={rel} onOpenFile={onOpenFile} />
+                                </SmoothCollapse>
                               </div>
-                              {subOpen && <ToolTraceDetail tool={t} relFile={rel} onOpenFile={onOpenFile} />}
-                            </div>
-                          );
-                        })}
+                            );
+                          })}
+                        </div>
                       </div>
-                    )}
+                    </SmoothCollapse>
                   </div>
                 );
               }
@@ -791,7 +804,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
               const editInfo = parseToolEditInfo(tool, workDir);
               const open = expandedItems[tool.id] ?? false;
               return (
-                <div key={tool.id} className="space-y-1">
+                <div key={tool.id}>
                   {editInfo ? (
                     <EditToolRow
                       tool={tool}
@@ -836,20 +849,22 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                     </button>
                   )}
                   {/(^|__|:)schedule$/.test(tool.name) && <ScheduleToolDetail tool={tool} />}
-                  {open && (
-                    <ToolTraceDetail
-                      tool={tool}
-                      relFile={editInfo?.relFile ?? relFile}
-                      editInfo={editInfo}
-                      onOpenFile={onOpenFile}
-                    />
-                  )}
+                  <SmoothCollapse open={open} lambda={14}>
+                    <div className="pt-1">
+                      <ToolTraceDetail
+                        tool={tool}
+                        relFile={editInfo?.relFile ?? relFile}
+                        editInfo={editInfo}
+                        onOpenFile={onOpenFile}
+                      />
+                    </div>
+                  </SmoothCollapse>
                 </div>
               );
             })
           )}
         </div>
-      </FadeExit>
+      </SmoothCollapse>
     </div>
   );
 });
