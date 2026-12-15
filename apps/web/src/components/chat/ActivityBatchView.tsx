@@ -528,6 +528,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
   const [expandedItems, setExpandedItems] = useState<Record<string, boolean>>({});
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [latchedSingleEditOpen, setLatchedSingleEditOpen] = useState(false);
 
   const hasRunningTool = batch.tools.some((t) => t.output === undefined);
   const isRunning = isActiveBatch && (hasRunningTool || batch.tools.length === 0);
@@ -663,7 +664,6 @@ export const ActivityBatchView = memo(function ActivityBatchView({
   const hasAnyInterrupted = !isLive && batch.tools.some((t) => t.output === undefined);
   const displayItems = groupBatchToolsForDisplay(batch.tools);
   const showBody = !showParentHeader || isExpanded;
-  const [latchedSingleEditOpen, setLatchedSingleEditOpen] = useState(singleEditOpen);
   if (showBody && latchedSingleEditOpen !== singleEditOpen) {
     setLatchedSingleEditOpen(singleEditOpen);
   }
