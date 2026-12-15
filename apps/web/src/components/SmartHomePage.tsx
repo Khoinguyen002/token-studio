@@ -33,6 +33,7 @@ import { useVisualViewport } from "../hooks/useVisualViewport";
 import { api, buildWsUrl, initClientToken } from "../lib/api";
 import { cn } from "../lib/cn";
 import { AndroidWidgetScenesPanel } from "./AndroidWidgetScenesPanel";
+import { SmartHomeCameraCard } from "./SmartHomeCameraCard";
 import {
   ToastViewport,
   type NotifyFn,
@@ -975,6 +976,9 @@ export function SmartHomePage() {
                   </form>
                 </section>
               )}
+
+              {/* Live Camera */}
+              <SmartHomeCameraCard onToast={showToast} />
 
               {/* Door Cards */}
               {configured && (

@@ -22,6 +22,7 @@ import type { AgyAcpRuntimeManager } from "../agy/runtime-manager.js";
 import type { AndroidReleaseService } from "../android/release-service.js";
 import type { CodexOpenAiService } from "../codex-openai/service.js";
 import type { ExtMcpProxy } from "../extensions/mcp-proxy.js";
+import type { CameraGatewayService } from "../cameras/service.js";
 import type { HunonicService } from "../hunonic/service.js";
 import type { InfisicalSecretManager } from "../vault/infisical.js";
 import type { NotificationService } from "../notifications/service.js";
@@ -57,6 +58,7 @@ export interface ServerDeps {
   cfAccessVerifier: CloudflareAccessVerifier;
   notifications: NotificationService;
   androidReleases: AndroidReleaseService;
+  cameraService: CameraGatewayService;
   hunonicService: HunonicService;
   allowedHostSet: ReadonlySet<string>;
 }

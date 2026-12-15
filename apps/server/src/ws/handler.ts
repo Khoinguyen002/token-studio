@@ -3,6 +3,7 @@ import type http from "node:http";
 import { StringDecoder } from "node:string_decoder";
 import { AgentClientMessageSchema } from "@studio/protocol";
 import WebSocket, { WebSocketServer } from "ws";
+import { isValidCameraId } from "../cameras/service.js";
 import { extractClientIp } from "../notifications/service.js";
 import { assertSafeNodeId, nodePathError, normalizeNodePath } from "../nodes/paths.js";
 import {
@@ -187,6 +188,168 @@ function attachRemoteTerminalBridge(
     });
 }
 
+function attachCameraStreamBridge(
+  deps: ServerDeps,
+  browserWs: WebSocket,
+  cameraSrc: string,
+): void {
+  let upstreamWs: WebSocket | null = null;
+  let closed = false;
+  const pendingText: string[] = [];
+  let pendingBytes = 0;
+
+  let alive = true;
+  const pingTimer = setInterval(() => {
+    if (browserWs.readyState !== browserWs.OPEN) return;
+    if (!alive) {
+      browserWs.terminate();
+      return;
+    }
+    alive = false;
+    try {
+      browserWs.ping();
+    } catch {
+      // ignore
+    }
+  }, 25_000);
+  pingTimer.unref?.();
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(pingTimer);
+    if (upstreamWs) {
+      try {
+        upstreamWs.close();
+      } catch {
+        upstreamWs.terminate();
+      }
+      upstreamWs = null;
+    }
+  };
+
+  browserWs.on("pong", () => {
+    alive = true;
+  });
+
+  browserWs.on("message", (raw, isBinary) => {
+    if (closed || isBinary) return;
+    const text = Array.isArray(raw)
+      ? Buffer.concat(raw).toString("utf8")
+      : Buffer.isBuffer(raw)
+        ? raw.toString("utf8")
+        : Buffer.from(raw).toString("utf8");
+    if (upstreamWs && upstreamWs.readyState === WebSocket.OPEN) {
+      try {
+        upstreamWs.send(text);
+      } catch {
+        cleanup();
+      }
+    } else if (pendingText.length < 16 && pendingBytes + text.length <= 32 * 1024) {
+      pendingText.push(text);
+      pendingBytes += text.length;
+    }
+  });
+
+  browserWs.on("close", cleanup);
+  browserWs.on("error", cleanup);
+
+  let upstreamUrl: string;
+  try {
+    upstreamUrl = deps.cameraService.getStreamWsUrl(cameraSrc);
+  } catch {
+    if (browserWs.readyState === browserWs.OPEN) {
+      try {
+        browserWs.send(JSON.stringify({ type: "error", value: "Invalid camera id" }));
+        browserWs.close();
+      } catch {
+        // ignore
+      }
+    }
+    cleanup();
+    return;
+  }
+
+  try {
+    upstreamWs = new WebSocket(upstreamUrl, { maxPayload: 8 * 1024 * 1024 });
+  } catch {
+    if (browserWs.readyState === browserWs.OPEN) {
+      try {
+        browserWs.send(JSON.stringify({ type: "error", value: "Camera gateway offline" }));
+        browserWs.close();
+      } catch {
+        // ignore
+      }
+    }
+    cleanup();
+    return;
+  }
+
+  upstreamWs.on("open", () => {
+    if (closed || browserWs.readyState !== browserWs.OPEN || !upstreamWs) {
+      cleanup();
+      return;
+    }
+    while (pendingText.length > 0 && upstreamWs.readyState === WebSocket.OPEN) {
+      const msg = pendingText.shift();
+      if (msg !== undefined) {
+        try {
+          upstreamWs.send(msg);
+        } catch {
+          cleanup();
+          break;
+        }
+      }
+    }
+    pendingBytes = 0;
+  });
+
+  upstreamWs.on("message", (data, isBinary) => {
+    if (closed || browserWs.readyState !== browserWs.OPEN) return;
+    if (isBinary && browserWs.bufferedAmount > 4 * 1024 * 1024) {
+      return;
+    }
+    try {
+      if (isBinary) {
+        const payload = Array.isArray(data) ? Buffer.concat(data) : data;
+        browserWs.send(payload, { binary: true });
+      } else {
+        const text = Array.isArray(data)
+          ? Buffer.concat(data).toString("utf8")
+          : Buffer.isBuffer(data)
+            ? data.toString("utf8")
+            : Buffer.from(data).toString("utf8");
+        browserWs.send(text);
+      }
+    } catch {
+      cleanup();
+    }
+  });
+
+  upstreamWs.on("error", () => {
+    if (!closed && browserWs.readyState === browserWs.OPEN) {
+      try {
+        browserWs.send(JSON.stringify({ type: "error", value: "Camera gateway offline" }));
+        browserWs.close();
+      } catch {
+        // ignore
+      }
+    }
+    cleanup();
+  });
+
+  upstreamWs.on("close", () => {
+    if (!closed && browserWs.readyState === browserWs.OPEN) {
+      try {
+        browserWs.close();
+      } catch {
+        // ignore
+      }
+    }
+    cleanup();
+  });
+}
+
 export function attachWebSocketHandler(
   server: http.Server,
   deps: ServerDeps,
@@ -246,7 +409,8 @@ export function attachWebSocketHandler(
         pathname !== "/ws/terminal" &&
         pathname !== "/ws/agent" &&
         pathname !== "/ws/logs" &&
-        pathname !== "/ws/hunonic"
+        pathname !== "/ws/hunonic" &&
+        pathname !== "/ws/camera"
       ) {
         if (pathname === "/ws/workspace") {
           socket.write("HTTP/1.1 410 Gone\r\n\r\n");
@@ -308,9 +472,25 @@ export function attachWebSocketHandler(
         }
       }
 
+      let cameraSrc: string | null = null;
+      if (pathname === "/ws/camera") {
+        const rawSrc = url.searchParams.get("src")?.trim() || "";
+        if (!isValidCameraId(rawSrc)) {
+          socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        cameraSrc = rawSrc;
+      }
+
       wss.handleUpgrade(req, socket, head, (ws) => {
         if (pathname === "/ws/logs") {
           loggerBus.attachSocket(ws);
+          return;
+        }
+
+        if (pathname === "/ws/camera" && cameraSrc) {
+          attachCameraStreamBridge(deps, ws, cameraSrc);
           return;
         }
 

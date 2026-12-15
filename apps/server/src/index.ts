@@ -43,6 +43,8 @@ import type { ServerDeps } from "./routes/deps.js";
 import { registerLogRoutes } from "./routes/logs.js";
 import { registerMetaRoutes } from "./routes/meta.js";
 import { registerAndroidRoutes } from "./routes/android.js";
+import { registerCameraRoutes } from "./routes/cameras.js";
+import { CameraGatewayService } from "./cameras/service.js";
 import { registerHunonicRoutes } from "./routes/hunonic.js";
 import { HunonicService } from "./hunonic/service.js";
 import { registerNotificationRoutes } from "./routes/notifications.js";
@@ -379,6 +381,7 @@ notifications.startNodeWatcher();
 const androidReleases = new AndroidReleaseService({
   cacheDir: path.join(STUDIO_CONFIG_DIR, "cache", "android"),
 });
+const cameraService = new CameraGatewayService();
 const hunonicService = new HunonicService({
   configDir: STUDIO_CONFIG_DIR,
   loggerBus,
@@ -408,6 +411,7 @@ const deps: ServerDeps = {
   cfAccessVerifier,
   notifications,
   androidReleases,
+  cameraService,
   hunonicService,
   allowedHostSet,
 };
@@ -427,6 +431,7 @@ registerNotificationRoutes(app, deps);
 registerAndroidRoutes(app, deps);
 registerLogRoutes(app, deps);
 registerHunonicRoutes(app, deps);
+registerCameraRoutes(app, deps);
 
 // ---- Local Transparent LLM Wire Proxy & Loopback MCP Bridges (MUST be registered BEFORE static fallback `*`) ----
 app.all("/llm-proxy/*", (c) => llmProxy.handleProxyRequest(c));

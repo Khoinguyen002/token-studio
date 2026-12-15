@@ -254,6 +254,20 @@ export interface EgressProxyProbeResponse {
   error?: string;
 }
 
+export interface CameraSummary {
+  id: string;
+  name: string;
+  online: boolean;
+  activeViewers: number;
+  codecs: string[];
+}
+
+export interface CamerasStatusSnapshot {
+  available: boolean;
+  gatewayError: string | null;
+  cameras: CameraSummary[];
+}
+
 export const api = {
   // Meta & Settings
   health: () => requestJson<HealthResponse>("/api/health"),
@@ -1244,4 +1258,7 @@ export const api = {
         method: "POST",
       },
     ),
+
+  // Cameras (go2rtc MSE gateway)
+  getCameras: () => requestJson<CamerasStatusSnapshot>("/api/cameras"),
 };
