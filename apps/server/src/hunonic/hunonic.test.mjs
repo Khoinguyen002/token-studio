@@ -317,6 +317,7 @@ test("HunonicService login, command encoding, timed auto-stop cancellation, dedu
     assert.equal(snap.configured, true);
     assert.equal(snap.connected, true);
     assert.equal(snap.doors.length, 1);
+    assert.equal(snap.doors[0]?.online, true);
     assert.equal(snap.doors[0]?.presetPercent, 40);
     assert.equal(snap.account?.phoneMasked, "070***9054");
 
@@ -387,6 +388,13 @@ test("HunonicService login, command encoding, timed auto-stop cancellation, dedu
     assert.equal(kickedSnap.apiStatus, "session_kicked");
     assert.equal(kickedSnap.connected, true);
     assert.equal(kickedSnap.doors.length, 1);
+
+    // Disconnecting all brokers drops connected & door.online to false even after prior telemetry
+    b1.opts.onStatusChange({ ...b1.getState(), connected: false, subscribed: false });
+    b2.opts.onStatusChange({ ...b2.getState(), connected: false, subscribed: false });
+    const disconnectedSnap = svc.getSnapshot();
+    assert.equal(disconnectedSnap.connected, false);
+    assert.equal(disconnectedSnap.doors[0]?.online, false);
 
     // Logout clears state & file
     const loggedOut = await svc.logout("tester");

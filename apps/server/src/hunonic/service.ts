@@ -78,7 +78,7 @@ export interface PersistedHunonicSession {
 }
 
 interface DoorRuntimeState {
-  online: boolean;
+  online: boolean | null;
   position: number | null;
   motion: HunonicDoorMotion;
   locked: boolean | null;
@@ -293,7 +293,7 @@ export class HunonicService {
         homeId: d.homeId,
         homeName: d.homeName,
         version: d.version,
-        online: rt?.online ?? connected,
+        online: connected && (rt?.online ?? true),
         blocked: d.blocked,
         position: rt?.position ?? null,
         motion: rt?.motion ?? "unknown",
@@ -1197,7 +1197,7 @@ export class HunonicService {
     let rt = this.doorRuntime.get(deviceId);
     if (!rt) {
       rt = {
-        online: false,
+        online: null,
         position: null,
         motion: "unknown",
         locked: null,
