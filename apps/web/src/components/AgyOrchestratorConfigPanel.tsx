@@ -6,111 +6,28 @@ import type {
 } from "@studio/protocol";
 import { ChevronDown, GitBranch, Loader2, RotateCcw } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  buildOrchestratorRoleValue,
+  EFFORT_LABELS,
+  getOrchestratorRoleModels,
+  isAgyOrchestratorModel,
+  parseOrchestratorRoleValue,
+  pickDefaultEffortForModel,
+  type OrchestratorRole,
+  type ParsedOrchestratorRole,
+} from "../lib/agy-orchestrator";
 import { cn } from "../lib/cn";
 
-export type OrchestratorRole = "planner" | "executor";
-
-const PLANNER_CANONICAL_IDS = [
-  "gemini-4-neon",
-  "gemini-4-carbon",
-  "gemini-4-argon",
-  "claude-opus-5-5",
-] as const;
-const EXECUTOR_CANONICAL_IDS = ["gemini-4-hydrogen", "gemini-4-neon", "claude-sonnet-5-5"] as const;
-
-const EFFORT_LABELS: Record<string, string> = {
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "Extra",
-  max: "Max",
+export {
+  buildOrchestratorRoleValue,
+  EFFORT_LABELS,
+  getOrchestratorRoleModels,
+  isAgyOrchestratorModel,
+  parseOrchestratorRoleValue,
+  pickDefaultEffortForModel,
+  type OrchestratorRole,
+  type ParsedOrchestratorRole,
 };
-
-const EFFORT_SUFFIX_RE = /^(.+)-(low|medium|high|xhigh|max)$/i;
-
-export function isAgyOrchestratorModel(modelId?: string | null): boolean {
-  return Boolean(modelId && /orchestrator/i.test(modelId));
-}
-
-export function getOrchestratorRoleModels(
-  models: AgyNodeModelOption[],
-  role: OrchestratorRole,
-): AgyNodeModelOption[] {
-  const nonOrchestrator = models.filter((m) => !isAgyOrchestratorModel(m.id));
-  const canonical = role === "planner" ? PLANNER_CANONICAL_IDS : EXECUTOR_CANONICAL_IDS;
-  const byId = new Map(nonOrchestrator.map((m) => [m.id.toLowerCase(), m]));
-
-  const picked: AgyNodeModelOption[] = [];
-  for (const id of canonical) {
-    const found = byId.get(id);
-    if (found) picked.push(found);
-  }
-  return picked.length > 0 ? picked : nonOrchestrator;
-}
-
-export interface ParsedOrchestratorRole {
-  modelId: string;
-  effort: string;
-  customRaw: string;
-}
-
-export function parseOrchestratorRoleValue(
-  raw: string | undefined | null,
-  models: AgyNodeModelOption[],
-): ParsedOrchestratorRole {
-  const trimmed = (raw ?? "").trim();
-  if (!trimmed) return { modelId: "", effort: "", customRaw: "" };
-
-  const nonOrchestrator = models.filter((m) => !isAgyOrchestratorModel(m.id));
-  const direct = nonOrchestrator.find((m) => m.id.toLowerCase() === trimmed.toLowerCase());
-  if (direct) {
-    return { modelId: direct.id, effort: "", customRaw: "" };
-  }
-
-  const suffixMatch = EFFORT_SUFFIX_RE.exec(trimmed);
-  if (suffixMatch) {
-    const base = suffixMatch[1]!;
-    const eff = suffixMatch[2]!.toLowerCase();
-    const matchedModel = nonOrchestrator.find((m) => m.id.toLowerCase() === base.toLowerCase());
-    if (matchedModel) {
-      return { modelId: matchedModel.id, effort: eff, customRaw: "" };
-    }
-    if (nonOrchestrator.length === 0) {
-      return { modelId: base, effort: eff, customRaw: "" };
-    }
-  }
-
-  return { modelId: "", effort: "", customRaw: trimmed };
-}
-
-function pickDefaultEffortForModel(
-  levels: AcpConfigSelectOption[],
-  preferred?: string,
-  modelDefault?: string,
-): string {
-  if (levels.length === 0) return "";
-  if (preferred && levels.some((l) => l.value === preferred)) return preferred;
-  if (levels.some((l) => l.value === "high")) return "high";
-  if (modelDefault && levels.some((l) => l.value === modelDefault)) return modelDefault;
-  return levels[levels.length - 1]?.value ?? levels[0]!.value;
-}
-
-export function buildOrchestratorRoleValue(
-  modelId: string,
-  effort: string,
-  models: AgyNodeModelOption[],
-): string {
-  const cleanId = modelId.trim();
-  if (!cleanId) return "";
-  const matched = models.find((m) => m.id === cleanId);
-  const levels = matched?.thinkingLevels ?? [];
-  if (levels.length > 0) {
-    const resolvedEffort = pickDefaultEffortForModel(levels, effort, matched?.defaultThinkingLevel);
-    return resolvedEffort ? `${cleanId}-${resolvedEffort}` : cleanId;
-  }
-  const cleanEff = effort.trim().toLowerCase();
-  return cleanEff ? `${cleanId}-${cleanEff}` : cleanId;
-}
 
 export interface AgyOrchestratorConfigPanelProps {
   config?: AgyOrchestratorConfig | null;
