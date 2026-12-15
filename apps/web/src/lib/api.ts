@@ -5,6 +5,8 @@ import type {
   AgyHubLoginState,
   AgyNodeQuota,
   AgyNodeStatus,
+  AgyOrchestratorConfig,
+  AgyOrchestratorUpdateBody,
   AgyRemoteSessionSummary,
   AgySessionRuntimeState,
   AttachedContext,
@@ -1098,6 +1100,17 @@ export const api = {
     requestJson<{ status: AgyNodeStatus; login: AgyHubLoginState }>("/api/agy/logout", {
       method: "POST",
       body: JSON.stringify(accountId ? { accountId } : {}),
+    }),
+  getAgyOrchestrator: () =>
+    requestJson<{ orchestrator: AgyOrchestratorConfig }>("/api/agy/orchestrator"),
+  updateAgyOrchestrator: (payload: AgyOrchestratorUpdateBody) =>
+    requestJson<{
+      orchestrator: AgyOrchestratorConfig;
+      status: AgyNodeStatus;
+      login: AgyHubLoginState;
+    }>("/api/agy/orchestrator", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
     }),
 
   // Antigravity ACP (Per-node endpoint; transparently backed by Hub in Hub mode)

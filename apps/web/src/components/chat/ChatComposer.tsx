@@ -9,6 +9,7 @@ import type {
   AgyNodeModelOption,
   AgyNodeQuota,
   AgyNodeStatus,
+  AgyOrchestratorUpdateBody,
   AgySessionRuntimeState,
   AttachedContext,
   CodexOpenAiAccountSummary,
@@ -62,6 +63,10 @@ import {
   previewKindFromName,
 } from "../../lib/media";
 import { isAndroidApp } from "../../lib/notifications";
+import {
+  AgyOrchestratorConfigPanel,
+  isAgyOrchestratorModel,
+} from "../AgyOrchestratorConfigPanel";
 import type { SettingsDomainSubTab, SettingsTab } from "../SettingsModal";
 import type { NotifyFn } from "../ToastViewport";
 import { Button, TOOLBAR_BTN } from "../ui/Button";
@@ -80,6 +85,7 @@ export interface ChatComposerProps {
   agyNodeStatus?: AgyNodeStatus | null;
   agyNodeStatusLoading?: boolean;
   onRefreshAgyStatus?: () => void;
+  onUpdateAgyOrchestrator?: (patch: AgyOrchestratorUpdateBody) => Promise<void>;
   agyQuota?: AgyNodeQuota | null;
   agyQuotaLoading?: boolean;
   onRefreshAgyQuota?: (force?: boolean, accountId?: string) => void;
@@ -315,6 +321,7 @@ export const ChatComposer = memo(function ChatComposer({
   agyNodeStatus,
   agyNodeStatusLoading = false,
   onRefreshAgyStatus,
+  onUpdateAgyOrchestrator,
   agyQuota,
   agyQuotaLoading = false,
   onRefreshAgyQuota,
@@ -361,6 +368,7 @@ export const ChatComposer = memo(function ChatComposer({
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
   const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | null>(null);
   const [modelTab, setModelTab] = useState<AdapterId>("codex");
+  const [orchestratorConfigOpen, setOrchestratorConfigOpen] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -2113,6 +2121,30 @@ export const ChatComposer = memo(function ChatComposer({
                                         ariaLabel={`Thinking level cho ${m.label}`}
                                         onChange={(val) => selectAgyModel(m, val)}
                                       />
+                                    ) : isAgyOrchestratorModel(m.id) && onUpdateAgyOrchestrator ? (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setOrchestratorConfigOpen((v) => !v);
+                                        }}
+                                        onPointerDown={(e) => e.stopPropagation()}
+                                        title="Cấu hình Planner & Executor cho Orchestrator"
+                                        aria-label="Cấu hình Planner và Executor"
+                                        className={cn(
+                                          "inline-flex items-center gap-1 rounded-full border px-2 h-[24px] md:h-[22px] text-[10.5px] font-medium transition-colors cursor-pointer",
+                                          orchestratorConfigOpen ||
+                                            Boolean(
+                                              agyNodeStatus?.orchestrator?.planner ||
+                                                agyNodeStatus?.orchestrator?.executor,
+                                            )
+                                            ? "border-agy-accent/35 bg-agy-accent/15 text-agy-accent"
+                                            : "border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:text-zinc-100 hover:border-white/[0.16]",
+                                        )}
+                                      >
+                                        <SlidersHorizontal className="w-2.5 h-2.5 shrink-0" />
+                                        <span>Config</span>
+                                      </button>
                                     ) : rowEffortLabel ? (
                                       <span
                                         className={cn(
@@ -2128,6 +2160,17 @@ export const ChatComposer = memo(function ChatComposer({
                                 </div>
                               );
                             })}
+                            {onUpdateAgyOrchestrator &&
+                              agyModels.some((m) => isAgyOrchestratorModel(m.id)) &&
+                              (orchestratorConfigOpen ||
+                                (isAgyAcp && isAgyOrchestratorModel(model))) && (
+                                <AgyOrchestratorConfigPanel
+                                  variant="compact"
+                                  config={agyNodeStatus?.orchestrator}
+                                  models={agyModels}
+                                  onUpdate={onUpdateAgyOrchestrator}
+                                />
+                              )}
                           </>
                         ) : (
                           <div className="mx-1.5 mb-1 px-2.5 py-2 rounded-lg bg-agy-surface border border-white/[0.06] text-[11px] text-zinc-400 leading-snug">

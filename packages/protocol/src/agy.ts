@@ -152,6 +152,18 @@ export const AgyAccountSummarySchema = z.object({
 });
 export type AgyAccountSummary = z.infer<typeof AgyAccountSummarySchema>;
 
+export const AgyOrchestratorConfigSchema = z.object({
+  planner: z.string().trim().max(120).default(""),
+  executor: z.string().trim().max(120).default(""),
+});
+export type AgyOrchestratorConfig = z.infer<typeof AgyOrchestratorConfigSchema>;
+
+export const AgyOrchestratorUpdateBodySchema = z.object({
+  planner: z.string().trim().max(120).optional(),
+  executor: z.string().trim().max(120).optional(),
+});
+export type AgyOrchestratorUpdateBody = z.infer<typeof AgyOrchestratorUpdateBodySchema>;
+
 export const AgyNodeStatusSchema = z.object({
   nodeId: z.string(),
   online: z.boolean(),
@@ -175,6 +187,7 @@ export const AgyNodeStatusSchema = z.object({
   supportsListSessions: z.boolean().default(false),
   hubMode: z.boolean().optional(),
   agyHome: z.string().optional(),
+  orchestrator: AgyOrchestratorConfigSchema.optional(),
   fetchedAt: z.number(),
   error: z.string().optional(),
 });

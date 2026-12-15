@@ -3,6 +3,7 @@ import {
   type AdapterStatus,
   type AgyNodeQuota,
   type AgyNodeStatus,
+  type AgyOrchestratorUpdateBody,
   type CodexOpenAiStatus,
   type FleetHubInfo,
   type ProjectRecord,
@@ -818,6 +819,36 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   }, [workspaceNodeId, refreshAgyNodeStatus]);
 
   const activeAgyNodeStatus = agyStatusByNode[workspaceNodeId] ?? null;
+
+  const handleUpdateAgyOrchestrator = useCallback(
+    async (patch: AgyOrchestratorUpdateBody) => {
+      try {
+        const res = await api.updateAgyOrchestrator(patch);
+        setAgyStatusByNode((prev) => {
+          const next: Record<string, AgyNodeStatus | null> = {};
+          for (const [k, existing] of Object.entries(prev)) {
+            next[k] = existing ? { ...existing, orchestrator: res.orchestrator } : existing;
+          }
+          if (workspaceNodeId && !next[workspaceNodeId]) {
+            next[workspaceNodeId] = { ...res.status, nodeId: workspaceNodeId };
+          }
+          writeCachedNodeMap(
+            AGY_STATUS_STORAGE_KEY,
+            next,
+            (s) => s.installed && s.authenticated,
+          );
+          return next;
+        });
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : "Không thể lưu cấu hình Orchestrator.",
+          "error",
+        );
+        throw err;
+      }
+    },
+    [workspaceNodeId, showToast],
+  );
   const activeAgyQuota = agyQuotaByNode[workspaceNodeId] ?? null;
 
   useEffect(() => {
@@ -1442,6 +1473,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           void refreshAgyNodeStatus(true);
           void refreshAgyQuota(true);
         }}
+        onUpdateAgyOrchestrator={handleUpdateAgyOrchestrator}
         agyQuota={activeAgyQuota}
         agyQuotaLoading={agyQuotaLoading}
         onRefreshAgyQuota={(force) => void refreshAgyQuota(force)}

@@ -1,4 +1,8 @@
-import { AgyHubLoginCompleteBodySchema, AgyHubLoginStartBodySchema } from "@studio/protocol";
+import {
+  AgyHubLoginCompleteBodySchema,
+  AgyHubLoginStartBodySchema,
+  AgyOrchestratorUpdateBodySchema,
+} from "@studio/protocol";
 import type { Hono } from "hono";
 import type { ServerDeps } from "./deps.js";
 
@@ -98,6 +102,28 @@ export function registerAgyRoutes(app: Hono, deps: ServerDeps): void {
     try {
       const status = await agyManager.logoutHub(accountId);
       return c.json({ status, login: agyManager.getHubLoginState() });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  });
+
+  app.get("/api/agy/orchestrator", (c) => {
+    return c.json({ orchestrator: agyManager.getHubOrchestratorConfig() });
+  });
+
+  app.patch("/api/agy/orchestrator", async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = AgyOrchestratorUpdateBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    try {
+      const result = await agyManager.setHubOrchestratorConfig(parsed.data);
+      return c.json({
+        orchestrator: result.orchestrator,
+        status: result.status,
+        login: agyManager.getHubLoginState(),
+      });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
     }

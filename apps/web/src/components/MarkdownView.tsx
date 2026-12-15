@@ -428,21 +428,98 @@ function isTableSeparator(line: string): boolean {
   return /^\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(trimmed);
 }
 
+export interface ParsedListItem {
+  text: string;
+  children: ParsedListBlock[];
+}
+
+export interface ParsedListBlock {
+  kind: "list";
+  ordered: boolean;
+  start?: number;
+  items: ParsedListItem[];
+}
+
 type ParsedTextBlock =
   | { kind: "hr" }
   | { kind: "image"; alt: string; url: string }
   | { kind: "table"; headers: string[]; rows: string[][] }
   | { kind: "heading"; level: number; text: string }
-  | { kind: "list"; ordered: boolean; start?: number; items: string[] }
+  | ParsedListBlock
   | { kind: "quote"; text: string }
   | { kind: "para"; text: string };
 
-function parseTextBlocks(text: string): ParsedTextBlock[] {
+interface RawListEntry {
+  indent: number;
+  ordered: boolean;
+  start: number;
+  text: string;
+}
+
+function matchListLine(line: string): RawListEntry | null {
+  const ulMatch = /^([ \t]*)[-*+]\s+(.+)$/.exec(line);
+  if (ulMatch) {
+    return {
+      indent: ulMatch[1]!.replace(/\t/g, "  ").length,
+      ordered: false,
+      start: 1,
+      text: ulMatch[2]!,
+    };
+  }
+  const olMatch = /^([ \t]*)(\d+)\.\s+(.+)$/.exec(line);
+  if (olMatch) {
+    return {
+      indent: olMatch[1]!.replace(/\t/g, "  ").length,
+      ordered: true,
+      start: Number(olMatch[2]),
+      text: olMatch[3]!,
+    };
+  }
+  return null;
+}
+
+function buildNestedLists(entries: RawListEntry[]): ParsedListBlock[] {
+  const roots: ParsedListBlock[] = [];
+  const stack: Array<{ indent: number; list: ParsedListBlock }> = [];
+
+  for (const entry of entries) {
+    while (stack.length > 0 && entry.indent < stack[stack.length - 1]!.indent) {
+      stack.pop();
+    }
+
+    const top = stack[stack.length - 1];
+    if (top && entry.indent === top.indent && top.list.ordered === entry.ordered) {
+      top.list.items.push({ text: entry.text, children: [] });
+      continue;
+    }
+
+    if (top && entry.indent === top.indent && top.list.ordered !== entry.ordered) {
+      stack.pop();
+    }
+
+    const newList: ParsedListBlock = {
+      kind: "list",
+      ordered: entry.ordered,
+      start: entry.ordered ? entry.start : undefined,
+      items: [{ text: entry.text, children: [] }],
+    };
+
+    const parent = stack[stack.length - 1];
+    if (parent && parent.list.items.length > 0) {
+      parent.list.items[parent.list.items.length - 1]!.children.push(newList);
+    } else {
+      roots.push(newList);
+    }
+    stack.push({ indent: entry.indent, list: newList });
+  }
+
+  return roots;
+}
+
+export function parseTextBlocks(text: string): ParsedTextBlock[] {
   const lines = text.split("\n");
   const blocks: ParsedTextBlock[] = [];
-  let listItems: string[] = [];
-  let listOrdered = false;
-  let listStart = 1;
+  let rawListEntries: RawListEntry[] = [];
   let paraLines: string[] = [];
   let quoteLines: string[] = [];
 
@@ -459,14 +536,9 @@ function parseTextBlocks(text: string): ParsedTextBlock[] {
   };
 
   const flushList = () => {
-    if (listItems.length === 0) return;
-    blocks.push({
-      kind: "list",
-      ordered: listOrdered,
-      start: listOrdered ? listStart : undefined,
-      items: listItems,
-    });
-    listItems = [];
+    if (rawListEntries.length === 0) return;
+    blocks.push(...buildNestedLists(rawListEntries));
+    rawListEntries = [];
   };
 
   for (let i = 0; i < lines.length; i++) {
@@ -520,36 +592,30 @@ function parseTextBlocks(text: string): ParsedTextBlock[] {
       continue;
     }
 
-    const ulMatch = /^\s*[-*]\s+(.+)$/.exec(line);
-    if (ulMatch) {
+    const listEntry = matchListLine(line);
+    if (listEntry) {
       flushPara();
-      if (listItems.length > 0 && listOrdered) flushList();
-      listOrdered = false;
-      listItems.push(ulMatch[1]!);
-      continue;
-    }
-
-    const olMatch = /^\s*(\d+)\.\s+(.+)$/.exec(line);
-    if (olMatch) {
-      flushPara();
-      if (listItems.length > 0 && !listOrdered) flushList();
-      if (listItems.length === 0) listStart = Number(olMatch[1]);
-      listOrdered = true;
-      listItems.push(olMatch[2]!);
+      if (rawListEntries.length > 0) {
+        const root = rawListEntries[0]!;
+        if (listEntry.indent <= root.indent && listEntry.ordered !== root.ordered) {
+          flushList();
+        }
+      }
+      rawListEntries.push(listEntry);
       continue;
     }
 
     if (line.trim() === "") {
       flushPara();
       // CommonMark keeps a list together across blank lines ("loose list").
-      // Only close it when the next non-blank line is not another item of the
-      // same kind — otherwise every item became its own <ol> and all rendered
-      // as "1.".
-      if (listItems.length > 0) {
+      // Only close it when the next non-blank line is not a continuation of this list.
+      if (rawListEntries.length > 0) {
         const next = lines.slice(i + 1).find((l) => l.trim() !== "");
-        const nextIsUl = next ? /^\s*[-*]\s+/.test(next) : false;
-        const nextIsOl = next ? /^\s*\d+\.\s+/.test(next) : false;
-        if (listOrdered ? !nextIsOl : !nextIsUl) flushList();
+        const nextEntry = next ? matchListLine(next) : null;
+        const root = rawListEntries[0]!;
+        if (!nextEntry || (nextEntry.indent <= root.indent && nextEntry.ordered !== root.ordered)) {
+          flushList();
+        }
       }
       continue;
     }
@@ -691,29 +757,66 @@ function renderTextBlocks(
     }
 
     if (block.kind === "list") {
-      const Tag = block.ordered ? "ol" : "ul";
-      const lastItemIdx = block.items.length - 1;
-      return (
-        <Tag
-          key={key}
-          start={block.ordered && block.start && block.start > 1 ? block.start : undefined}
-          className={`${
-            thinking ? "my-1.5 pl-4 space-y-0.5" : "my-1.5 pl-5 space-y-1"
-          } ${block.ordered ? "list-decimal" : "list-disc"} marker:text-zinc-500`}
-        >
-          {block.items.map((item, idx) => (
-            <li key={idx} className={thinking ? "leading-[1.55]" : "leading-[1.7]"}>
-              {renderInline(
-                item,
-                fadePrefix && idx >= lastItemIdx - 1 ? `${fadePrefix}-li${idx}` : undefined,
-                onOpenFile,
-                onOpenImage,
-                variant,
-              )}
-            </li>
-          ))}
-        </Tag>
-      );
+      const renderList = (
+        listBlock: ParsedListBlock,
+        listKey: string,
+        depth: number,
+        ulDepth: number,
+        allowFade: boolean,
+      ): ReactNode => {
+        const Tag = listBlock.ordered ? "ol" : "ul";
+        const lastItemIdx = listBlock.items.length - 1;
+        const listStyle = listBlock.ordered
+          ? "list-decimal"
+          : ulDepth === 0
+            ? "list-disc"
+            : ulDepth === 1
+              ? "list-[circle]"
+              : "list-[square]";
+        const spacingCls =
+          depth === 0
+            ? thinking
+              ? "my-1.5 pl-4 space-y-0.5"
+              : "my-1.5 pl-5 space-y-1"
+            : thinking
+              ? "mt-0.5 pl-4 space-y-0.5"
+              : "mt-1 pl-5 space-y-1";
+        return (
+          <Tag
+            key={listKey}
+            start={
+              listBlock.ordered && listBlock.start && listBlock.start > 1
+                ? listBlock.start
+                : undefined
+            }
+            className={`${spacingCls} ${listStyle} marker:text-zinc-500`}
+          >
+            {listBlock.items.map((item, idx) => (
+              <li key={idx} className={thinking ? "leading-[1.55]" : "leading-[1.7]"}>
+                {renderInline(
+                  item.text,
+                  allowFade && fadePrefix && idx >= lastItemIdx - 1
+                    ? `${listKey}-li${idx}`
+                    : undefined,
+                  onOpenFile,
+                  onOpenImage,
+                  variant,
+                )}
+                {item.children.map((childList, cIdx) =>
+                  renderList(
+                    childList,
+                    `${listKey}-li${idx}-sub${cIdx}`,
+                    depth + 1,
+                    childList.ordered ? ulDepth : ulDepth + (listBlock.ordered ? 0 : 1),
+                    allowFade && idx === lastItemIdx && cIdx === item.children.length - 1,
+                  ),
+                )}
+              </li>
+            ))}
+          </Tag>
+        );
+      };
+      return renderList(block, key, 0, 0, true);
     }
 
     if (block.kind === "quote") {

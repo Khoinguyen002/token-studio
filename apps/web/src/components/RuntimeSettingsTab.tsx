@@ -7,6 +7,7 @@ import type {
   AgyHubLoginState,
   AgyNodeQuota,
   AgyNodeStatus,
+  AgyOrchestratorUpdateBody,
   CodexOpenAiAccountSummary,
   CodexOpenAiStatus,
 } from "@studio/protocol";
@@ -30,6 +31,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type EgressProxyProbeResponse, type SettingsResponse } from "../lib/api";
 import { cn } from "../lib/cn";
+import { AgyOrchestratorConfigPanel } from "./AgyOrchestratorConfigPanel";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
 
@@ -425,6 +427,25 @@ export function RuntimeSettingsTab({
         onToast(err instanceof Error ? err.message : "Không đăng xuất được Antigravity.", "error");
       } finally {
         setAgyHubBusy(null);
+      }
+    },
+    [onAgyHubChanged, onToast],
+  );
+
+  const handleUpdateAgyOrchestrator = useCallback(
+    async (patch: AgyOrchestratorUpdateBody) => {
+      try {
+        const res = await api.updateAgyOrchestrator(patch);
+        setAgyHubStatus(res.status);
+        setAgyHubLogin(res.login);
+        onAgyHubChanged?.();
+        onToast("Đã cập nhật cấu hình Orchestrator cho toàn Hub.", "success");
+      } catch (err) {
+        onToast(
+          err instanceof Error ? err.message : "Không thể cập nhật cấu hình Orchestrator.",
+          "error",
+        );
+        throw err;
       }
     },
     [onAgyHubChanged, onToast],
@@ -1117,6 +1138,17 @@ export function RuntimeSettingsTab({
               ))}
             </div>
           )}
+
+          {agyHubStatus?.installed &&
+            (agyHubStatus.authenticated || agyAccountRows.length > 0) && (
+              <AgyOrchestratorConfigPanel
+                variant="settings"
+                config={agyHubStatus.orchestrator}
+                models={agyHubStatus.models}
+                busy={agyHubBusy === "refresh"}
+                onUpdate={handleUpdateAgyOrchestrator}
+              />
+            )}
         </div>
 
         {/* 1B. Codex (ChatGPT) */}

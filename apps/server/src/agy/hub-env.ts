@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ExtMcpTurnConfig, NodeMcpConfig, TaskMcpConfig } from "@studio/protocol";
+import type {
+  AgyOrchestratorConfig,
+  ExtMcpTurnConfig,
+  NodeMcpConfig,
+  TaskMcpConfig,
+} from "@studio/protocol";
 import { ensureSharedDirSymlink, unlinkIfSymlink } from "../accounts/profile-store.js";
 import { extractAcpMcpCall } from "./helpers.js";
 
@@ -66,12 +71,51 @@ export function cleanupAgyProfileSharedLinks(profileHome: string): void {
   }
 }
 
+export function normalizeAgyOrchestratorConfig(
+  raw?: Partial<AgyOrchestratorConfig> | null,
+): AgyOrchestratorConfig {
+  const planner = typeof raw?.planner === "string" ? raw.planner.trim() : "";
+  const executor = typeof raw?.executor === "string" ? raw.executor.trim() : "";
+  return { planner, executor };
+}
+
+export function readAgyOrchestratorConfig(explicitHome?: string): AgyOrchestratorConfig {
+  const agyHome = getAgyHubHome(explicitHome);
+  const settingsPath = path.join(agyHome, ".gemini", "antigravity-cli", "settings.json");
+  try {
+    if (!fs.existsSync(settingsPath)) return { planner: "", executor: "" };
+    const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { planner: "", executor: "" };
+    }
+    const orch = (parsed as Record<string, unknown>).orchestrator;
+    if (!orch || typeof orch !== "object" || Array.isArray(orch)) {
+      return { planner: "", executor: "" };
+    }
+    const rec = orch as Record<string, unknown>;
+    return {
+      planner: typeof rec.planner === "string" ? rec.planner.trim() : "",
+      executor: typeof rec.executor === "string" ? rec.executor.trim() : "",
+    };
+  } catch {
+    return { planner: "", executor: "" };
+  }
+}
+
+export interface EnsureAgyHubHomeOptions {
+  /** When provided, sets (or clears when both roles are empty) the `orchestrator` key in settings.json. */
+  orchestrator?: AgyOrchestratorConfig;
+}
+
 /**
  * Ensures the isolated Hub `agy` HOME exists and enforces Pure Hub permission
  * guardrails inside `<agyHome>/.gemini/antigravity-cli/settings.json` so Hub-side
  * `agy acp` cannot execute VPS shell commands or browse outside MCP.
  */
-export function ensureAgyHubHome(explicitHome?: string): string {
+export function ensureAgyHubHome(
+  explicitHome?: string,
+  opts?: EnsureAgyHubHomeOptions,
+): string {
   const agyHome = getAgyHubHome(explicitHome);
   const cliDir = path.join(agyHome, ".gemini", "antigravity-cli");
   fs.mkdirSync(cliDir, { recursive: true, mode: 0o700 });
@@ -121,12 +165,33 @@ export function ensureAgyHubHome(explicitHome?: string): string {
     },
   };
 
+  if (opts?.orchestrator !== undefined) {
+    const normalized = normalizeAgyOrchestratorConfig(opts.orchestrator);
+    if (normalized.planner || normalized.executor) {
+      nextSettings.orchestrator = {
+        planner: normalized.planner,
+        executor: normalized.executor,
+      };
+    } else {
+      delete nextSettings.orchestrator;
+    }
+  }
+
   fs.writeFileSync(settingsPath, `${JSON.stringify(nextSettings, null, 2)}\n`, {
     encoding: "utf8",
     mode: 0o600,
   });
 
   return agyHome;
+}
+
+export function writeAgyOrchestratorConfig(
+  explicitHome: string | undefined,
+  config: Partial<AgyOrchestratorConfig>,
+): AgyOrchestratorConfig {
+  const normalized = normalizeAgyOrchestratorConfig(config);
+  ensureAgyHubHome(explicitHome, { orchestrator: normalized });
+  return normalized;
 }
 
 /**

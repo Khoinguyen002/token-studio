@@ -24,6 +24,8 @@ import {
   type AgyNodeModelOption,
   type AgyNodeQuota,
   type AgyNodeStatus,
+  type AgyOrchestratorConfig,
+  type AgyOrchestratorUpdateBody,
   type AgyPendingElicitation,
   type AgyRemoteSessionSummary,
   type AgySessionRuntimeState,
@@ -50,6 +52,9 @@ import {
   ensureAgyProfileSharedLinks,
   getAgyHubHome,
   hasAgyHubAuthToken,
+  normalizeAgyOrchestratorConfig,
+  readAgyOrchestratorConfig,
+  writeAgyOrchestratorConfig,
 } from "./hub-env.js";
 import {
   buildArtifactRecord,
@@ -347,6 +352,70 @@ export class AgyAcpRuntimeManager {
     return { ...this.hubLoginState };
   }
 
+  getHubOrchestratorConfig(): AgyOrchestratorConfig {
+    return readAgyOrchestratorConfig(this.agyHome);
+  }
+
+  private ensureSyncedHubProfileHome(profileHome: string): string {
+    return ensureAgyHubHome(profileHome, {
+      orchestrator: this.getHubOrchestratorConfig(),
+    });
+  }
+
+  async setHubOrchestratorConfig(
+    patch: AgyOrchestratorUpdateBody,
+  ): Promise<{ orchestrator: AgyOrchestratorConfig; status: AgyNodeStatus }> {
+    const current = this.getHubOrchestratorConfig();
+    const next = normalizeAgyOrchestratorConfig({
+      planner: patch.planner !== undefined ? patch.planner : current.planner,
+      executor: patch.executor !== undefined ? patch.executor : current.executor,
+    });
+
+    // Write to base Hub home and sync across every registered AGY account profile.
+    writeAgyOrchestratorConfig(this.agyHome, next);
+    const homes = new Set<string>([path.resolve(this.agyHome)]);
+    const accountKeys = new Set<string>();
+    for (const acc of this.profileStore.listAccounts()) {
+      accountKeys.add(`${HUB_CACHE_KEY}:${acc.id}`);
+      const profileHome = path.resolve(this.profileStore.getProfileHome(acc.id));
+      if (homes.has(profileHome)) continue;
+      homes.add(profileHome);
+      if (fs.existsSync(profileHome)) {
+        writeAgyOrchestratorConfig(profileHome, next);
+      }
+    }
+
+    // Update cached statuses in place so UI reflects the new config immediately.
+    for (const [key, entry] of this.probeCache) {
+      if (!key.startsWith(`${HUB_CACHE_KEY}:`)) continue;
+      entry.status = {
+        ...entry.status,
+        orchestrator: next,
+      };
+    }
+    this.persistCache();
+
+    // Recycle idle ACP slots (and defer busy ones) so `agy acp` reloads settings.json.
+    if (this.hubMode) {
+      for (const slot of this.slots.values()) {
+        if (slot.accountId) accountKeys.add(`${HUB_CACHE_KEY}:${slot.accountId}`);
+      }
+      if (accountKeys.size === 0) {
+        accountKeys.add(`${HUB_CACHE_KEY}:${this.profileStore.getDefaultAccountId() ?? "default"}`);
+      }
+      await Promise.all(
+        [...accountKeys].map((key) => this.recycleNodeSlots(key, "orchestrator_config_changed")),
+      );
+    }
+
+    const defaultAccountId = this.profileStore.getDefaultAccountId() ?? "default";
+    const cached = this.probeCache.get(`${HUB_CACHE_KEY}:${defaultAccountId}`)?.status;
+    const status = cached
+      ? this.attachHubAccountMetadata({ ...cached, orchestrator: next }, HUB_CACHE_KEY, defaultAccountId)
+      : await this.probeHub(false);
+    return { orchestrator: next, status };
+  }
+
   private hubCacheKey(accountId?: string | null): string {
     const resolved = this.profileStore.resolveAccountId(accountId);
     return `${HUB_CACHE_KEY}:${resolved}`;
@@ -387,7 +456,7 @@ export class AgyAcpRuntimeManager {
       ? accountId.trim()
       : this.profileStore.resolveAccountId(null);
     const profileHome = this.profileStore.prepareProfileHome(resolvedId);
-    const agyHome = ensureAgyHubHome(profileHome);
+    const agyHome = this.ensureSyncedHubProfileHome(profileHome);
     const proxyEnv = buildEgressProxyEnv(proxyCfg?.url);
     return { accountId: resolvedId, agyHome, env: buildAgyHubEnv(agyHome, proxyEnv) };
   }
@@ -428,12 +497,14 @@ export class AgyAcpRuntimeManager {
     if (!this.hubMode) return status;
     const defaultAccountId = this.profileStore.getDefaultAccountId() ?? undefined;
     const accounts = this.buildHubAccountSummaries();
+    const orchestrator = this.getHubOrchestratorConfig();
     return {
       ...status,
       nodeId,
       accountId,
       ...(defaultAccountId ? { defaultAccountId } : {}),
       accounts,
+      orchestrator,
     };
   }
 
@@ -1029,7 +1100,7 @@ export class AgyAcpRuntimeManager {
     let conn: JsonRpcAcpConnection | null = null;
     try {
       const absCwd = this.hubMode
-        ? ensureAgyHubHome(this.profileStore.prepareProfileHome(resolvedHubAccountId!))
+        ? this.ensureSyncedHubProfileHome(this.profileStore.prepareProfileHome(resolvedHubAccountId!))
         : await this.resolveNodeAbsCwd(nodeId, "", platform);
       const spawnBin = this.hubMode
         ? (verInfo.binaryPath ?? binary)
@@ -1596,7 +1667,7 @@ export class AgyAcpRuntimeManager {
       ? (this.resolveHubBinary() ?? "agy")
       : await this.ensureBinaryResolved(params.nodeId, platform);
     const profileHome = this.hubMode
-      ? ensureAgyHubHome(this.profileStore.prepareProfileHome(resolvedAccountId!))
+      ? this.ensureSyncedHubProfileHome(this.profileStore.prepareProfileHome(resolvedAccountId!))
       : undefined;
     const absCwd = this.hubMode
       ? (params.workDir || profileHome!)
@@ -3264,7 +3335,9 @@ export class AgyAcpRuntimeManager {
           "antigravity-cli",
           "antigravity-oauth-token-unified",
         );
-        const dstHome = ensureAgyHubHome(this.profileStore.prepareProfileHome(existingDup.id));
+        const dstHome = this.ensureSyncedHubProfileHome(
+          this.profileStore.prepareProfileHome(existingDup.id),
+        );
         const dstToken = path.join(
           dstHome,
           ".gemini",

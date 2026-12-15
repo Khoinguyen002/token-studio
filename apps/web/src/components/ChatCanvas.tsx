@@ -7,6 +7,7 @@ import {
   type AgyNativeArtifact,
   type AgyNodeQuota,
   type AgyNodeStatus,
+  type AgyOrchestratorUpdateBody,
   type AgySessionRuntimeState,
   type AttachedContext,
   type BackgroundTaskSummary,
@@ -121,6 +122,7 @@ interface ChatCanvasProps {
   agyNodeStatus?: AgyNodeStatus | null;
   agyNodeStatusLoading?: boolean;
   onRefreshAgyStatus?: () => void;
+  onUpdateAgyOrchestrator?: (patch: AgyOrchestratorUpdateBody) => Promise<void>;
   agyQuota?: AgyNodeQuota | null;
   agyQuotaLoading?: boolean;
   onRefreshAgyQuota?: (force?: boolean, accountId?: string) => void;
@@ -281,6 +283,7 @@ export function ChatCanvas({
   agyNodeStatus,
   agyNodeStatusLoading = false,
   onRefreshAgyStatus,
+  onUpdateAgyOrchestrator,
   agyQuota,
   agyQuotaLoading = false,
   onRefreshAgyQuota,
@@ -2231,6 +2234,7 @@ export function ChatCanvas({
         agyNodeStatus={agyNodeStatus}
         agyNodeStatusLoading={agyNodeStatusLoading}
         onRefreshAgyStatus={onRefreshAgyStatus}
+        onUpdateAgyOrchestrator={onUpdateAgyOrchestrator}
         agyQuota={agyQuota}
         agyQuotaLoading={agyQuotaLoading}
         onRefreshAgyQuota={onRefreshAgyQuota}

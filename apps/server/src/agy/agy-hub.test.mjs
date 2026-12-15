@@ -14,7 +14,9 @@ import {
   ensureAgyProfileSharedLinks,
   getAgyHubBrainRoot,
   hasAgyHubAuthToken,
+  readAgyOrchestratorConfig,
   resolveSafeHubBrainArtifactPath,
+  writeAgyOrchestratorConfig,
 } from "../../dist/agy/hub-env.js";
 import { AgyAcpRuntimeManager } from "../../dist/agy/runtime-manager.js";
 
@@ -536,6 +538,117 @@ test("AccountProfileStore + AGY multi-account: legacy migration, shared conversa
     assert.equal(fs.existsSync(secondHome), false);
     assert.equal(fs.readFileSync(path.join(baseCli, "conversations", "sess-1.db"), "utf8"), "conv-data");
     assert.equal(fs.readFileSync(sharedArtifact, "utf8"), "# Shared Plan");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("AGY Hub orchestrator config writes settings.json and syncs across all profiles", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-orch-"));
+  const baseHome = path.join(tmpRoot, "agy-home");
+
+  try {
+    ensureAgyHubHome(baseHome);
+    assert.deepEqual(readAgyOrchestratorConfig(baseHome), { planner: "", executor: "" });
+
+    writeAgyOrchestratorConfig(baseHome, {
+      planner: "gemini-4-neon-xhigh",
+      executor: "gemini-4-hydrogen-high",
+    });
+    assert.deepEqual(readAgyOrchestratorConfig(baseHome), {
+      planner: "gemini-4-neon-xhigh",
+      executor: "gemini-4-hydrogen-high",
+    });
+    const rawSettings = JSON.parse(
+      fs.readFileSync(path.join(baseHome, ".gemini", "antigravity-cli", "settings.json"), "utf8"),
+    );
+    assert.deepEqual(rawSettings.orchestrator, {
+      planner: "gemini-4-neon-xhigh",
+      executor: "gemini-4-hydrogen-high",
+    });
+    assert.ok(rawSettings.permissions.deny.includes("command(*)"));
+
+    // Resetting both roles to empty removes `orchestrator` key cleanly
+    writeAgyOrchestratorConfig(baseHome, { planner: "", executor: "" });
+    const clearedSettings = JSON.parse(
+      fs.readFileSync(path.join(baseHome, ".gemini", "antigravity-cli", "settings.json"), "utf8"),
+    );
+    assert.equal("orchestrator" in clearedSettings, false);
+
+    // Manager-level hub-wide update syncs across base home + registered profiles
+    const secondHome = path.join(tmpRoot, "agy-profiles", "acc_work");
+    ensureAgyHubHome(secondHome);
+    fs.writeFileSync(
+      path.join(tmpRoot, "agy-accounts.json"),
+      JSON.stringify({
+        version: 1,
+        defaultAccountId: "default",
+        accounts: [
+          { id: "default", createdAt: 1, updatedAt: 1 },
+          { id: "acc_work", label: "Work", createdAt: 1, updatedAt: 1 },
+        ],
+      }),
+    );
+
+    const mock = createMockHubAcpSpawner((msg, handle) => {
+      if (msg.method === "initialize") {
+        handle.send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+      } else if (msg.method === "session/new") {
+        handle.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            sessionId: "orch-probe-1",
+            configOptions: [
+              {
+                id: "model",
+                category: "model",
+                currentValue: "gemini-4-neon",
+                options: [
+                  { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+                  { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+                  { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+                ],
+              },
+            ],
+          },
+        });
+      }
+    });
+
+    const mgr = new AgyAcpRuntimeManager({
+      hubMode: true,
+      agyHome: baseHome,
+      hubBinaryPath: "agy",
+      spawner: mock.spawner,
+      emitEvent: () => {},
+    });
+
+    try {
+      const updated = await mgr.setHubOrchestratorConfig({
+        planner: "claude-opus-5-5-high",
+        executor: "gemini-4-hydrogen-medium",
+      });
+
+      assert.deepEqual(updated.orchestrator, {
+        planner: "claude-opus-5-5-high",
+        executor: "gemini-4-hydrogen-medium",
+      });
+      assert.deepEqual(updated.status.orchestrator, {
+        planner: "claude-opus-5-5-high",
+        executor: "gemini-4-hydrogen-medium",
+      });
+      assert.deepEqual(readAgyOrchestratorConfig(baseHome), {
+        planner: "claude-opus-5-5-high",
+        executor: "gemini-4-hydrogen-medium",
+      });
+      assert.deepEqual(readAgyOrchestratorConfig(secondHome), {
+        planner: "claude-opus-5-5-high",
+        executor: "gemini-4-hydrogen-medium",
+      });
+    } finally {
+      await mgr.shutdownAll();
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
