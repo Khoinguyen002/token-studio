@@ -17,7 +17,7 @@ import {
   Square,
   Undo2,
 } from "lucide-react";
-import { memo, useState } from "react";
+import { memo, useRef, useState } from "react";
 import { useMinuteNow } from "../../hooks/useMinuteNow";
 import { buildApiAssetUrl } from "../../lib/api";
 import { normalizeDefaultAdapter, providerDisplayName } from "../../lib/defaultModel";
@@ -29,14 +29,14 @@ import {
 } from "../../lib/media";
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
-import { ActivityRunView, SmoothTextBlock } from "./ActivityBatchView";
+import { SmoothCollapse, SmoothHeight } from "../ui/SmoothHeight";
+import { ActivityBatchView, SmoothTextBlock } from "./ActivityBatchView";
 import { AgyPermissionCard } from "./AgyPanels";
 import {
   buildTurnTimelineSegments,
   formatBytes,
   formatElapsed,
   formatRelativeAgo,
-  groupTurnTimelineSegments,
   parseSystemWakeupPrompt,
   type OpenFileOptions,
 } from "./formatters";
@@ -89,7 +89,19 @@ export const TurnItem = memo(function TurnItem({
   const [copiedAnswer, setCopiedAnswer] = useState(false);
 
   const isLive = turn.status === "running" || turn.status === "queued";
-  const segments = groupTurnTimelineSegments(buildTurnTimelineSegments(turn));
+  const segments = buildTurnTimelineSegments(turn);
+
+  const prevTurnIdRef = useRef(turn.id);
+  const initialSegmentKeysRef = useRef<Set<string> | null>(null);
+  if (prevTurnIdRef.current !== turn.id) {
+    prevTurnIdRef.current = turn.id;
+    initialSegmentKeysRef.current = null;
+  }
+  if (initialSegmentKeysRef.current === null) {
+    initialSegmentKeysRef.current = new Set(
+      segments.map((s) => `${s.kind === "text" ? "m" : "a"}:${s.id}`),
+    );
+  }
 
   const handleCopyAnswer = () => {
     if (!turn.text) return;
@@ -400,36 +412,53 @@ export const TurnItem = memo(function TurnItem({
       )}
 
       {/* Assistant Turn — Batched AGY Studio Activity Timeline */}
-      <div className="group/turn space-y-2">
+      <div className="group/turn">
         {segments.map((seg, segIdx) => {
           const isLastSegment = segIdx === segments.length - 1;
+          const segIdentity = `${seg.kind === "text" ? "m" : "a"}:${seg.id}`;
+          const isNewSegment = isLive && !initialSegmentKeysRef.current?.has(segIdentity);
 
           if (seg.kind === "text") {
             return (
-              <SmoothTextBlock
+              <SmoothHeight
                 key={`${turn.id}:m:${seg.id}`}
-                blockKey={`${turn.id}:m:${seg.id}`}
-                text={seg.text}
-                active={isLive && isLastSegment}
-                onStreamProgress={onStreamProgress}
-                onOpenFileRef={onOpenFileRef}
-                onOpenMediaRef={onOpenMediaRef}
-                onPreviewImages={onPreviewImages}
-              />
+                animateOnMount={isNewSegment}
+                lambda={18}
+                enabled={!isHistorical}
+              >
+                <div className="pb-2">
+                  <SmoothTextBlock
+                    blockKey={`${turn.id}:m:${seg.id}`}
+                    text={seg.text}
+                    active={isLive && isLastSegment}
+                    onStreamProgress={onStreamProgress}
+                    onOpenFileRef={onOpenFileRef}
+                    onOpenMediaRef={onOpenMediaRef}
+                    onPreviewImages={onPreviewImages}
+                  />
+                </div>
+              </SmoothHeight>
             );
           }
 
           return (
-            <ActivityRunView
+            <SmoothHeight
               key={`${turn.id}:a:${seg.id}`}
-              turnId={turn.id}
-              run={seg}
-              workDir={workDir}
-              isLive={isLive}
-              isActiveRun={isLive && isLastSegment}
-              onOpenFile={onOpenFile}
-              onStreamProgress={onStreamProgress}
-            />
+              animateOnMount={isNewSegment}
+              lambda={15}
+            >
+              <div className="pb-2">
+                <ActivityBatchView
+                  turnId={turn.id}
+                  batch={seg}
+                  workDir={workDir}
+                  isLive={isLive}
+                  isActiveBatch={isLive && isLastSegment}
+                  onOpenFile={onOpenFile}
+                  onStreamProgress={onStreamProgress}
+                />
+              </div>
+            </SmoothHeight>
           );
         })}
 
@@ -440,7 +469,7 @@ export const TurnItem = memo(function TurnItem({
           );
           if (visiblePermissions.length === 0) return null;
           return (
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-2 pb-2">
               {visiblePermissions.map((p) => (
                 <AgyPermissionCard
                   key={p.requestId}
@@ -453,15 +482,15 @@ export const TurnItem = memo(function TurnItem({
         })()}
 
         {/* Initial Working indicator before first segment arrives */}
-        {isLive && segments.length === 0 && (
-          <div className="py-1 min-h-[28px] flex items-center">
+        <SmoothCollapse open={isLive && segments.length === 0}>
+          <div className="py-1 pb-2 min-h-[28px] flex items-center">
             <span className="agy-shimmer-text text-[13.5px] font-medium tracking-[-0.01em]">
               {turn.status === "queued"
                 ? "Waiting for available slot"
                 : "Working"}
             </span>
           </div>
-        )}
+        </SmoothCollapse>
 
         {/* Understated AGY-style Turn Action & Metadata Bar */}
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-h-[34px] md:min-h-[32px] text-[11px] text-zinc-500 pt-0.5">

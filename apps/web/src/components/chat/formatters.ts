@@ -418,65 +418,6 @@ export function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment
   return segments;
 }
 
-export interface ActivityRunSegment {
-  kind: "activity_run";
-  /** Anchored to the first batch id in this run so React keeps the node mounted across thinking/tool cycles. */
-  id: string;
-  batches: ActivityBatchSegment[];
-  tools: StoredToolTrace[];
-  hasThinking: boolean;
-  startedAt?: number;
-  finishedAt?: number;
-}
-
-export type GroupedTurnTimelineSegment =
-  | ActivityRunSegment
-  | { kind: "text"; id: string; text: string };
-
-function mergeRunTiming(
-  run: ActivityRunSegment,
-  startedAt?: number,
-  finishedAt?: number,
-): void {
-  if (startedAt !== undefined) {
-    run.startedAt = run.startedAt !== undefined ? Math.min(run.startedAt, startedAt) : startedAt;
-  }
-  if (finishedAt !== undefined) {
-    run.finishedAt =
-      run.finishedAt !== undefined ? Math.max(run.finishedAt, finishedAt) : finishedAt;
-  }
-}
-
-export function groupTurnTimelineSegments(
-  segments: TurnTimelineSegment[],
-): GroupedTurnTimelineSegment[] {
-  const out: GroupedTurnTimelineSegment[] = [];
-  for (const seg of segments) {
-    if (seg.kind === "text") {
-      out.push(seg);
-      continue;
-    }
-    const prev = out[out.length - 1];
-    if (prev && prev.kind === "activity_run") {
-      prev.batches.push(seg);
-      prev.tools.push(...seg.tools);
-      if (seg.thinking) prev.hasThinking = true;
-      mergeRunTiming(prev, seg.startedAt, seg.finishedAt);
-    } else {
-      out.push({
-        kind: "activity_run",
-        id: seg.id,
-        batches: [seg],
-        tools: [...seg.tools],
-        hasThinking: Boolean(seg.thinking),
-        startedAt: seg.startedAt,
-        finishedAt: seg.finishedAt,
-      });
-    }
-  }
-  return out;
-}
-
 export interface OpenFileOptions {
   diff?: boolean;
   startLine?: number;
@@ -1141,50 +1082,6 @@ export function summarizeActivityBatch(
     return `${batch.tools.length} steps`;
   }
   return clauses.join(" and ");
-}
-
-export function summarizeActivityRun(
-  run: ActivityRunSegment,
-  workDir: string,
-  isRunningRun: boolean,
-): string {
-  if (run.tools.length === 0) {
-    return isRunningRun ? "Thinking" : "Thought";
-  }
-  if (run.tools.length === 1 && !run.hasThinking) {
-    return describeSingleToolRow(run.tools[0]!, workDir, isRunningRun);
-  }
-  return summarizeActivityBatch(
-    {
-      kind: "activity",
-      id: run.id,
-      thinking: run.hasThinking ? run.batches.find((b) => b.thinking)?.thinking : undefined,
-      tools: run.tools,
-      startedAt: run.startedAt,
-      finishedAt: run.finishedAt,
-    },
-    workDir,
-    isRunningRun,
-  );
-}
-
-export function describeLiveActivityRunHeader(run: ActivityRunSegment, workDir: string): string {
-  const lastBatch = run.batches[run.batches.length - 1];
-  if (lastBatch && lastBatch.tools.length === 0 && lastBatch.thinking) {
-    return "Thinking";
-  }
-  const pendingTools = run.tools.filter((t) => t.output === undefined);
-  if (pendingTools.length === 1) {
-    return describeSingleToolRow(pendingTools[0]!, workDir, true);
-  }
-  if (pendingTools.length > 1) {
-    return summarizeActivityBatch(
-      { kind: "activity", id: "pending", tools: pendingTools },
-      workDir,
-      true,
-    );
-  }
-  return summarizeActivityRun(run, workDir, true);
 }
 
 export type ToolDisplayItem =

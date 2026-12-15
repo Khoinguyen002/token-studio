@@ -770,7 +770,6 @@ export function ChatCanvas({
   const prevScrollTopRef = useRef(0);
   const touchStartYRef = useRef<number | null>(null);
   const scrollCaretTimerRef = useRef<number | null>(null);
-  const [runwaySessionId, setRunwaySessionId] = useState<string | null>(null);
   const prependAnchorRef = useRef<{
     sessionId: string;
     prevScrollHeight: number;
@@ -883,12 +882,9 @@ export function ChatCanvas({
   const handleSendFromCanvas = useCallback(
     (prompt: string, opts: Parameters<ChatCanvasProps["onSendPrompt"]>[1]) => {
       isNearBottomRef.current = true;
-      if (session?.id) {
-        setRunwaySessionId(session.id);
-      }
       onSendPrompt(prompt, opts);
     },
-    [session?.id, onSendPrompt],
+    [onSendPrompt],
   );
 
   const lastTurn = session?.turns[session.turns.length - 1];
@@ -900,13 +896,6 @@ export function ChatCanvas({
   );
   const showChatSkeleton = Boolean(
     isSwitching || (loading && session && session.turns.length === 0),
-  );
-  const runwayActive = Boolean(
-    session &&
-      session.turns.length > 0 &&
-      !showChatSkeleton &&
-      !loading &&
-      (hasLiveTurn || runwaySessionId === session.id),
   );
 
   const scrollSignal = `${session?.id ?? ""}:${session?.turns.length ?? 0}:${lastTurn?.id ?? ""}:${lastTurn?.blocks?.length ?? 0}:${lastTurn?.thinking.length ?? 0}:${lastTurn?.text.length ?? 0}:${lastTurn?.tools.length ?? 0}`;
@@ -963,23 +952,9 @@ export function ChatCanvas({
 
   useEffect(() => {
     const scroller = scrollRef.current;
-    if (!scroller) return;
+    if (!scroller || typeof ResizeObserver === "undefined") return;
 
-    const syncRunwayHeight = () => {
-      const runwayPx = Math.max(0, Math.floor(scroller.clientHeight) - 36);
-      scroller.style.setProperty("--chat-runway-h", `${runwayPx}px`);
-    };
-
-    syncRunwayHeight();
-    if (typeof ResizeObserver === "undefined") return;
-
-    const ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        if (entry.target === scroller) {
-          syncRunwayHeight();
-          break;
-        }
-      }
+    const ro = new ResizeObserver(() => {
       if (isNearBottomRef.current) {
         pinToBottom();
       }
@@ -990,16 +965,6 @@ export function ChatCanvas({
     }
     return () => ro.disconnect();
   }, [session?.id, showChatSkeleton, pinToBottom]);
-
-  useEffect(() => {
-    if (session && hasLiveTurn) {
-      setRunwaySessionId(session.id);
-    } else if (session && session.turns.length === 0 && runwaySessionId === session.id) {
-      setRunwaySessionId(null);
-    } else if (runwaySessionId && session?.id !== runwaySessionId) {
-      setRunwaySessionId(null);
-    }
-  }, [session?.id, session?.turns.length, hasLiveTurn, runwaySessionId]);
 
   useEffect(() => {
     isNearBottomRef.current = true;
@@ -2191,11 +2156,6 @@ export function ChatCanvas({
                       "space-y-3 scroll-mt-3",
                       isLastTurn && hasLiveTurn && "[overflow-anchor:none]",
                     )}
-                    style={
-                      isLastTurn && runwayActive
-                        ? { minHeight: "var(--chat-runway-h, 0px)" }
-                        : undefined
-                    }
                   >
                     {switchedProviderFromPrev && (
                       <div
