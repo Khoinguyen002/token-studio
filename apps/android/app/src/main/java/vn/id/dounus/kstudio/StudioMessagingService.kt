@@ -24,6 +24,10 @@ class StudioMessagingService : FirebaseMessagingService() {
         val url = data["url"] ?: "/"
         val tag = data["tag"] ?: "studio"
 
+        if (url == "/smart-home" || tag.startsWith("hunonic-door-")) {
+            DoorWidgetProvider.refreshAllAsync(applicationContext)
+        }
+
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         ensureChannel(this)
         val open = Intent(this, MainActivity::class.java).apply {

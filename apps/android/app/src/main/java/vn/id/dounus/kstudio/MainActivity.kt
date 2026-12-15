@@ -100,6 +100,12 @@ class MainActivity : AppCompatActivity() {
                 flushPendingNativePayloads()
             }
         }
+
+        @JavascriptInterface
+        fun onDoorSnapshot(snapshotJson: String) {
+            if (!isStudioOrigin(currentUrl)) return
+            DoorWidgetProvider.updateFromSnapshotJson(applicationContext, snapshotJson)
+        }
     }
 
     private data class PendingNativeUri(
@@ -194,7 +200,15 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView, url: String?) {
                 currentUrl = url
                 CookieManager.getInstance().flush()
-                if (isStudioOrigin(url)) pushCachedToken()
+                if (isStudioOrigin(url)) {
+                    pushCachedToken()
+                    if (DoorWidgetProvider.hasWidgets(applicationContext) &&
+                        (DoorWidgetStore.load(applicationContext).authRequired ||
+                            DoorWidgetStore.needsAutoRefresh(applicationContext))
+                    ) {
+                        DoorWidgetProvider.refreshAllAsync(applicationContext)
+                    }
+                }
             }
 
             override fun onReceivedError(

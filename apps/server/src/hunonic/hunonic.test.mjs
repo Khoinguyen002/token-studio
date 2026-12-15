@@ -146,7 +146,7 @@ test("MQTT 3.1.1 packet encoders and streaming decoder handle fragmentation and 
   assert.deepEqual(d2.packets[1], { type: "puback", packetId: 42 });
 });
 
-test("HunonicService login, command encoding, timed auto-stop cancellation, dedup, and redaction", async () => {
+function createMockHunonicEnv(opts = {}) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hunonic-svc-test-"));
   const keyB64 = Buffer.from("1111222233334444").toString("base64");
   const ivB64 = Buffer.from("5555666677778888").toString("base64");
@@ -230,16 +230,17 @@ test("HunonicService login, command encoding, timed auto-stop cancellation, dedu
   const svc = new HunonicService({
     configDir: tmpDir,
     fetchImpl: fakeFetch,
-    createMqttClient: (opts) => {
+    onDoorOpened: opts.onDoorOpened,
+    createMqttClient: (clientOpts) => {
       const client = {
-        opts,
+        opts: clientOpts,
         connected: false,
         disposed: false,
         start() {
           this.connected = true;
-          opts.onStatusChange({
-            host: opts.host,
-            port: opts.port,
+          clientOpts.onStatusChange({
+            host: clientOpts.host,
+            port: clientOpts.port,
             connected: true,
             subscribed: true,
             lastMessageAt: null,
@@ -255,8 +256,8 @@ test("HunonicService login, command encoding, timed auto-stop cancellation, dedu
         },
         getState() {
           return {
-            host: opts.host,
-            port: opts.port,
+            host: clientOpts.host,
+            port: clientOpts.port,
             connected: this.connected,
             subscribed: this.connected,
             lastMessageAt: null,
@@ -265,21 +266,51 @@ test("HunonicService login, command encoding, timed auto-stop cancellation, dedu
         },
         setTopics() {},
         async publish(topic, payload) {
-          if (failingHosts.has(opts.host)) {
+          if (failingHosts.has(clientOpts.host)) {
             return false;
           }
-          publishedCalls.push({ host: opts.host, topic, payload });
+          publishedCalls.push({ host: clientOpts.host, topic, payload });
           return true;
         },
         injectMessage(topic, plainJson, retain = false) {
           const buf = encryptBytesWithKeyIv(plainJson, keyB64, ivB64);
-          opts.onMessage(opts.host, topic, buf, retain);
+          clientOpts.onMessage(clientOpts.host, topic, buf, retain);
         },
       };
-      fakeBrokers.set(opts.host, client);
+      fakeBrokers.set(clientOpts.host, client);
       return client;
     },
   });
+
+  return {
+    tmpDir,
+    keyB64,
+    ivB64,
+    topicSub,
+    topicPub,
+    fakeBrokers,
+    publishedCalls,
+    failingHosts,
+    setKickApi: (v) => {
+      kickApi = v;
+    },
+    svc,
+  };
+}
+
+test("HunonicService login, command encoding, timed auto-stop cancellation, dedup, and redaction", async () => {
+  const {
+    tmpDir,
+    keyB64,
+    ivB64,
+    topicSub,
+    topicPub,
+    fakeBrokers,
+    publishedCalls,
+    failingHosts,
+    setKickApi,
+    svc,
+  } = createMockHunonicEnv();
 
   try {
     const snap = await svc.login({ mode: "password", phone: "0708529054", password: "pw" }, "tester");
@@ -351,7 +382,7 @@ test("HunonicService login, command encoding, timed auto-stop cancellation, dedu
     assert.equal(svc.getSnapshot().doors[0]?.position, 100);
 
     // Error 40 keeps cached door + connected MQTT
-    kickApi = true;
+    setKickApi(true);
     const kickedSnap = await svc.refresh("tester");
     assert.equal(kickedSnap.apiStatus, "session_kicked");
     assert.equal(kickedSnap.connected, true);
@@ -365,6 +396,81 @@ test("HunonicService login, command encoding, timed auto-stop cancellation, dedu
   } finally {
     svc.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("HunonicService onDoorOpened fires once per cycle, distinguishes kstudio vs external, ignores query/closing/retain, and resets at 0%", async () => {
+  const kEvents = [];
+  const kEnv = createMockHunonicEnv({ onDoorOpened: (ev) => kEvents.push(ev) });
+  const extEvents = [];
+  const extEnv = createMockHunonicEnv({ onDoorOpened: (ev) => extEvents.push(ev) });
+
+  try {
+    // 1) K Studio open -> notifies once despite subsequent progress/100% ticks
+    await kEnv.svc.login({ mode: "password", phone: "0708529054", password: "pw" }, "tester");
+    const kb1 = Array.from(kEnv.fakeBrokers.values())[0];
+    assert.ok(kb1);
+
+    await kEnv.svc.sendDoorCommand("3153091", { action: "open" }, "nguyenvkhoi@example.com");
+    kb1.injectMessage(kEnv.topicPub, '{"sdr":1,"u":776845,"src":1}');
+    kb1.injectMessage(kEnv.topicPub, '{"sdr":9,"u":0,"stt":1,"pcn":15}');
+    kb1.injectMessage(kEnv.topicPub, '{"sdr":9,"u":0,"stt":1,"pcn":100}');
+    assert.equal(kEvents.length, 1);
+    assert.equal(kEvents[0].source, "kstudio");
+    assert.equal(kEvents[0].actor, "nguyenvkhoi@example.com");
+    assert.equal(kEvents[0].trigger, "open");
+    assert.equal(kEvents[0].deviceId, "3153091");
+
+    // 2) Manual query while open -> ignored
+    await kEnv.svc.sendDoorCommand("3153091", { action: "query" }, "nguyenvkhoi@example.com");
+    kb1.injectMessage(kEnv.topicPub, '{"sdr":9,"u":0,"stt":1,"pcn":100}');
+    assert.equal(kEvents.length, 1);
+
+    // 3) Closing percent + reaching 0% -> ignored, and resets cycle
+    await kEnv.svc.sendDoorCommand("3153091", { action: "percent", percent: 20 }, "nguyenvkhoi@example.com");
+    kb1.injectMessage(kEnv.topicPub, '{"sdr":20,"u":776845,"pcn":20}');
+    kb1.injectMessage(kEnv.topicPub, '{"sdr":9,"u":0,"stt":2,"pcn":0}');
+    assert.equal(kEvents.length, 1);
+    assert.equal(kEnv.svc.getSnapshot().doors[0]?.position, 0);
+
+    // 4) Retained message after 0% -> ignored
+    kb1.injectMessage(kEnv.topicPub, '{"sdr":1,"u":776845,"src":1}', true);
+    assert.equal(kEvents.length, 1);
+
+    // 5) Opening percent from 0% after reset -> fires once with trigger="percent"
+    await kEnv.svc.sendDoorCommand("3153091", { action: "percent", percent: 40 }, "khoi@example.com");
+    kb1.injectMessage(kEnv.topicPub, '{"sdr":20,"u":776845,"pcn":40}');
+    kb1.injectMessage(kEnv.topicPub, '{"sdr":9,"u":0,"stt":1,"pcn":25}');
+    assert.equal(kEvents.length, 2);
+    assert.equal(kEvents[1].source, "kstudio");
+    assert.equal(kEvents[1].actor, "khoi@example.com");
+    assert.equal(kEvents[1].trigger, "percent");
+    assert.equal(kEvents[1].targetPercent, 40);
+
+    // 6) External opening telemetry (no recent K Studio open command) -> external + suppressed repeat
+    await extEnv.svc.login({ mode: "password", phone: "0708529054", password: "pw" }, "tester");
+    const eb1 = Array.from(extEnv.fakeBrokers.values())[0];
+    assert.ok(eb1);
+    eb1.injectMessage(extEnv.topicPub, '{"sdr":9,"u":0,"stt":0,"pcn":0}');
+    assert.equal(extEvents.length, 0);
+
+    eb1.injectMessage(extEnv.topicPub, '{"sdr":9,"u":0,"stt":1,"pcn":12}');
+    eb1.injectMessage(extEnv.topicPub, '{"sdr":9,"u":0,"stt":1,"pcn":35}');
+    assert.equal(extEvents.length, 1);
+    assert.equal(extEvents[0].source, "external");
+    assert.equal(extEvents[0].actor, null);
+    assert.equal(extEvents[0].trigger, "telemetry");
+    assert.equal(extEvents[0].position, 12);
+
+    // Reset at 0% then retained message ignored
+    eb1.injectMessage(extEnv.topicPub, '{"sdr":9,"u":0,"stt":2,"pcn":0}');
+    eb1.injectMessage(extEnv.topicPub, '{"sdr":1,"u":0,"src":1}', true);
+    assert.equal(extEvents.length, 1);
+  } finally {
+    kEnv.svc.dispose();
+    extEnv.svc.dispose();
+    fs.rmSync(kEnv.tmpDir, { recursive: true, force: true });
+    fs.rmSync(extEnv.tmpDir, { recursive: true, force: true });
   }
 });
 

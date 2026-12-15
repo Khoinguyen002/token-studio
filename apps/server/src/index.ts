@@ -380,6 +380,7 @@ const androidReleases = new AndroidReleaseService({
 const hunonicService = new HunonicService({
   configDir: STUDIO_CONFIG_DIR,
   loggerBus,
+  onDoorOpened: (event) => notifications.handleHunonicDoorOpened(event),
 });
 hunonicServiceRef = hunonicService;
 

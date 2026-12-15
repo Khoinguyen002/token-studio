@@ -96,7 +96,7 @@ export function NotificationsSettingsTab({ onToast }: Props) {
           <span>Thông báo đẩy</span>
         </div>
         <p className="text-[11.5px] text-zinc-500 leading-relaxed">
-          Chỉ gửi khi không có cửa sổ K Studio nào đang được focus.
+          Chỉ gửi khi không có cửa sổ K Studio nào đang được focus (riêng cảnh báo cửa cuốn mở luôn gửi ngay).
         </p>
         {android ? (
           !thisEndpoint ? (
@@ -206,6 +206,11 @@ export function NotificationsSettingsTab({ onToast }: Props) {
                 label="Node online / offline"
                 checked={d.prefs.node}
                 onChange={(v) => void run(() => api.notifPrefs(d.endpoint, { node: v }).then(() => undefined))}
+              />
+              <Toggle
+                label="Cửa cuốn mở (Smart Home)"
+                checked={d.prefs.door}
+                onChange={(v) => void run(() => api.notifPrefs(d.endpoint, { door: v }).then(() => undefined))}
               />
             </div>
           ))

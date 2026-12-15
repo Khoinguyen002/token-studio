@@ -4,11 +4,12 @@ import type { DatabaseSync } from "node:sqlite";
 import webpush from "web-push";
 import type { StudioEvent } from "@studio/protocol";
 import type { StudioRepository } from "../db/repository.js";
+import type { HunonicDoorOpenedEvent } from "../hunonic/service.js";
 import type { LoggerBus } from "../logging/bus.js";
 import type { SfClient } from "../nodes/sf-client.js";
 import { FcmClient, FcmUnregisteredError } from "./fcm.js";
 
-export type NotifyKind = "turn" | "node" | "test";
+export type NotifyKind = "turn" | "node" | "door" | "test";
 
 export interface NotifyPayload {
   kind: NotifyKind;
@@ -24,6 +25,7 @@ export interface NotifyPayload {
 export interface DevicePrefs {
   turn: boolean;
   node: boolean;
+  door: boolean;
 }
 
 export interface PushDevice {
@@ -71,7 +73,7 @@ function ensureTables(db: DatabaseSync): void {
       keys_json TEXT,
       email TEXT,
       label TEXT NOT NULL DEFAULT '',
-      prefs_json TEXT NOT NULL DEFAULT '{"turn":true,"node":true}',
+      prefs_json TEXT NOT NULL DEFAULT '{"turn":true,"node":true,"door":true}',
       created_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS access_ips (
@@ -245,6 +247,7 @@ export class NotificationService {
     const devices = this.listDevices().filter((d) => {
       if (payload.kind === "turn") return d.prefs.turn;
       if (payload.kind === "node") return d.prefs.node;
+      if (payload.kind === "door") return d.prefs.door;
       return true;
     });
     let sent = 0;
@@ -316,6 +319,35 @@ export class NotificationService {
         ? `/node/${encodeURIComponent(session.nodeId)}?session=${encodeURIComponent(event.sessionId)}`
         : "/",
       tag: `turn-${event.sessionId}`,
+    });
+  }
+
+  handleHunonicDoorOpened(event: HunonicDoorOpenedEvent): void {
+    const name = clip(event.deviceName?.trim() || "Cửa cuốn", 50);
+    let body: string;
+    if (event.source === "kstudio") {
+      const base =
+        event.trigger === "percent" && event.targetPercent !== null
+          ? `Mở ${event.targetPercent}% từ K Studio`
+          : "Mở từ K Studio";
+      const actorPart = event.actor && event.actor !== "token" ? ` (${event.actor})` : "";
+      const posPart =
+        event.trigger !== "percent" && event.position !== null && event.position > 0
+          ? ` · Vị trí ${event.position}%`
+          : "";
+      body = `${base}${actorPart}${posPart}`;
+    } else {
+      const posPart =
+        event.position !== null && event.position > 0 ? ` · Vị trí ${event.position}%` : "";
+      body = `Phát hiện mở bên ngoài (remote / công tắc / app Hunonic)${posPart}`;
+    }
+    this.fire({
+      kind: "door",
+      title: `${name} đang mở`,
+      body,
+      url: "/smart-home",
+      tag: `hunonic-door-${event.deviceId}`,
+      force: true,
     });
   }
 
@@ -438,8 +470,8 @@ function collapseForNotification(raw: string, max: number): string {
 function parsePrefs(raw: string): DevicePrefs {
   try {
     const j = JSON.parse(raw) as Partial<DevicePrefs>;
-    return { turn: j.turn !== false, node: j.node !== false };
+    return { turn: j.turn !== false, node: j.node !== false, door: j.door !== false };
   } catch {
-    return { turn: true, node: true };
+    return { turn: true, node: true, door: true };
   }
 }

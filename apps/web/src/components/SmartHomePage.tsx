@@ -579,6 +579,15 @@ export function SmartHomePage() {
   }, [fetchInitial]);
 
   useEffect(() => {
+    if (!snapshot) return;
+    try {
+      window.TokenStudioAndroid?.onDoorSnapshot?.(JSON.stringify(snapshot));
+    } catch {
+      // ignore native bridge errors
+    }
+  }, [snapshot]);
+
+  useEffect(() => {
     let disposed = false;
     let ws: WebSocket | null = null;
     let retryTimer: number | null = null;

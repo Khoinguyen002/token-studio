@@ -285,10 +285,36 @@ function StandaloneWorkspaceView({
 }
 
 export function App() {
+  const navigate = useNavigate();
   const [workspaceRoute] = useState(() => {
     initClientToken();
     return readWorkspaceTabParams();
   });
+
+  useEffect(() => {
+    if (workspaceRoute) return;
+    const onMsg = (e: Event) => {
+      const raw = String((e as CustomEvent).detail ?? "");
+      let u: URL;
+      try {
+        u = new URL(raw, window.location.origin);
+      } catch {
+        return;
+      }
+      if (u.origin !== window.location.origin) return;
+      if (u.pathname === "/" && !u.search && window.location.pathname.startsWith("/node/")) return;
+      const isSameNodeDeepLink =
+        window.location.pathname.startsWith("/node/") &&
+        u.pathname === window.location.pathname &&
+        u.searchParams.has("session");
+      if (isSameNodeDeepLink) return;
+      if (u.pathname !== window.location.pathname || u.search !== window.location.search) {
+        navigate(`${u.pathname}${u.search}`);
+      }
+    };
+    window.addEventListener("studio-open-url", onMsg);
+    return () => window.removeEventListener("studio-open-url", onMsg);
+  }, [workspaceRoute, navigate]);
 
   if (workspaceRoute) {
     return (
@@ -600,8 +626,6 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       const sid = u.searchParams.get("session");
       if (u.pathname === `/node/${encodeURIComponent(workspaceNodeId)}` && sid) {
         selectSessionRef.current(sid);
-      } else if (u.pathname !== window.location.pathname) {
-        navigate(`${u.pathname}${u.search}`);
       }
     };
     const params = new URLSearchParams(window.location.search);

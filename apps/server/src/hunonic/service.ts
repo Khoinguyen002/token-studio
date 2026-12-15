@@ -45,6 +45,10 @@ const MAX_HISTORY_ENTRIES = 150;
 const DEDUP_WINDOW_MS = 600;
 const TELEMETRY_ACK_COALESCE_MS = 3500;
 const MOTION_SETTLE_MS = 4000;
+const OPEN_NOTIFY_COOLDOWN_MS = 15_000;
+const RECENT_KSTUDIO_OPEN_MS = 10_000;
+const QUERY_SUPPRESS_OPEN_MS = 6_000;
+const POST_STOP_SUPPRESS_MS = 3_000;
 
 export interface CachedDoorDevice {
   id: string;
@@ -84,6 +88,23 @@ interface DoorRuntimeState {
   activeTimedStopAt: number | null;
   settleTimer: NodeJS.Timeout | null;
   timedStopTimer: NodeJS.Timeout | null;
+  lastOpenCmdAt: number | null;
+  lastOpenCmdActor: string | null;
+  lastQueryAt: number | null;
+  lastStopAt: number | null;
+  openNotifiedInCycle: boolean;
+  lastOpenNotifiedAt: number | null;
+}
+
+export interface HunonicDoorOpenedEvent {
+  deviceId: string;
+  deviceName: string;
+  trigger: "open" | "percent" | "telemetry";
+  position: number | null;
+  targetPercent: number | null;
+  source: "kstudio" | "external";
+  actor: string | null;
+  ts: number;
 }
 
 export interface HunonicMqttClientLike {
@@ -100,6 +121,7 @@ export interface HunonicServiceOptions {
   loggerBus?: LoggerBus;
   fetchImpl?: typeof fetch;
   createMqttClient?: (opts: HunonicMqttWsClientOptions) => HunonicMqttClientLike;
+  onDoorOpened?: (event: HunonicDoorOpenedEvent) => void;
 }
 
 function writeAtomicPrivateJson(filePath: string, data: unknown): void {
@@ -169,6 +191,7 @@ export class HunonicService {
   private readonly loggerBus?: LoggerBus;
   private readonly fetchImpl: typeof fetch;
   private readonly createMqttClient: (opts: HunonicMqttWsClientOptions) => HunonicMqttClientLike;
+  private readonly onDoorOpened?: (event: HunonicDoorOpenedEvent) => void;
 
   private session: PersistedHunonicSession | null = null;
   private history: HunonicEventEntry[] = [];
@@ -189,6 +212,7 @@ export class HunonicService {
     this.loggerBus = opts.loggerBus;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     this.createMqttClient = opts.createMqttClient ?? ((o) => new HunonicMqttWsClient(o));
+    this.onDoorOpened = opts.onDoorOpened;
   }
 
   getSecretsForRedaction(): string[] {
@@ -464,6 +488,22 @@ export class HunonicService {
     const publishedBrokers = pubRes.publishedBrokers;
     if (publishedBrokers === 0) {
       throw new Error("Gửi lệnh thất bại: không nhận được PUBACK từ MQTT broker.");
+    }
+
+    const cmdTs = Date.now();
+    if (body.action === "query") {
+      rt.lastQueryAt = cmdTs;
+    } else if (
+      body.action === "open" ||
+      body.action === "open_timed" ||
+      (body.action === "percent" &&
+        (body.percent ?? 0) > 0 &&
+        (rt.position === null || (body.percent ?? 0) > rt.position))
+    ) {
+      rt.lastOpenCmdAt = cmdTs;
+      rt.lastOpenCmdActor = actor ?? null;
+    } else if (body.action === "close") {
+      rt.openNotifiedInCycle = false;
     }
 
     if (body.action === "open_timed" && durationSec !== null) {
@@ -984,14 +1024,24 @@ export class HunonicService {
 
       if (sdr === DOOR_CODE.STOP) {
         rt.motion = "stopped";
+        rt.lastStopAt = now;
         this.clearSettleTimer(rt);
       } else if (sdr === DOOR_CODE.OPEN) {
         rt.motion = "opening";
         this.armSettleTimer(door.id);
       } else if (sdr === DOOR_CODE.CLOSE) {
         rt.motion = "closing";
+        rt.openNotifiedInCycle = false;
         this.armSettleTimer(door.id);
+      } else if (sdr === DOOR_CODE.OPEN_PERCENT) {
+        if (pcn !== null && prevPos !== null && pcn < prevPos) {
+          rt.openNotifiedInCycle = false;
+        }
       } else if (sdr === DOOR_CODE.GET_HEIGHT) {
+        if (pcn === 0) {
+          rt.openNotifiedInCycle = false;
+          rt.lastOpenNotifiedAt = null;
+        }
         if (pcn === 0 || pcn === 100) {
           rt.motion = "stopped";
           this.clearSettleTimer(rt);
@@ -1005,6 +1055,8 @@ export class HunonicService {
           this.armSettleTimer(door.id);
         }
       }
+
+      this.maybeNotifyDoorOpened(door, rt, { sdr, stt, pcn, prevPos, now });
 
       const ackSummary = this.describeTelemetry(sdr, pcn, prevPos);
       if (ackSummary) {
@@ -1031,6 +1083,67 @@ export class HunonicService {
       }
 
       this.emitSnapshot();
+    }
+  }
+
+  private maybeNotifyDoorOpened(
+    door: CachedDoorDevice,
+    rt: DoorRuntimeState,
+    info: {
+      sdr: number | null;
+      stt: number | null;
+      pcn: number | null;
+      prevPos: number | null;
+      now: number;
+    },
+  ): void {
+    const { sdr, stt, pcn, prevPos, now } = info;
+    let trigger: HunonicDoorOpenedEvent["trigger"] | null = null;
+    if (sdr === DOOR_CODE.OPEN) {
+      trigger = "open";
+    } else if (
+      sdr === DOOR_CODE.OPEN_PERCENT &&
+      pcn !== null &&
+      pcn > 0 &&
+      (prevPos === null || pcn > prevPos)
+    ) {
+      trigger = "percent";
+    } else if (sdr === DOOR_CODE.GET_HEIGHT) {
+      const recentStop = rt.lastStopAt !== null && now - rt.lastStopAt < POST_STOP_SUPPRESS_MS;
+      const recentQuery = rt.lastQueryAt !== null && now - rt.lastQueryAt < QUERY_SUPPRESS_OPEN_MS;
+      if (!recentStop) {
+        if (prevPos !== null && pcn !== null && pcn > prevPos) {
+          trigger = "telemetry";
+        } else if (!recentQuery && prevPos === null && pcn !== null && pcn > 0 && pcn < 100 && stt === 1) {
+          trigger = "telemetry";
+        }
+      }
+    }
+    if (!trigger) return;
+    if (rt.openNotifiedInCycle) return;
+    if (rt.lastOpenNotifiedAt !== null && now - rt.lastOpenNotifiedAt < OPEN_NOTIFY_COOLDOWN_MS) {
+      return;
+    }
+
+    rt.openNotifiedInCycle = true;
+    rt.lastOpenNotifiedAt = now;
+
+    const isRecentKStudio =
+      rt.lastOpenCmdAt !== null && now - rt.lastOpenCmdAt <= RECENT_KSTUDIO_OPEN_MS;
+    const event: HunonicDoorOpenedEvent = {
+      deviceId: door.id,
+      deviceName: door.name,
+      trigger,
+      position: trigger === "percent" ? prevPos : (pcn ?? prevPos),
+      targetPercent: trigger === "percent" ? pcn : null,
+      source: isRecentKStudio ? "kstudio" : "external",
+      actor: isRecentKStudio ? rt.lastOpenCmdActor : null,
+      ts: now,
+    };
+    try {
+      this.onDoorOpened?.(event);
+    } catch {
+      // ignore notification callback errors
     }
   }
 
@@ -1094,6 +1207,12 @@ export class HunonicService {
         activeTimedStopAt: null,
         settleTimer: null,
         timedStopTimer: null,
+        lastOpenCmdAt: null,
+        lastOpenCmdActor: null,
+        lastQueryAt: null,
+        lastStopAt: null,
+        openNotifiedInCycle: false,
+        lastOpenNotifiedAt: null,
       };
       this.doorRuntime.set(deviceId, rt);
     }
@@ -1129,6 +1248,7 @@ export class HunonicService {
       rt.settleTimer = null;
       if (rt.motion === "opening" || rt.motion === "closing") {
         rt.motion = "stopped";
+        rt.openNotifiedInCycle = false;
         const door = this.findDoor(deviceId);
         if (door && rt.position !== null && rt.position > 0 && rt.position < 100) {
           this.appendHistory({

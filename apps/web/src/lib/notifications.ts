@@ -7,6 +7,7 @@ declare global {
       getFcmToken?: () => string;
       getDeviceLabel?: () => string;
       onWebImageBridgeReady?: () => void;
+      onDoorSnapshot?: (snapshotJson: string) => void;
     };
     __onFcmToken?: (token: string) => void;
   }

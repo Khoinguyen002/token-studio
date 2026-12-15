@@ -998,7 +998,7 @@ export const api = {
         endpoint: string;
         label: string;
         email: string | null;
-        prefs: { turn: boolean; node: boolean };
+        prefs: { turn: boolean; node: boolean; door: boolean };
         createdAt: number;
       }>;
     }>("/api/notifications/config"),
@@ -1021,7 +1021,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ endpoint }),
     }),
-  notifPrefs: (endpoint: string, prefs: { turn?: boolean; node?: boolean }) =>
+  notifPrefs: (endpoint: string, prefs: { turn?: boolean; node?: boolean; door?: boolean }) =>
     requestJson<{ ok: boolean }>("/api/notifications/prefs", {
       method: "POST",
       body: JSON.stringify({ endpoint, ...prefs }),
