@@ -226,6 +226,7 @@ test("HunonicService login, command encoding, timed auto-stop cancellation, dedu
 
   const fakeBrokers = new Map();
   const publishedCalls = [];
+  const failingHosts = new Set();
   const svc = new HunonicService({
     configDir: tmpDir,
     fetchImpl: fakeFetch,
@@ -264,6 +265,9 @@ test("HunonicService login, command encoding, timed auto-stop cancellation, dedu
         },
         setTopics() {},
         async publish(topic, payload) {
+          if (failingHosts.has(opts.host)) {
+            return false;
+          }
           publishedCalls.push({ host: opts.host, topic, payload });
           return true;
         },
@@ -298,26 +302,32 @@ test("HunonicService login, command encoding, timed auto-stop cancellation, dedu
     assert.equal(secrets.includes(keyB64), true);
     assert.equal(secrets.includes(ivB64), true);
 
-    // Percent command uses APK v4.0.33 sdr=20 and raw binary ciphertext
-    await svc.sendDoorCommand("3153091", { action: "percent", percent: 40 }, "tester");
-    assert.equal(publishedCalls.length, 2);
+    // Percent command uses APK v4.0.33 sdr=20 and publishes to primary broker only
+    const pctRes = await svc.sendDoorCommand("3153091", { action: "percent", percent: 40 }, "tester");
+    assert.equal(pctRes.publishedBrokers, 1);
+    assert.equal(publishedCalls.length, 1);
+    assert.equal(publishedCalls[0]?.host, "103.109.43.24");
     assert.equal(publishedCalls[0]?.topic, topicSub);
     assert.equal(
       decryptBytesWithKeyIv(publishedCalls[0].payload, keyB64, ivB64),
       '{"sdr":20,"u":776845,"pcn":40}',
     );
 
-    // open_timed sets activeTimedStopAt and manual stop clears it
+    // open_timed sets activeTimedStopAt; if primary fails, failover publishes once to backup
     const timedRes = await svc.sendDoorCommand(
       "3153091",
       { action: "open_timed", durationSec: 15 },
       "tester",
     );
     assert.ok(timedRes.snapshot.doors[0]?.activeTimedStopAt);
+    failingHosts.add("103.109.43.24");
     const stopRes = await svc.sendDoorCommand("3153091", { action: "stop" }, "tester");
+    assert.equal(stopRes.publishedBrokers, 1);
     assert.equal(stopRes.snapshot.doors[0]?.activeTimedStopAt, null);
+    assert.equal(publishedCalls.at(-1)?.host, "123.30.48.196");
+    failingHosts.clear();
 
-    // Dual-broker telemetry deduplication within 600ms
+    // Dual-broker telemetry deduplication within 600ms + ACK coalescing within 3.5s
     const [b1, b2] = Array.from(fakeBrokers.values());
     assert.ok(b1 && b2);
     b1.injectMessage(topicPub, '{"sdr":9,"u":0,"stt":1,"pcn":100,"pcnslot":101}');
@@ -327,6 +337,14 @@ test("HunonicService login, command encoding, timed auto-stop cancellation, dedu
     assert.equal(afterTel.doors[0]?.motion, "stopped");
     const fullOpenEvents = afterTel.history.filter((h) => h.summary.includes("100%"));
     assert.equal(fullOpenEvents.length, 1);
+
+    // Slightly different sdr=2 ACKs within 3.5s still coalesce to 1 history row
+    b1.injectMessage(topicPub, '{"sdr":2,"u":776845,"src":1,"o":0}');
+    b1.injectMessage(topicPub, '{"sdr":2,"u":776845,"src":1,"o":1}');
+    const closeAckEvents = svc
+      .getSnapshot()
+      .history.filter((h) => h.summary === "Thiết bị xác nhận: Đang đóng cửa");
+    assert.equal(closeAckEvents.length, 1);
 
     // Retained message ignored
     b1.injectMessage(topicPub, '{"sdr":9,"u":0,"stt":2,"pcn":0}', true);

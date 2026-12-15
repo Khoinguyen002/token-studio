@@ -43,6 +43,7 @@ const SESSION_FILE_NAME = "hunonic-session.json";
 const HISTORY_FILE_NAME = "hunonic-history.json";
 const MAX_HISTORY_ENTRIES = 150;
 const DEDUP_WINDOW_MS = 600;
+const TELEMETRY_ACK_COALESCE_MS = 3500;
 const MOTION_SETTLE_MS = 4000;
 
 export interface CachedDoorDevice {
@@ -393,7 +394,7 @@ export class HunonicService {
       throw new Error("Thiếu userId Hunonic — hãy Refresh hoặc đăng nhập lại.");
     }
 
-    const connectedClients = Array.from(this.mqttClients.values()).filter((c) => c.isConnected());
+    const connectedClients = this.getOrderedConnectedBrokers();
     if (connectedClients.length === 0) {
       throw new Error("Chưa kết nối được tới Hunonic MQTT broker.");
     }
@@ -459,10 +460,8 @@ export class HunonicService {
     const rawJson = JSON.stringify(payloadObj);
     const payloadBytes = encryptBytesWithKeyIv(rawJson, door.key, door.iv);
 
-    const results = await Promise.all(
-      connectedClients.map((client) => client.publish(door.topicsub, payloadBytes, 1)),
-    );
-    const publishedBrokers = results.filter(Boolean).length;
+    const pubRes = await this.publishOnceWithFailover(door.topicsub, payloadBytes);
+    const publishedBrokers = pubRes.publishedBrokers;
     if (publishedBrokers === 0) {
       throw new Error("Gửi lệnh thất bại: không nhận được PUBACK từ MQTT broker.");
     }
@@ -487,6 +486,7 @@ export class HunonicService {
       position: body.action === "percent" ? (body.percent ?? null) : rt.position,
       summary,
       actor,
+      broker: pubRes.brokerHost ?? undefined,
     });
 
     this.loggerBus?.info("system", "hunonic.command", `${door.name}: ${summary}`, {
@@ -494,6 +494,7 @@ export class HunonicService {
         deviceId: door.id,
         action: body.action,
         publishedBrokers,
+        brokerHost: pubRes.brokerHost,
         percent: body.percent,
         durationSec,
       },
@@ -524,6 +525,47 @@ export class HunonicService {
     return this.getSnapshot();
   }
 
+  private getOrderedConnectedBrokers(): Array<{ host: string; client: HunonicMqttClientLike }> {
+    const out: Array<{ host: string; client: HunonicMqttClientLike }> = [];
+    const seen = new Set<string>();
+    for (const broker of this.session?.brokers ?? []) {
+      const client = this.mqttClients.get(broker.host);
+      if (client && client.isConnected()) {
+        out.push({ host: broker.host, client });
+        seen.add(broker.host);
+      }
+    }
+    for (const [host, client] of this.mqttClients) {
+      if (!seen.has(host) && client.isConnected()) {
+        out.push({ host, client });
+      }
+    }
+    return out;
+  }
+
+  private async publishOnceWithFailover(
+    topic: string,
+    payloadBytes: Buffer,
+  ): Promise<{ brokerHost: string | null; publishedBrokers: number }> {
+    const ordered = this.getOrderedConnectedBrokers();
+    for (let i = 0; i < ordered.length; i += 1) {
+      const { host, client } = ordered[i]!;
+      const ok = await client.publish(topic, payloadBytes, 1);
+      if (ok) {
+        return { brokerHost: host, publishedBrokers: 1 };
+      }
+      if (i + 1 < ordered.length) {
+        this.loggerBus?.warn(
+          "system",
+          "hunonic.mqtt.failover",
+          `Hunonic MQTT publish failed on ${host}, failing over to next broker`,
+          { data: { failedHost: host, nextHost: ordered[i + 1]!.host } },
+        );
+      }
+    }
+    return { brokerHost: null, publishedBrokers: 0 };
+  }
+
   private async executeTimedAutoStop(
     door: CachedDoorDevice,
     userId: number,
@@ -531,8 +573,7 @@ export class HunonicService {
     actor?: string,
   ): Promise<void> {
     if (this.disposed) return;
-    const connectedClients = Array.from(this.mqttClients.values()).filter((c) => c.isConnected());
-    if (connectedClients.length === 0) {
+    if (this.getOrderedConnectedBrokers().length === 0) {
       this.appendHistory({
         kind: "system",
         deviceId: door.id,
@@ -546,10 +587,8 @@ export class HunonicService {
     }
     const rawJson = JSON.stringify({ sdr: DOOR_CODE.STOP, u: userId, src: DOOR_SRC_USER });
     const payloadBytes = encryptBytesWithKeyIv(rawJson, door.key, door.iv);
-    const results = await Promise.all(
-      connectedClients.map((client) => client.publish(door.topicsub, payloadBytes, 1)),
-    );
-    const okCount = results.filter(Boolean).length;
+    const pubRes = await this.publishOnceWithFailover(door.topicsub, payloadBytes);
+    const okCount = pubRes.publishedBrokers;
     const rt = this.getOrCreateRuntime(door.id);
     if (okCount > 0) {
       rt.motion = "stopped";
@@ -563,6 +602,7 @@ export class HunonicService {
       position: rt.position,
       summary: okCount > 0 ? `Tự dừng cửa sau ${durationSec}s` : `Tự dừng sau ${durationSec}s thất bại`,
       actor,
+      broker: pubRes.brokerHost ?? undefined,
     });
     this.emitSnapshot();
   }
@@ -968,15 +1008,26 @@ export class HunonicService {
 
       const ackSummary = this.describeTelemetry(sdr, pcn, prevPos);
       if (ackSummary) {
-        this.appendHistory({
-          kind: "telemetry",
-          deviceId: door.id,
-          deviceName: door.name,
-          action: sdr !== null ? `sdr_${sdr}` : undefined,
-          position: pcn ?? rt.position,
-          summary: ackSummary,
-          broker: host,
-        });
+        const actionTag = sdr !== null ? `sdr_${sdr}` : undefined;
+        const dupTelemetry = this.history.some(
+          (h) =>
+            h.kind === "telemetry" &&
+            h.deviceId === door.id &&
+            h.action === actionTag &&
+            h.summary === ackSummary &&
+            now - h.ts < TELEMETRY_ACK_COALESCE_MS,
+        );
+        if (!dupTelemetry) {
+          this.appendHistory({
+            kind: "telemetry",
+            deviceId: door.id,
+            deviceName: door.name,
+            action: actionTag,
+            position: pcn ?? rt.position,
+            summary: ackSummary,
+            broker: host,
+          });
+        }
       }
 
       this.emitSnapshot();
