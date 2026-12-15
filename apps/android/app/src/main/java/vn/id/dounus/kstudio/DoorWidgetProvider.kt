@@ -1,5 +1,6 @@
 package vn.id.dounus.kstudio
 
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
@@ -56,7 +57,13 @@ class DoorWidgetProvider : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         val action = intent.action ?: return
-        if (action != ACTION_COMMAND && action != ACTION_REFRESH && action != ACTION_CANCEL_CONFIRM) {
+        if (
+            action != ACTION_SCENE &&
+            action != ACTION_REFRESH &&
+            action != ACTION_CANCEL_CONFIRM &&
+            action != ACTION_CANCEL_PIPELINE &&
+            action != ACTION_NOTIF_ACTION
+        ) {
             return
         }
         val expectedNonce = DoorWidgetStore.getOrCreateNonce(context)
@@ -64,29 +71,45 @@ class DoorWidgetProvider : AppWidgetProvider() {
             return
         }
 
+        val appCtx = context.applicationContext
         when (action) {
             ACTION_CANCEL_CONFIRM -> {
                 cancelConfirmTimeout()
-                DoorWidgetStore.clearPendingConfirm(context)
-                renderAll(context)
+                DoorWidgetStore.clearPendingConfirm(appCtx)
+                renderAll(appCtx)
+            }
+            ACTION_CANCEL_PIPELINE -> {
+                cancelConfirmTimeout()
+                DoorWidgetStore.clearPendingConfirm(appCtx)
+                ScenePipelineService.cancelRunning(appCtx)
             }
             ACTION_REFRESH -> {
                 cancelConfirmTimeout()
-                DoorWidgetStore.clearPendingConfirm(context)
-                DoorWidgetStore.setBusy(context, "Đang đồng bộ...")
-                renderAll(context)
+                DoorWidgetStore.clearPendingConfirm(appCtx)
+                DoorWidgetStore.setBusy(appCtx, "Đang đồng bộ...")
+                renderAll(appCtx)
                 val pendingResult = safeGoAsync()
                 ioExecutor.execute {
                     try {
-                        applyFetchAndRender(context.applicationContext)
+                        applyFetchAndRender(appCtx)
                     } finally {
                         pendingResult?.finish()
                     }
                 }
             }
-            ACTION_COMMAND -> {
-                val doorAction = intent.getStringExtra(EXTRA_DOOR_ACTION) ?: return
-                handleCommandAction(context.applicationContext, doorAction)
+            ACTION_SCENE -> {
+                val sceneId = intent.getStringExtra(EXTRA_SCENE_ID) ?: return
+                handleSceneTrigger(appCtx, sceneId)
+            }
+            ACTION_NOTIF_ACTION -> {
+                val dismissId = intent.getIntExtra(EXTRA_DISMISS_NOTIF_ID, 0)
+                if (dismissId > 0) {
+                    val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.cancel(dismissId)
+                }
+                val targetJson = intent.getStringExtra(EXTRA_NOTIF_TARGET)
+                val target = DoorSceneJson.parseTargetString(targetJson) ?: return
+                handleNotifTarget(appCtx, target)
             }
         }
     }
@@ -98,48 +121,83 @@ class DoorWidgetProvider : AppWidgetProvider() {
             null
         }
 
-    private fun handleCommandAction(context: Context, doorAction: String) {
-        val state = DoorWidgetStore.load(context)
-        if (state.authRequired || !state.configured || state.deviceId.isBlank() || state.blocked) {
+    private fun handleSceneTrigger(context: Context, sceneId: String) {
+        val scene = DoorSceneStore.findScene(context, sceneId)
+        if (scene == null || scene.steps.isEmpty()) {
             DoorWidgetStore.clearPendingConfirm(context)
             renderAll(context)
             return
         }
 
-        if (doorAction == "stop") {
+        val state = DoorWidgetStore.load(context)
+        if (scene.hasDoorStep() && (state.authRequired || state.blocked)) {
+            DoorWidgetStore.clearPendingConfirm(context)
+            renderAll(context)
+            return
+        }
+
+        if (scene.confirm2Tap) {
+            val actionKey = "scene:${scene.id}"
+            val existing = DoorWidgetStore.getPendingConfirm(context)
+            if (existing == null || existing.actionKey != actionKey) {
+                DoorWidgetStore.setPendingConfirm(context, actionKey, scene.name, CONFIRM_WINDOW_MS)
+                scheduleConfirmTimeout(context)
+                renderAll(context)
+                return
+            }
             cancelConfirmTimeout()
             DoorWidgetStore.clearPendingConfirm(context)
-            executeCommandAsync(context, state.deviceId, "stop", null, null)
-            return
         }
 
-        val (actionKey, label, percent, durationSec) = when (doorAction) {
-            "open" -> CommandSpec("open", "Mở", null, null)
-            "close" -> CommandSpec("close", "Đóng", null, null)
-            "percent" -> {
-                val pct = state.presetPercent.coerceIn(1, 99)
-                CommandSpec("percent:$pct", "$pct%", pct, null)
-            }
-            "open_timed" -> CommandSpec("open_timed:10", "Mở 10s", null, 10)
-            else -> return
-        }
-
-        val existing = DoorWidgetStore.getPendingConfirm(context)
-        if (existing == null || existing.actionKey != actionKey) {
-            DoorWidgetStore.setPendingConfirm(context, actionKey, label, CONFIRM_WINDOW_MS)
-            scheduleConfirmTimeout(context)
-            renderAll(context)
-            return
-        }
-
-        cancelConfirmTimeout()
-        DoorWidgetStore.clearPendingConfirm(context)
-        executeCommandAsync(context, state.deviceId, doorAction, percent, durationSec)
+        runSceneFromBackground(context, scene)
     }
 
-    private fun executeCommandAsync(
+    private fun handleNotifTarget(context: Context, target: NotifyTarget) {
+        cancelConfirmTimeout()
+        DoorWidgetStore.clearPendingConfirm(context)
+
+        when (target) {
+            NotifyTarget.Dismiss -> renderAll(context)
+            is NotifyTarget.DoorCommand -> {
+                ScenePipelineService.cancelRunning(context)
+                executeSingleDoorAsync(
+                    context = context,
+                    doorAction = target.action,
+                    percent = target.percent,
+                    durationSec = target.durationSec,
+                )
+            }
+            is NotifyTarget.RunScene -> {
+                val targetScene = DoorSceneStore.findScene(context, target.sceneId)
+                if (targetScene == null) {
+                    renderAll(context)
+                    return
+                }
+                runSceneFromBackground(context, targetScene)
+            }
+            is NotifyTarget.OpenApp -> {
+                // OpenApp targets use Activity PendingIntents directly; ignore fallback safely.
+            }
+        }
+    }
+
+    private fun runSceneFromBackground(context: Context, scene: DoorScene) {
+        ScenePipelineService.cancelRunning(context)
+        if (scene.isSingleDoorStep()) {
+            val step = scene.steps[0] as SceneStep.DoorCommand
+            executeSingleDoorAsync(
+                context = context,
+                doorAction = step.action,
+                percent = step.percent,
+                durationSec = step.durationSec,
+            )
+            return
+        }
+        ScenePipelineService.startScene(context, scene.id, skipImmediateOpenApp = false)
+    }
+
+    private fun executeSingleDoorAsync(
         context: Context,
-        deviceId: String,
         doorAction: String,
         percent: Int?,
         durationSec: Int?,
@@ -150,6 +208,39 @@ class DoorWidgetProvider : AppWidgetProvider() {
         ioExecutor.execute {
             try {
                 val started = SystemClock.elapsedRealtime()
+                var deviceId = DoorWidgetStore.load(context).deviceId
+                if (deviceId.isBlank()) {
+                    when (val statusRes = DoorWidgetApi.fetchStatus(context)) {
+                        is DoorApiResult.Success -> {
+                            DoorWidgetStore.save(
+                                context,
+                                statusRes.data.copy(authRequired = false, errorMessage = null, busyMessage = null),
+                            )
+                            deviceId = statusRes.data.deviceId
+                        }
+                        is DoorApiResult.AuthRequired -> {
+                            val current = DoorWidgetStore.load(context)
+                            DoorWidgetStore.save(
+                                context,
+                                current.copy(authRequired = true, busyMessage = null, errorMessage = null),
+                            )
+                            renderAll(context)
+                            return@execute
+                        }
+                        is DoorApiResult.Failure -> {
+                            DoorWidgetStore.setError(context, statusRes.message)
+                            renderAll(context)
+                            return@execute
+                        }
+                    }
+                }
+
+                if (deviceId.isBlank()) {
+                    DoorWidgetStore.setError(context, "Chưa cấu hình cửa")
+                    renderAll(context)
+                    return@execute
+                }
+
                 when (val res = DoorWidgetApi.sendCommand(context, deviceId, doorAction, percent, durationSec)) {
                     is DoorApiResult.AuthRequired -> {
                         val current = DoorWidgetStore.load(context)
@@ -209,30 +300,44 @@ class DoorWidgetProvider : AppWidgetProvider() {
         }
     }
 
-    private data class CommandSpec(
-        val actionKey: String,
-        val label: String,
-        val percent: Int?,
-        val durationSec: Int?,
-    )
-
     companion object {
-        private const val ACTION_COMMAND = "vn.id.dounus.kstudio.widget.ACTION_COMMAND"
+        private const val ACTION_SCENE = "vn.id.dounus.kstudio.widget.ACTION_SCENE"
         private const val ACTION_REFRESH = "vn.id.dounus.kstudio.widget.ACTION_REFRESH"
         private const val ACTION_CANCEL_CONFIRM = "vn.id.dounus.kstudio.widget.ACTION_CANCEL_CONFIRM"
-        private const val EXTRA_DOOR_ACTION = "door_action"
+        const val ACTION_CANCEL_PIPELINE = "vn.id.dounus.kstudio.widget.ACTION_CANCEL_PIPELINE"
+        const val ACTION_NOTIF_ACTION = "vn.id.dounus.kstudio.widget.ACTION_NOTIF_ACTION"
+
+        private const val EXTRA_SCENE_ID = "scene_id"
         private const val EXTRA_NONCE = "nonce"
+        const val EXTRA_NOTIF_TARGET = "notif_target"
+        const val EXTRA_DISMISS_NOTIF_ID = "dismiss_notif_id"
 
         private const val CONFIRM_WINDOW_MS = 5_000L
         private const val CONFIRM_EXPIRE_CHECK_MS = 5_150L
         private const val POST_COMMAND_POLL_DELAY_MS = 2_200L
         private const val EXPANDED_MIN_HEIGHT_DP = 105
 
+        private val COMPACT_SLOT_IDS = intArrayOf(
+            R.id.slot_0,
+            R.id.slot_1,
+            R.id.slot_2,
+            R.id.slot_3,
+        )
+        private val EXPANDED_SLOT_IDS = intArrayOf(
+            R.id.slot_0,
+            R.id.slot_1,
+            R.id.slot_2,
+            R.id.slot_3,
+            R.id.slot_4,
+            R.id.slot_5,
+            R.id.slot_6,
+            R.id.slot_7,
+        )
+
         private val COLOR_TEXT_PRIMARY = Color.parseColor("#f4f4f6")
         private val COLOR_TEXT_MUTED = Color.parseColor("#a1a1aa")
         private val COLOR_TEXT_ACCENT = Color.parseColor("#cabca5")
         private val COLOR_TEXT_NEUTRAL = Color.parseColor("#e4e4e7")
-        private val COLOR_TEXT_NEUTRAL_DIM = Color.parseColor("#d4d4d8")
         private val COLOR_TEXT_EMERALD = Color.parseColor("#86efac")
         private val COLOR_TEXT_AMBER = Color.parseColor("#fbbf24")
         private val COLOR_TEXT_ROSE = Color.parseColor("#fda4af")
@@ -243,7 +348,7 @@ class DoorWidgetProvider : AppWidgetProvider() {
         private var confirmTimeoutRunnable: Runnable? = null
 
         fun hasWidgets(context: Context): Boolean {
-            val mgr = AppWidgetManager.getInstance(context) ?: return false
+            val mgr = AppWidgetManager.getInstance(context)
             val ids = mgr.getAppWidgetIds(ComponentName(context, DoorWidgetProvider::class.java))
             return ids.isNotEmpty()
         }
@@ -277,6 +382,41 @@ class DoorWidgetProvider : AppWidgetProvider() {
                 parsed.copy(authRequired = false, errorMessage = null, busyMessage = null),
             )
             renderAll(appCtx)
+        }
+
+        fun cancelPipelinePendingIntent(context: Context, requestCode: Int): PendingIntent {
+            val nonce = DoorWidgetStore.getOrCreateNonce(context)
+            val intent = Intent(context, DoorWidgetProvider::class.java).apply {
+                action = ACTION_CANCEL_PIPELINE
+                putExtra(EXTRA_NONCE, nonce)
+            }
+            return PendingIntent.getBroadcast(
+                context,
+                requestCode,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+
+        fun notifActionPendingIntent(
+            context: Context,
+            targetJson: String,
+            dismissNotifId: Int,
+            nonce: String,
+            requestCode: Int,
+        ): PendingIntent {
+            val intent = Intent(context, DoorWidgetProvider::class.java).apply {
+                action = ACTION_NOTIF_ACTION
+                putExtra(EXTRA_NONCE, nonce)
+                putExtra(EXTRA_NOTIF_TARGET, targetJson)
+                putExtra(EXTRA_DISMISS_NOTIF_ID, dismissNotifId)
+            }
+            return PendingIntent.getBroadcast(
+                context,
+                requestCode,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
         }
 
         private fun applyFetchAndRender(context: Context) {
@@ -337,9 +477,13 @@ class DoorWidgetProvider : AppWidgetProvider() {
             val state = DoorWidgetStore.load(context)
             val confirm = DoorWidgetStore.getPendingConfirm(context)
             val nonce = DoorWidgetStore.getOrCreateNonce(context)
-            val showCta = state.authRequired || !state.configured || state.deviceId.isBlank() || state.blocked
+            val widgetScenes = DoorSceneStore.getWidgetScenes(context)
+            val needsDoorAuth = widgetScenes.any { it.hasDoorStep() }
+            val doorBlockedOrUnset = needsDoorAuth && (state.authRequired || !state.configured || state.deviceId.isBlank() || state.blocked)
+            val showCta = widgetScenes.isEmpty() || doorBlockedOrUnset
 
-            // Header title + dot + status pill
+            val runningScene = ScenePipelineService.runningSceneName
+            val runningDetail = ScenePipelineService.runningDetail
             val (statusLabel, statusColor, dotDrawable) = computeStatusUi(state)
 
             if (!expanded && confirm != null) {
@@ -358,7 +502,11 @@ class DoorWidgetProvider : AppWidgetProvider() {
             } else {
                 views.setTextViewText(R.id.widget_title, state.deviceName.ifBlank { "Cửa cuốn" })
                 views.setTextColor(R.id.widget_title, COLOR_TEXT_PRIMARY)
-                if (state.busyMessage != null) {
+                if (runningScene != null) {
+                    views.setTextViewText(R.id.widget_status, "$runningScene · Hủy")
+                    views.setTextColor(R.id.widget_status, COLOR_TEXT_AMBER)
+                    views.setImageViewResource(R.id.widget_dot, R.drawable.widget_dot_amber)
+                } else if (state.busyMessage != null) {
                     views.setTextViewText(R.id.widget_status, state.busyMessage)
                     views.setTextColor(R.id.widget_status, COLOR_TEXT_ACCENT)
                     views.setImageViewResource(R.id.widget_dot, R.drawable.widget_dot_amber)
@@ -369,18 +517,28 @@ class DoorWidgetProvider : AppWidgetProvider() {
                 }
             }
 
-            // Header click -> open /smart-home in MainActivity; refresh button -> reload status
             views.setOnClickPendingIntent(
                 R.id.widget_header,
                 openSmartHomePendingIntent(context, reqCode(widgetId, 1)),
             )
+            if (runningScene != null) {
+                views.setOnClickPendingIntent(
+                    R.id.widget_status,
+                    cancelPipelinePendingIntent(context, reqCode(widgetId, 4)),
+                )
+            } else {
+                views.setOnClickPendingIntent(
+                    R.id.widget_status,
+                    openSmartHomePendingIntent(context, reqCode(widgetId, 4)),
+                )
+            }
             views.setOnClickPendingIntent(
                 R.id.widget_refresh,
-                broadcastPendingIntent(context, ACTION_REFRESH, null, nonce, reqCode(widgetId, 2)),
+                refreshPendingIntent(context, nonce, reqCode(widgetId, 2)),
             )
 
             if (expanded) {
-                bindExpandedMeta(views, state, confirm)
+                bindExpandedMeta(views, state, confirm, runningScene, runningDetail)
             }
 
             if (showCta) {
@@ -390,6 +548,7 @@ class DoorWidgetProvider : AppWidgetProvider() {
                 }
                 views.setViewVisibility(R.id.widget_cta_btn, View.VISIBLE)
                 val ctaText = when {
+                    widgetScenes.isEmpty() -> "Chưa ghim ngữ cảnh · Mở K Studio"
                     state.authRequired -> "Đăng nhập lại K Studio"
                     state.blocked -> "Đã khóa quyền · Mở K Studio"
                     else -> "Mở K Studio để cấu hình"
@@ -403,79 +562,110 @@ class DoorWidgetProvider : AppWidgetProvider() {
                 views.setViewVisibility(R.id.widget_cta_btn, View.GONE)
                 views.setViewVisibility(R.id.widget_controls_row, View.VISIBLE)
 
-                val pct = state.presetPercent.coerceIn(1, 99)
-                bindButton(
-                    views = views,
-                    viewId = R.id.btn_open,
-                    normalText = "Mở",
-                    normalBg = R.drawable.widget_btn_primary,
-                    normalTextColor = COLOR_TEXT_ACCENT,
-                    armed = confirm?.actionKey == "open",
-                    pi = broadcastPendingIntent(context, ACTION_COMMAND, "open", nonce, reqCode(widgetId, 4)),
-                )
-                bindButton(
-                    views = views,
-                    viewId = R.id.btn_stop,
-                    normalText = "Dừng",
-                    normalBg = R.drawable.widget_btn_stop,
-                    normalTextColor = COLOR_TEXT_ROSE,
-                    armed = false,
-                    pi = broadcastPendingIntent(context, ACTION_COMMAND, "stop", nonce, reqCode(widgetId, 5)),
-                )
-                bindButton(
-                    views = views,
-                    viewId = R.id.btn_percent,
-                    normalText = "$pct%",
-                    normalBg = R.drawable.widget_btn_neutral,
-                    normalTextColor = COLOR_TEXT_NEUTRAL,
-                    armed = confirm?.actionKey == "percent:$pct",
-                    pi = broadcastPendingIntent(context, ACTION_COMMAND, "percent", nonce, reqCode(widgetId, 6)),
-                )
-                bindButton(
-                    views = views,
-                    viewId = R.id.btn_close,
-                    normalText = "Đóng",
-                    normalBg = R.drawable.widget_btn_neutral,
-                    normalTextColor = COLOR_TEXT_NEUTRAL,
-                    armed = confirm?.actionKey == "close",
-                    pi = broadcastPendingIntent(context, ACTION_COMMAND, "close", nonce, reqCode(widgetId, 7)),
-                )
+                val slotIds = if (expanded) EXPANDED_SLOT_IDS else COMPACT_SLOT_IDS
+                val visibleLimit = slotIds.size.coerceAtMost(widgetScenes.size)
+
+                for (i in slotIds.indices) {
+                    val viewId = slotIds[i]
+                    if (i < visibleLimit) {
+                        val scene = widgetScenes[i]
+                        views.setViewVisibility(viewId, View.VISIBLE)
+                        val armed = confirm?.actionKey == "scene:${scene.id}"
+                        val (bgRes, fgColor) = resolveSceneButtonStyle(scene.color)
+                        val pi = scenePendingIntent(
+                            context = context,
+                            scene = scene,
+                            isArmed = armed,
+                            nonce = nonce,
+                            requestCode = reqCode(widgetId, 10 + i),
+                        )
+                        bindButton(
+                            views = views,
+                            viewId = viewId,
+                            normalText = scene.name,
+                            normalBg = bgRes,
+                            normalTextColor = fgColor,
+                            armed = armed,
+                            pi = pi,
+                        )
+                    } else {
+                        views.setViewVisibility(viewId, View.GONE)
+                    }
+                }
 
                 if (expanded) {
                     views.setViewVisibility(R.id.widget_secondary_row, View.VISIBLE)
-                    bindButton(
-                        views = views,
-                        viewId = R.id.btn_timed,
-                        normalText = "Mở 10s",
-                        normalBg = R.drawable.widget_btn_neutral,
-                        normalTextColor = COLOR_TEXT_NEUTRAL_DIM,
-                        armed = confirm?.actionKey == "open_timed:10",
-                        pi = broadcastPendingIntent(
-                            context,
-                            ACTION_COMMAND,
-                            "open_timed",
-                            nonce,
-                            reqCode(widgetId, 8),
-                        ),
-                    )
-                    views.setOnClickPendingIntent(
-                        R.id.btn_open_app,
-                        openSmartHomePendingIntent(context, reqCode(widgetId, 9)),
-                    )
+                    if (widgetScenes.size <= 4) {
+                        views.setViewVisibility(R.id.btn_open_app, View.VISIBLE)
+                        views.setOnClickPendingIntent(
+                            R.id.btn_open_app,
+                            openSmartHomePendingIntent(context, reqCode(widgetId, 5)),
+                        )
+                    } else {
+                        views.setViewVisibility(R.id.btn_open_app, View.GONE)
+                    }
                 }
             }
 
             manager.updateAppWidget(widgetId, views)
         }
 
+        private fun scenePendingIntent(
+            context: Context,
+            scene: DoorScene,
+            isArmed: Boolean,
+            nonce: String,
+            requestCode: Int,
+        ): PendingIntent {
+            val shouldLaunchViaActivity = (!scene.confirm2Tap || isArmed) && scene.immediateOpenAppPackage() != null
+            if (shouldLaunchViaActivity) {
+                val intent = Intent(context, SceneActionActivity::class.java).apply {
+                    putExtra(SceneActionActivity.EXTRA_SCENE_ID, scene.id)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                return PendingIntent.getActivity(
+                    context,
+                    requestCode,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            }
+            val intent = Intent(context, DoorWidgetProvider::class.java).apply {
+                action = ACTION_SCENE
+                putExtra(EXTRA_NONCE, nonce)
+                putExtra(EXTRA_SCENE_ID, scene.id)
+            }
+            return PendingIntent.getBroadcast(
+                context,
+                requestCode,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+
+        private fun resolveSceneButtonStyle(color: String): Pair<Int, Int> =
+            when (color) {
+                "primary" -> R.drawable.widget_btn_primary to COLOR_TEXT_ACCENT
+                "stop" -> R.drawable.widget_btn_stop to COLOR_TEXT_ROSE
+                "emerald" -> R.drawable.widget_btn_emerald to COLOR_TEXT_EMERALD
+                "amber" -> R.drawable.widget_btn_amber to COLOR_TEXT_AMBER
+                else -> R.drawable.widget_btn_neutral to COLOR_TEXT_NEUTRAL
+            }
+
         private fun bindExpandedMeta(
             views: RemoteViews,
             state: DoorWidgetData,
             confirm: PendingConfirm?,
+            runningScene: String?,
+            runningDetail: String?,
         ) {
             if (confirm != null) {
                 val secLeft = ((confirm.expiresAt - System.currentTimeMillis() + 999L) / 1000L).coerceIn(1L, 5L)
                 views.setTextViewText(R.id.widget_meta, "Chạm lại ${confirm.label} để xác nhận (${secLeft}s)")
+                views.setTextColor(R.id.widget_meta, COLOR_TEXT_AMBER)
+            } else if (runningScene != null) {
+                val detail = runningDetail?.takeIf { it.isNotBlank() } ?: "Đang chạy..."
+                views.setTextViewText(R.id.widget_meta, "$runningScene · $detail (chạm badge để hủy)")
                 views.setTextColor(R.id.widget_meta, COLOR_TEXT_AMBER)
             } else if (state.errorMessage != null) {
                 views.setTextViewText(R.id.widget_meta, state.errorMessage)
@@ -486,7 +676,7 @@ class DoorWidgetProvider : AppWidgetProvider() {
                 views.setTextViewText(R.id.widget_meta, text)
                 views.setTextColor(R.id.widget_meta, COLOR_TEXT_MUTED)
             } else {
-                views.setTextViewText(R.id.widget_meta, "Chạm tiêu đề để mở Smart Home")
+                views.setTextViewText(R.id.widget_meta, "Chạm tiêu đề để tùy chỉnh ngữ cảnh")
                 views.setTextColor(R.id.widget_meta, COLOR_TEXT_MUTED)
             }
 
@@ -544,7 +734,7 @@ class DoorWidgetProvider : AppWidgetProvider() {
         private fun formatTime(ts: Long): String =
             SimpleDateFormat("HH:mm", Locale("vi", "VN")).format(Date(ts))
 
-        private fun reqCode(widgetId: Int, slot: Int): Int = (widgetId * 16) + slot
+        private fun reqCode(widgetId: Int, slot: Int): Int = (widgetId * 32) + slot
 
         private fun openSmartHomePendingIntent(context: Context, requestCode: Int): PendingIntent {
             val intent = Intent(context, MainActivity::class.java).apply {
@@ -559,19 +749,10 @@ class DoorWidgetProvider : AppWidgetProvider() {
             )
         }
 
-        private fun broadcastPendingIntent(
-            context: Context,
-            action: String,
-            doorAction: String?,
-            nonce: String,
-            requestCode: Int,
-        ): PendingIntent {
+        private fun refreshPendingIntent(context: Context, nonce: String, requestCode: Int): PendingIntent {
             val intent = Intent(context, DoorWidgetProvider::class.java).apply {
-                this.action = action
+                action = ACTION_REFRESH
                 putExtra(EXTRA_NONCE, nonce)
-                if (doorAction != null) {
-                    putExtra(EXTRA_DOOR_ACTION, doorAction)
-                }
             }
             return PendingIntent.getBroadcast(
                 context,

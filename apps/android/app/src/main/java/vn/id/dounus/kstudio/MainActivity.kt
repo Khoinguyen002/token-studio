@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.TextUtils
 import android.util.Base64
 import android.view.ViewGroup
@@ -43,6 +44,7 @@ import androidx.core.view.inputmethod.EditorInfoCompat
 import androidx.core.view.inputmethod.InputConnectionCompat
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ExecutorService
@@ -105,6 +107,123 @@ class MainActivity : AppCompatActivity() {
         fun onDoorSnapshot(snapshotJson: String) {
             if (!isStudioOrigin(currentUrl)) return
             DoorWidgetProvider.updateFromSnapshotJson(applicationContext, snapshotJson)
+        }
+
+        @JavascriptInterface
+        fun getWidgetScenes(): String {
+            if (!isStudioOrigin(currentUrl)) return ""
+            return DoorSceneStore.loadRawJson(applicationContext)
+        }
+
+        @JavascriptInterface
+        fun saveWidgetScenes(configJson: String): Boolean {
+            if (!isStudioOrigin(currentUrl)) return false
+            val ok = DoorSceneStore.saveRawJson(applicationContext, configJson)
+            if (ok) {
+                DoorWidgetStore.clearPendingConfirm(applicationContext)
+                DoorWidgetProvider.renderAll(applicationContext)
+            }
+            return ok
+        }
+
+        @JavascriptInterface
+        fun resetWidgetScenes(): String {
+            if (!isStudioOrigin(currentUrl)) return ""
+            val json = DoorSceneStore.reset(applicationContext)
+            DoorWidgetStore.clearPendingConfirm(applicationContext)
+            DoorWidgetProvider.renderAll(applicationContext)
+            return json
+        }
+
+        @JavascriptInterface
+        fun runWidgetScene(sceneId: String): Boolean {
+            if (!isStudioOrigin(currentUrl)) return false
+            val scene = DoorSceneStore.findScene(applicationContext, sceneId) ?: return false
+            ScenePipelineService.cancelRunning(applicationContext)
+            val immediatePkg = scene.immediateOpenAppPackage()
+            val hasMoreWork = !(scene.steps.size == 1 && immediatePkg != null)
+            if (hasMoreWork) {
+                ScenePipelineService.startScene(
+                    context = this@MainActivity,
+                    sceneId = scene.id,
+                    skipImmediateOpenApp = immediatePkg != null,
+                )
+            }
+            if (immediatePkg != null) {
+                runOnUiThread {
+                    try {
+                        val launch = packageManager.getLaunchIntentForPackage(immediatePkg)
+                        if (launch != null) {
+                            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                            startActivity(launch)
+                        }
+                    } catch (_: Exception) {
+                        // App unavailable or uninstalled
+                    }
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun listInstalledApps(): String {
+            if (!isStudioOrigin(currentUrl)) return "[]"
+            val pm = packageManager
+            val queryIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(queryIntent, PackageManager.ResolveInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(queryIntent, 0)
+            }
+            val seen = HashSet<String>()
+            val items = ArrayList<Pair<String, String>>(resolved.size)
+            for (ri in resolved) {
+                val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
+                if (pkg.isEmpty() || pkg == packageName || !seen.add(pkg)) continue
+                val label = try {
+                    ri.loadLabel(pm).toString().trim().ifEmpty { pkg }
+                } catch (_: Exception) {
+                    pkg
+                }
+                items.add(pkg to label)
+            }
+            items.sortWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.second })
+            val arr = JSONArray()
+            for ((pkg, label) in items) {
+                arr.put(
+                    JSONObject().apply {
+                        put("packageName", pkg)
+                        put("label", label)
+                    },
+                )
+            }
+            return arr.toString()
+        }
+
+        @JavascriptInterface
+        fun canDrawOverlays(): Boolean {
+            if (!isStudioOrigin(currentUrl)) return false
+            return Settings.canDrawOverlays(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun requestOverlayPermission() {
+            if (!isStudioOrigin(currentUrl)) return
+            if (!Settings.canDrawOverlays(this@MainActivity)) {
+                runOnUiThread {
+                    try {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:$packageName"),
+                            ),
+                        )
+                    } catch (_: Exception) {
+                        // Ignore if settings page unavailable
+                    }
+                }
+            }
         }
     }
 
@@ -272,6 +391,7 @@ class MainActivity : AppCompatActivity() {
         })
 
         StudioMessagingService.ensureChannel(this)
+        ScenePipelineService.ensureChannels(this)
         StudioMessagingService.onTokenRefreshed = { pushCachedToken() }
         requestNotificationPermission()
         initFcm()

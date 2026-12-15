@@ -1,0 +1,68 @@
+package vn.id.dounus.kstudio
+
+import android.app.Activity
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+
+class SceneActionActivity : Activity() {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val dismissId = intent.getIntExtra(EXTRA_DISMISS_NOTIF_ID, 0)
+        if (dismissId > 0) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(dismissId)
+        }
+
+        DoorWidgetStore.clearPendingConfirm(applicationContext)
+
+        val directPkg = intent.getStringExtra(EXTRA_OPEN_APP_PKG)?.trim().orEmpty()
+        if (directPkg.isNotEmpty()) {
+            launchPackage(directPkg)
+            finish()
+            return
+        }
+
+        val sceneId = intent.getStringExtra(EXTRA_SCENE_ID)?.trim().orEmpty()
+        if (sceneId.isNotEmpty()) {
+            val scene = DoorSceneStore.findScene(applicationContext, sceneId)
+            if (scene != null) {
+                val immediatePkg = scene.immediateOpenAppPackage()
+                val hasMoreWork = !(scene.steps.size == 1 && immediatePkg != null)
+                if (hasMoreWork) {
+                    ScenePipelineService.startScene(
+                        context = this,
+                        sceneId = scene.id,
+                        skipImmediateOpenApp = immediatePkg != null,
+                    )
+                } else {
+                    DoorWidgetProvider.renderAll(applicationContext)
+                }
+                if (immediatePkg != null) {
+                    launchPackage(immediatePkg)
+                }
+            }
+        }
+
+        finish()
+    }
+
+    private fun launchPackage(packageName: String) {
+        try {
+            val launch = packageManager.getLaunchIntentForPackage(packageName) ?: return
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            startActivity(launch)
+        } catch (_: Exception) {
+            // App unavailable or removed
+        }
+    }
+
+    companion object {
+        const val EXTRA_SCENE_ID = "scene_id"
+        const val EXTRA_OPEN_APP_PKG = "open_app_pkg"
+        const val EXTRA_DISMISS_NOTIF_ID = "dismiss_notif_id"
+    }
+}

@@ -8,6 +8,13 @@ declare global {
       getDeviceLabel?: () => string;
       onWebImageBridgeReady?: () => void;
       onDoorSnapshot?: (snapshotJson: string) => void;
+      getWidgetScenes?: () => string;
+      saveWidgetScenes?: (configJson: string) => boolean;
+      resetWidgetScenes?: () => string;
+      runWidgetScene?: (sceneId: string) => boolean;
+      listInstalledApps?: () => string;
+      canDrawOverlays?: () => boolean;
+      requestOverlayPermission?: () => void;
     };
     __onFcmToken?: (token: string) => void;
   }

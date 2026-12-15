@@ -32,6 +32,7 @@ import { useNavigate } from "react-router-dom";
 import { useVisualViewport } from "../hooks/useVisualViewport";
 import { api, buildWsUrl, initClientToken } from "../lib/api";
 import { cn } from "../lib/cn";
+import { AndroidWidgetScenesPanel } from "./AndroidWidgetScenesPanel";
 import {
   ToastViewport,
   type NotifyFn,
@@ -1023,6 +1024,11 @@ export function SmartHomePage() {
                       />
                     ))
                   )}
+
+                  <AndroidWidgetScenesPanel
+                    defaultPresetPercent={snapshot?.doors[0]?.presetPercent ?? 40}
+                    onToast={showToast}
+                  />
 
                   {/* Broker Health & Activity Timeline */}
                   <section className="rounded-2xl border border-white/[0.08] bg-agy-surface p-4 md:p-5 space-y-3.5">

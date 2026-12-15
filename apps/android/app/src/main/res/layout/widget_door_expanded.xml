@@ -105,7 +105,7 @@
         android:orientation="horizontal">
 
         <TextView
-            android:id="@+id/btn_open"
+            android:id="@+id/slot_0"
             android:layout_width="0dp"
             android:layout_height="match_parent"
             android:layout_weight="1"
@@ -113,13 +113,15 @@
             android:ellipsize="end"
             android:gravity="center"
             android:maxLines="1"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
             android:text="Mở"
             android:textColor="#cabca5"
-            android:textSize="12sp"
+            android:textSize="11.5sp"
             android:textStyle="bold" />
 
         <TextView
-            android:id="@+id/btn_stop"
+            android:id="@+id/slot_1"
             android:layout_width="0dp"
             android:layout_height="match_parent"
             android:layout_marginStart="6dp"
@@ -128,13 +130,15 @@
             android:ellipsize="end"
             android:gravity="center"
             android:maxLines="1"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
             android:text="Dừng"
             android:textColor="#fda4af"
-            android:textSize="12sp"
+            android:textSize="11.5sp"
             android:textStyle="bold" />
 
         <TextView
-            android:id="@+id/btn_percent"
+            android:id="@+id/slot_2"
             android:layout_width="0dp"
             android:layout_height="match_parent"
             android:layout_marginStart="6dp"
@@ -143,13 +147,15 @@
             android:ellipsize="end"
             android:gravity="center"
             android:maxLines="1"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
             android:text="40%"
             android:textColor="#e4e4e7"
-            android:textSize="12sp"
+            android:textSize="11.5sp"
             android:textStyle="bold" />
 
         <TextView
-            android:id="@+id/btn_close"
+            android:id="@+id/slot_3"
             android:layout_width="0dp"
             android:layout_height="match_parent"
             android:layout_marginStart="6dp"
@@ -158,22 +164,24 @@
             android:ellipsize="end"
             android:gravity="center"
             android:maxLines="1"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
             android:text="Đóng"
             android:textColor="#e4e4e7"
-            android:textSize="12sp"
+            android:textSize="11.5sp"
             android:textStyle="bold" />
     </LinearLayout>
 
     <LinearLayout
         android:id="@+id/widget_secondary_row"
         android:layout_width="match_parent"
-        android:layout_height="32dp"
+        android:layout_height="36dp"
         android:layout_marginTop="6dp"
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
         <TextView
-            android:id="@+id/btn_timed"
+            android:id="@+id/slot_4"
             android:layout_width="0dp"
             android:layout_height="match_parent"
             android:layout_weight="1"
@@ -181,13 +189,15 @@
             android:ellipsize="end"
             android:gravity="center"
             android:maxLines="1"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
             android:text="Mở 10s"
-            android:textColor="#d4d4d8"
+            android:textColor="#fbbf24"
             android:textSize="11.5sp"
             android:textStyle="bold" />
 
         <TextView
-            android:id="@+id/btn_open_app"
+            android:id="@+id/slot_5"
             android:layout_width="0dp"
             android:layout_height="match_parent"
             android:layout_marginStart="6dp"
@@ -196,10 +206,64 @@
             android:ellipsize="end"
             android:gravity="center"
             android:maxLines="1"
-            android:text="Mở Smart Home"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
+            android:text=""
+            android:textColor="#e4e4e7"
+            android:textSize="11.5sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/slot_6"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
+            android:background="@drawable/widget_btn_neutral"
+            android:ellipsize="end"
+            android:gravity="center"
+            android:maxLines="1"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
+            android:text=""
+            android:textColor="#e4e4e7"
+            android:textSize="11.5sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/slot_7"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_marginStart="6dp"
+            android:layout_weight="1"
+            android:background="@drawable/widget_btn_neutral"
+            android:ellipsize="end"
+            android:gravity="center"
+            android:maxLines="1"
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
+            android:text=""
+            android:textColor="#e4e4e7"
+            android:textSize="11.5sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/btn_open_app"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:background="@drawable/widget_btn_neutral"
+            android:ellipsize="end"
+            android:gravity="center"
+            android:maxLines="1"
+            android:text="Tùy chỉnh ngữ cảnh · Smart Home"
             android:textColor="#cabca5"
             android:textSize="11.5sp"
-            android:textStyle="bold" />
+            android:textStyle="bold"
+            android:visibility="gone" />
     </LinearLayout>
 
     <TextView
