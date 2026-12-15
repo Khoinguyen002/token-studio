@@ -143,7 +143,7 @@ class ScenePipelineService : Service() {
             .build()
     }
 
-    private fun executeScene(scene: DoorScene, skipImmediateApp: Boolean, myRunId: Long) {
+    private fun executeScene(scene: DoorScene, skipImmediateLaunch: Boolean, myRunId: Long) {
         var skippedImmediate = false
         var sawDelay = false
 
@@ -185,13 +185,22 @@ class ScenePipelineService : Service() {
                     postInteractivePrompt(step)
                 }
                 is SceneStep.OpenApp -> {
-                    if (skipImmediateApp && !sawDelay && !skippedImmediate) {
+                    if (skipImmediateLaunch && !sawDelay && !skippedImmediate) {
                         skippedImmediate = true
                         continue
                     }
                     val label = step.appLabel.ifBlank { resolveAppLabel(step.packageName) }
                     updateProgress(scene.name, "Mở $label...", myRunId)
                     openAppOrNotify(step.packageName, label)
+                }
+                is SceneStep.OpenKStudio -> {
+                    if (skipImmediateLaunch && !sawDelay && !skippedImmediate) {
+                        skippedImmediate = true
+                        continue
+                    }
+                    val label = step.label.ifBlank { describeKStudioPath(step.path) }
+                    updateProgress(scene.name, "Mở $label...", myRunId)
+                    openKStudioOrNotify(step.path, label)
                 }
             }
         }
@@ -349,9 +358,22 @@ class ScenePipelineService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
         }
+        if (target is NotifyTarget.OpenKStudio) {
+            val safePath = DoorSceneJson.sanitizeKStudioPath(target.path) ?: "/smart-home"
+            return PendingIntent.getActivity(
+                this,
+                reqCode,
+                Intent(this, SceneActionActivity::class.java).apply {
+                    putExtra(SceneActionActivity.EXTRA_OPEN_KSTUDIO_PATH, safePath)
+                    putExtra(SceneActionActivity.EXTRA_DISMISS_NOTIF_ID, notifId)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
         if (target is NotifyTarget.RunScene) {
             val targetScene = DoorSceneStore.findScene(applicationContext, target.sceneId)
-            if (targetScene?.immediateOpenAppPackage() != null) {
+            if (targetScene?.immediateLaunch() != null) {
                 return PendingIntent.getActivity(
                     this,
                     reqCode,
@@ -381,6 +403,19 @@ class ScenePipelineService : Service() {
         } ?: return
 
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        launchOrNotify(launchIntent, "Mở $label", "Chạm để mở ứng dụng ngay")
+    }
+
+    private fun openKStudioOrNotify(path: String, label: String) {
+        val safePath = DoorSceneJson.sanitizeKStudioPath(path) ?: "/smart-home"
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            putExtra(MainActivity.EXTRA_URL, safePath)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        launchOrNotify(launchIntent, "Mở $label", "Chạm để mở ngay trong K Studio")
+    }
+
+    private fun launchOrNotify(launchIntent: Intent, notifTitle: String, notifText: String) {
         val canDirectLaunch = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(this)
         if (canDirectLaunch) {
             try {
@@ -401,8 +436,8 @@ class ScenePipelineService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val notif = NotificationCompat.Builder(this, CHANNEL_PROMPTS)
             .setSmallIcon(R.drawable.ic_stat_notify)
-            .setContentTitle("Mở $label")
-            .setContentText("Chạm để mở ứng dụng ngay")
+            .setContentTitle(notifTitle)
+            .setContentText(notifText)
             .setColor(0xFFCABCA5.toInt())
             .setAutoCancel(true)
             .setContentIntent(pi)
@@ -410,6 +445,14 @@ class ScenePipelineService : Service() {
             .build()
         nm.notify(notifId, notif)
     }
+
+    private fun describeKStudioPath(path: String): String =
+        when {
+            path.contains("tab=camera") -> "K Studio · Camera"
+            path.contains("section=widget") -> "K Studio · Widget"
+            path.startsWith("/smart-home") -> "K Studio · Công tắc"
+            else -> "K Studio"
+        }
 
     private fun resolveAppLabel(packageName: String): String =
         try {
@@ -464,10 +507,10 @@ class ScenePipelineService : Service() {
         private fun nextPromptNotifId(): Int =
             1200 + (promptNotifCounter.getAndIncrement() % 500)
 
-        fun startScene(context: Context, sceneId: String, skipImmediateOpenApp: Boolean = false) {
+        fun startScene(context: Context, sceneId: String, skipImmediateLaunch: Boolean = false) {
             val intent = Intent(context, ScenePipelineService::class.java).apply {
                 putExtra(EXTRA_SCENE_ID, sceneId)
-                putExtra(EXTRA_SKIP_IMMEDIATE_APP, skipImmediateOpenApp)
+                putExtra(EXTRA_SKIP_IMMEDIATE_APP, skipImmediateLaunch)
             }
             ContextCompat.startForegroundService(context.applicationContext, intent)
         }

@@ -140,27 +140,40 @@ class MainActivity : AppCompatActivity() {
             if (!isStudioOrigin(currentUrl)) return false
             val scene = DoorSceneStore.findScene(applicationContext, sceneId) ?: return false
             ScenePipelineService.cancelRunning(applicationContext)
-            val immediatePkg = scene.immediateOpenAppPackage()
-            val hasMoreWork = !(scene.steps.size == 1 && immediatePkg != null)
+            val immediate = scene.immediateLaunch()
+            val hasMoreWork = !(scene.steps.size == 1 && immediate != null)
             if (hasMoreWork) {
                 ScenePipelineService.startScene(
                     context = this@MainActivity,
                     sceneId = scene.id,
-                    skipImmediateOpenApp = immediatePkg != null,
+                    skipImmediateLaunch = immediate != null,
                 )
             }
-            if (immediatePkg != null) {
-                runOnUiThread {
-                    try {
-                        val launch = packageManager.getLaunchIntentForPackage(immediatePkg)
-                        if (launch != null) {
-                            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-                            startActivity(launch)
+            when (immediate) {
+                is DoorScene.ImmediateLaunch.App -> {
+                    runOnUiThread {
+                        try {
+                            val launch = packageManager.getLaunchIntentForPackage(immediate.packageName)
+                            if (launch != null) {
+                                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                                startActivity(launch)
+                            }
+                        } catch (_: Exception) {
+                            // App unavailable or uninstalled
                         }
-                    } catch (_: Exception) {
-                        // App unavailable or uninstalled
                     }
                 }
+                is DoorScene.ImmediateLaunch.KStudio -> {
+                    val safePath = DoorSceneJson.sanitizeKStudioPath(immediate.path) ?: "/smart-home"
+                    webView.post {
+                        if (!isStudioOrigin(webView.url)) return@post
+                        webView.evaluateJavascript(
+                            "window.dispatchEvent(new CustomEvent('studio-open-url', { detail: ${JSONObject.quote(safePath)} }))",
+                            null,
+                        )
+                    }
+                }
+                null -> Unit
             }
             return true
         }

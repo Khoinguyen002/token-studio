@@ -22,6 +22,15 @@ data class DoorScene(
     fun resolvedIconKey(): String {
         if (icon != "auto" && icon.isNotBlank()) return icon
         val firstDoor = steps.firstOrNull { it is SceneStep.DoorCommand } as? SceneStep.DoorCommand
+        val openKStudio = steps.firstOrNull { it is SceneStep.OpenKStudio } as? SceneStep.OpenKStudio
+        if (openKStudio != null && firstDoor == null) {
+            val hay = "${openKStudio.path} ${openKStudio.label} $name".lowercase()
+            return if (hay.contains("camera") || hay.contains("cam")) {
+                "camera"
+            } else {
+                "app"
+            }
+        }
         val openApp = steps.firstOrNull { it is SceneStep.OpenApp } as? SceneStep.OpenApp
         if (openApp != null && firstDoor == null) {
             val hay = "${openApp.packageName} ${openApp.appLabel} $name".lowercase()
@@ -32,6 +41,7 @@ data class DoorScene(
                 hay.contains("tapo") ||
                 hay.contains("hik") ||
                 hay.contains("mihome") ||
+                hay.contains("hanet") ||
                 hay.contains("delivery")
             ) {
                 "camera"
@@ -55,11 +65,17 @@ data class DoorScene(
         return "bolt"
     }
 
-    fun immediateOpenAppPackage(): String? {
+    sealed class ImmediateLaunch {
+        data class App(val packageName: String) : ImmediateLaunch()
+        data class KStudio(val path: String) : ImmediateLaunch()
+    }
+
+    fun immediateLaunch(): ImmediateLaunch? {
         for (step in steps) {
             when (step) {
                 is SceneStep.Delay -> return null
-                is SceneStep.OpenApp -> return step.packageName.takeIf { it.isNotBlank() }
+                is SceneStep.OpenApp -> return step.packageName.takeIf { it.isNotBlank() }?.let { ImmediateLaunch.App(it) }
+                is SceneStep.OpenKStudio -> return DoorSceneJson.sanitizeKStudioPath(step.path)?.let { ImmediateLaunch.KStudio(it) }
                 is SceneStep.DoorCommand, is SceneStep.Notify -> Unit
             }
         }
@@ -90,6 +106,11 @@ sealed class SceneStep {
         val packageName: String,
         val appLabel: String = "",
     ) : SceneStep()
+
+    data class OpenKStudio(
+        val path: String = "/smart-home?tab=camera",
+        val label: String = "",
+    ) : SceneStep()
 }
 
 data class NotifyActionBtn(
@@ -110,6 +131,11 @@ sealed class NotifyTarget {
     data class OpenApp(
         val packageName: String,
         val appLabel: String = "",
+    ) : NotifyTarget()
+
+    data class OpenKStudio(
+        val path: String = "/smart-home?tab=camera",
+        val label: String = "",
     ) : NotifyTarget()
 
     data object Dismiss : NotifyTarget()
@@ -147,6 +173,13 @@ object DoorSceneJson {
 
     private fun optNullableInt(obj: JSONObject, key: String): Int? =
         if (obj.has(key) && !obj.isNull(key)) (obj.opt(key) as? Number)?.toInt() else null
+
+    fun sanitizeKStudioPath(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || !trimmed.startsWith("/") || trimmed.startsWith("//")) return null
+        if (trimmed.length > 200 || trimmed.contains('\n') || trimmed.contains('\r')) return null
+        return trimmed
+    }
 
     fun parseConfig(rawJson: String): DoorSceneConfig? {
         val root = try {
@@ -252,6 +285,11 @@ object DoorSceneJson {
                 val label = obj.optString("appLabel", "").trim().take(60)
                 SceneStep.OpenApp(packageName = pkg, appLabel = label)
             }
+            "open_kstudio" -> {
+                val path = sanitizeKStudioPath(obj.optString("path", "")) ?: return null
+                val label = obj.optString("label", "").trim().take(60)
+                SceneStep.OpenKStudio(path = path, label = label)
+            }
             else -> null
         }
     }
@@ -283,6 +321,11 @@ object DoorSceneJson {
                 if (pkg.isEmpty()) return null
                 val label = obj.optString("appLabel", "").trim().take(60)
                 NotifyTarget.OpenApp(packageName = pkg, appLabel = label)
+            }
+            "open_kstudio" -> {
+                val path = sanitizeKStudioPath(obj.optString("path", "")) ?: return null
+                val label = obj.optString("label", "").trim().take(60)
+                NotifyTarget.OpenKStudio(path = path, label = label)
             }
             "dismiss" -> NotifyTarget.Dismiss
             else -> null
@@ -319,6 +362,11 @@ object DoorSceneJson {
                     put("type", "open_app")
                     put("packageName", target.packageName)
                     if (target.appLabel.isNotEmpty()) put("appLabel", target.appLabel)
+                }
+                is NotifyTarget.OpenKStudio -> {
+                    put("type", "open_kstudio")
+                    put("path", target.path)
+                    if (target.label.isNotEmpty()) put("label", target.label)
                 }
                 NotifyTarget.Dismiss -> put("type", "dismiss")
             }
@@ -382,6 +430,11 @@ object DoorSceneJson {
                     put("type", "open_app")
                     put("packageName", step.packageName)
                     if (step.appLabel.isNotEmpty()) put("appLabel", step.appLabel)
+                }
+                is SceneStep.OpenKStudio -> {
+                    put("type", "open_kstudio")
+                    put("path", step.path)
+                    if (step.label.isNotEmpty()) put("label", step.label)
                 }
             }
         }

@@ -175,8 +175,8 @@ class DoorWidgetProvider : AppWidgetProvider() {
                 }
                 runSceneFromBackground(context, targetScene)
             }
-            is NotifyTarget.OpenApp -> {
-                // OpenApp targets use Activity PendingIntents directly; ignore fallback safely.
+            is NotifyTarget.OpenApp, is NotifyTarget.OpenKStudio -> {
+                // OpenApp / OpenKStudio targets use Activity PendingIntents directly; ignore fallback safely.
             }
         }
     }
@@ -193,7 +193,7 @@ class DoorWidgetProvider : AppWidgetProvider() {
             )
             return
         }
-        ScenePipelineService.startScene(context, scene.id, skipImmediateOpenApp = false)
+        ScenePipelineService.startScene(context, scene.id, skipImmediateLaunch = false)
     }
 
     private fun executeSingleDoorAsync(
@@ -677,7 +677,7 @@ class DoorWidgetProvider : AppWidgetProvider() {
             nonce: String,
             requestCode: Int,
         ): PendingIntent {
-            val shouldLaunchViaActivity = (!scene.confirm2Tap || isArmed) && scene.immediateOpenAppPackage() != null
+            val shouldLaunchViaActivity = (!scene.confirm2Tap || isArmed) && scene.immediateLaunch() != null
             if (shouldLaunchViaActivity) {
                 val intent = Intent(context, SceneActionActivity::class.java).apply {
                     putExtra(SceneActionActivity.EXTRA_SCENE_ID, scene.id)

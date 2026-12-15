@@ -26,23 +26,32 @@ class SceneActionActivity : Activity() {
             return
         }
 
+        val directKStudioPath = DoorSceneJson.sanitizeKStudioPath(intent.getStringExtra(EXTRA_OPEN_KSTUDIO_PATH))
+        if (directKStudioPath != null) {
+            launchKStudio(directKStudioPath)
+            finish()
+            return
+        }
+
         val sceneId = intent.getStringExtra(EXTRA_SCENE_ID)?.trim().orEmpty()
         if (sceneId.isNotEmpty()) {
             val scene = DoorSceneStore.findScene(applicationContext, sceneId)
             if (scene != null) {
-                val immediatePkg = scene.immediateOpenAppPackage()
-                val hasMoreWork = !(scene.steps.size == 1 && immediatePkg != null)
+                val immediate = scene.immediateLaunch()
+                val hasMoreWork = !(scene.steps.size == 1 && immediate != null)
                 if (hasMoreWork) {
                     ScenePipelineService.startScene(
                         context = this,
                         sceneId = scene.id,
-                        skipImmediateOpenApp = immediatePkg != null,
+                        skipImmediateLaunch = immediate != null,
                     )
                 } else {
                     DoorWidgetProvider.renderAll(applicationContext)
                 }
-                if (immediatePkg != null) {
-                    launchPackage(immediatePkg)
+                when (immediate) {
+                    is DoorScene.ImmediateLaunch.App -> launchPackage(immediate.packageName)
+                    is DoorScene.ImmediateLaunch.KStudio -> launchKStudio(immediate.path)
+                    null -> Unit
                 }
             }
         }
@@ -60,9 +69,23 @@ class SceneActionActivity : Activity() {
         }
     }
 
+    private fun launchKStudio(path: String) {
+        val safePath = DoorSceneJson.sanitizeKStudioPath(path) ?: return
+        try {
+            val launch = Intent(this, MainActivity::class.java).apply {
+                putExtra(MainActivity.EXTRA_URL, safePath)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            startActivity(launch)
+        } catch (_: Exception) {
+            // Activity launch blocked or unavailable
+        }
+    }
+
     companion object {
         const val EXTRA_SCENE_ID = "scene_id"
         const val EXTRA_OPEN_APP_PKG = "open_app_pkg"
+        const val EXTRA_OPEN_KSTUDIO_PATH = "open_kstudio_path"
         const val EXTRA_DISMISS_NOTIF_ID = "dismiss_notif_id"
     }
 }

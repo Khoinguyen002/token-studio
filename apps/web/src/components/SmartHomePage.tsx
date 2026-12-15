@@ -26,9 +26,10 @@ import {
   Timer,
   Unlock,
   UserRound,
+  Video,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useVisualViewport } from "../hooks/useVisualViewport";
 import { api, buildWsUrl, initClientToken } from "../lib/api";
 import { cn } from "../lib/cn";
@@ -139,6 +140,62 @@ const TONE_BADGE: Record<"emerald" | "amber" | "coastal" | "zinc", string> = {
   zinc: "bg-white/[0.05] text-zinc-400 border-white/[0.08]",
 };
 
+type SmartHomeTab = "controls" | "camera";
+
+function resolveSmartHomeTab(search: string): SmartHomeTab {
+  const params = new URLSearchParams(search);
+  if (params.get("section") === "widget") return "controls";
+  if (params.get("tab") === "camera") return "camera";
+  return "controls";
+}
+
+function useArmedDoorAction(
+  doorId: string,
+  confirm2Tap: boolean,
+  onCommand: (deviceId: string, body: HunonicDoorCommandBody) => Promise<void>,
+) {
+  const [armedAction, setArmedAction] = useState<"open" | "close" | null>(null);
+  const armTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (armTimerRef.current !== null) window.clearTimeout(armTimerRef.current);
+    };
+  }, []);
+
+  const clearArmed = useCallback(() => {
+    if (armTimerRef.current !== null) {
+      window.clearTimeout(armTimerRef.current);
+      armTimerRef.current = null;
+    }
+    setArmedAction(null);
+  }, []);
+
+  const handlePrimaryMove = useCallback(
+    (action: "open" | "close") => {
+      if (confirm2Tap && armedAction !== action) {
+        clearArmed();
+        setArmedAction(action);
+        armTimerRef.current = window.setTimeout(() => {
+          setArmedAction(null);
+          armTimerRef.current = null;
+        }, 3500);
+        return;
+      }
+      clearArmed();
+      void onCommand(doorId, { action });
+    },
+    [armedAction, clearArmed, confirm2Tap, doorId, onCommand],
+  );
+
+  const handleImmediateStop = useCallback(() => {
+    clearArmed();
+    void onCommand(doorId, { action: "stop" });
+  }, [clearArmed, doorId, onCommand]);
+
+  return { armedAction, handlePrimaryMove, handleImmediateStop };
+}
+
 function DoorCard({
   door,
   connected,
@@ -157,41 +214,11 @@ function DoorCard({
   onCancelTimer: (deviceId: string) => Promise<void>;
 }) {
   const [sliderPercent, setSliderPercent] = useState<number>(door.presetPercent ?? 40);
-  const [armedAction, setArmedAction] = useState<"open" | "close" | null>(null);
-  const armTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (armTimerRef.current !== null) window.clearTimeout(armTimerRef.current);
-    };
-  }, []);
-
-  const clearArmed = useCallback(() => {
-    if (armTimerRef.current !== null) {
-      window.clearTimeout(armTimerRef.current);
-      armTimerRef.current = null;
-    }
-    setArmedAction(null);
-  }, []);
-
-  const handlePrimaryMove = (action: "open" | "close") => {
-    if (confirm2Tap && armedAction !== action) {
-      clearArmed();
-      setArmedAction(action);
-      armTimerRef.current = window.setTimeout(() => {
-        setArmedAction(null);
-        armTimerRef.current = null;
-      }, 3500);
-      return;
-    }
-    clearArmed();
-    void onCommand(door.id, { action });
-  };
-
-  const handleImmediateStop = () => {
-    clearArmed();
-    void onCommand(door.id, { action: "stop" });
-  };
+  const { armedAction, handlePrimaryMove, handleImmediateStop } = useArmedDoorAction(
+    door.id,
+    confirm2Tap,
+    onCommand,
+  );
 
   const statusMeta = describeDoorStatus(door);
   const posKnown = door.position !== null;
@@ -510,6 +537,115 @@ function DoorCard({
   );
 }
 
+function QuickDoorStrip({
+  door,
+  connected,
+  confirm2Tap,
+  busyAction,
+  onCommand,
+  onOpenControls,
+}: {
+  door: HunonicDoorDevice;
+  connected: boolean;
+  confirm2Tap: boolean;
+  busyAction: string | null;
+  onCommand: (deviceId: string, body: HunonicDoorCommandBody) => Promise<void>;
+  onOpenControls: () => void;
+}) {
+  const { armedAction, handlePrimaryMove, handleImmediateStop } = useArmedDoorAction(
+    door.id,
+    confirm2Tap,
+    onCommand,
+  );
+  const statusMeta = describeDoorStatus(door);
+  const moveDisabled = door.blocked || !connected || busyAction !== null || door.locked === true;
+  const stopDisabled = door.blocked || !connected || busyAction === `${door.id}:stop`;
+
+  return (
+    <section className="rounded-2xl border border-white/[0.08] bg-agy-surface px-3.5 py-3 flex flex-wrap items-center justify-between gap-2.5">
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-xs font-semibold text-zinc-100 truncate">{door.name}</span>
+          <span
+            className={cn(
+              "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium border",
+              TONE_BADGE[statusMeta.tone],
+            )}
+          >
+            <span>{statusMeta.label}</span>
+          </span>
+          {door.locked === true && (
+            <span className="inline-flex items-center gap-1 text-[10.5px] text-amber-200">
+              <Lock className="w-3 h-3" />
+              <span>Khóa</span>
+            </span>
+          )}
+        </div>
+        {armedAction ? (
+          <p className="text-[11px] text-amber-300 mt-0.5">
+            Bấm lại nút để xác nhận {armedAction === "open" ? "Mở" : "Đóng"}
+          </p>
+        ) : (
+          <button
+            type="button"
+            onClick={onOpenControls}
+            className="mt-0.5 text-[11px] text-zinc-400 hover:text-agy-accent transition-colors"
+          >
+            Chi tiết công tắc →
+          </button>
+        )}
+      </div>
+
+      <div className="flex items-center gap-1.5 shrink-0">
+        <Button
+          variant={armedAction === "open" ? "destructive" : "primary"}
+          size="sm"
+          disabled={moveDisabled}
+          onClick={() => handlePrimaryMove("open")}
+          className="gap-1"
+        >
+          {busyAction === `${door.id}:open` ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          ) : (
+            <ArrowUp className="w-3.5 h-3.5 shrink-0" />
+          )}
+          <span>{armedAction === "open" ? "Xác nhận?" : "Mở"}</span>
+        </Button>
+
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={stopDisabled}
+          onClick={handleImmediateStop}
+          className="gap-1"
+        >
+          {busyAction === `${door.id}:stop` ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          ) : (
+            <Square className="w-3 h-3 fill-current shrink-0" />
+          )}
+          <span>Dừng</span>
+        </Button>
+
+        <Button
+          variant={armedAction === "close" ? "destructive" : "coastal"}
+          size="sm"
+          disabled={moveDisabled}
+          onClick={() => handlePrimaryMove("close")}
+          className="gap-1"
+        >
+          {busyAction === `${door.id}:close` ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          ) : (
+            <ArrowDown className="w-3.5 h-3.5 shrink-0" />
+          )}
+          <span>{armedAction === "close" ? "Xác nhận?" : "Đóng"}</span>
+        </Button>
+      </div>
+    </section>
+  );
+}
+
 function EventIcon({ entry }: { entry: HunonicEventEntry }) {
   if (entry.kind === "command") {
     return <ArrowUp className="w-3.5 h-3.5 text-agy-accent shrink-0" />;
@@ -522,7 +658,15 @@ function EventIcon({ entry }: { entry: HunonicEventEntry }) {
 
 export function SmartHomePage() {
   useVisualViewport();
+  const location = useLocation();
   const navigate = useNavigate();
+  const activeTab = useMemo(() => resolveSmartHomeTab(location.search), [location.search]);
+  const selectTab = useCallback(
+    (tab: SmartHomeTab) => {
+      navigate(tab === "camera" ? "/smart-home?tab=camera" : "/smart-home", { replace: true });
+    },
+    [navigate],
+  );
   const { toasts, showToast, dismissToast } = useLocalToastQueue();
 
   const [snapshot, setSnapshot] = useState<HunonicSnapshot | null>(null);
@@ -725,6 +869,8 @@ export function SmartHomePage() {
   const configured = Boolean(snapshot?.configured);
   const mqttConnected = Boolean(snapshot?.connected);
   const showLoginCard = !configured || showAuthPanel;
+  const primaryDoor = snapshot?.doors[0] ?? null;
+  const primaryDoorStatus = primaryDoor ? describeDoorStatus(primaryDoor) : null;
 
   return (
     <div className="app-viewport-fixed flex flex-col bg-agy-canvas text-zinc-100 overflow-hidden">
@@ -791,7 +937,13 @@ export function SmartHomePage() {
               <Button
                 variant={showAuthPanel ? "coastal" : "secondary"}
                 size="icon-sm"
-                onClick={() => setShowAuthPanel((v) => !v)}
+                onClick={() => {
+                  const next = !showAuthPanel;
+                  setShowAuthPanel(next);
+                  if (next && activeTab !== "controls") {
+                    selectTab("controls");
+                  }
+                }}
                 title="Quản lý tài khoản Hunonic"
                 aria-label="Quản lý tài khoản Hunonic"
               >
@@ -802,10 +954,103 @@ export function SmartHomePage() {
         </div>
       </header>
 
+      {/* Segmented Tab Bar */}
+      <nav
+        aria-label="Phân khu Smart Home"
+        className="shrink-0 bg-agy-sidebar/90 border-b border-white/[0.06]"
+      >
+        <div className="max-w-2xl mx-auto px-3.5 md:px-5 py-2">
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-agy-code border border-white/[0.08]">
+            <button
+              type="button"
+              onClick={() => selectTab("controls")}
+              className={cn(
+                "h-9 px-3 rounded-lg border text-xs font-medium flex items-center justify-center gap-2 transition-all",
+                activeTab === "controls"
+                  ? "bg-agy-elevated text-zinc-100 border-agy-accent/35 shadow-sm"
+                  : "border-transparent text-zinc-400 hover:text-zinc-200",
+              )}
+            >
+              <DoorOpen
+                className={cn(
+                  "w-4 h-4 shrink-0",
+                  activeTab === "controls" ? "text-agy-accent" : "text-zinc-500",
+                )}
+              />
+              <span>Công tắc</span>
+              {configured && primaryDoor && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-white/[0.06] text-[10.5px] font-mono tabular-nums text-zinc-300">
+                  <span
+                    className={cn(
+                      "w-1.5 h-1.5 rounded-full",
+                      primaryDoorStatus?.tone === "emerald"
+                        ? "bg-emerald-400"
+                        : primaryDoorStatus?.tone === "amber"
+                          ? "bg-amber-400"
+                          : primaryDoorStatus?.tone === "coastal"
+                            ? "bg-agy-accent"
+                            : "bg-zinc-500",
+                    )}
+                  />
+                  <span>
+                    {primaryDoor.position !== null
+                      ? `${primaryDoor.position}%`
+                      : primaryDoor.motion === "opening"
+                        ? "Mở"
+                        : primaryDoor.motion === "closing"
+                          ? "Đóng"
+                          : "—"}
+                  </span>
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => selectTab("camera")}
+              className={cn(
+                "h-9 px-3 rounded-lg border text-xs font-medium flex items-center justify-center gap-2 transition-all",
+                activeTab === "camera"
+                  ? "bg-agy-elevated text-zinc-100 border-agy-accent/35 shadow-sm"
+                  : "border-transparent text-zinc-400 hover:text-zinc-200",
+              )}
+            >
+              <Video
+                className={cn(
+                  "w-4 h-4 shrink-0",
+                  activeTab === "camera" ? "text-agy-accent" : "text-zinc-500",
+                )}
+              />
+              <span>Camera</span>
+              {activeTab === "camera" && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-400/25 text-[10px] text-emerald-300">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  <span>Live</span>
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
+      </nav>
+
       {/* Main Content */}
       <main className="flex-1 min-h-0 overflow-y-auto px-3.5 md:px-5 py-4 md:py-6 safe-bottom">
         <div className="max-w-2xl mx-auto space-y-4">
-          {loading && !snapshot ? (
+          {activeTab === "camera" ? (
+            <>
+              <SmartHomeCameraCard onToast={showToast} />
+              {configured && primaryDoor && (
+                <QuickDoorStrip
+                  door={primaryDoor}
+                  connected={mqttConnected}
+                  confirm2Tap={confirm2Tap}
+                  busyAction={busyAction}
+                  onCommand={handleDoorCommand}
+                  onOpenControls={() => selectTab("controls")}
+                />
+              )}
+            </>
+          ) : loading && !snapshot ? (
             <div className="rounded-2xl border border-white/[0.08] bg-agy-surface p-8 flex items-center justify-center gap-2.5 text-sm text-zinc-400">
               <Loader2 className="w-4 h-4 animate-spin text-agy-accent" />
               <span>Đang tải trạng thái Hunonic...</span>
@@ -976,9 +1221,6 @@ export function SmartHomePage() {
                   </form>
                 </section>
               )}
-
-              {/* Live Camera */}
-              <SmartHomeCameraCard onToast={showToast} />
 
               {/* Door Cards */}
               {configured && (

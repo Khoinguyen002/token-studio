@@ -49,6 +49,7 @@ type NotifyTarget =
   | { type: "door"; action: DoorAction; percent?: number; durationSec?: number }
   | { type: "run_scene"; sceneId: string }
   | { type: "open_app"; packageName: string; appLabel?: string }
+  | { type: "open_kstudio"; path: string; label?: string }
   | { type: "dismiss" };
 
 interface NotifyActionBtn {
@@ -61,7 +62,8 @@ type SceneStep =
   | { type: "door"; action: DoorAction; percent?: number; durationSec?: number }
   | { type: "delay"; seconds: number }
   | { type: "notify"; title: string; message: string; actions: NotifyActionBtn[] }
-  | { type: "open_app"; packageName: string; appLabel?: string };
+  | { type: "open_app"; packageName: string; appLabel?: string }
+  | { type: "open_kstudio"; path: string; label?: string };
 
 interface DoorScene {
   id: string;
@@ -147,6 +149,12 @@ const WIDGET_BG_OPTIONS: Array<{ id: WidgetBgStyle; label: string }> = [
   { id: "dark", label: "Tối đặc" },
 ];
 
+const KSTUDIO_TAB_PRESETS: Array<{ path: string; label: string; shortLabel: string }> = [
+  { path: "/smart-home?tab=camera", label: "Camera Smart Home", shortLabel: "Camera" },
+  { path: "/smart-home", label: "Công tắc & Cửa cuốn", shortLabel: "Công tắc" },
+  { path: "/smart-home?section=widget", label: "Cấu hình Widget", shortLabel: "Cấu hình Widget" },
+];
+
 const ICON_OPTIONS: Array<{ id: SceneIcon; label: string }> = [
   { id: "auto", label: "Tự động" },
   { id: "open", label: "Mở lên" },
@@ -165,10 +173,16 @@ const ICON_OPTIONS: Array<{ id: SceneIcon; label: string }> = [
 function resolveSceneIconKey(scene: DoorScene): Exclude<SceneIcon, "auto"> {
   if (scene.icon && scene.icon !== "auto") return scene.icon;
   const firstDoor = scene.steps.find((s) => s.type === "door");
+  const openKStudio = scene.steps.find((s) => s.type === "open_kstudio");
+  if (openKStudio && openKStudio.type === "open_kstudio" && !firstDoor) {
+    const hay = `${openKStudio.path} ${openKStudio.label ?? ""} ${scene.name}`.toLowerCase();
+    if (/(cam|camera)/.test(hay)) return "camera";
+    return "app";
+  }
   const openApp = scene.steps.find((s) => s.type === "open_app");
   if (openApp && openApp.type === "open_app" && !firstDoor) {
     const hay = `${openApp.packageName} ${openApp.appLabel ?? ""} ${scene.name}`.toLowerCase();
-    if (/(cam|ezviz|imou|tapo|hik|mihome|delivery)/.test(hay)) return "camera";
+    if (/(cam|ezviz|imou|tapo|hik|mihome|hanet|delivery)/.test(hay)) return "camera";
     return "app";
   }
   if (firstDoor && firstDoor.type === "door" && scene.steps.length === 1) {
@@ -298,6 +312,8 @@ function describeStepChip(step: SceneStep): string {
       return `Hỏi "${step.title || "Thông báo"}" (${step.actions.length} nút)`;
     case "open_app":
       return `Mở ${step.appLabel || step.packageName || "App"}`;
+    case "open_kstudio":
+      return `Mở ${step.label || (step.path.includes("tab=camera") ? "K Studio · Camera" : "K Studio")}`;
   }
 }
 
@@ -305,9 +321,71 @@ function sceneNeedsDelayedOverlay(scene: DoorScene): boolean {
   let sawDelay = false;
   for (const s of scene.steps) {
     if (s.type === "delay") sawDelay = true;
-    if (s.type === "open_app" && sawDelay) return true;
+    if ((s.type === "open_app" || s.type === "open_kstudio") && sawDelay) return true;
   }
   return false;
+}
+
+function configHasOpenKStudio(cfg: DoorSceneConfig): boolean {
+  return cfg.scenes.some((scene) =>
+    scene.steps.some(
+      (st) =>
+        st.type === "open_kstudio" ||
+        (st.type === "notify" && st.actions.some((btn) => btn.target.type === "open_kstudio")),
+    ),
+  );
+}
+
+function KStudioTargetPicker({
+  path,
+  label,
+  onChange,
+}: {
+  path: string;
+  label: string;
+  onChange: (path: string, label: string) => void;
+}) {
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap gap-1.5">
+        {KSTUDIO_TAB_PRESETS.map((preset) => {
+          const active = path.trim() === preset.path;
+          return (
+            <button
+              key={preset.path}
+              type="button"
+              onClick={() => onChange(preset.path, preset.label)}
+              className={cn(
+                "px-2.5 py-1 rounded-lg border text-xs transition-colors",
+                active
+                  ? "bg-agy-accent/15 border-agy-accent/40 text-agy-accent font-medium"
+                  : "bg-agy-canvas border-white/[0.08] text-zinc-400 hover:text-zinc-200",
+              )}
+            >
+              {preset.shortLabel}
+            </button>
+          );
+        })}
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <input
+          type="text"
+          value={path}
+          onChange={(e) => onChange(e.target.value, label)}
+          placeholder="Đường dẫn K Studio (vd: /smart-home?tab=camera)"
+          className="w-full px-2.5 py-1.5 rounded-lg bg-agy-canvas border border-white/[0.1] text-xs font-mono text-zinc-200 placeholder:text-zinc-500 focus:outline-none focus:border-agy-accent/50"
+        />
+        <input
+          type="text"
+          maxLength={60}
+          value={label}
+          onChange={(e) => onChange(path, e.target.value)}
+          placeholder="Tên hiển thị (vd: Camera Smart Home)"
+          className="w-full px-2.5 py-1.5 rounded-lg bg-agy-canvas border border-white/[0.1] text-xs text-zinc-200 placeholder:text-zinc-500 focus:outline-none focus:border-agy-accent/50"
+        />
+      </div>
+    </div>
+  );
 }
 
 function AppPickerField({
@@ -431,6 +509,7 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
     if (params.get("section") !== "widget") return;
     focusPanel();
     params.delete("section");
+    params.delete("tab");
     const nextSearch = params.toString();
     navigate(nextSearch ? `${location.pathname}?${nextSearch}` : location.pathname, {
       replace: true,
@@ -494,6 +573,13 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
       }
       const synced = parseSceneConfig(b.getWidgetScenes?.(), defaultPresetPercent);
       setConfig(synced);
+      if (configHasOpenKStudio(next) && !configHasOpenKStudio(synced)) {
+        onToast(
+          "App Android đang ở bản cũ chưa hỗ trợ bước Mở tab K Studio — hãy cập nhật APK mới nhất từ bản phát hành android-latest.",
+          "warning",
+        );
+        return false;
+      }
       if (okMsg) onToast(okMsg, "success");
       return true;
     },
@@ -524,7 +610,7 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
           <span>Widget Android & Ngữ cảnh tùy chỉnh</span>
         </div>
         <p className="text-xs text-zinc-400 leading-relaxed">
-          Danh sách nút trên Widget và pipeline (Lệnh cửa → Chờ → Thông báo câu hỏi → Mở App khác)
+          Danh sách nút trên Widget và pipeline (Lệnh cửa → Chờ → Thông báo câu hỏi → Mở tab K Studio / App khác)
           được lưu trực tiếp trên điện thoại. Hãy mở trang <code className="agy-code-chip">/smart-home</code>{" "}
           bên trong <strong className="text-zinc-200">ứng dụng Android K Studio</strong> để tùy chỉnh.
         </p>
@@ -556,7 +642,7 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
     commitConfig({ ...config, scenes: next }, "Đã xóa ngữ cảnh & cập nhật Widget");
   };
 
-  const startNewScene = (template: "blank" | "bike" | "open_cam") => {
+  const startNewScene = (template: "blank" | "bike" | "kstudio_cam" | "open_kstudio_cam") => {
     const id = makeId("scene");
     let newScene: DoorScene;
     if (template === "bike") {
@@ -586,20 +672,36 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
           },
         ],
       };
-    } else if (template === "open_cam") {
-      const firstApp = installedApps[0];
+    } else if (template === "kstudio_cam") {
+      newScene = {
+        id,
+        name: "Camera",
+        color: "emerald",
+        icon: "camera",
+        showOnWidget: true,
+        confirm2Tap: false,
+        steps: [
+          {
+            type: "open_kstudio",
+            path: "/smart-home?tab=camera",
+            label: "Camera Smart Home",
+          },
+        ],
+      };
+    } else if (template === "open_kstudio_cam") {
       newScene = {
         id,
         name: "Mở + Cam",
-        color: "emerald",
+        color: "primary",
+        icon: "camera",
         showOnWidget: true,
         confirm2Tap: true,
         steps: [
           { type: "door", action: "open" },
           {
-            type: "open_app",
-            packageName: firstApp?.packageName ?? "",
-            appLabel: firstApp?.label ?? "",
+            type: "open_kstudio",
+            path: "/smart-home?tab=camera",
+            label: "Camera Smart Home",
           },
         ],
       };
@@ -632,6 +734,13 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
         onToast("Bước Mở App chưa chọn package ứng dụng.", "warning");
         return;
       }
+      if (s.type === "open_kstudio") {
+        const p = s.path.trim();
+        if (!p.startsWith("/") || p.startsWith("//")) {
+          onToast("Bước Mở tab K Studio cần đường dẫn bắt đầu bằng / (vd: /smart-home?tab=camera).", "warning");
+          return;
+        }
+      }
       if (s.type === "notify") {
         for (const a of s.actions) {
           if (!a.label.trim()) {
@@ -641,6 +750,13 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
           if (a.target.type === "open_app" && !a.target.packageName.trim()) {
             onToast("Nút Mở App trong Notification chưa chọn package.", "warning");
             return;
+          }
+          if (a.target.type === "open_kstudio") {
+            const p = a.target.path.trim();
+            if (!p.startsWith("/") || p.startsWith("//")) {
+              onToast("Nút Mở tab K Studio trong Notification cần đường dẫn hợp lệ.", "warning");
+              return;
+            }
           }
         }
       }
@@ -717,28 +833,35 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
         <span className="text-zinc-500">Tạo nhanh:</span>
         <button
           type="button"
+          onClick={() => startNewScene("kstudio_cam")}
+          className="px-2.5 py-1 rounded-full bg-emerald-500/12 border border-emerald-400/25 text-emerald-200 hover:bg-emerald-500/20 transition-colors"
+        >
+          + Mẫu: Xem Camera (1 chạm)
+        </button>
+        <button
+          type="button"
+          onClick={() => startNewScene("open_kstudio_cam")}
+          className="px-2.5 py-1 rounded-full bg-agy-accent/15 border border-agy-accent/35 text-agy-accent hover:bg-agy-accent/20 transition-colors"
+        >
+          + Mẫu: Mở cửa + Xem Cam
+        </button>
+        <button
+          type="button"
           onClick={() => startNewScene("bike")}
           className="px-2.5 py-1 rounded-full bg-amber-500/12 border border-amber-400/25 text-amber-200 hover:bg-amber-500/20 transition-colors"
         >
           + Mẫu: Dắt xe (Mở 10s → Chờ 60s → Hỏi đóng)
         </button>
-        <button
-          type="button"
-          onClick={() => startNewScene("open_cam")}
-          className="px-2.5 py-1 rounded-full bg-emerald-500/12 border border-emerald-400/25 text-emerald-200 hover:bg-emerald-500/20 transition-colors"
-        >
-          + Mẫu: Mở cửa + Mở App
-        </button>
       </div>
 
-      {/* Overlay Warning for delayed open_app */}
+      {/* Overlay Warning for delayed open_app / open_kstudio */}
       {needsOverlayPermission && (
         <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/25 flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-start gap-2.5 text-xs text-amber-200">
             <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
             <span>
-              Có ngữ cảnh <strong className="font-semibold">Mở App sau bước Chờ (Delay)</strong>. Cấp quyền{" "}
-              <em>Hiển thị trên ứng dụng khác</em> để Android tự bật App mà không cần chạm thông báo.
+              Có ngữ cảnh <strong className="font-semibold">Mở tab K Studio / Mở App sau bước Chờ (Delay)</strong>. Cấp quyền{" "}
+              <em>Hiển thị trên ứng dụng khác</em> để Android tự mở màn hình mà không cần chạm thông báo.
             </span>
           </div>
           <Button
@@ -988,6 +1111,12 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
                           <span>Mở App khác</span>
                         </>
                       )}
+                      {step.type === "open_kstudio" && (
+                        <>
+                          <Camera className="w-3.5 h-3.5 text-agy-accent" />
+                          <span>Mở tab K Studio</span>
+                        </>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-1">
@@ -1126,6 +1255,16 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
                     />
                   )}
 
+                  {step.type === "open_kstudio" && (
+                    <KStudioTargetPicker
+                      path={step.path}
+                      label={step.label ?? ""}
+                      onChange={(path, label) =>
+                        updateStep({ type: "open_kstudio", path, label })
+                      }
+                    />
+                  )}
+
                   {step.type === "notify" && (
                     <div className="space-y-2.5">
                       <input
@@ -1221,6 +1360,15 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
                                           appLabel: first?.label ?? "",
                                         },
                                       });
+                                    } else if (t === "open_kstudio") {
+                                      updateBtn({
+                                        ...btn,
+                                        target: {
+                                          type: "open_kstudio",
+                                          path: "/smart-home?tab=camera",
+                                          label: "Camera Smart Home",
+                                        },
+                                      });
                                     } else {
                                       updateBtn({ ...btn, target: { type: "dismiss" } });
                                     }
@@ -1228,6 +1376,7 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
                                   className="flex-1 min-w-[140px] px-2 py-1 rounded bg-agy-surface border border-white/[0.1] text-xs text-zinc-100"
                                 >
                                   <option value="door">Chạy lệnh cửa</option>
+                                  <option value="open_kstudio">Mở tab K Studio</option>
                                   <option value="run_scene">Chạy ngữ cảnh khác</option>
                                   <option value="open_app">Mở App khác</option>
                                   <option value="dismiss">Bỏ qua / Đóng noti</option>
@@ -1341,6 +1490,19 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
                                   }
                                 />
                               )}
+
+                              {btn.target.type === "open_kstudio" && (
+                                <KStudioTargetPicker
+                                  path={btn.target.path}
+                                  label={btn.target.label ?? ""}
+                                  onChange={(path, label) =>
+                                    updateBtn({
+                                      ...btn,
+                                      target: { type: "open_kstudio", path, label },
+                                    })
+                                  }
+                                />
+                              )}
                             </div>
                           );
                         })}
@@ -1402,6 +1564,26 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
               >
                 <Bell className="w-3.5 h-3.5" />
                 <span>+ Notification hỏi</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() =>
+                  setDraft({
+                    ...draft,
+                    steps: [
+                      ...draft.steps,
+                      {
+                        type: "open_kstudio",
+                        path: "/smart-home?tab=camera",
+                        label: "Camera Smart Home",
+                      },
+                    ],
+                  })
+                }
+              >
+                <Camera className="w-3.5 h-3.5" />
+                <span>+ Mở tab K Studio</span>
               </Button>
               <Button
                 size="sm"
