@@ -52,6 +52,7 @@ interface StudioSidebarProps {
   concurrency: ConcurrencySnapshot;
   projects: ProjectRecord[];
   sessions: SessionSummary[];
+  resolveModelLabel?: (session: SessionSummary) => string;
   initialLoading?: boolean;
   activeSessionId: string | null;
   runningMap: Record<string, ActiveSessionRuntimeSummary>;
@@ -212,6 +213,7 @@ export function StudioSidebar({
   concurrency,
   projects,
   sessions,
+  resolveModelLabel,
   initialLoading = false,
   activeSessionId,
   runningMap,
@@ -564,13 +566,14 @@ export function StudioSidebar({
 
   const renderSessionRow = (
     s: SessionSummary,
-    options: { sectionKey: string; showOriginBadge?: boolean; hidePinIcon?: boolean },
+    options: { sectionKey: string; showOriginBadge?: boolean; showModel?: boolean; hidePinIcon?: boolean },
   ) => {
     const rowKey = `${options.sectionKey}:${s.id}`;
     const isActive = s.id === activeSessionId;
     const isMenuOpen = openMenu?.rowKey === rowKey;
     const rt = runningMap[s.id];
     const unread = unreadMap[s.id];
+    const modelLabel = options.showModel ? (resolveModelLabel?.(s) ?? s.model ?? "").trim() : "";
 
     if (editingKey === rowKey) {
       return (
@@ -651,9 +654,21 @@ export function StudioSidebar({
           </div>
           {options.showOriginBadge && (
             <div className="flex items-center gap-1.5 mt-0.5 min-w-0 text-[10.5px] md:text-[11px] text-zinc-500 leading-tight">
-              <span className="min-w-0 truncate">
+              <span
+                className={
+                  modelLabel ? "shrink-0 max-w-[42%] truncate" : "min-w-0 truncate"
+                }
+              >
                 {s.kind === "project" ? (s.projectName ?? "Project") : "Conversation"}
               </span>
+              {modelLabel && (
+                <>
+                  <span className="shrink-0">·</span>
+                  <span className="min-w-0 truncate text-zinc-400/90" title={modelLabel}>
+                    {modelLabel}
+                  </span>
+                </>
+              )}
               <span className="shrink-0">·</span>
               <span className="shrink-0">{formatRelativeTime(s.lastMessageAt)}</span>
             </div>
@@ -1115,7 +1130,7 @@ export function StudioSidebar({
             <Collapse open={recentOpen}>
               <div className="space-y-0.5">
                 {recentSessions.map((s) =>
-                  renderSessionRow(s, { sectionKey: "recent", showOriginBadge: true }),
+                  renderSessionRow(s, { sectionKey: "recent", showOriginBadge: true, showModel: true }),
                 )}
               </div>
             </Collapse>

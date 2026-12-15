@@ -9,6 +9,7 @@ import {
   type FleetHubInfo,
   type ProjectRecord,
   type SessionContextStats,
+  type SessionSummary,
   type RemoteNodeSummary,
   type SlashCommandItem,
   type TokenPlanModel,
@@ -34,7 +35,14 @@ import { DRAFT_SESSION_ID, useStudioSessions } from "./hooks/useStudioSessions";
 import { useVisualViewport } from "./hooks/useVisualViewport";
 import { api, initClientToken, type HealthResponse } from "./lib/api";
 import {
+  formatOrchestratorButtonLabel,
+  isAgyOrchestratorModel,
+} from "./lib/agy-orchestrator";
+import {
   buildProviderModelsCatalog,
+  collectAgyModels,
+  findUnifiedModel,
+  normalizeDefaultAdapter,
   resolveEffectiveDefaultSelection,
 } from "./lib/defaultModel";
 import { lazyWithRetry } from "./lib/lazyWithRetry";
@@ -1210,6 +1218,23 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     [models, codexOpenAiStatus, activeAgyNodeStatus],
   );
 
+  const resolveSessionModelLabel = useCallback(
+    (s: SessionSummary): string => {
+      if (!s.model) return "";
+      const adapter = normalizeDefaultAdapter(s.adapterId);
+      const meta = findUnifiedModel(providerModelsCatalog, adapter, s.model);
+      if (adapter === "agy-acp" && isAgyOrchestratorModel(s.model)) {
+        return formatOrchestratorButtonLabel(
+          activeAgyNodeStatus?.orchestrator,
+          collectAgyModels(activeAgyNodeStatus),
+          meta?.label ?? s.model,
+        );
+      }
+      return meta?.label ?? s.model;
+    },
+    [providerModelsCatalog, activeAgyNodeStatus],
+  );
+
   const resolveNewChatDefaults = useCallback(
     (project?: ProjectRecord | null) => {
       const targetNodeId = project?.nodeId ?? workspaceNodeId;
@@ -1401,6 +1426,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         concurrency={studio.concurrency}
         projects={studio.projects}
         sessions={studio.sessions}
+        resolveModelLabel={resolveSessionModelLabel}
         initialLoading={studio.initialLoading}
         activeSessionId={studio.activeSessionId}
         runningMap={studio.runningMap}
