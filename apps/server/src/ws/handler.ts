@@ -242,7 +242,12 @@ export function attachWebSocketHandler(
         req.headers["cf-ipcountry"] as string | undefined,
       );
 
-      if (pathname !== "/ws/terminal" && pathname !== "/ws/agent" && pathname !== "/ws/logs") {
+      if (
+        pathname !== "/ws/terminal" &&
+        pathname !== "/ws/agent" &&
+        pathname !== "/ws/logs" &&
+        pathname !== "/ws/hunonic"
+      ) {
         if (pathname === "/ws/workspace") {
           socket.write("HTTP/1.1 410 Gone\r\n\r\n");
           socket.destroy();
@@ -306,6 +311,52 @@ export function attachWebSocketHandler(
       wss.handleUpgrade(req, socket, head, (ws) => {
         if (pathname === "/ws/logs") {
           loggerBus.attachSocket(ws);
+          return;
+        }
+
+        if (pathname === "/ws/hunonic") {
+          let closed = false;
+          let alive = true;
+          const pingTimer = setInterval(() => {
+            if (ws.readyState !== ws.OPEN) return;
+            if (!alive) {
+              ws.terminate();
+              return;
+            }
+            alive = false;
+            try {
+              ws.ping();
+            } catch {
+              // ignore
+            }
+          }, 25_000);
+          pingTimer.unref?.();
+          ws.on("pong", () => {
+            alive = true;
+          });
+
+          const sendSnapshot = (
+            snapshot: ReturnType<typeof deps.hunonicService.getSnapshot>,
+          ) => {
+            if (closed || ws.readyState !== ws.OPEN) return;
+            try {
+              ws.send(JSON.stringify({ type: "snapshot", snapshot }));
+            } catch {
+              // ignore
+            }
+          };
+
+          const unsubscribe = deps.hunonicService.subscribe(sendSnapshot);
+          sendSnapshot(deps.hunonicService.getSnapshot());
+
+          const cleanup = () => {
+            if (closed) return;
+            closed = true;
+            clearInterval(pingTimer);
+            unsubscribe();
+          };
+          ws.on("close", cleanup);
+          ws.on("error", cleanup);
           return;
         }
 

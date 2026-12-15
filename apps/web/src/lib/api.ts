@@ -22,6 +22,9 @@ import type {
   FleetJoinTokenResult,
   GitLogEntry,
   GitStatusEntry,
+  HunonicDoorCommandBody,
+  HunonicLoginBody,
+  HunonicSnapshot,
   LlmRequestDetail,
   LlmRequestSummary,
   LogsStatsResponse,
@@ -1209,4 +1212,36 @@ export const api = {
       method: "POST",
       body: JSON.stringify(accountId ? { accountId } : {}),
     }),
+
+  // Smart Home (Hunonic Door)
+  getHunonicStatus: () =>
+    requestJson<{ snapshot: HunonicSnapshot }>("/api/hunonic/status"),
+  loginHunonic: (body: HunonicLoginBody) =>
+    requestJson<{ snapshot: HunonicSnapshot }>("/api/hunonic/login", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  logoutHunonic: () =>
+    requestJson<{ snapshot: HunonicSnapshot }>("/api/hunonic/logout", {
+      method: "POST",
+    }),
+  refreshHunonic: () =>
+    requestJson<{ snapshot: HunonicSnapshot }>("/api/hunonic/refresh", {
+      method: "POST",
+    }),
+  sendHunonicDoorCommand: (deviceId: string, body: HunonicDoorCommandBody) =>
+    requestJson<{ ok: boolean; publishedBrokers: number; snapshot: HunonicSnapshot }>(
+      `/api/hunonic/doors/${encodeURIComponent(deviceId)}/command`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
+  cancelHunonicDoorTimer: (deviceId: string) =>
+    requestJson<{ snapshot: HunonicSnapshot }>(
+      `/api/hunonic/doors/${encodeURIComponent(deviceId)}/cancel-timer`,
+      {
+        method: "POST",
+      },
+    ),
 };

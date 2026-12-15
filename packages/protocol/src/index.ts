@@ -9,3 +9,4 @@ export * from "./extensions.js";
 export * from "./nodes.js";
 export * from "./agy.js";
 export * from "./codex-openai.js";
+export * from "./hunonic.js";

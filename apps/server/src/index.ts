@@ -43,6 +43,8 @@ import type { ServerDeps } from "./routes/deps.js";
 import { registerLogRoutes } from "./routes/logs.js";
 import { registerMetaRoutes } from "./routes/meta.js";
 import { registerAndroidRoutes } from "./routes/android.js";
+import { registerHunonicRoutes } from "./routes/hunonic.js";
+import { HunonicService } from "./hunonic/service.js";
 import { registerNotificationRoutes } from "./routes/notifications.js";
 import { registerNodeRoutes } from "./routes/nodes.js";
 import { registerProjectRoutes } from "./routes/projects.js";
@@ -135,6 +137,7 @@ let llmProxyRef: LlmProxyManager | null = null;
 let taskMcpRef: TaskMcpServer | null = null;
 let nodeMcpRef: NodeMcpServer | null = null;
 let extMcpRef: ExtMcpProxy | null = null;
+let hunonicServiceRef: HunonicService | null = null;
 const redactContext: RedactContext = {
   getExactSecrets: () => {
     const out: Array<{ value: string; mask: string }> = [];
@@ -190,6 +193,13 @@ const redactContext: RedactContext = {
     }
     if (extMcpRef) {
       out.push(...extMcpRef.getActiveEphemeralSecrets());
+    }
+    if (hunonicServiceRef) {
+      for (const secretVal of hunonicServiceRef.getSecretsForRedaction()) {
+        if (secretVal.length >= 8) {
+          out.push({ value: secretVal, mask: maskSecretValue(secretVal) });
+        }
+      }
     }
     out.push(...collectMcpSecretsForRedaction(loadStoredConfig()));
     return out;
@@ -367,6 +377,11 @@ notifications.startNodeWatcher();
 const androidReleases = new AndroidReleaseService({
   cacheDir: path.join(STUDIO_CONFIG_DIR, "cache", "android"),
 });
+const hunonicService = new HunonicService({
+  configDir: STUDIO_CONFIG_DIR,
+  loggerBus,
+});
+hunonicServiceRef = hunonicService;
 
 const deps: ServerDeps = {
   config,
@@ -390,6 +405,7 @@ const deps: ServerDeps = {
   cfAccessVerifier,
   notifications,
   androidReleases,
+  hunonicService,
   allowedHostSet,
 };
 
@@ -407,6 +423,7 @@ registerNodeRoutes(app, deps);
 registerNotificationRoutes(app, deps);
 registerAndroidRoutes(app, deps);
 registerLogRoutes(app, deps);
+registerHunonicRoutes(app, deps);
 
 // ---- Local Transparent LLM Wire Proxy & Loopback MCP Bridges (MUST be registered BEFORE static fallback `*`) ----
 app.all("/llm-proxy/*", (c) => llmProxy.handleProxyRequest(c));
@@ -476,6 +493,7 @@ server.requestTimeout = 0;
 const wsHandler = attachWebSocketHandler(server, deps);
 
 server.listen(config.port, "127.0.0.1", () => {
+  hunonicService.start();
   const restoredSched = scheduleManager.restoreOnBoot();
   if (restoredSched.armed > 0 || restoredSched.misfired > 0 || restoredSched.cancelled > 0) {
     console.log(
@@ -508,6 +526,7 @@ const shutdown = async () => {
   nodeMcpServer.disposeAll();
   extMcpProxy.disposeAll();
   sfClient.dispose();
+  hunonicService.dispose();
   llmProxy.disposeAll();
   codexOpenAiService.disposeAll();
   await sessionManager.abortAllAndShutdown(3000);
