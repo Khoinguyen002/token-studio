@@ -189,6 +189,7 @@ export function getToolCategory(
     lower === "multi_replace_file_content" ||
     lower === "filechange" ||
     lower === "node_edit" ||
+    lower === "node_edit_batch" ||
     lower === "node_write" ||
     lower === "node_push_attachment"
   ) {

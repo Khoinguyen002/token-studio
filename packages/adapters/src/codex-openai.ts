@@ -45,6 +45,7 @@ const STUDIO_NODE_TOOLS = [
   "node_read_image",
   "node_pull_attachment",
   "node_edit",
+  "node_edit_batch",
   "node_write",
   "node_push_attachment",
   "node_mkdir",

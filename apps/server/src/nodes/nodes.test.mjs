@@ -662,7 +662,9 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     await new Promise((resolve) => mcpHttpServer.listen(0, "127.0.0.1", resolve));
     mcpPort = mcpHttpServer.address().port;
 
+    const editEvents = [];
     const editToken = nodeMcp.registerTurnToken({
+      editTrace: (stage, data) => editEvents.push({ stage, ...data }),
       sessionId: "sess-1",
       turnId: "turn-1",
       nodeId: "e2e-pc",
@@ -695,7 +697,34 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     };
 
     const listedTools = await callMcp(editToken.bearerToken, "tools/list");
-    assert.equal(listedTools.result.tools.length, 13);
+    assert.equal(listedTools.result.tools.length, 14);
+    const schema = name => listedTools.result.tools.find(t => t.name === name).inputSchema;
+    assert.deepEqual(schema("node_edit").required, ["path", "oldString", "newString"]);
+    assert.equal(schema("node_edit").properties.edits, undefined);
+    assert.deepEqual(schema("node_edit_batch").required, ["path", "edits"]);
+    assert.equal(schema("node_edit_batch").properties.edits.maxItems, 50);
+    const invalid = await callTool(editToken.bearerToken, "node_edit_batch", { edits: [true, null] });
+    assert.match(invalid.text, /path:.*edits\[0\].*boolean.*edits\[1\].*null/);
+    assert.deepEqual(editEvents.map(e => e.stage), ["ingress", "validation", "result"]);
+    assert.equal(new Set(editEvents.map(e => e.editId)).size, 1);
+    assert.equal(editEvents[2].outcome, "invalid_args");
+    assert.deepEqual(editEvents[0].operations.map(o => o.type), ["boolean", "null"]);
+    const { editShape, traceEdit } = await import("../../dist/nodes/edit-diagnostics.js");
+    const repeated = { path: "secret-path", edits: [{ newString: "private", oldString: "source" }] };
+    const shape = editShape(repeated);
+    assert.equal(shape.fingerprint, editShape({ edits: [{ oldString: "source", newString: "private" }], path: repeated.path }).fingerprint);
+    assert.notEqual(shape.fingerprint, editShape({ ...repeated, path: "other" }).fingerprint);
+    assert.doesNotMatch(JSON.stringify(shape), /secret-path|private|source/);
+    assert.doesNotThrow(() => traceEdit(() => { throw Error("log unavailable"); }, "ingress", {}, repeated));
+    for (const bad of [
+      { edits: [] }, { edits: Array(51).fill(true) }, { oldString: "a", newString: "b" },
+      { edits: [{ target: "a", replacement: "b", oldString: "a" }] },
+      { edits: [{ oldText: "a" }] }, { edits: [{ oldString: "a", newString: "b", sensitiveKey: "private" }] },
+    ]) {
+      const res = await callTool(editToken.bearerToken, "node_edit_batch", { path: "secret-path", ...bad });
+      assert.match(res.text, /Invalid args/);
+    }
+    assert.doesNotMatch(JSON.stringify(editEvents), /secret-path|private|sensitiveKey/);
 
     // node_list & node_tree
     const listRes = await callTool(editToken.bearerToken, "node_list", { path: "apps" });
@@ -812,6 +841,22 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     });
     assert.equal(noopEdit.isError, true);
     assert.match(noopEdit.text, /identical/);
+
+    const batchPath = "apps/new-file.ts";
+    const failBatch = await callTool(editToken.bearerToken, "node_edit_batch", {
+      path: batchPath, edits: [{ oldString: "v = 2", newString: "v = 3" }, { oldString: "missing", newString: "q" }],
+    });
+    assert.equal(failBatch.isError, true);
+    assert.equal(fs.readFileSync(path.join(agentRoot, batchPath), "utf8"), "const v = 2;\n");
+    const aliased = await callTool(editToken.bearerToken, "node_edit_batch", {
+      path: batchPath, expectedHash: okEdit.data.hash,
+      edits: [{ target: "v = 2", replacement: "v = 3" }, { oldText: "v = 3", newText: "v = 4" }],
+    });
+    assert.equal(aliased.isError, false);
+    assert.equal(fs.readFileSync(path.join(agentRoot, batchPath), "utf8"), "const v = 4;\n");
+    assert.equal(editEvents.at(-2).normalized.length, 2);
+    assert.equal(editEvents.at(-1).outcome, "success");
+    assert.doesNotMatch(JSON.stringify(editEvents), /new-file\.ts|v = 4/);
 
     // Overwrite via node_write reports created=false and line diff
     const overwriteRes = await callTool(editToken.bearerToken, "node_write", {
@@ -1285,7 +1330,7 @@ test("TaskMcpServer & NodeMcpServer tools/list advertise exact node OS & shell",
     const winReadImg = winNodeTools.find((t) => t.name === "node_read_image");
     assert.match(winRead.description, /D:\/Projects/);
     assert.match(winGrep.description, /D:\/Projects/);
-    assert.match(winEdit.description, /edits\[\]/);
+    assert.match(winEdit.description, /node_edit_batch/);
     assert.ok(winReadImg);
 
     const linuxTask = taskMcp.registerTurnToken({

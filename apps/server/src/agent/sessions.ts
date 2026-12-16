@@ -39,6 +39,7 @@ import { resolveTurnExtensions, type SkillProjectTarget } from "../extensions/ma
 import type { LoggerBus } from "../logging/bus.js";
 import type { LlmProxyLiveEvent, LlmProxyManager } from "../logging/llm-proxy.js";
 import { redactString } from "../logging/redact.js";
+import { traceEdit, type EditTrace } from "../nodes/edit-diagnostics.js";
 import type { LogStore } from "../logging/store.js";
 import { resolveNodeScopedPath } from "../nodes/paths.js";
 import {
@@ -115,11 +116,11 @@ function nodeWorkPromptBlock(
   return [
     `[REMOTE NODE WORKSPACE (studio_node MCP)]`,
     `This session works on the user's remote machine "${nodeName}"${platform ? ` (${platform})` : ""} (connected via tunnel).`,
-    `You have MCP tools: node_list, node_tree, node_glob, node_grep, node_read, node_read_image, node_pull_attachment, node_edit, node_write, node_push_attachment, node_mkdir, node_delete, node_exec.`,
+    `You have MCP tools: node_list, node_tree, node_glob, node_grep, node_read, node_read_image, node_pull_attachment, node_edit, node_edit_batch, node_write, node_push_attachment, node_mkdir, node_delete, node_exec.`,
     `- Working scope: ${scopeDesc}.`,
     `- Use node_tree / node_glob / node_grep / node_list / node_read (supports startLine/endLine) instead of shell commands for reading, listing, and searching files.`,
     `- Tool efficiency: batch independent node_read / node_grep / node_glob / node_list calls in parallel in one step instead of calling them one by one.`,
-    `- Editing efficiency: when making multiple changes to the same file, ALWAYS combine them into one \`node_edit\` call using \`edits[]\` (up to 50 ops) instead of calling \`node_edit\` repeatedly on that file; pass \`expectedHash\` when available.`,
+    `- Editing efficiency: use \`node_edit\` for one replacement and \`node_edit_batch\` for multiple changes in one file (1–50 sequential {oldString,newString} objects in edits[]); pass \`expectedHash\` when available.`,
     `- Images & screenshots: use \`node_read_image\` to read PNG/JPEG/WebP/GIF images on the node and embed its returned \`markdown\` (\`![caption](/api/sessions/.../attachments/...)\`) verbatim in your reply so images render inline in chat.`,
     `- Chat attachments → node: use \`node_push_attachment\` to push files/images uploaded in chat (up to 10 MB) from the hub to the remote node (e.g. \`/tmp/studio-attachments/<name>\` on Linux/macOS or a relative/drive path on Windows; call with \`list: true\` to see all session attachments).`,
     `- Node → chat attachments: use \`node_pull_attachment\` to transfer any file (HTML, PDF, XLSX, ZIP, CSV, logs, etc., up to 10 MB) from the remote node into session attachments and embed its returned \`markdown\` link (\`[name](/api/sessions/.../attachments/...)\`) verbatim in your reply so the user can download it directly in chat.`,
@@ -1700,6 +1701,16 @@ export class AgentSessionManager {
 
     this.activeTurns.set(session.id, rt);
     const traceId = `trace-${turnId}`;
+    const editTrace: EditTrace | undefined = this.obs ? (stage, data) => {
+      const { toolCallId, ...details } = data;
+      this.obs?.store.insertSystemLog({
+        level: data.valid === false || (stage === "result" && data.outcome !== "success") ? "warn" : "info",
+        subsystem: "tool", event: "node_edit." + stage, traceId, sessionId: session.id, turnId,
+        adapterId: params.adapterId, toolCallId: typeof toolCallId === "string" ? toolCallId : undefined,
+        summary: "Node edit " + stage + (data.outcome ? " " + data.outcome : ""),
+        data: { version: 1, model: params.model, ...details },
+      });
+    } : undefined;
 
     const emitSequenced = (event: StudioEvent) => {
       rt.eventSeq += 1;
@@ -1758,6 +1769,11 @@ export class AgentSessionManager {
         case "tool_call": {
           const now = Date.now();
           const existingTool = rt.tools.find((t) => t.id === stamped.toolCallId);
+          if (/(?:^|:|__|\.)node_edit(?:_batch)?$/.test(stamped.toolName)) {
+            traceEdit(editTrace, params.adapterId === "agy-acp" ? "acp" : "adapter", {
+              toolCallId: stamped.toolCallId, toolName: stamped.toolName, update: !!existingTool,
+            }, stamped.input ?? null);
+          }
           if (existingTool) {
             existingTool.input = stamped.input;
             this.obs?.store.recordToolCall({
@@ -2213,6 +2229,7 @@ export class AgentSessionManager {
             : true;
         }
         nodeMcp = this.taskServices.nodeMcpServer.registerTurnToken({
+          editTrace,
           sessionId: session.id,
           turnId,
           nodeId: session.nodeId,

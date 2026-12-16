@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { editOutcome, normalizeEdit, traceEdit, type EditTrace } from "./edit-diagnostics.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { NodeMcpConfig, PermissionMode, RemoteDirEntry } from "@studio/protocol";
@@ -29,6 +30,7 @@ const PUSH_ATTACHMENT_TIMEOUT_MS = 60_000;
 const PULL_ATTACHMENT_TIMEOUT_MS = 60_000;
 
 interface NodeMcpTurnContext {
+  editTrace?: EditTrace;
   token: string;
   sessionId: string;
   turnId: string;
@@ -106,28 +108,22 @@ function sameImageExt(curExt: string, canonicalExt: string): boolean {
   if (curExt === canonicalExt) return true;
   return canonicalExt === ".jpg" && curExt === ".jpeg";
 }
-const EditOpSchema = z.object({
+const EditOpSchema = z.strictObject({
   oldString: z.string().min(1).max(1024 * 1024),
   newString: z.string().max(1024 * 1024),
   replaceAll: z.boolean().optional(),
   startLine: z.number().int().min(1).optional(),
   endLine: z.number().int().min(1).optional(),
 });
-const EditArgs = z
-  .object({
-    path: z.string().min(1).max(4096),
-    oldString: z.string().min(1).max(1024 * 1024).optional(),
-    newString: z.string().max(1024 * 1024).optional(),
-    replaceAll: z.boolean().optional(),
-    startLine: z.number().int().min(1).optional(),
-    endLine: z.number().int().min(1).optional(),
-    edits: z.array(EditOpSchema).min(1).max(50).optional(),
-    expectedHash: z.string().max(128).optional(),
-  })
-  .refine(
-    (v) => (v.edits && v.edits.length > 0) || (v.oldString !== undefined && v.newString !== undefined),
-    { message: "Either oldString + newString or edits[] is required" },
-  );
+const editFile = {
+  path: z.string().min(1).max(4096),
+  expectedHash: z.string().max(128).optional(),
+};
+const SingleEdit = EditOpSchema.extend(editFile);
+const BatchEdit = z.strictObject({
+  ...editFile,
+  edits: z.array(EditOpSchema).min(1).max(50),
+});
 const WriteArgs = z.object({
   path: z.string().min(1).max(4096),
   content: z.string().max(4 * 1024 * 1024),
@@ -447,6 +443,7 @@ export class NodeMcpServer {
   }
 
   registerTurnToken(params: {
+    editTrace?: EditTrace;
     sessionId: string;
     turnId: string;
     nodeId: string;
@@ -663,14 +660,14 @@ export class NodeMcpServer {
       {
         name: "node_edit",
         description:
-          `Targeted search-and-replace edit in a text file on the remote node. Match raw file text in oldString (exclude the \`N: \` line-number prefix from node_read). ALWAYS batch multiple changes to the same file into \`edits[]\` (atomic, up to 50 ops in one call) instead of calling node_edit repeatedly on the same file. Pass expectedHash from node_read to avoid overwriting concurrent changes.${posixNoSlashRule}${winDriveHint}`,
+          `Replace one exact raw match (exclude node_read line prefixes). Example: {"path":"app.ts","oldString":"x","newString":"y"}. For multiple changes use node_edit_batch with edits[]. Pass expectedHash from node_read.${posixNoSlashRule}${winDriveHint}`,
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
           properties: {
             path: { type: "string", description: `Relative file path${winPathHint}` },
-            oldString: { type: "string", description: "Exact raw text to find and replace without line-number prefixes (omit if using edits[])" },
-            newString: { type: "string", description: "Replacement text (omit if using edits[])" },
+            oldString: { type: "string", description: "Exact raw text to find and replace without line-number prefixes" },
+            newString: { type: "string", description: "Replacement text" },
             replaceAll: {
               type: "boolean",
               description: "Replace all occurrences instead of requiring a unique match",
@@ -683,11 +680,31 @@ export class NodeMcpServer {
               type: "integer",
               description: "Optional 1-based inclusive end line to scope matching",
             },
+            expectedHash: {
+              type: "string",
+              description: "Optional sha256 hash from node_read for optimistic concurrency check",
+            },
+          },
+          required: ["path", "oldString", "newString"],
+          additionalProperties: false,
+        },
+      },
+      {
+        name: "node_edit_batch",
+        description:
+          `Apply 1–50 sequential replacements atomically in one file. Match raw text without node_read prefixes. Pass expectedHash from node_read. Example: {"path":"app.ts","edits":[{"oldString":"a","newString":"b"},{"oldString":"c","newString":"d"}]}.${posixNoSlashRule}${winDriveHint}`,
+        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+        inputSchema: {
+          type: "object",
+          properties: {
+            path: { type: "string", description: `Relative file path${winPathHint}` },
             edits: {
               type: "array",
-              description: "Atomic list of sequential { oldString, newString, replaceAll?, startLine?, endLine? } operations — preferred whenever making 2+ edits in one file",
+              minItems: 1,
+              maxItems: 50,
               items: {
                 type: "object",
+                additionalProperties: false,
                 properties: {
                   oldString: { type: "string" },
                   newString: { type: "string" },
@@ -703,13 +720,14 @@ export class NodeMcpServer {
               description: "Optional sha256 hash from node_read for optimistic concurrency check",
             },
           },
-          required: ["path"],
+          required: ["path", "edits"],
+          additionalProperties: false,
         },
       },
       {
         name: "node_write",
         description:
-          `Write/overwrite a full text file on the remote node (creates parent dirs). Prefer node_edit (with edits[]) for existing files; use node_write for new files or full rewrites.${posixNoSlashRule}${winDriveHint}`,
+          `Write/overwrite a full text file on the remote node (creates parent dirs). Prefer node_edit or node_edit_batch for existing files; use node_write for new files or full rewrites.${posixNoSlashRule}${winDriveHint}`,
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
         inputSchema: {
           type: "object",
@@ -823,6 +841,7 @@ export class NodeMcpServer {
     name: string,
     args: unknown,
     reqSignal?: AbortSignal,
+    editId?: string,
   ) {
     const a = (args ?? {}) as Record<string, unknown>;
     switch (name) {
@@ -1191,26 +1210,33 @@ export class NodeMcpServer {
           note: "Embed the exact `markdown` link verbatim in your reply so the user can download this file directly in chat (it also appears in the conversation Attachments menu).",
         });
       }
-      case "node_edit": {
+      case "node_edit":
+      case "node_edit_batch": {
         if (ctx.permissionMode === "plan") return mcpToolErr("plan mode: edits are disabled");
-        const parsed = EditArgs.safeParse(a);
+        // Older clients may still submit edits[] through node_edit.
+        const batch = name === "node_edit_batch" || Object.hasOwn(a, "edits");
+        const { value, normalized, issues } = normalizeEdit(args);
+        const parsed = batch ? BatchEdit.safeParse(value) : SingleEdit.safeParse(value);
         if (!parsed.success) {
-          return mcpToolErr("Invalid args: path + (oldString & newString, or edits[]) required");
+          for (const issue of parsed.error.issues.slice(0, 12)) {
+            const field = issue.path.map(k => typeof k === "number" ? "[" + k + "]" : "." + String(k)).join("").replace(/^\./, "");
+            const reason = issue.code === "unrecognized_keys" ? "unexpected fields" : issue.message;
+            issues.push((field || "root") + ": " + reason);
+          }
+        }
+        traceEdit(ctx.editTrace, "validation", {
+          editId, batch, legacyBatch: batch && name === "node_edit", normalized,
+          valid: parsed.success && !issues.length, issues: issues.slice(0, 12),
+        });
+        if (!parsed.success || issues.length) {
+          const example = batch
+            ? 'node_edit_batch {"path":"app.ts","edits":[{"oldString":"x","newString":"y"}]}'
+            : 'node_edit {"path":"app.ts","oldString":"x","newString":"y"}';
+          return mcpToolErr("Invalid args: " + issues.slice(0, 12).join("; ") + ". Example: " + example);
         }
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
-        const ops =
-          parsed.data.edits && parsed.data.edits.length > 0
-            ? parsed.data.edits
-            : [
-                {
-                  oldString: parsed.data.oldString!,
-                  newString: parsed.data.newString!,
-                  replaceAll: parsed.data.replaceAll,
-                  startLine: parsed.data.startLine,
-                  endLine: parsed.data.endLine,
-                },
-              ];
+        const ops = "edits" in parsed.data ? parsed.data.edits : [parsed.data];
 
         const fallbackCachedAt = this.editFallbackNodes.get(ctx.nodeId);
         const fallbackFresh =
@@ -1569,8 +1595,23 @@ export class NodeMcpServer {
     }
     if (rpcMethod === "tools/call") {
       const toolName = typeof body.params?.name === "string" ? body.params.name : "";
-      const result = await this.handleToolCall(ctx, toolName, body.params?.arguments, c.req.raw?.signal);
-      return c.json(jsonRpcResult(id, result));
+      const args = body.params?.arguments;
+      if (toolName !== "node_edit" && toolName !== "node_edit_batch") {
+        return c.json(jsonRpcResult(id, await this.handleToolCall(ctx, toolName, args, c.req.raw?.signal)));
+      }
+      const editId = crypto.randomUUID();
+      const start = Date.now();
+      traceEdit(ctx.editTrace, "ingress", { editId, toolName }, args ?? null);
+      let outcome = "exception";
+      try {
+        const result = await this.handleToolCall(ctx, toolName, args, c.req.raw?.signal, editId);
+        const first = result.content[0];
+        const message = first && "text" in first && typeof first.text === "string" ? first.text : "";
+        outcome = editOutcome(result.isError ? message : undefined);
+        return c.json(jsonRpcResult(id, result));
+      } finally {
+        traceEdit(ctx.editTrace, "result", { editId, toolName, outcome, elapsedMs: Date.now() - start });
+      }
     }
     return c.json(jsonRpcError(id, -32601, `Method not found: ${rpcMethod}`));
   }

@@ -319,7 +319,7 @@ export class CodexAdapter implements AgentEngine {
       args.push("-c", "features.shell_tool=false", "-c", "features.view_image=false");
       args.push(
         "-c",
-        `mcp_servers.studio_node={url="${escapedNodeMcpUrl}",bearer_token_env_var="${nodeEnvVar}",tools={node_list={approval_mode="approve"},node_tree={approval_mode="approve"},node_glob={approval_mode="approve"},node_grep={approval_mode="approve"},node_read={approval_mode="approve"},node_read_image={approval_mode="approve"},node_edit={approval_mode="approve"},node_write={approval_mode="approve"},node_mkdir={approval_mode="approve"},node_delete={approval_mode="approve"},node_exec={approval_mode="approve"}}}`,
+        `mcp_servers.studio_node={url="${escapedNodeMcpUrl}",bearer_token_env_var="${nodeEnvVar}",tools={node_list={approval_mode="approve"},node_tree={approval_mode="approve"},node_glob={approval_mode="approve"},node_grep={approval_mode="approve"},node_read={approval_mode="approve"},node_read_image={approval_mode="approve"},node_edit={approval_mode="approve"},node_edit_batch={approval_mode="approve"},node_write={approval_mode="approve"},node_mkdir={approval_mode="approve"},node_delete={approval_mode="approve"},node_exec={approval_mode="approve"}}}`,
       );
     }
     if (input.systemPrompt && input.systemPrompt.trim().length > 0) {
