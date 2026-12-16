@@ -248,6 +248,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
     let sourceBuffer: SourceBuffer | null = null;
     let retryTimer: number | null = null;
     let decodeWatchdog: number | null = null;
+    let stableTimer: number | null = null;
     let objectUrl: string | null = null;
     let hasReceivedBinary = false;
     let hasDecodedFrame = false;
@@ -263,6 +264,46 @@ export function SmartHomeCameraCard({ onToast }: Props) {
         window.clearTimeout(decodeWatchdog);
         decodeWatchdog = null;
       }
+      if (stableTimer !== null) {
+        window.clearTimeout(stableTimer);
+        stableTimer = null;
+      }
+    };
+
+    const scheduleRetryTimer = (delayMs: number) => {
+      if (retryTimer !== null || disposed) return;
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (!disposed) {
+          setConnectNonce((n) => n + 1);
+        }
+      }, delayMs);
+    };
+
+    const recoverLiveStream = (fatalReason: string) => {
+      if (disposed || manualClose) return;
+      clearWatchdog();
+      manualClose = true;
+      queue.length = 0;
+      try {
+        ws?.close();
+      } catch {
+        // ignore
+      }
+      ws = null;
+      if (retryCountRef.current >= MAX_RETRIES) {
+        setPhase("error");
+        setErrorMessage(fatalReason);
+        return;
+      }
+      const delayMs =
+        retryCountRef.current === 0
+          ? 500
+          : Math.min(8_000, 1000 * 2 ** (retryCountRef.current - 1));
+      retryCountRef.current += 1;
+      setPhase("connecting");
+      setErrorMessage(null);
+      scheduleRetryTimer(delayMs);
     };
 
     const scheduleReconnect = (reason: string) => {
@@ -273,27 +314,29 @@ export function SmartHomeCameraCard({ onToast }: Props) {
       if (retryCountRef.current >= MAX_RETRIES) return;
       const delayMs = Math.min(16_000, 2000 * 2 ** retryCountRef.current);
       retryCountRef.current += 1;
-      retryTimer = window.setTimeout(() => {
-        if (!disposed) {
-          setConnectNonce((n) => n + 1);
-        }
-      }, delayMs);
+      scheduleRetryTimer(delayMs);
     };
 
     const appendNext = () => {
-      if (disposed || !sourceBuffer || sourceBuffer.updating || ms.readyState !== "open") {
+      if (disposed || manualClose || !sourceBuffer || sourceBuffer.updating || ms.readyState !== "open") {
         return;
       }
 
       if (sourceBuffer.buffered.length > 0) {
         const start = sourceBuffer.buffered.start(0);
         const end = sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1);
-        if (end - start > 15) {
-          try {
-            sourceBuffer.remove(start, end - 8);
-            return;
-          } catch {
-            // ignore transient remove errors while updating
+        if (end - start > 20) {
+          const safeRemoveEnd = Math.min(
+            end - 10,
+            video.currentTime > start + 4 ? video.currentTime - 4 : start,
+          );
+          if (safeRemoveEnd - start > 2) {
+            try {
+              sourceBuffer.remove(start, safeRemoveEnd);
+              return;
+            } catch {
+              // ignore transient remove errors while updating
+            }
           }
         }
       }
@@ -312,11 +355,19 @@ export function SmartHomeCameraCard({ onToast }: Props) {
           queue.unshift(nextChunk);
           const start = sourceBuffer.buffered.start(0);
           const end = sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1);
-          try {
-            sourceBuffer.remove(start, Math.max(start, end - 3));
-          } catch {
-            queue.length = 0;
+          const safeRemoveEnd = Math.min(
+            end - 3,
+            Math.max(start, video.currentTime - 1.5),
+          );
+          if (safeRemoveEnd - start > 0.5) {
+            try {
+              sourceBuffer.remove(start, safeRemoveEnd);
+              return;
+            } catch {
+              // fall through to clean live reconnect
+            }
           }
+          recoverLiveStream("Đang làm mới bộ đệm video...");
         } else {
           queue.length = 0;
         }
@@ -358,22 +409,35 @@ export function SmartHomeCameraCard({ onToast }: Props) {
       if (disposed) return;
       syncDims();
       hasDecodedFrame = true;
-      clearWatchdog();
-      retryCountRef.current = 0;
+      if (decodeWatchdog !== null) {
+        window.clearTimeout(decodeWatchdog);
+        decodeWatchdog = null;
+      }
+      if (stableTimer === null && retryCountRef.current > 0) {
+        stableTimer = window.setTimeout(() => {
+          stableTimer = null;
+          if (!disposed) {
+            retryCountRef.current = 0;
+          }
+        }, 8000);
+      }
       setPhase("live");
       setErrorMessage(null);
     };
 
     const onVideoError = () => {
-      if (disposed) return;
-      clearWatchdog();
-      manualClose = true;
+      if (disposed || manualClose) return;
       const code = video.error?.code ?? 0;
       const detail = video.error?.message?.trim();
+      const reason = `Lỗi giải mã video (code=${code}${detail ? `: ${detail}` : ""}${negotiatedMime ? ` · ${negotiatedMime}` : ""}).`;
+      if (hasDecodedFrame && retryCountRef.current < MAX_RETRIES) {
+        recoverLiveStream(reason);
+        return;
+      }
+      clearWatchdog();
+      manualClose = true;
       setPhase("error");
-      setErrorMessage(
-        `Lỗi giải mã video (code=${code}${detail ? `: ${detail}` : ""}${negotiatedMime ? ` · ${negotiatedMime}` : ""}).`,
-      );
+      setErrorMessage(reason);
       ws?.close();
     };
 
@@ -464,8 +528,9 @@ export function SmartHomeCameraCard({ onToast }: Props) {
               ws?.close();
             }, wantAudio ? 4500 : 5000);
           }
-          if (queue.length > 30) {
-            queue.splice(0, queue.length - 10);
+          if (queue.length > 90) {
+            recoverLiveStream("Đang đồng bộ lại luồng live...");
+            return;
           }
           queue.push(ev.data);
           appendNext();
