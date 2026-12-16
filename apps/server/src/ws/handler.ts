@@ -188,15 +188,37 @@ function attachRemoteTerminalBridge(
     });
 }
 
+const MAX_CAMERA_BRIDGES = 8;
+const CAMERA_HANDSHAKE_TIMEOUT_MS = 6_000;
+const CAMERA_UPSTREAM_STALL_MS = 15_000;
+const ALLOWED_CAMERA_MSG_TYPES = new Set(["mse", "webrtc/offer", "webrtc/candidate"]);
+let activeCameraBridges = 0;
+
 function attachCameraStreamBridge(
   deps: ServerDeps,
   browserWs: WebSocket,
   cameraSrc: string,
 ): void {
+  if (activeCameraBridges >= MAX_CAMERA_BRIDGES) {
+    if (browserWs.readyState === browserWs.OPEN) {
+      try {
+        browserWs.send(
+          JSON.stringify({ type: "error", value: "Quá nhiều phiên xem camera đồng thời" }),
+        );
+        browserWs.close(1013, "Too many camera viewers");
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+  activeCameraBridges += 1;
+
   let upstreamWs: WebSocket | null = null;
   let closed = false;
   const pendingText: string[] = [];
   let pendingBytes = 0;
+  let stallTimer: ReturnType<typeof setTimeout> | null = null;
 
   let alive = true;
   const pingTimer = setInterval(() => {
@@ -217,7 +239,12 @@ function attachCameraStreamBridge(
   const cleanup = () => {
     if (closed) return;
     closed = true;
+    activeCameraBridges = Math.max(0, activeCameraBridges - 1);
     clearInterval(pingTimer);
+    if (stallTimer) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
     if (upstreamWs) {
       try {
         upstreamWs.close();
@@ -226,6 +253,23 @@ function attachCameraStreamBridge(
       }
       upstreamWs = null;
     }
+  };
+
+  const resetStallTimer = () => {
+    if (stallTimer) clearTimeout(stallTimer);
+    if (closed) return;
+    stallTimer = setTimeout(() => {
+      if (!closed && browserWs.readyState === browserWs.OPEN) {
+        try {
+          browserWs.send(JSON.stringify({ type: "error", value: "Luồng camera bị treo" }));
+          browserWs.close(1011, "Upstream camera stalled");
+        } catch {
+          // ignore
+        }
+      }
+      cleanup();
+    }, CAMERA_UPSTREAM_STALL_MS);
+    stallTimer.unref?.();
   };
 
   browserWs.on("pong", () => {
@@ -239,6 +283,16 @@ function attachCameraStreamBridge(
       : Buffer.isBuffer(raw)
         ? raw.toString("utf8")
         : Buffer.from(raw).toString("utf8");
+    if (text.length > 8192) return;
+    let msgType: unknown = null;
+    try {
+      msgType = (JSON.parse(text) as { type?: unknown })?.type;
+    } catch {
+      return;
+    }
+    if (typeof msgType !== "string" || !ALLOWED_CAMERA_MSG_TYPES.has(msgType)) {
+      return;
+    }
     if (upstreamWs && upstreamWs.readyState === WebSocket.OPEN) {
       try {
         upstreamWs.send(text);
@@ -271,7 +325,10 @@ function attachCameraStreamBridge(
   }
 
   try {
-    upstreamWs = new WebSocket(upstreamUrl, { maxPayload: 8 * 1024 * 1024 });
+    upstreamWs = new WebSocket(upstreamUrl, {
+      maxPayload: 8 * 1024 * 1024,
+      handshakeTimeout: CAMERA_HANDSHAKE_TIMEOUT_MS,
+    });
   } catch {
     if (browserWs.readyState === browserWs.OPEN) {
       try {
@@ -302,11 +359,22 @@ function attachCameraStreamBridge(
       }
     }
     pendingBytes = 0;
+    resetStallTimer();
   });
 
   upstreamWs.on("message", (data, isBinary) => {
     if (closed || browserWs.readyState !== browserWs.OPEN) return;
+    resetStallTimer();
     if (isBinary && browserWs.bufferedAmount > 4 * 1024 * 1024) {
+      try {
+        browserWs.send(
+          JSON.stringify({ type: "error", value: "Kết nối mạng chậm, đang đồng bộ lại..." }),
+        );
+        browserWs.close(1013, "Client backpressure");
+      } catch {
+        // ignore
+      }
+      cleanup();
       return;
     }
     try {
@@ -388,7 +456,7 @@ export function attachWebSocketHandler(
         loggerBus.warn(
           "ws",
           "ws.unauthorized",
-          `Unauthorized WS upgrade on ${req.url ?? "/"}${cfResult.reason ? ` (${cfResult.reason})` : ""}`,
+          `Unauthorized WS upgrade on ${pathname}${cfResult.reason ? ` (${cfResult.reason})` : ""}`,
         );
         socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
         socket.destroy();

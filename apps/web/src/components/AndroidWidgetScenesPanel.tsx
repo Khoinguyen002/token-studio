@@ -319,11 +319,22 @@ function describeStepChip(step: SceneStep): string {
 
 function sceneNeedsDelayedOverlay(scene: DoorScene): boolean {
   let sawDelay = false;
+  let launchCount = 0;
   for (const s of scene.steps) {
     if (s.type === "delay") sawDelay = true;
-    if ((s.type === "open_app" || s.type === "open_kstudio") && sawDelay) return true;
+    if (s.type === "open_app" || s.type === "open_kstudio") {
+      launchCount += 1;
+      if (sawDelay || launchCount >= 2) return true;
+    }
   }
   return false;
+}
+
+function isValidKStudioPath(raw: string): boolean {
+  const p = raw.trim();
+  if (!p.startsWith("/") || p.startsWith("//") || p.length > 200) return false;
+  if (p.includes("\\") || /[\x00-\x1f\x7f]/.test(p)) return false;
+  return true;
 }
 
 function configHasOpenKStudio(cfg: DoorSceneConfig): boolean {
@@ -356,7 +367,7 @@ function KStudioTargetPicker({
               type="button"
               onClick={() => onChange(preset.path, preset.label)}
               className={cn(
-                "px-2.5 py-1 rounded-lg border text-xs transition-colors",
+                "px-2.5 py-1.5 min-h-[34px] rounded-lg border text-xs transition-colors",
                 active
                   ? "bg-agy-accent/15 border-agy-accent/40 text-agy-accent font-medium"
                   : "bg-agy-canvas border-white/[0.08] text-zinc-400 hover:text-zinc-200",
@@ -370,6 +381,7 @@ function KStudioTargetPicker({
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
         <input
           type="text"
+          maxLength={200}
           value={path}
           onChange={(e) => onChange(e.target.value, label)}
           placeholder="Đường dẫn K Studio (vd: /smart-home?tab=camera)"
@@ -566,6 +578,13 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
     (next: DoorSceneConfig, okMsg?: string) => {
       const b = window.TokenStudioAndroid;
       if (!b?.saveWidgetScenes) return false;
+      if (configHasOpenKStudio(next) && !b.supportsOpenKStudio?.()) {
+        onToast(
+          "App Android đang ở bản cũ chưa hỗ trợ bước Mở tab K Studio — hãy cập nhật APK mới nhất từ bản phát hành android-latest.",
+          "warning",
+        );
+        return false;
+      }
       const saved = b.saveWidgetScenes(JSON.stringify(next));
       if (!saved) {
         onToast("Không lưu được ngữ cảnh xuống thiết bị (dữ liệu không hợp lệ).", "error");
@@ -573,13 +592,6 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
       }
       const synced = parseSceneConfig(b.getWidgetScenes?.(), defaultPresetPercent);
       setConfig(synced);
-      if (configHasOpenKStudio(next) && !configHasOpenKStudio(synced)) {
-        onToast(
-          "App Android đang ở bản cũ chưa hỗ trợ bước Mở tab K Studio — hãy cập nhật APK mới nhất từ bản phát hành android-latest.",
-          "warning",
-        );
-        return false;
-      }
       if (okMsg) onToast(okMsg, "success");
       return true;
     },
@@ -721,6 +733,11 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
 
   const saveDraft = () => {
     if (!draft) return;
+    const exists = config.scenes.some((s) => s.id === draft.id);
+    if (!exists && config.scenes.length >= 24) {
+      onToast("Đã đạt tối đa 24 ngữ cảnh trên thiết bị.", "warning");
+      return;
+    }
     if (!draft.name.trim()) {
       onToast("Nhập tên hiển thị cho ngữ cảnh.", "warning");
       return;
@@ -729,17 +746,21 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
       onToast("Ngữ cảnh cần ít nhất 1 bước hành động.", "warning");
       return;
     }
+    if (draft.steps.length > 20) {
+      onToast("Mỗi ngữ cảnh tối đa 20 bước thực thi.", "warning");
+      return;
+    }
     for (const s of draft.steps) {
       if (s.type === "open_app" && !s.packageName.trim()) {
         onToast("Bước Mở App chưa chọn package ứng dụng.", "warning");
         return;
       }
-      if (s.type === "open_kstudio") {
-        const p = s.path.trim();
-        if (!p.startsWith("/") || p.startsWith("//")) {
-          onToast("Bước Mở tab K Studio cần đường dẫn bắt đầu bằng / (vd: /smart-home?tab=camera).", "warning");
-          return;
-        }
+      if (s.type === "open_kstudio" && !isValidKStudioPath(s.path)) {
+        onToast(
+          "Bước Mở tab K Studio cần đường dẫn hợp lệ (/..., tối đa 200 ký tự).",
+          "warning",
+        );
+        return;
       }
       if (s.type === "notify") {
         for (const a of s.actions) {
@@ -751,18 +772,14 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
             onToast("Nút Mở App trong Notification chưa chọn package.", "warning");
             return;
           }
-          if (a.target.type === "open_kstudio") {
-            const p = a.target.path.trim();
-            if (!p.startsWith("/") || p.startsWith("//")) {
-              onToast("Nút Mở tab K Studio trong Notification cần đường dẫn hợp lệ.", "warning");
-              return;
-            }
+          if (a.target.type === "open_kstudio" && !isValidKStudioPath(a.target.path)) {
+            onToast("Nút Mở tab K Studio trong Notification cần đường dẫn hợp lệ.", "warning");
+            return;
           }
         }
       }
     }
 
-    const exists = config.scenes.some((s) => s.id === draft.id);
     const cleaned: DoorScene = { ...draft, name: draft.name.trim() };
     const nextScenes = exists
       ? config.scenes.map((s) => (s.id === draft.id ? cleaned : s))
@@ -834,7 +851,7 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
         <button
           type="button"
           onClick={() => startNewScene("kstudio_cam")}
-          className="px-2.5 py-1 rounded-full bg-emerald-500/12 border border-emerald-400/25 text-emerald-200 hover:bg-emerald-500/20 transition-colors"
+          className="px-2.5 py-1 rounded-full bg-agy-code border border-white/[0.1] text-zinc-200 hover:border-agy-accent/40 hover:text-agy-accent transition-colors"
         >
           + Mẫu: Xem Camera (1 chạm)
         </button>
@@ -1038,7 +1055,7 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
                 type="checkbox"
                 checked={draft.showOnWidget}
                 onChange={(e) => setDraft({ ...draft, showOnWidget: e.target.checked })}
-                className="accent-[#cabca5] w-4 h-4"
+                className="accent-agy-accent w-4 h-4"
               />
               <span>Hiện trên Widget màn hình chính</span>
             </label>
@@ -1047,7 +1064,7 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
                 type="checkbox"
                 checked={draft.confirm2Tap}
                 onChange={(e) => setDraft({ ...draft, confirm2Tap: e.target.checked })}
-                className="accent-[#cabca5] w-4 h-4"
+                className="accent-agy-accent w-4 h-4"
               />
               <span>Xác nhận 2 chạm trên Widget</span>
             </label>

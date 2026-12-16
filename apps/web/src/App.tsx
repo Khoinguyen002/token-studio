@@ -317,7 +317,9 @@ export function App() {
         u.searchParams.has("session");
       if (isSameNodeDeepLink) return;
       if (u.pathname !== window.location.pathname || u.search !== window.location.search) {
-        navigate(`${u.pathname}${u.search}`);
+        navigate(`${u.pathname}${u.search}`, {
+          replace: u.pathname === window.location.pathname,
+        });
       }
     };
     window.addEventListener("studio-open-url", onMsg);

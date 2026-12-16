@@ -21,11 +21,13 @@ import {
 import { cn } from "../lib/cn";
 import { Button } from "./ui/Button";
 
-type StreamPhase = "idle" | "connecting" | "live" | "paused" | "error";
+export type CameraStreamPhase = "idle" | "connecting" | "live" | "paused" | "error";
+type StreamPhase = CameraStreamPhase;
 type StreamQuality = "hd" | "sd";
 
 interface Props {
   onToast: (message: string, kind?: "success" | "error" | "info" | "warning") => void;
+  onPhaseChange?: (phase: CameraStreamPhase) => void;
 }
 
 interface LogicalCamera {
@@ -34,6 +36,7 @@ interface LogicalCamera {
   hdSrc: string;
   sdSrc: string | null;
   codecs: string[];
+  sdCodecs: string[];
 }
 
 const QUALITY_STORAGE_KEY = "token_studio_camera_quality";
@@ -60,6 +63,7 @@ function groupLogicalCameras(raw: CameraSummary[]): LogicalCamera[] {
       hdSrc: cam.id,
       sdSrc: sdPartner ? sdPartner.id : null,
       codecs: cam.codecs,
+      sdCodecs: sdPartner ? sdPartner.codecs : cam.codecs,
     });
   }
   return result;
@@ -112,7 +116,7 @@ function getSupportedMseCodecs(msClass: typeof MediaSource, wantAudio: boolean):
   return supported;
 }
 
-export function SmartHomeCameraCard({ onToast }: Props) {
+export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
   const [gateway, setGateway] = useState<CamerasStatusSnapshot | null>(null);
   const [loadingGateway, setLoadingGateway] = useState(true);
   const [selectedId, setSelectedId] = useState<string>("");
@@ -134,8 +138,15 @@ export function SmartHomeCameraCard({ onToast }: Props) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const retryCountRef = useRef(0);
+  const pushedHistoryRef = useRef(false);
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
+  const onPhaseChangeRef = useRef(onPhaseChange);
+  onPhaseChangeRef.current = onPhaseChange;
+
+  useEffect(() => {
+    onPhaseChangeRef.current?.(phase);
+  }, [phase]);
 
   const loadGateway = useCallback(async (forceReconnect = false) => {
     setLoadingGateway(true);
@@ -149,6 +160,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
       });
       if (forceReconnect) {
         retryCountRef.current = 0;
+        setAudioUnsupported(false);
         setErrorMessage(null);
         setPaused(false);
         setConnectNonce((n) => n + 1);
@@ -189,15 +201,33 @@ export function SmartHomeCameraCard({ onToast }: Props) {
 
   useEffect(() => {
     if (!expanded) return;
+    pushedHistoryRef.current = true;
+    window.history.pushState({ cameraExpanded: true }, "");
+    const collapseFromUi = () => {
+      setExpanded(false);
+      setRotated(false);
+      setShowOverlayControls(true);
+    };
+    const onPopState = () => {
+      pushedHistoryRef.current = false;
+      collapseFromUi();
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        setExpanded(false);
-        setRotated(false);
-        setShowOverlayControls(true);
+        if (pushedHistoryRef.current) {
+          pushedHistoryRef.current = false;
+          window.history.back();
+        } else {
+          collapseFromUi();
+        }
       }
     };
+    window.addEventListener("popstate", onPopState);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [expanded]);
 
   const logicalCameras = useMemo(
@@ -247,11 +277,14 @@ export function SmartHomeCameraCard({ onToast }: Props) {
     let ws: WebSocket | null = null;
     let sourceBuffer: SourceBuffer | null = null;
     let retryTimer: number | null = null;
+    let connectWatchdog: number | null = null;
     let decodeWatchdog: number | null = null;
+    let stallWatchdog: number | null = null;
     let stableTimer: number | null = null;
     let objectUrl: string | null = null;
     let hasReceivedBinary = false;
     let hasDecodedFrame = false;
+    let quotaRetries = 0;
     let negotiatedMime = "";
     const queue: ArrayBuffer[] = [];
 
@@ -260,9 +293,17 @@ export function SmartHomeCameraCard({ onToast }: Props) {
     setErrorMessage(null);
 
     const clearWatchdog = () => {
+      if (connectWatchdog !== null) {
+        window.clearTimeout(connectWatchdog);
+        connectWatchdog = null;
+      }
       if (decodeWatchdog !== null) {
         window.clearTimeout(decodeWatchdog);
         decodeWatchdog = null;
+      }
+      if (stallWatchdog !== null) {
+        window.clearTimeout(stallWatchdog);
+        stallWatchdog = null;
       }
       if (stableTimer !== null) {
         window.clearTimeout(stableTimer);
@@ -306,9 +347,28 @@ export function SmartHomeCameraCard({ onToast }: Props) {
       scheduleRetryTimer(delayMs);
     };
 
+    const armStallWatchdog = () => {
+      if (stallWatchdog !== null) {
+        window.clearTimeout(stallWatchdog);
+      }
+      if (disposed || manualClose) return;
+      stallWatchdog = window.setTimeout(() => {
+        stallWatchdog = null;
+        recoverLiveStream("Luồng video bị đứng, đang kết nối lại...");
+      }, 12_000);
+    };
+
     const scheduleReconnect = (reason: string) => {
       if (disposed || manualClose) return;
       clearWatchdog();
+      manualClose = true;
+      queue.length = 0;
+      try {
+        ws?.close();
+      } catch {
+        // ignore
+      }
+      ws = null;
       setPhase("error");
       setErrorMessage(reason);
       if (retryCountRef.current >= MAX_RETRIES) return;
@@ -346,18 +406,21 @@ export function SmartHomeCameraCard({ onToast }: Props) {
 
       try {
         sourceBuffer.appendBuffer(nextChunk);
+        quotaRetries = 0;
       } catch (err) {
         if (
           err instanceof DOMException &&
           err.name === "QuotaExceededError" &&
-          sourceBuffer.buffered.length > 0
+          sourceBuffer.buffered.length > 0 &&
+          quotaRetries < 2
         ) {
+          quotaRetries += 1;
           queue.unshift(nextChunk);
           const start = sourceBuffer.buffered.start(0);
           const end = sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1);
           const safeRemoveEnd = Math.min(
-            end - 3,
-            Math.max(start, video.currentTime - 1.5),
+            end - 5,
+            Math.max(start, video.currentTime - 4),
           );
           if (safeRemoveEnd - start > 0.5) {
             try {
@@ -369,46 +432,63 @@ export function SmartHomeCameraCard({ onToast }: Props) {
           }
           recoverLiveStream("Đang làm mới bộ đệm video...");
         } else {
-          queue.length = 0;
+          recoverLiveStream("Lỗi ghi bộ đệm video, đang kết nối lại...");
         }
       }
     };
 
     const onUpdateEnd = () => {
-      if (disposed) return;
+      if (disposed || manualClose) return;
       if (video.buffered.length > 0) {
-        const start = video.buffered.start(0);
-        const end = video.buffered.end(video.buffered.length - 1);
-        if (video.currentTime < start || end - video.currentTime > 2.5) {
+        const lastIdx = video.buffered.length - 1;
+        const rangeStart = video.buffered.start(lastIdx);
+        const rangeEnd = video.buffered.end(lastIdx);
+        if (video.currentTime < rangeStart || rangeEnd - video.currentTime > 3.5) {
           try {
-            video.currentTime = Math.max(start, end - 0.35);
+            video.currentTime = Math.max(rangeStart, rangeEnd - 0.35);
           } catch {
             // ignore seek error before metadata ready
           }
         }
       }
       if (video.paused && !paused && video.readyState >= 2) {
-        void video.play().catch(() => {});
+        void video.play().catch((err: unknown) => {
+          if (disposed || manualClose) return;
+          if (err instanceof DOMException && err.name === "NotAllowedError" && wantAudio) {
+            setMuted(true);
+            onToastRef.current("Trình duyệt chặn tự phát có tiếng.", "info");
+          }
+        });
       }
       appendNext();
     };
 
     const syncDims = () => {
-      if (!disposed && video.videoWidth > 0 && video.videoHeight > 0) {
+      if (!disposed && !manualClose && video.videoWidth > 0 && video.videoHeight > 0) {
         setVideoDims({ w: video.videoWidth, h: video.videoHeight });
       }
     };
 
     const onVideoTryPlay = () => {
-      if (disposed) return;
+      if (disposed || manualClose) return;
       syncDims();
-      void video.play().catch(() => {});
+      void video.play().catch((err: unknown) => {
+        if (disposed || manualClose) return;
+        if (err instanceof DOMException && err.name === "NotAllowedError" && wantAudio) {
+          setMuted(true);
+          onToastRef.current("Trình duyệt chặn tự phát có tiếng.", "info");
+        }
+      });
     };
 
     const onVideoLive = () => {
-      if (disposed) return;
+      if (disposed || manualClose) return;
       syncDims();
       hasDecodedFrame = true;
+      if (connectWatchdog !== null) {
+        window.clearTimeout(connectWatchdog);
+        connectWatchdog = null;
+      }
       if (decodeWatchdog !== null) {
         window.clearTimeout(decodeWatchdog);
         decodeWatchdog = null;
@@ -416,11 +496,12 @@ export function SmartHomeCameraCard({ onToast }: Props) {
       if (stableTimer === null && retryCountRef.current > 0) {
         stableTimer = window.setTimeout(() => {
           stableTimer = null;
-          if (!disposed) {
+          if (!disposed && !manualClose) {
             retryCountRef.current = 0;
           }
         }, 8000);
       }
+      armStallWatchdog();
       setPhase("live");
       setErrorMessage(null);
     };
@@ -430,6 +511,23 @@ export function SmartHomeCameraCard({ onToast }: Props) {
       const code = video.error?.code ?? 0;
       const detail = video.error?.message?.trim();
       const reason = `Lỗi giải mã video (code=${code}${detail ? `: ${detail}` : ""}${negotiatedMime ? ` · ${negotiatedMime}` : ""}).`;
+      if (!hasDecodedFrame && wantAudio) {
+        clearWatchdog();
+        manualClose = true;
+        setAudioUnsupported(true);
+        setMuted(true);
+        onToastRef.current(
+          "Camera này không có luồng tiếng RTSP — tự chuyển sang chỉ hình ảnh.",
+          "warning",
+        );
+        try {
+          ws?.close();
+        } catch {
+          // ignore
+        }
+        ws = null;
+        return;
+      }
       if (hasDecodedFrame && retryCountRef.current < MAX_RETRIES) {
         recoverLiveStream(reason);
         return;
@@ -449,40 +547,51 @@ export function SmartHomeCameraCard({ onToast }: Props) {
     video.addEventListener("error", onVideoError);
 
     const onSourceOpen = () => {
-      if (disposed) return;
+      if (disposed || manualClose || ws) return;
       const wsUrl = buildWsUrl(`/ws/camera?src=${encodeURIComponent(activeSrc)}`);
       ws = new WebSocket(wsUrl);
       ws.binaryType = "arraybuffer";
 
+      connectWatchdog = window.setTimeout(() => {
+        connectWatchdog = null;
+        if (!disposed && !manualClose && !hasReceivedBinary) {
+          scheduleReconnect("Hết thời gian chờ kết nối camera");
+        }
+      }, 10_000);
+
       ws.onopen = () => {
-        if (disposed || !ws) return;
+        if (disposed || manualClose || !ws) return;
         ws.send(JSON.stringify({ type: "mse", value: supportedCodecs.join(",") }));
       };
 
       ws.onmessage = (ev) => {
-        if (disposed) return;
+        if (disposed || manualClose) return;
         if (typeof ev.data === "string") {
+          let msg: { type?: string; value?: string };
           try {
-            const msg = JSON.parse(ev.data) as { type?: string; value?: string };
-            if (msg.type === "error") {
-              scheduleReconnect(msg.value || "Camera gateway đang ngoại tuyến");
+            msg = JSON.parse(ev.data) as { type?: string; value?: string };
+          } catch {
+            return;
+          }
+          if (msg.type === "error") {
+            scheduleReconnect(msg.value || "Camera gateway đang ngoại tuyến");
+            return;
+          }
+          if (msg.type === "mse" && msg.value) {
+            negotiatedMime = msg.value;
+            if (!MediaSourceCtor.isTypeSupported(msg.value)) {
+              clearWatchdog();
               manualClose = true;
+              retryCountRef.current = MAX_RETRIES;
+              setPhase("error");
+              setErrorMessage(
+                `Trình duyệt không giải mã được ${msg.value} (camera đang phát H.265/HEVC). Hãy thử Chrome mới hoặc app K Studio.`,
+              );
               ws?.close();
               return;
             }
-            if (msg.type === "mse" && msg.value) {
-              negotiatedMime = msg.value;
-              if (!MediaSourceCtor.isTypeSupported(msg.value)) {
-                manualClose = true;
-                retryCountRef.current = MAX_RETRIES;
-                setPhase("error");
-                setErrorMessage(
-                  `Trình duyệt không giải mã được ${msg.value} (camera đang phát H.265/HEVC). Hãy thử Chrome mới hoặc app K Studio.`,
-                );
-                ws?.close();
-                return;
-              }
-              if (ms.readyState !== "open") return;
+            if (ms.readyState !== "open") return;
+            try {
               const sb = ms.addSourceBuffer(msg.value);
               if ("mode" in sb) {
                 try {
@@ -493,9 +602,9 @@ export function SmartHomeCameraCard({ onToast }: Props) {
               }
               sb.addEventListener("updateend", onUpdateEnd);
               sourceBuffer = sb;
+            } catch {
+              recoverLiveStream("Không khởi tạo được bộ đệm giải mã MSE.");
             }
-          } catch {
-            // ignore malformed control JSON
           }
           return;
         }
@@ -503,14 +612,19 @@ export function SmartHomeCameraCard({ onToast }: Props) {
         if (ev.data instanceof ArrayBuffer) {
           if (!hasReceivedBinary) {
             hasReceivedBinary = true;
+            if (connectWatchdog !== null) {
+              window.clearTimeout(connectWatchdog);
+              connectWatchdog = null;
+            }
             decodeWatchdog = window.setTimeout(() => {
-              if (disposed || hasDecodedFrame) return;
+              if (disposed || manualClose || hasDecodedFrame) return;
               if (video.readyState >= 2 || video.videoWidth > 0) {
                 onVideoLive();
                 return;
               }
-              manualClose = true;
               if (wantAudio) {
+                clearWatchdog();
+                manualClose = true;
                 setAudioUnsupported(true);
                 setMuted(true);
                 onToastRef.current(
@@ -520,6 +634,8 @@ export function SmartHomeCameraCard({ onToast }: Props) {
                 ws?.close();
                 return;
               }
+              clearWatchdog();
+              manualClose = true;
               retryCountRef.current = MAX_RETRIES;
               setPhase("error");
               setErrorMessage(
@@ -527,6 +643,8 @@ export function SmartHomeCameraCard({ onToast }: Props) {
               );
               ws?.close();
             }, wantAudio ? 4500 : 5000);
+          } else if (hasDecodedFrame) {
+            armStallWatchdog();
           }
           if (queue.length > 90) {
             recoverLiveStream("Đang đồng bộ lại luồng live...");
@@ -538,19 +656,19 @@ export function SmartHomeCameraCard({ onToast }: Props) {
       };
 
       ws.onerror = () => {
-        if (!disposed) {
+        if (!disposed && !manualClose) {
           scheduleReconnect("Mất kết nối luồng video");
         }
       };
 
       ws.onclose = () => {
-        if (!disposed) {
+        if (!disposed && !manualClose) {
           scheduleReconnect("Kết nối camera đã đóng");
         }
       };
     };
 
-    ms.addEventListener("sourceopen", onSourceOpen);
+    ms.addEventListener("sourceopen", onSourceOpen, { once: true });
 
     if (extWindow.ManagedMediaSource && MediaSourceCtor === extWindow.ManagedMediaSource) {
       video.disableRemotePlayback = true;
@@ -613,6 +731,10 @@ export function SmartHomeCameraCard({ onToast }: Props) {
       onToastRef.current("Camera này không gửi audio qua RTSP (chỉ xem hình).", "info");
       return;
     }
+    if (!muted && audioUnsupported) {
+      setMuted(true);
+      return;
+    }
     setMuted((v) => !v);
   };
 
@@ -629,6 +751,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
   const handleSelectQuality = (next: StreamQuality) => {
     if (next === quality) return;
     retryCountRef.current = 0;
+    setAudioUnsupported(false);
     setErrorMessage(null);
     setPaused(false);
     setQuality(next);
@@ -640,6 +763,11 @@ export function SmartHomeCameraCard({ onToast }: Props) {
   };
 
   const handleToggleExpanded = () => {
+    if (expanded && pushedHistoryRef.current) {
+      pushedHistoryRef.current = false;
+      window.history.back();
+      return;
+    }
     setExpanded((prev) => {
       const next = !prev;
       if (!next) {
@@ -656,6 +784,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
       return;
     }
     retryCountRef.current = 0;
+    setAudioUnsupported(false);
     setErrorMessage(null);
     setPaused(false);
     setConnectNonce((n) => n + 1);
@@ -676,6 +805,21 @@ export function SmartHomeCameraCard({ onToast }: Props) {
 
     const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     const filename = `${activeSrc || activeCamera?.id || "camera"}-${ts}.png`;
+    if (window.TokenStudioAndroid?.saveDataUrlImage) {
+      try {
+        const dataUrl = canvas.toDataURL("image/png");
+        const ok = window.TokenStudioAndroid.saveDataUrlImage(filename, dataUrl);
+        onToast(
+          ok
+            ? `Đã lưu ảnh ${filename} vào Pictures/KStudio`
+            : "Không lưu được ảnh vào thư viện máy.",
+          ok ? "success" : "error",
+        );
+      } catch {
+        onToast("Không lưu được ảnh trên ứng dụng Android.", "error");
+      }
+      return;
+    }
     const triggerDownload = (href: string, revoke: boolean) => {
       const a = document.createElement("a");
       a.href = href;
@@ -750,10 +894,10 @@ export function SmartHomeCameraCard({ onToast }: Props) {
     : effectiveQuality === "sd"
       ? "768×432"
       : "2560×1440";
+  const activeCodecs =
+    effectiveQuality === "sd" ? activeCamera?.sdCodecs : activeCamera?.codecs;
   const codecSummary =
-    activeCamera && activeCamera.codecs.length > 0
-      ? activeCamera.codecs.join(" · ")
-      : "H265";
+    activeCodecs && activeCodecs.length > 0 ? activeCodecs.join(" · ") : "H265";
 
   const qualitySwitch = activeCamera?.sdSrc ? (
     <div className="inline-flex rounded-lg bg-agy-code border border-white/[0.08] p-0.5 shrink-0">
@@ -888,7 +1032,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
     <section
       className={cn(
         expanded
-          ? "fixed inset-0 z-50 bg-black flex flex-col select-none safe-top safe-bottom"
+          ? "fixed inset-0 z-50 bg-black flex flex-col select-none"
           : "rounded-2xl border border-white/[0.08] bg-agy-surface p-3.5 md:p-4 space-y-3",
       )}
     >
@@ -958,7 +1102,7 @@ export function SmartHomeCameraCard({ onToast }: Props) {
         )}
       >
         {expanded && controlsVisibleInExpanded && (
-          <div className="absolute top-0 inset-x-0 z-20 p-3 flex items-start justify-between gap-2 flex-wrap bg-gradient-to-b from-black/85 via-black/50 to-transparent">
+          <div className="absolute top-0 inset-x-0 z-20 p-3 safe-top flex items-start justify-between gap-2 flex-wrap bg-gradient-to-b from-black/85 via-black/50 to-transparent">
             <div className="min-w-0 space-y-0.5">
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-zinc-100 truncate">

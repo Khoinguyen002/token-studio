@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipDescription
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -13,7 +14,9 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.TextUtils
@@ -59,6 +62,12 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile
     private var webBridgeReady = false
+
+    @Volatile
+    private var webPageReady = false
+
+    @Volatile
+    private var pendingOpenUrl: String? = null
 
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val pendingNativePayloads = ArrayDeque<String>()
@@ -215,6 +224,60 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun supportsOpenKStudio(): Boolean = isStudioOrigin(currentUrl)
+
+        @JavascriptInterface
+        fun saveDataUrlImage(filename: String, dataUrl: String): Boolean {
+            if (!isStudioOrigin(currentUrl)) return false
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+            val prefix = "data:image/png;base64,"
+            if (!dataUrl.startsWith(prefix)) return false
+            val b64 = dataUrl.substring(prefix.length)
+            if (b64.isEmpty() || b64.length > 14_000_000) return false
+            val bytes = try {
+                Base64.decode(b64, Base64.DEFAULT)
+            } catch (_: IllegalArgumentException) {
+                return false
+            }
+            if (bytes.isEmpty() || bytes.size > MAX_NATIVE_IMAGE_BYTES) return false
+
+            val sanitized = filename.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            val finalName = if (sanitized.isEmpty()) {
+                "camera-${System.currentTimeMillis()}.png"
+            } else if (sanitized.endsWith(".png", ignoreCase = true)) {
+                sanitized
+            } else {
+                "$sanitized.png"
+            }
+
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, finalName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/KStudio")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val resolver = applicationContext.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+            return try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    out.write(bytes)
+                } ?: throw IllegalStateException("Unable to open MediaStore stream")
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Images.Media.IS_PENDING, 0)
+                }
+                resolver.update(uri, doneValues, null, null)
+                true
+            } catch (_: Exception) {
+                try {
+                    resolver.delete(uri, null, null)
+                } catch (_: Exception) {
+                    // Ignore cleanup failure
+                }
+                false
+            }
+        }
+
+        @JavascriptInterface
         fun canDrawOverlays(): Boolean {
             if (!isStudioOrigin(currentUrl)) return false
             return Settings.canDrawOverlays(this@MainActivity)
@@ -323,6 +386,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 currentUrl = url
                 webBridgeReady = false
+                webPageReady = false
             }
 
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
@@ -333,7 +397,19 @@ class MainActivity : AppCompatActivity() {
                 currentUrl = url
                 CookieManager.getInstance().flush()
                 if (isStudioOrigin(url)) {
+                    webPageReady = true
                     pushCachedToken()
+                    val queued = pendingOpenUrl
+                    if (queued != null) {
+                        pendingOpenUrl = null
+                        webView.post {
+                            if (!isStudioOrigin(webView.url)) return@post
+                            webView.evaluateJavascript(
+                                "window.dispatchEvent(new CustomEvent('studio-open-url', { detail: ${JSONObject.quote(queued)} }))",
+                                null,
+                            )
+                        }
+                    }
                     if (DoorWidgetProvider.hasWidgets(applicationContext) &&
                         (DoorWidgetStore.load(applicationContext).authRequired ||
                             DoorWidgetStore.needsAutoRefresh(applicationContext))
@@ -351,6 +427,7 @@ class MainActivity : AppCompatActivity() {
                 if (!request.isForMainFrame) return
                 currentUrl = null
                 webBridgeReady = false
+                webPageReady = false
                 val retryUrl = JSONObject.quote(BuildConfig.STUDIO_URL)
                 val desc = TextUtils.htmlEncode(error.description?.toString().orEmpty())
                 val html = """
@@ -421,18 +498,19 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleShareIntent(intent)
-        val path = intent.getStringExtra(EXTRA_URL) ?: return
-        if (!isSafeRelativePath(path)) return
-        if (isStudioOrigin(currentUrl)) {
+        val safePath = DoorSceneJson.sanitizeKStudioPath(intent.getStringExtra(EXTRA_URL)) ?: return
+        if (webPageReady && isStudioOrigin(currentUrl)) {
             webView.post {
                 if (!isStudioOrigin(webView.url)) return@post
                 webView.evaluateJavascript(
-                    "window.dispatchEvent(new CustomEvent('studio-open-url', { detail: ${JSONObject.quote(path)} }))",
+                    "window.dispatchEvent(new CustomEvent('studio-open-url', { detail: ${JSONObject.quote(safePath)} }))",
                     null,
                 )
             }
+        } else if (isStudioOrigin(currentUrl)) {
+            pendingOpenUrl = safePath
         } else {
-            webView.loadUrl(resolveTarget(intent))
+            webView.loadUrl(BuildConfig.STUDIO_URL.trimEnd('/') + safePath)
         }
     }
 
@@ -632,12 +710,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isSafeRelativePath(path: String?): Boolean =
-        !path.isNullOrBlank() && path.startsWith("/") && !path.startsWith("//")
+        DoorSceneJson.sanitizeKStudioPath(path) != null
 
     private fun resolveTarget(intent: Intent?): String {
-        val path = intent?.getStringExtra(EXTRA_URL)
-        if (!isSafeRelativePath(path)) return BuildConfig.STUDIO_URL
-        return BuildConfig.STUDIO_URL.trimEnd('/') + path
+        val safePath = DoorSceneJson.sanitizeKStudioPath(intent?.getStringExtra(EXTRA_URL)) ?: return BuildConfig.STUDIO_URL
+        return BuildConfig.STUDIO_URL.trimEnd('/') + safePath
     }
 
     private fun requestNotificationPermission() {

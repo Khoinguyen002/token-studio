@@ -15,6 +15,8 @@ declare global {
       listInstalledApps?: () => string;
       canDrawOverlays?: () => boolean;
       requestOverlayPermission?: () => void;
+      supportsOpenKStudio?: () => boolean;
+      saveDataUrlImage?: (filename: string, dataUrl: string) => boolean;
     };
     __onFcmToken?: (token: string) => void;
   }

@@ -480,7 +480,7 @@ class DoorWidgetProvider : AppWidgetProvider() {
             renderAll(context)
         }
 
-        private fun scheduleConfirmTimeout(context: Context) {
+        fun scheduleConfirmTimeout(context: Context) {
             val appCtx = context.applicationContext
             mainHandler.post {
                 confirmTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -681,6 +681,7 @@ class DoorWidgetProvider : AppWidgetProvider() {
             if (shouldLaunchViaActivity) {
                 val intent = Intent(context, SceneActionActivity::class.java).apply {
                     putExtra(SceneActionActivity.EXTRA_SCENE_ID, scene.id)
+                    putExtra(SceneActionActivity.EXTRA_FROM_WIDGET, true)
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK
                 }
                 return PendingIntent.getActivity(

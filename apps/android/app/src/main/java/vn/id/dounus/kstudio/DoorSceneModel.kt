@@ -177,7 +177,8 @@ object DoorSceneJson {
     fun sanitizeKStudioPath(raw: String?): String? {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty() || !trimmed.startsWith("/") || trimmed.startsWith("//")) return null
-        if (trimmed.length > 200 || trimmed.contains('\n') || trimmed.contains('\r')) return null
+        if (trimmed.contains('\\') || trimmed.any { it.code < 0x20 || it.code == 0x7F }) return null
+        if (trimmed.length > 200) return null
         return trimmed
     }
 
