@@ -663,3 +663,130 @@ test("AGY Hub orchestrator config writes settings.json and syncs across all prof
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("agy/runtime-manager: tool_call_update with late rawInput emits updated tool_call before tool_result", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-late-input-"));
+  const agyHome = path.join(tmpRoot, "agy-home");
+  const scratchDir = path.join(tmpRoot, "scratch");
+  fs.mkdirSync(scratchDir, { recursive: true });
+
+  const srv = net.createServer((s) => s.destroy());
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const { port: proxyPort } = srv.address();
+
+  try {
+    ensureAgyHubHome(agyHome);
+    const { spawner } = createMockHubAcpSpawner((msg, handle) => {
+      if (msg.method === "initialize") {
+        handle.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentCapabilities: { sessionCapabilities: { close: {} }, mcpCapabilities: { http: true } },
+          },
+        });
+      } else if (msg.method === "session/new") {
+        handle.send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "agy-late-1", configOptions: [] } });
+      } else if (msg.method === "session/prompt") {
+        handle.send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "agy-late-1",
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-late-edit-1",
+              kind: "execute",
+              title: "call_mcp_tool",
+              rawInput: {},
+            },
+          },
+        });
+        setTimeout(() => {
+          handle.send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "agy-late-1",
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "tc-late-edit-1",
+                status: "in_progress",
+                rawInput: {
+                  ServerName: "studio_node",
+                  ToolName: "node_edit_batch",
+                  Arguments: { path: "a.ts", edits: [{ oldString: "a", newString: "b" }] },
+                },
+              },
+            },
+          });
+          handle.send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: "agy-late-1",
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "tc-late-edit-1",
+                status: "completed",
+                rawOutput: "{\"ok\":true}",
+              },
+            },
+          });
+          handle.send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        }, 15);
+      } else if (msg.method === "session/close") {
+        handle.send({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const mgr = new AgyAcpRuntimeManager({
+      hubMode: true,
+      agyHome,
+      hubBinaryPathOverride: "/usr/local/bin/agy",
+      getEgressProxy: () => ({ url: `socks5://127.0.0.1:${proxyPort}`, required: true }),
+      spawner,
+    });
+
+    try {
+      const events = [];
+      await mgr.runTurn({
+        sessionId: "sess-late-1",
+        turnId: "turn-late-1",
+        nodeId: "node-win",
+        projectPath: "repo",
+        workDir: scratchDir,
+        nodeMcp: {
+          url: "http://127.0.0.1:4310/internal/node-mcp",
+          bearerToken: "tok",
+          envVarName: "STUDIO_NODE_MCP_TOKEN",
+          nodeName: "Win",
+        },
+        prompt: "edit a.ts",
+        model: "gemini-3.1-pro",
+        permissionMode: "bypassPermissions",
+        emit: (ev) => events.push(ev),
+        signal: new AbortController().signal,
+      });
+
+      const callEvents = events.filter((e) => e.type === "tool_call" && e.toolCallId === "tc-late-edit-1");
+      assert.equal(callEvents.length, 2);
+      assert.deepEqual(callEvents[0].input, {});
+      assert.equal(callEvents[1].toolName, "studio_node:node_edit_batch");
+      assert.deepEqual(callEvents[1].input, {
+        path: "a.ts",
+        edits: [{ oldString: "a", newString: "b" }],
+      });
+      const resIdx = events.findIndex((e) => e.type === "tool_result" && e.toolCallId === "tc-late-edit-1");
+      const secondCallIdx = events.lastIndexOf(callEvents[1]);
+      assert.ok(secondCallIdx >= 0 && resIdx > secondCallIdx);
+      assert.equal(events[resIdx].toolName, "studio_node:node_edit_batch");
+    } finally {
+      await mgr.shutdownAll();
+    }
+  } finally {
+    await new Promise((resolve) => srv.close(() => resolve()));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

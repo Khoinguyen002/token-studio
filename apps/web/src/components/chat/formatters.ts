@@ -249,6 +249,10 @@ export function getToolCategory(
         typeof rec.new_string === "string" ||
         typeof rec.oldString === "string" ||
         typeof rec.newString === "string" ||
+        typeof rec.oldText === "string" ||
+        typeof rec.newText === "string" ||
+        typeof rec.target === "string" ||
+        typeof rec.replacement === "string" ||
         typeof rec.Content === "string" ||
         typeof rec.content === "string" ||
         typeof rec.CodeContent === "string" ||
@@ -518,6 +522,38 @@ export function parseJsonObjectLoose(raw: unknown): Record<string, unknown> | nu
   return null;
 }
 
+function extractEditStrings(rec: Record<string, unknown>): { oldText: string; newText: string } | null {
+  const oldText =
+    typeof rec.oldString === "string"
+      ? rec.oldString
+      : typeof rec.old_string === "string"
+        ? rec.old_string
+        : typeof rec.oldText === "string"
+          ? rec.oldText
+          : typeof rec.target === "string"
+            ? rec.target
+            : typeof rec.TargetContent === "string"
+              ? rec.TargetContent
+              : typeof rec.Target === "string"
+                ? rec.Target
+                : null;
+  const newText =
+    typeof rec.newString === "string"
+      ? rec.newString
+      : typeof rec.new_string === "string"
+        ? rec.new_string
+        : typeof rec.newText === "string"
+          ? rec.newText
+          : typeof rec.replacement === "string"
+            ? rec.replacement
+            : typeof rec.ReplacementContent === "string"
+              ? rec.ReplacementContent
+              : typeof rec.Replacement === "string"
+                ? rec.Replacement
+                : null;
+  return oldText !== null && newText !== null ? { oldText, newText } : null;
+}
+
 export function parseToolEditInfo(tool: StoredToolTrace, workDir: string): ToolEditDiffInfo | null {
   if (getToolCategory(tool.name, tool.input) !== "edit") return null;
 
@@ -543,58 +579,19 @@ export function parseToolEditInfo(tool: StoredToolTrace, workDir: string): ToolE
     if (Array.isArray(inputObj.edits)) {
       for (const item of inputObj.edits) {
         if (!item || typeof item !== "object") continue;
-        const e = item as Record<string, unknown>;
-        const oldText =
-          typeof e.oldString === "string"
-            ? e.oldString
-            : typeof e.old_string === "string"
-              ? e.old_string
-              : typeof e.TargetContent === "string"
-                ? e.TargetContent
-                : typeof e.Target === "string"
-                  ? e.Target
-                  : null;
-        const newText =
-          typeof e.newString === "string"
-            ? e.newString
-            : typeof e.new_string === "string"
-              ? e.new_string
-              : typeof e.ReplacementContent === "string"
-                ? e.ReplacementContent
-                : typeof e.Replacement === "string"
-                  ? e.Replacement
-                  : null;
-        if (oldText !== null && newText !== null) {
-          hunksPreview.push({ oldText, newText });
-          const c = computeTextLineCounts(oldText, newText);
+        const pair = extractEditStrings(item as Record<string, unknown>);
+        if (pair) {
+          hunksPreview.push(pair);
+          const c = computeTextLineCounts(pair.oldText, pair.newText);
           fallbackAdded += c.added;
           fallbackRemoved += c.removed;
         }
       }
     } else {
-      const oldText =
-        typeof inputObj.oldString === "string"
-          ? inputObj.oldString
-          : typeof inputObj.old_string === "string"
-            ? inputObj.old_string
-            : typeof inputObj.TargetContent === "string"
-              ? inputObj.TargetContent
-              : typeof inputObj.Target === "string"
-                ? inputObj.Target
-                : null;
-      const newText =
-        typeof inputObj.newString === "string"
-          ? inputObj.newString
-          : typeof inputObj.new_string === "string"
-            ? inputObj.new_string
-            : typeof inputObj.ReplacementContent === "string"
-              ? inputObj.ReplacementContent
-              : typeof inputObj.Replacement === "string"
-                ? inputObj.Replacement
-                : null;
-      if (oldText !== null && newText !== null) {
-        hunksPreview.push({ oldText, newText });
-        const c = computeTextLineCounts(oldText, newText);
+      const pair = extractEditStrings(inputObj);
+      if (pair) {
+        hunksPreview.push(pair);
+        const c = computeTextLineCounts(pair.oldText, pair.newText);
         fallbackAdded += c.added;
         fallbackRemoved += c.removed;
       } else {

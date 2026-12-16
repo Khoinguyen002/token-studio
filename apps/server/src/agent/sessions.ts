@@ -1703,10 +1703,17 @@ export class AgentSessionManager {
     const traceId = `trace-${turnId}`;
     const editTrace: EditTrace | undefined = this.obs ? (stage, data) => {
       const { toolCallId, ...details } = data;
-      this.obs?.store.insertSystemLog({
+      this.obs?.bus.log({
         level: data.valid === false || (stage === "result" && data.outcome !== "success") ? "warn" : "info",
-        subsystem: "tool", event: "node_edit." + stage, traceId, sessionId: session.id, turnId,
-        adapterId: params.adapterId, toolCallId: typeof toolCallId === "string" ? toolCallId : undefined,
+        subsystem: "tool",
+        event: "node_edit." + stage,
+        traceId,
+        sessionId: session.id,
+        turnId,
+        llmRequestId: this.obs?.store.getLatestLlmRequestId(turnId),
+        toolCallId: typeof toolCallId === "string" ? toolCallId : undefined,
+        adapterId: params.adapterId,
+        durationMs: typeof data.elapsedMs === "number" ? data.elapsedMs : undefined,
         summary: "Node edit " + stage + (data.outcome ? " " + data.outcome : ""),
         data: { version: 1, model: params.model, ...details },
       });
@@ -1772,9 +1779,10 @@ export class AgentSessionManager {
           if (/(?:^|:|__|\.)node_edit(?:_batch)?$/.test(stamped.toolName)) {
             traceEdit(editTrace, params.adapterId === "agy-acp" ? "acp" : "adapter", {
               toolCallId: stamped.toolCallId, toolName: stamped.toolName, update: !!existingTool,
-            }, stamped.input ?? null);
+            }, stamped.input ?? {});
           }
           if (existingTool) {
+            existingTool.name = stamped.toolName;
             existingTool.input = stamped.input;
             this.obs?.store.recordToolCall({
               sessionId: session.id,

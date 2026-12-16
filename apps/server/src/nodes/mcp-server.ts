@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { editOutcome, normalizeEdit, traceEdit, type EditTrace } from "./edit-diagnostics.js";
+import { editOutcome, normalizeEdit, traceEdit, unknownEditKeys, type EditTrace } from "./edit-diagnostics.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { NodeMcpConfig, PermissionMode, RemoteDirEntry } from "@studio/protocol";
@@ -108,7 +108,7 @@ function sameImageExt(curExt: string, canonicalExt: string): boolean {
   if (curExt === canonicalExt) return true;
   return canonicalExt === ".jpg" && curExt === ".jpeg";
 }
-const EditOpSchema = z.strictObject({
+const EditOpSchema = z.object({
   oldString: z.string().min(1).max(1024 * 1024),
   newString: z.string().max(1024 * 1024),
   replaceAll: z.boolean().optional(),
@@ -120,7 +120,7 @@ const editFile = {
   expectedHash: z.string().max(128).optional(),
 };
 const SingleEdit = EditOpSchema.extend(editFile);
-const BatchEdit = z.strictObject({
+const BatchEdit = z.object({
   ...editFile,
   edits: z.array(EditOpSchema).min(1).max(50),
 });
@@ -686,7 +686,6 @@ export class NodeMcpServer {
             },
           },
           required: ["path", "oldString", "newString"],
-          additionalProperties: false,
         },
       },
       {
@@ -704,7 +703,6 @@ export class NodeMcpServer {
               maxItems: 50,
               items: {
                 type: "object",
-                additionalProperties: false,
                 properties: {
                   oldString: { type: "string" },
                   newString: { type: "string" },
@@ -721,7 +719,6 @@ export class NodeMcpServer {
             },
           },
           required: ["path", "edits"],
-          additionalProperties: false,
         },
       },
       {
@@ -1214,25 +1211,42 @@ export class NodeMcpServer {
       case "node_edit_batch": {
         if (ctx.permissionMode === "plan") return mcpToolErr("plan mode: edits are disabled");
         // Older clients may still submit edits[] through node_edit.
-        const batch = name === "node_edit_batch" || Object.hasOwn(a, "edits");
-        const { value, normalized, issues } = normalizeEdit(args);
+        const batch =
+          name === "node_edit_batch" ||
+          (Object.hasOwn(a, "edits") &&
+            ((a.edits !== undefined && a.edits !== null) ||
+              (!Object.hasOwn(a, "oldString") && !Object.hasOwn(a, "newString"))));
+        const { value, normalized, issues, aliasErrorPrefixes } = normalizeEdit(args, batch);
         const parsed = batch ? BatchEdit.safeParse(value) : SingleEdit.safeParse(value);
         if (!parsed.success) {
           for (const issue of parsed.error.issues.slice(0, 12)) {
             const field = issue.path.map(k => typeof k === "number" ? "[" + k + "]" : "." + String(k)).join("").replace(/^\./, "");
+            if (
+              aliasErrorPrefixes.some((p) =>
+                p === "root"
+                  ? field === "oldString" || field === "newString"
+                  : field === `${p}.oldString` || field === `${p}.newString`,
+              )
+            ) {
+              continue;
+            }
             const reason = issue.code === "unrecognized_keys" ? "unexpected fields" : issue.message;
             issues.push((field || "root") + ": " + reason);
           }
         }
+        const invalid = !parsed.success || issues.length > 0;
+        const extraKeys = invalid ? unknownEditKeys(args) : [];
         traceEdit(ctx.editTrace, "validation", {
           editId, batch, legacyBatch: batch && name === "node_edit", normalized,
-          valid: parsed.success && !issues.length, issues: issues.slice(0, 12),
+          valid: !invalid, issues: issues.slice(0, 12),
+          ...(extraKeys.length > 0 ? { unknownKeys: extraKeys } : {}),
         });
-        if (!parsed.success || issues.length) {
+        if (invalid) {
           const example = batch
             ? 'node_edit_batch {"path":"app.ts","edits":[{"oldString":"x","newString":"y"}]}'
             : 'node_edit {"path":"app.ts","oldString":"x","newString":"y"}';
-          return mcpToolErr("Invalid args: " + issues.slice(0, 12).join("; ") + ". Example: " + example);
+          const unknownHint = extraKeys.length > 0 ? ` (unrecognized keys: ${extraKeys.join(", ")})` : "";
+          return mcpToolErr("Invalid args: " + issues.slice(0, 12).join("; ") + unknownHint + ". Example: " + example);
         }
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, false, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
@@ -1523,7 +1537,16 @@ export class NodeMcpServer {
       case "node_exec": {
         if (ctx.permissionMode === "plan") return mcpToolErr("plan mode: exec is disabled");
         const parsed = ExecArgs.safeParse(a);
-        if (!parsed.success) return mcpToolErr("Invalid args: command required");
+        if (!parsed.success) {
+          const details = parsed.error.issues
+            .slice(0, 6)
+            .map((i) => `${i.path.join(".") || "root"}: ${i.message}`)
+            .join("; ");
+          const tooLong = parsed.error.issues.some((i) => i.path[0] === "command" && i.code === "too_big");
+          return mcpToolErr(
+            `Invalid args: ${details || "command required"}${tooLong ? " (max 20000 chars; write a script with node_write or split the command)" : ""}`,
+          );
+        }
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.cwd ?? "", true, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
         try {
@@ -1601,7 +1624,8 @@ export class NodeMcpServer {
       }
       const editId = crypto.randomUUID();
       const start = Date.now();
-      traceEdit(ctx.editTrace, "ingress", { editId, toolName }, args ?? null);
+      const traceArgs = args === undefined ? {} : args;
+      traceEdit(ctx.editTrace, "ingress", { editId, toolName }, traceArgs);
       let outcome = "exception";
       try {
         const result = await this.handleToolCall(ctx, toolName, args, c.req.raw?.signal, editId);

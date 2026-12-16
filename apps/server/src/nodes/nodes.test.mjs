@@ -719,12 +719,17 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     for (const bad of [
       { edits: [] }, { edits: Array(51).fill(true) }, { oldString: "a", newString: "b" },
       { edits: [{ target: "a", replacement: "b", oldString: "a" }] },
-      { edits: [{ oldText: "a" }] }, { edits: [{ oldString: "a", newString: "b", sensitiveKey: "private" }] },
+      { edits: [{ oldText: "a" }] },
     ]) {
       const res = await callTool(editToken.bearerToken, "node_edit_batch", { path: "secret-path", ...bad });
       assert.match(res.text, /Invalid args/);
     }
-    assert.doesNotMatch(JSON.stringify(editEvents), /secret-path|private|sensitiveKey/);
+    const snakeBad = await callTool(editToken.bearerToken, "node_edit_batch", {
+      path: "secret-path",
+      edits: [{ old_string: "private", "/secret/key": "private" }],
+    });
+    assert.match(snakeBad.text, /Invalid args.*old_string/);
+    assert.doesNotMatch(JSON.stringify(editEvents), /secret-path|private|\/secret\/key/);
 
     // node_list & node_tree
     const listRes = await callTool(editToken.bearerToken, "node_list", { path: "apps" });
@@ -2085,6 +2090,169 @@ test("NodeMcpServer single-RPC write/edit and fallback on legacy agent", async (
     assert.equal(wLegacy.isError, false);
     assert.deepEqual(opsCalled, ["write"]);
     assert.equal(wLegacy.data.diff.added, 2);
+  } finally {
+    nodeMcp.disposeAll();
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test("NodeMcpServer edit diagnostics, relaxed schema, alias validation, and node_exec sizing", async () => {
+  const { editShape } = await import("../../dist/nodes/edit-diagnostics.js");
+  const shaped = editShape({
+    path: "secret-path",
+    edits: [{ old_string: "secret-val", "/secret/path": "secret-val" }],
+  });
+  assert.deepEqual(shaped.operations[0]?.unknownFields, { old_string: "string" });
+  assert.equal(shaped.operations[0]?.unknownCount, 2);
+  assert.doesNotMatch(JSON.stringify(shaped), /secret-path|secret-val|\/secret\/path/);
+
+  const fakeSf = {
+    async fsRequest(_nodeId, req) {
+      if (req.op === "edit") {
+        return {
+          id: req.id,
+          ok: true,
+          sha256: crypto.createHash("sha256").update("ok").digest("hex"),
+          size: 2,
+          replacements: req.edits?.length ?? 1,
+          diff: { added: 1, removed: 1, start_line: 1, end_line: 1, hunks: [] },
+        };
+      }
+      return { id: req.id, ok: false, error: "unexpected" };
+    },
+  };
+
+  let mcpPort = 0;
+  const nodeMcp = new NodeMcpServer({ portProvider: () => mcpPort, sf: fakeSf });
+  const app = new Hono();
+  app.all("/internal/node-mcp", (c) => nodeMcp.handleRequest(c));
+  const srv = http.createServer(getRequestListener(app.fetch));
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  mcpPort = srv.address().port;
+
+  try {
+    const callMcp = async (bearer, method, params = {}) => {
+      const res = await fetch(`http://127.0.0.1:${mcpPort}/internal/node-mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      assert.equal(res.status, 200);
+      return await res.json();
+    };
+    const callTool = async (bearer, name, args) => {
+      const params = args === undefined ? { name } : { name, arguments: args };
+      const r = (await callMcp(bearer, "tools/call", params)).result;
+      return { isError: Boolean(r.isError), text: r.content[0].text };
+    };
+
+    const traceEvents = [];
+    const tok = nodeMcp.registerTurnToken({
+      editTrace: (stage, data) => traceEvents.push({ stage, ...data }),
+      sessionId: "s-diag",
+      turnId: "t-diag",
+      nodeId: "node-diag",
+      nodeName: "Diag",
+      permissionMode: "acceptEdits",
+    });
+
+    // 1. tools/list schemas omit additionalProperties on node_edit & node_edit_batch
+    const listed = await callMcp(tok.bearerToken, "tools/list");
+    const editSchema = listed.result.tools.find((t) => t.name === "node_edit").inputSchema;
+    const batchSchema = listed.result.tools.find((t) => t.name === "node_edit_batch").inputSchema;
+    assert.equal(editSchema.additionalProperties, undefined);
+    assert.equal(batchSchema.additionalProperties, undefined);
+    assert.equal(batchSchema.properties.edits.items.additionalProperties, undefined);
+
+    // 2. Omitted arguments vs {} produce matching fingerprints
+    await callTool(tok.bearerToken, "node_edit", undefined);
+    await callTool(tok.bearerToken, "node_edit", {});
+    const ingressEmpty = traceEvents.filter((e) => e.stage === "ingress");
+    assert.equal(ingressEmpty.length, 2);
+    assert.equal(ingressEmpty[0].fingerprint, ingressEmpty[1].fingerprint);
+
+    // 3. Benign extra field passes on node_edit & node_edit_batch and logs unknownFields on ingress
+    traceEvents.length = 0;
+    const extraSingle = await callTool(tok.bearerToken, "node_edit", {
+      path: "a.ts",
+      oldString: "a",
+      newString: "b",
+      explanation: "fix typo",
+    });
+    assert.equal(extraSingle.isError, false);
+    assert.deepEqual(traceEvents.find((e) => e.stage === "ingress").root.unknownFields, {
+      explanation: "string",
+    });
+    assert.equal(typeof traceEvents.find((e) => e.stage === "result").elapsedMs, "number");
+    assert.equal(traceEvents.find((e) => e.stage === "result").outcome, "success");
+
+    const extraBatch = await callTool(tok.bearerToken, "node_edit_batch", {
+      path: "a.ts",
+      edits: [{ oldString: "a", newString: "b", explanation: "fix typo" }],
+    });
+    assert.equal(extraBatch.isError, false);
+    assert.deepEqual(traceEvents.filter((e) => e.stage === "ingress").at(-1).operations[0].unknownFields, {
+      explanation: "string",
+    });
+
+    // 4. edits: null routing on node_edit
+    const singleWithNullEdits = await callTool(tok.bearerToken, "node_edit", {
+      path: "a.ts",
+      oldString: "a",
+      newString: "b",
+      edits: null,
+    });
+    assert.equal(singleWithNullEdits.isError, false);
+    const onlyNullEdits = await callTool(tok.bearerToken, "node_edit", {
+      path: "a.ts",
+      edits: null,
+    });
+    assert.equal(onlyNullEdits.isError, true);
+    assert.match(onlyNullEdits.text, /edits:/);
+
+    // 5. Snake_case wrong key names fail with unrecognized keys hint and validation unknownKeys
+    traceEvents.length = 0;
+    const wrongKeys = await callTool(tok.bearerToken, "node_edit_batch", {
+      path: "a.ts",
+      edits: [{ old_string: "a", new_string: "b" }],
+    });
+    assert.equal(wrongKeys.isError, true);
+    assert.match(wrongKeys.text, /\(unrecognized keys: .*old_string.*\).*Example:/);
+    assert.match(wrongKeys.text, /new_string/);
+    assert.deepEqual(traceEvents.find((e) => e.stage === "validation").unknownKeys, [
+      "new_string",
+      "old_string",
+    ]);
+    assert.equal(traceEvents.find((e) => e.stage === "result").outcome, "invalid_args");
+
+    // 6. Batch tool with top-level oldString/newString gives clear move hint
+    const topLevelBatch = await callTool(tok.bearerToken, "node_edit_batch", {
+      path: "a.ts",
+      oldString: "a",
+      newString: "b",
+    });
+    assert.equal(topLevelBatch.isError, true);
+    assert.match(topLevelBatch.text, /edits: move all operation fields inside edits\[\]/);
+
+    // 7. Incomplete alias yields one alias error without duplicate missing oldString/newString errors
+    traceEvents.length = 0;
+    const incompleteAlias = await callTool(tok.bearerToken, "node_edit_batch", {
+      path: "a.ts",
+      edits: [{ target: "a" }],
+    });
+    assert.equal(incompleteAlias.isError, true);
+    assert.match(incompleteAlias.text, /edits\[0\]: use one complete oldString\/newString pair/);
+    assert.doesNotMatch(incompleteAlias.text, /edits\[0\]\.(oldString|newString):/);
+    assert.equal(traceEvents.find((e) => e.stage === "validation").issues.length, 1);
+
+    // 8. Oversized node_exec command surfaces 20000 char limit instead of "command required"
+    const oversizedExec = await callTool(tok.bearerToken, "node_exec", {
+      command: "x".repeat(20_001),
+    });
+    assert.equal(oversizedExec.isError, true);
+    assert.match(oversizedExec.text, /20000/);
+    assert.doesNotMatch(oversizedExec.text, /command required/);
   } finally {
     nodeMcp.disposeAll();
     srv.closeAllConnections?.();

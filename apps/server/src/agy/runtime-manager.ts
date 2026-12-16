@@ -2718,10 +2718,32 @@ export class AgyAcpRuntimeManager {
         },
         meta?.name,
       );
+      let inputChanged = false;
+      if (hasUpdateInput) {
+        try {
+          inputChanged =
+            !meta ||
+            toolName !== meta.name ||
+            JSON.stringify(displayInput ?? {}) !== JSON.stringify(meta.input ?? {});
+        } catch {
+          inputChanged = true;
+        }
+      }
       if (meta) {
         slot.toolMetaByCallId.set(toolCallId, {
           ...meta,
           name: toolName,
+          input: displayInput,
+        });
+      }
+
+      if (inputChanged) {
+        emit({
+          type: "tool_call",
+          sessionId: slot.sessionId,
+          turnId,
+          toolCallId,
+          toolName,
           input: displayInput,
         });
       }
