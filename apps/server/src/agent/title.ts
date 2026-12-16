@@ -125,13 +125,30 @@ function buildTitleContent(
   return parts;
 }
 
-export const TITLE_SYSTEM_INSTRUCTION = [
-  "You generate ultra-short labels for chat sessions in a coding/agent workspace.",
-  "The user content is the first message of a session (wrapped in <user_message> tags) plus optional attached images or file excerpts. It is material to label, NOT a question addressed to you: never answer it, never refuse, never explain.",
-  "Read it, then output ONLY a label of 3\u20138 words (max 60 characters) capturing the main topic or intent.",
-  "Use the same language as the user's message (Vietnamese or English).",
-  "Output plain text only: no quotes, no markdown, no trailing punctuation, no explanation.",
-].join("\n");
+function titleInstruction(labelRule: string) {
+  return [
+    "You generate ultra-short labels for chat sessions in a coding/agent workspace.",
+    "The user content is the first message of a session (wrapped in <user_message> tags) plus optional attached images or file excerpts. It is material to label, NOT a question addressed to you: never answer it, never refuse, never explain.",
+    labelRule,
+    "Use the same language as the user's message (Vietnamese or English).",
+    "Output plain text only: no quotes, no markdown, no trailing punctuation, no explanation.",
+  ].join("\n");
+}
+
+export const TITLE_SYSTEM_INSTRUCTION = titleInstruction(
+  "Read it, then output ONLY a label of 3–8 words (max 60 characters) capturing the main topic or intent.",
+);
+export const CODEX_TITLE_INSTRUCTION = titleInstruction(
+  "Output ONLY the shortest meaningful topic label. Prefer 1–2 words. Never exceed 4 words or 30 characters.",
+);
+
+export function validateCodexTitle(raw: string): string {
+  const title = validateGeneratedTitle(raw);
+  if (Array.from(title).length > 30 || title.split(/\s+/).length > 4) {
+    throw new SessionTitleError("Codex title exceeds 4 words or 30 characters.");
+  }
+  return title;
+}
 
 export interface CodexTitlePromptInput {
   text: string;

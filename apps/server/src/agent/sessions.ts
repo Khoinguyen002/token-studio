@@ -414,6 +414,7 @@ export class AgentSessionManager {
   private readonly autonomousTurns = new Map<string, ActiveTurnRuntime>();
   private readonly compactingSessions = new Set<string>();
   private readonly titlingSessions = new Set<string>();
+  private readonly codexTitleQueues = new Map<string, Promise<void>>();
   private readonly deletingSessions = new Set<string>();
   private readonly subscribers = new Set<(event: StudioEvent) => void>();
   private readonly registry: AdapterRegistry;
@@ -1645,8 +1646,7 @@ export class AgentSessionManager {
         lastMessageAt: startedAt,
       });
       // For agy-acp, rely on native provider titles. For codex-openai, generate a
-      // lightweight ephemeral title via Codex itself after Turn #1 completes so we
-      // never leak prompts to Alibaba or contend with Turn #1 on CODEX_HOME.
+      // title in parallel once the first turn attachments are ready.
       if (requiresTokenPlanKey(params.adapterId) && Boolean(params.apiKey?.trim())) {
         this.maybeGenerateTitle({
           sessionId: session.id,
@@ -1668,7 +1668,6 @@ export class AgentSessionManager {
       });
     }
 
-    let resolvedAttachedContext = params.attachedContext;
     let resolveDone!: () => void;
     const donePromise = new Promise<void>((resolve) => {
       resolveDone = resolve;
@@ -2436,7 +2435,22 @@ export class AgentSessionManager {
           }),
         );
       }
-      resolvedAttachedContext = turnAttachedContext;
+      if (
+        codexTitlePlaceholder &&
+        !abortController.signal.aborted &&
+        !this.shuttingDown &&
+        !this.deletingSessions.has(session.id)
+      ) {
+        this.maybeGenerateCodexTitle({
+          sessionId: session.id,
+          placeholderTitle: codexTitlePlaceholder,
+          prompt: params.prompt,
+          attachedContext: turnAttachedContext,
+          accountId: resolvedAccountId,
+          sessionModel: params.model,
+          workDir: session.workDir,
+        });
+      }
 
       if (isHubAgyAcp) {
         const agyManager = this.taskServices?.agyManager;
@@ -2875,23 +2889,6 @@ export class AgentSessionManager {
         lastMessageAt: finishedAt,
       });
 
-      if (
-        codexTitlePlaceholder &&
-        finalStatus === "completed" &&
-        !this.shuttingDown &&
-        !this.deletingSessions.has(session.id)
-      ) {
-        this.maybeGenerateCodexTitle({
-          sessionId: session.id,
-          placeholderTitle: codexTitlePlaceholder,
-          prompt: params.prompt,
-          attachedContext: resolvedAttachedContext,
-          accountId: resolvedAccountId,
-          sessionModel: params.model,
-          workDir: session.workDir,
-        });
-      }
-
       this.scheduleQueueDrain(session.id);
       this.taskServices?.wakeupDispatcher?.onTurnFinished(session.id);
       resolveDone();
@@ -2956,7 +2953,7 @@ export class AgentSessionManager {
     })();
   }
 
-  // Fire-and-forget Codex-native ephemeral title generation after Turn #1 finishes.
+  // Fire-and-forget Codex-native ephemeral title generation at the start of Turn #1.
   // Independent from Alibaba Token Plan; skips if user renamed or provider already set a title.
   private maybeGenerateCodexTitle(params: {
     sessionId: string;
@@ -2972,13 +2969,15 @@ export class AgentSessionManager {
     if (!service || this.titlingSessions.has(sessionId)) return;
     if (!prompt.trim() && !(attachedContext && attachedContext.length > 0)) return;
 
-    const pre = this.repo.getSession(sessionId);
-    if (!pre || pre.archived || pre.titleLocked || pre.title !== placeholderTitle) return;
-
     this.titlingSessions.add(sessionId);
     const startedAt = Date.now();
-    void (async () => {
+    const key = accountId ?? "default";
+    const previous = this.codexTitleQueues.get(key) ?? Promise.resolve();
+    const job = previous.then(async () => {
       try {
+        if (this.shuttingDown || this.deletingSessions.has(sessionId)) return;
+        const pending = this.repo.getSession(sessionId);
+        if (!pending || pending.archived || pending.titleLocked || pending.title !== placeholderTitle) return;
         const { title, model } = await service.generateSessionTitle({
           prompt,
           attachedContext,
@@ -3014,8 +3013,10 @@ export class AgentSessionManager {
         );
       } finally {
         this.titlingSessions.delete(sessionId);
+        if (this.codexTitleQueues.get(key) === job) this.codexTitleQueues.delete(key);
       }
-    })();
+    });
+    this.codexTitleQueues.set(key, job);
   }
 
   async compactSession(params: {

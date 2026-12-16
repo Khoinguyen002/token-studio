@@ -36,15 +36,15 @@ import {
 import {
   buildCodexTitlePrompt,
   SessionTitleError,
-  TITLE_SYSTEM_INSTRUCTION,
-  validateGeneratedTitle,
+  CODEX_TITLE_INSTRUCTION,
+  validateCodexTitle,
 } from "../agent/title.js";
 import type { LoggerBus } from "../logging/bus.js";
 
 const STATUS_CACHE_TTL_MS = 5 * 60_000;
 const QUOTA_CACHE_TTL_MS = 2 * 60_000;
 const LOGIN_TIMEOUT_MS = 15 * 60_000;
-const TITLE_TIMEOUT_MS = 20_000;
+const TITLE_TIMEOUT_MS = 15_000;
 const MAX_MODEL_PAGES = 5;
 const LIGHTWEIGHT_MODEL_RE = /(?:^|[-_])(mini|spark|nano|lite|flash|fast)(?:$|[-_])/i;
 const LIGHTEST_EFFORT_ORDER = ["none", "minimal", "low", "medium"] as const;
@@ -1283,7 +1283,7 @@ export class CodexOpenAiService {
           approvalPolicy: "never",
           sandbox: "read-only",
           ephemeral: true,
-          developerInstructions: TITLE_SYSTEM_INSTRUCTION,
+          developerInstructions: CODEX_TITLE_INSTRUCTION,
         },
         { timeoutMs: remainingMs(), retriesOnOverload: 0 },
       );
@@ -1332,7 +1332,7 @@ export class CodexOpenAiService {
       }
 
       const rawText = (completedItemText || deltaText).trim();
-      const title = validateGeneratedTitle(rawText);
+      const title = validateCodexTitle(rawText);
       return { title, model };
     } finally {
       clearTimeout(timer);
