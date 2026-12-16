@@ -1,4 +1,5 @@
 import {
+  applyThinkingStatus,
   appendTurnBlockDelta,
   appendTurnToolBlock,
   mergeUsageMetrics,
@@ -112,6 +113,8 @@ function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTurn {
       };
     case "status":
       return { ...turn, statusNote: event.message, liveEventSeq: nextSeq };
+    case "thinking_status":
+      return { ...turn, blocks: applyThinkingStatus(turn.blocks ?? [], event), liveEventSeq: nextSeq };
     case "thinking_delta":
       return {
         ...applyDeltaChunkToTurn(turn, {

@@ -513,9 +513,7 @@ function formatWebSearchInput(item: Record<string, unknown>): Record<string, unk
 
 function extractReasoningText(item: Record<string, unknown>): string {
   const summaryParts = Array.isArray(item.summary) ? item.summary : [];
-  const contentParts = Array.isArray(item.content) ? item.content : [];
-  const source = summaryParts.length > 0 ? summaryParts : contentParts;
-  return source
+  return summaryParts
     .map((p) => {
       if (typeof p === "string") return p;
       if (p && typeof p === "object" && typeof (p as Record<string, unknown>).text === "string") {
@@ -801,6 +799,16 @@ export class CodexOpenAiAdapter implements AgentEngine {
     const emittedToolCalls = new Set<string>();
     const streamedTextIds = new Set<string>();
     const streamedReasoningIds = new Set<string>();
+    const reasoning = {
+      completed: 0, missingSummaryArray: 0, summaryParts: 0,
+      summaryChars: 0, streamedChars: 0, empty: 0,
+    };
+    const emitThinkingStatus = (blockId: string, phase: "started" | "completed") => {
+      emit({
+        type: "thinking_status", sessionId: input.sessionId, turnId: input.turnId,
+        blockId, phase, at: Date.now(),
+      });
+    };
     const eventCounts: Record<string, number> = {};
     const unknownEvents = new Set<string>();
     let activeThreadId = input.externalSessionId;
@@ -1025,14 +1033,12 @@ export class CodexOpenAiAdapter implements AgentEngine {
           return;
         }
 
-        if (
-          method === "item/reasoning/summaryTextDelta" ||
-          method === "item/reasoning/textDelta"
-        ) {
+        if (method === "item/reasoning/summaryTextDelta") {
           const delta = typeof params.delta === "string" ? params.delta : "";
           const itemId = typeof params.itemId === "string" ? params.itemId : "reason";
           if (delta) {
             streamedReasoningIds.add(itemId);
+            reasoning.streamedChars += delta.length;
             emit({
               type: "thinking_delta",
               sessionId: input.sessionId,
@@ -1060,6 +1066,10 @@ export class CodexOpenAiAdapter implements AgentEngine {
         }
 
         if (method === "item/started" && itemObj) {
+          if (itemObj.type === "reasoning") {
+            emitThinkingStatus(typeof itemObj.id === "string" ? itemObj.id : "reason", "started");
+            return;
+          }
           const callId =
             typeof itemObj.id === "string"
               ? itemObj.id
@@ -1104,19 +1114,27 @@ export class CodexOpenAiAdapter implements AgentEngine {
           }
 
           if (itemType === "reasoning") {
-            if (!streamedReasoningIds.has(callId)) {
-              const full = extractReasoningText(itemObj);
-              if (full) {
-                streamedReasoningIds.add(callId);
+            const blockId = typeof itemObj.id === "string" ? itemObj.id : "reason";
+            const full = extractReasoningText(itemObj);
+            reasoning.completed++;
+            if (Array.isArray(itemObj.summary)) reasoning.summaryParts += itemObj.summary.length;
+            else reasoning.missingSummaryArray++;
+            reasoning.summaryChars += full.length;
+            if (!streamedReasoningIds.has(blockId)) {
+              if (full.trim()) {
+                streamedReasoningIds.add(blockId);
                 emit({
                   type: "thinking_delta",
                   sessionId: input.sessionId,
                   turnId: input.turnId,
                   delta: full,
-                  blockId: callId,
+                  blockId,
                 });
+              } else {
+                reasoning.empty++;
               }
             }
+            emitThinkingStatus(blockId, "completed");
             return;
           }
 
@@ -1583,6 +1601,7 @@ export class CodexOpenAiAdapter implements AgentEngine {
       const stderrPreview = client.getStderrPreview();
       const diagnostics = {
         eventCounts,
+        reasoning: reasoning.completed || reasoning.streamedChars ? reasoning : undefined,
         unknownEvents: unknownEvents.size > 0 ? Array.from(unknownEvents) : undefined,
         nonJsonLineCount:
           nonJsonStats.nonJsonLineCount > 0 ? nonJsonStats.nonJsonLineCount : undefined,

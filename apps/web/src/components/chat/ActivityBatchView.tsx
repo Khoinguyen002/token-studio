@@ -202,6 +202,14 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
       ? `Thought for ${elapsedLabel}`
       : "Thought";
 
+  if (!text.trim()) {
+    return (
+      <div className="py-1.5 sm:py-0.5 text-[13px] sm:text-[12.5px] text-zinc-400">
+        <span className={isActiveThinking ? "agy-shimmer-text font-medium" : ""}>{title}</span>
+      </div>
+    );
+  }
+
   return (
     <div>
       <button
@@ -531,7 +539,8 @@ export const ActivityBatchView = memo(function ActivityBatchView({
   const [latchedSingleEditOpen, setLatchedSingleEditOpen] = useState(false);
 
   const hasRunningTool = batch.tools.some((t) => t.output === undefined);
-  const isRunning = isActiveBatch && (hasRunningTool || batch.tools.length === 0);
+  const isThinking = isActiveBatch && batch.tools.length === 0 && batch.thinking?.finishedAt === undefined;
+  const isRunning = isThinking || (isActiveBatch && hasRunningTool);
 
   useEffect(() => {
     if (!isRunning) return;
@@ -732,7 +741,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
               blockKey={`${turnId}:t:${batch.thinking.id}`}
               text={batch.thinking.text}
               elapsedLabel={thinkingElapsed}
-              isActiveThinking={isActiveBatch && batch.tools.length === 0}
+              isActiveThinking={isThinking}
               autoExpand={isActiveBatch}
               parentClosing={showParentHeader && !showBody}
               onStreamProgress={onStreamProgress}

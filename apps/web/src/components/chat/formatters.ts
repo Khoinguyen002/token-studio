@@ -356,8 +356,8 @@ export function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment
 
   for (const block of blocks) {
     if (block.type === "thinking") {
-      if (!block.text) continue;
-      // Every thinking block starts a fresh activity batch (thinking + subsequent tools)
+      if (!block.text && block.startedAt === undefined && block.finishedAt === undefined) continue;
+      // Keep Codex reasoning visible even after a following tool group collapses.
       segments.push({
         kind: "activity",
         id: `batch:${block.id}`,
@@ -386,7 +386,7 @@ export function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment
       if (!trace || seenToolIds.has(trace.id)) continue;
       seenToolIds.add(trace.id);
       const last = segments[segments.length - 1];
-      if (last && last.kind === "activity") {
+      if (last && last.kind === "activity" && !(last.thinking && turn.adapterId === "codex-openai")) {
         last.tools.push(trace);
         mergeActivityTiming(last, trace.startedAt ?? block.startedAt, trace.finishedAt);
       } else {
@@ -406,7 +406,7 @@ export function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment
   for (const trace of turn.tools) {
     if (seenToolIds.has(trace.id)) continue;
     const last = segments[segments.length - 1];
-    if (last && last.kind === "activity") {
+    if (last && last.kind === "activity" && !(last.thinking && turn.adapterId === "codex-openai")) {
       last.tools.push(trace);
       mergeActivityTiming(last, trace.startedAt, trace.finishedAt);
     } else {

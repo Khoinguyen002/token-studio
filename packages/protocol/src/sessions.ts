@@ -69,6 +69,32 @@ export type StoredTurnBlock =
   | { id: string; type: "text"; text: string; startedAt?: number; finishedAt?: number }
   | { id: string; type: "tool"; toolCallId: string; startedAt?: number };
 
+// Status-only reasoning items have no summary. Preserve their timing without
+// inserting placeholder text into transcripts or future model context.
+export function applyThinkingStatus(
+  blocks: StoredTurnBlock[],
+  { blockId, phase, at }: { blockId: string; phase: "started" | "completed"; at: number },
+): StoredTurnBlock[] {
+  const index = blocks.findIndex((b) => b.type === "thinking" && b.id === blockId);
+  const block = blocks[index];
+  if (block?.type === "thinking") {
+    if (phase === "started" || block.finishedAt !== undefined) return blocks;
+    const next = blocks.slice();
+    next[index] = { ...block, finishedAt: Math.max(block.startedAt ?? at, at) };
+    return next;
+  }
+  const last = blocks[blocks.length - 1];
+  const next = blocks.slice();
+  if (last?.type === "thinking" && last.finishedAt === undefined) {
+    next[next.length - 1] = { ...last, finishedAt: at };
+  }
+  next.push({
+    id: blockId, type: "thinking", text: "",
+    ...(phase === "started" ? { startedAt: at } : { finishedAt: at }),
+  });
+  return next;
+}
+
 export function appendTurnBlockDelta(
   blocks: StoredTurnBlock[],
   kind: "thinking" | "text",
@@ -86,7 +112,7 @@ export function appendTurnBlockDelta(
       startedAt: last.startedAt ?? now,
       finishedAt: kind === "thinking" ? last.finishedAt : now,
     });
-    return { blocks: next, startedNewBlock: false };
+    return { blocks: next, startedNewBlock: kind === "thinking" && !last.text };
   }
   const id = blockId ?? `${kind}-${blocks.length + 1}`;
   const prefix =

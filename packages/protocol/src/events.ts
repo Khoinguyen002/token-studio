@@ -128,6 +128,15 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     eventSeq: z.number().int().positive().optional(),
   }),
   z.object({
+    type: z.literal("thinking_status"),
+    sessionId: z.string(),
+    turnId: z.string(),
+    blockId: z.string(),
+    phase: z.enum(["started", "completed"]),
+    at: z.number(),
+    eventSeq: z.number().int().positive().optional(),
+  }),
+  z.object({
     type: z.literal("thinking_delta"),
     sessionId: z.string(),
     turnId: z.string(),

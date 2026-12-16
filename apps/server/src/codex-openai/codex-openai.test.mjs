@@ -275,6 +275,10 @@ test("CodexOpenAiAdapter: config/env/args isolation, streaming, redaction, per-t
             },
           });
 
+          srv.sendNotification("item/started", {
+            threadId: "thr-turn-1",
+            item: { type: "reasoning", id: "rsn-1" },
+          });
           srv.sendNotification("item/reasoning/summaryTextDelta", {
             threadId: "thr-turn-1",
             itemId: "rsn-1",
@@ -471,6 +475,13 @@ test("CodexOpenAiAdapter: config/env/args isolation, streaming, redaction, per-t
       .join("");
     assert.equal(combinedText, "Hello World");
 
+    assert.deepEqual(
+      t1Events.filter(e => e.type === "thinking_status").map(e => [e.blockId, e.phase]),
+      [["rsn-1", "started"], ["rsn-1", "completed"]],
+    );
+    assert.equal(t1Res.diagnostics.reasoning.empty, 0);
+    assert.equal(t1Res.diagnostics.reasoning.summaryParts, 1);
+    assert.equal(t1Res.diagnostics.reasoning.streamedChars, "Step 1 analyzeStep 2 reply".length);
     const combinedThinking = t1Events
       .filter((e) => e.type === "thinking_delta")
       .map((e) => e.delta)
@@ -768,6 +779,14 @@ test("AgentSessionManager: codex-openai works without Alibaba API key, persists 
         threadId: "thr-mgr-1",
         threadName: "Codex Native Title",
       });
+      for (const [id, summary] of [["empty", []], ["full", ["Visible summary"]]]) {
+        for (const phase of ["started", "completed"]) {
+          srv.sendNotification("item/" + phase, {
+            threadId: "thr-mgr-1",
+            item: { type: "reasoning", id, summary: phase === "completed" ? summary : [] },
+          });
+        }
+      }
       srv.sendNotification("item/agentMessage/delta", {
         threadId: "thr-mgr-1",
         itemId: "m1",
@@ -847,6 +866,10 @@ test("AgentSessionManager: codex-openai works without Alibaba API key, persists 
     assert.equal(detail.turns[0].adapterId, "codex-openai");
     assert.equal(detail.turns[0].thinkingLevel, "xhigh");
     assert.equal(detail.turns[0].text, "Codex Plus ready.");
+    assert.equal(detail.turns[0].thinking, "Visible summary");
+    const thoughts = detail.turns[0].blocks.filter(b => b.type === "thinking");
+    assert.deepEqual(thoughts.map(b => [b.id, b.text]), [["empty", ""], ["full", "Visible summary"]]);
+    assert.ok(thoughts.every(b => b.startedAt > 0 && b.finishedAt >= b.startedAt));
     assert.equal(detail.title, "Codex Native Title");
     assert.equal(detail.externalSessionId, "thr-mgr-1");
     assert.equal(
@@ -1422,7 +1445,7 @@ test("CodexOpenAiService.generateSessionTitle: isolated ephemeral turn, picks li
   await new Promise((resolve) => proxySrv.listen(0, "127.0.0.1", resolve));
   const proxyPort = proxySrv.address().port;
 
-  let nextTitleReply = '"Tối ưu popup chọn model."';
+  let nextTitleReply = '"Popup chọn model."';
   let approvalDecision = null;
   let titleTurnCount = 0;
 
@@ -1487,7 +1510,7 @@ test("CodexOpenAiService.generateSessionTitle: isolated ephemeral turn, picks li
       workDir,
     });
 
-    assert.equal(res.title, "Tối ưu popup chọn model");
+    assert.equal(res.title, "Popup chọn model");
     assert.equal(res.model, "gpt-5.4-mini");
     assert.equal(approvalDecision, "decline");
     assert.equal(spawns.length, beforeSpawns + 1);
@@ -1506,6 +1529,12 @@ test("CodexOpenAiService.generateSessionTitle: isolated ephemeral turn, picks li
     assert.equal(threadStart?.params?.model, "gpt-5.4-mini");
     const turnStart = titleSpawn.received.find((m) => m.method === "turn/start");
     assert.equal(turnStart?.params?.effort, "minimal");
+
+    nextTitleReply = "Tối ưu popup chọn model";
+    await assert.rejects(
+      () => service.generateSessionTitle({ prompt: "popup", workDir }),
+      /exceeds 4 words/,
+    );
 
     // Non-label verbose reply must be rejected cleanly with ZERO retries
     nextTitleReply =
@@ -1528,7 +1557,7 @@ test("CodexOpenAiService.generateSessionTitle: isolated ephemeral turn, picks li
   }
 });
 
-test("AgentSessionManager: generates Codex-native brief title after Turn #1 without Alibaba key, and skips if manually renamed or native title already arrived", async () => {
+test("AgentSessionManager: generates Codex-native brief title during Turn #1 and preserves native and locked titles", async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codex-mgr-title-"));
   const dbPath = path.join(tmpRoot, "studio.db");
   const codexHome = path.join(tmpRoot, "codex-openai-home");
@@ -1559,7 +1588,7 @@ test("AgentSessionManager: generates Codex-native brief title after Turn #1 with
       const tid = isTitleSpawn ? "turn-title" : "turn-main";
       srv.sendResponse(msg.id, { turn: { id: tid } });
       if (isTitleSpawn) {
-        srv.sendNotification("item/agentMessage/delta", { delta: "Tối ưu popup chọn model" });
+        srv.sendNotification("item/agentMessage/delta", { delta: "Popup chọn model" });
         srv.sendNotification("turn/completed", { turn: { id: tid, status: "completed" } });
         eventOrder.push("title_turn_completed");
       } else {
@@ -1597,7 +1626,7 @@ test("AgentSessionManager: generates Codex-native brief title after Turn #1 with
   });
 
   try {
-    // 1. Fresh codex-openai session with empty Alibaba apiKey -> gets brief title AFTER Turn #1 finishes
+    // 1. Generate a title concurrently with the first turn.
     const sess1 = repo.createSession({
       kind: "conversation",
       workDir,
@@ -1618,23 +1647,23 @@ test("AgentSessionManager: generates Codex-native brief title after Turn #1 with
       apiKey: "",
     });
 
-    // Wait briefly for fire-and-forget post-turn title generation to finish
+    // Wait briefly for the independent title request.
     for (let i = 0; i < 40; i += 1) {
-      if (repo.getSession(sess1.id)?.title === "Tối ưu popup chọn model") break;
+      if (repo.getSession(sess1.id)?.title === "Popup chọn model") break;
       await new Promise((r) => setTimeout(r, 25));
     }
 
-    assert.equal(repo.getSession(sess1.id)?.title, "Tối ưu popup chọn model");
+    assert.equal(repo.getSession(sess1.id)?.title, "Popup chọn model");
     assert.equal(titleSpawnCount, 1);
     assert.ok(
-      eventOrder.indexOf("main_turn_completed") < eventOrder.indexOf("title_thread_start"),
-      `Expected title generation to start strictly after Turn #1 completed, got: ${eventOrder.join(" -> ")}`,
+      eventOrder.includes("main_turn_completed") && eventOrder.indexOf("title_thread_start") < eventOrder.indexOf("main_turn_completed"),
+      `Expected title generation to start before Turn #1 completed, got: ${eventOrder.join(" -> ")}`,
     );
     assert.ok(
-      titleUpdates.some((u) => u.sessionId === sess1.id && u.title === "Tối ưu popup chọn model"),
+      titleUpdates.some((u) => u.sessionId === sess1.id && u.title === "Popup chọn model"),
     );
 
-    // 2. If native thread/name/updated already set title during Turn #1, skip ephemeral title spawn completely
+    // 2. A native title arriving during the request must win.
     emitNativeTitleOnTurn1 = true;
     const sess2 = repo.createSession({
       kind: "conversation",
@@ -1658,9 +1687,9 @@ test("AgentSessionManager: generates Codex-native brief title after Turn #1 with
     await new Promise((r) => setTimeout(r, 60));
 
     assert.equal(repo.getSession(sess2.id)?.title, "Native Codex Title");
-    assert.equal(titleSpawnCount, 1);
+    assert.equal(titleSpawnCount, 2);
 
-    // 3. Turn #2 on an already-titled session and a manually renamed session must not trigger title generation
+    // 3. A manually renamed session must not trigger title generation
     emitNativeTitleOnTurn1 = false;
     const sess3 = repo.createSession({
       kind: "conversation",
@@ -1685,7 +1714,7 @@ test("AgentSessionManager: generates Codex-native brief title after Turn #1 with
     await new Promise((r) => setTimeout(r, 60));
 
     assert.equal(repo.getSession(sess3.id)?.title, "Custom Locked Name");
-    assert.equal(titleSpawnCount, 1);
+    assert.equal(titleSpawnCount, 2);
   } finally {
     unsub();
     codexService.disposeAll();

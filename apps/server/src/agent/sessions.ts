@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AdapterRegistry } from "@studio/adapters";
 import {
+  applyThinkingStatus,
   appendTurnBlockDelta,
   appendTurnToolBlock,
   getModelContextWindow,
@@ -678,6 +679,10 @@ export class AgentSessionManager {
 
   private applyEventToRuntime(rt: ActiveTurnRuntime, stamped: StudioEvent): void {
     switch (stamped.type) {
+      case "thinking_status":
+        rt.blocks = applyThinkingStatus(rt.blocks, stamped);
+        this.scheduleFlush(rt, false);
+        break;
       case "thinking_delta": {
         const now = Date.now();
         const res = appendTurnBlockDelta(rt.blocks, "thinking", stamped.delta, stamped.blockId, now);
@@ -1730,6 +1735,10 @@ export class AgentSessionManager {
         case "status":
           rt.statusNote = stamped.message;
           break;
+        case "thinking_status":
+          rt.blocks = applyThinkingStatus(rt.blocks, stamped);
+          this.scheduleFlush(rt, false);
+          break;
         case "thinking_delta": {
           const now = Date.now();
           if (rt.firstThinkingDeltaAt === undefined) rt.firstThinkingDeltaAt = now;
@@ -2765,6 +2774,15 @@ export class AgentSessionManager {
         wsSubscriberCount: this.subscribers.size,
       };
 
+      if (adapterDiagnostics?.reasoning) {
+        const counts = adapterDiagnostics.reasoning;
+        this.obs?.bus.info(
+          "adapter",
+          "adapter.reasoning",
+          `Codex reasoning: ${counts.completed} completed, ${counts.empty} without summary`,
+          { traceId, sessionId: session.id, turnId, adapterId: params.adapterId, data: { ...counts } },
+        );
+      }
       if (
         adapterDiagnostics &&
         ((adapterDiagnostics.unknownEvents?.length ?? 0) > 0 ||

@@ -86,6 +86,14 @@ export interface RunTurnInput {
 export interface AdapterTurnDiagnostics {
   exitCode?: number | null;
   eventCounts?: Record<string, number>;
+  reasoning?: {
+    completed: number;
+    missingSummaryArray: number;
+    summaryParts: number;
+    summaryChars: number;
+    streamedChars: number;
+    empty: number;
+  };
   unknownEvents?: string[];
   nonJsonLineCount?: number;
   nonJsonSamples?: string[];
