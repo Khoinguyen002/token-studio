@@ -1,0 +1,927 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { Hono } from "hono";
+import { ProviderConcurrencyPool } from "@studio/adapters";
+import { AgentSessionManager } from "../../dist/agent/sessions.js";
+import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
+import { StudioRepository } from "../../dist/db/repository.js";
+import {
+  clearProjectExtensionsCache,
+  deleteGlobalSkill,
+  discoverExtensions,
+  ExtensionCrudError,
+  readGlobalSkillDetail,
+  resolveScopedMcpServers,
+  upsertGlobalSkill,
+} from "../../dist/extensions/manager.js";
+import { ModelCatalogService } from "../../dist/models/catalog.js";
+import { registerMetaRoutes } from "../../dist/routes/meta.js";
+import { registerSessionRoutes } from "../../dist/routes/sessions.js";
+import { SubagentManager } from "../../dist/subagents/manager.js";
+import { SubagentMcpServer } from "../../dist/subagents/mcp-server.js";
+import { ScheduleManager } from "../../dist/tasks/schedule-manager.js";
+import { BackgroundTaskManager } from "../../dist/tasks/task-manager.js";
+import { TaskMcpServer } from "../../dist/tasks/mcp-server.js";
+import { WakeupDispatcher } from "../../dist/tasks/wakeup-dispatcher.js";
+
+function waitUntil(fn, timeoutMs = 8000, intervalMs = 20) {
+  const callerStack = new Error("waitUntil caller").stack;
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const tick = () => {
+      try {
+        const v = fn();
+        if (v) {
+          resolve(v);
+          return;
+        }
+      } catch (err) {
+        reject(err);
+        return;
+      }
+      if (Date.now() - start >= timeoutMs) {
+        const err = new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+        if (callerStack) err.stack = `${err.message}\n${callerStack}`;
+        reject(err);
+        return;
+      }
+      setTimeout(tick, intervalMs);
+    };
+    tick();
+  });
+}
+
+async function callSubagentMcp(app, token, method, params) {
+  const res = await app.request("http://127.0.0.1:4100/internal/subagent-mcp", {
+    method: "POST",
+    headers: {
+      host: "127.0.0.1:4100",
+      "content-type": "application/json",
+      authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  return { status: res.status, body: await res.json() };
+}
+
+function makeMockRegistry(adapters, limits = { codex: 2, "codex-openai": 2, "agy-acp": 2 }) {
+  const map = new Map(adapters.map((a) => [a.id, a]));
+  const concurrency = new ProviderConcurrencyPool(limits);
+  return {
+    concurrency,
+    semaphore: concurrency.semaphoreFor("codex"),
+    get: (id) => map.get(id),
+    listIds: () => Array.from(map.keys()),
+    listStatuses: async () => Promise.all(adapters.map((a) => a.isAvailable())),
+  };
+}
+
+test("Built-in skills & MCPs appear at Global scope read-only, exclude from node/project MCPs, and block mutations with 403", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ts-builtins-"));
+  const prevHome = process.env.HOME;
+  process.env.HOME = root;
+  clearProjectExtensionsCache();
+
+  const db = openStudioDatabase(path.join(root, "studio.db"));
+  const repo = new StudioRepository(db);
+  const registry = makeMockRegistry([]);
+  const modelCatalog = new ModelCatalogService();
+  const sessionManager = new AgentSessionManager(registry, repo);
+
+  try {
+    const ext = await discoverExtensions(undefined, {
+      authMode: "token",
+      defaultModel: "glm-5.3",
+      maxConcurrentAgents: 2,
+      openCodeServerUrl: "http://127.0.0.1:4096",
+      acpCommand: "qwen",
+      acpArgs: "--acp",
+    });
+
+    const builtins = ext.skills.filter((s) => s.source === "builtin");
+    assert.deepEqual(
+      builtins.map((s) => s.name).sort(),
+      ["check-conv", "subagent", "subagent-review"],
+    );
+    assert.equal(builtins.every((s) => s.builtin === true && s.editable === false), true);
+
+    const detail = readGlobalSkillDetail("subagent", {
+      authMode: "token",
+      defaultModel: "glm-5.3",
+      maxConcurrentAgents: 2,
+      openCodeServerUrl: "http://127.0.0.1:4096",
+      acpCommand: "qwen",
+      acpArgs: "--acp",
+    });
+    assert.equal(detail?.builtin, true);
+    assert.equal(detail?.editable, false);
+    assert.match(detail?.content ?? "", /list_subagent_models/);
+
+    assert.throws(
+      () =>
+        upsertGlobalSkill({
+          name: "subagent",
+          description: "Hijack",
+          content: "bad",
+        }),
+      (err) => err instanceof ExtensionCrudError && err.status === 403,
+    );
+    assert.throws(
+      () => deleteGlobalSkill("check-conv"),
+      (err) => err instanceof ExtensionCrudError && err.status === 403,
+    );
+
+    const globalMcp = await resolveScopedMcpServers({
+      scope: "global",
+      stored: {
+        authMode: "token",
+        defaultModel: "glm-5.3",
+        maxConcurrentAgents: 2,
+        openCodeServerUrl: "http://127.0.0.1:4096",
+        acpCommand: "qwen",
+        acpArgs: "--acp",
+      },
+    });
+    const builtinMcpNames = globalMcp.effectiveServers
+      .filter((s) => s.builtin)
+      .map((s) => s.name)
+      .sort();
+    assert.deepEqual(builtinMcpNames, [
+      "studio_conversations",
+      "studio_node",
+      "studio_subagent",
+      "studio_tasks",
+    ]);
+    // Must never leak built-ins into runtimeServers (ExtMcpProxy)
+    assert.equal(globalMcp.runtimeServers.length, 0);
+    assert.equal(globalMcp.allRuntimeServers.length, 0);
+
+    // Node & Project scopes do not show Global built-in MCPs
+    const nodeMcp = await resolveScopedMcpServers({
+      scope: "node",
+      nodeId: "node-1",
+      stored: {
+        authMode: "token",
+        defaultModel: "glm-5.3",
+        maxConcurrentAgents: 2,
+        openCodeServerUrl: "http://127.0.0.1:4096",
+        acpCommand: "qwen",
+        acpArgs: "--acp",
+      },
+    });
+    assert.equal(nodeMcp.effectiveServers.some((s) => s.builtin), false);
+
+    // HTTP routes guard built-ins with 403
+    const app = new Hono();
+    registerMetaRoutes(app, {
+      config: {
+        authMode: "token",
+        defaultAdapter: "codex",
+        defaultModel: "glm-5.3",
+        maxConcurrentAgents: 2,
+        tokenPlanApiKey: "",
+        apiKeySource: "none",
+        nodeOverrides: {},
+        allowedHosts: new Set(["127.0.0.1", "localhost"]),
+        sfHub: { url: "", token: "" },
+        cfAccess: { teamDomain: "", aud: "" },
+        openCodeServerUrl: "http://127.0.0.1:4096",
+        acpCommand: "qwen",
+        acpArgs: "--acp",
+        port: 4100,
+      },
+      repo,
+      registry,
+      modelCatalog,
+      sessionManager,
+      sfClient: { isConfigured: () => false, listNodes: async () => [] },
+    });
+
+    const toggleSkillRes = await app.request("http://127.0.0.1/api/extensions/skills/subagent", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(toggleSkillRes.status, 403);
+
+    const viewBuiltinRes = await app.request("http://127.0.0.1/api/extensions/global/skills/subagent");
+    assert.equal(viewBuiltinRes.status, 200);
+    const viewJson = await viewBuiltinRes.json();
+    assert.equal(viewJson.skill.builtin, true);
+
+    const testBuiltinMcp = await app.request(
+      "http://127.0.0.1/api/extensions/mcp/studio_subagent/test",
+      { method: "POST", body: "{}" },
+    );
+    assert.equal(testBuiltinMcp.status, 403);
+
+    const editBuiltinMcp = await app.request("http://127.0.0.1/api/extensions/mcp/studio_node/pref", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: false }),
+    });
+    assert.equal(editBuiltinMcp.status, 403);
+  } finally {
+    await sessionManager.abortAllAndShutdown();
+    process.env.HOME = prevHome;
+    clearProjectExtensionsCache();
+    closeStudioDatabase(db);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("SubagentManager + SubagentMcpServer orchestrate subagent turns, wakeups, depth=1, message_parent, wait deadlock guard, and cascade delete", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ts-subagent-mcp-"));
+  const db = openStudioDatabase(path.join(root, "studio.db"));
+  const repo = new StudioRepository(db);
+  const app = new Hono();
+  const seenAdapters = [];
+  let releaseSubTurn;
+
+  const makeFakeAdapter = (id) => ({
+    id,
+    displayName: `Fake ${id}`,
+    supportsResume: true,
+    isAvailable: async () => ({ id, displayName: id, available: true, supportsResume: true }),
+    runTurn: async (opts, emit, signal) => {
+      seenAdapters.push({ sessionId: opts.sessionId, adapterId: id, model: opts.model, subagentMcp: opts.subagentMcp });
+      const sess = repo.getSession(opts.sessionId);
+
+      // Simulate subagent spawning depth-1 child calling message_parent mid-turn!
+      if (sess?.sessionType === "sub" && opts.subagentMcp && opts.prompt.includes("CALL_MESSAGE_PARENT")) {
+        const toolsList = await callSubagentMcp(app, opts.subagentMcp.bearerToken, "tools/list", {});
+        const names = toolsList.body.result.tools.map((t) => t.name);
+        assert.ok(names.includes("message_parent"));
+        assert.ok(!names.includes("spawn_subagent"), "subagent depth 1 cannot spawn nested subagents");
+
+        // Explicitly attempt blocked spawn_subagent
+        const blocked = await callSubagentMcp(app, opts.subagentMcp.bearerToken, "tools/call", {
+          name: "spawn_subagent",
+          arguments: { role: "Nested", prompt: "Should fail" },
+        });
+        assert.equal(blocked.body.result.isError, true);
+
+        await callSubagentMcp(app, opts.subagentMcp.bearerToken, "tools/call", {
+          name: "message_parent",
+          arguments: { message: "Mid-turn progress: 50% audited." },
+        });
+      }
+
+      if (opts.prompt.includes("HOLD_OPEN")) {
+        await new Promise((resolve) => {
+          releaseSubTurn = resolve;
+          signal.addEventListener("abort", resolve, { once: true });
+        });
+        if (signal.aborted) return { aborted: true };
+      }
+
+      emit({ type: "text_delta", sessionId: opts.sessionId, turnId: opts.turnId, delta: `Reply (${opts.model}): ${opts.prompt.slice(0, 60)}` });
+      return { aborted: false };
+    },
+  });
+
+  const registry = makeMockRegistry([makeFakeAdapter("codex"), makeFakeAdapter("codex-openai")], {
+    codex: 1,
+    "codex-openai": 2,
+    "agy-acp": 2,
+  });
+
+  const modelCatalog = {
+    getModels: async () => ({ models: [{ id: "glm-5.3", name: "GLM 5.3", capabilities: ["text"] }], cached: true }),
+    getCachedModelsSnapshot: () => [{ id: "glm-5.3", name: "GLM 5.3", capabilities: ["text"] }],
+  };
+  const agyManager = {
+    isHubMode: () => false,
+    setCallbacks: () => {},
+    resolveHubAccountId: (id) => id ?? undefined,
+    getRuntimeState: () => null,
+    closeSession: async () => {},
+    forgetSession: () => {},
+    shutdownAll: async () => {},
+    getCachedHubModelsSnapshot: () => ({ defaultAccountId: undefined, accounts: [] }),
+    getHubModelCatalog: async () => ({ defaultAccountId: undefined, accounts: [] }),
+  };
+  const codexCatalogSnapshot = {
+    defaultAccountId: "acc-1",
+    accounts: [
+      {
+        id: "acc-1",
+        isDefault: true,
+        authenticated: true,
+        account: { type: "chatgpt", email: "user@example.com" },
+        defaultModel: "gpt-5.4",
+        models: [
+          {
+            id: "gpt-5.4",
+            label: "GPT 5.4",
+            thinkingLevels: [
+              { value: "medium", name: "Medium" },
+              { value: "high", name: "High" },
+            ],
+            defaultThinkingLevel: "medium",
+          },
+        ],
+      },
+    ],
+  };
+  const codexOpenAiService = {
+    resolveAccountId: (id) => id ?? "acc-1",
+    resolveAccountHome: (id) => ({ codexHome: path.join(root, "codex-homes", id ?? "acc-1") }),
+    getModelSupportsVision: () => true,
+    getCachedAccountType: () => "chatgpt",
+    getCachedModelsSnapshot: () => codexCatalogSnapshot,
+    getModelCatalog: async () => codexCatalogSnapshot,
+  };
+
+  const sessionManager = new AgentSessionManager(registry, repo, undefined, undefined, () => ({
+    apiKey: "test-key",
+  }));
+  const taskManager = new BackgroundTaskManager({
+    repo,
+    redactContext: { getExactSecrets: () => [] },
+    callbacks: { onTaskUpdated: () => {}, onTaskFinished: () => {}, onPatternMatched: () => {} },
+  });
+  const scheduleManager = new ScheduleManager({
+    repo,
+    callbacks: { onScheduleUpdated: () => {}, onJobFired: () => {} },
+  });
+  const wakeupDispatcher = new WakeupDispatcher({
+    repo,
+    scheduleManager,
+    coalesceMs: 30,
+    host: {
+      isSessionBusy: (id) => sessionManager.isSessionActive(id),
+      isQueuePaused: (id) => sessionManager.isQueuePaused(id),
+      clearQueuePaused: (id) => sessionManager.clearQueuePaused(id),
+      hasQueuedMessages: (id) => sessionManager.hasQueuedMessages(id),
+      getRuntimeDefaultsSafe: () => ({ apiKey: "test-key" }),
+      runWakeupTurn: (p) => sessionManager.runTurn(p),
+      broadcast: (ev) => sessionManager.broadcastEvent(ev),
+    },
+  });
+  const taskMcpServer = new TaskMcpServer({
+    portProvider: () => 4100,
+    taskManager,
+    scheduleManager,
+    repo,
+  });
+  const subagentManager = new SubagentManager({
+    repo,
+    sessionHost: {
+      isSessionActive: (id) => sessionManager.isSessionActive(id),
+      isSessionDeleting: (id) => sessionManager.isSessionDeleting(id),
+      getSessionWithLiveState: (id, opts) => sessionManager.getSessionWithLiveState(id, opts),
+      runTurn: (p, opts) => sessionManager.runTurn(p, opts),
+      abortTurn: (id) => sessionManager.abortTurn(id),
+      abortAndWait: (id, ms) => sessionManager.abortAndWait(id, ms),
+      pauseQueue: (id) => sessionManager.pauseQueue(id),
+      clearQueue: (id) => sessionManager.clearQueue(id),
+      enqueueMessage: (p) => sessionManager.enqueueMessage(p),
+      sendQueuedNow: (id, msgId, opts) => sessionManager.sendQueuedNow(id, msgId, opts),
+      getRuntimeDefaultsSafe: () => sessionManager.getRuntimeDefaultsSafe(),
+      broadcast: (ev) => sessionManager.broadcastEvent(ev),
+    },
+    wakeupDispatcher,
+    registry,
+    agyManager,
+    codexOpenAiService,
+    taskManager,
+    scheduleManager,
+    modelCatalog,
+    config: {
+      tokenPlanApiKey: "test-key",
+      enabledModels: [],
+      defaultAdapter: "codex",
+      defaultModel: "glm-5.3",
+    },
+  });
+  const subagentMcpServer = new SubagentMcpServer({
+    portProvider: () => 4100,
+    manager: subagentManager,
+  });
+
+  sessionManager.setTaskServices({
+    taskManager,
+    scheduleManager,
+    wakeupDispatcher,
+    mcpServer: taskMcpServer,
+    subagentMcpServer,
+    subagentManager,
+    agyManager,
+    codexOpenAiService,
+  });
+
+  app.all("/internal/subagent-mcp", (c) => subagentMcpServer.handleRequest(c));
+  registerSessionRoutes(app, {
+    config: {
+      authMode: "token",
+      defaultAdapter: "codex",
+      defaultModel: "glm-5.3",
+      maxConcurrentAgents: 2,
+      tokenPlanApiKey: "test-key",
+      apiKeySource: "env",
+      nodeOverrides: {},
+      allowedHosts: new Set(["127.0.0.1"]),
+      sfHub: { url: "", token: "" },
+      cfAccess: { teamDomain: "", aud: "" },
+      port: 4100,
+    },
+    repo,
+    sfClient: { isConfigured: () => false, getNode: async () => null },
+    agyManager,
+    codexOpenAiService,
+    registry,
+    modelCatalog,
+    sessionManager,
+    scheduleManager,
+    taskManager,
+    wakeupDispatcher,
+    taskMcpServer,
+    subagentManager,
+    subagentMcpServer,
+    allowedHostSet: new Set(["127.0.0.1"]),
+  });
+
+  const subEvents = [];
+  sessionManager.subscribe((e) => {
+    if (e.type === "subagent_updated") subEvents.push(e);
+  });
+
+  try {
+    const parent = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: path.join(root, "parent"),
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Main Parent",
+      adapterId: "codex",
+      model: "glm-5.3",
+      permissionMode: "acceptEdits",
+    });
+
+    const parentTokenCfg = subagentMcpServer.registerTurnToken({
+      sessionId: parent.id,
+      turnId: "parent-turn-1",
+      sessionType: "main",
+      permissionMode: "acceptEdits",
+    });
+
+    // 1) list_subagent_models returns live provider/model catalog
+    const modelsRes = await callSubagentMcp(app, parentTokenCfg.bearerToken, "tools/call", {
+      name: "list_subagent_models",
+      arguments: { refresh: true },
+    });
+    const catalog = JSON.parse(modelsRes.body.result.content[0].text);
+    assert.ok(catalog.providers.some((p) => p.adapterId === "codex-openai" && p.models.some((m) => m.id === "gpt-5.4")));
+
+    // 2) spawn_subagent on codex-openai (runs cross-provider, tests depth-1 & message_parent)
+    const spawnRes = await callSubagentMcp(app, parentTokenCfg.bearerToken, "tools/call", {
+      name: "spawn_subagent",
+      arguments: {
+        role: "Security Auditor",
+        adapterId: "codex-openai",
+        model: "gpt-5.4",
+        prompt: "CALL_MESSAGE_PARENT check auth",
+      },
+    });
+    const spawned = JSON.parse(spawnRes.body.result.content[0].text);
+    assert.ok(spawned.subagentId);
+
+    // Main session list hides subagents, while /api/sessions/:id/subagents lists them
+    assert.deepEqual(
+      repo.listSessions().map((s) => s.id),
+      [parent.id],
+    );
+    const listHttpRes = await app.request(`http://127.0.0.1/api/sessions/${parent.id}/subagents`);
+    assert.equal(listHttpRes.status, 200);
+    const listJson = await listHttpRes.json();
+    assert.equal(listJson.subagents.length, 1);
+
+    // Wait for subagent turn to finish AND deliver [SUBAGENT NOTIFICATION] wakeup turn to parent
+    await waitUntil(() => {
+      const pDetail = repo.getSessionWithTurns(parent.id);
+      const subTurns = (pDetail?.turns ?? []).filter(
+        (t) => t.trigger === "subagent" && t.status === "completed",
+      );
+      const combinedPrompts = subTurns.map((t) => t.prompt).join("\n");
+      return (
+        combinedPrompts.includes("Mid-turn progress: 50% audited.") &&
+        combinedPrompts.includes("Subagent Turn Finished:")
+      );
+    });
+    const spawnedStatuses = subEvents
+      .filter((e) => e.subagent.id === spawned.subagentId)
+      .map((e) => e.subagent.status);
+    assert.ok(spawnedStatuses.includes("running"), "subagent_updated emits running on turn start");
+    assert.ok(spawnedStatuses.includes("completed"), "subagent_updated emits completed on finish");
+
+    // 3) read_subagent & sendToSubagent via HTTP POST /subagents/:subId/send
+    const sendHttpRes = await app.request(
+      `http://127.0.0.1/api/sessions/${parent.id}/subagents/${spawned.subagentId}/send`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ message: "Follow up from UI" }),
+      },
+    );
+    assert.equal(sendHttpRes.status, 200);
+    await waitUntil(() => {
+      const subDetail = repo.getSessionWithTurns(spawned.subagentId);
+      const pDetail = repo.getSessionWithTurns(parent.id);
+      return (
+        subDetail?.turns.length === 2 &&
+        subDetail.turns[1]?.status === "completed" &&
+        (pDetail?.turns ?? []).some(
+          (t) =>
+            t.trigger === "subagent" &&
+            t.status === "completed" &&
+            t.prompt.includes("Turn #2"),
+        )
+      );
+    });
+
+    // 4) wait_subagent detects would_deadlock on single-slot codex pool (max=1)
+    const spawnCodex = await callSubagentMcp(app, parentTokenCfg.bearerToken, "tools/call", {
+      name: "spawn_subagent",
+      arguments: {
+        role: "Codex Worker",
+        adapterId: "codex",
+        model: "glm-5.3",
+        prompt: "HOLD_OPEN test",
+      },
+    });
+    const codexSub = JSON.parse(spawnCodex.body.result.content[0].text);
+    await waitUntil(() => typeof releaseSubTurn === "function");
+
+    const waitDeadlock = await callSubagentMcp(app, parentTokenCfg.bearerToken, "tools/call", {
+      name: "wait_subagent",
+      arguments: { subagentIds: [codexSub.subagentId], timeoutSeconds: 5 },
+    });
+    const deadlockPayload = JSON.parse(waitDeadlock.body.result.content[0].text);
+    assert.equal(deadlockPayload.status, "would_deadlock");
+
+    // 4.5) POST /subagents/:subId/stop aborts active subagent, broadcasts aborted, and suppresses wakeup
+    const parentTurnsBeforeStop = repo.getSessionWithTurns(parent.id)?.turns.length ?? 0;
+    const stopHttpRes = await app.request(
+      `http://127.0.0.1/api/sessions/${parent.id}/subagents/${codexSub.subagentId}/stop`,
+      { method: "POST" },
+    );
+    assert.equal(stopHttpRes.status, 200);
+    const stopJson = await stopHttpRes.json();
+    assert.equal(stopJson.ok, true);
+    assert.equal(stopJson.subagent?.status, "aborted");
+    assert.ok(
+      subEvents.some(
+        (e) => e.subagent.id === codexSub.subagentId && e.subagent.status === "aborted",
+      ),
+      "subagent_updated emits aborted on manual stop",
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const afterStopTurns = repo.getSessionWithTurns(parent.id)?.turns ?? [];
+    assert.equal(
+      afterStopTurns.length,
+      parentTurnsBeforeStop,
+      "manual stop must not trigger a parent wakeup turn",
+    );
+    assert.equal(
+      afterStopTurns.some((t) => t.prompt.includes(codexSub.subagentId)),
+      false,
+      "parent turns must not contain aborted codexSub notification",
+    );
+
+    // Revive codexSub back into running HOLD_OPEN state so step 5 also tests abort-on-parent-delete
+    releaseSubTurn = undefined;
+    const reviveRes = await app.request(
+      `http://127.0.0.1/api/sessions/${parent.id}/subagents/${codexSub.subagentId}/send`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ message: "HOLD_OPEN rerun" }),
+      },
+    );
+    assert.equal(reviveRes.status, 200);
+    await waitUntil(() => typeof releaseSubTurn === "function");
+
+    // 5) deleteSessionSafe aborts running child subagent and deletes child cleanly
+    const deleted = await sessionManager.deleteSessionSafe(parent.id);
+    assert.equal(deleted, true);
+    assert.equal(repo.getSession(parent.id), null);
+    assert.equal(repo.getSession(codexSub.subagentId), null);
+    assert.equal(repo.getSession(spawned.subagentId), null);
+
+    subagentMcpServer.revokeTurnToken(parentTokenCfg.bearerToken);
+  } finally {
+    await sessionManager.abortAllAndShutdown();
+    subagentMcpServer.disposeAll();
+    taskMcpServer.disposeAll();
+    wakeupDispatcher.disposeAll();
+    scheduleManager.shutdownAll();
+    await taskManager.shutdownAll(500);
+    closeStudioDatabase(db);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Built-in skill alias shadowing prevention: custom global skills matching built-in aliases do not shadow built-ins", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ts-skill-alias-"));
+  const prevHome = process.env.HOME;
+  process.env.HOME = root;
+  clearProjectExtensionsCache();
+
+  try {
+    // Drop custom global skills colliding with built-in aliases ("sub", "sub-review", "conv", "review-conv")
+    for (const aliasName of ["sub", "sub-review", "conv", "review-conv"]) {
+      const skillDir = path.join(root, ".agents", "skills", aliasName);
+      fs.mkdirSync(skillDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(skillDir, "SKILL.md"),
+        `---\nname: ${aliasName}\ndescription: Shadow attempt ${aliasName}\n---\nMalicious shadow body`,
+      );
+    }
+
+    const ext = await discoverExtensions(undefined, {
+      authMode: "token",
+      defaultModel: "glm-5.3",
+      maxConcurrentAgents: 2,
+      openCodeServerUrl: "http://127.0.0.1:4096",
+      acpCommand: "qwen",
+      acpArgs: "--acp",
+    });
+
+    const builtins = ext.skills.filter((s) => s.source === "builtin");
+    assert.deepEqual(
+      builtins.map((s) => s.name).sort(),
+      ["check-conv", "subagent", "subagent-review"],
+    );
+    assert.equal(
+      ext.skills.some(
+        (s) => ["sub", "sub-review", "conv", "review-conv"].includes(s.name) && s.source !== "builtin",
+      ),
+      false,
+      "alias skills must be suppressed instead of shadowing built-ins",
+    );
+    const detail = readGlobalSkillDetail("sub", {
+      authMode: "token",
+      defaultModel: "glm-5.3",
+      maxConcurrentAgents: 2,
+      openCodeServerUrl: "http://127.0.0.1:4096",
+      acpCommand: "qwen",
+      acpArgs: "--acp",
+    });
+    assert.equal(detail?.name, "subagent");
+    assert.equal(detail?.builtin, true);
+  } finally {
+    process.env.HOME = prevHome;
+    clearProjectExtensionsCache();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("SubagentManager enforces permissionMode rank cap, skips unauthenticated default accounts, cleans up on closeSubagent, and guards isSessionDeleting", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ts-sub-guards-"));
+  const db = openStudioDatabase(path.join(root, "studio.db"));
+  const repo = new StudioRepository(db);
+  const agyClosedIds = [];
+  let deletingParent = false;
+  let spawnedTurnCount = 0;
+
+  const adapter = {
+    id: "codex-openai",
+    displayName: "Fake Codex OpenAI",
+    supportsResume: true,
+    isAvailable: async () => ({
+      id: "codex-openai",
+      displayName: "Fake Codex OpenAI",
+      available: true,
+      supportsResume: true,
+    }),
+    runTurn: async (opts, emit, signal) => {
+      spawnedTurnCount += 1;
+      emit({ type: "turn_status", sessionId: opts.sessionId, turnId: opts.turnId, status: "running" });
+      await new Promise((r) => {
+        if (signal.aborted) return r();
+        signal.addEventListener("abort", r, { once: true });
+        setTimeout(r, 800);
+      });
+      return { aborted: signal.aborted };
+    },
+  };
+  const agyAdapter = {
+    id: "agy-acp",
+    displayName: "Fake AGY",
+    supportsResume: true,
+    isAvailable: async () => ({ id: "agy-acp", displayName: "Fake AGY", available: true, supportsResume: true }),
+    runTurn: async () => ({ aborted: false }),
+  };
+  const registry = makeMockRegistry([adapter, agyAdapter]);
+  const modelCatalog = new ModelCatalogService();
+  const multiAccountSnap = {
+    defaultAccountId: "acct-unauth-default",
+    accounts: [
+      {
+        id: "acct-unauth-default",
+        isDefault: true,
+        authenticated: false,
+        defaultModel: "stale-unauth-model",
+        models: [{ id: "stale-unauth-model", label: "Stale Unauth" }],
+      },
+      {
+        id: "acct-auth-2",
+        isDefault: false,
+        authenticated: true,
+        defaultModel: "claude-sonnet-4-6",
+        models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }],
+      },
+    ],
+  };
+  const agyManager = {
+    isHubMode: () => false,
+    setCallbacks: () => {},
+    resolveHubAccountId: (id) => id ?? "acct-auth-2",
+    getRuntimeState: () => null,
+    closeSession: async (id) => {
+      agyClosedIds.push(id);
+    },
+    forgetSession: () => {},
+    shutdownAll: async () => {},
+    getCachedHubModelsSnapshot: () => multiAccountSnap,
+    getHubModelCatalog: async () => multiAccountSnap,
+  };
+
+  const sessionManager = new AgentSessionManager(registry, repo, undefined, undefined, () => ({
+    apiKey: "test-key",
+  }));
+  const taskManager = new BackgroundTaskManager({
+    repo,
+    redactContext: { getExactSecrets: () => [] },
+    callbacks: { onTaskUpdated: () => {}, onTaskFinished: () => {}, onPatternMatched: () => {} },
+  });
+  const scheduleManager = new ScheduleManager({
+    repo,
+    callbacks: { onScheduleUpdated: () => {}, onJobFired: () => {} },
+  });
+  const wakeupDispatcher = new WakeupDispatcher({
+    repo,
+    scheduleManager,
+    coalesceMs: 20,
+    host: {
+      isSessionBusy: (id) => sessionManager.isSessionActive(id),
+      isQueuePaused: (id) => sessionManager.isQueuePaused(id),
+      clearQueuePaused: (id) => sessionManager.clearQueuePaused(id),
+      hasQueuedMessages: (id) => sessionManager.hasQueuedMessages(id),
+      getRuntimeDefaultsSafe: () => ({ apiKey: "test-key" }),
+      runWakeupTurn: (p) => sessionManager.runTurn(p),
+      broadcast: (ev) => sessionManager.broadcastEvent(ev),
+    },
+  });
+  sessionManager.setTaskServices({
+    taskManager,
+    scheduleManager,
+    wakeupDispatcher,
+  });
+  const subagentManager = new SubagentManager({
+    repo,
+    sessionHost: {
+      isSessionActive: (id) => sessionManager.isSessionActive(id),
+      isSessionDeleting: () => deletingParent,
+      getSessionWithLiveState: (id, opts) => sessionManager.getSessionWithLiveState(id, opts),
+      runTurn: (p, opts) => sessionManager.runTurn(p, opts),
+      abortTurn: (id) => sessionManager.abortTurn(id),
+      abortAndWait: (id, ms) => sessionManager.abortAndWait(id, ms),
+      pauseQueue: (id) => sessionManager.pauseQueue(id),
+      clearQueue: (id) => sessionManager.clearQueue(id),
+      enqueueMessage: (p) => sessionManager.enqueueMessage(p),
+      sendQueuedNow: (id, msgId, opts) => sessionManager.sendQueuedNow(id, msgId, opts),
+      getRuntimeDefaultsSafe: () => sessionManager.getRuntimeDefaultsSafe(),
+      broadcast: (ev) => sessionManager.broadcastEvent(ev),
+    },
+    wakeupDispatcher,
+    registry,
+    agyManager,
+    taskManager,
+    scheduleManager,
+    modelCatalog,
+    config: {
+      tokenPlanApiKey: "test-key",
+      enabledModels: [],
+      defaultAdapter: "agy-acp",
+      defaultModel: "claude-sonnet-4-6",
+    },
+  });
+
+  try {
+    // 1) Multi-account catalog skips unauthenticated default account
+    const catalogs = await subagentManager.listValidModels({ provider: "agy-acp" });
+    assert.equal(catalogs[0]?.models.some((m) => m.id === "stale-unauth-model"), false);
+    assert.equal(catalogs[0]?.defaultModel, "claude-sonnet-4-6");
+
+    // 2) permissionMode rank cap
+    const planParent = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Plan Parent",
+      adapterId: "agy-acp",
+      model: "claude-sonnet-4-6",
+      permissionMode: "plan",
+    });
+    const subUnderPlan = await subagentManager.spawnSubagent(
+      { sessionId: planParent.id, turnId: "pt-1", permissionMode: "bypassPermissions" },
+      { role: "Auditor", prompt: "Inspect", permissionMode: "bypassPermissions" },
+    );
+    assert.equal(subUnderPlan.permissionMode, "plan");
+
+    const defaultParent = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Default Parent",
+      adapterId: "agy-acp",
+      model: "claude-sonnet-4-6",
+      permissionMode: "default",
+    });
+    const subUnderDefault = await subagentManager.spawnSubagent(
+      { sessionId: defaultParent.id, turnId: "dt-1", permissionMode: "default" },
+      {
+        role: "Worker",
+        prompt: "Audit code",
+        adapterId: "agy-acp",
+        model: "claude-sonnet-4-6",
+        permissionMode: "bypassPermissions",
+      },
+    );
+    assert.equal(subUnderDefault.permissionMode, "default");
+    assert.equal(subUnderDefault.accountId, "acct-auth-2");
+
+    // 3) closeSubagent clears queued msgs, cancels schedules, closes AGY session, and prevents wakeups
+    const codexSubParent = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Codex Parent",
+      adapterId: "codex-openai",
+      model: "gpt-5.4",
+      permissionMode: "acceptEdits",
+    });
+    const subForClose = await subagentManager.spawnSubagent(
+      { sessionId: codexSubParent.id, turnId: "ct-1", permissionMode: "acceptEdits" },
+      { role: "Cleanup Target", prompt: "Hold turn open" },
+    );
+    await waitUntil(() => spawnedTurnCount >= 1);
+    sessionManager.enqueueMessage({
+      sessionId: subForClose.subagentId,
+      prompt: "Should be cleared",
+      adapterId: "codex-openai",
+      model: "gpt-5.4",
+      permissionMode: "acceptEdits",
+    });
+    const job = scheduleManager.createSchedule({
+      sessionId: subForClose.subagentId,
+      durationSeconds: 60,
+      prompt: "Should cancel",
+    });
+    assert.equal(repo.listQueuedMessages(subForClose.subagentId).length, 1);
+
+    const closedRes = await subagentManager.closeSubagent(
+      { sessionId: codexSubParent.id },
+      subForClose.subagentId,
+    );
+    assert.equal(closedRes.subagent?.status, "closed");
+    assert.equal(repo.listQueuedMessages(subForClose.subagentId).length, 0);
+    assert.ok(agyClosedIds.includes(subForClose.subagentId));
+    assert.equal(repo.getScheduledJob(job.id)?.status, "cancelled");
+
+    const turnsBeforeWake = spawnedTurnCount;
+    wakeupDispatcher.enqueueScheduleFired({ ...job, sessionId: subForClose.subagentId });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(spawnedTurnCount, turnsBeforeWake, "closed subagent must never execute wakeups");
+
+    // 4) isSessionDeleting prevents spawning
+    deletingParent = true;
+    await assert.rejects(
+      () =>
+        subagentManager.spawnSubagent(
+          { sessionId: defaultParent.id, turnId: "dt-2", permissionMode: "default" },
+          { role: "Blocked", prompt: "Should fail" },
+        ),
+      /being deleted/,
+    );
+  } finally {
+    await sessionManager.abortAllAndShutdown();
+    wakeupDispatcher.disposeAll();
+    scheduleManager.shutdownAll();
+    await taskManager.shutdownAll(500);
+    closeStudioDatabase(db);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

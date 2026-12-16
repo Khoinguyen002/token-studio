@@ -33,6 +33,7 @@ import {
   type UsageMetrics,
 } from "@studio/protocol";
 import { requestSessionTitle } from "./title.js";
+import { TurnToolGate } from "./turn-tool-gate.js";
 import { extractArtifactsFromStoredTurns, mergeAgyArtifacts } from "../agy/helpers.js";
 import { loadStoredConfig } from "../config.js";
 import type { StudioRepository } from "../db/repository.js";
@@ -55,6 +56,9 @@ import type { TaskMcpServer } from "../tasks/mcp-server.js";
 import type { ScheduleManager } from "../tasks/schedule-manager.js";
 import type { BackgroundTaskManager } from "../tasks/task-manager.js";
 import type { WakeupDispatcher } from "../tasks/wakeup-dispatcher.js";
+import type { ConversationsMcpServer } from "../conversations/mcp-server.js";
+import type { SubagentManager } from "../subagents/manager.js";
+import type { SubagentMcpServer } from "../subagents/mcp-server.js";
 
 export interface SessionObservability {
   store: LogStore;
@@ -69,6 +73,9 @@ export interface SessionTaskServices {
   mcpServer: TaskMcpServer;
   nodeMcpServer?: import("../nodes/mcp-server.js").NodeMcpServer;
   extMcpProxy?: import("../extensions/mcp-proxy.js").ExtMcpProxy;
+  conversationsMcpServer?: ConversationsMcpServer;
+  subagentMcpServer?: SubagentMcpServer;
+  subagentManager?: SubagentManager;
   sfClient?: import("../nodes/sf-client.js").SfClient;
   agyManager?: import("../agy/runtime-manager.js").AgyAcpRuntimeManager;
   codexOpenAiService?: import("../codex-openai/service.js").CodexOpenAiService;
@@ -131,6 +138,35 @@ function nodeWorkPromptBlock(
       ? `- node_exec and remote run_background_command run powershell.exe (-NoProfile -NonInteractive -Command); UTF-8 output encoding is already enabled automatically (no need to prepend [Console]::OutputEncoding).`
       : `- node_exec and remote run_background_command run bash on Linux/macOS nodes and powershell.exe (-NoProfile -NonInteractive -Command) on Windows nodes; pick command syntax accordingly.`,
     `- If a node tool reports the node is offline, stop and tell the user to run the connect command on that machine.`,
+  ].join("\n");
+}
+
+function conversationsPromptBlock(): string {
+  return [
+    "[HUB CONVERSATIONS SEARCH (studio_conversations MCP)]",
+    "You have MCP tools under `studio_conversations` (`search_conversations`, `get_conversation`, `read_conversation_turn`) to search and read any K Studio conversation across the Hub.",
+    "- Prefer these tools instead of writing ad-hoc SQLite queries or scripts against `studio.db` when inspecting, checking, or reviewing other conversations by ID or topic.",
+    "- Supports full session UUIDs or unambiguous >=6-char ID prefixes, plus FTS5 keyword search across prompts, responses, errors, and tool calls.",
+  ].join("\n");
+}
+
+function subagentPromptBlock(session: SessionSummary): string {
+  if (session.sessionType === "sub") {
+    return [
+      "[HUB SUBAGENT CONTEXT (studio_subagent MCP)]",
+      `You are a K Studio subagent session (role: ${session.subagentRole || "subagent"}, subagentId: ${session.id}) spawned by parent session ${session.parentSessionId || "(unknown)"}.`,
+      "- You work directly with the project/node/tools configured for this turn.",
+      "- When you finish your turn, your summary/result is automatically delivered to the parent session.",
+      "- If you need urgent guidance or want to report intermediate progress mid-turn, use `studio_subagent:message_parent`.",
+      "- You cannot spawn nested subagents from a subagent session.",
+    ].join("\n");
+  }
+  return [
+    "[HUB SUBAGENTS (studio_subagent MCP)]",
+    "You have MCP tools under `studio_subagent` (`list_subagent_models`, `spawn_subagent`, `send_to_subagent`, `list_subagents`, `read_subagent`, `wait_subagent`, `stop_subagent`, `close_subagent`) to orchestrate K Studio subagent sessions.",
+    "- Call `studio_subagent:list_subagent_models` when you need live/available provider IDs, accounts, model IDs, or supported thinkingLevels.",
+    "- Each subagent runs as its own K Studio sub-session (`session_type='sub'`) observable live in the Subagents split tab.",
+    "- Prefer letting a subagent run asynchronously and finishing your turn (or doing independent work) instead of calling `wait_subagent`, unless you truly must block. Never use `wait_subagent` while blocking on a single-slot provider pool shared with the child subagent.",
   ].join("\n");
 }
 
@@ -353,7 +389,7 @@ function buildCompactInputTranscript(
 }
 
 function canAutoUpdateSessionTitle(session: SessionSummary): boolean {
-  if (session.archived || session.titleLocked) return false;
+  if (session.sessionType === "sub" || session.archived || session.titleLocked) return false;
   const trimmed = session.title.trim();
   if (!trimmed || DEFAULT_UNTITLED.has(trimmed) || trimmed.startsWith("Session ")) {
     return true;
@@ -382,12 +418,20 @@ function pickCompactModel(
 
 interface ActiveTurnRuntime {
   sessionId: string;
+  parentSessionId?: string | null;
   turnId: string;
   seq: number;
   workDir: string;
   permissionMode: PermissionMode;
   status: "queued" | "running";
   abortController: AbortController;
+  mcpAbortController: AbortController;
+  toolGate: TurnToolGate;
+  pendingSendNow?: {
+    messageId: string;
+    requestedAt: number;
+    phase: "draining" | "aborting";
+  };
   startedAt: number;
   eventSeq: number;
   thinking: string;
@@ -591,6 +635,8 @@ export class AgentSessionManager {
         permissionMode: session.permissionMode,
         status: "running",
         abortController: new AbortController(),
+        mcpAbortController: new AbortController(),
+        toolGate: new TurnToolGate(),
         startedAt,
         eventSeq: 0,
         thinking: "",
@@ -600,6 +646,7 @@ export class AgentSessionManager {
         permissions: [],
         dirty: false,
         flushTimer: null,
+        parentSessionId: session.parentSessionId,
         donePromise: Promise.resolve(),
         thinkingDeltaCount: 0,
         textDeltaCount: 0,
@@ -837,7 +884,7 @@ export class AgentSessionManager {
     const counts = new Map<string, number>();
     for (const rt of this.activeTurns.values()) {
       const session = this.repo.getSession(rt.sessionId);
-      if (session?.projectId) {
+      if (session?.projectId && session.sessionType !== "sub") {
         counts.set(session.projectId, (counts.get(session.projectId) ?? 0) + 1);
       }
     }
@@ -845,12 +892,23 @@ export class AgentSessionManager {
   }
 
   enrichSessionSummary(summary: SessionSummary): SessionSummary {
-    const rt = this.activeTurns.get(summary.id);
-    if (!rt) return summary;
+    const rt = this.activeTurns.get(summary.id) ?? this.autonomousTurns.get(summary.id);
+    let runningSubagentCount = summary.runningSubagentCount;
+    if (summary.sessionType !== "sub" && (summary.subagentCount ?? 0) > 0) {
+      const liveIds = new Set<string>();
+      for (const [id, activeRt] of this.activeTurns) {
+        if (activeRt.parentSessionId === summary.id) liveIds.add(id);
+      }
+      for (const [id, autoRt] of this.autonomousTurns) {
+        if (autoRt.parentSessionId === summary.id) liveIds.add(id);
+      }
+      runningSubagentCount = liveIds.size;
+    }
+    if (!rt && runningSubagentCount === summary.runningSubagentCount) return summary;
     return {
       ...summary,
-      activeStatus: rt.status,
-      activeTurnId: rt.turnId,
+      ...(rt ? { activeStatus: rt.status, activeTurnId: rt.turnId } : {}),
+      ...(runningSubagentCount !== undefined ? { runningSubagentCount } : {}),
     };
   }
 
@@ -860,8 +918,13 @@ export class AgentSessionManager {
   ): SessionDetail | null {
     const detail = this.repo.getSessionWithTurns(sessionId, options);
     if (!detail) return null;
+    const enrichedSummary = this.enrichSessionSummary(detail);
     const rt = this.activeTurns.get(sessionId) ?? this.autonomousTurns.get(sessionId);
-    if (!rt) return detail;
+    if (!rt) {
+      return enrichedSummary.runningSubagentCount !== detail.runningSubagentCount
+        ? { ...detail, runningSubagentCount: enrichedSummary.runningSubagentCount }
+        : detail;
+    }
 
     const turns = detail.turns.map((t) =>
       t.id === rt.turnId
@@ -883,8 +946,19 @@ export class AgentSessionManager {
 
     return {
       ...detail,
+      runningSubagentCount: enrichedSummary.runningSubagentCount,
       activeStatus: rt.status,
       activeTurnId: rt.turnId,
+      ...(rt.pendingSendNow
+        ? {
+            pendingSendNow: {
+              messageId: rt.pendingSendNow.messageId,
+              requestedAt: rt.pendingSendNow.requestedAt,
+              phase: rt.pendingSendNow.phase,
+              waitingTools: rt.toolGate.getInFlightToolNames(),
+            },
+          }
+        : {}),
       turns,
     };
   }
@@ -893,7 +967,18 @@ export class AgentSessionManager {
     const rt = this.activeTurns.get(sessionId);
     if (!rt) return false;
     // Manual Stop: do not auto-start the next queued message behind the user's back.
+    rt.toolGate.cancelDrain();
+    if (rt.pendingSendNow) {
+      rt.pendingSendNow = undefined;
+      this.broadcast({
+        type: "send_now_updated",
+        sessionId,
+        messageId: null,
+        phase: null,
+      });
+    }
     this.queuePaused.add(sessionId);
+    rt.mcpAbortController.abort();
     rt.abortController.abort();
     return true;
   }
@@ -905,6 +990,17 @@ export class AgentSessionManager {
       clearTimeout(rt.flushTimer);
       rt.flushTimer = null;
     }
+    rt.toolGate.cancelDrain();
+    if (rt.pendingSendNow) {
+      rt.pendingSendNow = undefined;
+      this.broadcast({
+        type: "send_now_updated",
+        sessionId,
+        messageId: null,
+        phase: null,
+      });
+    }
+    rt.mcpAbortController.abort();
     rt.abortController.abort();
     await Promise.race([
       rt.donePromise,
@@ -913,6 +1009,21 @@ export class AgentSessionManager {
   }
 
   // ---- Per-session message queue ----
+
+  isSessionDeleting(sessionId: string): boolean {
+    return this.deletingSessions.has(sessionId);
+  }
+
+  pauseQueue(sessionId: string): void {
+    this.queuePaused.add(sessionId);
+  }
+
+  clearQueue(sessionId: string): void {
+    const removed = this.repo.clearQueuedMessages(sessionId);
+    if (removed > 0) {
+      this.broadcastQueueUpdated(sessionId);
+    }
+  }
 
   private broadcastQueueUpdated(sessionId: string): void {
     this.broadcast({
@@ -935,6 +1046,10 @@ export class AgentSessionManager {
     if (this.compactingSessions.has(sessionId)) return;
     const session = this.repo.getSession(sessionId);
     if (!session) return;
+    if (session.subagentClosed) {
+      this.clearQueue(sessionId);
+      return;
+    }
     // Leave messages queued (visible in UI) when the workdir is gone; runTurn would reject them.
     if (!session.isScratch && !fs.existsSync(session.workDir)) return;
     const defaults = this.getRuntimeDefaults?.();
@@ -970,6 +1085,7 @@ export class AgentSessionManager {
     adapterId: AdapterId;
     model: string;
     permissionMode: PermissionMode;
+    trigger?: TurnTrigger;
     attachedContext?: AttachedContext[];
   }): QueuedMessage {
     if (this.deletingSessions.has(params.sessionId)) {
@@ -980,6 +1096,7 @@ export class AgentSessionManager {
     const item = this.repo.insertQueuedMessage({
       id: crypto.randomUUID(),
       sessionId: params.sessionId,
+      trigger: params.trigger,
       prompt: params.prompt,
       attachedContext: params.attachedContext,
       adapterId: params.adapterId,
@@ -996,16 +1113,37 @@ export class AgentSessionManager {
   removeQueuedMessage(sessionId: string, messageId: string): boolean {
     const msg = this.repo.getQueuedMessage(messageId);
     if (!msg || msg.sessionId !== sessionId) return false;
+    const rt = this.activeTurns.get(sessionId);
+    if (rt?.pendingSendNow?.messageId === messageId) {
+      rt.toolGate.cancelDrain();
+      rt.pendingSendNow = undefined;
+      this.broadcast({
+        type: "send_now_updated",
+        sessionId,
+        messageId: null,
+        phase: null,
+      });
+    }
     const deleted = this.repo.deleteQueuedMessage(messageId);
     if (deleted) this.broadcastQueueUpdated(sessionId);
     return deleted;
   }
 
-  /** Send a queued message immediately: aborts the active turn (if any), then runs it. */
+  /**
+   * Send a queued message immediately: gracefully drains any in-flight tool call
+   * on the active turn (unless `force: true`), aborts the active turn cleanly,
+   * then runs the target queued message next.
+   */
   async sendQueuedNow(
     sessionId: string,
     messageId: string,
-  ): Promise<{ ok: boolean; abortedActive: boolean }> {
+    opts?: { force?: boolean; drainTimeoutMs?: number },
+  ): Promise<{
+    ok: boolean;
+    state: "sent" | "draining" | "aborting";
+    abortedActive: boolean;
+    waitingTools: string[];
+  }> {
     if (this.deletingSessions.has(sessionId)) {
       throw new SessionQueueError("Session is being deleted.", 409);
     }
@@ -1023,24 +1161,93 @@ export class AgentSessionManager {
       throw new SessionQueueError("Missing Alibaba Token Plan API Key. Configure it in Settings first.", 400);
     }
 
-    const wasActive = this.activeTurns.has(sessionId);
-    if (wasActive) {
-      // Block the auto-drain scheduled by the aborted turn's finally from racing us.
-      this.queuePaused.add(sessionId);
-      await this.abortAndWait(sessionId, 4000);
+    const activeRt = this.activeTurns.get(sessionId);
+    if (activeRt) {
+      const requestedAt = Date.now();
+      if (opts?.force) {
+        activeRt.toolGate.cancelDrain();
+        activeRt.pendingSendNow = { messageId, requestedAt, phase: "aborting" };
+        this.broadcast({
+          type: "send_now_updated",
+          sessionId,
+          messageId,
+          phase: "aborting",
+          waitingTools: [],
+        });
+        activeRt.mcpAbortController.abort();
+        activeRt.abortController.abort();
+        return { ok: true, state: "aborting", abortedActive: true, waitingTools: [] };
+      }
+
+      if (activeRt.pendingSendNow?.phase === "aborting") {
+        activeRt.pendingSendNow = { messageId, requestedAt, phase: "aborting" };
+        this.broadcast({
+          type: "send_now_updated",
+          sessionId,
+          messageId,
+          phase: "aborting",
+          waitingTools: [],
+        });
+        return { ok: true, state: "aborting", abortedActive: true, waitingTools: [] };
+      }
+
+      activeRt.pendingSendNow = { messageId, requestedAt, phase: "draining" };
+      const drainRes = activeRt.toolGate.requestGracefulDrain({
+        timeoutMs: opts?.drainTimeoutMs ?? 20_000,
+        onReadyToAbort: () => {
+          const current = this.activeTurns.get(sessionId);
+          if (!current || current !== activeRt || !current.pendingSendNow) return;
+          current.pendingSendNow.phase = "aborting";
+          this.broadcast({
+            type: "send_now_updated",
+            sessionId,
+            messageId: current.pendingSendNow.messageId,
+            phase: "aborting",
+            waitingTools: [],
+          });
+          current.abortController.abort();
+        },
+        onForceTimeout: () => {
+          const current = this.activeTurns.get(sessionId);
+          if (!current || current !== activeRt || !current.pendingSendNow) return;
+          current.pendingSendNow.phase = "aborting";
+          this.broadcast({
+            type: "send_now_updated",
+            sessionId,
+            messageId: current.pendingSendNow.messageId,
+            phase: "aborting",
+            waitingTools: [],
+          });
+          current.mcpAbortController.abort();
+          current.abortController.abort();
+        },
+      });
+
+      const phase: "draining" | "aborting" = drainRes.draining ? "draining" : "aborting";
+      if (activeRt.pendingSendNow) {
+        activeRt.pendingSendNow.phase = phase;
+      }
+      if (drainRes.draining) {
+        this.broadcast({
+          type: "send_now_updated",
+          sessionId,
+          messageId,
+          phase: "draining",
+          waitingTools: drainRes.waitingTools,
+        });
+      }
+      return {
+        ok: true,
+        state: phase,
+        abortedActive: phase === "aborting",
+        waitingTools: drainRes.waitingTools,
+      };
     }
+
     const taken = this.repo.takeQueuedMessage(messageId);
     if (!taken) {
-      this.queuePaused.delete(sessionId);
       this.broadcastQueueUpdated(sessionId);
       throw new SessionQueueError("Queued message was already removed.", 409);
-    }
-    if (this.activeTurns.has(sessionId)) {
-      // Another send raced us to the slot — put the message back and bail.
-      this.repo.insertQueuedMessage({ ...taken });
-      this.queuePaused.delete(sessionId);
-      this.broadcastQueueUpdated(sessionId);
-      throw new SessionQueueError("Session vừa có turn khác chạy — thử lại.", 409);
     }
     this.queuePaused.delete(sessionId);
     this.broadcastQueueUpdated(sessionId);
@@ -1055,11 +1262,12 @@ export class AgentSessionManager {
           ? session.thinkingLevel
           : undefined,
       permissionMode: taken.permissionMode,
+      trigger: taken.trigger ?? "user",
       apiKey: defaults?.apiKey ?? "",
       globalSystemPrompt: defaults?.globalSystemPrompt,
       attachedContext: taken.attachedContext,
     });
-    return { ok: true, abortedActive: wasActive };
+    return { ok: true, state: "sent", abortedActive: false, waitingTools: [] };
   }
 
   // ---- Revert ----
@@ -1210,29 +1418,66 @@ export class AgentSessionManager {
     const session = this.repo.getSession(sessionId);
     if (!session) return false;
 
-    this.deletingSessions.add(sessionId);
+    const initialChildren = this.repo.listSubagents(sessionId);
+    const allIds = new Set<string>([sessionId, ...initialChildren.map((s) => s.id)]);
+    const childWorkDirs = new Map<string, { workDir: string; isScratch: boolean }>();
+    for (const c of initialChildren) {
+      childWorkDirs.set(c.id, { workDir: c.workDir, isScratch: c.isScratch });
+    }
+    for (const id of allIds) {
+      this.deletingSessions.add(id);
+    }
     try {
+      for (const id of allIds) {
+        this.taskServices?.wakeupDispatcher.clearSession(id);
+      }
       await this.abortAndWait(sessionId, 3000);
       this.settleAgyAutonomousTurn(sessionId);
-      await this.taskServices?.agyManager?.closeSession(sessionId);
-      this.taskServices?.agyManager?.forgetSession(sessionId);
-      await this.taskServices?.taskManager.killSessionTasks(sessionId);
-      this.taskServices?.scheduleManager.cancelSessionJobs(sessionId);
-      this.taskServices?.wakeupDispatcher.clearSession(sessionId);
+      const refreshedChildren = this.repo.listSubagents(sessionId);
+      for (const c of refreshedChildren) {
+        if (!allIds.has(c.id)) {
+          allIds.add(c.id);
+          this.deletingSessions.add(c.id);
+          this.taskServices?.wakeupDispatcher.clearSession(c.id);
+        }
+        if (!childWorkDirs.has(c.id)) {
+          childWorkDirs.set(c.id, { workDir: c.workDir, isScratch: c.isScratch });
+        }
+      }
+      await this.taskServices?.subagentManager?.abortChildrenOfParent(sessionId);
+      for (const id of allIds) {
+        if (id !== sessionId) {
+          this.settleAgyAutonomousTurn(id);
+        }
+        await this.taskServices?.agyManager?.closeSession(id);
+        this.taskServices?.agyManager?.forgetSession(id);
+        await this.taskServices?.taskManager.killSessionTasks(id);
+        this.taskServices?.scheduleManager.cancelSessionJobs(id);
+        this.taskServices?.wakeupDispatcher.clearSession(id);
+      }
       const deleted = this.repo.deleteSession(sessionId);
       if (deleted) {
-        this.obs?.store.deleteSessionLogs(sessionId);
-        safeRemoveAttachmentsDir(sessionId);
-        safeRemoveSessionArchivesDir(sessionId);
-        this.taskServices?.taskManager.removeSessionLogs(sessionId);
+        for (const id of allIds) {
+          this.obs?.store.deleteSessionLogs(id);
+          safeRemoveAttachmentsDir(id);
+          safeRemoveSessionArchivesDir(id);
+          this.taskServices?.taskManager.removeSessionLogs(id);
+        }
         if (session.isScratch) {
           safeRemoveScratchDir(session.workDir, session.id, true);
+        }
+        for (const [childId, info] of childWorkDirs) {
+          if (info.isScratch) {
+            safeRemoveScratchDir(info.workDir, childId, true);
+          }
         }
       }
       return deleted;
     } finally {
-      this.deletingSessions.delete(sessionId);
-      this.queuePaused.delete(sessionId);
+      for (const id of allIds) {
+        this.deletingSessions.delete(id);
+        this.queuePaused.delete(id);
+      }
     }
   }
 
@@ -1640,7 +1885,7 @@ export class AgentSessionManager {
         session.title.startsWith("Session ") ||
         (truncatedPrompt.length > 0 && session.title === truncatedPrompt));
     let codexTitlePlaceholder: string | undefined;
-    if (trigger === "user" && storedTurn.seq === 1 && titleIsAuto) {
+    if (trigger === "user" && storedTurn.seq === 1 && titleIsAuto && session.sessionType !== "sub") {
       const autoTitle = truncatedPrompt || session.title;
       this.repo.updateSession(session.id, { title: autoTitle, lastMessageAt: startedAt });
       this.broadcast({
@@ -1679,14 +1924,19 @@ export class AgentSessionManager {
     });
 
     const abortController = new AbortController();
+    const mcpAbortController = new AbortController();
+    const toolGate = new TurnToolGate();
     const rt: ActiveTurnRuntime = {
       sessionId: session.id,
+      parentSessionId: session.parentSessionId,
       turnId,
       seq: storedTurn.seq,
       workDir,
       permissionMode: params.permissionMode,
       status: initialStatus,
       abortController,
+      mcpAbortController,
+      toolGate,
       startedAt,
       eventSeq: 0,
       thinking: "",
@@ -1737,6 +1987,9 @@ export class AgentSessionManager {
           break;
         case "thinking_status":
           rt.blocks = applyThinkingStatus(rt.blocks, stamped);
+          if (stamped.phase === "started") {
+            rt.toolGate.onNextModelStepActivity();
+          }
           this.scheduleFlush(rt, false);
           break;
         case "thinking_delta": {
@@ -1757,6 +2010,7 @@ export class AgentSessionManager {
           break;
         }
         case "text_delta": {
+          rt.toolGate.onNextModelStepActivity();
           const now = Date.now();
           if (rt.firstTextDeltaAt === undefined) rt.firstTextDeltaAt = now;
           if (rt.lastTextDeltaAt !== undefined) {
@@ -1783,6 +2037,7 @@ export class AgentSessionManager {
         }
         case "tool_call": {
           const now = Date.now();
+          rt.toolGate.onAdapterToolCall(stamped.toolCallId, stamped.toolName);
           const existingTool = rt.tools.find((t) => t.id === stamped.toolCallId);
           if (/(?:^|:|__|\.)node_edit(?:_batch)?$/.test(stamped.toolName)) {
             traceEdit(editTrace, params.adapterId === "agy-acp" ? "acp" : "adapter", {
@@ -1828,6 +2083,16 @@ export class AgentSessionManager {
           break;
         }
         case "tool_result": {
+          rt.toolGate.onAdapterToolResult(stamped.toolCallId);
+          if (rt.pendingSendNow?.phase === "draining") {
+            this.broadcast({
+              type: "send_now_updated",
+              sessionId: session.id,
+              messageId: rt.pendingSendNow.messageId,
+              phase: "draining",
+              waitingTools: rt.toolGate.getInFlightToolNames(),
+            });
+          }
           const existing = rt.tools.find((t) => t.id === stamped.toolCallId);
           if (existing) {
             existing.output = stamped.output;
@@ -1922,6 +2187,9 @@ export class AgentSessionManager {
       status: initialStatus,
       timestamp: startedAt,
     });
+    if (session.sessionType === "sub") {
+      this.taskServices?.subagentManager?.onSubagentStateChanged(session);
+    }
 
     this.obs?.bus.info(
       "agent",
@@ -2086,6 +2354,8 @@ export class AgentSessionManager {
     let taskMcp: import("@studio/protocol").TaskMcpConfig | undefined;
     let nodeMcp: import("@studio/protocol").NodeMcpConfig | undefined;
     let extMcp: import("@studio/protocol").ExtMcpTurnConfig | undefined;
+    let conversationsMcp: import("@studio/protocol").ConversationsMcpConfig | undefined;
+    let subagentMcp: import("@studio/protocol").SubagentMcpConfig | undefined;
     const proxyConfig =
       requiresTokenPlanKey(params.adapterId) && this.obs && params.apiKey
         ? this.obs.proxy.issueTurnProxyConfig({
@@ -2179,6 +2449,9 @@ export class AgentSessionManager {
           turnId,
           status: "running",
         });
+        if (session.sessionType === "sub") {
+          this.taskServices?.subagentManager?.onSubagentStateChanged(session);
+        }
         this.obs?.bus.info("agent", "turn.start", `Turn #${storedTurn.seq} acquired concurrency slot`, {
           traceId,
           sessionId: session.id,
@@ -2225,6 +2498,7 @@ export class AgentSessionManager {
               nodeName: resolvedNodeName,
               nodePlatform: resolvedNodePlatform,
               nodeProjectPath,
+              turnGate: rt.toolGate,
             })
           : undefined;
 
@@ -2254,7 +2528,8 @@ export class AgentSessionManager {
           projectPath: nodeProjectPath,
           permissionMode: params.permissionMode,
           modelSupportsVision,
-          abortSignal: rt.abortController.signal,
+          abortSignal: rt.mcpAbortController.signal,
+          turnGate: rt.toolGate,
         });
       }
 
@@ -2288,7 +2563,29 @@ export class AgentSessionManager {
           turnId,
           workDir,
           servers: resolvedExt.mcpServers,
-          abortSignal: rt.abortController.signal,
+          abortSignal: rt.mcpAbortController.signal,
+          turnGate: rt.toolGate,
+        });
+      }
+
+      if (useHubMcp && this.taskServices?.conversationsMcpServer) {
+        conversationsMcp = this.taskServices.conversationsMcpServer.registerTurnToken({
+          sessionId: session.id,
+          turnId,
+          turnGate: rt.toolGate,
+        });
+      }
+
+      if (useHubMcp && this.taskServices?.subagentMcpServer) {
+        subagentMcp = this.taskServices.subagentMcpServer.registerTurnToken({
+          sessionId: session.id,
+          turnId,
+          sessionType: session.sessionType ?? "main",
+          parentSessionId: session.parentSessionId ?? null,
+          subagentRole: session.subagentRole ?? null,
+          permissionMode: params.permissionMode,
+          abortSignal: rt.mcpAbortController.signal,
+          turnGate: rt.toolGate,
         });
       }
 
@@ -2296,6 +2593,8 @@ export class AgentSessionManager {
         baseSystemPrompt,
         taskMcp ? backgroundTasksPromptBlock(Boolean(session.nodeId)) : "",
         nodeMcp ? nodeWorkPromptBlock(nodeMcp.nodeName, nodeProjectPath, nodeRecord?.platform) : "",
+        conversationsMcp ? conversationsPromptBlock() : "",
+        subagentMcp ? subagentPromptBlock(session) : "",
         resolvedExt.systemPromptAddition.trim(),
       ]
         .filter(Boolean)
@@ -2478,6 +2777,8 @@ export class AgentSessionManager {
             nodeMcp,
             taskMcp,
             extMcp,
+            conversationsMcp,
+            subagentMcp,
             prompt: promptText,
             model: params.model,
             thinkingLevel: resolvedThinkingLevel,
@@ -2616,6 +2917,8 @@ export class AgentSessionManager {
           taskMcp,
           nodeMcp,
           extMcp,
+          conversationsMcp,
+          subagentMcp,
           mcpServers: resolvedExt.mcpServers,
         },
         adapterEmit,
@@ -2647,6 +2950,10 @@ export class AgentSessionManager {
       }
     } finally {
       release?.();
+      const pendingSendNow = rt.pendingSendNow;
+      rt.pendingSendNow = undefined;
+      rt.toolGate.dispose();
+      rt.mcpAbortController.abort();
       if (proxyConfig && this.obs) {
         this.obs.proxy.releaseTurnProxyConfig(proxyConfig.ephemeralToken);
       }
@@ -2658,6 +2965,12 @@ export class AgentSessionManager {
       }
       if (extMcp && this.taskServices?.extMcpProxy) {
         this.taskServices.extMcpProxy.revokeTurnToken(extMcp.bearerToken);
+      }
+      if (conversationsMcp && this.taskServices?.conversationsMcpServer) {
+        this.taskServices.conversationsMcpServer.revokeTurnToken(conversationsMcp.bearerToken);
+      }
+      if (subagentMcp && this.taskServices?.subagentMcpServer) {
+        this.taskServices.subagentMcpServer.revokeTurnToken(subagentMcp.bearerToken);
       }
       if (rt.flushTimer) {
         clearTimeout(rt.flushTimer);
@@ -2907,7 +3220,80 @@ export class AgentSessionManager {
         lastMessageAt: finishedAt,
       });
 
-      this.scheduleQueueDrain(session.id);
+      let launchedFollowup = false;
+      if (pendingSendNow) {
+        this.broadcast({
+          type: "send_now_updated",
+          sessionId: session.id,
+          messageId: null,
+          phase: null,
+        });
+        const taken =
+          !this.shuttingDown && !this.deletingSessions.has(session.id)
+            ? this.repo.takeQueuedMessage(pendingSendNow.messageId)
+            : null;
+        if (taken) {
+          launchedFollowup = true;
+          this.queuePaused.delete(session.id);
+          this.broadcastQueueUpdated(session.id);
+          const defaults = this.getRuntimeDefaults?.();
+          const latestSession = this.repo.getSession(session.id) ?? session;
+          void this.runTurn(
+            {
+              sessionId: session.id,
+              prompt: taken.prompt,
+              adapterId: taken.adapterId,
+              model: taken.model,
+              thinkingLevel:
+                engineFamily(taken.adapterId) === engineFamily(latestSession.adapterId)
+                  ? latestSession.thinkingLevel
+                  : undefined,
+              permissionMode: taken.permissionMode,
+              trigger: taken.trigger ?? "user",
+              apiKey: defaults?.apiKey ?? "",
+              globalSystemPrompt: defaults?.globalSystemPrompt,
+              attachedContext: taken.attachedContext,
+            },
+            { fromQueue: true },
+          ).catch((err) => {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            this.obs?.bus.error(
+              "agent",
+              "send_now.launch_failed",
+              `Failed to start Send now turn: ${errMsg}`,
+              { sessionId: session.id },
+            );
+            if (session.sessionType === "sub") {
+              this.taskServices?.subagentManager?.onSubagentTurnFinished(session, {
+                seq: storedTurn.seq,
+                adapterId: params.adapterId,
+                model: params.model,
+                status: "error",
+                text: "",
+                error: errMsg,
+                durationMs,
+              });
+            }
+          });
+        } else if (!this.shuttingDown && !this.deletingSessions.has(session.id)) {
+          this.scheduleQueueDrain(session.id);
+        }
+      } else if (!this.shuttingDown && !this.deletingSessions.has(session.id)) {
+        this.scheduleQueueDrain(session.id);
+      }
+      if (!launchedFollowup && session.sessionType === "sub") {
+        this.taskServices?.subagentManager?.onSubagentTurnFinished(session, {
+          seq: storedTurn.seq,
+          adapterId: params.adapterId,
+          model: params.model,
+          status: finalStatus,
+          text: rt.text,
+          error: rt.error,
+          durationMs,
+        });
+      } else if (launchedFollowup && session.sessionType === "sub") {
+        this.taskServices?.subagentManager?.onSubagentStateChanged(session);
+      }
       this.taskServices?.wakeupDispatcher?.onTurnFinished(session.id);
       resolveDone();
     }

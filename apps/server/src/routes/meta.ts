@@ -62,6 +62,7 @@ import {
   upsertScopedPref,
   type SkillProjectTarget,
 } from "../extensions/manager.js";
+import { isBuiltinMcpName, isBuiltinSkillName } from "../extensions/builtins.js";
 import type { ServerDeps } from "./deps.js";
 
 export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
@@ -434,6 +435,12 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
   app.put("/api/extensions/skills/:name", async (c) => {
     const skillName = decodeURIComponent(c.req.param("name")).trim();
     if (!skillName) return c.json({ error: "Missing skill name" }, 400);
+    if (isBuiltinSkillName(skillName)) {
+      return c.json(
+        { error: `Built-in skill "${skillName}" is read-only and cannot be modified.` },
+        403,
+      );
+    }
 
     const parsed = UpdateSkillPrefBodySchema.safeParse(await c.req.json());
     if (!parsed.success) {
@@ -684,6 +691,12 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
     }
 
     const d = parsed.data;
+    if (isBuiltinMcpName(d.name)) {
+      return c.json(
+        { error: `Built-in MCP server "${d.name}" is read-only and cannot be edited or overridden.` },
+        403,
+      );
+    }
     if (RESERVED_MCP_NAMES.has(d.name.toLowerCase())) {
       return c.json(
         { error: `Name "${d.name}" is reserved for built-in Token Studio tools.` },
@@ -815,8 +828,8 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
   app.put("/api/extensions/mcp/:name/pref", async (c) => {
     const name = decodeURIComponent(c.req.param("name")).trim();
     if (!name) return c.json({ error: "Missing MCP server name" }, 400);
-    if (RESERVED_MCP_NAMES.has(name.toLowerCase())) {
-      return c.json({ error: `Name "${name}" is reserved` }, 400);
+    if (isBuiltinMcpName(name) || RESERVED_MCP_NAMES.has(name.toLowerCase())) {
+      return c.json({ error: `Built-in MCP server "${name}" is read-only.` }, 403);
     }
 
     const parsed = UpdateMcpPrefBodySchema.safeParse(await c.req.json());
@@ -928,6 +941,9 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
 
   app.delete("/api/extensions/mcp/:name", async (c) => {
     const name = decodeURIComponent(c.req.param("name")).trim();
+    if (isBuiltinMcpName(name) || RESERVED_MCP_NAMES.has(name.toLowerCase())) {
+      return c.json({ error: `Built-in MCP server "${name}" cannot be deleted.` }, 403);
+    }
     const scopeRes = McpScopeSchema.safeParse(c.req.query("scope") || "global");
     if (!scopeRes.success) {
       return c.json({ error: "Invalid MCP scope" }, 400);
@@ -967,6 +983,9 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
 
   app.post("/api/extensions/mcp/:name/test", async (c) => {
     const name = decodeURIComponent(c.req.param("name")).trim();
+    if (isBuiltinMcpName(name) || RESERVED_MCP_NAMES.has(name.toLowerCase())) {
+      return c.json({ error: `Built-in MCP server "${name}" is managed by Hub and does not support manual connection testing.` }, 403);
+    }
     let rawBody: unknown = {};
     try {
       const text = await c.req.text();

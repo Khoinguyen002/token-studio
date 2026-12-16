@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const TurnTriggerSchema = z.enum(["user", "wakeup", "schedule"]);
+export const TurnTriggerSchema = z.enum(["user", "wakeup", "schedule", "subagent"]);
 export type TurnTrigger = z.infer<typeof TurnTriggerSchema>;
 
 export const BackgroundTaskKindSchema = z.enum(["command", "daemon"]);

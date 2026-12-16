@@ -14,10 +14,12 @@ import {
   type PermissionMode,
   type ProjectRecord,
   type QueuedMessage,
+  type SendNowPendingState,
   type SessionDetail,
   type SessionSummary,
   type StoredTurn,
   type StudioEvent,
+  type SubagentSummary,
 } from "@studio/protocol";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { NotifyFn } from "../components/ToastViewport";
@@ -65,6 +67,28 @@ const ACTIVE_SESSION_STORAGE_KEY = "token_studio_active_session_id";
 const INITIAL_TURN_LIMIT = 12;
 const OLDER_TURN_PAGE_SIZE = 15;
 
+function sortSubagentSummaries(list: SubagentSummary[]): SubagentSummary[] {
+  return [...list].sort((a, b) => {
+    const ar = a.status === "running" || a.status === "queued" ? 0 : 1;
+    const br = b.status === "running" || b.status === "queued" ? 0 : 1;
+    if (ar !== br) return ar - br;
+    return b.lastMessageAt - a.lastMessageAt || b.createdAt - a.createdAt;
+  });
+}
+
+function mergeSubagentLists(
+  fetched: SubagentSummary[],
+  current: SubagentSummary[],
+): SubagentSummary[] {
+  if (current.length === 0) return sortSubagentSummaries(fetched);
+  const currentById = new Map(current.map((s) => [s.id, s]));
+  const merged = fetched.map((s) => {
+    const cur = currentById.get(s.id);
+    return cur && cur.updatedAt > s.updatedAt ? cur : s;
+  });
+  return sortSubagentSummaries(merged);
+}
+
 function applyDeltaChunkToTurn(turn: StoredTurn, chunk: PendingDeltaChunk): StoredTurn {
   const existingBlocks = turn.blocks ?? [];
   const res = appendTurnBlockDelta(
@@ -94,7 +118,7 @@ function applyDeltaChunkToTurn(turn: StoredTurn, chunk: PendingDeltaChunk): Stor
   return { ...turn, text: turn.text + sep + chunk.delta, blocks: res.blocks };
 }
 
-function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTurn {
+export function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTurn {
   if ("eventSeq" in event && event.eventSeq && turn.liveEventSeq && event.eventSeq <= turn.liveEventSeq) {
     return turn;
   }
@@ -256,6 +280,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     max: 10,
   });
   const [wsConnected, setWsConnected] = useState(false);
+  const [wsReconnectNonce, setWsReconnectNonce] = useState(0);
 
   // Per-session prompt drafts, attached editor context, and pending file uploads
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -266,6 +291,12 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   const [submittingSessionId, setSubmittingSessionId] = useState<string | null>(null);
   const [compactingSessionId, setCompactingSessionId] = useState<string | null>(null);
   const [queueBySession, setQueueBySession] = useState<Record<string, QueuedMessage[]>>({});
+  const [pendingSendNowBySession, setPendingSendNowBySession] = useState<
+    Record<string, SendNowPendingState | null>
+  >({});
+  const [subagentsBySession, setSubagentsBySession] = useState<Record<string, SubagentSummary[]>>(
+    {},
+  );
   const [tasksBySession, setTasksBySession] = useState<Record<string, BackgroundTaskSummary[]>>({});
   const [schedulesBySession, setSchedulesBySession] = useState<Record<string, ScheduledJobSummary[]>>({});
   const [wakeupPausedBySession, setWakeupPausedBySession] = useState<
@@ -277,6 +308,13 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   const [workspaceRefreshNonce, setWorkspaceRefreshNonce] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const rawSubscribersRef = useRef<Set<(ev: StudioEvent) => void>>(new Set());
+  const subscribeRawEvents = useCallback((fn: (ev: StudioEvent) => void) => {
+    rawSubscribersRef.current.add(fn);
+    return () => {
+      rawSubscribersRef.current.delete(fn);
+    };
+  }, []);
   const workspaceRefreshTimerRef = useRef<number | null>(null);
   const mutatingToolCallIdsRef = useRef<Set<string>>(new Set());
   const scheduleWorkspaceRefresh = useCallback(() => {
@@ -289,8 +327,14 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   const explicitSelectionRef = useRef(false);
   const activeSessionRef = useRef<SessionDetail | null>(activeSession);
+  const allSessionsRef = useRef<SessionSummary[]>(allSessions);
   const projectsRef = useRef<ProjectRecord[]>(projects);
   const pendingFilesRef = useRef<Record<string, PendingUploadFile[]>>(pendingFilesBySession);
+  const subagentsBySessionRef = useRef<Record<string, SubagentSummary[]>>(subagentsBySession);
+  const subagentsLoadedRef = useRef<Set<string>>(new Set());
+  const subagentsReqSeqRef = useRef<Record<string, number>>({});
+  const sendNowSeqRef = useRef<Record<string, number>>({});
+  const refreshSubagentsRef = useRef<(sessionId: string) => Promise<void>>(async () => {});
   const creatingDraftRef = useRef(false);
   const loadingOlderRef = useRef(false);
   const fetchAbortRef = useRef<AbortController | null>(null);
@@ -301,8 +345,10 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
 
   activeSessionIdRef.current = activeSessionId;
   activeSessionRef.current = activeSession;
+  allSessionsRef.current = allSessions;
   projectsRef.current = allProjects;
   pendingFilesRef.current = pendingFilesBySession;
+  subagentsBySessionRef.current = subagentsBySession;
 
   // Workspace scoping: Pure Hub shows only the active remote node's sessions.
   // The raw list stays intact so WS events belonging to other workspaces never
@@ -468,6 +514,11 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         }
 
         setActiveSession(hydrated);
+        sendNowSeqRef.current[sessionId] = (sendNowSeqRef.current[sessionId] ?? 0) + 1;
+        setPendingSendNowBySession((prev) => ({
+          ...prev,
+          [sessionId]: hydrated.pendingSendNow ?? null,
+        }));
         void api
           .listQueue(sessionId)
           .then((r) => {
@@ -486,6 +537,42 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             }
           })
           .catch(() => {});
+        if (hydrated.sessionType !== "sub") {
+          const reqSeq = (subagentsReqSeqRef.current[sessionId] =
+            (subagentsReqSeqRef.current[sessionId] ?? 0) + 1);
+          void api
+            .listSubagents(sessionId)
+            .then((r) => {
+              if (!ac.signal.aborted && subagentsReqSeqRef.current[sessionId] === reqSeq) {
+                subagentsLoadedRef.current.add(sessionId);
+                const merged = mergeSubagentLists(
+                  r.subagents,
+                  subagentsBySessionRef.current[sessionId] ?? [],
+                );
+                subagentsBySessionRef.current = {
+                  ...subagentsBySessionRef.current,
+                  [sessionId]: merged,
+                };
+                const runningCount = merged.filter(
+                  (s) => s.status === "running" || s.status === "queued",
+                ).length;
+                setSubagentsBySession((prev) => ({ ...prev, [sessionId]: merged }));
+                setAllSessions((ss) =>
+                  ss.map((s) =>
+                    s.id === sessionId
+                      ? { ...s, subagentCount: merged.length, runningSubagentCount: runningCount }
+                      : s,
+                  ),
+                );
+                setActiveSession((act) =>
+                  act && act.id === sessionId
+                    ? { ...act, subagentCount: merged.length, runningSubagentCount: runningCount }
+                    : act,
+                );
+              }
+            })
+            .catch(() => {});
+        }
       } catch (err) {
         if ((err as Error).name === "AbortError") return;
         hydratingSessionIdRef.current = null;
@@ -620,6 +707,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         if (wasReconnect) {
           // Reconnects are routine (idle proxy timeouts, mobile network blips):
           // resync silently instead of toasting "connected" every time.
+          setWsReconnectNonce((n) => n + 1);
           void refreshLists();
           if (activeSessionIdRef.current && activeSessionIdRef.current !== DRAFT_SESSION_ID) {
             void loadSessionDetail(activeSessionIdRef.current);
@@ -668,6 +756,14 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           return;
         }
 
+        for (const listener of rawSubscribersRef.current) {
+          try {
+            listener(event);
+          } catch {
+            // isolate drawer listener errors
+          }
+        }
+
         if (event.type === "turn_start" && event.clientTurnId) {
           sendTracer.ack(event.clientTurnId, event.turnId);
         }
@@ -710,6 +806,68 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
 
         if (event.type === "queue_updated") {
           setQueueBySession((prev) => ({ ...prev, [event.sessionId]: event.items }));
+          return;
+        }
+
+        if (event.type === "send_now_updated") {
+          sendNowSeqRef.current[event.sessionId] =
+            (sendNowSeqRef.current[event.sessionId] ?? 0) + 1;
+          setPendingSendNowBySession((prev) => ({
+            ...prev,
+            [event.sessionId]: event.phase
+              ? {
+                  messageId: event.messageId ?? prev[event.sessionId]?.messageId ?? "",
+                  requestedAt: prev[event.sessionId]?.requestedAt ?? Date.now(),
+                  phase: event.phase,
+                  waitingTools: event.waitingTools ?? [],
+                }
+              : null,
+          }));
+          return;
+        }
+
+        if (event.type === "subagent_updated") {
+          const parentId = event.parentSessionId;
+          const prevList = subagentsBySessionRef.current[parentId] ?? [];
+          const filtered = prevList.filter((s) => s.id !== event.subagent.id);
+          const next = sortSubagentSummaries([event.subagent, ...filtered]);
+          subagentsBySessionRef.current = {
+            ...subagentsBySessionRef.current,
+            [parentId]: next,
+          };
+          const runningCount = next.filter(
+            (s) => s.status === "running" || s.status === "queued",
+          ).length;
+          setSubagentsBySession((prev) => ({ ...prev, [parentId]: next }));
+
+          const isLoaded = subagentsLoadedRef.current.has(parentId);
+          if (!isLoaded && activeSessionIdRef.current === parentId) {
+            void refreshSubagentsRef.current(parentId);
+          }
+          setAllSessions((ss) =>
+            ss.map((s) =>
+              s.id === parentId
+                ? {
+                    ...s,
+                    subagentCount: isLoaded ? next.length : Math.max(s.subagentCount ?? 0, next.length),
+                    runningSubagentCount: isLoaded
+                      ? runningCount
+                      : Math.max(s.runningSubagentCount ?? 0, runningCount),
+                  }
+                : s,
+            ),
+          );
+          setActiveSession((act) =>
+            act && act.id === parentId
+              ? {
+                  ...act,
+                  subagentCount: isLoaded ? next.length : Math.max(act.subagentCount ?? 0, next.length),
+                  runningSubagentCount: isLoaded
+                    ? runningCount
+                    : Math.max(act.runningSubagentCount ?? 0, runningCount),
+                }
+              : act,
+          );
           return;
         }
 
@@ -919,11 +1077,14 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
               };
             }),
           );
-          // Mark unread badge if a background session completed or errored
-          if (activeSessionIdRef.current !== sid) {
+          sendNowSeqRef.current[sid] = (sendNowSeqRef.current[sid] ?? 0) + 1;
+          setPendingSendNowBySession((prev) => (prev[sid] ? { ...prev, [sid]: null } : prev));
+          // Mark unread badge if a background session completed or errored (ignore child subagents)
+          if (activeSessionIdRef.current !== sid && allSessionsRef.current.some((s) => s.id === sid)) {
             const badge: UnreadStatus = event.status === "error" ? "error" : "completed";
             setUnreadMap((prev) => ({ ...prev, [sid]: badge }));
           } else if (
+            activeSessionIdRef.current === sid &&
             !event.externalSessionId &&
             (event.status === "error" || event.status === "aborted")
           ) {
@@ -1528,6 +1689,18 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         delete next[sessionId];
         return next;
       });
+      setPendingSendNowBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+      setSubagentsBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
       if (activeSessionIdRef.current === sessionId) {
         const remaining = sessions.filter((s) => s.id !== sessionId);
         selectSession(remaining[0]?.id ?? null);
@@ -1855,10 +2028,21 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   );
 
   const sendQueuedNow = useCallback(
-    async (sessionId: string, messageId: string): Promise<boolean> => {
+    async (sessionId: string, messageId: string, opts?: { force?: boolean }): Promise<boolean> => {
+      const seqBefore = sendNowSeqRef.current[sessionId] ?? 0;
       try {
-        const res = await api.sendQueuedNow(sessionId, messageId);
-        if (res.abortedActive) {
+        const res = await api.sendQueuedNow(sessionId, messageId, opts);
+        if (res.state === "draining" && (sendNowSeqRef.current[sessionId] ?? 0) === seqBefore) {
+          setPendingSendNowBySession((prev) => ({
+            ...prev,
+            [sessionId]: {
+              messageId,
+              requestedAt: prev[sessionId]?.requestedAt ?? Date.now(),
+              phase: "draining",
+              waitingTools: res.waitingTools ?? [],
+            },
+          }));
+        } else if (res.abortedActive) {
           onToast("Đã dừng turn hiện tại — gửi ngay tin nhắn đã chọn.", "warning");
         }
         return true;
@@ -2052,6 +2236,39 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     setWakeupPausedBySession((prev) => ({ ...prev, [sessionId]: null }));
   }, []);
 
+  const refreshSubagents = useCallback(async (sessionId: string) => {
+    const reqSeq = (subagentsReqSeqRef.current[sessionId] =
+      (subagentsReqSeqRef.current[sessionId] ?? 0) + 1);
+    const res = await api.listSubagents(sessionId);
+    if (subagentsReqSeqRef.current[sessionId] !== reqSeq) return;
+    subagentsLoadedRef.current.add(sessionId);
+    const merged = mergeSubagentLists(
+      res.subagents,
+      subagentsBySessionRef.current[sessionId] ?? [],
+    );
+    subagentsBySessionRef.current = {
+      ...subagentsBySessionRef.current,
+      [sessionId]: merged,
+    };
+    const runningCount = merged.filter(
+      (s) => s.status === "running" || s.status === "queued",
+    ).length;
+    setSubagentsBySession((prev) => ({ ...prev, [sessionId]: merged }));
+    setAllSessions((ss) =>
+      ss.map((s) =>
+        s.id === sessionId
+          ? { ...s, subagentCount: merged.length, runningSubagentCount: runningCount }
+          : s,
+      ),
+    );
+    setActiveSession((act) =>
+      act && act.id === sessionId
+        ? { ...act, subagentCount: merged.length, runningSubagentCount: runningCount }
+        : act,
+    );
+  }, []);
+  refreshSubagentsRef.current = refreshSubagents;
+
   return {
     projects,
     sessions,
@@ -2065,18 +2282,23 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     activityMap,
     concurrency,
     wsConnected,
+    wsReconnectNonce,
     drafts,
     attachedBySession,
     pendingFilesBySession,
     submittingSessionId,
     compactingSessionId,
     queueBySession,
+    pendingSendNowBySession,
+    subagentsBySession,
     tasksBySession,
     schedulesBySession,
     wakeupPausedBySession,
     agyRuntimeBySession,
     workspaceRefreshNonce,
     refreshLists,
+    refreshSubagents,
+    subscribeRawEvents,
     refreshSessionTasks,
     killBackgroundTask,
     sendBackgroundTaskInput,

@@ -53,7 +53,31 @@ const STUDIO_NODE_TOOLS = [
   "node_exec",
 ] as const;
 
-const STUDIO_TASK_TOOLS = ["run_background_command", "manage_task", "schedule"] as const;
+const STUDIO_TASK_TOOLS = [
+  "run_background_command",
+  "manage_task",
+  "schedule",
+  "conversation_search",
+  "conversation_read_turn",
+] as const;
+
+const STUDIO_CONV_TOOLS = [
+  "search_conversations",
+  "get_conversation",
+  "read_conversation_turn",
+] as const;
+
+const STUDIO_SUBAGENT_TOOLS = [
+  "list_subagent_models",
+  "spawn_subagent",
+  "send_to_subagent",
+  "list_subagents",
+  "read_subagent",
+  "wait_subagent",
+  "stop_subagent",
+  "close_subagent",
+  "message_parent",
+] as const;
 
 function tomlKey(key: string): string {
   return /^[A-Za-z0-9_]+$/.test(key) ? key : JSON.stringify(key);
@@ -99,6 +123,8 @@ export function buildCodexOpenAiEnv(
   delete childEnv.ANTHROPIC_AUTH_TOKEN;
   delete childEnv.TOKEN_STUDIO_CODEX_KEY;
   delete childEnv.STUDIO_TASK_MCP_TOKEN;
+  delete childEnv.STUDIO_CONV_MCP_TOKEN;
+  delete childEnv.STUDIO_SUBAGENT_MCP_TOKEN;
   delete childEnv.STUDIO_NODE_MCP_TOKEN;
   delete childEnv.STUDIO_EXT_MCP_TOKEN;
 
@@ -141,7 +167,14 @@ export function buildCodexOpenAiTurnArgs(
   if (input.extMcp && input.extMcp.servers.length > 0) {
     const extEnvVar = input.extMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
     for (const srv of input.extMcp.servers) {
-      if (srv.name === "studio_tasks" || srv.name === "studio_node") continue;
+      if (
+        srv.name === "studio_tasks" ||
+        srv.name === "studio_node" ||
+        srv.name === "studio_conversations" ||
+        srv.name === "studio_subagent"
+      ) {
+        continue;
+      }
       const escapedExtUrl = escapeTomlString(srv.url);
       const toolsClause =
         srv.approveTools && srv.approveTools.length > 0
@@ -161,6 +194,26 @@ export function buildCodexOpenAiTurnArgs(
     args.push(
       "-c",
       `mcp_servers.studio_tasks={url="${escapedMcpUrl}",bearer_token_env_var="${envVar}",tools={${toolsExpr}}}`,
+    );
+  }
+
+  if (input.conversationsMcp) {
+    const escapedConvUrl = escapeTomlString(input.conversationsMcp.url);
+    const convEnvVar = input.conversationsMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
+    const convToolsExpr = STUDIO_CONV_TOOLS.map((t) => `${t}={approval_mode="approve"}`).join(",");
+    args.push(
+      "-c",
+      `mcp_servers.studio_conversations={url="${escapedConvUrl}",bearer_token_env_var="${convEnvVar}",tools={${convToolsExpr}}}`,
+    );
+  }
+
+  if (input.subagentMcp) {
+    const escapedSubUrl = escapeTomlString(input.subagentMcp.url);
+    const subEnvVar = input.subagentMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
+    const subToolsExpr = STUDIO_SUBAGENT_TOOLS.map((t) => `${t}={approval_mode="approve"}`).join(",");
+    args.push(
+      "-c",
+      `mcp_servers.studio_subagent={url="${escapedSubUrl}",bearer_token_env_var="${subEnvVar}",tools={${subToolsExpr}}}`,
     );
   }
 
@@ -785,6 +838,12 @@ export class CodexOpenAiAdapter implements AgentEngine {
     };
     if (input.taskMcp) {
       extraEnv[input.taskMcp.envVarName] = input.taskMcp.bearerToken;
+    }
+    if (input.conversationsMcp) {
+      extraEnv[input.conversationsMcp.envVarName] = input.conversationsMcp.bearerToken;
+    }
+    if (input.subagentMcp) {
+      extraEnv[input.subagentMcp.envVarName] = input.subagentMcp.bearerToken;
     }
     if (input.nodeMcp) {
       extraEnv[input.nodeMcp.envVarName] = input.nodeMcp.bearerToken;

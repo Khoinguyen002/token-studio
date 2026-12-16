@@ -3,8 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import type {
   AgyOrchestratorConfig,
+  ConversationsMcpConfig,
   ExtMcpTurnConfig,
   NodeMcpConfig,
+  SubagentMcpConfig,
   TaskMcpConfig,
 } from "@studio/protocol";
 import { ensureSharedDirSymlink, unlinkIfSymlink } from "../accounts/profile-store.js";
@@ -18,7 +20,12 @@ export interface AcpHttpMcpServerSpec {
 }
 
 const PURE_HUB_DENY_RULES = ["command(*)", "execute_url(*)"] as const;
-const PURE_HUB_ALLOW_RULES = ["mcp(studio_node/*)", "mcp(studio_tasks/*)"] as const;
+const PURE_HUB_ALLOW_RULES = [
+  "mcp(studio_node/*)",
+  "mcp(studio_tasks/*)",
+  "mcp(studio_conversations/*)",
+  "mcp(studio_subagent/*)",
+] as const;
 const LEGACY_PURE_HUB_ALLOW_RULES = new Set(["mcp(studio_node)", "mcp(studio_tasks)"]);
 
 export function getAgyHubHome(explicitHome?: string): string {
@@ -228,6 +235,8 @@ export function buildAgyHubEnv(
   delete out.TOKEN_PLAN_API_KEY;
   delete out.ALIBABA_TOKEN_PLAN_API_KEY;
   delete out.STUDIO_TASK_MCP_TOKEN;
+  delete out.STUDIO_CONV_MCP_TOKEN;
+  delete out.STUDIO_SUBAGENT_MCP_TOKEN;
   delete out.STUDIO_NODE_MCP_TOKEN;
   delete out.STUDIO_EXT_MCP_TOKEN;
   delete out.CODEX_HOME;
@@ -252,6 +261,8 @@ export function buildAgyHubEnv(
 export function buildAgyMcpServers(opts: {
   nodeMcp?: NodeMcpConfig;
   taskMcp?: TaskMcpConfig;
+  conversationsMcp?: ConversationsMcpConfig;
+  subagentMcp?: SubagentMcpConfig;
   extMcp?: ExtMcpTurnConfig;
 }): AcpHttpMcpServerSpec[] {
   const out: AcpHttpMcpServerSpec[] = [];
@@ -274,9 +285,34 @@ export function buildAgyMcpServers(opts: {
     });
   }
 
+  if (opts.conversationsMcp) {
+    out.push({
+      type: "http",
+      name: "studio_conversations",
+      url: opts.conversationsMcp.url,
+      headers: [{ name: "Authorization", value: `Bearer ${opts.conversationsMcp.bearerToken}` }],
+    });
+  }
+
+  if (opts.subagentMcp) {
+    out.push({
+      type: "http",
+      name: "studio_subagent",
+      url: opts.subagentMcp.url,
+      headers: [{ name: "Authorization", value: `Bearer ${opts.subagentMcp.bearerToken}` }],
+    });
+  }
+
   if (opts.extMcp && opts.extMcp.servers.length > 0) {
     for (const srv of opts.extMcp.servers) {
-      if (srv.name === "studio_node" || srv.name === "studio_tasks") continue;
+      if (
+        srv.name === "studio_node" ||
+        srv.name === "studio_tasks" ||
+        srv.name === "studio_conversations" ||
+        srv.name === "studio_subagent"
+      ) {
+        continue;
+      }
       out.push({
         type: "http",
         name: srv.name,
@@ -388,7 +424,37 @@ export function classifyHubAgyPermission(
         candidate.startsWith("mcp__studio_tasks__") ||
         candidate === "run_background_command" ||
         candidate === "manage_task" ||
-        candidate === "schedule")
+        candidate === "schedule" ||
+        candidate === "conversation_search" ||
+        candidate === "conversation_read_turn")
+    ) {
+      return "allow";
+    }
+    if (
+      allowedLower.has("studio_conversations") &&
+      (candidate.startsWith("studio_conversations") ||
+        candidate.startsWith("mcp_studio_conversations") ||
+        candidate.startsWith("mcp__studio_conversations__") ||
+        candidate === "search_conversations" ||
+        candidate === "get_conversation" ||
+        candidate === "read_conversation_turn")
+    ) {
+      return "allow";
+    }
+    if (
+      allowedLower.has("studio_subagent") &&
+      (candidate.startsWith("studio_subagent") ||
+        candidate.startsWith("mcp_studio_subagent") ||
+        candidate.startsWith("mcp__studio_subagent__") ||
+        candidate === "list_subagent_models" ||
+        candidate === "spawn_subagent" ||
+        candidate === "send_to_subagent" ||
+        candidate === "list_subagents" ||
+        candidate === "read_subagent" ||
+        candidate === "wait_subagent" ||
+        candidate === "stop_subagent" ||
+        candidate === "close_subagent" ||
+        candidate === "message_parent")
     ) {
       return "allow";
     }

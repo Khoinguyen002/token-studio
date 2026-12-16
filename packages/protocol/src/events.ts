@@ -102,6 +102,43 @@ export const QueuedMessageSchema = z.object({
 });
 export type QueuedMessage = z.infer<typeof QueuedMessageSchema>;
 
+export const SessionTypeSchema = z.enum(["main", "sub"]);
+export type SessionType = z.infer<typeof SessionTypeSchema>;
+
+export const SubagentStatusSchema = z.enum([
+  "queued",
+  "running",
+  "idle",
+  "completed",
+  "aborted",
+  "error",
+  "closed",
+]);
+export type SubagentStatus = z.infer<typeof SubagentStatusSchema>;
+
+export const SubagentSummarySchema = z.object({
+  id: z.string(),
+  parentSessionId: z.string(),
+  parentTurnId: z.string().optional(),
+  role: z.string(),
+  title: z.string(),
+  adapterId: AdapterIdSchema,
+  accountId: z.string().optional(),
+  model: z.string(),
+  thinkingLevel: z.string().optional(),
+  permissionMode: PermissionModeSchema,
+  status: SubagentStatusSchema,
+  closed: z.boolean(),
+  turnCount: z.number().int().nonnegative(),
+  activeTurnId: z.string().optional(),
+  lastTurnPreview: z.string().optional(),
+  lastTurnError: z.string().optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  lastMessageAt: z.number(),
+});
+export type SubagentSummary = z.infer<typeof SubagentSummarySchema>;
+
 export const StudioEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("turn_start"),
@@ -303,6 +340,18 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     type: z.literal("agy_runtime_updated"),
     sessionId: z.string(),
     runtime: AgySessionRuntimeStateSchema,
+  }),
+  z.object({
+    type: z.literal("subagent_updated"),
+    parentSessionId: z.string(),
+    subagent: SubagentSummarySchema,
+  }),
+  z.object({
+    type: z.literal("send_now_updated"),
+    sessionId: z.string(),
+    messageId: z.string().nullable(),
+    phase: z.enum(["draining", "aborting"]).nullable(),
+    waitingTools: z.array(z.string()).optional(),
   }),
 ]);
 

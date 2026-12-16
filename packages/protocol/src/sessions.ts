@@ -4,9 +4,23 @@ import {
   AdapterIdSchema,
   AttachedContextSchema,
   PermissionModeSchema,
+  SessionTypeSchema,
+  SubagentStatusSchema,
+  SubagentSummarySchema,
   type AdapterId,
+  type SessionType,
+  type SubagentStatus,
+  type SubagentSummary,
   type UsageMetrics,
 } from "./events.js";
+export {
+  SessionTypeSchema,
+  SubagentStatusSchema,
+  SubagentSummarySchema,
+  type SessionType,
+  type SubagentStatus,
+  type SubagentSummary,
+};
 import type { AttachedContext } from "./adapter.js";
 import type { TurnTrigger } from "./tasks.js";
 
@@ -209,6 +223,20 @@ export interface SessionSummary {
   activeTurnId?: string;
   runningTaskCount?: number;
   activeScheduleCount?: number;
+  sessionType?: SessionType;
+  parentSessionId?: string | null;
+  parentTurnId?: string | null;
+  subagentRole?: string | null;
+  subagentClosed?: boolean;
+  subagentCount?: number;
+  runningSubagentCount?: number;
+}
+
+export interface SendNowPendingState {
+  messageId: string;
+  phase: "draining" | "aborting";
+  waitingTools: string[];
+  requestedAt: number;
 }
 
 export interface SessionDetail extends SessionSummary {
@@ -217,6 +245,7 @@ export interface SessionDetail extends SessionSummary {
   totalTurns?: number;
   compactedSummary?: string;
   compactedArchivePath?: string;
+  pendingSendNow?: SendNowPendingState | null;
 }
 
 export interface SessionTurnsPage {

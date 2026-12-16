@@ -406,7 +406,7 @@ export function SettingsModal({
     setLoadingGlobalExtensions(true);
     try {
       const ext = await api.getExtensions({ refresh });
-      setGlobalSkills(ext.skills.filter((s) => s.source === "global"));
+      setGlobalSkills(ext.skills.filter((s) => s.source === "global" || s.source === "builtin"));
       setGlobalSkillsDir(ext.globalSkillsDir);
       setGlobalRules(ext.rules.filter((r) => r.source === "global"));
       setGlobalRulesDir(ext.globalRulesDir);

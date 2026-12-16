@@ -29,6 +29,12 @@ import {
   resolveNodeScopedPath,
 } from "../nodes/paths.js";
 import type { SfClient } from "../nodes/sf-client.js";
+import {
+  BUILTIN_SKILLS,
+  findBuiltinSkillByName,
+  getBuiltinMcpServers,
+  isBuiltinSkillName,
+} from "./builtins.js";
 
 export const KEEP_SECRET_PLACEHOLDER = "__KEEP__";
 const MAX_SKILL_CONTENT_BYTES = 24_000;
@@ -81,7 +87,7 @@ export interface ListSlashCommandsResult {
 interface InternalSkill {
   name: string;
   description: string;
-  source: "global" | "project";
+  source: "builtin" | "global" | "project";
   filePath: string;
   dirPath: string;
   aliases: string[];
@@ -154,7 +160,13 @@ export function getProjectRulesDir(workDir: string): string {
   return path.join(workDir, ".agents", "rules");
 }
 
-export const RESERVED_MCP_NAMES = new Set(["studio_tasks", "studio_node", "studio_mcp"]);
+export const RESERVED_MCP_NAMES = new Set([
+  "studio_tasks",
+  "studio_node",
+  "studio_mcp",
+  "studio_conversations",
+  "studio_subagent",
+]);
 const VAR_REF_REGEX = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const MAX_MCP_FILE_BYTES = 256_000;
 
@@ -1173,10 +1185,16 @@ export async function resolveScopedMcpServers(params: {
     }
   }
 
+  if (scope === "global") {
+    for (const builtinSrv of getBuiltinMcpServers()) {
+      effectiveServers.push(builtinSrv);
+    }
+  }
+
   effectiveServers.sort((a, b) => {
-    const aOwn = a.inherited ? 1 : 0;
-    const bOwn = b.inherited ? 1 : 0;
-    if (aOwn !== bOwn) return aOwn - bOwn;
+    const aRank = a.builtin ? 2 : a.inherited ? 1 : 0;
+    const bRank = b.builtin ? 2 : b.inherited ? 1 : 0;
+    if (aRank !== bRank) return aRank - bRank;
     return a.name.localeCompare(b.name);
   });
 
@@ -2240,7 +2258,7 @@ export function renameScopedPref<T>(
 
 function lookupSkillPref(
   prefs: Record<string, SkillPreference> | undefined,
-  skill: InternalSkill,
+  skill: Pick<InternalSkill, "name" | "aliases"> & { source: ExtensionScope },
   projectId?: string,
 ): SkillPreference | undefined {
   if (!prefs) return undefined;
@@ -2344,10 +2362,48 @@ async function discoverExtensionsInternal(
 
   const projectId = target?.projectId;
 
+  // Built-in skills (and their aliases) cannot be overridden or shadowed by global/project files.
+  for (const existingKey of [...skillsByNameLower.keys()]) {
+    if (isBuiltinSkillName(existingKey)) {
+      skillsByNameLower.delete(existingKey);
+    }
+  }
+  for (const b of BUILTIN_SKILLS) {
+    skillsByNameLower.set(b.name.toLowerCase(), {
+      name: b.name,
+      description: b.description,
+      source: "builtin",
+      filePath: `builtin://skills/${b.name}`,
+      dirPath: "builtin://skills",
+      aliases: [...b.aliases],
+      rawContent: b.rawContent,
+    });
+  }
+
   // Skills are strictly always on-demand (ignore any legacy loadMode in stored prefs).
   const skills = [...skillsByNameLower.values()]
     .map((s) => {
-      const pref = lookupSkillPref(prefs.skillPrefs, s, projectId);
+      if (s.source === "builtin") {
+        return {
+          name: s.name,
+          description: s.description,
+          source: s.source,
+          filePath: s.filePath,
+          dirPath: s.dirPath,
+          enabled: true,
+          loadMode: "on-demand" as const,
+          aliases: s.aliases.length > 0 ? s.aliases : undefined,
+          nodeId: s.nodeId,
+          builtin: true,
+          editable: false,
+          rawContent: s.rawContent,
+        };
+      }
+      const pref = lookupSkillPref(
+        prefs.skillPrefs,
+        { name: s.name, aliases: s.aliases, source: s.source },
+        projectId,
+      );
       return {
         name: s.name,
         description: s.description,
@@ -2362,7 +2418,10 @@ async function discoverExtensionsInternal(
       };
     })
     .sort((a, b) => {
-      if (a.source !== b.source) return a.source === "project" ? -1 : 1;
+      const rank = (src: "builtin" | "global" | "project") =>
+        src === "project" ? 0 : src === "global" ? 1 : 2;
+      const diff = rank(a.source) - rank(b.source);
+      if (diff !== 0) return diff;
       return a.name.localeCompare(b.name);
     });
 
@@ -2495,7 +2554,7 @@ export async function listSlashCommands(
   }
 
   for (const srv of resolvedMcp.effectiveServers) {
-    if (!srv.enabled || srv.needsApproval) continue;
+    if (!srv.enabled || srv.needsApproval || srv.builtin || srv.source === "builtin") continue;
     const tools = srv.cachedTools ?? [];
     items.push({
       id: `mcp:${srv.name}`,
@@ -2537,9 +2596,9 @@ function formatShortIndexDescription(desc: string, maxLen = 160): string {
 }
 
 export class ExtensionCrudError extends Error {
-  readonly status: 400 | 404 | 409;
+  readonly status: 400 | 403 | 404 | 409;
 
-  constructor(message: string, status: 400 | 404 | 409) {
+  constructor(message: string, status: 400 | 403 | 404 | 409) {
     super(message);
     this.name = "ExtensionCrudError";
     this.status = status;
@@ -2627,6 +2686,8 @@ export interface GlobalSkillDetail {
   content: string;
   filePath: string;
   enabled: boolean;
+  builtin?: boolean;
+  editable?: boolean;
 }
 
 export interface GlobalRuleDetail {
@@ -2642,17 +2703,34 @@ export function readGlobalSkillDetail(
   name: string,
   stored: StoredConfig,
 ): GlobalSkillDetail | null {
+  const builtin = findBuiltinSkillByName(name);
+  if (builtin) {
+    return {
+      name: builtin.name,
+      description: builtin.description,
+      content: builtin.content,
+      filePath: `builtin://skills/${builtin.name}`,
+      enabled: true,
+      builtin: true,
+      editable: false,
+    };
+  }
   const skill = findGlobalSkillByName(name);
   if (!skill) return null;
   assertPathStrictlyInside(getGlobalSkillsDir(), skill.filePath);
   const parsed = parseSkillFrontmatter(skill.rawContent, skill.name);
-  const pref = lookupSkillPref(stored.skillPrefs, skill, undefined);
+  const pref = lookupSkillPref(
+    stored.skillPrefs,
+    { ...skill, source: skill.source === "project" ? "project" : "global" },
+    undefined,
+  );
   return {
     name: skill.name,
     description: parsed.description,
     content: parsed.body,
     filePath: skill.filePath,
     enabled: pref?.enabled ?? true,
+    editable: true,
   };
 }
 
@@ -2666,6 +2744,12 @@ export function upsertGlobalSkill(input: {
   const nextName = input.name.trim();
   if (!nextName) {
     throw new ExtensionCrudError("Skill name is required", 400);
+  }
+  if (isBuiltinSkillName(nextName) || (input.originalName && isBuiltinSkillName(input.originalName))) {
+    throw new ExtensionCrudError(
+      `Built-in skill "${input.originalName || nextName}" is read-only and cannot be edited or overridden.`,
+      403,
+    );
   }
   const markdown = serializeExtensionMarkdown(nextName, input.description, input.content);
 
@@ -2735,6 +2819,9 @@ export function upsertGlobalSkill(input: {
 }
 
 export function deleteGlobalSkill(name: string): { deletedName: string } {
+  if (isBuiltinSkillName(name)) {
+    throw new ExtensionCrudError(`Built-in skill "${name}" cannot be deleted.`, 403);
+  }
   const rootDir = getGlobalSkillsDir();
   const existing = findGlobalSkillByName(name);
   if (!existing) {
@@ -3036,9 +3123,11 @@ export async function resolveTurnExtensions(params: {
         const shortDesc = formatShortIndexDescription(s.description);
         const suffix = shortDesc ? ` — ${shortDesc}` : "";
         indexLines.push(
-          isRemote && s.source === "global"
-            ? `- ${s.name} (global; invoke /${s.name})${suffix}`
-            : `- ${s.name} (${s.filePath})${suffix}`,
+          s.source === "builtin"
+            ? `- ${s.name} (built-in; invoke /${s.name})${suffix}`
+            : isRemote && s.source === "global"
+              ? `- ${s.name} (global; invoke /${s.name})${suffix}`
+              : `- ${s.name} (${s.filePath})${suffix}`,
         );
       }
     }

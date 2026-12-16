@@ -2,8 +2,11 @@ import type {
   AttachedContext,
   FileNode,
   GitStatusEntry,
+  StudioEvent,
+  SubagentSummary,
 } from "@studio/protocol";
 import {
+  Bot,
   ExternalLink,
   FileCode2,
   FolderTree,
@@ -32,6 +35,9 @@ const TerminalDrawer = lazyWithRetry(() =>
 const GitGraphView = lazyWithRetry(() =>
   import("./GitGraph").then((m) => ({ default: m.GitGraph })),
 );
+const SubagentsDrawer = lazyWithRetry(() =>
+  import("./SubagentsDrawer").then((m) => ({ default: m.SubagentsDrawer })),
+);
 
 function DrawerPaneFallback({ label }: { label: string }) {
   return (
@@ -41,7 +47,7 @@ function DrawerPaneFallback({ label }: { label: string }) {
   );
 }
 
-export type DrawerTab = "editor" | "terminal" | "git";
+export type DrawerTab = "editor" | "terminal" | "git" | "subagents";
 
 interface AuxiliaryDrawerProps {
   sessionId: string;
@@ -54,6 +60,18 @@ interface AuxiliaryDrawerProps {
   initialTab?: DrawerTab;
   /** Force a tab from outside (e.g. "Open terminal" in the chat header). */
   requestedTab?: { tab: DrawerTab; nonce: number } | null;
+  requestedSubagentId?: { id: string; nonce: number } | null;
+  subagents?: SubagentSummary[];
+  subscribeRawEvents?: (fn: (ev: StudioEvent) => void) => () => void;
+  wsReconnectNonce?: number;
+  onRefreshSubagents?: () => void;
+  onRespondPermission?: (
+    sessionId: string,
+    requestId: string,
+    optionId: string,
+    allow: boolean,
+  ) => Promise<void> | void;
+  onInspectTurn?: (turnId: string) => void;
   refreshNonce?: number;
   requestedFile: {
     path: string;
@@ -82,6 +100,13 @@ export function AuxiliaryDrawer({
   title,
   initialTab = "editor",
   requestedTab = null,
+  requestedSubagentId = null,
+  subagents = [],
+  subscribeRawEvents,
+  wsReconnectNonce = 0,
+  onRefreshSubagents,
+  onRespondPermission,
+  onInspectTurn,
   refreshNonce = 0,
   requestedFile,
   onAttachContext,
@@ -91,6 +116,7 @@ export function AuxiliaryDrawer({
   const [activeTab, setActiveTab] = useState<DrawerTab>(initialTab);
   const [terminalMounted, setTerminalMounted] = useState(initialTab === "terminal");
   const [gitMounted, setGitMounted] = useState(initialTab === "git");
+  const [subagentsMounted, setSubagentsMounted] = useState(initialTab === "subagents");
   const [showTree, setShowTree] = useState(true);
   const [tree, setTree] = useState<FileNode[]>([]);
   const [gitBranch, setGitBranch] = useState<string | undefined>(undefined);
@@ -104,8 +130,25 @@ export function AuxiliaryDrawer({
     setLastTabNonce(requestedTab.nonce);
     setActiveTab(requestedTab.tab);
   }
+  const [lastSubagentNonce, setLastSubagentNonce] = useState<number | null>(null);
+  const [forcedSubagentId, setForcedSubagentId] = useState<string | null>(null);
+  const [lastSessionId, setLastSessionId] = useState(sessionId);
+  if (sessionId !== lastSessionId) {
+    setLastSessionId(sessionId);
+    setForcedSubagentId(null);
+  }
+  if (requestedSubagentId && requestedSubagentId.nonce !== lastSubagentNonce) {
+    setLastSubagentNonce(requestedSubagentId.nonce);
+    setForcedSubagentId(requestedSubagentId.id);
+    setActiveTab("subagents");
+  }
   if (activeTab === "terminal" && !terminalMounted) setTerminalMounted(true);
   if (activeTab === "git" && !gitMounted) setGitMounted(true);
+  if (activeTab === "subagents" && !subagentsMounted) setSubagentsMounted(true);
+
+  const runningSubagentCount = subagents.filter(
+    (s) => s.status === "running" || s.status === "queued",
+  ).length;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sessionIdRef = useRef(sessionId);
@@ -546,6 +589,34 @@ export function AuxiliaryDrawer({
               variant="bare"
               size="auto"
               role="tab"
+              aria-selected={activeTab === "subagents"}
+              onClick={() => setActiveTab("subagents")}
+              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
+                activeTab === "subagents"
+                  ? "bg-agy-elevated text-zinc-100 shadow-xs"
+                  : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
+              }`}
+            >
+              <Bot className="w-3.5 h-3.5" />
+              <span>Subagents</span>
+              {subagents.length > 0 && (
+                <span
+                  className={cn(
+                    "text-[10px] font-mono px-1.5 py-px rounded-full",
+                    runningSubagentCount > 0
+                      ? "bg-amber-500/25 text-amber-200"
+                      : "bg-white/[0.08] text-zinc-300",
+                  )}
+                >
+                  {runningSubagentCount > 0 ? runningSubagentCount : subagents.length}
+                </span>
+              )}
+            </Button>
+
+            <Button
+              variant="bare"
+              size="auto"
+              role="tab"
               aria-selected={activeTab === "git"}
               onClick={() => setActiveTab("git")}
               className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
@@ -668,6 +739,28 @@ export function AuxiliaryDrawer({
               workspaceRoot={nodeId ? `node:${nodeId}:${workDir}` : workDir}
               title={nodeId ? "Remote Terminal" : "Terminal"}
               visible={visible && activeTab === "terminal"}
+            />
+          </Suspense>
+        )}
+      </div>
+
+      {/* Body: Subagents (mounts on first open, then stays mounted cleanly across tab switches) */}
+      <div className={`flex-1 min-h-0 flex flex-col ${activeTab === "subagents" ? "" : "hidden"}`}>
+        {subagentsMounted && (
+          <Suspense fallback={<DrawerPaneFallback label="Loading subagents" />}>
+            <SubagentsDrawer
+              key={sessionId}
+              parentSessionId={sessionId}
+              subagents={subagents}
+              selectedSubagentId={forcedSubagentId}
+              onSelectSubagent={(id) => setForcedSubagentId(id)}
+              subscribeRawEvents={subscribeRawEvents ?? (() => () => {})}
+              wsReconnectNonce={wsReconnectNonce}
+              onRefreshSubagents={onRefreshSubagents ?? (() => {})}
+              onRespondPermission={onRespondPermission}
+              onOpenFile={(relPath, opts) => void handleOpenFile(relPath, opts)}
+              onInspectTurn={onInspectTurn}
+              onNotify={onToast}
             />
           </Suspense>
         )}

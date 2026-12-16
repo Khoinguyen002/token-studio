@@ -38,6 +38,18 @@ export interface TaskMcpConfig {
   envVarName: string;
 }
 
+export interface ConversationsMcpConfig {
+  url: string;
+  bearerToken: string;
+  envVarName: string;
+}
+
+export interface SubagentMcpConfig {
+  url: string;
+  bearerToken: string;
+  envVarName: string;
+}
+
 export interface NodeMcpConfig {
   url: string;
   bearerToken: string;
@@ -78,6 +90,8 @@ export interface RunTurnInput {
   attachedContext?: AttachedContext[];
   proxyConfig?: ProxyConfig;
   taskMcp?: TaskMcpConfig;
+  conversationsMcp?: ConversationsMcpConfig;
+  subagentMcp?: SubagentMcpConfig;
   nodeMcp?: NodeMcpConfig;
   extMcp?: ExtMcpTurnConfig;
   mcpServers?: McpServerRuntimeConfig[];

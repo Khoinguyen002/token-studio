@@ -12,6 +12,8 @@ import {
   type SessionSummary,
   type RemoteNodeSummary,
   type SlashCommandItem,
+  type StudioEvent,
+  type SubagentSummary,
   type TokenPlanModel,
 } from "@studio/protocol";
 import { Laptop, RefreshCw, Server } from "lucide-react";
@@ -33,7 +35,7 @@ import {
 import { Button } from "./components/ui/Button";
 import { DRAFT_SESSION_ID, useStudioSessions } from "./hooks/useStudioSessions";
 import { useVisualViewport } from "./hooks/useVisualViewport";
-import { api, initClientToken, type HealthResponse } from "./lib/api";
+import { api, buildWsUrl, initClientToken, type HealthResponse } from "./lib/api";
 import {
   formatOrchestratorButtonLabel,
   isAgyOrchestratorModel,
@@ -193,7 +195,9 @@ function readWorkspaceTabParams(): {
       ? "terminal"
       : rawTab === "git" || rawTab === "changes"
         ? "git"
-        : "editor";
+        : rawTab === "subagents"
+          ? "subagents"
+          : "editor";
   const initialFile = params.get("file")?.trim() || null;
   return { sessionId, initialTab, initialFile };
 }
@@ -212,10 +216,49 @@ function StandaloneWorkspaceView({
   const [nodeId, setNodeId] = useState<string | null>(null);
   const [title, setTitle] = useState<string>("Workspace");
   const [error, setError] = useState<string | null>(null);
+  const [subagents, setSubagents] = useState<SubagentSummary[]>([]);
+  const [wsReconnectNonce, setWsReconnectNonce] = useState(0);
   const { toasts, showToast, dismissToast } = useToastQueue();
+  const wsRef = useRef<WebSocket | null>(null);
+  const rawSubscribersRef = useRef<Set<(ev: StudioEvent) => void>>(new Set());
+  const subscribeRawEvents = useCallback((fn: (ev: StudioEvent) => void) => {
+    rawSubscribersRef.current.add(fn);
+    return () => {
+      rawSubscribersRef.current.delete(fn);
+    };
+  }, []);
   const requestedFile = useMemo(
     () => (initialFile ? { path: initialFile, nonce: 1, sessionId } : null),
     [initialFile, sessionId],
+  );
+
+  const refreshSubagents = useCallback(async () => {
+    try {
+      const res = await api.listSubagents(sessionId);
+      setSubagents(res.subagents);
+    } catch {
+      // ignore transient standalone refresh error
+    }
+  }, [sessionId]);
+
+  const respondPermission = useCallback(
+    (targetSessionId: string, requestId: string, optionId: string, allow: boolean) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        showToast("WebSocket đang mất kết nối — không thể gửi phản hồi quyền.", "warning");
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          type: "permission_response",
+          sessionId: targetSessionId,
+          requestId,
+          optionId,
+          allow,
+        }),
+      );
+    },
+    [showToast],
   );
 
   useEffect(() => {
@@ -226,7 +269,7 @@ function StandaloneWorkspaceView({
       .then((res) => {
         if (cancelled) return;
         const s = res.session;
-        if (!s.workDirExists) {
+        if (!s.workDirExists && initialTab !== "subagents" && (s.subagentCount ?? 0) === 0) {
           setError(`Thư mục làm việc không còn tồn tại trên đĩa: ${s.workDir}`);
           return;
         }
@@ -235,6 +278,9 @@ function StandaloneWorkspaceView({
         setWorkDir(s.workDir);
         setNodeId(s.nodeId ?? null);
         document.title = `${label} — Workspace · K Studio`;
+        if (s.sessionType !== "sub") {
+          void refreshSubagents();
+        }
       })
       .catch((err) => {
         if (cancelled) return;
@@ -243,7 +289,67 @@ function StandaloneWorkspaceView({
     return () => {
       cancelled = true;
     };
-  }, [sessionId]);
+  }, [sessionId, initialTab, refreshSubagents]);
+
+  useEffect(() => {
+    let closed = false;
+    let hadConnected = false;
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
+
+    const connect = () => {
+      if (closed) return;
+      const ws = new WebSocket(buildWsUrl("/ws/agent"));
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        const wasReconnect = hadConnected;
+        hadConnected = true;
+        attempt = 0;
+        if (wasReconnect) {
+          setWsReconnectNonce((n) => n + 1);
+          void refreshSubagents();
+        }
+      };
+
+      ws.onmessage = (msg) => {
+        try {
+          const ev = JSON.parse(String(msg.data)) as StudioEvent;
+          if (ev.type === "subagent_updated" && ev.parentSessionId === sessionId) {
+            setSubagents((prev) => {
+              const filtered = prev.filter((s) => s.id !== ev.subagent.id);
+              return [ev.subagent, ...filtered].sort((a, b) => {
+                const ar = a.status === "running" || a.status === "queued" ? 0 : 1;
+                const br = b.status === "running" || b.status === "queued" ? 0 : 1;
+                if (ar !== br) return ar - br;
+                return b.lastMessageAt - a.lastMessageAt || b.createdAt - a.createdAt;
+              });
+            });
+          }
+          for (const sub of rawSubscribersRef.current) {
+            sub(ev);
+          }
+        } catch {
+          // ignore malformed event
+        }
+      };
+
+      ws.onclose = () => {
+        if (closed) return;
+        const delay = Math.min(8000, 600 * Math.pow(1.6, attempt));
+        attempt += 1;
+        reconnectTimer = window.setTimeout(connect, delay);
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+      wsRef.current = null;
+    };
+  }, [sessionId, refreshSubagents]);
 
   if (error) {
     return (
@@ -283,6 +389,11 @@ function StandaloneWorkspaceView({
           fullScreen
           title={title}
           initialTab={initialTab}
+          subagents={subagents}
+          subscribeRawEvents={subscribeRawEvents}
+          wsReconnectNonce={wsReconnectNonce}
+          onRefreshSubagents={() => void refreshSubagents()}
+          onRespondPermission={respondPermission}
           requestedFile={requestedFile}
           onToast={showToast}
         />
@@ -519,6 +630,10 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const [showDrawer, setShowDrawer] = useState(false);
   const [drawerTabRequest, setDrawerTabRequest] = useState<{
     tab: DrawerTab;
+    nonce: number;
+  } | null>(null);
+  const [requestedSubagentId, setRequestedSubagentId] = useState<{
+    id: string;
     nonce: number;
   } | null>(null);
   const [drawerMounted, setDrawerMounted] = useState(false);
@@ -1334,7 +1449,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       const seq = ++slashReqSeqRef.current;
       slashFetchedProjectRef.current = `${projectId ?? ""}|${nodeId ?? ""}`;
       if (opts?.clearProjectCommands) {
-        setSlashCommands((prev) => prev.filter((item) => item.source === "global"));
+        setSlashCommands((prev) =>
+          prev.filter((item) => item.source === "global" || item.source === "builtin"),
+        );
       }
       setSlashCommandsLoading(true);
       try {
@@ -1385,7 +1502,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     showDrawer &&
       activeSession &&
       activeSession.id !== DRAFT_SESSION_ID &&
-      activeSession.workDirExists,
+      (activeSession.workDirExists ||
+        drawerTabRequest?.tab === "subagents" ||
+        (activeSession.subagentCount ?? 0) > 0),
   );
 
   useEffect(() => {
@@ -1405,6 +1524,22 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     const timer = window.setTimeout(() => setDrawerVisible(false), 230);
     return () => window.clearTimeout(timer);
   }, [canShowDrawer]);
+
+  const openSubagentsDrawer = useCallback(
+    (subagentId?: string) => {
+      const nonce = Date.now();
+      setDrawerTabRequest({ tab: "subagents", nonce });
+      if (subagentId) {
+        setRequestedSubagentId({ id: subagentId, nonce });
+      }
+      setShowDrawer(true);
+      if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+        void studio.refreshSubagents(activeSession.id);
+      }
+      if (window.innerWidth < 1360) setSidebarCollapsed(true);
+    },
+    [activeSession, studio],
+  );
 
   return (
     <div className="app-viewport-fixed flex bg-agy-canvas text-zinc-100 overflow-hidden">
@@ -1702,8 +1837,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           return Boolean(res);
         }}
         queue={activeSession ? studio.queueBySession[activeSession.id] ?? [] : []}
-        onSendQueuedNow={(messageId) => {
-          if (activeSession) void studio.sendQueuedNow(activeSession.id, messageId);
+        pendingSendNow={
+          activeSession ? studio.pendingSendNowBySession[activeSession.id] ?? null : null
+        }
+        onSendQueuedNow={(messageId, opts) => {
+          if (activeSession) void studio.sendQueuedNow(activeSession.id, messageId, opts);
         }}
         onRemoveQueued={(messageId) => {
           if (activeSession) void studio.removeQueuedMessage(activeSession.id, messageId);
@@ -1771,6 +1909,35 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           setTasksFocusId(taskId ?? null);
           setTasksOpen(true);
         }}
+        subagents={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (studio.subagentsBySession[activeSession.id] ?? [])
+            : []
+        }
+        runningSubagentCount={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (studio.subagentsBySession[activeSession.id]?.filter(
+                (s) => s.status === "running" || s.status === "queued",
+              ).length ??
+                activeSession.runningSubagentCount ??
+                0)
+            : 0
+        }
+        onRefreshSubagents={() => {
+          if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
+            void studio.refreshSubagents(activeSession.id);
+          }
+        }}
+        onStopSubagent={async (subId) => {
+          if (!activeSession || activeSession.id === DRAFT_SESSION_ID) return;
+          try {
+            await api.stopSubagent(activeSession.id, subId);
+            void studio.refreshSubagents(activeSession.id);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : "Không dừng được subagent.", "error");
+          }
+        }}
+        onOpenSubagents={openSubagentsDrawer}
         onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
         onNotify={showToast}
       />
@@ -1778,7 +1945,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       {drawerMounted &&
         activeSession &&
         activeSession.id !== DRAFT_SESSION_ID &&
-        activeSession.workDirExists && (
+        (activeSession.workDirExists ||
+          drawerTabRequest?.tab === "subagents" ||
+          (activeSession.subagentCount ?? 0) > 0) && (
         <>
           {drawerOpenVisual && !isMobile && (
             <ResizeHandle
@@ -1836,6 +2005,16 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
                   visible={drawerOpenVisual}
                   refreshNonce={studio.workspaceRefreshNonce}
                   requestedTab={drawerTabRequest}
+                  requestedSubagentId={requestedSubagentId}
+                  subagents={studio.subagentsBySession[activeSession.id] ?? []}
+                  subscribeRawEvents={studio.subscribeRawEvents}
+                  wsReconnectNonce={studio.wsReconnectNonce}
+                  onRefreshSubagents={() => void studio.refreshSubagents(activeSession.id)}
+                  onRespondPermission={studio.respondPermission}
+                  onInspectTurn={(turnId) => {
+                    setLogsTarget({ tab: "trace", turnId });
+                    setLogsOpen(true);
+                  }}
                   requestedFile={
                     requestedFile?.sessionId === activeSession.id ? requestedFile : null
                   }

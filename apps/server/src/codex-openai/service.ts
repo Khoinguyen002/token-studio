@@ -299,6 +299,41 @@ export class CodexOpenAiService {
     return this.probeCache.get(id)?.status.defaultModel ?? this.diskCache.get(id)?.defaultModel;
   }
 
+  getCachedModelsSnapshot(): {
+    defaultAccountId?: string;
+    accounts: CodexOpenAiAccountSummary[];
+  } {
+    return {
+      defaultAccountId: this.profileStore.getDefaultAccountId() ?? undefined,
+      accounts: this.buildAccountSummaries(),
+    };
+  }
+
+  async getModelCatalog(opts?: {
+    refresh?: boolean;
+    accountId?: string;
+  }): Promise<{
+    defaultAccountId?: string;
+    accounts: CodexOpenAiAccountSummary[];
+  }> {
+    const snap = this.getCachedModelsSnapshot();
+    const explicitAccountId = opts?.accountId?.trim() || undefined;
+    const needsProbe = explicitAccountId
+      ? Boolean(opts?.refresh) ||
+        Boolean(
+          snap.accounts.find((a) => a.id === explicitAccountId && a.authenticated && a.models.length === 0),
+        )
+      : Boolean(opts?.refresh) ||
+        snap.accounts.some((a) => a.authenticated && a.models.length === 0);
+    if (needsProbe) {
+      await this.getStatus({
+        force: Boolean(opts?.refresh),
+        accountId: explicitAccountId,
+      }).catch(() => null);
+    }
+    return this.getCachedModelsSnapshot();
+  }
+
   getCachedAccountType(accountId?: string): CodexOpenAiAccount["type"] | null {
     const id = this.profileStore.resolveAccountId(accountId);
     return this.probeCache.get(id)?.status.account?.type ?? this.diskCache.get(id)?.account?.type ?? null;

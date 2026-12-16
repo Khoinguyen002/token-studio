@@ -659,7 +659,7 @@ export function parseToolEditInfo(tool: StoredToolTrace, workDir: string): ToolE
 }
 
 export interface WakeupEventItem {
-  kind: "task_finished" | "task_pattern" | "schedule";
+  kind: "task_finished" | "task_pattern" | "schedule" | "subagent_finished" | "subagent_message";
   id: string;
   summary: string;
   status?: string;
@@ -692,15 +692,19 @@ function formatShortSeconds(raw: string): string {
   return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
 }
 
+const WAKEUP_HEADING_RE_PART =
+  "### (?:Task Finished:|Task Pattern Matched:|Subagent Turn Finished:|Message from Subagent:|Scheduled (?:Cron|Timer) Fired:)";
+const WAKEUP_HEADING_SPLIT_RE = new RegExp(`\\n(?=${WAKEUP_HEADING_RE_PART}\\s*)`);
+
 export function parseSystemWakeupPrompt(
   prompt: string,
-  trigger?: "wakeup" | "schedule",
+  trigger?: "wakeup" | "schedule" | "subagent",
 ): ParsedWakeupPrompt {
-  const chunks = prompt.split(/\n###\s+/);
+  const chunks = prompt.split(WAKEUP_HEADING_SPLIT_RE);
   const items: WakeupEventItem[] = [];
 
   for (let i = 1; i < chunks.length; i++) {
-    const block = chunks[i]!;
+    const block = chunks[i]!.replace(/^###\s+/, "");
     const nl = block.indexOf("\n");
     const header = (nl >= 0 ? block.slice(0, nl) : block).trim();
     const body = nl >= 0 ? block.slice(nl + 1) : "";
@@ -708,6 +712,8 @@ export function parseSystemWakeupPrompt(
     const finMatch = /^Task Finished:\s*(\S+)\s*\((.+)\)$/.exec(header);
     const patMatch = /^Task Pattern Matched:\s*(\S+)\s*\((.+)\)$/.exec(header);
     const schedMatch = /^Scheduled (Cron|Timer) Fired:\s*(\S+)$/.exec(header);
+    const subFinMatch = /^Subagent Turn Finished:\s*(\S+)\s*\((.+)\)$/.exec(header);
+    const subMsgMatch = /^Message from Subagent:\s*(\S+)\s*\((.+)\)$/.exec(header);
 
     const statusLine = /^- Status:\s*(.+)$/m.exec(body)?.[1];
     const taskStatusLine = /^- Task status:\s*(.+)$/m.exec(body)?.[1];
@@ -715,7 +721,10 @@ export function parseSystemWakeupPrompt(
     const regexMatch = /^- Matched regex:\s*`([\s\S]*?)`(?:\n|$)/m.exec(body)?.[1];
     const matchedLineMatch = /^- Matched line:\s*`([\s\S]*?)`(?:\n|$)/m.exec(body)?.[1];
     const cronLine = /^- Cron:\s*`([^`]+)`\s*\(fired #(\d+)\)/m.exec(body);
-    const instructionMatch = /^- Instruction:\s*([\s\S]*?)(?=\n(?:###|$))/m.exec(body)?.[1]?.trim();
+    const instructionMatch =
+      /^- Instruction:\s*([\s\S]*?)(?=\n(?:### (?:Task Finished:|Task Pattern Matched:|Subagent Turn Finished:|Message from Subagent:|Scheduled (?:Cron|Timer) Fired:)|$))/m
+        .exec(body)?.[1]
+        ?.trim();
 
     const tailMatch = /^- (?:Output tail|Recent output):\s*\n```[^\n]*\n([\s\S]*?)\n```/m.exec(body);
     const outputTail = tailMatch ? tailMatch[1] : undefined;
@@ -757,6 +766,27 @@ export function parseSystemWakeupPrompt(
         matchedLine: matchedLineMatch,
         outputTail,
       });
+    } else if (subFinMatch) {
+      const metaLine = /^- Title:[^\n]*Status:\s*([^\s|]+)[^\n]*Duration:\s*([^\s|\n]+)/m.exec(body);
+      const subOut = /^- Output:\s*\n([\s\S]*)$/m.exec(body)?.[1]?.trim();
+      const subErr = /^- Error:\s*(.+)$/m.exec(body)?.[1]?.trim();
+      items.push({
+        kind: "subagent_finished",
+        id: subFinMatch[1]!,
+        summary: `Subagent ${subFinMatch[2]!.trim()}`,
+        status: metaLine?.[1],
+        durationLabel: metaLine?.[2] ? formatShortSeconds(metaLine[2].replace(/s$/, "")) : undefined,
+        outputTail: [subErr ? `Error: ${subErr}` : "", subOut].filter(Boolean).join("\n\n") || undefined,
+      });
+    } else if (subMsgMatch) {
+      const msgBody = /^- Message:\s*\n([\s\S]*)$/m.exec(body)?.[1]?.trim();
+      items.push({
+        kind: "subagent_message",
+        id: subMsgMatch[1]!,
+        summary: `Message from ${subMsgMatch[2]!.trim()}`,
+        status: "running",
+        outputTail: msgBody,
+      });
     } else if (schedMatch) {
       const firedCount = cronLine ? Number(cronLine[2]) : undefined;
       items.push({
@@ -788,17 +818,109 @@ export function parseSystemWakeupPrompt(
         (l) =>
           l.length > 0 &&
           !l.startsWith("[BACKGROUND TASK") &&
-          !l.startsWith("The following asynchronous"),
+          !l.startsWith("[SUBAGENT NOTIFICATION") &&
+          !l.startsWith("The following asynchronous") &&
+          !l.startsWith("The following update"),
       );
     title = firstMeaningful
       ? compactText(firstMeaningful, 68)
       : trigger === "schedule"
         ? "Scheduled wakeup"
-        : "Background task wakeup";
+        : trigger === "subagent"
+          ? "Subagent notification"
+          : "Background task wakeup";
   }
 
   const durationLabel = items.find((it) => it.durationLabel)?.durationLabel;
   return { title, durationLabel, items };
+}
+
+export function extractSubagentIdFromTool(tool: StoredToolTrace): string | null {
+  const base = toolBaseName(tool.name);
+  if (
+    base !== "spawn_subagent" &&
+    base !== "send_to_subagent" &&
+    base !== "read_subagent" &&
+    base !== "stop_subagent" &&
+    base !== "close_subagent" &&
+    base !== "wait_subagent"
+  ) {
+    return null;
+  }
+  const outObj = parseJsonObjectLoose(tool.output);
+  if (outObj) {
+    if (typeof outObj.subagentId === "string" && outObj.subagentId.trim()) {
+      return outObj.subagentId.trim();
+    }
+    const subObj = outObj.subagent as Record<string, unknown> | undefined;
+    if (subObj && typeof subObj.id === "string" && subObj.id.trim()) {
+      return subObj.id.trim();
+    }
+    if (Array.isArray(outObj.subagents) && outObj.subagents.length > 0) {
+      const firstSub = outObj.subagents[0] as Record<string, unknown> | undefined;
+      if (firstSub && typeof firstSub.id === "string" && firstSub.id.trim()) {
+        return firstSub.id.trim();
+      }
+    }
+  }
+  const inObj = parseJsonObjectLoose(tool.input);
+  if (inObj && typeof inObj.subagentId === "string" && inObj.subagentId.trim()) {
+    return inObj.subagentId.trim();
+  }
+  if (inObj && Array.isArray(inObj.subagentIds) && typeof inObj.subagentIds[0] === "string") {
+    const firstId = inObj.subagentIds[0].trim();
+    if (firstId) return firstId;
+  }
+  return null;
+}
+
+function describeStudioMcpTool(tool: StoredToolTrace, isRunningTool: boolean): string | null {
+  const base = toolBaseName(tool.name);
+  const inObj = parseJsonObjectLoose(tool.input);
+  if (base === "search_conversations") {
+    const q = typeof inObj?.query === "string" ? inObj.query.trim() : "";
+    return `${isRunningTool ? "Searching conversations" : "Searched conversations"}${q ? ` “${compactText(q, 36)}”` : ""}`;
+  }
+  if (base === "get_conversation") {
+    const sid = typeof inObj?.sessionId === "string" ? inObj.sessionId.slice(0, 8) : "";
+    return `${isRunningTool ? "Inspecting conversation" : "Inspected conversation"}${sid ? ` ${sid}` : ""}`;
+  }
+  if (base === "read_conversation_turn") {
+    const seq = typeof inObj?.seq === "number" ? ` #${inObj.seq}` : "";
+    return `${isRunningTool ? "Reading turn" : "Read turn"}${seq}`;
+  }
+  if (base === "list_subagent_models") {
+    return isRunningTool ? "Checking available models…" : "Checked subagent models";
+  }
+  if (base === "spawn_subagent") {
+    const role = typeof inObj?.role === "string" ? inObj.role.trim() : "";
+    const mod = typeof inObj?.model === "string" ? ` (${inObj.model})` : "";
+    return `${isRunningTool ? "Spawning subagent" : "Spawned subagent"}${role ? ` · ${compactText(role, 36)}` : ""}${mod}`;
+  }
+  if (base === "send_to_subagent") {
+    const subId = typeof inObj?.subagentId === "string" ? inObj.subagentId.slice(0, 8) : "";
+    return `${isRunningTool ? "Messaging subagent" : "Messaged subagent"}${subId ? ` ${subId}` : ""}`;
+  }
+  if (base === "read_subagent") {
+    const subId = typeof inObj?.subagentId === "string" ? inObj.subagentId.slice(0, 8) : "";
+    return `${isRunningTool ? "Reading subagent" : "Read subagent"}${subId ? ` ${subId}` : ""}`;
+  }
+  if (base === "list_subagents") {
+    return isRunningTool ? "Listing subagents…" : "Listed subagents";
+  }
+  if (base === "wait_subagent") {
+    return isRunningTool ? "Waiting for subagent…" : "Waited for subagent";
+  }
+  if (base === "stop_subagent") {
+    return isRunningTool ? "Stopping subagent…" : "Stopped subagent";
+  }
+  if (base === "close_subagent") {
+    return isRunningTool ? "Closing subagent…" : "Closed subagent";
+  }
+  if (base === "message_parent") {
+    return isRunningTool ? "Notifying parent session…" : "Sent update to parent";
+  }
+  return null;
 }
 
 export function describeSingleToolRow(tool: StoredToolTrace, workDir: string, isLive: boolean): string {
@@ -864,6 +986,10 @@ export function describeSingleToolRow(tool: StoredToolTrace, workDir: string, is
     if (isRunningTool) return "Generating image…";
     if (tool.isError) return "Image generation failed";
     return "Generated image";
+  }
+  const studioToolLabel = describeStudioMcpTool(tool, isRunningTool);
+  if (studioToolLabel) {
+    return studioToolLabel;
   }
   if (cat === "command") {
     if (summary) {
@@ -934,6 +1060,11 @@ export function summarizeActivityBatch(
       const head =
         isRunningBatch && t.output === undefined ? `Scheduling ${kind}` : `Scheduled ${kind}`;
       schedLabels.push([head, when, prompt].filter(Boolean).join(" · "));
+      continue;
+    }
+    const studioBatchLabel = describeStudioMcpTool(t, isRunningBatch && t.output === undefined);
+    if (studioBatchLabel) {
+      others.push(studioBatchLabel.replace(/…$/, ""));
       continue;
     }
     const cat = getToolCategory(t.name, t.input);

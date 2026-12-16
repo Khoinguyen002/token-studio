@@ -13,10 +13,17 @@ import type { Context } from "hono";
 import type { LoggerBus } from "../logging/bus.js";
 import { resolveNodeScopedPath } from "../nodes/paths.js";
 import type { SfClient, SfExecStream } from "../nodes/sf-client.js";
+import type { TurnToolGate } from "../agent/turn-tool-gate.js";
 
 const MCP_TOKEN_GRACE_MS = 5_000;
 const MCP_TOKEN_ENV_VAR = "STUDIO_EXT_MCP_TOKEN";
-const RESERVED_MCP_NAMES = new Set(["studio_tasks", "studio_node", "studio_mcp"]);
+const RESERVED_MCP_NAMES = new Set([
+  "studio_tasks",
+  "studio_node",
+  "studio_mcp",
+  "studio_conversations",
+  "studio_subagent",
+]);
 const LAZY_BRIDGE_NAME = "studio_mcp";
 const LAZY_BRIDGE_TOOLS = ["mcp_get_tool_schema", "mcp_call_tool"] as const;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
@@ -454,6 +461,7 @@ interface ExtMcpTurnContext {
   lazyInitPromises: Map<string, Promise<void>>;
   lazyToolsCache: Map<string, Array<Record<string, unknown>>>;
   abortSignal?: AbortSignal;
+  turnGate?: TurnToolGate;
   abortHandler?: () => void;
   graceTimer?: NodeJS.Timeout;
 }
@@ -480,6 +488,7 @@ export class ExtMcpProxy {
     workDir: string;
     servers: McpServerRuntimeConfig[];
     abortSignal?: AbortSignal;
+    turnGate?: TurnToolGate;
   }): ExtMcpTurnConfig | undefined {
     const valid = params.servers.filter(
       (s) => !RESERVED_MCP_NAMES.has(s.name.toLowerCase()),
@@ -506,6 +515,7 @@ export class ExtMcpProxy {
       lazyInitPromises: new Map(),
       lazyToolsCache: new Map(),
       abortSignal: params.abortSignal,
+      turnGate: params.turnGate,
     };
 
     if (params.abortSignal) {
@@ -1102,13 +1112,31 @@ export class ExtMcpProxy {
           ? (body.params as Record<string, unknown>)
           : undefined;
       const toolName = typeof paramsObj?.name === "string" ? paramsObj.name : "";
-      const result = await this.handleLazyToolCall(
-        ctx,
-        toolName,
-        paramsObj?.arguments,
-        c.req.raw?.signal,
-      );
-      return c.json(jsonRpcResult(id, result));
+      const gate = ctx.turnGate?.beginMcpTool(`studio_mcp:${toolName}`);
+      if (gate && !gate.allowed) {
+        return c.json(
+          jsonRpcResult(id, {
+            content: [
+              {
+                type: "text",
+                text: "Turn is finishing to deliver an incoming user message; stop invoking new tools.",
+              },
+            ],
+            isError: true,
+          }),
+        );
+      }
+      try {
+        const result = await this.handleLazyToolCall(
+          ctx,
+          toolName,
+          paramsObj?.arguments,
+          c.req.raw?.signal,
+        );
+        return c.json(jsonRpcResult(id, result));
+      } finally {
+        gate?.release();
+      }
     }
     return c.json(jsonRpcError(id, -32601, `Method not found: ${rpcMethod}`));
   }
@@ -1166,6 +1194,29 @@ export class ExtMcpProxy {
     const id = body.id ?? null;
     const isNotification = rpcMethod.startsWith("notifications/");
 
+    let gate: { allowed: true; release: () => void } | { allowed: false } | undefined;
+    if (rpcMethod === "tools/call") {
+      const paramsObj =
+        body.params && typeof body.params === "object"
+          ? (body.params as Record<string, unknown>)
+          : undefined;
+      const toolName = typeof paramsObj?.name === "string" ? paramsObj.name : "";
+      gate = ctx.turnGate?.beginMcpTool(`${srv.name}:${toolName}`);
+      if (gate && !gate.allowed) {
+        return c.json(
+          jsonRpcResult(id, {
+            content: [
+              {
+                type: "text",
+                text: "Turn is finishing to deliver an incoming user message; stop invoking new tools.",
+              },
+            ],
+            isError: true,
+          }),
+        );
+      }
+    }
+
     try {
       const res = await this.callUpstreamRpc(ctx, srv, body, {
         signal: c.req.raw?.signal,
@@ -1180,6 +1231,8 @@ export class ExtMcpProxy {
       const msg = err instanceof Error ? err.message : String(err);
       if (isNotification) return new Response(null, { status: 202 });
       return c.json(jsonRpcError(id, -32000, msg), 200);
+    } finally {
+      if (gate?.allowed) gate.release();
     }
   }
 

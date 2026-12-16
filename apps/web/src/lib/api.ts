@@ -56,6 +56,7 @@ import type {
   SessionSummary,
   SessionTurnsPage,
   SlashCommandItem,
+  SubagentSummary,
   CodexOpenAiLoginState,
   CodexOpenAiQuota,
   CodexOpenAiStatus,
@@ -452,9 +453,43 @@ export const api = {
       `/api/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(messageId)}`,
       { method: "DELETE" },
     ),
-  sendQueuedNow: (id: string, messageId: string) =>
-    requestJson<{ ok: boolean; abortedActive: boolean }>(
+  sendQueuedNow: (id: string, messageId: string, opts?: { force?: boolean }) =>
+    requestJson<{
+      ok: boolean;
+      state: "sent" | "draining" | "aborting";
+      abortedActive: boolean;
+      waitingTools?: string[];
+    }>(
       `/api/sessions/${encodeURIComponent(id)}/queue/${encodeURIComponent(messageId)}/send-now`,
+      {
+        method: "POST",
+        ...(opts?.force !== undefined ? { body: JSON.stringify({ force: opts.force }) } : {}),
+      },
+    ),
+  listSubagents: (sessionId: string) =>
+    requestJson<{ subagents: SubagentSummary[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/subagents`,
+    ),
+  sendSubagentMessage: (
+    parentSessionId: string,
+    subagentId: string,
+    payload: { message: string; mode?: "queue" | "graceful" | "force" },
+  ) =>
+    requestJson<{
+      ok: boolean;
+      subagentId: string;
+      delivery: "started" | "queued" | "draining" | "aborting";
+      waitingTools?: string[];
+    }>(
+      `/api/sessions/${encodeURIComponent(parentSessionId)}/subagents/${encodeURIComponent(subagentId)}/send`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  stopSubagent: (parentSessionId: string, subagentId: string) =>
+    requestJson<{ ok: boolean; subagent: SubagentSummary | null }>(
+      `/api/sessions/${encodeURIComponent(parentSessionId)}/subagents/${encodeURIComponent(subagentId)}/stop`,
       { method: "POST" },
     ),
   revertSession: (id: string, turnId: string) =>
@@ -747,6 +782,8 @@ export const api = {
         content: string;
         filePath: string;
         enabled: boolean;
+        builtin?: boolean;
+        editable?: boolean;
       };
     }>(`/api/extensions/global/skills/${encodeURIComponent(name)}`),
   saveGlobalSkill: (payload: {

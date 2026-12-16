@@ -15,6 +15,7 @@ import type { PreviewImageItem } from "./ImagePreviewModal";
 import {
   describeSingleToolRow,
   extractRelativeToolFile,
+  extractSubagentIdFromTool,
   formatElapsed,
   groupBatchToolsForDisplay,
   parseJsonObjectLoose,
@@ -523,6 +524,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
   isLive,
   isActiveBatch,
   onOpenFile,
+  onOpenSubagent,
   onStreamProgress,
 }: {
   turnId: string;
@@ -531,6 +533,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
   isLive: boolean;
   isActiveBatch: boolean;
   onOpenFile: (relPath: string, opts?: OpenFileOptions) => void;
+  onOpenSubagent?: (subagentId: string) => void;
   onStreamProgress?: () => void;
 }) {
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
@@ -612,45 +615,61 @@ export const ActivityBatchView = memo(function ActivityBatchView({
       );
     }
 
+    const subagentId = extractSubagentIdFromTool(tool);
+
     return (
       <div className="[overflow-anchor:none]">
-        <button
-          type="button"
-          onClick={() => toggleItem(tool.id)}
-          className="group/row inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
-        >
-          <span
-            className={`truncate ${
-              isRunningTool
-                ? "agy-shimmer-text font-medium"
-                : isInterruptedTool
-                  ? "text-zinc-400"
-                  : "text-zinc-300/90"
-            }`}
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={() => toggleItem(tool.id)}
+            className="group/row inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
           >
-            {describeSingleToolRow(tool, workDir, isActiveBatch)}
-          </span>
-          {toolElapsed && (
-            <>
-              <span className="text-zinc-600 shrink-0">·</span>
-              <span className="text-[12px] text-zinc-500 tabular-nums shrink-0">{toolElapsed}</span>
-            </>
-          )}
-          {finished && tool.isError && (
-            <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-          )}
-          {isInterruptedTool && (
-            <span title="Interrupted" className="inline-flex items-center gap-1 shrink-0 text-[10px] text-zinc-500">
-              <X className="w-3 h-3" />
-              <span>interrupted</span>
+            <span
+              className={`truncate ${
+                isRunningTool
+                  ? "agy-shimmer-text font-medium"
+                  : isInterruptedTool
+                    ? "text-zinc-400"
+                    : "text-zinc-300/90"
+              }`}
+            >
+              {describeSingleToolRow(tool, workDir, isActiveBatch)}
             </span>
+            {toolElapsed && (
+              <>
+                <span className="text-zinc-600 shrink-0">·</span>
+                <span className="text-[12px] text-zinc-500 tabular-nums shrink-0">{toolElapsed}</span>
+              </>
+            )}
+            {finished && tool.isError && (
+              <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            )}
+            {isInterruptedTool && (
+              <span title="Interrupted" className="inline-flex items-center gap-1 shrink-0 text-[10px] text-zinc-500">
+                <X className="w-3 h-3" />
+                <span>interrupted</span>
+              </span>
+            )}
+            {open ? (
+              <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/row:text-zinc-300 shrink-0 transition-colors" />
+            )}
+          </button>
+          {subagentId && onOpenSubagent && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenSubagent(subagentId);
+              }}
+              className="px-2 py-0.5 rounded-full bg-amber-500/12 border border-amber-400/25 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20 transition-colors shrink-0"
+            >
+              Xem Subagent
+            </button>
           )}
-          {open ? (
-            <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-          ) : (
-            <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/row:text-zinc-300 shrink-0 transition-colors" />
-          )}
-        </button>
+        </div>
         <SmoothCollapse open={open} lambda={14}>
           <div className="pt-1 space-y-1">
             {/(^|__|:)schedule$/.test(tool.name) && <ScheduleToolDetail tool={tool} />}
@@ -696,40 +715,60 @@ export const ActivityBatchView = memo(function ActivityBatchView({
             onOpenFile={onOpenFile}
           />
         ) : (
-          <button
-            type="button"
-            onClick={() => setUserToggled(!isExpanded)}
-            className="group/batch inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-100 transition-colors text-left"
-          >
-            <span
-              className={`truncate ${
-                isRunning
-                  ? "agy-shimmer-text font-medium"
-                  : hasAnyInterrupted
-                    ? "text-zinc-400"
-                    : "text-zinc-300/90"
-              }`}
-            >
-              {summaryTitle}
-            </span>
-            {batchElapsed && (
-              <>
-                <span className="text-zinc-600 shrink-0">·</span>
-                <span className="text-[12px] text-zinc-500 tabular-nums shrink-0">{batchElapsed}</span>
-              </>
-            )}
-            {hasAnyError && <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />}
-            {hasAnyInterrupted && (
-              <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
-                (interrupted)
-              </span>
-            )}
-            {isExpanded ? (
-              <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-            ) : (
-              <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/batch:text-zinc-300 shrink-0 transition-colors" />
-            )}
-          </button>
+          (() => {
+            const batchSubagentId =
+              batch.tools.map((t) => extractSubagentIdFromTool(t)).find(Boolean) ?? null;
+            return (
+              <div className="flex items-center gap-1.5 max-w-full">
+                <button
+                  type="button"
+                  onClick={() => setUserToggled(!isExpanded)}
+                  className="group/batch inline-flex items-center gap-1.5 min-w-0 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[13px] text-zinc-400 hover:text-zinc-100 transition-colors text-left"
+                >
+                  <span
+                    className={`truncate ${
+                      isRunning
+                        ? "agy-shimmer-text font-medium"
+                        : hasAnyInterrupted
+                          ? "text-zinc-400"
+                          : "text-zinc-300/90"
+                    }`}
+                  >
+                    {summaryTitle}
+                  </span>
+                  {batchElapsed && (
+                    <>
+                      <span className="text-zinc-600 shrink-0">·</span>
+                      <span className="text-[12px] text-zinc-500 tabular-nums shrink-0">{batchElapsed}</span>
+                    </>
+                  )}
+                  {hasAnyError && <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />}
+                  {hasAnyInterrupted && (
+                    <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
+                      (interrupted)
+                    </span>
+                  )}
+                  {isExpanded ? (
+                    <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/batch:text-zinc-300 shrink-0 transition-colors" />
+                  )}
+                </button>
+                {batchSubagentId && onOpenSubagent && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenSubagent(batchSubagentId);
+                    }}
+                    className="px-2 py-0.5 rounded-full bg-amber-500/12 border border-amber-400/25 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20 transition-colors shrink-0"
+                  >
+                    Xem Subagent
+                  </button>
+                )}
+              </div>
+            );
+          })()
         )}
       </SmoothCollapse>
 
@@ -851,6 +890,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
               const relFile = extractRelativeToolFile(tool.input, workDir);
               const editInfo = parseToolEditInfo(tool, workDir);
               const open = expandedItems[tool.id] ?? false;
+              const subagentId = extractSubagentIdFromTool(tool);
               return (
                 <div key={tool.id}>
                   {editInfo ? (
@@ -865,36 +905,50 @@ export const ActivityBatchView = memo(function ActivityBatchView({
                       onOpenFile={onOpenFile}
                     />
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => toggleItem(tool.id)}
-                      className="group/sub inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
-                    >
-                      <span
-                        className={`truncate ${
-                          isRunningTool
-                            ? "agy-shimmer-text font-medium"
-                            : isInterruptedTool
-                              ? "text-zinc-400"
-                              : ""
-                        }`}
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => toggleItem(tool.id)}
+                        className="group/sub inline-flex items-center gap-1.5 max-w-full min-h-9 sm:min-h-0 py-1 sm:py-0.5 text-[12.5px] text-zinc-400 hover:text-zinc-200 transition-colors text-left"
                       >
-                        {describeSingleToolRow(tool, workDir, isActiveBatch)}
-                      </span>
-                      {finished && tool.isError && (
-                        <AlertCircle className="w-3 h-3 text-rose-400 shrink-0" />
-                      )}
-                      {isInterruptedTool && (
-                        <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
-                          (interrupted)
+                        <span
+                          className={`truncate ${
+                            isRunningTool
+                              ? "agy-shimmer-text font-medium"
+                              : isInterruptedTool
+                                ? "text-zinc-400"
+                                : ""
+                          }`}
+                        >
+                          {describeSingleToolRow(tool, workDir, isActiveBatch)}
                         </span>
+                        {finished && tool.isError && (
+                          <AlertCircle className="w-3 h-3 text-rose-400 shrink-0" />
+                        )}
+                        {isInterruptedTool && (
+                          <span title="Interrupted" className="text-[10px] text-zinc-500 shrink-0">
+                            (interrupted)
+                          </span>
+                        )}
+                        {open ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/sub:text-zinc-300 shrink-0 transition-colors" />
+                        )}
+                      </button>
+                      {subagentId && onOpenSubagent && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenSubagent(subagentId);
+                          }}
+                          className="px-2 py-0.5 rounded-full bg-amber-500/12 border border-amber-400/25 text-[10.5px] font-medium text-amber-200 hover:bg-amber-500/20 transition-colors shrink-0"
+                        >
+                          Xem Subagent
+                        </button>
                       )}
-                      {open ? (
-                        <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                      ) : (
-                        <ChevronRight className="w-3.5 h-3.5 text-zinc-500/80 group-hover/sub:text-zinc-300 shrink-0 transition-colors" />
-                      )}
-                    </button>
+                    </div>
                   )}
                   {/(^|__|:)schedule$/.test(tool.name) && <ScheduleToolDetail tool={tool} />}
                   <SmoothCollapse open={open} lambda={14}>

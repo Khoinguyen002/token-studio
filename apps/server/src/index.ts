@@ -54,6 +54,9 @@ import { registerSessionRoutes } from "./routes/sessions.js";
 import { registerTaskRoutes } from "./routes/tasks.js";
 import { registerWorkspaceRoutes } from "./routes/workspace.js";
 import { InfisicalSecretManager } from "./vault/infisical.js";
+import { ConversationsMcpServer } from "./conversations/mcp-server.js";
+import { SubagentManager } from "./subagents/manager.js";
+import { SubagentMcpServer } from "./subagents/mcp-server.js";
 import { TaskMcpServer } from "./tasks/mcp-server.js";
 import { ScheduleManager } from "./tasks/schedule-manager.js";
 import { BackgroundTaskManager } from "./tasks/task-manager.js";
@@ -141,6 +144,8 @@ let llmProxyRef: LlmProxyManager | null = null;
 let taskMcpRef: TaskMcpServer | null = null;
 let nodeMcpRef: NodeMcpServer | null = null;
 let extMcpRef: ExtMcpProxy | null = null;
+let convMcpRef: ConversationsMcpServer | null = null;
+let subagentMcpRef: SubagentMcpServer | null = null;
 let hunonicServiceRef: HunonicService | null = null;
 const redactContext: RedactContext = {
   getExactSecrets: () => {
@@ -197,6 +202,12 @@ const redactContext: RedactContext = {
     }
     if (extMcpRef) {
       out.push(...extMcpRef.getActiveEphemeralSecrets());
+    }
+    if (convMcpRef) {
+      out.push(...convMcpRef.getActiveEphemeralSecrets());
+    }
+    if (subagentMcpRef) {
+      out.push(...subagentMcpRef.getActiveEphemeralSecrets());
     }
     if (hunonicServiceRef) {
       for (const secretVal of hunonicServiceRef.getSecretsForRedaction()) {
@@ -320,6 +331,7 @@ const taskMcpServer = new TaskMcpServer({
   taskManager,
   scheduleManager,
   repo,
+  redactContext,
 });
 taskMcpRef = taskMcpServer;
 
@@ -347,6 +359,53 @@ const codexOpenAiService = new CodexOpenAiService({
 });
 codexOpenAiRef = codexOpenAiService;
 
+const conversationsMcpServer = new ConversationsMcpServer({
+  portProvider: getListeningPort,
+  repo,
+  logStore,
+  redactContext,
+  getLiveSession: (sessionId) => sessionManager.getSessionWithLiveState(sessionId),
+  getActiveStatus: (sessionId) =>
+    sessionManager.isSessionActive(sessionId)
+      ? (sessionManager.getSessionWithLiveState(sessionId)?.activeStatus ?? "running")
+      : undefined,
+});
+convMcpRef = conversationsMcpServer;
+
+const subagentManager = new SubagentManager({
+  repo,
+  sessionHost: {
+    isSessionActive: (id) => sessionManager.isSessionActive(id),
+    isSessionDeleting: (id) => sessionManager.isSessionDeleting(id),
+    getSessionWithLiveState: (id, opts) => sessionManager.getSessionWithLiveState(id, opts),
+    runTurn: (p, opts) => sessionManager.runTurn(p, opts),
+    abortTurn: (id) => sessionManager.abortTurn(id),
+    abortAndWait: (id, ms) => sessionManager.abortAndWait(id, ms),
+    pauseQueue: (id) => sessionManager.pauseQueue(id),
+    clearQueue: (id) => sessionManager.clearQueue(id),
+    enqueueMessage: (p) => sessionManager.enqueueMessage(p),
+    sendQueuedNow: (id, msgId, opts) => sessionManager.sendQueuedNow(id, msgId, opts),
+    getRuntimeDefaultsSafe: () => sessionManager.getRuntimeDefaultsSafe(),
+    broadcast: (ev) => sessionManager.broadcastEvent(ev),
+  },
+  wakeupDispatcher,
+  registry,
+  agyManager,
+  codexOpenAiService,
+  taskManager,
+  scheduleManager,
+  modelCatalog,
+  config,
+  redactContext,
+  bus: loggerBus,
+});
+
+const subagentMcpServer = new SubagentMcpServer({
+  portProvider: getListeningPort,
+  manager: subagentManager,
+});
+subagentMcpRef = subagentMcpServer;
+
 sessionManager.setTaskServices({
   taskManager,
   scheduleManager,
@@ -354,6 +413,9 @@ sessionManager.setTaskServices({
   mcpServer: taskMcpServer,
   nodeMcpServer,
   extMcpProxy,
+  conversationsMcpServer,
+  subagentMcpServer,
+  subagentManager,
   sfClient,
   agyManager,
   codexOpenAiService,
@@ -408,6 +470,9 @@ const deps: ServerDeps = {
   taskMcpServer,
   nodeMcpServer,
   extMcpProxy,
+  conversationsMcpServer,
+  subagentManager,
+  subagentMcpServer,
   cfAccessVerifier,
   notifications,
   androidReleases,
@@ -439,6 +504,8 @@ app.all("/internal/mcp", (c) => taskMcpServer.handleRequest(c));
 app.all("/internal/node-mcp", (c) => nodeMcpServer.handleRequest(c));
 app.all("/internal/ext-mcp", (c) => extMcpProxy.handleLazyBridgeRequest(c));
 app.all("/internal/ext-mcp/:name", (c) => extMcpProxy.handleRequest(c));
+app.all("/internal/conversations-mcp", (c) => conversationsMcpServer.handleRequest(c));
+app.all("/internal/subagent-mcp", (c) => subagentMcpServer.handleRequest(c));
 
 // Static fallback for production build (apps/web/dist)
 const webDistDir = path.resolve(__dirname, "../../web/dist");
@@ -533,6 +600,8 @@ const shutdown = async () => {
   taskMcpServer.disposeAll();
   nodeMcpServer.disposeAll();
   extMcpProxy.disposeAll();
+  conversationsMcpServer.disposeAll();
+  subagentMcpServer.disposeAll();
   sfClient.dispose();
   hunonicService.dispose();
   llmProxy.disposeAll();

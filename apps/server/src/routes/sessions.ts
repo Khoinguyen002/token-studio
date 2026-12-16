@@ -274,6 +274,67 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
     return c.json(page);
   });
 
+  app.get("/api/sessions/:id/subagents", (c) => {
+    const sessionId = c.req.param("id");
+    const session = repo.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "Session not found" }, 404);
+    }
+    return c.json({ subagents: deps.subagentManager.listSubagents(sessionId) });
+  });
+
+  app.post("/api/sessions/:id/subagents/:subId/send", async (c) => {
+    const sessionId = c.req.param("id");
+    const subId = c.req.param("subId");
+    const parent = repo.getSession(sessionId);
+    if (!parent) {
+      return c.json({ error: "Session not found" }, 404);
+    }
+    const body = (await c.req.json().catch(() => null)) as {
+      message?: unknown;
+      mode?: unknown;
+    } | null;
+    const message = typeof body?.message === "string" ? body.message.trim() : "";
+    if (!message) {
+      return c.json({ error: "message is required" }, 400);
+    }
+    const mode =
+      body?.mode === "queue" || body?.mode === "graceful" || body?.mode === "force"
+        ? body.mode
+        : undefined;
+    try {
+      const result = await deps.subagentManager.sendToSubagent(
+        { sessionId: parent.id, permissionMode: parent.permissionMode },
+        { subagentId: subId, message, mode, trigger: "user" },
+      );
+      return c.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = /not found/i.test(msg) ? 404 : 400;
+      return c.json({ error: msg }, status);
+    }
+  });
+
+  app.post("/api/sessions/:id/subagents/:subId/stop", async (c) => {
+    const sessionId = c.req.param("id");
+    const subId = c.req.param("subId");
+    const parent = repo.getSession(sessionId);
+    if (!parent) {
+      return c.json({ error: "Session not found" }, 404);
+    }
+    try {
+      const result = await deps.subagentManager.stopSubagent(
+        { sessionId: parent.id },
+        subId,
+      );
+      return c.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = /not found/i.test(msg) ? 404 : 400;
+      return c.json({ error: msg }, status);
+    }
+  });
+
   app.patch("/api/sessions/:id", async (c) => {
     const sessionId = c.req.param("id");
     const parsed = UpdateSessionSchema.safeParse(await c.req.json());
@@ -505,10 +566,12 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
   });
 
   app.post("/api/sessions/:id/queue/:messageId/send-now", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { force?: unknown };
     try {
       const result = await sessionManager.sendQueuedNow(
         c.req.param("id"),
         c.req.param("messageId"),
+        { force: body?.force === true },
       );
       return c.json(result);
     } catch (err) {

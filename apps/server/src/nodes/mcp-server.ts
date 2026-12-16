@@ -16,6 +16,7 @@ import {
 } from "./paths.js";
 import type { SfClient, SfFsRequest, SfFsResponse } from "./sf-client.js";
 import { sha256 } from "../workspace/fs.js";
+import type { TurnToolGate } from "../agent/turn-tool-gate.js";
 
 const MCP_TOKEN_GRACE_MS = 5_000;
 const MCP_TOKEN_ENV_VAR = "STUDIO_NODE_MCP_TOKEN";
@@ -41,6 +42,7 @@ interface NodeMcpTurnContext {
   permissionMode: PermissionMode;
   modelSupportsVision?: boolean;
   abortSignal?: AbortSignal;
+  turnGate?: TurnToolGate;
   graceTimer?: NodeJS.Timeout;
 }
 
@@ -453,6 +455,7 @@ export class NodeMcpServer {
     permissionMode: PermissionMode;
     modelSupportsVision?: boolean;
     abortSignal?: AbortSignal;
+    turnGate?: TurnToolGate;
   }): NodeMcpConfig {
     const projectPath = params.projectPath ?? "";
     const token = `node-mcp-${crypto.randomBytes(24).toString("hex")}`;
@@ -1619,22 +1622,37 @@ export class NodeMcpServer {
     if (rpcMethod === "tools/call") {
       const toolName = typeof body.params?.name === "string" ? body.params.name : "";
       const args = body.params?.arguments;
-      if (toolName !== "node_edit" && toolName !== "node_edit_batch") {
-        return c.json(jsonRpcResult(id, await this.handleToolCall(ctx, toolName, args, c.req.raw?.signal)));
+      const gate = ctx.turnGate?.beginMcpTool(toolName);
+      if (gate && !gate.allowed) {
+        return c.json(
+          jsonRpcResult(
+            id,
+            mcpToolErr(
+              "Turn is finishing to deliver an incoming user message; stop invoking new tools.",
+            ),
+          ),
+        );
       }
-      const editId = crypto.randomUUID();
-      const start = Date.now();
-      const traceArgs = args === undefined ? {} : args;
-      traceEdit(ctx.editTrace, "ingress", { editId, toolName }, traceArgs);
-      let outcome = "exception";
       try {
-        const result = await this.handleToolCall(ctx, toolName, args, c.req.raw?.signal, editId);
-        const first = result.content[0];
-        const message = first && "text" in first && typeof first.text === "string" ? first.text : "";
-        outcome = editOutcome(result.isError ? message : undefined);
-        return c.json(jsonRpcResult(id, result));
+        if (toolName !== "node_edit" && toolName !== "node_edit_batch") {
+          return c.json(jsonRpcResult(id, await this.handleToolCall(ctx, toolName, args, c.req.raw?.signal)));
+        }
+        const editId = crypto.randomUUID();
+        const start = Date.now();
+        const traceArgs = args === undefined ? {} : args;
+        traceEdit(ctx.editTrace, "ingress", { editId, toolName }, traceArgs);
+        let outcome = "exception";
+        try {
+          const result = await this.handleToolCall(ctx, toolName, args, c.req.raw?.signal, editId);
+          const first = result.content[0];
+          const message = first && "text" in first && typeof first.text === "string" ? first.text : "";
+          outcome = editOutcome(result.isError ? message : undefined);
+          return c.json(jsonRpcResult(id, result));
+        } finally {
+          traceEdit(ctx.editTrace, "result", { editId, toolName, outcome, elapsedMs: Date.now() - start });
+        }
       } finally {
-        traceEdit(ctx.editTrace, "result", { editId, toolName, outcome, elapsedMs: Date.now() - start });
+        gate?.release();
       }
     }
     return c.json(jsonRpcError(id, -32601, `Method not found: ${rpcMethod}`));

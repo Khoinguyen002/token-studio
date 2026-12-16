@@ -2,6 +2,7 @@ import type { StoredTurn } from "@studio/protocol";
 import {
   Activity,
   AlertCircle,
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
@@ -65,6 +66,7 @@ export const TurnItem = memo(function TurnItem({
   onNotify,
   onRevertTurn,
   onRespondPermission,
+  onOpenSubagent,
   revertDisabled = false,
   isHistorical = false,
 }: {
@@ -83,6 +85,7 @@ export const TurnItem = memo(function TurnItem({
   onNotify: NotifyFn;
   onRevertTurn?: (turn: StoredTurn) => void;
   onRespondPermission?: (requestId: string, optionId: string, allow: boolean) => void;
+  onOpenSubagent?: (subagentId: string) => void;
   revertDisabled?: boolean;
   isHistorical?: boolean;
 }) {
@@ -112,7 +115,12 @@ export const TurnItem = memo(function TurnItem({
   };
 
   const [triggerExpanded, setTriggerExpanded] = useState(false);
-  const isSystemTrigger = turn.trigger === "wakeup" || turn.trigger === "schedule";
+  const isSubagentWakeup =
+    turn.trigger === "subagent" &&
+    (turn.prompt.trimStart().startsWith("[SUBAGENT NOTIFICATION]") ||
+      turn.prompt.trimStart().startsWith("[BACKGROUND TASK / SCHEDULE NOTIFICATION]"));
+  const isSystemTrigger =
+    turn.trigger === "wakeup" || turn.trigger === "schedule" || isSubagentWakeup;
 
   const uploadedImages = (turn.attachedContext ?? []).filter(
     (c) => c.kind === "upload" && c.mimeType?.startsWith("image/") && c.previewUrl,
@@ -122,7 +130,10 @@ export const TurnItem = memo(function TurnItem({
   );
 
   const wakeupInfo = isSystemTrigger
-    ? parseSystemWakeupPrompt(turn.prompt, turn.trigger === "schedule" ? "schedule" : "wakeup")
+    ? parseSystemWakeupPrompt(
+        turn.prompt,
+        turn.trigger === "schedule" ? "schedule" : isSubagentWakeup ? "subagent" : "wakeup",
+      )
     : null;
   const wakeupDuration = wakeupInfo
     ? (wakeupInfo.durationLabel ?? formatElapsed(turn.durationMs))
@@ -144,6 +155,8 @@ export const TurnItem = memo(function TurnItem({
             const extraCount = wakeupInfo.items.length > 1 ? wakeupInfo.items.length - 1 : 0;
             const isTaskFinished = firstItem?.kind === "task_finished";
             const isTaskPattern = firstItem?.kind === "task_pattern";
+            const isSubagentFinished = firstItem?.kind === "subagent_finished";
+            const isSubagentMessage = firstItem?.kind === "subagent_message";
             const isTaskOk =
               isTaskFinished &&
               firstItem.status === "completed" &&
@@ -154,11 +167,14 @@ export const TurnItem = memo(function TurnItem({
             const isPatternDone = isTaskPattern && firstItem.status === "completed";
             const hasFailed =
               (isTaskFinished && !isTaskOk) ||
-              (isTaskPattern && !isPatternRunning && !isPatternDone);
+              (isTaskPattern && !isPatternRunning && !isPatternDone) ||
+              (isSubagentFinished && (firstItem.status === "error" || firstItem.status === "aborted"));
 
             let rowIcon =
               turn.trigger === "schedule" ? (
                 <Clock className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+              ) : isSubagentWakeup || isSubagentMessage ? (
+                <Bot className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               ) : (
                 <Activity className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               );
@@ -168,6 +184,10 @@ export const TurnItem = memo(function TurnItem({
               rowIcon = <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
               rowLabel =
                 extraCount > 0 ? `${wakeupInfo.title} finished` : `Task ${wakeupInfo.title} finished`;
+            } else if (isSubagentFinished && !hasFailed) {
+              rowIcon = <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
+              rowLabel =
+                extraCount > 0 ? `${wakeupInfo.title} finished` : `${wakeupInfo.title} finished`;
             } else if (isPatternRunning) {
               rowIcon = <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0" />;
               rowLabel = `Task ${wakeupInfo.title} running`;
@@ -179,9 +199,11 @@ export const TurnItem = memo(function TurnItem({
                 firstItem.exitCode !== 0
                   ? ` (exit ${firstItem.exitCode})`
                   : "";
-              rowLabel = `Task ${wakeupInfo.title} ${
-                firstItem?.status === "killed" ? "stopped" : "failed"
-              }${exitSuffix}`;
+              rowLabel = isSubagentFinished
+                ? `${wakeupInfo.title} ${firstItem?.status === "aborted" ? "stopped" : "failed"}`
+                : `Task ${wakeupInfo.title} ${
+                    firstItem?.status === "killed" ? "stopped" : "failed"
+                  }${exitSuffix}`;
             }
 
             return (
@@ -228,8 +250,8 @@ export const TurnItem = memo(function TurnItem({
           {triggerExpanded && (
             wakeupInfo.items.length > 0 ? (
               <div className="mt-1 space-y-2 rounded-xl bg-agy-code/85 border border-white/[0.07] p-3 text-[11.5px]">
-                {wakeupInfo.items.map((item) => (
-                  <div key={`detail-${item.id}`} className="space-y-1.5">
+                {wakeupInfo.items.map((item, idx) => (
+                  <div key={`detail-${item.kind}-${item.id}-${idx}`} className="space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-medium text-zinc-200">{item.summary}</span>
                       <span className="font-mono text-[10.5px] text-zinc-500">
@@ -455,6 +477,7 @@ export const TurnItem = memo(function TurnItem({
                   isLive={isLive}
                   isActiveBatch={isLive && isLastSegment}
                   onOpenFile={onOpenFile}
+                  onOpenSubagent={onOpenSubagent}
                   onStreamProgress={onStreamProgress}
                 />
               </div>

@@ -3,7 +3,119 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 19;
+const CURRENT_SCHEMA_VERSION = 20;
+
+const SELF_HISTORY_TOOL_RE =
+  /(?:^|:)(?:conversation_(?:search|read_turn)|search_conversations|get_conversation|read_conversation_turn)$/i;
+
+export function extractSearchableToolsText(toolsRaw: unknown): string {
+  let tools: Array<{ name?: unknown; input?: unknown; output?: unknown }> = [];
+  if (typeof toolsRaw === "string") {
+    try {
+      const parsed = JSON.parse(toolsRaw) as unknown;
+      if (Array.isArray(parsed)) tools = parsed;
+    } catch {
+      return "";
+    }
+  } else if (Array.isArray(toolsRaw)) {
+    tools = toolsRaw;
+  }
+  if (tools.length === 0) return "";
+  const chunks: string[] = [];
+  let total = 0;
+  const maxTotal = 200_000;
+  for (const tl of tools) {
+    if (!tl || typeof tl !== "object") continue;
+    const name = typeof tl.name === "string" ? tl.name : "";
+    if (name && SELF_HISTORY_TOOL_RE.test(name)) continue;
+    const inputText =
+      typeof tl.input === "string" ? tl.input : JSON.stringify(tl.input ?? {});
+    const outputText = typeof tl.output === "string" ? tl.output : "";
+    const part = `${name} ${inputText} ${outputText}`.trim();
+    if (!part) continue;
+    const remaining = maxTotal - total;
+    if (remaining <= 0) break;
+    const clipped = part.length > remaining ? part.slice(0, remaining) : part;
+    chunks.push(clipped);
+    total += clipped.length;
+  }
+  return chunks.join("\n");
+}
+
+function ensureSubagentColumns(db: DatabaseSync): void {
+  const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
+  const colNames = new Set(sessionCols.map((c) => String(c.name ?? "")));
+  if (!colNames.has("session_type")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN session_type TEXT NOT NULL DEFAULT 'main';");
+  }
+  if (!colNames.has("parent_session_id")) {
+    db.exec(
+      "ALTER TABLE sessions ADD COLUMN parent_session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE;",
+    );
+  }
+  if (!colNames.has("parent_turn_id")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN parent_turn_id TEXT;");
+  }
+  if (!colNames.has("subagent_role")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN subagent_role TEXT;");
+  }
+  if (!colNames.has("subagent_closed")) {
+    db.exec("ALTER TABLE sessions ADD COLUMN subagent_closed INTEGER NOT NULL DEFAULT 0;");
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_sessions_parent
+      ON sessions(parent_session_id, created_at ASC) WHERE parent_session_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_sessions_type
+      ON sessions(session_type, archived, last_message_at DESC);
+  `);
+}
+
+function ensureTurnsFtsTable(db: DatabaseSync): void {
+  const existing = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'turns_fts'")
+    .get() as { name?: string } | undefined;
+  if (existing?.name === "turns_fts") {
+    return;
+  }
+  db.exec(`
+    CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
+      session_id UNINDEXED,
+      turn_id UNINDEXED,
+      seq UNINDEXED,
+      prompt,
+      text,
+      error,
+      tools_text
+    );
+  `);
+  const rows = db
+    .prepare("SELECT id, session_id, seq, prompt, text, error, tools_json FROM turns")
+    .all() as unknown as Array<{
+    id: string;
+    session_id: string;
+    seq: number;
+    prompt: string;
+    text: string;
+    error: string | null;
+    tools_json: string;
+  }>;
+  if (rows.length > 0) {
+    const insertStmt = db.prepare(
+      "INSERT INTO turns_fts (session_id, turn_id, seq, prompt, text, error, tools_text) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    );
+    for (const r of rows) {
+      insertStmt.run(
+        String(r.session_id),
+        String(r.id),
+        Number(r.seq),
+        String(r.prompt ?? ""),
+        String(r.text ?? ""),
+        r.error ? String(r.error) : "",
+        extractSearchableToolsText(r.tools_json),
+      );
+    }
+  }
+}
 
 function ensureExternalSessionOwnerColumns(db: DatabaseSync): void {
   const sessionCols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: string }>;
@@ -587,6 +699,11 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         ensureExternalSessionOwnerColumns(db);
       }
 
+      if (currentVersion < 20) {
+        ensureSubagentColumns(db);
+        ensureTurnsFtsTable(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -612,6 +729,8 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureAccountIdColumns(db);
   ensureProjectDefaultModelColumns(db);
   ensureExternalSessionOwnerColumns(db);
+  ensureSubagentColumns(db);
+  ensureTurnsFtsTable(db);
   repairLocalProjectScratchWorkDirs(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;
@@ -637,19 +756,64 @@ export function recoverOrphanedBackgroundTasks(db: DatabaseSync): number {
 
 export function recoverInterruptedTurns(db: DatabaseSync): number {
   const now = Date.now();
-  const stmt = db.prepare(`
-    UPDATE turns
-    SET status = 'error',
-        error = CASE
-          WHEN error IS NOT NULL AND length(error) > 0 THEN error
-          ELSE 'Interrupted by server restart'
-        END,
-        finished_at = COALESCE(finished_at, ?),
-        duration_ms = COALESCE(duration_ms, MAX(0, ? - started_at))
-    WHERE status IN ('queued', 'running')
-  `);
-  const info = stmt.run(now, now);
-  return Number(info.changes ?? 0);
+  return withTransaction(db, () => {
+    const interrupted = db
+      .prepare(
+        `SELECT id, session_id, seq, prompt, text, error, tools_json
+         FROM turns
+         WHERE status IN ('queued', 'running')`,
+      )
+      .all() as unknown as Array<{
+      id: string;
+      session_id: string;
+      seq: number;
+      prompt: string | null;
+      text: string | null;
+      error: string | null;
+      tools_json: string | null;
+    }>;
+    if (interrupted.length === 0) return 0;
+
+    const info = db
+      .prepare(
+        `UPDATE turns
+         SET status = 'error',
+             error = CASE
+               WHEN error IS NOT NULL AND length(error) > 0 THEN error
+               ELSE 'Interrupted by server restart'
+             END,
+             finished_at = COALESCE(finished_at, ?),
+             duration_ms = COALESCE(duration_ms, MAX(0, ? - started_at))
+         WHERE status IN ('queued', 'running')`,
+      )
+      .run(now, now);
+
+    const hasFts = db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'turns_fts'`)
+      .get() as { name?: string } | undefined;
+    if (hasFts?.name === "turns_fts") {
+      const delFts = db.prepare(`DELETE FROM turns_fts WHERE turn_id = ?`);
+      const insFts = db.prepare(
+        `INSERT INTO turns_fts (session_id, turn_id, seq, prompt, text, error, tools_text)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const r of interrupted) {
+        const nextErr =
+          r.error && r.error.length > 0 ? String(r.error) : "Interrupted by server restart";
+        delFts.run(String(r.id));
+        insFts.run(
+          String(r.session_id),
+          String(r.id),
+          Number(r.seq),
+          String(r.prompt ?? ""),
+          String(r.text ?? ""),
+          nextErr,
+          extractSearchableToolsText(r.tools_json),
+        );
+      }
+    }
+    return Number(info.changes ?? 0);
+  });
 }
 
 export interface LocalToNodeMigrationResult {

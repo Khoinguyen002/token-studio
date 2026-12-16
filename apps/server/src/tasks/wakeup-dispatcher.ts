@@ -31,6 +31,28 @@ export type PendingWakeupItem =
       kind: "schedule";
       timestamp: number;
       job: ScheduledJobSummary;
+    }
+  | {
+      kind: "subagent_finished";
+      timestamp: number;
+      subagentId: string;
+      role: string;
+      title: string;
+      adapterId: AdapterId;
+      model: string;
+      turnSeq: number;
+      status: "completed" | "aborted" | "error";
+      text: string;
+      error?: string;
+      durationMs: number;
+    }
+  | {
+      kind: "subagent_message";
+      timestamp: number;
+      subagentId: string;
+      role: string;
+      title: string;
+      message: string;
     };
 
 export interface WakeupHost {
@@ -42,7 +64,7 @@ export interface WakeupHost {
   runWakeupTurn(params: {
     sessionId: string;
     prompt: string;
-    trigger: "wakeup" | "schedule";
+    trigger: "wakeup" | "schedule" | "subagent";
     adapterId: AdapterId;
     model: string;
     thinkingLevel?: string | null;
@@ -54,10 +76,18 @@ export interface WakeupHost {
 }
 
 function formatWakeupItems(items: PendingWakeupItem[]): string {
-  const sections: string[] = [
-    "[BACKGROUND TASK / SCHEDULE NOTIFICATION]",
-    "The following asynchronous event(s) arrived while idle:",
-  ];
+  const hasOnlySubagent = items.every(
+    (it) => it.kind === "subagent_finished" || it.kind === "subagent_message",
+  );
+  const sections: string[] = hasOnlySubagent
+    ? [
+        "[SUBAGENT NOTIFICATION]",
+        "The following update(s) arrived from your spawned subagent(s):",
+      ]
+    : [
+        "[BACKGROUND TASK / SCHEDULE NOTIFICATION]",
+        "The following asynchronous event(s) arrived while idle:",
+      ];
 
   for (const item of items) {
     if (item.kind === "task_finished") {
@@ -81,6 +111,22 @@ function formatWakeupItems(items: PendingWakeupItem[]): string {
         item.tail.trim()
           ? `- Recent output:\n\`\`\`\n${item.tail.slice(-2000)}\n\`\`\``
           : "",
+      );
+    } else if (item.kind === "subagent_finished") {
+      const dur = `${(item.durationMs / 1000).toFixed(1)}s`;
+      const trimmedText = item.text.trim();
+      const clipped = trimmedText.length > 8000 ? `${trimmedText.slice(0, 8000)}\n…(truncated — call studio_subagent:read_subagent for full output)` : trimmedText;
+      sections.push(
+        `\n### Subagent Turn Finished: ${item.subagentId} (${item.role || item.title})`,
+        `- Title: ${item.title} | Model: \`${item.adapterId}/${item.model}\` | Turn #${item.turnSeq} | Status: ${item.status} | Duration: ${dur}`,
+        item.error ? `- Error: ${item.error}` : "",
+        clipped ? `- Output:\n${clipped}` : `- Output: (empty)`,
+      );
+    } else if (item.kind === "subagent_message") {
+      sections.push(
+        `\n### Message from Subagent: ${item.subagentId} (${item.role || item.title})`,
+        `- Title: ${item.title}`,
+        `- Message:\n${item.message}`,
       );
     } else {
       const j = item.job;
@@ -160,6 +206,52 @@ export class WakeupDispatcher {
       kind: "schedule",
       timestamp: Date.now(),
       job,
+    });
+  }
+
+  enqueueSubagentFinished(params: {
+    parentSessionId: string;
+    subagentId: string;
+    role: string;
+    title: string;
+    adapterId: AdapterId;
+    model: string;
+    turnSeq: number;
+    status: "completed" | "aborted" | "error";
+    text: string;
+    error?: string;
+    durationMs: number;
+  }): void {
+    this.pushItem(params.parentSessionId, {
+      kind: "subagent_finished",
+      timestamp: Date.now(),
+      subagentId: params.subagentId,
+      role: params.role,
+      title: params.title,
+      adapterId: params.adapterId,
+      model: params.model,
+      turnSeq: params.turnSeq,
+      status: params.status,
+      text: params.text,
+      error: params.error,
+      durationMs: params.durationMs,
+    });
+  }
+
+  enqueueSubagentMessage(params: {
+    parentSessionId: string;
+    subagentId: string;
+    role: string;
+    title: string;
+    message: string;
+  }): void {
+    this.pushItem(params.parentSessionId, {
+      kind: "subagent_message",
+      timestamp: Date.now(),
+      subagentId: params.subagentId,
+      role: params.role,
+      title: params.title,
+      message: params.message,
     });
   }
 
@@ -272,7 +364,7 @@ export class WakeupDispatcher {
     if (!items || items.length === 0) return false;
 
     const session = this.repo.getSession(sessionId);
-    if (!session || session.archived) {
+    if (!session || session.archived || session.subagentClosed) {
       this.pendingBySession.delete(sessionId);
       return false;
     }
@@ -313,6 +405,7 @@ export class WakeupDispatcher {
 
     const cronJobIds: string[] = [];
     let hasSchedule = false;
+    let hasSubagent = false;
     for (const item of items) {
       if (item.kind === "schedule") {
         hasSchedule = true;
@@ -320,6 +413,8 @@ export class WakeupDispatcher {
           cronJobIds.push(item.job.id);
           this.activeCronJobIds.add(item.job.id);
         }
+      } else if (item.kind === "subagent_finished" || item.kind === "subagent_message") {
+        hasSubagent = true;
       }
     }
     if (cronJobIds.length > 0) {
@@ -327,7 +422,11 @@ export class WakeupDispatcher {
     }
 
     const prompt = formatWakeupItems(items);
-    const trigger: "wakeup" | "schedule" = hasSchedule ? "schedule" : "wakeup";
+    const trigger: "wakeup" | "schedule" | "subagent" = hasSchedule
+      ? "schedule"
+      : hasSubagent
+        ? "subagent"
+        : "wakeup";
 
     try {
       await this.host.runWakeupTurn({

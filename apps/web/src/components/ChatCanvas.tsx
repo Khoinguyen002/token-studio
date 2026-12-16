@@ -17,16 +17,19 @@ import {
   type ProjectRecord,
   type QueuedMessage,
   type ScheduledJobSummary,
+  type SendNowPendingState,
   type SessionContextStats,
   type SessionDetail,
   type SessionSummary,
   type SlashCommandItem,
   type StoredTurn,
+  type SubagentSummary,
   type TokenPlanModel,
 } from "@studio/protocol";
 import {
   Activity,
   ArrowLeftRight,
+  Bot,
   Check,
   ChevronDown,
   Clock,
@@ -49,6 +52,7 @@ import {
   Play,
   RotateCw,
   Sparkles,
+  Square,
   SquarePen,
   Terminal,
   Undo2,
@@ -184,7 +188,8 @@ interface ChatCanvasProps {
   isCompacting?: boolean;
   onCompactSession?: () => Promise<boolean>;
   queue?: QueuedMessage[];
-  onSendQueuedNow?: (messageId: string) => void;
+  pendingSendNow?: SendNowPendingState | null;
+  onSendQueuedNow?: (messageId: string, opts?: { force?: boolean }) => void;
   onRemoveQueued?: (messageId: string) => void;
   onEditQueued?: (msg: QueuedMessage) => void;
   onRevertTurn?: (sessionId: string, turnId: string) => Promise<boolean>;
@@ -198,6 +203,11 @@ interface ChatCanvasProps {
   onRefreshTasks?: () => void;
   onCancelSchedule?: (jobId: string) => Promise<void>;
   onOpenTasks?: (taskId?: string) => void;
+  subagents?: SubagentSummary[];
+  runningSubagentCount?: number;
+  onRefreshSubagents?: () => void;
+  onStopSubagent?: (subagentId: string) => Promise<void>;
+  onOpenSubagents?: (subagentId?: string) => void;
   /** Open the workspace drawer on the Terminal tab. */
   onOpenTerminal?: () => void;
   onOpenMobileSidebar?: () => void;
@@ -325,6 +335,7 @@ export function ChatCanvas({
   isCompacting = false,
   onCompactSession,
   queue = [],
+  pendingSendNow = null,
   onSendQueuedNow,
   onRemoveQueued,
   onEditQueued,
@@ -339,6 +350,11 @@ export function ChatCanvas({
   onRefreshTasks,
   onCancelSchedule,
   onOpenTasks,
+  subagents = [],
+  runningSubagentCount = 0,
+  onRefreshSubagents,
+  onStopSubagent,
+  onOpenSubagents,
   onOpenTerminal,
   onOpenMobileSidebar,
   onNotify,
@@ -356,17 +372,23 @@ export function ChatCanvas({
   const [attachmentsError, setAttachmentsError] = useState<string | null>(null);
   const [menuSections, setMenuSections] = useState<{
     agyNative: boolean;
+    subagents: boolean;
     tasks: boolean;
     schedules: boolean;
     attachments: boolean;
-  }>({ agyNative: false, tasks: false, schedules: false, attachments: false });
+  }>({ agyNative: false, subagents: false, tasks: false, schedules: false, attachments: false });
   const [cancellingScheduleId, setCancellingScheduleId] = useState<string | null>(null);
+  const [stoppingSubagentId, setStoppingSubagentId] = useState<string | null>(null);
   const onRefreshTasksRef = useRef(onRefreshTasks);
   useEffect(() => {
     onRefreshTasksRef.current = onRefreshTasks;
   }, [onRefreshTasks]);
+  const onRefreshSubagentsRef = useRef(onRefreshSubagents);
+  useEffect(() => {
+    onRefreshSubagentsRef.current = onRefreshSubagents;
+  }, [onRefreshSubagents]);
   const toggleMenuSection = useCallback(
-    (key: "agyNative" | "tasks" | "schedules" | "attachments") => {
+    (key: "agyNative" | "subagents" | "tasks" | "schedules" | "attachments") => {
       setMenuSections((prev) => ({ ...prev, [key]: !prev[key] }));
     },
     [],
@@ -419,8 +441,15 @@ export function ChatCanvas({
     setSessionAttachments([]);
     setAttachmentsLoading(false);
     setAttachmentsError(null);
-    setMenuSections({ agyNative: false, tasks: false, schedules: false, attachments: false });
+    setMenuSections({
+      agyNative: false,
+      subagents: false,
+      tasks: false,
+      schedules: false,
+      attachments: false,
+    });
     setCancellingScheduleId(null);
+    setStoppingSubagentId(null);
   } else if (prevCompactedAt !== session?.compactedAt) {
     setPrevCompactedAt(session?.compactedAt);
     setShowSummaryPreview(false);
@@ -433,6 +462,7 @@ export function ChatCanvas({
     }
     let cancelled = false;
     onRefreshTasksRef.current?.();
+    onRefreshSubagentsRef.current?.();
     setAttachmentsLoading(true);
     setAttachmentsError(null);
     void api
@@ -1299,6 +1329,8 @@ export function ChatCanvas({
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {!isDraftSession &&
               (session.turns.length > 0 ||
+                subagents.length > 0 ||
+                runningSubagentCount > 0 ||
                 (isAgySession && (agyActivityCount > 0 || agyWakeupActive))) && (
               <div ref={headerMenuRef} className="relative">
                 <Button
@@ -1321,6 +1353,11 @@ export function ChatCanvas({
                     <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full overflow-hidden border border-amber-400/45 bg-amber-500/25 flex items-center justify-center">
                       <span className="absolute inset-0 bg-[linear-gradient(105deg,transparent_35%,rgba(255,255,255,0.6)_50%,transparent_65%)] bg-[length:300%_100%] animate-[agy-shimmer_2.6s_linear_infinite]" />
                       <Activity className="relative w-2.5 h-2.5 text-amber-200" />
+                    </span>
+                  ) : runningSubagentCount > 0 ? (
+                    <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full overflow-hidden border border-amber-400/45 bg-amber-500/25 flex items-center justify-center">
+                      <span className="absolute inset-0 bg-[linear-gradient(105deg,transparent_35%,rgba(255,255,255,0.6)_50%,transparent_65%)] bg-[length:300%_100%] animate-[agy-shimmer_2.6s_linear_infinite]" />
+                      <Bot className="relative w-2.5 h-2.5 text-amber-200" />
                     </span>
                   ) : activeScheduleCount > 0 ? (
                     <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full overflow-hidden border border-amber-400/45 bg-amber-500/25 flex items-center justify-center">
@@ -1413,6 +1450,24 @@ export function ChatCanvas({
                           className={cn(TOOLBAR_BTN, "rounded-full")}
                         >
                           <Terminal className="w-4 h-4" />
+                        </Button>
+                      )}
+                      {onOpenSubagents && (
+                        <Button
+                          variant="bare"
+                          size="icon-md"
+                          onClick={() => {
+                            setHeaderMenuOpen(false);
+                            onOpenSubagents();
+                          }}
+                          title="Mở Subagents split panel"
+                          aria-label="Open subagents panel"
+                          className={cn(TOOLBAR_BTN, "rounded-full relative")}
+                        >
+                          <Bot className="w-4 h-4" />
+                          {runningSubagentCount > 0 && (
+                            <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                          )}
                         </Button>
                       )}
                     </div>
@@ -1619,6 +1674,181 @@ export function ChatCanvas({
                               }}
                             />
                           )}
+
+                          {/* Subagents Section */}
+                          {(() => {
+                            const totalDisplay = Math.max(subagents.length, runningSubagentCount);
+                            const subagentCountText =
+                              runningSubagentCount > 0 && runningSubagentCount < totalDisplay
+                                ? `${runningSubagentCount}/${totalDisplay}`
+                                : String(totalDisplay);
+                            return (
+                              <div className="mt-1 pt-1 border-t border-white/[0.07]">
+                                <div className="flex items-center gap-1 pr-0.5">
+                                  <button
+                                    type="button"
+                                    aria-expanded={menuSections.subagents}
+                                    onClick={() => toggleMenuSection("subagents")}
+                                    className="flex-1 min-w-0 flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
+                                  >
+                                    <ChevronDown
+                                      className={cn(
+                                        "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                                        !menuSections.subagents && "-rotate-90",
+                                      )}
+                                    />
+                                    <Bot
+                                      className={cn(
+                                        "w-3.5 h-3.5 shrink-0",
+                                        subagents.length > 0 || runningSubagentCount > 0
+                                          ? "text-amber-300"
+                                          : "text-zinc-500",
+                                      )}
+                                    />
+                                    <span
+                                      className={cn(
+                                        "flex-1 min-w-0 truncate text-xs font-medium",
+                                        subagents.length === 0 &&
+                                          runningSubagentCount === 0 &&
+                                          "text-zinc-500",
+                                      )}
+                                    >
+                                      Subagents
+                                    </span>
+                                    {runningSubagentCount > 0 && (
+                                      <span
+                                        title={`${runningSubagentCount} running`}
+                                        className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0"
+                                      />
+                                    )}
+                                    <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
+                                      {subagentCountText}
+                                    </span>
+                                  </button>
+                                  {onOpenSubagents && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setHeaderMenuOpen(false);
+                                        onOpenSubagents();
+                                      }}
+                                      title="Mở Subagents split panel"
+                                      aria-label="Open subagents split panel"
+                                      className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors"
+                                    >
+                                      <ExternalLink className="w-3 h-3" />
+                                    </button>
+                                  )}
+                                </div>
+                                <MenuCollapse open={menuSections.subagents}>
+                                  {subagents.length === 0 ? (
+                                    <div className="px-2.5 pb-1.5 text-[11px] text-zinc-500">
+                                      {runningSubagentCount > 0
+                                        ? "Đang tải subagents…"
+                                        : "Chưa có subagent nào"}
+                                    </div>
+                                  ) : (
+                                    <div className="max-h-48 overflow-y-auto space-y-0.5">
+                                      {subagents.map((sub) => {
+                                        const isSubActive =
+                                          sub.status === "running" || sub.status === "queued";
+                                        const subStatusText =
+                                          sub.status === "aborted"
+                                            ? "stopped"
+                                            : sub.status === "completed"
+                                              ? "done"
+                                              : sub.status;
+                                        return (
+                                          <div
+                                            key={sub.id}
+                                            className="flex items-center gap-1 rounded-lg hover:bg-white/[0.05] pr-1 transition-colors"
+                                          >
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setHeaderMenuOpen(false);
+                                                onOpenSubagents?.(sub.id);
+                                              }}
+                                              className="flex-1 min-w-0 flex items-start gap-2 px-2.5 py-1.5 text-left"
+                                            >
+                                              <span
+                                                className={cn(
+                                                  "w-1.5 h-1.5 rounded-full shrink-0 mt-[5px]",
+                                                  sub.status === "running"
+                                                    ? "bg-amber-400 animate-pulse"
+                                                    : sub.status === "queued"
+                                                      ? "bg-amber-300/70 animate-pulse"
+                                                      : sub.status === "completed"
+                                                        ? "bg-emerald-400"
+                                                        : sub.status === "error"
+                                                          ? "bg-rose-400"
+                                                          : "bg-zinc-500",
+                                                )}
+                                              />
+                                              <span className="flex-1 min-w-0 flex flex-col gap-0.5">
+                                                <span
+                                                  className={cn(
+                                                    "truncate text-[11.5px] leading-tight",
+                                                    isSubActive
+                                                      ? "agy-shimmer-text font-medium"
+                                                      : "text-zinc-300",
+                                                  )}
+                                                  title={sub.title || sub.role}
+                                                >
+                                                  {sub.title || sub.role}
+                                                </span>
+                                                <span className="text-[10px] font-mono leading-tight text-zinc-500 truncate">
+                                                  {sub.status === "running" ? (
+                                                    <span className="text-amber-300">running</span>
+                                                  ) : sub.status === "queued" ? (
+                                                    <span className="text-amber-200">queued</span>
+                                                  ) : sub.status === "completed" ? (
+                                                    <span className="text-emerald-300/80">done</span>
+                                                  ) : sub.status === "error" ? (
+                                                    <span className="text-rose-300">error</span>
+                                                  ) : sub.status === "aborted" ? (
+                                                    <span className="text-zinc-400">stopped</span>
+                                                  ) : (
+                                                    subStatusText
+                                                  )}
+                                                  {` · ${sub.model} · ${sub.turnCount}t`}
+                                                </span>
+                                              </span>
+                                            </button>
+                                            {isSubActive && onStopSubagent && (
+                                              <button
+                                                type="button"
+                                                disabled={stoppingSubagentId === sub.id}
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  if (stoppingSubagentId === sub.id) return;
+                                                  setStoppingSubagentId(sub.id);
+                                                  void onStopSubagent(sub.id).finally(() => {
+                                                    setStoppingSubagentId((cur) =>
+                                                      cur === sub.id ? null : cur,
+                                                    );
+                                                  });
+                                                }}
+                                                title="Dừng subagent"
+                                                aria-label={`Stop subagent ${sub.id}`}
+                                                className="p-1.5 rounded-md text-zinc-500 hover:text-rose-200 hover:bg-rose-500/20 shrink-0 transition-colors disabled:opacity-50"
+                                              >
+                                                {stoppingSubagentId === sub.id ? (
+                                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                                ) : (
+                                                  <Square className="w-3 h-3 fill-current" />
+                                                )}
+                                              </button>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </MenuCollapse>
+                              </div>
+                            );
+                          })()}
 
                           {/* Background Tasks Section */}
                           <div className="mt-1 pt-1 border-t border-white/[0.07]">
@@ -2048,6 +2278,29 @@ export function ChatCanvas({
               </div>
             )}
 
+            {!isDraftSession &&
+              onOpenSubagents &&
+              (subagents.length > 0 || runningSubagentCount > 0) && (
+                <Button
+                  variant="bare"
+                  size="md"
+                  onClick={() => onOpenSubagents()}
+                  style={{ paddingLeft: 8, paddingRight: 8 }}
+                  title={`Xem Subagents (${runningSubagentCount} đang chạy / ${subagents.length} tổng)`}
+                  className={cn(
+                    TOOLBAR_BTN,
+                    "gap-1.5 transition-colors px-2 md:px-2",
+                    runningSubagentCount > 0 &&
+                      "border-amber-400/35 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20",
+                  )}
+                >
+                  <Bot className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                  <span className="text-[11px] font-mono tabular-nums">
+                    {runningSubagentCount > 0 ? runningSubagentCount : subagents.length}
+                  </span>
+                </Button>
+              )}
+
             <Button
               variant="bare"
               size="md"
@@ -2204,6 +2457,7 @@ export function ChatCanvas({
                         onRevertTurn && !isAgyTurnSession ? handleRevertTurn : undefined
                       }
                       onRespondPermission={onRespondPermission}
+                      onOpenSubagent={onOpenSubagents}
                       revertDisabled={isRunning || isCompacting}
                     />
                   </div>
@@ -2258,6 +2512,7 @@ export function ChatCanvas({
         onUpdatePrefs={(p) => onUpdateSessionPrefs(p)}
         onSend={handleSendFromCanvas}
         queue={queue}
+        pendingSendNow={pendingSendNow}
         onSendQueuedNow={onSendQueuedNow}
         onRemoveQueued={onRemoveQueued}
         onEditQueued={onEditQueued}

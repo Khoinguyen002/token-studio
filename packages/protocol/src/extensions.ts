@@ -26,13 +26,15 @@ export type SkillPreference = z.infer<typeof SkillPreferenceSchema>;
 export interface DiscoveredSkill {
   name: string;
   description: string;
-  source: "global" | "project";
+  source: "builtin" | "global" | "project";
   filePath: string;
   dirPath: string;
   enabled: boolean;
   loadMode: ExtensionLoadMode;
   aliases?: string[];
   nodeId?: string;
+  builtin?: boolean;
+  editable?: boolean;
 }
 
 export const RulePreferenceSchema = z.object({
@@ -64,6 +66,7 @@ export const McpScopeSchema = z.enum(["global", "node", "project"]);
 export type McpScope = z.infer<typeof McpScopeSchema>;
 
 export const McpSourceKindSchema = z.enum([
+  "builtin",
   "global",
   "node",
   "project-hub",
@@ -168,6 +171,8 @@ export interface PublicMcpServerConfig {
   referencedVars: string[];
   missingVars: string[];
   editable: boolean;
+  builtin?: boolean;
+  description?: string;
   command?: string;
   args?: string[];
   cwd?: string;
@@ -208,7 +213,7 @@ export interface SlashCommandItem {
   label: string;
   kind: "skill" | "mcp" | "mcp_tool";
   description: string;
-  source?: "global" | "node" | "project";
+  source?: "builtin" | "global" | "node" | "project";
   loadMode: ExtensionLoadMode;
   aliases?: string[];
   serverName?: string;

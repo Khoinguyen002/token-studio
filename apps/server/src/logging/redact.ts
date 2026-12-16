@@ -34,6 +34,16 @@ const SECRET_PATTERNS: Array<{ regex: RegExp; replace: (m: string) => string }> 
     replace: (m) => `sk-sp-…${m.slice(-4)}`,
   },
   {
+    regex: /(?<![A-Za-z0-9_-])((?:ts-(?:conv|sub|mcp)|(?:node|ext)-mcp)-[A-Za-z0-9_-]{16,})/g,
+    replace: (m) => {
+      const dash = m.lastIndexOf("-");
+      const prefix = m.startsWith("ts-")
+        ? m.slice(0, m.indexOf("-", 3) + 1)
+        : m.slice(0, m.indexOf("-") + 5);
+      return `${prefix || m.slice(0, Math.min(dash + 1, 8))}…${m.slice(-4)}`;
+    },
+  },
+  {
     regex: /(?<![A-Za-z0-9_-])(sf_[A-Za-z0-9_-]{12,})/g,
     replace: (m) => `sf_…${m.slice(-4)}`,
   },

@@ -167,13 +167,13 @@ function createTestHarness() {
   };
 }
 
-test("DB migration v19 adds external session owner columns idempotently", () => {
+test("DB migration v20 preserves external session owner columns and upgrades idempotently", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ts-v19-mig-"));
   const dbPath = path.join(root, "studio.db");
   try {
     const db = openStudioDatabase(dbPath);
     const v = db.prepare("PRAGMA user_version").get();
-    assert.equal(Number(v.user_version), 19);
+    assert.equal(Number(v.user_version), 20);
     const cols = new Set(db.prepare("PRAGMA table_info(sessions)").all().map((c) => c.name));
     assert.ok(cols.has("external_session_adapter_id"));
     assert.ok(cols.has("external_session_account_id"));
@@ -199,7 +199,7 @@ test("DB migration v19 adds external session owner columns idempotently", () => 
 
     const db2 = openStudioDatabase(dbPath);
     const v2 = db2.prepare("PRAGMA user_version").get();
-    assert.equal(Number(v2.user_version), 19);
+    assert.equal(Number(v2.user_version), 20);
     const repo2 = new StudioRepository(db2);
     const migrated = repo2.getSession("legacy-v18");
     assert.equal(migrated?.externalSessionId, "agy-legacy-ext");

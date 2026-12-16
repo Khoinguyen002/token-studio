@@ -1,0 +1,1194 @@
+import crypto from "node:crypto";
+import { resolveConcurrencyProviderBucket, type AdapterRegistry } from "@studio/adapters";
+import {
+  TOKEN_PLAN_MODELS,
+  type AdapterId,
+  type PermissionMode,
+  type QueuedMessage,
+  type SessionDetail,
+  type SessionSummary,
+  type StudioEvent,
+  type SubagentStatus,
+  type SubagentSummary,
+  type TurnStatus,
+  type TurnTrigger,
+} from "@studio/protocol";
+import type { AgyAcpRuntimeManager } from "../agy/runtime-manager.js";
+import type { CodexOpenAiService } from "../codex-openai/service.js";
+import type { StudioRuntimeConfig } from "../config.js";
+import type { StudioRepository, SubagentSessionRow } from "../db/repository.js";
+import type { LoggerBus } from "../logging/bus.js";
+import { redactString, type RedactContext } from "../logging/redact.js";
+import type { ModelCatalogService } from "../models/catalog.js";
+import type { ScheduleManager } from "../tasks/schedule-manager.js";
+import type { BackgroundTaskManager } from "../tasks/task-manager.js";
+import type { WakeupDispatcher } from "../tasks/wakeup-dispatcher.js";
+import { ensureScratchDir } from "../workspace/security.js";
+
+export const MAX_SUBAGENT_DEPTH = 1;
+export const MAX_ACTIVE_SUBAGENTS_PER_PARENT = 5;
+
+export interface SubagentModelOption {
+  id: string;
+  label: string;
+  thinkingLevels: string[];
+  defaultThinkingLevel?: string;
+  description?: string;
+}
+
+export interface SubagentProviderCatalog {
+  adapterId: "agy-acp" | "codex-openai" | "codex";
+  label: string;
+  available: boolean;
+  defaultModel?: string;
+  accounts?: Array<{
+    id: string;
+    label?: string;
+    email?: string;
+    isDefault: boolean;
+    authenticated: boolean;
+    defaultModel?: string;
+  }>;
+  models: SubagentModelOption[];
+}
+
+export interface SubagentSessionHost {
+  isSessionActive(sessionId: string): boolean;
+  isSessionDeleting?(sessionId: string): boolean;
+  getSessionWithLiveState(sessionId: string, options?: { turnLimit?: number }): SessionDetail | null;
+  runTurn(
+    params: {
+      sessionId: string;
+      prompt: string;
+      trigger?: TurnTrigger;
+      adapterId: AdapterId;
+      accountId?: string | null;
+      model: string;
+      thinkingLevel?: string | null;
+      permissionMode: PermissionMode;
+      apiKey: string;
+      globalSystemPrompt?: string;
+    },
+    options?: { fromQueue?: boolean },
+  ): Promise<void>;
+  abortTurn(sessionId: string): boolean;
+  abortAndWait(sessionId: string, timeoutMs?: number): Promise<void>;
+  pauseQueue?(sessionId: string): void;
+  clearQueue?(sessionId: string): void;
+  enqueueMessage(params: {
+    sessionId: string;
+    prompt: string;
+    adapterId: AdapterId;
+    model: string;
+    permissionMode: PermissionMode;
+    trigger?: TurnTrigger;
+  }): QueuedMessage;
+  sendQueuedNow(
+    sessionId: string,
+    messageId: string,
+    opts?: { force?: boolean; drainTimeoutMs?: number },
+  ): Promise<{
+    ok: boolean;
+    state: "sent" | "draining" | "aborting";
+    abortedActive: boolean;
+    waitingTools: string[];
+  }>;
+  getRuntimeDefaultsSafe(): { apiKey: string; globalSystemPrompt?: string } | undefined;
+  broadcast(event: StudioEvent): void;
+}
+
+function normalizeProviderAlias(raw?: string): "agy-acp" | "codex-openai" | "codex" | undefined {
+  if (!raw) return undefined;
+  const s = raw.trim().toLowerCase();
+  if (!s) return undefined;
+  if (s === "agy-acp" || s === "agy" || s === "antigravity" || s === "antigravity-acp") {
+    return "agy-acp";
+  }
+  if (
+    s === "codex-openai" ||
+    s === "codex_openai" ||
+    s === "openai" ||
+    s === "chatgpt" ||
+    s === "codex-official"
+  ) {
+    return "codex-openai";
+  }
+  if (s === "codex" || s === "token-plan" || s === "token_plan" || s === "alibaba") {
+    return "codex";
+  }
+  return undefined;
+}
+
+const PERMISSION_RANK: Record<PermissionMode, number> = {
+  plan: 0,
+  default: 1,
+  acceptEdits: 2,
+  auto: 2,
+  dontAsk: 2,
+  bypassPermissions: 3,
+};
+
+function capPermissionMode(
+  ceiling: PermissionMode,
+  requested?: PermissionMode,
+): PermissionMode {
+  const ceilingRank = PERMISSION_RANK[ceiling] ?? 1;
+  if (ceilingRank === 0) return "plan";
+  const desired: PermissionMode =
+    requested ?? (ceilingRank >= 2 ? "acceptEdits" : ceiling);
+  return (PERMISSION_RANK[desired] ?? 1) > ceilingRank ? ceiling : desired;
+}
+
+function clipText(
+  raw: string | undefined,
+  maxLen = 200,
+  redactContext?: RedactContext,
+): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = redactString(raw, redactContext).replace(/\s+/g, " ").trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
+export class SubagentManager {
+  private readonly repo: StudioRepository;
+  private readonly sessionHost: SubagentSessionHost;
+  private readonly wakeupDispatcher: WakeupDispatcher;
+  private readonly registry: AdapterRegistry;
+  private readonly agyManager?: AgyAcpRuntimeManager;
+  private readonly codexOpenAiService?: CodexOpenAiService;
+  private readonly taskManager?: BackgroundTaskManager;
+  private readonly scheduleManager?: ScheduleManager;
+  private readonly modelCatalog: ModelCatalogService;
+  private readonly config: Pick<
+    StudioRuntimeConfig,
+    "tokenPlanApiKey" | "enabledModels" | "defaultAdapter" | "defaultModel" | "defaultThinkingLevel"
+  >;
+  private readonly redactContext?: RedactContext;
+  private readonly bus?: LoggerBus;
+
+  private readonly suppressedWakeups = new Set<string>();
+  private readonly turnFinishWaiters = new Map<string, Set<() => void>>();
+  private readonly inFlightSpawnsByParent = new Map<string, number>();
+
+  constructor(opts: {
+    repo: StudioRepository;
+    sessionHost: SubagentSessionHost;
+    wakeupDispatcher: WakeupDispatcher;
+    registry: AdapterRegistry;
+    agyManager?: AgyAcpRuntimeManager;
+    codexOpenAiService?: CodexOpenAiService;
+    taskManager?: BackgroundTaskManager;
+    scheduleManager?: ScheduleManager;
+    modelCatalog: ModelCatalogService;
+    config: Pick<
+      StudioRuntimeConfig,
+      "tokenPlanApiKey" | "enabledModels" | "defaultAdapter" | "defaultModel" | "defaultThinkingLevel"
+    >;
+    redactContext?: RedactContext;
+    bus?: LoggerBus;
+  }) {
+    this.repo = opts.repo;
+    this.sessionHost = opts.sessionHost;
+    this.wakeupDispatcher = opts.wakeupDispatcher;
+    this.registry = opts.registry;
+    this.agyManager = opts.agyManager;
+    this.codexOpenAiService = opts.codexOpenAiService;
+    this.taskManager = opts.taskManager;
+    this.scheduleManager = opts.scheduleManager;
+    this.modelCatalog = opts.modelCatalog;
+    this.config = opts.config;
+    this.redactContext = opts.redactContext;
+    this.bus = opts.bus;
+  }
+
+  private mapRowToSummary(row: SubagentSessionRow): SubagentSummary {
+    const live = this.sessionHost.getSessionWithLiveState(row.id, { turnLimit: 1 });
+    const latestTurn = live?.turns[live.turns.length - 1];
+    const activeStatus = live?.activeStatus ?? row.activeTurnStatus;
+
+    let status: SubagentStatus;
+    if (row.subagentClosed) {
+      status = "closed";
+    } else if (activeStatus === "queued") {
+      status = "queued";
+    } else if (activeStatus === "running") {
+      status = "running";
+    } else if (latestTurn?.status === "completed" || row.lastTurnStatus === "completed") {
+      status = "completed";
+    } else if (latestTurn?.status === "aborted" || row.lastTurnStatus === "aborted") {
+      status = "aborted";
+    } else if (latestTurn?.status === "error" || row.lastTurnStatus === "error") {
+      status = "error";
+    } else {
+      status = "idle";
+    }
+
+    return {
+      id: row.id,
+      parentSessionId: row.parentSessionId ?? "",
+      ...(row.parentTurnId ? { parentTurnId: row.parentTurnId } : {}),
+      role: row.subagentRole || "subagent",
+      title: redactString(row.title, this.redactContext),
+      adapterId: row.adapterId,
+      ...(row.accountId ? { accountId: row.accountId } : {}),
+      model: row.model,
+      ...(row.thinkingLevel ? { thinkingLevel: row.thinkingLevel } : {}),
+      permissionMode: row.permissionMode,
+      status,
+      closed: Boolean(row.subagentClosed),
+      turnCount: row.turnCount,
+      ...(live?.activeTurnId ?? row.activeTurnId
+        ? { activeTurnId: live?.activeTurnId ?? row.activeTurnId }
+        : {}),
+      ...(clipText(latestTurn?.text ?? row.lastTurnPreview, 240, this.redactContext)
+        ? { lastTurnPreview: clipText(latestTurn?.text ?? row.lastTurnPreview, 240, this.redactContext) }
+        : {}),
+      ...(clipText(latestTurn?.error ?? row.lastTurnError, 240, this.redactContext)
+        ? { lastTurnError: clipText(latestTurn?.error ?? row.lastTurnError, 240, this.redactContext) }
+        : {}),
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      lastMessageAt: row.lastMessageAt,
+    };
+  }
+
+  private buildSummaryForSessionId(subId: string): SubagentSummary | null {
+    const session = this.repo.getSession(subId);
+    if (!session || session.sessionType !== "sub" || !session.parentSessionId) return null;
+    const rows = this.repo.listSubagents(session.parentSessionId);
+    const match = rows.find((r) => r.id === subId);
+    return match ? this.mapRowToSummary(match) : null;
+  }
+
+  private broadcastSubagentUpdated(parentSessionId: string, subId: string): void {
+    const summary = this.buildSummaryForSessionId(subId);
+    if (!summary) return;
+    this.sessionHost.broadcast({
+      type: "subagent_updated",
+      parentSessionId,
+      subagent: summary,
+    });
+  }
+
+  onSubagentStateChanged(subSession: SessionSummary): void {
+    if (subSession.sessionType !== "sub" || !subSession.parentSessionId) return;
+    this.broadcastSubagentUpdated(subSession.parentSessionId, subSession.id);
+  }
+
+  getCachedProviderHintLine(): string {
+    const parts: string[] = [];
+
+    const agySnap = this.agyManager?.getCachedHubModelsSnapshot();
+    const agyDef =
+      agySnap?.accounts.find((a) => a.isDefault && a.authenticated) ??
+      agySnap?.accounts.find((a) => a.authenticated);
+    if (agyDef?.authenticated) {
+      parts.push(
+        `agy-acp (default: ${agyDef.defaultModel ?? agyDef.models[0]?.id ?? "unknown"}, ${agyDef.models.length} cached)`,
+      );
+    }
+
+    const codexSnap = this.codexOpenAiService?.getCachedModelsSnapshot();
+    const codexDef =
+      codexSnap?.accounts.find((a) => a.isDefault && a.authenticated) ??
+      codexSnap?.accounts.find((a) => a.authenticated);
+    if (codexDef?.authenticated) {
+      parts.push(
+        `codex-openai (default: ${codexDef.defaultModel ?? codexDef.models[0]?.id ?? "gpt-5.4"}, ${codexDef.models.length} cached)`,
+      );
+    }
+
+    const apiKey = this.sessionHost.getRuntimeDefaultsSafe()?.apiKey ?? this.config.tokenPlanApiKey;
+    if (apiKey?.trim()) {
+      const defCodex =
+        this.config.defaultAdapter === "codex" ? this.config.defaultModel : "qwen4-max-preview";
+      parts.push(`codex (Token Plan, default: ${defCodex})`);
+    }
+
+    return parts.length > 0
+      ? `Available providers: ${parts.join("; ")}. Call list_subagent_models for exact live model IDs & thinkingLevels.`
+      : "Call list_subagent_models first to inspect configured providers and valid model IDs.";
+  }
+
+  async listValidModels(opts?: {
+    provider?: string;
+    refresh?: boolean;
+  }): Promise<SubagentProviderCatalog[]> {
+    const filterProvider = opts?.provider ? normalizeProviderAlias(opts.provider) : undefined;
+    if (opts?.provider && !filterProvider) {
+      throw new Error(
+        `Unknown provider "${opts.provider}". Valid providers: agy-acp, codex-openai, codex.`,
+      );
+    }
+
+    const out: SubagentProviderCatalog[] = [];
+
+    if (!filterProvider || filterProvider === "agy-acp") {
+      const agyCat = this.agyManager
+        ? await this.agyManager.getHubModelCatalog({ refresh: opts?.refresh })
+        : { defaultAccountId: undefined, accounts: [] };
+      const accounts = agyCat.accounts;
+      const defaultAcct =
+        accounts.find((a) => a.isDefault && a.authenticated) ??
+        accounts.find((a) => a.authenticated);
+      const mergedModels = new Map<string, SubagentModelOption>();
+      const orderedAccts = defaultAcct
+        ? [defaultAcct, ...accounts.filter((a) => a.id !== defaultAcct.id)]
+        : accounts;
+      for (const acct of orderedAccts) {
+        if (!acct.authenticated) continue;
+        const acctEfforts = (acct.thinkingLevels ?? []).map((t) => t.value);
+        for (const m of acct.models) {
+          if (mergedModels.has(m.id)) continue;
+          const mEfforts =
+            m.thinkingLevels && m.thinkingLevels.length > 0
+              ? m.thinkingLevels.map((t) => t.value)
+              : acctEfforts;
+          mergedModels.set(m.id, {
+            id: m.id,
+            label: m.label,
+            thinkingLevels: mEfforts,
+            ...(m.defaultThinkingLevel ?? acct.defaultThinkingLevel
+              ? { defaultThinkingLevel: m.defaultThinkingLevel ?? acct.defaultThinkingLevel }
+              : {}),
+            ...(m.description ? { description: m.description } : {}),
+          });
+        }
+      }
+      out.push({
+        adapterId: "agy-acp",
+        label: "Antigravity ACP",
+        available: accounts.some((a) => a.authenticated),
+        defaultModel: defaultAcct?.defaultModel ?? defaultAcct?.models[0]?.id,
+        accounts: accounts.map((a) => ({
+          id: a.id,
+          ...(a.label ? { label: a.label } : {}),
+          ...(a.email ? { email: a.email } : {}),
+          isDefault: a.isDefault,
+          authenticated: a.authenticated,
+          ...(a.defaultModel ? { defaultModel: a.defaultModel } : {}),
+        })),
+        models: [...mergedModels.values()],
+      });
+    }
+
+    if (!filterProvider || filterProvider === "codex-openai") {
+      const codexCat = this.codexOpenAiService
+        ? await this.codexOpenAiService.getModelCatalog({ refresh: opts?.refresh })
+        : { defaultAccountId: undefined, accounts: [] };
+      const accounts = codexCat.accounts;
+      const defaultAcct =
+        accounts.find((a) => a.isDefault && a.authenticated) ??
+        accounts.find((a) => a.authenticated);
+      const mergedModels = new Map<string, SubagentModelOption>();
+      const orderedAccts = defaultAcct
+        ? [defaultAcct, ...accounts.filter((a) => a.id !== defaultAcct.id)]
+        : accounts;
+      for (const acct of orderedAccts) {
+        if (!acct.authenticated) continue;
+        for (const m of acct.models) {
+          if (mergedModels.has(m.id)) continue;
+          mergedModels.set(m.id, {
+            id: m.id,
+            label: m.label,
+            thinkingLevels: (m.thinkingLevels ?? []).map((t) => t.value),
+            ...(m.defaultThinkingLevel ? { defaultThinkingLevel: m.defaultThinkingLevel } : {}),
+            ...(m.description ? { description: m.description } : {}),
+          });
+        }
+      }
+      out.push({
+        adapterId: "codex-openai",
+        label: "Codex (ChatGPT / OpenAI)",
+        available: accounts.some((a) => a.authenticated),
+        defaultModel: defaultAcct?.defaultModel ?? defaultAcct?.models[0]?.id,
+        accounts: accounts.map((a) => ({
+          id: a.id,
+          ...(a.label ? { label: a.label } : {}),
+          ...(a.account?.email ? { email: a.account.email } : {}),
+          isDefault: a.isDefault,
+          authenticated: a.authenticated,
+          ...(a.defaultModel ? { defaultModel: a.defaultModel } : {}),
+        })),
+        models: [...mergedModels.values()],
+      });
+    }
+
+    if (!filterProvider || filterProvider === "codex") {
+      const apiKey =
+        this.sessionHost.getRuntimeDefaultsSafe()?.apiKey ?? this.config.tokenPlanApiKey ?? "";
+      const hasKey = Boolean(apiKey.trim());
+      const catalog = hasKey
+        ? await this.modelCatalog.getModels(apiKey, { force: Boolean(opts?.refresh) })
+        : {
+            models: TOKEN_PLAN_MODELS.map((m) => ({ ...m })),
+          };
+      const enabledSet =
+        this.config.enabledModels && this.config.enabledModels.length > 0
+          ? new Set(this.config.enabledModels)
+          : null;
+      const filtered = catalog.models.filter((m) => !enabledSet || enabledSet.has(m.id));
+      const defaultCodex =
+        this.config.defaultAdapter === "codex" &&
+        (!enabledSet || enabledSet.has(this.config.defaultModel))
+          ? this.config.defaultModel
+          : filtered.find((m) => m.id === "qwen4-max-preview")?.id ?? filtered[0]?.id;
+      out.push({
+        adapterId: "codex",
+        label: "Codex (Alibaba Token Plan)",
+        available: hasKey,
+        defaultModel: defaultCodex,
+        models: filtered.map((m) => ({
+          id: m.id,
+          label: m.label,
+          thinkingLevels: [],
+          ...(m.notes ? { description: m.notes } : {}),
+        })),
+      });
+    }
+
+    return out;
+  }
+
+  private async resolveModelSpec(
+    parentSession: SessionSummary,
+    req: {
+      adapterId?: string;
+      model?: string;
+      thinkingLevel?: string;
+      accountId?: string;
+    },
+  ): Promise<{
+    adapterId: AdapterId;
+    model: string;
+    thinkingLevel: string | null;
+    accountId: string | null;
+  }> {
+    let requestedAdapter: "agy-acp" | "codex-openai" | "codex" | undefined;
+    if (req.adapterId?.trim()) {
+      requestedAdapter = normalizeProviderAlias(req.adapterId);
+      if (!requestedAdapter) {
+        throw new Error(
+          `Unsupported adapterId "${req.adapterId}". Valid providers: agy-acp, codex-openai, codex.`,
+        );
+      }
+    }
+
+    const requestedModel = req.model?.trim() || undefined;
+    const requestedThinking = req.thinkingLevel?.trim() || undefined;
+    const requestedAccount = req.accountId?.trim() || undefined;
+
+    if (!requestedAdapter && !requestedModel) {
+      const inheritedThinking =
+        parentSession.adapterId === "agy-acp" || parentSession.adapterId === "codex-openai"
+          ? (requestedThinking ?? parentSession.thinkingLevel ?? null)
+          : null;
+      return {
+        adapterId: parentSession.adapterId,
+        model: parentSession.model,
+        thinkingLevel: inheritedThinking,
+        accountId: requestedAccount ?? parentSession.accountId ?? null,
+      };
+    }
+
+    let catalogs = await this.listValidModels({ provider: requestedAdapter, refresh: false });
+    if (requestedModel) {
+      const needle = requestedModel.toLowerCase();
+      const hasCachedHit = catalogs.some((c) =>
+        c.models.some((m) => m.id.toLowerCase() === needle),
+      );
+      if (!hasCachedHit) {
+        catalogs = await this.listValidModels({ provider: requestedAdapter, refresh: true });
+      }
+    }
+
+    const formatCatalogHint = (list: SubagentProviderCatalog[]) =>
+      list
+        .filter((c) => c.available && c.models.length > 0)
+        .map((c) => `${c.adapterId}: [${c.models.map((m) => m.id).join(", ")}]`)
+        .join(" | ") || "(no authenticated providers/models available)";
+
+    let chosenProvider: SubagentProviderCatalog | undefined;
+    let chosenModel: SubagentModelOption | undefined;
+
+    if (requestedAdapter && !requestedModel) {
+      chosenProvider = catalogs.find((c) => c.adapterId === requestedAdapter);
+      if (!chosenProvider || !chosenProvider.available) {
+        throw new Error(
+          `Provider "${requestedAdapter}" is not configured or authenticated. Available: ${formatCatalogHint(catalogs)}`,
+        );
+      }
+      const defId = chosenProvider.defaultModel ?? chosenProvider.models[0]?.id;
+      if (!defId) {
+        throw new Error(`Provider "${requestedAdapter}" has no models available.`);
+      }
+      chosenModel = chosenProvider.models.find((m) => m.id === defId) ?? {
+        id: defId,
+        label: defId,
+        thinkingLevels: [],
+      };
+    } else if (requestedModel) {
+      const needle = requestedModel.toLowerCase();
+      const matches: Array<{ provider: SubagentProviderCatalog; model: SubagentModelOption }> = [];
+      for (const p of catalogs) {
+        if (!p.available) continue;
+        const m = p.models.find((x) => x.id.toLowerCase() === needle);
+        if (m) matches.push({ provider: p, model: m });
+      }
+
+      if (matches.length === 0) {
+        throw new Error(
+          `Invalid model "${requestedModel}"${requestedAdapter ? ` for provider ${requestedAdapter}` : ""}. Valid models: ${formatCatalogHint(catalogs)}`,
+        );
+      }
+      if (matches.length === 1) {
+        chosenProvider = matches[0]!.provider;
+        chosenModel = matches[0]!.model;
+      } else {
+        const sameAsParent = matches.find((m) => m.provider.adapterId === parentSession.adapterId);
+        if (!sameAsParent) {
+          throw new Error(
+            `Model "${requestedModel}" exists in multiple providers (${matches.map((m) => m.provider.adapterId).join(", ")}). Please specify adapterId.`,
+          );
+        }
+        chosenProvider = sameAsParent.provider;
+        chosenModel = sameAsParent.model;
+      }
+    }
+
+    if (!chosenProvider || !chosenModel) {
+      throw new Error("Could not resolve target provider and model.");
+    }
+
+    const supportsThinking =
+      chosenProvider.adapterId === "agy-acp" || chosenProvider.adapterId === "codex-openai";
+    let resolvedThinking: string | null = null;
+    if (supportsThinking && requestedThinking) {
+      if (chosenModel.thinkingLevels.length > 0) {
+        const matchedEffort = chosenModel.thinkingLevels.find(
+          (lvl) => lvl.toLowerCase() === requestedThinking.toLowerCase(),
+        );
+        if (!matchedEffort) {
+          throw new Error(
+            `Invalid thinkingLevel "${requestedThinking}" for model "${chosenModel.id}". Valid thinkingLevels: [${chosenModel.thinkingLevels.join(", ")}]`,
+          );
+        }
+        resolvedThinking = matchedEffort;
+      } else {
+        resolvedThinking = requestedThinking;
+      }
+    } else if (supportsThinking && chosenProvider.adapterId === parentSession.adapterId && chosenModel.id === parentSession.model) {
+      resolvedThinking = parentSession.thinkingLevel ?? null;
+    }
+
+    let resolvedAccount: string | null = requestedAccount ?? null;
+    if (!resolvedAccount) {
+      if (chosenProvider.adapterId === parentSession.adapterId && parentSession.accountId) {
+        resolvedAccount = parentSession.accountId;
+      } else {
+        resolvedAccount =
+          chosenProvider.accounts?.find((a) => a.isDefault && a.authenticated)?.id ??
+          chosenProvider.accounts?.find((a) => a.authenticated)?.id ??
+          null;
+      }
+    }
+
+    return {
+      adapterId: chosenProvider.adapterId,
+      model: chosenModel.id,
+      thinkingLevel: resolvedThinking,
+      accountId: resolvedAccount,
+    };
+  }
+
+  async spawnSubagent(
+    ctx: { sessionId: string; turnId: string; permissionMode: PermissionMode },
+    args: {
+      role: string;
+      prompt: string;
+      title?: string;
+      adapterId?: string;
+      model?: string;
+      thinkingLevel?: string;
+      accountId?: string;
+      permissionMode?: PermissionMode;
+    },
+  ): Promise<{
+    subagentId: string;
+    status: SubagentStatus;
+    role: string;
+    title: string;
+    adapterId: AdapterId;
+    model: string;
+    thinkingLevel: string | null;
+    accountId: string | null;
+    permissionMode: PermissionMode;
+  }> {
+    const parent = this.repo.getSession(ctx.sessionId);
+    if (!parent) {
+      throw new Error(`Parent session not found: ${ctx.sessionId}`);
+    }
+    if (this.sessionHost.isSessionDeleting?.(parent.id)) {
+      throw new Error(`Parent session ${parent.id} is being deleted.`);
+    }
+    const depth = this.repo.getSessionSubagentDepth(parent.id);
+    if (parent.sessionType === "sub" || depth >= MAX_SUBAGENT_DEPTH) {
+      throw new Error(
+        `Subagents cannot spawn nested subagents (max depth=${MAX_SUBAGENT_DEPTH}). Use message_parent to ask the parent agent instead.`,
+      );
+    }
+
+    const existingSubs = this.repo.listSubagents(parent.id);
+    const activeCount = existingSubs.filter(
+      (s) => !s.subagentClosed && (this.sessionHost.isSessionActive(s.id) || s.activeTurnStatus),
+    ).length;
+    const inFlight = this.inFlightSpawnsByParent.get(parent.id) ?? 0;
+    if (activeCount + inFlight >= MAX_ACTIVE_SUBAGENTS_PER_PARENT) {
+      throw new Error(
+        `Active subagent limit (${MAX_ACTIVE_SUBAGENTS_PER_PARENT}) reached for this conversation. Wait for or stop/close an existing subagent first.`,
+      );
+    }
+
+    this.inFlightSpawnsByParent.set(parent.id, inFlight + 1);
+    try {
+      const resolvedSpec = await this.resolveModelSpec(parent, {
+        adapterId: args.adapterId,
+        model: args.model,
+        thinkingLevel: args.thinkingLevel,
+        accountId: args.accountId,
+      });
+
+      if (this.sessionHost.isSessionDeleting?.(parent.id)) {
+        throw new Error(`Parent session ${parent.id} is being deleted.`);
+      }
+      const latestActiveCount = this.repo
+        .listSubagents(parent.id)
+        .filter(
+          (s) => !s.subagentClosed && (this.sessionHost.isSessionActive(s.id) || s.activeTurnStatus),
+        ).length;
+      if (latestActiveCount >= MAX_ACTIVE_SUBAGENTS_PER_PARENT) {
+        throw new Error(
+          `Active subagent limit (${MAX_ACTIVE_SUBAGENTS_PER_PARENT}) reached for this conversation. Wait for or stop/close an existing subagent first.`,
+        );
+      }
+
+      const role = args.role.trim().slice(0, 60) || "subagent";
+      const promptPreview = args.prompt.replace(/\s+/g, " ").trim().slice(0, 60);
+      const title = (args.title?.trim() || `${role}: ${promptPreview}`).slice(0, 120);
+
+      const ceilingPermissionMode =
+        PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[parent.permissionMode]
+          ? ctx.permissionMode
+          : parent.permissionMode;
+      const permissionMode = capPermissionMode(ceilingPermissionMode, args.permissionMode);
+
+      const subId = crypto.randomUUID();
+      const workDir = ensureScratchDir(subId);
+
+      this.repo.createSession({
+        id: subId,
+        kind: parent.kind,
+        projectId: parent.projectId,
+        workDir,
+        isScratch: true,
+        nodeId: parent.nodeId ?? null,
+        title,
+        adapterId: resolvedSpec.adapterId,
+        accountId: resolvedSpec.accountId,
+        model: resolvedSpec.model,
+        thinkingLevel: resolvedSpec.thinkingLevel,
+        permissionMode,
+        sessionType: "sub",
+        parentSessionId: parent.id,
+        parentTurnId: ctx.turnId,
+        subagentRole: role,
+        subagentClosed: false,
+      });
+
+      const defaults = this.sessionHost.getRuntimeDefaultsSafe();
+      if (
+        resolvedSpec.adapterId !== "agy-acp" &&
+        resolvedSpec.adapterId !== "codex-openai" &&
+        !defaults?.apiKey
+      ) {
+        this.repo.deleteSession(subId);
+        throw new Error(
+          "Missing Alibaba Token Plan API Key for Codex Token Plan subagent. Configure it in Settings or choose agy-acp / codex-openai.",
+        );
+      }
+
+      this.bus?.info(
+        "agent",
+        "subagent.spawn",
+        `Spawned subagent ${subId} (role=${role}, ${resolvedSpec.adapterId}/${resolvedSpec.model})`,
+        {
+          sessionId: parent.id,
+          turnId: ctx.turnId,
+          data: { subagentId: subId, role, ...resolvedSpec, permissionMode },
+        },
+      );
+
+      void this.sessionHost
+        .runTurn({
+          sessionId: subId,
+          prompt: args.prompt,
+          trigger: "subagent",
+          adapterId: resolvedSpec.adapterId,
+          accountId: resolvedSpec.accountId,
+          model: resolvedSpec.model,
+          thinkingLevel: resolvedSpec.thinkingLevel,
+          permissionMode,
+          apiKey: defaults?.apiKey ?? "",
+          globalSystemPrompt: defaults?.globalSystemPrompt,
+        })
+        .catch((err) => {
+          this.bus?.error(
+            "agent",
+            "subagent.turn_error",
+            `Subagent ${subId} launch failed: ${err instanceof Error ? err.message : String(err)}`,
+            { sessionId: parent.id, data: { subagentId: subId } },
+          );
+        });
+
+      this.broadcastSubagentUpdated(parent.id, subId);
+      const createdSummary = this.buildSummaryForSessionId(subId);
+
+      return {
+        subagentId: subId,
+        status: createdSummary?.status ?? "running",
+        role,
+        title,
+        adapterId: resolvedSpec.adapterId,
+        model: resolvedSpec.model,
+        thinkingLevel: resolvedSpec.thinkingLevel,
+        accountId: resolvedSpec.accountId,
+        permissionMode,
+      };
+    } finally {
+      const remaining = (this.inFlightSpawnsByParent.get(parent.id) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.inFlightSpawnsByParent.delete(parent.id);
+      } else {
+        this.inFlightSpawnsByParent.set(parent.id, remaining);
+      }
+    }
+  }
+
+  private assertOwnedSubagent(parentSessionId: string, subagentId: string): SessionSummary {
+    const sub = this.repo.getSession(subagentId.trim());
+    if (!sub || sub.sessionType !== "sub" || sub.parentSessionId !== parentSessionId) {
+      throw new Error(`Subagent "${subagentId}" not found under this parent session.`);
+    }
+    return sub;
+  }
+
+  async sendToSubagent(
+    ctx: { sessionId: string; permissionMode: PermissionMode },
+    args: {
+      subagentId: string;
+      message: string;
+      mode?: "queue" | "graceful" | "force";
+      trigger?: TurnTrigger;
+    },
+  ): Promise<{
+    ok: boolean;
+    subagentId: string;
+    delivery: "started" | "queued" | "draining" | "aborting";
+    waitingTools?: string[];
+  }> {
+    const sub = this.assertOwnedSubagent(ctx.sessionId, args.subagentId);
+    if (sub.subagentClosed) {
+      throw new Error(`Subagent ${sub.id} is closed and cannot accept new messages.`);
+    }
+
+    const trigger: TurnTrigger = args.trigger ?? "subagent";
+    const defaults = this.sessionHost.getRuntimeDefaultsSafe();
+    const isActive = this.sessionHost.isSessionActive(sub.id);
+    const effectivePermissionMode =
+      PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[sub.permissionMode]
+        ? ctx.permissionMode
+        : sub.permissionMode;
+
+    if (
+      sub.adapterId !== "agy-acp" &&
+      sub.adapterId !== "codex-openai" &&
+      !defaults?.apiKey
+    ) {
+      throw new Error(
+        "Missing Alibaba Token Plan API Key for Codex Token Plan subagent. Configure it in Settings first.",
+      );
+    }
+
+    if (!isActive) {
+      void this.sessionHost
+        .runTurn({
+          sessionId: sub.id,
+          prompt: args.message,
+          trigger,
+          adapterId: sub.adapterId,
+          accountId: sub.accountId ?? null,
+          model: sub.model,
+          thinkingLevel: sub.thinkingLevel ?? null,
+          permissionMode: effectivePermissionMode,
+          apiKey: defaults?.apiKey ?? "",
+          globalSystemPrompt: defaults?.globalSystemPrompt,
+        })
+        .catch((err) => {
+          this.bus?.error(
+            "agent",
+            "subagent.send_turn_error",
+            `Failed to start subagent ${sub.id} turn: ${err instanceof Error ? err.message : String(err)}`,
+            { sessionId: ctx.sessionId, data: { subagentId: sub.id } },
+          );
+        });
+      this.broadcastSubagentUpdated(ctx.sessionId, sub.id);
+      return { ok: true, subagentId: sub.id, delivery: "started" };
+    }
+
+    const item = this.sessionHost.enqueueMessage({
+      sessionId: sub.id,
+      prompt: args.message,
+      adapterId: sub.adapterId,
+      model: sub.model,
+      permissionMode: effectivePermissionMode,
+      trigger,
+    });
+
+    const mode = args.mode ?? "queue";
+    if (mode === "graceful" || mode === "force") {
+      const res = await this.sessionHost.sendQueuedNow(sub.id, item.id, {
+        force: mode === "force",
+      });
+      return {
+        ok: true,
+        subagentId: sub.id,
+        delivery: res.state === "sent" ? "started" : res.state,
+        waitingTools: res.waitingTools,
+      };
+    }
+
+    return { ok: true, subagentId: sub.id, delivery: "queued" };
+  }
+
+  listSubagents(parentSessionId: string): SubagentSummary[] {
+    return this.repo.listSubagents(parentSessionId).map((row) => this.mapRowToSummary(row));
+  }
+
+  readSubagent(
+    ctx: { sessionId: string },
+    args: {
+      subagentId: string;
+      turnSeq?: number;
+      includeTools?: boolean;
+      maxChars?: number;
+      offset?: number;
+    },
+  ) {
+    const sub = this.assertOwnedSubagent(ctx.sessionId, args.subagentId);
+    const detail = this.sessionHost.getSessionWithLiveState(sub.id);
+    if (!detail) {
+      throw new Error(`Subagent detail not found: ${sub.id}`);
+    }
+    const targetTurn =
+      args.turnSeq !== undefined
+        ? detail.turns.find((t) => t.seq === args.turnSeq)
+        : detail.turns[detail.turns.length - 1];
+
+    const summary = this.buildSummaryForSessionId(sub.id);
+    if (!targetTurn) {
+      return {
+        subagent: summary,
+        turnsCount: 0,
+        turn: null,
+      };
+    }
+
+    const maxChars = args.maxChars ?? 16_000;
+    const offset = args.offset ?? 0;
+    const redactedText = redactString(targetTurn.text, this.redactContext);
+    const slice = redactedText.slice(offset, offset + maxChars);
+    const truncated = offset + slice.length < redactedText.length;
+    const includeTools = args.includeTools ?? true;
+
+    return {
+      subagent: summary,
+      turnsCount: detail.turns.length,
+      turn: {
+        seq: targetTurn.seq,
+        turnId: targetTurn.id,
+        status: targetTurn.status,
+        adapterId: targetTurn.adapterId,
+        model: targetTurn.model,
+        thinkingLevel: targetTurn.thinkingLevel ?? null,
+        startedAt: targetTurn.startedAt,
+        durationMs: targetTurn.durationMs ?? null,
+        prompt: redactString(targetTurn.prompt, this.redactContext),
+        text: slice,
+        textTotalChars: redactedText.length,
+        truncated,
+        nextOffset: truncated ? offset + slice.length : null,
+        error: targetTurn.error ? redactString(targetTurn.error, this.redactContext) : null,
+        ...(includeTools
+          ? {
+              toolCount: targetTurn.tools.length,
+              tools: targetTurn.tools.slice(0, 40).map((tl) => {
+                const rawIn = redactString(
+                  typeof tl.input === "string" ? tl.input : JSON.stringify(tl.input ?? {}),
+                  this.redactContext,
+                );
+                const rawOut = tl.output ? redactString(tl.output, this.redactContext) : "";
+                return {
+                  name: tl.name,
+                  isError: Boolean(tl.isError),
+                  input: rawIn.length > 400 ? `${rawIn.slice(0, 400)}…` : rawIn,
+                  ...(rawOut ? { output: rawOut.length > 600 ? `${rawOut.slice(0, 600)}…` : rawOut } : {}),
+                };
+              }),
+            }
+          : {}),
+      },
+    };
+  }
+
+  async stopSubagent(
+    ctx: { sessionId: string },
+    subagentId: string,
+  ): Promise<{ ok: boolean; subagent: SubagentSummary | null }> {
+    const sub = this.assertOwnedSubagent(ctx.sessionId, subagentId);
+    this.sessionHost.pauseQueue?.(sub.id);
+    if (this.sessionHost.isSessionActive(sub.id)) {
+      this.suppressedWakeups.add(sub.id);
+      await this.sessionHost.abortAndWait(sub.id, 3000);
+    }
+    this.broadcastSubagentUpdated(ctx.sessionId, sub.id);
+    return { ok: true, subagent: this.buildSummaryForSessionId(sub.id) };
+  }
+
+  async closeSubagent(
+    ctx: { sessionId: string },
+    subagentId: string,
+  ): Promise<{ ok: boolean; subagent: SubagentSummary | null }> {
+    const sub = this.assertOwnedSubagent(ctx.sessionId, subagentId);
+    this.sessionHost.pauseQueue?.(sub.id);
+    this.sessionHost.clearQueue?.(sub.id);
+    if (this.sessionHost.isSessionActive(sub.id)) {
+      this.suppressedWakeups.add(sub.id);
+      await this.sessionHost.abortAndWait(sub.id, 3000);
+    }
+    await this.taskManager?.killSessionTasks(sub.id);
+    this.scheduleManager?.cancelSessionJobs(sub.id);
+    this.wakeupDispatcher.clearSession(sub.id);
+    await this.agyManager?.closeSession(sub.id).catch(() => {});
+    this.agyManager?.forgetSession(sub.id);
+    this.repo.updateSession(sub.id, { subagentClosed: true });
+    this.broadcastSubagentUpdated(ctx.sessionId, sub.id);
+    return { ok: true, subagent: this.buildSummaryForSessionId(sub.id) };
+  }
+
+  messageParent(
+    ctx: { sessionId: string },
+    message: string,
+  ): { ok: boolean; parentSessionId: string; delivered: "wakeup_queued" } {
+    const sub = this.repo.getSession(ctx.sessionId);
+    if (!sub || sub.sessionType !== "sub" || !sub.parentSessionId) {
+      throw new Error("message_parent can only be called from inside a subagent ('sub') session.");
+    }
+    const parent = this.repo.getSession(sub.parentSessionId);
+    if (!parent) {
+      throw new Error(`Parent session ${sub.parentSessionId} no longer exists.`);
+    }
+    this.wakeupDispatcher.enqueueSubagentMessage({
+      parentSessionId: parent.id,
+      subagentId: sub.id,
+      role: sub.subagentRole || "subagent",
+      title: redactString(sub.title, this.redactContext),
+      message: redactString(message, this.redactContext),
+    });
+    return { ok: true, parentSessionId: parent.id, delivered: "wakeup_queued" };
+  }
+
+  async waitSubagents(
+    ctx: { sessionId: string },
+    args: { subagentIds?: string[]; timeoutSeconds?: number },
+    signal?: AbortSignal,
+  ): Promise<{
+    status: "completed" | "timeout" | "aborted" | "would_deadlock";
+    reason?: string;
+    subagents: SubagentSummary[];
+  }> {
+    const parent = this.repo.getSession(ctx.sessionId);
+    if (!parent) throw new Error(`Parent session not found: ${ctx.sessionId}`);
+
+    const allRows = this.repo.listSubagents(parent.id);
+    const targetIds =
+      args.subagentIds && args.subagentIds.length > 0
+        ? args.subagentIds.map((id) => this.assertOwnedSubagent(parent.id, id).id)
+        : allRows
+            .filter((r) => !r.subagentClosed && (this.sessionHost.isSessionActive(r.id) || r.activeTurnStatus))
+            .map((r) => r.id);
+
+    if (targetIds.length === 0) {
+      return { status: "completed", subagents: this.listSubagents(parent.id) };
+    }
+
+    const snapshots = targetIds
+      .map((id) => this.buildSummaryForSessionId(id))
+      .filter((s): s is SubagentSummary => Boolean(s));
+
+    // Deadlock guard: if any target subagent is queued waiting for a concurrency slot,
+    // or shares a max=1 concurrency pool with the caller, blocking this turn would deadlock.
+    const parentBucket = resolveConcurrencyProviderBucket(parent.adapterId);
+    for (const sub of snapshots) {
+      if (sub.status !== "queued" && sub.status !== "running") continue;
+      const subBucket = resolveConcurrencyProviderBucket(sub.adapterId);
+      const stats = this.registry.concurrency.statsFor(sub.adapterId);
+      const isQueuedBlocked = sub.status === "queued" && subBucket === parentBucket;
+      const isSingleSlotSamePool =
+        subBucket === parentBucket && stats.max <= 1;
+      if (isQueuedBlocked || isSingleSlotSamePool) {
+        return {
+          status: "would_deadlock",
+          reason: `Cannot wait synchronously because subagent ${sub.id} (${sub.adapterId}, status=${sub.status}) shares provider concurrency bucket "${subBucket}" (active=${stats.active}, max=${stats.max}) with the calling parent turn. End your turn now — the Hub will automatically wake you when the subagent completes.`,
+          subagents: snapshots,
+        };
+      }
+    }
+
+    const isPending = (id: string): boolean => {
+      const s = this.buildSummaryForSessionId(id);
+      return Boolean(s && (s.status === "running" || s.status === "queued"));
+    };
+
+    if (!targetIds.some(isPending)) {
+      return {
+        status: "completed",
+        subagents: targetIds
+          .map((id) => this.buildSummaryForSessionId(id))
+          .filter((s): s is SubagentSummary => Boolean(s)),
+      };
+    }
+
+    const timeoutMs = Math.min(Math.max((args.timeoutSeconds ?? 30) * 1000, 1000), 120_000);
+
+    const outcome = await new Promise<"completed" | "timeout" | "aborted">((resolve) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        for (const id of targetIds) {
+          const set = this.turnFinishWaiters.get(id);
+          if (set) {
+            set.delete(checkDone);
+            if (set.size === 0) this.turnFinishWaiters.delete(id);
+          }
+        }
+      };
+      const finish = (res: "completed" | "timeout" | "aborted") => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      };
+      const checkDone = () => {
+        if (!targetIds.some(isPending)) {
+          finish("completed");
+        }
+      };
+      const onAbort = () => finish("aborted");
+
+      const timer = setTimeout(() => finish("timeout"), timeoutMs);
+      timer.unref?.();
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      for (const id of targetIds) {
+        const set = this.turnFinishWaiters.get(id) ?? new Set<() => void>();
+        set.add(checkDone);
+        this.turnFinishWaiters.set(id, set);
+      }
+      checkDone();
+    });
+
+    return {
+      status: outcome,
+      subagents: targetIds
+        .map((id) => this.buildSummaryForSessionId(id))
+        .filter((s): s is SubagentSummary => Boolean(s)),
+    };
+  }
+
+  onSubagentTurnFinished(
+    subSession: SessionSummary,
+    result: {
+      seq: number;
+      adapterId: AdapterId;
+      model: string;
+      status: TurnStatus;
+      text: string;
+      error?: string;
+      durationMs: number;
+    },
+  ): void {
+    if (subSession.sessionType !== "sub" || !subSession.parentSessionId) return;
+
+    const waiters = this.turnFinishWaiters.get(subSession.id);
+    if (waiters) {
+      for (const fn of [...waiters]) {
+        try {
+          fn();
+        } catch {
+          // ignore waiter error
+        }
+      }
+    }
+
+    this.broadcastSubagentUpdated(subSession.parentSessionId, subSession.id);
+
+    if (this.suppressedWakeups.delete(subSession.id)) {
+      return;
+    }
+
+    const freshSub = this.repo.getSession(subSession.id);
+    if (freshSub?.subagentClosed) {
+      return;
+    }
+
+    const notifyStatus: "completed" | "aborted" | "error" =
+      result.status === "completed"
+        ? "completed"
+        : result.status === "aborted"
+          ? "aborted"
+          : "error";
+
+    this.wakeupDispatcher.enqueueSubagentFinished({
+      parentSessionId: subSession.parentSessionId,
+      subagentId: subSession.id,
+      role: subSession.subagentRole || "subagent",
+      title: redactString(subSession.title, this.redactContext),
+      adapterId: result.adapterId,
+      model: result.model,
+      turnSeq: result.seq,
+      status: notifyStatus,
+      text: redactString(result.text, this.redactContext),
+      error: result.error ? redactString(result.error, this.redactContext) : undefined,
+      durationMs: result.durationMs,
+    });
+  }
+
+  async abortChildrenOfParent(parentSessionId: string): Promise<void> {
+    const children = this.repo.listSubagents(parentSessionId);
+    for (const child of children) {
+      this.suppressedWakeups.add(child.id);
+    }
+    await Promise.all(
+      children.map(async (child) => {
+        if (this.sessionHost.isSessionActive(child.id)) {
+          await this.sessionHost.abortAndWait(child.id, 3000);
+        }
+        await this.agyManager?.closeSession(child.id).catch(() => {});
+        this.agyManager?.forgetSession(child.id);
+        this.wakeupDispatcher.clearSession(child.id);
+      }),
+    );
+  }
+}

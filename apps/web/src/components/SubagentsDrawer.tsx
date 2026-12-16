@@ -1,0 +1,745 @@
+import type {
+  SendNowPendingState,
+  SessionDetail,
+  StoredTurn,
+  StudioEvent,
+  SubagentSummary,
+} from "@studio/protocol";
+import {
+  ArrowUp,
+  Bot,
+  Check,
+  Copy,
+  Loader2,
+  RefreshCw,
+  Square,
+  Zap,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { applyEventToTurn } from "../hooks/useStudioSessions";
+import { api } from "../lib/api";
+import { cn } from "../lib/cn";
+import { normalizeDefaultAdapter, providerDisplayName } from "../lib/defaultModel";
+import type { OpenFileOptions } from "./chat/formatters";
+import { TurnItem } from "./chat/TurnItem";
+import type { NotifyFn } from "./ToastViewport";
+import { Button } from "./ui/Button";
+
+interface SubagentsDrawerProps {
+  parentSessionId: string;
+  subagents: SubagentSummary[];
+  selectedSubagentId?: string | null;
+  onSelectSubagent?: (id: string | null) => void;
+  subscribeRawEvents: (fn: (ev: StudioEvent) => void) => () => void;
+  wsReconnectNonce?: number;
+  onRefreshSubagents: () => void;
+  onRespondPermission?: (
+    sessionId: string,
+    requestId: string,
+    optionId: string,
+    allow: boolean,
+  ) => Promise<void> | void;
+  onOpenFile?: (relPath: string, opts?: OpenFileOptions) => void;
+  onInspectTurn?: (turnId: string) => void;
+  onNotify: NotifyFn;
+}
+
+const TERMINAL_SUBAGENT_STATUSES = new Set<SubagentSummary["status"]>([
+  "completed",
+  "aborted",
+  "error",
+  "closed",
+]);
+
+function applySubagentEventToDetail(prev: SessionDetail, ev: StudioEvent): SessionDetail {
+  if (ev.type === "turn_start") {
+    if (prev.turns.some((t) => t.id === ev.turnId)) {
+      return {
+        ...prev,
+        activeStatus: ev.status ?? "running",
+        activeTurnId: ev.turnId,
+      };
+    }
+    const newTurn: StoredTurn = {
+      id: ev.turnId,
+      sessionId: prev.id,
+      seq: ev.seq ?? prev.turns.length + 1,
+      trigger: ev.trigger ?? "subagent",
+      prompt: ev.prompt ?? "",
+      attachedContext: ev.attachedContext,
+      adapterId: ev.adapterId,
+      accountId: ev.accountId,
+      model: ev.model,
+      permissionMode: ev.permissionMode ?? prev.permissionMode,
+      thinking: "",
+      text: "",
+      tools: [],
+      permissions: [],
+      status: ev.status ?? "running",
+      startedAt: ev.timestamp,
+      liveEventSeq: ev.eventSeq,
+    };
+    return {
+      ...prev,
+      activeStatus: ev.status ?? "running",
+      activeTurnId: ev.turnId,
+      turnCount: Math.max(prev.turnCount, newTurn.seq),
+      turns: [...prev.turns, newTurn],
+    };
+  }
+
+  if (ev.type === "turn_done") {
+    return {
+      ...prev,
+      activeStatus: undefined,
+      activeTurnId: undefined,
+      turns: prev.turns.map((t) =>
+        t.id === ev.turnId ? applyEventToTurn(t, ev) : t,
+      ),
+    };
+  }
+
+  if ("turnId" in ev) {
+    return {
+      ...prev,
+      activeStatus: ev.type === "turn_status" ? ev.status : prev.activeStatus,
+      turns: prev.turns.map((t) =>
+        t.id === ev.turnId ? applyEventToTurn(t, ev) : t,
+      ),
+    };
+  }
+
+  return prev;
+}
+
+function statusDotClass(status: SubagentSummary["status"]): string {
+  switch (status) {
+    case "running":
+      return "bg-amber-400 animate-pulse";
+    case "queued":
+      return "bg-amber-300/70 animate-pulse";
+    case "completed":
+      return "bg-emerald-400";
+    case "error":
+      return "bg-rose-400";
+    case "idle":
+    case "aborted":
+    case "closed":
+    default:
+      return "bg-zinc-500";
+  }
+}
+
+function statusLabel(status: SubagentSummary["status"]): string {
+  switch (status) {
+    case "running":
+      return "Đang chạy";
+    case "queued":
+      return "Đang chờ";
+    case "completed":
+      return "Hoàn thành";
+    case "error":
+      return "Lỗi";
+    case "aborted":
+      return "Đã dừng";
+    case "closed":
+      return "Đã đóng";
+    case "idle":
+    default:
+      return "Chờ lệnh";
+  }
+}
+
+export function SubagentsDrawer({
+  parentSessionId,
+  subagents,
+  selectedSubagentId = null,
+  onSelectSubagent,
+  subscribeRawEvents,
+  wsReconnectNonce = 0,
+  onRefreshSubagents,
+  onRespondPermission,
+  onOpenFile,
+  onInspectTurn,
+  onNotify,
+}: SubagentsDrawerProps) {
+  const [internalSelectedId, setInternalSelectedId] = useState<string | null>(
+    selectedSubagentId ?? null,
+  );
+  const [detail, setDetail] = useState<SessionDetail | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [forcingCut, setForcingCut] = useState(false);
+  const [pendingSendNow, setPendingSendNow] = useState<SendNowPendingState | null>(null);
+  const [draft, setDraft] = useState("");
+  const [sendMode, setSendMode] = useState<"graceful" | "queue" | "force">("graceful");
+  const [copiedId, setCopiedId] = useState(false);
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickyRef = useRef(true);
+  const detailIdRef = useRef<string | null>(null);
+  const hydratingSubIdRef = useRef<string | null>(null);
+  const hydrationBufferRef = useRef<StudioEvent[]>([]);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const prevSummaryStatusRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (selectedSubagentId) {
+      setInternalSelectedId(selectedSubagentId);
+    }
+  }, [selectedSubagentId]);
+
+  const effectiveId = useMemo(() => {
+    if (internalSelectedId && subagents.some((s) => s.id === internalSelectedId)) {
+      return internalSelectedId;
+    }
+    if (selectedSubagentId && subagents.some((s) => s.id === selectedSubagentId)) {
+      return selectedSubagentId;
+    }
+    const active = subagents.find((s) => s.status === "running" || s.status === "queued");
+    return active?.id ?? subagents[0]?.id ?? null;
+  }, [internalSelectedId, selectedSubagentId, subagents]);
+
+  const selectedSummary = useMemo(
+    () => (effectiveId ? subagents.find((s) => s.id === effectiveId) ?? null : null),
+    [effectiveId, subagents],
+  );
+
+  const loadSubagentDetail = useCallback(
+    (subId: string) => {
+      fetchAbortRef.current?.abort();
+      const ac = new AbortController();
+      fetchAbortRef.current = ac;
+
+      const isSwitch = detailIdRef.current !== subId;
+      detailIdRef.current = subId;
+      if (isSwitch) {
+        setDetail(null);
+        setPendingSendNow(null);
+      }
+
+      hydratingSubIdRef.current = subId;
+      hydrationBufferRef.current = [];
+      setLoading(true);
+      stickyRef.current = true;
+
+      void api
+        .getSession(subId, ac.signal, { turnLimit: 60 })
+        .then((res) => {
+          if (ac.signal.aborted || detailIdRef.current !== subId) return;
+          hydratingSubIdRef.current = null;
+          const buffered = hydrationBufferRef.current;
+          hydrationBufferRef.current = [];
+
+          let hydrated: SessionDetail = res.session;
+          let nextSendNow: SendNowPendingState | null = hydrated.pendingSendNow ?? null;
+          for (const ev of buffered) {
+            if (ev.type === "send_now_updated") {
+              nextSendNow = ev.phase
+                ? {
+                    messageId: ev.messageId ?? "",
+                    requestedAt: nextSendNow?.requestedAt ?? Date.now(),
+                    phase: ev.phase,
+                    waitingTools: ev.waitingTools ?? [],
+                  }
+                : null;
+              continue;
+            }
+            if (ev.type === "turn_done") {
+              nextSendNow = null;
+            }
+            hydrated = applySubagentEventToDetail(hydrated, ev);
+          }
+
+          setDetail(hydrated);
+          setPendingSendNow(nextSendNow);
+        })
+        .catch((err) => {
+          if ((err as Error).name !== "AbortError") {
+            hydratingSubIdRef.current = null;
+            hydrationBufferRef.current = [];
+            onNotify(
+              err instanceof Error ? err.message : "Không tải được chi tiết subagent.",
+              "error",
+            );
+          }
+        })
+        .finally(() => {
+          if (!ac.signal.aborted) setLoading(false);
+        });
+    },
+    [onNotify],
+  );
+
+  // Hydrate full SessionDetail whenever selected subagent changes or WS reconnects
+  useEffect(() => {
+    if (!effectiveId) {
+      fetchAbortRef.current?.abort();
+      detailIdRef.current = null;
+      hydratingSubIdRef.current = null;
+      hydrationBufferRef.current = [];
+      setDetail(null);
+      setPendingSendNow(null);
+      return;
+    }
+    loadSubagentDetail(effectiveId);
+    return () => {
+      fetchAbortRef.current?.abort();
+    };
+  }, [effectiveId, wsReconnectNonce, loadSubagentDetail]);
+
+  // If subagent_updated transitioned to terminal while detail still shows running/queued, re-fetch
+  useEffect(() => {
+    const nextStatus = selectedSummary?.status ?? null;
+    const prevStatus = prevSummaryStatusRef.current;
+    prevSummaryStatusRef.current = nextStatus;
+    if (
+      effectiveId &&
+      selectedSummary &&
+      selectedSummary.id === effectiveId &&
+      nextStatus &&
+      TERMINAL_SUBAGENT_STATUSES.has(nextStatus) &&
+      prevStatus !== nextStatus &&
+      detail?.id === effectiveId &&
+      (detail.activeStatus === "running" || detail.activeStatus === "queued")
+    ) {
+      loadSubagentDetail(effectiveId);
+    }
+  }, [effectiveId, selectedSummary, detail?.id, detail?.activeStatus, loadSubagentDetail]);
+
+  // Stream live WS events targeting the selected subagent
+  useEffect(() => {
+    if (!effectiveId) return;
+    return subscribeRawEvents((ev) => {
+      if (!("sessionId" in ev) || ev.sessionId !== effectiveId) return;
+
+      if (hydratingSubIdRef.current === effectiveId) {
+        hydrationBufferRef.current.push(ev);
+        return;
+      }
+
+      if (ev.type === "send_now_updated") {
+        setPendingSendNow((prev) =>
+          ev.phase
+            ? {
+                messageId: ev.messageId ?? prev?.messageId ?? "",
+                requestedAt: prev?.requestedAt ?? Date.now(),
+                phase: ev.phase,
+                waitingTools: ev.waitingTools ?? [],
+              }
+            : null,
+        );
+        return;
+      }
+
+      if (ev.type === "turn_done") {
+        setPendingSendNow(null);
+      }
+
+      if (ev.type === "turn_start" || ev.type === "turn_done" || "turnId" in ev) {
+        setDetail((prev) => (prev && prev.id === effectiveId ? applySubagentEventToDetail(prev, ev) : prev));
+      }
+    });
+  }, [effectiveId, subscribeRawEvents]);
+
+  const pinToBottom = () => {
+    const el = scrollRef.current;
+    if (!el || !stickyRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  };
+
+  useEffect(() => {
+    pinToBottom();
+  }, [detail?.turns]);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    stickyRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+  };
+
+  const isSelectedActive = useMemo(() => {
+    if (!selectedSummary || selectedSummary.closed || selectedSummary.status === "closed") {
+      return false;
+    }
+    if (selectedSummary.status === "running" || selectedSummary.status === "queued") {
+      return true;
+    }
+    if (
+      detail &&
+      detail.id === selectedSummary.id &&
+      (detail.activeStatus === "running" || detail.activeStatus === "queued")
+    ) {
+      const latestTurnStarted = detail.turns[detail.turns.length - 1]?.startedAt ?? 0;
+      return latestTurnStarted > selectedSummary.updatedAt;
+    }
+    return false;
+  }, [selectedSummary, detail]);
+
+  const handleCopyId = () => {
+    if (!effectiveId) return;
+    void navigator.clipboard
+      .writeText(effectiveId)
+      .then(() => {
+        setCopiedId(true);
+        setTimeout(() => setCopiedId(false), 1400);
+      })
+      .catch(() => {
+        onNotify("Không copy được vào clipboard.", "error");
+      });
+  };
+
+  const handleStop = async () => {
+    if (!effectiveId || stopping) return;
+    setStopping(true);
+    try {
+      await api.stopSubagent(parentSessionId, effectiveId);
+      setPendingSendNow(null);
+      onRefreshSubagents();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không dừng được subagent.", "error");
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const handleForceCut = async () => {
+    if (!effectiveId || forcingCut) return;
+    setForcingCut(true);
+    try {
+      if (pendingSendNow?.messageId) {
+        await api.sendQueuedNow(effectiveId, pendingSendNow.messageId, { force: true });
+      } else {
+        await api.stopSubagent(parentSessionId, effectiveId);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không cắt được turn hiện tại.", "error");
+    } finally {
+      setForcingCut(false);
+    }
+  };
+
+  const handleSend = async (overrideMode?: "queue" | "graceful" | "force") => {
+    const text = draft.trim();
+    if (!text || !effectiveId || sending) return;
+    if (selectedSummary?.status === "closed") {
+      onNotify("Subagent này đã đóng và không thể nhận thêm tin nhắn.", "warning");
+      return;
+    }
+    const modeToUse = overrideMode ?? (isSelectedActive ? sendMode : "queue");
+    setSending(true);
+    try {
+      const res = await api.sendSubagentMessage(parentSessionId, effectiveId, {
+        message: text,
+        mode: modeToUse,
+      });
+      setDraft("");
+      stickyRef.current = true;
+      if (res.delivery === "draining") {
+        setPendingSendNow((prev) =>
+          prev && prev.phase === "draining"
+            ? prev
+            : {
+                messageId: "",
+                requestedAt: Date.now(),
+                phase: "draining",
+                waitingTools: res.waitingTools ?? [],
+              },
+        );
+      } else if (res.delivery === "aborting") {
+        setPendingSendNow((prev) => ({
+          messageId: prev?.messageId ?? "",
+          requestedAt: prev?.requestedAt ?? Date.now(),
+          phase: "aborting",
+          waitingTools: [],
+        }));
+      }
+      onRefreshSubagents();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không gửi được tin nhắn tới subagent.", "error");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  if (subagents.length === 0) {
+    return (
+      <div className="h-full flex flex-col items-center justify-center p-6 text-center bg-agy-canvas">
+        <div className="w-10 h-10 rounded-xl bg-amber-500/12 border border-amber-400/25 flex items-center justify-center mb-3">
+          <Bot className="w-5 h-5 text-amber-300" />
+        </div>
+        <p className="text-xs font-medium text-zinc-200">Chưa có Subagent nào trong phiên này</p>
+        <p className="mt-1.5 text-[11px] text-zinc-500 max-w-xs leading-relaxed">
+          Khi agent gọi <code className="font-mono text-amber-200/90">/subagent</code> hoặc{" "}
+          <code className="font-mono text-zinc-300">studio_subagent:spawn_subagent</code>, các turn của subagent sẽ stream trực tiếp ở đây.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-full min-h-0 flex flex-col bg-agy-canvas">
+      {/* Top Subagent Selector Pills */}
+      <div className="shrink-0 px-2.5 py-2 border-b border-white/[0.06] bg-agy-sidebar/75 flex items-center gap-1.5">
+        <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+          {subagents.map((sub) => {
+            const active = sub.id === effectiveId;
+            return (
+              <button
+                key={sub.id}
+                type="button"
+                onClick={() => {
+                  setInternalSelectedId(sub.id);
+                  onSelectSubagent?.(sub.id);
+                }}
+                title={`${sub.role} · ${sub.model} (${statusLabel(sub.status)})`}
+                className={cn(
+                  "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-left transition-colors shrink-0 max-w-[200px]",
+                  active
+                    ? "bg-agy-elevated border-amber-400/35 text-zinc-100"
+                    : "bg-agy-surface/70 border-white/[0.07] text-zinc-400 hover:text-zinc-200 hover:border-white/[0.14]",
+                )}
+              >
+                <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", statusDotClass(sub.status))} />
+                <span className="text-[11px] font-medium truncate">
+                  {sub.role || sub.title}
+                </span>
+                <span className="text-[10px] font-mono text-zinc-500 truncate max-w-[72px]">
+                  {sub.model}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={() => {
+            onRefreshSubagents();
+            if (effectiveId) loadSubagentDetail(effectiveId);
+          }}
+          title="Làm mới danh sách subagent"
+          aria-label="Refresh subagents"
+          className="text-zinc-400 hover:text-zinc-100 shrink-0"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+        </Button>
+      </div>
+
+      {/* Selected Subagent Header Meta */}
+      {selectedSummary && (
+        <div className="shrink-0 px-3 py-2 border-b border-white/[0.06] bg-agy-sidebar/40 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-semibold text-zinc-100 truncate max-w-[220px]">
+                {selectedSummary.role}
+              </span>
+              <span
+                className={cn(
+                  "px-1.5 py-px rounded-full border text-[10px] font-mono",
+                  selectedSummary.status === "running" || selectedSummary.status === "queued"
+                    ? "bg-amber-500/12 border-amber-400/30 text-amber-200"
+                    : selectedSummary.status === "completed"
+                      ? "bg-emerald-500/12 border-emerald-400/30 text-emerald-300"
+                      : selectedSummary.status === "error"
+                        ? "bg-rose-500/12 border-rose-400/30 text-rose-300"
+                        : "bg-white/[0.05] border-white/[0.09] text-zinc-400",
+                )}
+              >
+                {statusLabel(selectedSummary.status)}
+              </span>
+              <span className="text-[10px] font-mono px-1.5 py-px rounded bg-white/[0.05] border border-white/[0.08] text-zinc-300">
+                {providerDisplayName(normalizeDefaultAdapter(selectedSummary.adapterId))} ·{" "}
+                {selectedSummary.model}
+              </span>
+            </div>
+            {selectedSummary.title && (
+              <div className="text-[11px] text-zinc-400 truncate" title={selectedSummary.title}>
+                {selectedSummary.title}
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={handleCopyId}
+              title={`Copy Subagent ID: ${selectedSummary.id}`}
+              className="gap-1 text-[10.5px] font-mono text-zinc-400 hover:text-zinc-100 px-2 py-1"
+            >
+              {copiedId ? (
+                <Check className="w-3 h-3 text-emerald-400" />
+              ) : (
+                <Copy className="w-3 h-3" />
+              )}
+              <span>{selectedSummary.id.slice(0, 8)}</span>
+            </Button>
+            {isSelectedActive && (
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={stopping}
+                onClick={() => void handleStop()}
+                title="Dừng subagent này"
+                className="gap-1 px-2 py-1 text-[11px]"
+              >
+                {stopping ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Square className="w-3 h-3 fill-current" />
+                )}
+                <span>Stop</span>
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Turns Body */}
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-5"
+      >
+        {loading && !detail ? (
+          <div className="h-full flex items-center justify-center text-xs text-zinc-500 gap-2">
+            <Loader2 className="w-4 h-4 animate-spin text-amber-300" />
+            <span>Đang tải hội thoại subagent...</span>
+          </div>
+        ) : detail && detail.turns.length > 0 ? (
+          detail.turns.map((turn, idx) => (
+            <div key={turn.id} className="space-y-2">
+              <TurnItem
+                turn={turn}
+                workDir={detail.workDir}
+                isHistorical={idx < detail.turns.length - 1 && turn.status !== "running" && turn.status !== "queued"}
+                onOpenFile={onOpenFile ?? (() => {})}
+                onInspectTurn={onInspectTurn ?? (() => {})}
+                onRespondPermission={
+                  onRespondPermission
+                    ? (reqId, optId, allow) =>
+                        void onRespondPermission(detail.id, reqId, optId, allow)
+                    : undefined
+                }
+                onPreviewImages={() => {}}
+                onStreamProgress={pinToBottom}
+                onNotify={onNotify}
+              />
+            </div>
+          ))
+        ) : (
+          <div className="h-full flex items-center justify-center text-xs text-zinc-500">
+            Subagent chưa bắt đầu turn nào.
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Interactive Follow-up Composer */}
+      <div className="shrink-0 p-2.5 border-t border-white/[0.06] bg-agy-sidebar/75">
+        {selectedSummary?.status === "closed" ? (
+          <div className="px-2.5 py-2 rounded-lg bg-agy-surface/60 border border-white/[0.07] text-[11px] text-zinc-400 text-center">
+            Subagent đã đóng — chỉ xem lịch sử.
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            {isSelectedActive && (
+              <div className="flex items-center justify-between gap-2 px-0.5 text-[10.5px]">
+                <span className="text-zinc-500">Subagent đang chạy — cách chèn:</span>
+                <div className="inline-flex items-center p-0.5 rounded-md bg-agy-canvas border border-white/[0.08]">
+                  {(
+                    [
+                      { id: "graceful", label: "Đợi hết bước" },
+                      { id: "queue", label: "Xếp hàng" },
+                      { id: "force", label: "Ngắt ngay" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSendMode(opt.id)}
+                      className={cn(
+                        "px-2 py-0.5 rounded text-[10px] transition-colors",
+                        sendMode === opt.id
+                          ? "bg-agy-elevated text-amber-200 font-medium"
+                          : "text-zinc-500 hover:text-zinc-300",
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {pendingSendNow && isSelectedActive && (
+              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/12 border border-amber-400/25 text-[11px] text-amber-200">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  <span className="truncate">
+                    {pendingSendNow.phase === "aborting"
+                      ? "Đang dừng turn để chèn ngay…"
+                      : pendingSendNow.waitingTools.length > 0
+                        ? `Đang đợi tool xong: ${pendingSendNow.waitingTools.join(", ")}`
+                        : "Đang chờ kết thúc bước hiện tại…"}
+                  </span>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={forcingCut || pendingSendNow.phase === "aborting"}
+                  onClick={() => void handleForceCut()}
+                  title="Ngắt ngay lập tức (không đợi tool)"
+                  className="px-2 py-0.5 text-[10.5px] font-medium text-amber-200 hover:text-rose-200 hover:bg-rose-500/15 gap-1 shrink-0"
+                >
+                  <Zap className="w-3 h-3" />
+                  <span>Cắt ngay</span>
+                </Button>
+              </div>
+            )}
+            <div className="flex items-end gap-1.5">
+              <textarea
+                rows={2}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }}
+                placeholder={
+                  isSelectedActive
+                    ? "Nhắn thêm / điều hướng subagent... (Enter để gửi)"
+                    : "Gửi chỉ thị tiếp theo cho subagent... (Enter để gửi)"
+                }
+                className="flex-1 min-w-0 resize-none rounded-xl bg-agy-canvas border border-white/[0.1] px-2.5 py-1.5 text-base sm:text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-200/40"
+              />
+              <Button
+                variant="primary"
+                size="icon-md"
+                disabled={sending || !draft.trim() || !effectiveId}
+                onClick={() => void handleSend()}
+                title={
+                  isSelectedActive && sendMode === "force"
+                    ? "Ngắt ngay và gửi"
+                    : "Gửi tới subagent"
+                }
+                aria-label="Send to subagent"
+                className="shrink-0 rounded-xl"
+              >
+                {sending ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : isSelectedActive && sendMode === "force" ? (
+                  <Zap className="w-4 h-4" />
+                ) : (
+                  <ArrowUp className="w-4 h-4" />
+                )}
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -5,12 +5,13 @@ import type { PermissionMode, TaskMcpConfig } from "@studio/protocol";
 import type { Context } from "hono";
 import { z } from "zod";
 import type { StudioRepository } from "../db/repository.js";
-import { redactString } from "../logging/redact.js";
+import { redactString, type RedactContext } from "../logging/redact.js";
 import { resolveNodeScopedPath } from "../nodes/paths.js";
 import { PathSecurityError } from "../workspace/fs.js";
 import { isInsideRoot } from "../workspace/security.js";
 import type { ScheduleManager } from "./schedule-manager.js";
 import type { BackgroundTaskManager } from "./task-manager.js";
+import type { TurnToolGate } from "../agent/turn-tool-gate.js";
 
 const MCP_TOKEN_GRACE_MS = 5_000;
 const MCP_TOKEN_ENV_VAR = "STUDIO_TASK_MCP_TOKEN";
@@ -25,6 +26,7 @@ export interface TaskMcpTurnContext {
   nodeName?: string;
   nodePlatform?: string | null;
   nodeProjectPath?: string;
+  turnGate?: TurnToolGate;
   graceTimer?: NodeJS.Timeout;
 }
 
@@ -143,6 +145,7 @@ export class TaskMcpServer {
   private readonly taskManager: BackgroundTaskManager;
   private readonly scheduleManager: ScheduleManager;
   private readonly repo?: StudioRepository;
+  private readonly redactContext?: RedactContext;
   private readonly tokens = new Map<string, TaskMcpTurnContext>();
 
   constructor(opts: {
@@ -150,11 +153,13 @@ export class TaskMcpServer {
     taskManager: BackgroundTaskManager;
     scheduleManager: ScheduleManager;
     repo?: StudioRepository;
+    redactContext?: RedactContext;
   }) {
     this.portProvider = opts.portProvider;
     this.taskManager = opts.taskManager;
     this.scheduleManager = opts.scheduleManager;
     this.repo = opts.repo;
+    this.redactContext = opts.redactContext;
   }
 
   registerTurnToken(params: {
@@ -166,6 +171,7 @@ export class TaskMcpServer {
     nodeName?: string;
     nodePlatform?: string | null;
     nodeProjectPath?: string;
+    turnGate?: TurnToolGate;
   }): TaskMcpConfig {
     const token = `ts-mcp-${crypto.randomBytes(24).toString("hex")}`;
     this.tokens.set(token, {
@@ -178,6 +184,7 @@ export class TaskMcpServer {
       nodeName: params.nodeName,
       nodePlatform: params.nodePlatform ?? null,
       nodeProjectPath: params.nodeProjectPath,
+      turnGate: params.turnGate,
     });
     return {
       url: `http://127.0.0.1:${this.portProvider()}/internal/mcp`,
@@ -592,9 +599,9 @@ export class TaskMcpServer {
           if (matches.length >= limit) break;
           const matchedIn: string[] = [];
           let snippet = "";
-          const redactedPrompt = redactString(t.prompt);
-          const redactedText = redactString(t.text);
-          const redactedError = t.error ? redactString(t.error) : "";
+          const redactedPrompt = redactString(t.prompt, this.redactContext);
+          const redactedText = redactString(t.text, this.redactContext);
+          const redactedError = t.error ? redactString(t.error, this.redactContext) : "";
           if (redactedPrompt.toLowerCase().includes(needle)) {
             matchedIn.push("prompt");
             snippet = extractMatchSnippet(redactedPrompt, needle);
@@ -619,8 +626,9 @@ export class TaskMcpServer {
             if (HISTORY_MCP_TOOL_RE.test(tl.name)) continue;
             const inputText = redactString(
               typeof tl.input === "string" ? tl.input : JSON.stringify(tl.input ?? {}),
+              this.redactContext,
             );
-            const outputText = tl.output ? redactString(tl.output) : "";
+            const outputText = tl.output ? redactString(tl.output, this.redactContext) : "";
             const hay = `${tl.name} ${inputText} ${outputText}`;
             if (hay.toLowerCase().includes(needle)) {
               matchedIn.push("tools");
@@ -667,7 +675,7 @@ export class TaskMcpServer {
       }
       const maxChars = parsed.data.maxChars ?? 16_000;
       const offset = parsed.data.offset ?? 0;
-      const redactedText = redactString(turn.text);
+      const redactedText = redactString(turn.text, this.redactContext);
       const slice = redactedText.slice(offset, offset + maxChars);
       const truncated = offset + slice.length < redactedText.length;
       const includeTools = parsed.data.includeTools ?? true;
@@ -688,7 +696,7 @@ export class TaskMcpServer {
         status: turn.status,
         startedAt: turn.startedAt,
         durationMs: turn.durationMs ?? null,
-        prompt: redactString(turn.prompt),
+        prompt: redactString(turn.prompt, this.redactContext),
         attachments: (turn.attachedContext ?? []).map((a) => ({
           name: a.name ?? path.basename(a.path),
           mimeType: a.mimeType ?? null,
@@ -698,7 +706,7 @@ export class TaskMcpServer {
         textTotalChars: redactedText.length,
         truncated,
         nextOffset: truncated ? offset + slice.length : null,
-        error: turn.error ? redactString(turn.error) : null,
+        error: turn.error ? redactString(turn.error, this.redactContext) : null,
         ...(includeTools
           ? {
               toolCount: turn.tools.length,
@@ -707,8 +715,9 @@ export class TaskMcpServer {
               tools: toolSlice.map((tl, idx) => {
                 const rawIn = redactString(
                   typeof tl.input === "string" ? tl.input : JSON.stringify(tl.input ?? {}),
+                  this.redactContext,
                 );
-                const rawOut = tl.output ? redactString(tl.output) : "";
+                const rawOut = tl.output ? redactString(tl.output, this.redactContext) : "";
                 return {
                   index: toolOffset + idx,
                   name: tl.name,
@@ -807,8 +816,23 @@ export class TaskMcpServer {
     if (rpcMethod === "tools/call") {
       const toolName = typeof body.params?.name === "string" ? body.params.name : "";
       const args = body.params?.arguments;
-      const result = await this.handleToolCall(ctx, toolName, args);
-      return c.json(jsonRpcResult(id, result));
+      const gate = ctx.turnGate?.beginMcpTool(toolName);
+      if (gate && !gate.allowed) {
+        return c.json(
+          jsonRpcResult(
+            id,
+            mcpToolErr(
+              "Turn is finishing to deliver an incoming user message; stop invoking new tools.",
+            ),
+          ),
+        );
+      }
+      try {
+        const result = await this.handleToolCall(ctx, toolName, args);
+        return c.json(jsonRpcResult(id, result));
+      } finally {
+        gate?.release();
+      }
     }
 
     return c.json(jsonRpcError(id, -32601, `Method not found: ${rpcMethod}`));

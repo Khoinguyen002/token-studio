@@ -301,6 +301,7 @@ export class NotificationService {
     if (event.status === "aborted" || event.aborted) return;
     if (this.deps.hasQueuedMessages(event.sessionId)) return;
     const session = this.deps.repo.getSession(event.sessionId);
+    if (session?.sessionType === "sub") return;
     const title = clip(session?.title?.trim() || "Session", 60);
     const failed = event.status === "error";
     const detail = this.deps.repo.getSessionWithTurns(event.sessionId, { turnLimit: 1 });

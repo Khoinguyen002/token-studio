@@ -293,7 +293,14 @@ export class CodexAdapter implements AgentEngine {
     if (input.extMcp && input.extMcp.servers.length > 0) {
       const extEnvVar = input.extMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
       for (const srv of input.extMcp.servers) {
-        if (srv.name === "studio_tasks" || srv.name === "studio_node") continue;
+        if (
+          srv.name === "studio_tasks" ||
+          srv.name === "studio_node" ||
+          srv.name === "studio_conversations" ||
+          srv.name === "studio_subagent"
+        ) {
+          continue;
+        }
         const escapedExtUrl = srv.url.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
         const toolsClause =
           srv.approveTools && srv.approveTools.length > 0
@@ -310,7 +317,23 @@ export class CodexAdapter implements AgentEngine {
       const envVar = input.taskMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
       args.push(
         "-c",
-        `mcp_servers.studio_tasks={url="${escapedMcpUrl}",bearer_token_env_var="${envVar}",tools={run_background_command={approval_mode="approve"},manage_task={approval_mode="approve"},schedule={approval_mode="approve"}}}`,
+        `mcp_servers.studio_tasks={url="${escapedMcpUrl}",bearer_token_env_var="${envVar}",tools={run_background_command={approval_mode="approve"},manage_task={approval_mode="approve"},schedule={approval_mode="approve"},conversation_search={approval_mode="approve"},conversation_read_turn={approval_mode="approve"}}}`,
+      );
+    }
+    if (input.conversationsMcp) {
+      const escapedConvUrl = input.conversationsMcp.url.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const convEnvVar = input.conversationsMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
+      args.push(
+        "-c",
+        `mcp_servers.studio_conversations={url="${escapedConvUrl}",bearer_token_env_var="${convEnvVar}",tools={search_conversations={approval_mode="approve"},get_conversation={approval_mode="approve"},read_conversation_turn={approval_mode="approve"}}}`,
+      );
+    }
+    if (input.subagentMcp) {
+      const escapedSubUrl = input.subagentMcp.url.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const subEnvVar = input.subagentMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
+      args.push(
+        "-c",
+        `mcp_servers.studio_subagent={url="${escapedSubUrl}",bearer_token_env_var="${subEnvVar}",tools={list_subagent_models={approval_mode="approve"},spawn_subagent={approval_mode="approve"},send_to_subagent={approval_mode="approve"},list_subagents={approval_mode="approve"},read_subagent={approval_mode="approve"},wait_subagent={approval_mode="approve"},stop_subagent={approval_mode="approve"},close_subagent={approval_mode="approve"},message_parent={approval_mode="approve"}}}`,
       );
     }
     if (input.nodeMcp) {
@@ -354,10 +377,18 @@ export class CodexAdapter implements AgentEngine {
     delete childEnv.ANTHROPIC_API_KEY;
     delete childEnv.ANTHROPIC_AUTH_TOKEN;
     delete childEnv.STUDIO_TASK_MCP_TOKEN;
+    delete childEnv.STUDIO_CONV_MCP_TOKEN;
+    delete childEnv.STUDIO_SUBAGENT_MCP_TOKEN;
     delete childEnv.STUDIO_NODE_MCP_TOKEN;
     delete childEnv.STUDIO_EXT_MCP_TOKEN;
     if (input.taskMcp) {
       childEnv[input.taskMcp.envVarName] = input.taskMcp.bearerToken;
+    }
+    if (input.conversationsMcp) {
+      childEnv[input.conversationsMcp.envVarName] = input.conversationsMcp.bearerToken;
+    }
+    if (input.subagentMcp) {
+      childEnv[input.subagentMcp.envVarName] = input.subagentMcp.bearerToken;
     }
     if (input.nodeMcp) {
       childEnv[input.nodeMcp.envVarName] = input.nodeMcp.bearerToken;

@@ -30,12 +30,14 @@ import {
   type AgyRemoteSessionSummary,
   type AgySessionRuntimeState,
   type AttachedContext,
+  type ConversationsMcpConfig,
   type ExtMcpTurnConfig,
   type NodeMcpConfig,
   type PermissionMode,
   type PermissionOption,
   type RunTurnResult,
   type StudioEvent,
+  type SubagentMcpConfig,
   type TaskMcpConfig,
   type UsageMetrics,
 } from "@studio/protocol";
@@ -239,6 +241,8 @@ export interface AgyRunTurnParams {
   systemPrompt?: string;
   nodeMcp?: NodeMcpConfig;
   taskMcp?: TaskMcpConfig;
+  conversationsMcp?: ConversationsMcpConfig;
+  subagentMcp?: SubagentMcpConfig;
   extMcp?: ExtMcpTurnConfig;
   prompt: string;
   model: string;
@@ -678,6 +682,40 @@ export class AgyAcpRuntimeManager {
       : nodeId?.trim() || HUB_CACHE_KEY;
     const status = this.probeCache.get(key)?.status;
     return status?.defaultModel ?? status?.models[0]?.id;
+  }
+
+  getCachedHubModelsSnapshot(): {
+    defaultAccountId?: string;
+    accounts: AgyAccountSummary[];
+  } {
+    if (!this.hubMode) return { accounts: [] };
+    return {
+      defaultAccountId: this.profileStore.getDefaultAccountId() ?? undefined,
+      accounts: this.buildHubAccountSummaries(),
+    };
+  }
+
+  async getHubModelCatalog(opts?: {
+    refresh?: boolean;
+    accountId?: string;
+  }): Promise<{
+    defaultAccountId?: string;
+    accounts: AgyAccountSummary[];
+  }> {
+    if (!this.hubMode) return { accounts: [] };
+    const snap = this.getCachedHubModelsSnapshot();
+    const explicitAccountId = opts?.accountId?.trim() || undefined;
+    const needsProbe = explicitAccountId
+      ? Boolean(opts?.refresh) ||
+        Boolean(
+          snap.accounts.find((a) => a.id === explicitAccountId && a.authenticated && a.models.length === 0),
+        )
+      : Boolean(opts?.refresh) ||
+        snap.accounts.some((a) => a.authenticated && a.models.length === 0);
+    if (needsProbe) {
+      await this.probeHub(Boolean(opts?.refresh), explicitAccountId).catch(() => null);
+    }
+    return this.getCachedHubModelsSnapshot();
   }
 
   resolveHubAccountId(accountId?: string | null): string {
@@ -1650,6 +1688,8 @@ export class AgyAcpRuntimeManager {
     systemPrompt?: string;
     nodeMcp?: NodeMcpConfig;
     taskMcp?: TaskMcpConfig;
+    conversationsMcp?: ConversationsMcpConfig;
+    subagentMcp?: SubagentMcpConfig;
     extMcp?: ExtMcpTurnConfig;
     skipPermissions: boolean;
     externalSessionId?: string;
@@ -1668,7 +1708,12 @@ export class AgyAcpRuntimeManager {
     // In Hub mode, always respawn per-turn when MCP bearer tokens are bound so each turn
     // receives fresh MCP credentials & permissionMode, then closes cleanly on turn finish.
     const hasPerTurnMcp = Boolean(
-      this.hubMode && (params.nodeMcp || params.taskMcp || params.extMcp?.servers.length),
+      this.hubMode &&
+        (params.nodeMcp ||
+          params.taskMcp ||
+          params.conversationsMcp ||
+          params.subagentMcp ||
+          params.extMcp?.servers.length),
     );
     if (
       !hasPerTurnMcp &&
@@ -1714,6 +1759,8 @@ export class AgyAcpRuntimeManager {
       ? buildAgyMcpServers({
           nodeMcp: params.nodeMcp,
           taskMcp: params.taskMcp,
+          conversationsMcp: params.conversationsMcp,
+          subagentMcp: params.subagentMcp,
           extMcp: params.extMcp,
         })
       : [];
@@ -2128,6 +2175,8 @@ export class AgyAcpRuntimeManager {
       systemPrompt: params.systemPrompt,
       nodeMcp: params.nodeMcp,
       taskMcp: params.taskMcp,
+      conversationsMcp: params.conversationsMcp,
+      subagentMcp: params.subagentMcp,
       extMcp: params.extMcp,
       skipPermissions: params.permissionMode === "bypassPermissions",
       externalSessionId: params.externalSessionId,

@@ -14,9 +14,11 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  Eye,
   KeyRound,
   ListChecks,
   Loader2,
+  Lock,
   Pencil,
   Plug,
   Plus,
@@ -78,8 +80,44 @@ export function SkillsSettingsTab({
   const [savingForm, setSavingForm] = useState(false);
   const [loadingEditName, setLoadingEditName] = useState<string | null>(null);
   const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
+  const [viewingSkill, setViewingSkill] = useState<{
+    name: string;
+    description: string;
+    content: string;
+    filePath: string;
+    aliases?: string[];
+  } | null>(null);
+  const [loadingViewName, setLoadingViewName] = useState<string | null>(null);
   const isProject = scope === "project";
   const canCrud = !isProject;
+
+  const customSkills = useMemo(
+    () => skills.filter((s) => s.source !== "builtin"),
+    [skills],
+  );
+  const builtinSkills = useMemo(
+    () => (isProject ? [] : skills.filter((s) => s.source === "builtin")),
+    [isProject, skills],
+  );
+  const visibleCount = isProject ? customSkills.length : skills.length;
+
+  const handleOpenView = async (skill: DiscoveredSkill) => {
+    setLoadingViewName(skill.name);
+    try {
+      const { skill: detail } = await api.getGlobalSkill(skill.name);
+      setViewingSkill({
+        name: detail.name,
+        description: detail.description,
+        content: detail.content,
+        filePath: detail.filePath,
+        aliases: skill.aliases,
+      });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không đọc được nội dung skill", "error");
+    } finally {
+      setLoadingViewName(null);
+    }
+  };
 
   const patchSkill = async (
     skill: DiscoveredSkill,
@@ -103,6 +141,7 @@ export function SkillsSettingsTab({
   const handleOpenEdit = async (skillName: string) => {
     setLoadingEditName(skillName);
     setConfirmDeleteName(null);
+    setViewingSkill(null);
     try {
       const { skill } = await api.getGlobalSkill(skillName);
       setForm({
@@ -171,7 +210,9 @@ export function SkillsSettingsTab({
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-semibold text-zinc-100">
-              {isProject ? `Project Skills (${skills.length})` : `Global Skills (${skills.length})`}
+              {isProject
+                ? `Project Skills (${visibleCount})`
+                : `Global Skills (${customSkills.length}${builtinSkills.length > 0 ? ` + ${builtinSkills.length} built-in` : ""})`}
             </span>
             {embedded && (
               <span className="text-[10px] font-mono text-zinc-500">
@@ -213,6 +254,7 @@ export function SkillsSettingsTab({
               type="button"
               onClick={() => {
                 setConfirmDeleteName(null);
+                setViewingSkill(null);
                 setForm(createEmptySkillForm());
               }}
               className="px-2.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[11px] font-semibold flex items-center gap-1 shrink-0 transition-colors"
@@ -308,18 +350,61 @@ export function SkillsSettingsTab({
         </div>
       )}
 
-      {loading && skills.length === 0 ? (
+      {viewingSkill && (
+        <div className="p-4 rounded-xl bg-agy-sidebar border border-amber-400/30 space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-zinc-100">{viewingSkill.name}</span>
+                <code className="text-[11px] font-mono px-1.5 py-px rounded bg-white/[0.05] border border-amber-200/[0.14] text-amber-100/85">
+                  /{viewingSkill.name}
+                </code>
+                {viewingSkill.aliases?.map((alias) => (
+                  <code
+                    key={alias}
+                    className="text-[10.5px] font-mono px-1.5 py-px rounded bg-white/[0.04] border border-white/[0.08] text-zinc-400"
+                  >
+                    /{alias}
+                  </code>
+                ))}
+                <span className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-px rounded-full bg-amber-500/12 border border-amber-400/30 text-amber-200">
+                  <Lock className="w-2.5 h-2.5" />
+                  <span>Built-in · Read-only</span>
+                </span>
+              </div>
+              {viewingSkill.description && (
+                <p className="text-[11px] text-zinc-400 leading-relaxed">
+                  {viewingSkill.description}
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setViewingSkill(null)}
+              className="p-1 rounded-md text-zinc-500 hover:text-zinc-200 shrink-0"
+              title="Đóng"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <pre className="max-h-80 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-agy-canvas border border-white/[0.08] p-3 text-[11.5px] font-mono text-zinc-200 leading-relaxed">
+            {viewingSkill.content}
+          </pre>
+        </div>
+      )}
+
+      {loading && customSkills.length === 0 ? (
         <div className="p-5 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
           <Loader2 className="w-4 h-4 animate-spin text-amber-300 mx-auto" />
           <p className="text-[11px] text-zinc-400">
             {isProject ? "Đang quét .agents của project..." : "Đang quét global skills..."}
           </p>
         </div>
-      ) : skills.length === 0 ? (
+      ) : customSkills.length === 0 ? (
         <div className="p-5 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
           <Sparkles className="w-5 h-5 text-zinc-500 mx-auto" />
           <p className="text-xs text-zinc-300 font-medium">
-            {isProject ? "Chưa tìm thấy project skill nào" : "Chưa có global skill nào"}
+            {isProject ? "Chưa tìm thấy project skill nào" : "Chưa có custom global skill nào"}
           </p>
           <p className="text-[11px] text-zinc-500">
             {isProject ? (
@@ -337,7 +422,7 @@ export function SkillsSettingsTab({
         </div>
       ) : (
         <div className="space-y-2">
-          {skills.map((skill) => {
+          {customSkills.map((skill) => {
             const busy = busyName === skill.name || loadingEditName === skill.name;
             const confirmingDelete = confirmDeleteName === skill.name;
             return (
@@ -436,6 +521,71 @@ export function SkillsSettingsTab({
                           skill.enabled ? "translate-x-4" : "translate-x-0.5"
                         }`}
                       />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {!isProject && builtinSkills.length > 0 && (
+        <div className="space-y-2 pt-2 border-t border-white/[0.06]">
+          <div className="flex items-center gap-1.5 text-[10.5px] font-mono uppercase tracking-wider text-zinc-400">
+            <Lock className="w-3 h-3 text-amber-300" />
+            <span>Built-in Skills · Read-only ({builtinSkills.length})</span>
+          </div>
+          {builtinSkills.map((skill) => {
+            const viewing = loadingViewName === skill.name;
+            return (
+              <div
+                key={`builtin:${skill.name}`}
+                className={`p-3 rounded-xl border transition-colors ${
+                  embedded
+                    ? "bg-agy-canvas/70 border-white/[0.08]"
+                    : "bg-agy-surface/75 border-white/[0.08]"
+                }`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs font-semibold text-zinc-100">{skill.name}</span>
+                      <code className="text-[11px] font-mono px-1.5 py-px rounded bg-white/[0.05] border border-amber-200/[0.14] text-amber-100/85">
+                        /{skill.name}
+                      </code>
+                      {skill.aliases?.map((alias) => (
+                        <code
+                          key={alias}
+                          className="text-[10.5px] font-mono px-1.5 py-px rounded bg-white/[0.04] border border-white/[0.07] text-zinc-400"
+                        >
+                          /{alias}
+                        </code>
+                      ))}
+                      <span className="text-[10px] font-mono px-1.5 py-px rounded-full border bg-amber-500/12 border-amber-400/30 text-amber-200">
+                        Built-in
+                      </span>
+                    </div>
+                    {skill.description && (
+                      <p className="text-[11.5px] text-zinc-400 leading-relaxed line-clamp-2">
+                        {skill.description}
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={viewing}
+                      onClick={() => void handleOpenView(skill)}
+                      className="px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-zinc-200 flex items-center gap-1.5 transition-colors disabled:opacity-40"
+                      title="Xem nội dung built-in skill (chỉ đọc)"
+                    >
+                      {viewing ? (
+                        <Loader2 className="w-3 h-3 animate-spin text-amber-300" />
+                      ) : (
+                        <Eye className="w-3 h-3 text-amber-300" />
+                      )}
+                      <span>View</span>
                     </button>
                   </div>
                 </div>
@@ -987,6 +1137,8 @@ function splitArgsString(raw: string): string[] {
 
 function formatSourceLabel(source: McpSourceKind, sourceFile?: string): string {
   switch (source) {
+    case "builtin":
+      return "Built-in";
     case "global":
       return "Global";
     case "node":
@@ -1156,8 +1308,22 @@ export function McpSettingsTab({
   );
 
   const rawValidation = useMemo(() => validateRawMcpJson(rawDraft), [rawDraft]);
-  const ownServers = useMemo(() => mcpServers.filter((s) => !s.inherited), [mcpServers]);
-  const inheritedServers = useMemo(() => mcpServers.filter((s) => Boolean(s.inherited)), [mcpServers]);
+  const ownServers = useMemo(
+    () => mcpServers.filter((s) => !s.inherited && !s.builtin && s.source !== "builtin"),
+    [mcpServers],
+  );
+  const inheritedServers = useMemo(
+    () => mcpServers.filter((s) => Boolean(s.inherited) && !s.builtin && s.source !== "builtin"),
+    [mcpServers],
+  );
+  const builtinServers = useMemo(
+    () =>
+      scope === "global"
+        ? mcpServers.filter((s) => Boolean(s.builtin) || s.source === "builtin")
+        : [],
+    [mcpServers, scope],
+  );
+  const customServerCount = ownServers.length + inheritedServers.length;
 
   const autoRunOnLabel =
     form?.transport === "http" ? "Hub" : scope === "global" ? "Hub" : "Node";
@@ -1406,6 +1572,7 @@ export function McpSettingsTab({
   };
 
   const renderServerCard = (srv: PublicMcpServerConfig) => {
+    const isBuiltin = Boolean(srv.builtin) || srv.source === "builtin";
     const busy = busyName === srv.name;
     const testing = testingName === srv.name;
     const toolsOpen = Boolean(expandedTools[srv.name]);
@@ -1434,9 +1601,11 @@ export function McpSettingsTab({
                 <Plug className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
               )}
               <span className="text-xs font-semibold text-zinc-100">{srv.name}</span>
-              <code className="text-[11px] font-mono px-1.5 py-px rounded bg-white/[0.05] border border-amber-200/[0.14] text-amber-100/85">
-                /mcp:{srv.name}
-              </code>
+              {!isBuiltin && (
+                <code className="text-[11px] font-mono px-1.5 py-px rounded bg-white/[0.05] border border-amber-200/[0.14] text-amber-100/85">
+                  /mcp:{srv.name}
+                </code>
+              )}
               <span className="text-[10px] font-mono text-zinc-500 uppercase">
                 {srv.transport}
               </span>
@@ -1456,11 +1625,13 @@ export function McpSettingsTab({
               </span>
               <span
                 className={`text-[10px] font-mono px-1.5 py-px rounded-full border ${
-                  srv.source === "project-hub"
-                    ? "bg-amber-500/12 border-amber-400/25 text-amber-200"
-                    : srv.source === "global"
-                      ? "bg-white/[0.05] border-white/[0.09] text-zinc-300"
-                      : "bg-coastal-900/60 border-coastal-400/20 text-coastal-300"
+                  isBuiltin
+                    ? "bg-amber-500/12 border-amber-400/30 text-amber-200"
+                    : srv.source === "project-hub"
+                      ? "bg-amber-500/12 border-amber-400/25 text-amber-200"
+                      : srv.source === "global"
+                        ? "bg-white/[0.05] border-white/[0.09] text-zinc-300"
+                        : "bg-coastal-900/60 border-coastal-400/20 text-coastal-300"
                 }`}
               >
                 {formatSourceLabel(srv.source, srv.sourceFile)}
@@ -1476,11 +1647,23 @@ export function McpSettingsTab({
                 </span>
               )}
             </div>
-            <div className="text-[11px] font-mono text-zinc-500 truncate" title={endpointSummary}>
-              {endpointSummary}
-            </div>
+            {srv.description ? (
+              <p className="text-[11px] text-zinc-400 leading-relaxed">{srv.description}</p>
+            ) : (
+              <div className="text-[11px] font-mono text-zinc-500 truncate" title={endpointSummary}>
+                {endpointSummary}
+              </div>
+            )}
           </div>
 
+          {isBuiltin ? (
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.08] text-[10.5px] font-mono text-zinc-400">
+                <Lock className="w-3 h-3 text-amber-300" />
+                <span>Always on · View-only</span>
+              </span>
+            </div>
+          ) : (
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             <div className="inline-flex items-center p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.07] text-[10.5px]">
               <button
@@ -1589,6 +1772,7 @@ export function McpSettingsTab({
               />
             </button>
           </div>
+          )}
         </div>
 
         {/* Repo stdio Trust Gate */}
@@ -1697,7 +1881,9 @@ export function McpSettingsTab({
                     <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
                   )}
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400/85" />
-                  <span>{srv.cachedTools.length} tools đã khám phá</span>
+                  <span>
+                    {srv.cachedTools.length} {isBuiltin ? "built-in tools" : "tools đã khám phá"}
+                  </span>
                 </button>
               )}
             </div>
@@ -1712,7 +1898,7 @@ export function McpSettingsTab({
                     <Wrench className="w-3 h-3 text-zinc-500 mt-0.5 shrink-0" />
                     <div className="min-w-0 flex-1">
                       <div className="font-mono text-zinc-200 truncate">
-                        /mcp:{srv.name}:{t.name}
+                        {isBuiltin ? `${srv.name}:${t.name}` : `/mcp:${srv.name}:${t.name}`}
                       </div>
                       {t.description && (
                         <div className="text-zinc-500 line-clamp-1">{t.description}</div>
@@ -1735,10 +1921,10 @@ export function McpSettingsTab({
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-semibold text-zinc-100">
               {scope === "global"
-                ? `Global MCP (${mcpServers.length})`
+                ? `Global MCP (${customServerCount}${builtinServers.length > 0 ? ` + ${builtinServers.length} built-in` : ""})`
                 : scope === "node"
-                  ? `Node MCP${nodeName ? ` · ${nodeName}` : ""} (${mcpServers.length})`
-                  : `Project MCP (${mcpServers.length})`}
+                  ? `Node MCP${nodeName ? ` · ${nodeName}` : ""} (${customServerCount})`
+                  : `Project MCP (${customServerCount})`}
             </span>
             {embedded && (
               <span className="text-[10px] font-mono text-zinc-500">Lưu ngay</span>
@@ -2117,11 +2303,11 @@ export function McpSettingsTab({
           )}
 
           {/* Configured Servers List */}
-          {mcpServers.length === 0 && !form ? (
+          {customServerCount === 0 && !form ? (
             <div className="p-6 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
               <Plug className="w-5 h-5 text-zinc-500 mx-auto" />
               <p className="text-xs text-zinc-300 font-medium">
-                Chưa có MCP server nào ở cấp {formatScopeName(scope)}
+                Chưa có custom MCP server nào ở cấp {formatScopeName(scope)}
               </p>
               <p className="text-[11px] text-zinc-500">
                 Bấm <strong className="text-zinc-300">Add MCP</strong> hoặc chuyển sang{" "}
@@ -2150,6 +2336,16 @@ export function McpSettingsTab({
                   {inheritedServers.map(renderServerCard)}
                 </div>
               )}
+            </div>
+          )}
+
+          {builtinServers.length > 0 && (
+            <div className="space-y-2 pt-2 border-t border-white/[0.06]">
+              <div className="flex items-center gap-1.5 text-[10.5px] font-mono uppercase tracking-wider text-zinc-400">
+                <Lock className="w-3 h-3 text-amber-300" />
+                <span>Built-in Hub MCPs · Read-only ({builtinServers.length})</span>
+              </div>
+              {builtinServers.map(renderServerCard)}
             </div>
           )}
         </>

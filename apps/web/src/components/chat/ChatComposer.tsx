@@ -18,6 +18,7 @@ import type {
   PermissionMode,
   ProjectRecord,
   QueuedMessage,
+  SendNowPendingState,
   SessionDetail,
   SlashCommandItem,
   TokenPlanModel,
@@ -107,7 +108,8 @@ export interface ChatComposerProps {
   attachedContext: AttachedContext[];
   pendingFiles: PendingUploadFile[];
   queue?: QueuedMessage[];
-  onSendQueuedNow?: (messageId: string) => void;
+  pendingSendNow?: SendNowPendingState | null;
+  onSendQueuedNow?: (messageId: string, opts?: { force?: boolean }) => void;
   onRemoveQueued?: (messageId: string) => void;
   onEditQueued?: (msg: QueuedMessage) => void;
   onDraftChange: (v: string) => void;
@@ -343,6 +345,7 @@ export const ChatComposer = memo(function ChatComposer({
   attachedContext = [],
   pendingFiles = [],
   queue = [],
+  pendingSendNow = null,
   onSendQueuedNow,
   onRemoveQueued,
   onEditQueued,
@@ -1093,6 +1096,11 @@ export const ChatComposer = memo(function ChatComposer({
                             {item.command}
                           </span>
                           <span className="flex items-center gap-1.5 shrink-0 text-[10px] font-mono">
+                            {item.source === "builtin" && (
+                              <span className="px-1.5 py-px rounded bg-amber-500/12 border border-amber-400/30 text-amber-200">
+                                built-in
+                              </span>
+                            )}
                             {item.source === "global" && (
                               <span className="px-1.5 py-px rounded bg-white/[0.06] border border-white/[0.1] text-zinc-400">
                                 global
@@ -1147,6 +1155,16 @@ export const ChatComposer = memo(function ChatComposer({
                 <span className="px-1.5 py-px rounded-full bg-white/[0.08] text-[10.5px] font-mono text-zinc-300 tabular-nums">
                   {queue.length}
                 </span>
+                {(pendingSendNow?.phase === "draining" || pendingSendNow?.phase === "aborting") && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/30 text-[10px] text-amber-200">
+                    <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                    <span className="truncate max-w-44">
+                      {pendingSendNow.phase === "aborting"
+                        ? "Đang dừng để chèn…"
+                        : "Đang chờ hết bước…"}
+                    </span>
+                  </span>
+                )}
               </div>
               <ChevronDown
                 className={`w-3.5 h-3.5 text-zinc-500 shrink-0 transition-transform duration-150 ${
@@ -1207,23 +1225,51 @@ export const ChatComposer = memo(function ChatComposer({
                         </div>
                       )}
 
-                      <div className="flex-1 min-w-0 text-[13px] font-medium text-zinc-100 line-clamp-2 whitespace-pre-wrap break-words leading-snug">
-                        {msg.prompt || (images.length > 0 ? `${images.length} image` : "Attachment")}
+                      <div className="flex-1 min-w-0">
+                        <div className="text-[13px] font-medium text-zinc-100 line-clamp-2 whitespace-pre-wrap break-words leading-snug">
+                          {msg.prompt || (images.length > 0 ? `${images.length} image` : "Attachment")}
+                        </div>
+                        {pendingSendNow?.messageId === msg.id && (
+                          <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-amber-200">
+                            <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                            <span className="truncate">
+                              {pendingSendNow.phase === "aborting"
+                                ? "Đang dừng turn để chèn ngay…"
+                                : pendingSendNow.waitingTools.length > 0
+                                  ? `Đang đợi tool xong: ${pendingSendNow.waitingTools.join(", ")}`
+                                  : "Đang chờ kết thúc bước hiện tại…"}
+                            </span>
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-0.5 shrink-0">
-                        {onSendQueuedNow && (
-                          <Button
-                            variant="ghost"
-                            size="icon-sm"
-                            onClick={() => onSendQueuedNow(msg.id)}
-                            title="Gửi ngay"
-                            aria-label="Send now"
-                            className="text-zinc-400 hover:text-amber-300"
-                          >
-                            <ArrowRight className="w-3.5 h-3.5" />
-                          </Button>
-                        )}
+                        {onSendQueuedNow &&
+                          (pendingSendNow?.messageId === msg.id ? (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={pendingSendNow.phase === "aborting"}
+                              onClick={() => onSendQueuedNow(msg.id, { force: true })}
+                              title="Ngắt ngay lập tức (không đợi tool)"
+                              aria-label="Force interrupt and send now"
+                              className="px-2 py-1 text-[11px] font-medium text-amber-200 hover:text-rose-200 hover:bg-rose-500/15 gap-1"
+                            >
+                              <Zap className="w-3 h-3" />
+                              <span>Cắt ngay</span>
+                            </Button>
+                          ) : (
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              onClick={() => onSendQueuedNow(msg.id)}
+                              title="Gửi ngay (chờ hết tool hiện tại)"
+                              aria-label="Send now"
+                              className="text-zinc-400 hover:text-amber-300"
+                            >
+                              <ArrowRight className="w-3.5 h-3.5" />
+                            </Button>
+                          ))}
                         {onEditQueued && (
                           <Button
                             variant="ghost"

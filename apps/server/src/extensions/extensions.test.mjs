@@ -241,14 +241,16 @@ test("discoverSkills works across Unix, Windows drive, and root remote projects,
     assert.equal(unixRes.projectSkillsDir, "VPS-1:token-studio/.agents");
     assert.equal(unixRes.projectSkillsError, undefined);
     assert.deepEqual(
-      unixRes.skills.map((s) => ({
-        name: s.name,
-        source: s.source,
-        filePath: s.filePath,
-        dirPath: s.dirPath,
-        aliases: s.aliases,
-        nodeId: s.nodeId,
-      })),
+      unixRes.skills
+        .filter((s) => s.source !== "builtin")
+        .map((s) => ({
+          name: s.name,
+          source: s.source,
+          filePath: s.filePath,
+          dirPath: s.dirPath,
+          aliases: s.aliases,
+          nodeId: s.nodeId,
+        })),
       [
         {
           name: "linked-display-name",
@@ -319,7 +321,10 @@ test("discoverSkills works across Unix, Windows drive, and root remote projects,
       { sfClient },
     );
     assert.equal(missingLinux.projectSkillsError, undefined);
-    assert.equal(missingLinux.skills.every((s) => s.source === "global"), true);
+    assert.equal(
+      missingLinux.skills.every((s) => s.source === "global" || s.source === "builtin"),
+      true,
+    );
 
     const missingWin = await discoverSkills(
       { kind: "remote", nodeId: "node-win", projectPath: "no-agents-win" },
@@ -413,15 +418,16 @@ test("listSlashCommands orders project skills before global skills before MCP co
     );
 
     assert.deepEqual(
-      commands.map((c) => c.command),
+      commands.filter((c) => c.source !== "builtin").map((c) => c.command),
       ["/alpha-display", "/b-proj", "/z-global", "/mcp:notion", "/mcp:notion:search"],
     );
-    assert.deepEqual(commands[0]?.aliases, ["a-folder"]);
-    assert.equal(commands[0]?.source, "project");
+    const nonBuiltinCmds = commands.filter((c) => c.source !== "builtin");
+    assert.deepEqual(nonBuiltinCmds[0]?.aliases, ["a-folder"]);
+    assert.equal(nonBuiltinCmds[0]?.source, "project");
     // Skills are strictly always on-demand regardless of legacy skillPrefs.loadMode
-    assert.equal(commands[1]?.loadMode, "on-demand");
-    assert.equal(commands[2]?.source, "global");
-    assert.equal(commands[3]?.loadMode, "on-demand");
+    assert.equal(nonBuiltinCmds[1]?.loadMode, "on-demand");
+    assert.equal(nonBuiltinCmds[2]?.source, "global");
+    assert.equal(nonBuiltinCmds[3]?.loadMode, "on-demand");
   });
 });
 
@@ -464,7 +470,10 @@ test("resolveTurnExtensions injects compact workspace index on plain prompts, fu
     assert.doesNotMatch(plainRes.systemPromptAddition, /\[MANDATORY RULES\]|\[ALWAYS-ACTIVE SKILLS\]/);
     assert.equal(plainRes.turnPromptPrefix, "");
     assert.deepEqual(plainRes.activatedSkills, []);
-    assert.deepEqual(plainRes.indexedSkills, ["my-skill", "nice-skill", "always-rule"]);
+    assert.deepEqual(
+      plainRes.indexedSkills.filter((n) => !["subagent", "subagent-review", "check-conv"].includes(n)),
+      ["my-skill", "nice-skill", "always-rule"],
+    );
 
     // 2) Explicit /my-skill -> turnPromptPrefix has mandatory header + project-relative dir/file
     const explicitRes = await resolveTurnExtensions({
@@ -663,7 +672,7 @@ test("discoverExtensions unifies skills and rules in 1 remote tree RPC, handles 
     const treeCalls = sfClient.calls.filter((c) => c.op === "tree");
     assert.equal(treeCalls.length, 1);
     assert.equal(res1.projectRulesDir, "Mac:proj-one/.agents/rules");
-    assert.equal(res1.skills.length, 1);
+    assert.equal(res1.skills.filter((s) => s.source !== "builtin").length, 1);
     assert.deepEqual(
       res1.rules.map((r) => ({
         name: r.name,
@@ -750,7 +759,10 @@ test("resolveTurnExtensions injects workspace index (name + path + short desc) a
       sfClient,
     });
 
-    assert.deepEqual(resolved.indexedSkills, ["proj-skill", "global-skill"]);
+    assert.deepEqual(
+      resolved.indexedSkills.filter((n) => !["subagent", "subagent-review", "check-conv"].includes(n)),
+      ["proj-skill", "global-skill"],
+    );
     assert.deepEqual(resolved.indexedRules, ["on-demand-rule"]);
     assert.deepEqual(resolved.mandatoryRules, ["proj-mandatory", "global-mandatory"]);
 
@@ -1036,7 +1048,7 @@ test("local project scanning handles .agents/skills, .agents/rules, single-file 
       assert.equal(res.projectSkillsError, undefined);
       assert.equal(res.projectRulesError, undefined);
       assert.deepEqual(
-        res.skills.map((s) => s.name),
+        res.skills.filter((s) => s.source !== "builtin").map((s) => s.name),
         ["linked-local", "local-one", "single-file"],
       );
       assert.deepEqual(

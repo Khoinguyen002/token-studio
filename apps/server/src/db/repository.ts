@@ -12,6 +12,7 @@ import type {
   SessionKind,
   SessionSummary,
   SessionTurnsPage,
+  SessionType,
   StoredPermissionEvent,
   StoredToolTrace,
   StoredTurn,
@@ -26,7 +27,7 @@ import type {
   TurnTrigger,
   UsageMetrics,
 } from "@studio/protocol";
-import { withTransaction } from "./database.js";
+import { extractSearchableToolsText, withTransaction } from "./database.js";
 import { getFastGitBranch } from "../workspace/security.js";
 
 interface RawProjectRow {
@@ -76,6 +77,47 @@ interface RawSessionRow {
   turn_count?: number;
   running_task_count?: number;
   active_schedule_count?: number;
+  session_type?: string | null;
+  parent_session_id?: string | null;
+  parent_turn_id?: string | null;
+  subagent_role?: string | null;
+  subagent_closed?: number | null;
+  subagent_count?: number | null;
+  running_subagent_count?: number | null;
+}
+
+export interface SubagentSessionRow extends SessionSummary {
+  activeTurnId?: string;
+  activeTurnStatus?: "queued" | "running";
+  lastTurnStatus?: TurnStatus;
+  lastTurnPreview?: string;
+  lastTurnError?: string;
+}
+
+export interface TurnSearchHitRow {
+  sessionId: string;
+  sessionTitle: string;
+  sessionType: SessionType;
+  parentSessionId: string | null;
+  subagentRole: string | null;
+  projectId: string | null;
+  projectName?: string;
+  nodeId: string | null;
+  sessionAdapterId: AdapterId;
+  sessionModel: string;
+  archived: boolean;
+  turnId: string;
+  seq: number;
+  trigger: TurnTrigger;
+  adapterId: AdapterId;
+  model: string;
+  status: TurnStatus;
+  startedAt: number;
+  durationMs?: number;
+  prompt: string;
+  text: string;
+  error?: string;
+  tools: StoredToolTrace[];
 }
 
 interface RawTurnRow {
@@ -105,6 +147,20 @@ interface RawTurnRow {
 
 function escapeLike(input: string): string {
   return input.replace(/[\\%_]/g, (m) => `\\${m}`);
+}
+
+const SELF_HISTORY_TOOL_RE =
+  /(?:^|:)(?:conversation_(?:search|read_turn)|search_conversations|get_conversation|read_conversation_turn)$/i;
+
+export function buildSafeFtsMatchQuery(raw: string): string | null {
+  const tokens = raw
+    .trim()
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .slice(0, 16);
+  if (tokens.length === 0) return null;
+  return tokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(" ");
 }
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
@@ -188,6 +244,15 @@ function mapSessionRow(row: RawSessionRow): SessionSummary {
     turnCount: Number(row.turn_count ?? 0),
     runningTaskCount: Number(row.running_task_count ?? 0),
     activeScheduleCount: Number(row.active_schedule_count ?? 0),
+    sessionType: row.session_type === "sub" ? "sub" : "main",
+    parentSessionId: row.parent_session_id ? String(row.parent_session_id) : null,
+    parentTurnId: row.parent_turn_id ? String(row.parent_turn_id) : null,
+    subagentRole: row.subagent_role ? String(row.subagent_role) : null,
+    subagentClosed: Boolean(row.subagent_closed),
+    ...(row.subagent_count != null ? { subagentCount: Number(row.subagent_count) } : {}),
+    ...(row.running_subagent_count != null
+      ? { runningSubagentCount: Number(row.running_subagent_count) }
+      : {}),
   };
 }
 
@@ -360,7 +425,7 @@ export class StudioRepository {
       .prepare(
         `
         SELECT p.*,
-          (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS session_count
+          (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0 AND s.session_type = 'main') AS session_count
         FROM projects p
         ORDER BY p.pinned DESC, p.updated_at DESC, p.name ASC
       `,
@@ -374,7 +439,7 @@ export class StudioRepository {
       .prepare(
         `
         SELECT p.*,
-          (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS session_count
+          (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0 AND s.session_type = 'main') AS session_count
         FROM projects p
         WHERE p.id = ?
       `,
@@ -388,7 +453,7 @@ export class StudioRepository {
       .prepare(
         `
         SELECT p.*,
-          (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0) AS session_count
+          (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.archived = 0 AND s.session_type = 'main') AS session_count
         FROM projects p
         WHERE p.path = ? AND p.node_id IS ?
       `,
@@ -497,6 +562,18 @@ export class StudioRepository {
       if (!existing) return false;
 
       if (options.deleteSessions) {
+        this.db
+          .prepare(
+            `DELETE FROM turns_fts
+             WHERE session_id IN (
+               SELECT id FROM sessions WHERE project_id = ?
+               UNION
+               SELECT c.id FROM sessions c
+               JOIN sessions p ON p.id = c.parent_session_id
+               WHERE p.project_id = ?
+             )`,
+          )
+          .run(id, id);
         this.db.prepare(`DELETE FROM sessions WHERE project_id = ?`).run(id);
       } else {
         // Preserve session history cleanly by converting project sessions to standalone conversations
@@ -520,8 +597,13 @@ export class StudioRepository {
   listSessions(filters: {
     view?: "recent" | "conversations" | "project" | "all";
     projectId?: string;
+    projectIds?: string[];
     search?: string;
     includeArchived?: boolean;
+    includeSubagents?: boolean;
+    parentSessionId?: string;
+    nodeId?: string;
+    adapterId?: AdapterId;
     limit?: number;
     offset?: number;
   } = {}): SessionSummary[] {
@@ -532,15 +614,35 @@ export class StudioRepository {
       where.push("s.archived = 0");
     }
 
+    if (filters.parentSessionId) {
+      where.push("s.parent_session_id = ?");
+      params.push(filters.parentSessionId);
+    } else if (!filters.includeSubagents) {
+      where.push("s.session_type = 'main'");
+    }
+
     if (filters.view === "conversations") {
       where.push("s.kind = 'conversation'");
     } else if (filters.view === "project") {
       where.push("s.kind = 'project'");
     }
 
-    if (filters.projectId) {
+    if (filters.projectIds && filters.projectIds.length > 0) {
+      where.push(`s.project_id IN (${filters.projectIds.map(() => "?").join(", ")})`);
+      params.push(...filters.projectIds);
+    } else if (filters.projectId) {
       where.push("s.project_id = ?");
       params.push(filters.projectId);
+    }
+
+    if (filters.nodeId) {
+      where.push("s.node_id = ?");
+      params.push(filters.nodeId);
+    }
+
+    if (filters.adapterId) {
+      where.push("s.adapter_id = ?");
+      params.push(filters.adapterId);
     }
 
     if (filters.search?.trim()) {
@@ -573,7 +675,9 @@ export class StudioRepository {
           p.name AS project_name,
           (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count,
           (SELECT COUNT(*) FROM background_tasks bt WHERE bt.session_id = s.id AND bt.status = 'running') AS running_task_count,
-          (SELECT COUNT(*) FROM scheduled_jobs sj WHERE sj.session_id = s.id AND sj.status = 'active') AS active_schedule_count
+          (SELECT COUNT(*) FROM scheduled_jobs sj WHERE sj.session_id = s.id AND sj.status = 'active') AS active_schedule_count,
+          (SELECT COUNT(*) FROM sessions sub WHERE sub.parent_session_id = s.id) AS subagent_count,
+          (SELECT COUNT(DISTINCT sub.id) FROM sessions sub JOIN turns st ON st.session_id = sub.id WHERE sub.parent_session_id = s.id AND st.status IN ('queued', 'running')) AS running_subagent_count
         FROM sessions s
         LEFT JOIN projects p ON p.id = s.project_id
         ${whereClause}
@@ -594,7 +698,9 @@ export class StudioRepository {
           p.name AS project_name,
           (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count,
           (SELECT COUNT(*) FROM background_tasks bt WHERE bt.session_id = s.id AND bt.status = 'running') AS running_task_count,
-          (SELECT COUNT(*) FROM scheduled_jobs sj WHERE sj.session_id = s.id AND sj.status = 'active') AS active_schedule_count
+          (SELECT COUNT(*) FROM scheduled_jobs sj WHERE sj.session_id = s.id AND sj.status = 'active') AS active_schedule_count,
+          (SELECT COUNT(*) FROM sessions sub WHERE sub.parent_session_id = s.id) AS subagent_count,
+          (SELECT COUNT(DISTINCT sub.id) FROM sessions sub JOIN turns st ON st.session_id = sub.id WHERE sub.parent_session_id = s.id AND st.status IN ('queued', 'running')) AS running_subagent_count
         FROM sessions s
         LEFT JOIN projects p ON p.id = s.project_id
         WHERE s.id = ?
@@ -602,6 +708,171 @@ export class StudioRepository {
       )
       .get(id) as unknown as RawSessionRow | undefined;
     return row ? mapSessionRow(row) : null;
+  }
+
+  listSubagents(parentSessionId: string): SubagentSessionRow[] {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT s.*,
+          p.name AS project_name,
+          (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count,
+          (SELECT COUNT(*) FROM background_tasks bt WHERE bt.session_id = s.id AND bt.status = 'running') AS running_task_count,
+          (SELECT COUNT(*) FROM scheduled_jobs sj WHERE sj.session_id = s.id AND sj.status = 'active') AS active_schedule_count
+        FROM sessions s
+        LEFT JOIN projects p ON p.id = s.project_id
+        WHERE s.parent_session_id = ?
+        ORDER BY s.created_at ASC
+      `,
+      )
+      .all(parentSessionId) as unknown as RawSessionRow[];
+
+    const baseList = rows.map(mapSessionRow);
+    if (baseList.length === 0) return [];
+
+    const placeholders = baseList.map(() => "?").join(", ");
+    const turnRows = this.db
+      .prepare(
+        `
+        SELECT t.id, t.session_id, t.status, t.text, t.error
+        FROM turns t
+        WHERE t.session_id IN (${placeholders})
+          AND t.seq = (SELECT MAX(t2.seq) FROM turns t2 WHERE t2.session_id = t.session_id)
+      `,
+      )
+      .all(...baseList.map((s) => s.id)) as unknown as Array<{
+      id: string;
+      session_id: string;
+      status: TurnStatus;
+      text: string | null;
+      error: string | null;
+    }>;
+
+    const latestBySession = new Map<string, (typeof turnRows)[number]>();
+    for (const tr of turnRows) {
+      latestBySession.set(String(tr.session_id), tr);
+    }
+
+    return baseList.map((s) => {
+      const latest = latestBySession.get(s.id);
+      const activeTurnStatus =
+        latest && (latest.status === "queued" || latest.status === "running")
+          ? latest.status
+          : undefined;
+      return {
+        ...s,
+        ...(activeTurnStatus && latest
+          ? { activeTurnId: String(latest.id), activeTurnStatus }
+          : {}),
+        ...(latest ? { lastTurnStatus: latest.status } : {}),
+        ...(latest?.text ? { lastTurnPreview: String(latest.text) } : {}),
+        ...(latest?.error ? { lastTurnError: String(latest.error) } : {}),
+      };
+    });
+  }
+
+  getSessionSubagentDepth(sessionId: string): number {
+    let depth = 0;
+    let currentId: string | null = sessionId;
+    const seen = new Set<string>();
+    const stmt = this.db.prepare(`SELECT parent_session_id FROM sessions WHERE id = ?`);
+    while (currentId && depth < 10 && !seen.has(currentId)) {
+      seen.add(currentId);
+      const row = stmt.get(currentId) as { parent_session_id?: string | null } | undefined;
+      const parentId = row?.parent_session_id ? String(row.parent_session_id) : null;
+      if (!parentId) break;
+      depth += 1;
+      currentId = parentId;
+    }
+    return depth;
+  }
+
+  findSessionsByIdPrefix(
+    prefix: string,
+    opts?: { includeSubagents?: boolean; includeArchived?: boolean; limit?: number },
+  ): SessionSummary[] {
+    const trimmed = prefix.trim();
+    if (!trimmed) return [];
+    const where: string[] = ["s.id LIKE ? ESCAPE '\\'"];
+    const params: Array<string | number> = [`${escapeLike(trimmed)}%`];
+    if (opts?.includeSubagents === false) {
+      where.push("s.session_type = 'main'");
+    }
+    if (opts?.includeArchived === false) {
+      where.push("s.archived = 0");
+    }
+    const limit = Math.min(Math.max(opts?.limit ?? 10, 1), 50);
+    const rows = this.db
+      .prepare(
+        `
+        SELECT s.*,
+          p.name AS project_name,
+          (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count,
+          (SELECT COUNT(*) FROM background_tasks bt WHERE bt.session_id = s.id AND bt.status = 'running') AS running_task_count,
+          (SELECT COUNT(*) FROM scheduled_jobs sj WHERE sj.session_id = s.id AND sj.status = 'active') AS active_schedule_count,
+          (SELECT COUNT(*) FROM sessions sub WHERE sub.parent_session_id = s.id) AS subagent_count
+        FROM sessions s
+        LEFT JOIN projects p ON p.id = s.project_id
+        WHERE ${where.join(" AND ")}
+        ORDER BY s.last_message_at DESC
+        LIMIT ?
+      `,
+      )
+      .all(...params, limit) as unknown as RawSessionRow[];
+    return rows.map(mapSessionRow);
+  }
+
+  searchConversationsByMetadata(opts: {
+    query: string;
+    projectId?: string;
+    projectIds?: string[];
+    nodeId?: string;
+    adapterId?: AdapterId;
+    includeSubagents?: boolean;
+    includeArchived?: boolean;
+    limit?: number;
+  }): SessionSummary[] {
+    const pattern = `%${escapeLike(opts.query.trim())}%`;
+    const where: string[] = [
+      `(s.id LIKE ? ESCAPE '\\' OR s.title LIKE ? ESCAPE '\\' OR COALESCE(s.subagent_role, '') LIKE ? ESCAPE '\\' OR COALESCE(p.name, '') LIKE ? ESCAPE '\\')`,
+    ];
+    const params: Array<string | number> = [pattern, pattern, pattern, pattern];
+    if (!opts.includeArchived) where.push("s.archived = 0");
+    if (!opts.includeSubagents) where.push("s.session_type = 'main'");
+    if (opts.projectIds && opts.projectIds.length > 0) {
+      where.push(`s.project_id IN (${opts.projectIds.map(() => "?").join(", ")})`);
+      params.push(...opts.projectIds);
+    } else if (opts.projectId) {
+      where.push("s.project_id = ?");
+      params.push(opts.projectId);
+    }
+    if (opts.nodeId) {
+      where.push("s.node_id = ?");
+      params.push(opts.nodeId);
+    }
+    if (opts.adapterId) {
+      where.push("s.adapter_id = ?");
+      params.push(opts.adapterId);
+    }
+    const limit = Math.min(Math.max(opts.limit ?? 20, 1), 100);
+    const rows = this.db
+      .prepare(
+        `
+        SELECT s.*,
+          p.name AS project_name,
+          (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count,
+          (SELECT COUNT(*) FROM background_tasks bt WHERE bt.session_id = s.id AND bt.status = 'running') AS running_task_count,
+          (SELECT COUNT(*) FROM scheduled_jobs sj WHERE sj.session_id = s.id AND sj.status = 'active') AS active_schedule_count,
+          (SELECT COUNT(*) FROM sessions sub WHERE sub.parent_session_id = s.id) AS subagent_count
+        FROM sessions s
+        LEFT JOIN projects p ON p.id = s.project_id
+        WHERE ${where.join(" AND ")}
+        ORDER BY s.last_message_at DESC
+        LIMIT ?
+      `,
+      )
+      .all(...params, limit) as unknown as RawSessionRow[];
+    return rows.map(mapSessionRow);
   }
 
   getSessionCompactionState(id: string): {
@@ -812,9 +1083,15 @@ export class StudioRepository {
     permissionMode: PermissionMode;
     nodeId?: string | null;
     externalSessionId?: string | null;
+    sessionType?: SessionType;
+    parentSessionId?: string | null;
+    parentTurnId?: string | null;
+    subagentRole?: string | null;
+    subagentClosed?: boolean;
   }): SessionSummary {
     const id = input.id ?? crypto.randomUUID();
     const now = Date.now();
+    const sessionType: SessionType = input.sessionType === "sub" ? "sub" : "main";
 
     withTransaction(this.db, () => {
       this.db
@@ -823,8 +1100,9 @@ export class StudioRepository {
              id, kind, project_id, work_dir, is_scratch, node_id, title,
              adapter_id, account_id, model, thinking_level, permission_mode,
              external_session_id, external_session_adapter_id, external_session_account_id,
+             session_type, parent_session_id, parent_turn_id, subagent_role, subagent_closed,
              pinned, archived, created_at, updated_at, last_message_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
         )
         .run(
           id,
@@ -842,12 +1120,17 @@ export class StudioRepository {
           input.externalSessionId ?? null,
           input.externalSessionId ? input.adapterId : null,
           input.externalSessionId ? (input.accountId ?? null) : null,
+          sessionType,
+          input.parentSessionId ?? null,
+          input.parentTurnId ?? null,
+          input.subagentRole ?? null,
+          input.subagentClosed ? 1 : 0,
           now,
           now,
           now,
         );
 
-      if (input.projectId) {
+      if (input.projectId && sessionType !== "sub") {
         this.db
           .prepare(`UPDATE projects SET updated_at = ? WHERE id = ?`)
           .run(now, input.projectId);
@@ -877,6 +1160,8 @@ export class StudioRepository {
       workDir?: string;
       isScratch?: boolean;
       nodeId?: string | null;
+      subagentRole?: string | null;
+      subagentClosed?: boolean;
       lastMessageAt?: number;
     },
   ): SessionSummary | null {
@@ -946,6 +1231,8 @@ export class StudioRepository {
              external_session_id = ?,
              external_session_adapter_id = ?,
              external_session_account_id = ?,
+             subagent_role = ?,
+             subagent_closed = ?,
              pinned = ?,
              archived = ?,
              updated_at = ?,
@@ -974,6 +1261,14 @@ export class StudioRepository {
         nextExternalSessionId ?? null,
         nextExternalSessionAdapterId ?? null,
         nextExternalSessionAccountId ?? null,
+        patch.subagentRole !== undefined ? patch.subagentRole : (current.subagentRole ?? null),
+        patch.subagentClosed !== undefined
+          ? patch.subagentClosed
+            ? 1
+            : 0
+          : current.subagentClosed
+            ? 1
+            : 0,
         patch.pinned !== undefined ? (patch.pinned ? 1 : 0) : current.pinned ? 1 : 0,
         patch.archived !== undefined ? (patch.archived ? 1 : 0) : current.archived ? 1 : 0,
         now,
@@ -1036,8 +1331,43 @@ export class StudioRepository {
   }
 
   deleteSession(id: string): boolean {
-    const info = this.db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
-    return Number(info.changes ?? 0) > 0;
+    return withTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `DELETE FROM turns_fts
+           WHERE session_id = ?
+              OR session_id IN (SELECT id FROM sessions WHERE parent_session_id = ?)`,
+        )
+        .run(id, id);
+      const info = this.db.prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
+      return Number(info.changes ?? 0) > 0;
+    });
+  }
+
+  private upsertTurnFts(turn: {
+    id: string;
+    sessionId: string;
+    seq: number;
+    prompt: string;
+    text: string;
+    error?: string;
+    tools: StoredToolTrace[];
+  }): void {
+    this.db.prepare(`DELETE FROM turns_fts WHERE turn_id = ?`).run(turn.id);
+    this.db
+      .prepare(
+        `INSERT INTO turns_fts (session_id, turn_id, seq, prompt, text, error, tools_text)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        turn.sessionId,
+        turn.id,
+        turn.seq,
+        turn.prompt ?? "",
+        turn.text ?? "",
+        turn.error ?? "",
+        extractSearchableToolsText(turn.tools),
+      );
   }
 
   // ---- Turns ----
@@ -1109,7 +1439,17 @@ export class StudioRepository {
       const row = this.db
         .prepare(`SELECT * FROM turns WHERE id = ?`)
         .get(input.id) as unknown as RawTurnRow;
-      return mapTurnRow(row);
+      const created = mapTurnRow(row);
+      this.upsertTurnFts({
+        id: created.id,
+        sessionId: created.sessionId,
+        seq: created.seq,
+        prompt: created.prompt,
+        text: created.text,
+        error: created.error,
+        tools: created.tools,
+      });
+      return created;
     });
   }
 
@@ -1182,39 +1522,59 @@ export class StudioRepository {
       durationMs: number;
     },
   ): void {
-    this.db
-      .prepare(
-        `UPDATE turns
-         SET thinking = ?,
-             text = ?,
-             tools_json = ?,
-             blocks_json = ?,
-             permissions_json = ?,
-             usage_json = ?,
-             error = ?,
-             status = ?,
-             finished_at = ?,
-             duration_ms = ?
-         WHERE id = ?`,
-      )
-      .run(
-        patch.thinking,
-        patch.text,
-        JSON.stringify(patch.tools),
-        JSON.stringify(patch.blocks),
-        JSON.stringify(patch.permissions),
-        patch.usage ? JSON.stringify(patch.usage) : null,
-        patch.error ?? null,
-        patch.status,
-        patch.finishedAt,
-        patch.durationMs,
-        turnId,
-      );
+    withTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `UPDATE turns
+           SET thinking = ?,
+               text = ?,
+               tools_json = ?,
+               blocks_json = ?,
+               permissions_json = ?,
+               usage_json = ?,
+               error = ?,
+               status = ?,
+               finished_at = ?,
+               duration_ms = ?
+           WHERE id = ?`,
+        )
+        .run(
+          patch.thinking ?? "",
+          patch.text ?? "",
+          JSON.stringify(patch.tools ?? []),
+          JSON.stringify(patch.blocks ?? []),
+          JSON.stringify(patch.permissions ?? []),
+          patch.usage ? JSON.stringify(patch.usage) : null,
+          patch.error ?? null,
+          patch.status,
+          patch.finishedAt,
+          patch.durationMs,
+          turnId,
+        );
+
+      const meta = this.db
+        .prepare(`SELECT session_id, seq, prompt FROM turns WHERE id = ?`)
+        .get(turnId) as { session_id: string; seq: number; prompt: string } | undefined;
+      if (meta) {
+        this.upsertTurnFts({
+          id: turnId,
+          sessionId: String(meta.session_id),
+          seq: Number(meta.seq),
+          prompt: String(meta.prompt ?? ""),
+          text: patch.text ?? "",
+          error: patch.error,
+          tools: patch.tools ?? [],
+        });
+      }
+    });
   }
 
   /** Delete a turn and everything after it (revert). Returns the number of removed turns. */
   deleteTurnsFromSeq(sessionId: string, fromSeq: number): number {
     return withTransaction(this.db, () => {
+      this.db
+        .prepare(`DELETE FROM turns_fts WHERE session_id = ? AND seq >= ?`)
+        .run(sessionId, fromSeq);
       const info = this.db
         .prepare(`DELETE FROM turns WHERE session_id = ? AND seq >= ?`)
         .run(sessionId, fromSeq);
@@ -1229,6 +1589,214 @@ export class StudioRepository {
         .run(last?.ts != null ? Number(last.ts) : now, now, sessionId);
       return Number(info.changes ?? 0);
     });
+  }
+
+  searchTurnsFts(opts: {
+    query: string;
+    sessionId?: string;
+    excludeTurnId?: string;
+    projectId?: string;
+    projectIds?: string[];
+    nodeId?: string;
+    adapterId?: AdapterId;
+    includeSubagents?: boolean;
+    includeArchived?: boolean;
+    limit?: number;
+    offset?: number;
+  }): TurnSearchHitRow[] {
+    const ftsQuery = buildSafeFtsMatchQuery(opts.query);
+    if (!ftsQuery) return [];
+
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (opts.sessionId) {
+      where.push("s.id = ?");
+      params.push(opts.sessionId);
+    }
+    if (opts.excludeTurnId) {
+      where.push("t.id != ?");
+      params.push(opts.excludeTurnId);
+    }
+    if (!opts.includeArchived) {
+      where.push("s.archived = 0");
+    }
+    if (!opts.includeSubagents && !opts.sessionId) {
+      where.push("s.session_type = 'main'");
+    }
+    if (opts.projectIds && opts.projectIds.length > 0) {
+      where.push(`s.project_id IN (${opts.projectIds.map(() => "?").join(", ")})`);
+      params.push(...opts.projectIds);
+    } else if (opts.projectId) {
+      where.push("s.project_id = ?");
+      params.push(opts.projectId);
+    }
+    if (opts.nodeId) {
+      where.push("s.node_id = ?");
+      params.push(opts.nodeId);
+    }
+    if (opts.adapterId) {
+      where.push("t.adapter_id = ?");
+      params.push(opts.adapterId);
+    }
+
+    const limit = Math.min(Math.max(opts.limit ?? 20, 1), 100);
+    const offset = Math.max(opts.offset ?? 0, 0);
+    const extraWhere = where.length > 0 ? `AND ${where.join(" AND ")}` : "";
+
+    type RawSearchRow = {
+      session_id: string;
+      session_title: string;
+      session_type: string | null;
+      parent_session_id: string | null;
+      subagent_role: string | null;
+      project_id: string | null;
+      project_name: string | null;
+      node_id: string | null;
+      session_adapter_id: AdapterId;
+      session_model: string;
+      archived: number;
+      turn_id: string;
+      seq: number;
+      trigger: TurnTrigger | null;
+      adapter_id: AdapterId;
+      model: string;
+      status: TurnStatus;
+      started_at: number;
+      duration_ms: number | null;
+      prompt: string;
+      text: string;
+      error: string | null;
+      tools_json: string;
+    };
+
+    const mapHit = (r: RawSearchRow): TurnSearchHitRow => ({
+      sessionId: String(r.session_id),
+      sessionTitle: String(r.session_title),
+      sessionType: r.session_type === "sub" ? "sub" : "main",
+      parentSessionId: r.parent_session_id ? String(r.parent_session_id) : null,
+      subagentRole: r.subagent_role ? String(r.subagent_role) : null,
+      projectId: r.project_id ? String(r.project_id) : null,
+      projectName: r.project_name ? String(r.project_name) : undefined,
+      nodeId: r.node_id ? String(r.node_id) : null,
+      sessionAdapterId: r.session_adapter_id,
+      sessionModel: String(r.session_model),
+      archived: Boolean(r.archived),
+      turnId: String(r.turn_id),
+      seq: Number(r.seq),
+      trigger: (r.trigger as TurnTrigger | null) ?? "user",
+      adapterId: r.adapter_id,
+      model: String(r.model),
+      status: r.status,
+      startedAt: Number(r.started_at),
+      durationMs: r.duration_ms != null ? Number(r.duration_ms) : undefined,
+      prompt: String(r.prompt ?? ""),
+      text: String(r.text ?? ""),
+      error: r.error ? String(r.error) : undefined,
+      tools: safeJsonParse<StoredToolTrace[]>(r.tools_json, []),
+    });
+
+    try {
+      const rows = this.db
+        .prepare(
+          `
+          SELECT
+            s.id AS session_id,
+            s.title AS session_title,
+            s.session_type AS session_type,
+            s.parent_session_id AS parent_session_id,
+            s.subagent_role AS subagent_role,
+            s.project_id AS project_id,
+            p.name AS project_name,
+            s.node_id AS node_id,
+            s.adapter_id AS session_adapter_id,
+            s.model AS session_model,
+            s.archived AS archived,
+            t.id AS turn_id,
+            t.seq AS seq,
+            t.trigger AS trigger,
+            t.adapter_id AS adapter_id,
+            t.model AS model,
+            t.status AS status,
+            t.started_at AS started_at,
+            t.duration_ms AS duration_ms,
+            t.prompt AS prompt,
+            t.text AS text,
+            t.error AS error,
+            t.tools_json AS tools_json
+          FROM turns_fts
+          JOIN turns t ON t.id = turns_fts.turn_id
+          JOIN sessions s ON s.id = t.session_id
+          LEFT JOIN projects p ON p.id = s.project_id
+          WHERE turns_fts MATCH ?
+          ${extraWhere}
+          ORDER BY t.started_at DESC, t.seq DESC
+          LIMIT ? OFFSET ?
+        `,
+        )
+        .all(ftsQuery, ...params, limit, offset) as unknown as RawSearchRow[];
+      return rows.map(mapHit);
+    } catch {
+      const needle = opts.query.trim().toLowerCase();
+      const pattern = `%${escapeLike(opts.query.trim())}%`;
+      const fetchLimit = Math.min(Math.max((offset + limit) * 3, 60), 500);
+      const likeRows = this.db
+        .prepare(
+          `
+          SELECT
+            s.id AS session_id,
+            s.title AS session_title,
+            s.session_type AS session_type,
+            s.parent_session_id AS parent_session_id,
+            s.subagent_role AS subagent_role,
+            s.project_id AS project_id,
+            p.name AS project_name,
+            s.node_id AS node_id,
+            s.adapter_id AS session_adapter_id,
+            s.model AS session_model,
+            s.archived AS archived,
+            t.id AS turn_id,
+            t.seq AS seq,
+            t.trigger AS trigger,
+            t.adapter_id AS adapter_id,
+            t.model AS model,
+            t.status AS status,
+            t.started_at AS started_at,
+            t.duration_ms AS duration_ms,
+            t.prompt AS prompt,
+            t.text AS text,
+            t.error AS error,
+            t.tools_json AS tools_json
+          FROM turns t
+          JOIN sessions s ON s.id = t.session_id
+          LEFT JOIN projects p ON p.id = s.project_id
+          WHERE (
+            t.prompt LIKE ? ESCAPE '\\'
+            OR t.text LIKE ? ESCAPE '\\'
+            OR COALESCE(t.error, '') LIKE ? ESCAPE '\\'
+            OR t.tools_json LIKE ? ESCAPE '\\'
+          )
+          ${extraWhere}
+          ORDER BY t.started_at DESC, t.seq DESC
+          LIMIT ?
+        `,
+        )
+        .all(pattern, pattern, pattern, pattern, ...params, fetchLimit) as unknown as RawSearchRow[];
+      return likeRows
+        .map(mapHit)
+        .filter((hit) => {
+          if (hit.prompt.toLowerCase().includes(needle)) return true;
+          if (hit.text.toLowerCase().includes(needle)) return true;
+          if (hit.error && hit.error.toLowerCase().includes(needle)) return true;
+          for (const tl of hit.tools) {
+            if (SELF_HISTORY_TOOL_RE.test(tl.name)) continue;
+            const serialized = `${tl.name} ${typeof tl.input === "string" ? tl.input : JSON.stringify(tl.input ?? {})} ${tl.output ?? ""}`;
+            if (serialized.toLowerCase().includes(needle)) return true;
+          }
+          return false;
+        })
+        .slice(offset, offset + limit);
+    }
   }
 
   // ---- Queued messages ----
@@ -1286,6 +1854,11 @@ export class StudioRepository {
   deleteQueuedMessage(id: string): boolean {
     const info = this.db.prepare(`DELETE FROM queued_messages WHERE id = ?`).run(id);
     return Number(info.changes ?? 0) > 0;
+  }
+
+  clearQueuedMessages(sessionId: string): number {
+    const info = this.db.prepare(`DELETE FROM queued_messages WHERE session_id = ?`).run(sessionId);
+    return Number(info.changes ?? 0);
   }
 
   /** Atomically fetch + remove a specific queued message (Send now). */
