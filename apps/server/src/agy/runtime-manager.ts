@@ -50,6 +50,7 @@ import {
   cleanupAgyProfileSharedLinks,
   ensureAgyHubHome,
   ensureAgyProfileSharedLinks,
+  getAgyHubBrainRoot,
   getAgyHubHome,
   hasAgyHubAuthToken,
   normalizeAgyOrchestratorConfig,
@@ -84,6 +85,13 @@ import {
   type StagedAgyAttachment,
 } from "./helpers.js";
 import {
+  createSubagentTranscriptState,
+  extractSubagentConversationId,
+  isBackgroundSubagentLaunch,
+  syncSubagentsFromTranscript,
+  type SubagentTranscriptState,
+} from "./subagent-tracker.js";
+import {
   AcpJsonRpcError,
   createLocalAcpSpawner,
   createSfAcpSpawner,
@@ -106,6 +114,8 @@ const SESSION_IDLE_TTL_MS = 3 * 60_000;
 const IDLE_SWEEP_INTERVAL_MS = 30_000;
 const INIT_TIMEOUT_MS = 25_000;
 const AUTONOMOUS_SETTLE_IDLE_MS = 3_500;
+const SUBAGENT_TRANSCRIPT_POLL_MS = 1_000;
+const SUBAGENT_FAST_SYNC_MS = 350;
 const RECENT_TEXT_TAIL_MAX_CHARS = 512;
 const MAX_STAGE_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const LEGACY_SF_WRITE_LIMIT_BYTES = 4 * 1024 * 1024;
@@ -152,6 +162,11 @@ interface AgySessionSlot {
   availableCommands: AgyAvailableCommand[];
   tasks: Map<string, AgyNativeTask>;
   subagents: Map<string, AgyNativeSubagent>;
+  subagentConvIdByKey: Map<string, string>;
+  subagentKeyByConvId: Map<string, string>;
+  subagentTranscriptState: SubagentTranscriptState | null;
+  subagentPollTimer: NodeJS.Timeout | null;
+  subagentFastSyncTimer: NodeJS.Timeout | null;
   artifacts: Map<string, AgyNativeArtifact>;
   pendingPermissions: Map<string, PendingPermissionEntry>;
   pendingElicitations: Map<string, PendingElicitationEntry>;
@@ -1725,6 +1740,11 @@ export class AgyAcpRuntimeManager {
       availableCommands: [],
       tasks: new Map(),
       subagents: new Map(),
+      subagentConvIdByKey: new Map(),
+      subagentKeyByConvId: new Map(),
+      subagentTranscriptState: null,
+      subagentPollTimer: null,
+      subagentFastSyncTimer: null,
       artifacts: new Map(),
       pendingPermissions: new Map(),
       pendingElicitations: new Map(),
@@ -2138,6 +2158,7 @@ export class AgyAcpRuntimeManager {
       hitQuotaOrAuthWarning: false,
     };
     slot.lastActivityAt = Date.now();
+    this.initSubagentTranscriptState(slot);
 
     const onAbort = () => {
       if (slot.activeTurn) {
@@ -2153,6 +2174,8 @@ export class AgyAcpRuntimeManager {
     params.signal.addEventListener("abort", onAbort, { once: true });
 
     let turnQuotaOrAuthError: "auth" | "quota" | null = null;
+    let turnAborted = false;
+    let turnErrored = false;
     try {
       const stagedAttachments = await this.stageTurnUploadsToNode(
         slot,
@@ -2196,6 +2219,7 @@ export class AgyAcpRuntimeManager {
 
       const stopReason = typeof res.stopReason === "string" ? res.stopReason : undefined;
       const aborted = Boolean(slot.activeTurn?.aborted || stopReason === "cancelled");
+      turnAborted = aborted;
 
       return {
         externalSessionId: slot.externalSessionId,
@@ -2208,17 +2232,28 @@ export class AgyAcpRuntimeManager {
         turnQuotaOrAuthError = "quota";
       }
       if (slot.activeTurn?.aborted) {
+        turnAborted = true;
         return {
           externalSessionId: slot.externalSessionId,
           aborted: true,
         };
       }
+      turnErrored = true;
       throw err;
     } finally {
       params.signal.removeEventListener("abort", onAbort);
       const hitWarning = Boolean(slot.activeTurn?.hitQuotaOrAuthWarning);
       slot.activeTurn = null;
       slot.lastActivityAt = Date.now();
+      this.syncSlotSubagentsFromTranscript(slot, false);
+      this.stopSubagentPoller(slot);
+      if (slot.hubMode) {
+        this.finalizeRunningSubagents(
+          slot,
+          turnAborted ? "cancelled" : turnErrored ? "failed" : "completed",
+          Date.now(),
+        );
+      }
       this.invalidateQuotaCache(params.nodeId, slot.accountId);
 
       const cacheKey = this.cacheKeyFor(params.nodeId, slot.accountId);
@@ -2746,6 +2781,19 @@ export class AgyAcpRuntimeManager {
           toolName,
           input: displayInput,
         });
+        if (status !== "completed" && status !== "failed" && status !== "cancelled") {
+          const now = Date.now();
+          let lateChanged = false;
+          if (toolName.toLowerCase().includes("send_message")) {
+            lateChanged = this.applySendMessageAction(slot, displayInput, now);
+          } else if (toolName.toLowerCase().includes("manage_subagents")) {
+            lateChanged = this.applyManageSubagentsAction(slot, displayInput, now);
+            if (!this.hasRunningSubagents(slot)) {
+              this.stopSubagentPoller(slot);
+            }
+          }
+          if (lateChanged) this.emitRuntimeState(slot);
+        }
       }
 
       // Check for newly discovered artifact paths on in_progress or completed updates
@@ -2865,6 +2913,7 @@ export class AgyAcpRuntimeManager {
         });
       }
       changed = true;
+      this.ensureSubagentTranscriptPoller(slot, false);
     } else if (isScheduleToolName(toolName)) {
       const rec =
         rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
@@ -2879,6 +2928,17 @@ export class AgyAcpRuntimeManager {
         startedAt: now,
       });
       changed = true;
+    } else if (toolName.toLowerCase().includes("send_message")) {
+      if (this.applySendMessageAction(slot, rawInput, now)) {
+        changed = true;
+      }
+    } else if (toolName.toLowerCase().includes("manage_subagents")) {
+      if (this.applyManageSubagentsAction(slot, rawInput, now)) {
+        changed = true;
+      }
+      if (!this.hasRunningSubagents(slot)) {
+        this.stopSubagentPoller(slot);
+      }
     }
 
     this.trackArtifactLocations(slot, toolName, rawInput, locations);
@@ -2947,22 +3007,44 @@ export class AgyAcpRuntimeManager {
       }
     }
 
+    if (!isError && !isCancelled && toolName.toLowerCase().includes("manage_subagents")) {
+      if (this.applyManageSubagentsAction(slot, rawInput, now)) {
+        changed = true;
+      }
+    }
+
+    if (!isError && !isCancelled && toolName.toLowerCase().includes("send_message")) {
+      const startedAt = slot.toolMetaByCallId.get(toolCallId)?.startedAt ?? now;
+      if (this.applySendMessageAction(slot, rawInput, startedAt)) {
+        changed = true;
+      }
+    }
+
     // Update tracked subagents
     for (const sub of slot.subagents.values()) {
       if (sub.toolCallId === toolCallId) {
-        // invoke_subagent returns immediately while subagent runs in background if output mentions conversationID/running
-        const stillBackground =
-          !isError &&
-          !isCancelled &&
-          /running in the background|conversation.?id/i.test(output) &&
-          !/completed|finished/i.test(output);
-        if (!stillBackground) {
+        const convId = extractSubagentConversationId(output);
+        if (convId) {
+          this.bindSubagentConversationId(slot, sub.id, convId);
+        }
+        const stillBackground = isBackgroundSubagentLaunch(toolName, output, isError, isCancelled);
+        if (stillBackground) {
+          this.ensureSubagentTranscriptPoller(slot, true);
+        } else {
           sub.status = isCancelled ? "cancelled" : isError ? "failed" : "completed";
           sub.finishedAt = now;
           sub.summary = output.slice(0, 240);
           changed = true;
         }
       }
+    }
+
+    if (this.hasRunningSubagents(slot)) {
+      if (this.syncSlotSubagentsFromTranscript(slot, false)) {
+        changed = true;
+      }
+    } else {
+      this.stopSubagentPoller(slot);
     }
 
     // Check output of mutating/command/image tools for newly created brain artifacts
@@ -3077,6 +3159,8 @@ export class AgyAcpRuntimeManager {
     slot: AgySessionSlot,
     info: { exitCode?: number; error?: string; stderr: string },
   ): void {
+    this.stopSubagentPoller(slot);
+    this.finalizeRunningSubagents(slot, "cancelled", Date.now());
     this.cancelAllPendingInteractions(slot);
     if (slot.autonomousWakeupActive) {
       this.settleAutonomousWakeup(slot, false);
@@ -3094,6 +3178,167 @@ export class AgyAcpRuntimeManager {
     this.emitRuntimeState(slot);
   }
 
+  private initSubagentTranscriptState(slot: AgySessionSlot): void {
+    if (!slot.hubMode || !slot.externalSessionId) return;
+    const brainRoot = getAgyHubBrainRoot(slot.profileHome || this.agyHome);
+    if (
+      !slot.subagentTranscriptState ||
+      slot.subagentTranscriptState.externalSessionId !== slot.externalSessionId ||
+      slot.subagentTranscriptState.brainRoot !== brainRoot
+    ) {
+      slot.subagentTranscriptState = createSubagentTranscriptState(
+        brainRoot,
+        slot.externalSessionId,
+        true,
+      );
+    }
+  }
+
+  private stopSubagentPoller(slot: AgySessionSlot): void {
+    if (slot.subagentPollTimer) {
+      clearInterval(slot.subagentPollTimer);
+      slot.subagentPollTimer = null;
+    }
+    if (slot.subagentFastSyncTimer) {
+      clearTimeout(slot.subagentFastSyncTimer);
+      slot.subagentFastSyncTimer = null;
+    }
+  }
+
+  private hasRunningSubagents(slot: AgySessionSlot): boolean {
+    for (const s of slot.subagents.values()) {
+      if (s.status === "running") return true;
+    }
+    return false;
+  }
+
+  private bindSubagentConversationId(slot: AgySessionSlot, subId: string, convId: string): void {
+    const normalized = convId.trim().toLowerCase();
+    if (!normalized) return;
+    slot.subagentConvIdByKey.set(subId, normalized);
+    slot.subagentKeyByConvId.set(normalized, subId);
+  }
+
+  private syncSlotSubagentsFromTranscript(slot: AgySessionSlot, emitIfChanged = true): boolean {
+    if (!slot.hubMode || !slot.subagentTranscriptState) return false;
+    const changed = syncSubagentsFromTranscript(
+      slot.subagentTranscriptState,
+      slot.subagents,
+      slot.subagentConvIdByKey,
+      slot.subagentKeyByConvId,
+    );
+    if (!this.hasRunningSubagents(slot)) {
+      this.stopSubagentPoller(slot);
+    }
+    if (changed && emitIfChanged) {
+      this.emitRuntimeState(slot);
+    }
+    return changed;
+  }
+
+  private ensureSubagentTranscriptPoller(slot: AgySessionSlot, scheduleFastSync = false): void {
+    if (!slot.hubMode || !slot.externalSessionId) return;
+    this.initSubagentTranscriptState(slot);
+    if (!slot.subagentTranscriptState) return;
+
+    if (!slot.subagentPollTimer && this.hasRunningSubagents(slot)) {
+      slot.subagentPollTimer = setInterval(() => {
+        this.syncSlotSubagentsFromTranscript(slot, true);
+      }, SUBAGENT_TRANSCRIPT_POLL_MS);
+      slot.subagentPollTimer.unref?.();
+    }
+
+    if (scheduleFastSync && !slot.subagentFastSyncTimer) {
+      slot.subagentFastSyncTimer = setTimeout(() => {
+        slot.subagentFastSyncTimer = null;
+        this.syncSlotSubagentsFromTranscript(slot, true);
+      }, SUBAGENT_FAST_SYNC_MS);
+      slot.subagentFastSyncTimer.unref?.();
+    }
+  }
+
+  private applySendMessageAction(
+    slot: AgySessionSlot,
+    rawInput: unknown,
+    startedAt: number,
+  ): boolean {
+    const rec =
+      rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+        ? (rawInput as Record<string, unknown>)
+        : null;
+    if (!rec) return false;
+    const recipient = String(rec.Recipient ?? rec.recipient ?? "").trim().toLowerCase();
+    if (!recipient) return false;
+    const subKey = slot.subagentKeyByConvId.get(recipient);
+    const sub = subKey ? slot.subagents.get(subKey) : undefined;
+    if (!sub || sub.status === "running") return false;
+    if (sub.finishedAt !== undefined && sub.finishedAt >= startedAt) return false;
+    sub.status = "running";
+    sub.finishedAt = undefined;
+    this.ensureSubagentTranscriptPoller(slot, false);
+    return true;
+  }
+
+  private applyManageSubagentsAction(
+    slot: AgySessionSlot,
+    rawInput: unknown,
+    now: number,
+  ): boolean {
+    const rec =
+      rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+        ? (rawInput as Record<string, unknown>)
+        : null;
+    if (!rec) return false;
+    const action = String(rec.Action ?? rec.action ?? "").trim().toLowerCase();
+    let changed = false;
+    if (action === "kill_all") {
+      for (const sub of slot.subagents.values()) {
+        if (sub.status === "running") {
+          sub.status = "cancelled";
+          sub.finishedAt = now;
+          changed = true;
+        }
+      }
+      return changed;
+    }
+    if (action === "kill") {
+      const ids = Array.isArray(rec.ConversationIds)
+        ? rec.ConversationIds
+        : Array.isArray(rec.conversationIds)
+          ? rec.conversationIds
+          : [];
+      for (const rawId of ids) {
+        if (typeof rawId !== "string") continue;
+        const trimmed = rawId.trim();
+        if (!trimmed) continue;
+        const subKey = slot.subagentKeyByConvId.get(trimmed.toLowerCase());
+        const sub = (subKey ? slot.subagents.get(subKey) : undefined) ?? slot.subagents.get(trimmed);
+        if (sub && sub.status === "running") {
+          sub.status = "cancelled";
+          sub.finishedAt = now;
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  private finalizeRunningSubagents(
+    slot: AgySessionSlot,
+    finalStatus: "completed" | "failed" | "cancelled",
+    now: number,
+  ): boolean {
+    let changed = false;
+    for (const sub of slot.subagents.values()) {
+      if (sub.status === "running") {
+        sub.status = finalStatus;
+        sub.finishedAt = now;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   private sweepIdleSlots(): void {
     const now = Date.now();
     for (const [sessionId, slot] of this.slots) {
@@ -3107,6 +3352,8 @@ export class AgyAcpRuntimeManager {
     const slot = this.slots.get(sessionId);
     if (!slot) return;
     this.slots.delete(sessionId);
+    this.stopSubagentPoller(slot);
+    this.finalizeRunningSubagents(slot, "cancelled", Date.now());
     this.cancelAllPendingInteractions(slot);
     if (slot.autonomousSettleTimer) {
       clearTimeout(slot.autonomousSettleTimer);

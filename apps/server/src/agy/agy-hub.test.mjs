@@ -19,6 +19,11 @@ import {
   writeAgyOrchestratorConfig,
 } from "../../dist/agy/hub-env.js";
 import { AgyAcpRuntimeManager } from "../../dist/agy/runtime-manager.js";
+import {
+  createSubagentTranscriptState,
+  isBackgroundSubagentLaunch,
+  syncSubagentsFromTranscript,
+} from "../../dist/agy/subagent-tracker.js";
 
 function createMockHubAcpSpawner(onMsg) {
   const spawns = [];
@@ -782,6 +787,463 @@ test("agy/runtime-manager: tool_call_update with late rawInput emits updated too
       const secondCallIdx = events.lastIndexOf(callEvents[1]);
       assert.ok(secondCallIdx >= 0 && resIdx > secondCallIdx);
       assert.equal(events[resIdx].toolName, "studio_node:node_edit_batch");
+    } finally {
+      await mgr.shutdownAll();
+    }
+  } finally {
+    await new Promise((resolve) => srv.close(() => resolve()));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("agy/subagent-tracker: launch detection, parallel ID matching, per-subagent completion, and system notices", () => {
+  assert.equal(isBackgroundSubagentLaunch("invoke_subagent", "", false, false), true);
+  assert.equal(isBackgroundSubagentLaunch("start_subagent", "", false, false), true);
+  assert.equal(
+    isBackgroundSubagentLaunch(
+      "invoke_subagent",
+      'Created the following subagent: {"conversationId":"11111111-1111-4111-8111-111111111111"}. It will send you a message when it has completed its task.',
+      false,
+      false,
+    ),
+    true,
+  );
+  assert.equal(isBackgroundSubagentLaunch("invoke_subagent", "Found 12 routes", false, false), false);
+  assert.equal(isBackgroundSubagentLaunch("invoke_subagent", "", true, false), false);
+  assert.equal(isBackgroundSubagentLaunch("invoke_subagent", "", false, true), false);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-subagent-tracker-"));
+  try {
+    const brainRoot = path.join(tmpRoot, "brain");
+    const parentId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const child1Id = "11111111-1111-4111-8111-111111111111";
+    const child2Id = "22222222-2222-4222-8222-222222222222";
+    const child3Id = "33333333-3333-4333-8333-333333333333";
+    const parentLog = path.join(brainRoot, parentId, ".system_generated", "logs", "transcript.jsonl");
+    fs.mkdirSync(path.dirname(parentLog), { recursive: true });
+
+    // Pre-existing lines before startFromEnd must be ignored
+    fs.writeFileSync(
+      parentLog,
+      JSON.stringify({
+        type: "SYSTEM_MESSAGE",
+        created_at: "2026-12-16T01:00:00Z",
+        content: `[Message] timestamp=2026-12-16T01:00:00Z sender=${child1Id} priority=MESSAGE_PRIORITY_HIGH content=Old finished output\n</SYSTEM_MESSAGE>`,
+      }) + "\n",
+    );
+
+    const state = createSubagentTranscriptState(brainRoot, parentId, true);
+    assert.ok(state);
+
+    // 1. Two parallel subagents sharing identical role/TypeName disambiguated via child step-0 transcript
+    const child1Log = path.join(brainRoot, child1Id, ".system_generated", "logs", "transcript.jsonl");
+    const child2Log = path.join(brainRoot, child2Id, ".system_generated", "logs", "transcript.jsonl");
+    fs.mkdirSync(path.dirname(child1Log), { recursive: true });
+    fs.mkdirSync(path.dirname(child2Log), { recursive: true });
+    fs.writeFileSync(
+      child1Log,
+      JSON.stringify({ type: "SYSTEM_MESSAGE", content: "Prompt for child one: inspect camera pipeline" }) + "\n",
+    );
+    fs.writeFileSync(
+      child2Log,
+      JSON.stringify({ type: "SYSTEM_MESSAGE", content: "Prompt for child two: inspect web MSE player" }) + "\n",
+    );
+
+    const subagents = new Map([
+      [
+        "tc-1",
+        {
+          id: "tc-1",
+          toolCallId: "tc-1",
+          role: "solution-reviewer",
+          typeName: "solution-reviewer",
+          promptPreview: "Prompt for child one: inspect camera pipeline",
+          status: "running",
+          startedAt: 100,
+        },
+      ],
+      [
+        "tc-2",
+        {
+          id: "tc-2",
+          toolCallId: "tc-2",
+          role: "solution-reviewer",
+          typeName: "solution-reviewer",
+          promptPreview: "Prompt for child two: inspect web MSE player",
+          status: "running",
+          startedAt: 101,
+        },
+      ],
+    ]);
+    const convIdByKey = new Map();
+    const keyByConvId = new Map();
+
+    // Even if child2 was created first in transcript, child transcript matching maps child2Id -> tc-2
+    fs.appendFileSync(
+      parentLog,
+      [
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          tool_calls: [
+            {
+              name: "invoke_subagent",
+              args: { Role: '"solution-reviewer"', Prompt: '"Prompt for child two: inspect web MSE player"' },
+            },
+            {
+              name: "invoke_subagent",
+              args: { Role: '"solution-reviewer"', Prompt: '"Prompt for child one: inspect camera pipeline"' },
+            },
+          ],
+        }),
+        JSON.stringify({
+          type: "GENERIC",
+          content: `Created the following subagent:\n{"conversationId":"${child2Id}"}`,
+        }),
+        JSON.stringify({
+          type: "GENERIC",
+          content: `Created the following subagent:\n{"conversationId":"${child1Id}"}`,
+        }),
+      ].join("\n") + "\n",
+    );
+
+    assert.equal(syncSubagentsFromTranscript(state, subagents, convIdByKey, keyByConvId), false);
+    assert.equal(convIdByKey.get("tc-1"), child1Id);
+    assert.equal(convIdByKey.get("tc-2"), child2Id);
+
+    // Background task message (<uuid>/task-123) must NOT mark child1 completed
+    fs.appendFileSync(
+      parentLog,
+      JSON.stringify({
+        type: "SYSTEM_MESSAGE",
+        created_at: "2026-12-16T02:00:00Z",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T02:00:00Z sender=${child1Id}/task-123 priority=MESSAGE_PRIORITY_HIGH content=Task check\n</SYSTEM_MESSAGE>`,
+      }) + "\n",
+    );
+    assert.equal(syncSubagentsFromTranscript(state, subagents, convIdByKey, keyByConvId), false);
+    assert.equal(subagents.get("tc-1").status, "running");
+
+    // Child 2 finishes first -> only tc-2 becomes completed
+    fs.appendFileSync(
+      parentLog,
+      JSON.stringify({
+        type: "SYSTEM_MESSAGE",
+        created_at: "2026-12-16T02:01:00Z",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T02:01:00Z sender=${child2Id} priority=MESSAGE_PRIORITY_HIGH content=# Web MSE Report\nDetails...\n</SYSTEM_MESSAGE>`,
+      }) + "\n",
+    );
+    assert.equal(syncSubagentsFromTranscript(state, subagents, convIdByKey, keyByConvId), true);
+    assert.equal(subagents.get("tc-2").status, "completed");
+    assert.equal(subagents.get("tc-2").summary, "Web MSE Report");
+    assert.equal(subagents.get("tc-1").status, "running");
+
+    // Child 1 finishes later -> tc-1 becomes completed
+    fs.appendFileSync(
+      parentLog,
+      JSON.stringify({
+        type: "SYSTEM_MESSAGE",
+        created_at: "2026-12-16T02:02:00Z",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T02:02:00Z sender=${child1Id} priority=MESSAGE_PRIORITY_HIGH content=- Camera report ok\n</SYSTEM_MESSAGE>`,
+      }) + "\n",
+    );
+    assert.equal(syncSubagentsFromTranscript(state, subagents, convIdByKey, keyByConvId), true);
+    assert.equal(subagents.get("tc-1").status, "completed");
+    assert.equal(subagents.get("tc-1").summary, "Camera report ok");
+
+    // 2. Role/prompt fallback without child transcript + system restart cancellation notice
+    subagents.set("tc-3", {
+      id: "tc-3",
+      toolCallId: "tc-3",
+      role: "Unique Role",
+      promptPreview: "Fallback prompt",
+      status: "running",
+      startedAt: 200,
+    });
+    fs.appendFileSync(
+      parentLog,
+      [
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          tool_calls: [{ name: "invoke_subagent", args: { Role: '"Unique Role"', Prompt: '"Fallback prompt"' } }],
+        }),
+        JSON.stringify({
+          type: "GENERIC",
+          content: `Created the following subagent:\n{"conversationId":"${child3Id}"}`,
+        }),
+        JSON.stringify({
+          type: "SYSTEM_MESSAGE",
+          created_at: "2026-12-16T02:03:00Z",
+          content:
+            "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T02:03:00Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart.\n</SYSTEM_MESSAGE>",
+        }),
+      ].join("\n") + "\n",
+    );
+    assert.equal(syncSubagentsFromTranscript(state, subagents, convIdByKey, keyByConvId), true);
+    assert.equal(convIdByKey.get("tc-3"), child3Id);
+    assert.equal(subagents.get("tc-3").status, "cancelled");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("agy/runtime-manager (Hub mode): tracks parallel subagent lifecycles via transcript without premature completion", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-subagent-life-"));
+  const agyHome = path.join(tmpRoot, "agy-home");
+  const scratchDir = path.join(tmpRoot, "scratch");
+  fs.mkdirSync(scratchDir, { recursive: true });
+
+  const srv = net.createServer((s) => s.destroy());
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const { port: proxyPort } = srv.address();
+
+  const waitUntil = async (pred, timeoutMs = 3000) => {
+    const start = Date.now();
+    while (!pred()) {
+      if (Date.now() - start > timeoutMs) {
+        throw new Error("Timed out waiting for subagent state condition");
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  };
+
+  try {
+    ensureAgyHubHome(agyHome);
+    const parentExtId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const sub1Uuid = "11111111-1111-4111-8111-111111111111";
+    const sub2Uuid = "22222222-2222-4222-8222-222222222222";
+    const parentTranscript = path.join(
+      agyHome,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      parentExtId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    fs.mkdirSync(path.dirname(parentTranscript), { recursive: true });
+
+    let promptHandle;
+    let promptRpcId;
+    const { spawner } = createMockHubAcpSpawner((msg, handle) => {
+      if (msg.method === "initialize") {
+        handle.send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentCapabilities: { sessionCapabilities: { close: {} }, mcpCapabilities: { http: true } },
+          },
+        });
+      } else if (msg.method === "session/new") {
+        handle.send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: parentExtId, configOptions: [] } });
+      } else if (msg.method === "session/prompt") {
+        promptHandle = handle;
+        promptRpcId = msg.id;
+        handle.send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: parentExtId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-sub-media",
+              title: "invoke_subagent",
+              status: "in_progress",
+              rawInput: {
+                Role: "Media & Infra Risk Reviewer",
+                TypeName: "solution-reviewer",
+                Prompt: "Audit demux.py and go2rtc",
+              },
+            },
+          },
+        });
+        handle.send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: parentExtId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-sub-web",
+              title: "invoke_subagent",
+              status: "in_progress",
+              rawInput: {
+                Role: "Web MSE & Android Reviewer",
+                TypeName: "solution-reviewer",
+                Prompt: "Audit SmartHomeCameraCard and widget",
+              },
+            },
+          },
+        });
+        fs.appendFileSync(
+          parentTranscript,
+          [
+            JSON.stringify({
+              type: "PLANNER_RESPONSE",
+              tool_calls: [
+                {
+                  name: "invoke_subagent",
+                  args: { Role: '"Media & Infra Risk Reviewer"', Prompt: '"Audit demux.py and go2rtc"' },
+                },
+                {
+                  name: "invoke_subagent",
+                  args: { Role: '"Web MSE & Android Reviewer"', Prompt: '"Audit SmartHomeCameraCard and widget"' },
+                },
+              ],
+            }),
+            JSON.stringify({
+              type: "GENERIC",
+              content: `Created the following subagent:\n{"conversationId":"${sub1Uuid}"}`,
+            }),
+            JSON.stringify({
+              type: "GENERIC",
+              content: `Created the following subagent:\n{"conversationId":"${sub2Uuid}"}`,
+            }),
+          ].join("\n") + "\n",
+        );
+        // Real agy acp marks invoke_subagent tool_call_update completed with empty output
+        handle.send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: parentExtId,
+            update: { sessionUpdate: "tool_call_update", toolCallId: "tc-sub-media", status: "completed" },
+          },
+        });
+        handle.send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: parentExtId, update: { sessionUpdate: "tool_call_update", toolCallId: "tc-sub-web", status: "completed" } },
+        });
+      } else if (msg.method === "session/close") {
+        handle.send({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+    });
+
+    const snapshots = [];
+    const mgr = new AgyAcpRuntimeManager({
+      hubMode: true,
+      agyHome,
+      hubBinaryPathOverride: "/usr/local/bin/agy",
+      getEgressProxy: () => ({ url: `socks5://127.0.0.1:${proxyPort}`, required: true }),
+      spawner,
+      callbacks: {
+        onRuntimeUpdated: (_sid, state) => snapshots.push(state),
+      },
+    });
+
+    try {
+      const turnPromise = mgr.runTurn({
+        sessionId: "sess-sub-hub-1",
+        turnId: "turn-sub-1",
+        nodeId: "node-win",
+        projectPath: "repo",
+        workDir: scratchDir,
+        nodeMcp: {
+          url: "http://127.0.0.1:4310/internal/node-mcp",
+          bearerToken: "tok",
+          envVarName: "STUDIO_NODE_MCP_TOKEN",
+          nodeName: "Win",
+        },
+        prompt: "spawn two reviewers",
+        model: "gemini-3.1-pro",
+        permissionMode: "bypassPermissions",
+        emit: () => {},
+        signal: new AbortController().signal,
+      });
+
+      // 1. Right after invoke_subagent completes, BOTH remain running
+      await waitUntil(() => (snapshots.at(-1)?.subagents.length ?? 0) === 2);
+      await new Promise((r) => setTimeout(r, 40));
+      const initial = snapshots.at(-1).subagents;
+      assert.equal(initial.find((s) => s.id === "tc-sub-media")?.status, "running");
+      assert.equal(initial.find((s) => s.id === "tc-sub-web")?.status, "running");
+
+      // 2. Subagent #2 finishes first -> only Web reviewer turns completed
+      fs.appendFileSync(
+        parentTranscript,
+        JSON.stringify({
+          type: "SYSTEM_MESSAGE",
+          created_at: "2026-12-16T03:01:00Z",
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T03:01:00Z sender=${sub2Uuid} priority=MESSAGE_PRIORITY_HIGH content=# Web MSE Audit\nClean\n</SYSTEM_MESSAGE>`,
+        }) + "\n",
+      );
+      await waitUntil(
+        () => snapshots.at(-1)?.subagents.find((s) => s.id === "tc-sub-web")?.status === "completed",
+      );
+      const afterSub2 = snapshots.at(-1).subagents;
+      assert.equal(afterSub2.find((s) => s.id === "tc-sub-web")?.summary, "Web MSE Audit");
+      assert.equal(afterSub2.find((s) => s.id === "tc-sub-media")?.status, "running");
+
+      // 3. send_message reopens subagent #2 back to running
+      promptHandle.send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: parentExtId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-send-1",
+            title: "send_message",
+            status: "in_progress",
+            rawInput: { Recipient: sub2Uuid, Message: "Recheck widget" },
+          },
+        },
+      });
+      promptHandle.send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: parentExtId, update: { sessionUpdate: "tool_call_update", toolCallId: "tc-send-1", status: "completed" } },
+      });
+      await waitUntil(
+        () => snapshots.at(-1)?.subagents.find((s) => s.id === "tc-sub-web")?.status === "running",
+      );
+
+      // 4. manage_subagents kill cancels only subagent #2
+      promptHandle.send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: parentExtId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-kill-1",
+            title: "manage_subagents",
+            status: "in_progress",
+            rawInput: { Action: "kill", ConversationIds: [sub2Uuid] },
+          },
+        },
+      });
+      promptHandle.send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: parentExtId, update: { sessionUpdate: "tool_call_update", toolCallId: "tc-kill-1", status: "completed" } },
+      });
+      await waitUntil(
+        () => snapshots.at(-1)?.subagents.find((s) => s.id === "tc-sub-web")?.status === "cancelled",
+      );
+      assert.equal(snapshots.at(-1).subagents.find((s) => s.id === "tc-sub-media")?.status, "running");
+
+      // 5. Subagent #1 finishes and parent turn ends cleanly
+      fs.appendFileSync(
+        parentTranscript,
+        JSON.stringify({
+          type: "SYSTEM_MESSAGE",
+          created_at: "2026-12-16T03:02:00Z",
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-16T03:02:00Z sender=${sub1Uuid} priority=MESSAGE_PRIORITY_HIGH content=# Media Risk Report\nVerified\n</SYSTEM_MESSAGE>`,
+        }) + "\n",
+      );
+      await waitUntil(
+        () => snapshots.at(-1)?.subagents.find((s) => s.id === "tc-sub-media")?.status === "completed",
+      );
+      promptHandle.send({ jsonrpc: "2.0", id: promptRpcId, result: { stopReason: "end_turn" } });
+      await turnPromise;
+
+      const finalSubs = snapshots.at(-1).subagents;
+      assert.equal(finalSubs.find((s) => s.id === "tc-sub-media")?.status, "completed");
+      assert.equal(finalSubs.find((s) => s.id === "tc-sub-media")?.summary, "Media Risk Report");
+      assert.equal(finalSubs.find((s) => s.id === "tc-sub-web")?.status, "cancelled");
+      assert.equal(mgr.getRuntimeState("sess-sub-hub-1"), null);
     } finally {
       await mgr.shutdownAll();
     }
