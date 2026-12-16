@@ -633,18 +633,22 @@ export function StudioSidebar({
           options.showOriginBadge ? "py-1.5 min-h-[42px] md:min-h-[46px]" : "min-h-9 py-1.5 md:py-0"
         } ${
           isActive
-            ? "bg-white/[0.085] text-zinc-50 font-medium"
+            ? "bg-white/[0.085] text-zinc-50"
             : isMenuOpen
               ? "bg-white/[0.06] text-zinc-100"
               : unread && !rt
                 ? unread === "error"
-                  ? "text-rose-300 font-semibold hover:bg-white/[0.045]"
-                  : "text-zinc-100 font-semibold hover:bg-white/[0.045]"
+                  ? "text-rose-300 hover:bg-white/[0.045]"
+                  : "text-zinc-100 hover:bg-white/[0.045]"
                 : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.045]"
         }`}
       >
         <div className="flex-1 min-w-0">
-          <div className="text-[13px] md:text-[13.5px] leading-snug flex items-center gap-1.5 min-w-0">
+          <div
+            className={`text-[13px] md:text-[13.5px] leading-snug flex items-center gap-1.5 min-w-0 ${
+              !isActive && unread && !rt ? "font-semibold" : ""
+            }`}
+          >
             {s.pinned && !options.hidePinIcon && (
               <Pin className="w-3 h-3 text-amber-300/80 shrink-0" aria-label="Pinned" />
             )}
@@ -653,7 +657,7 @@ export function StudioSidebar({
             </span>
           </div>
           {options.showOriginBadge && (
-            <div className="flex items-center gap-1.5 mt-0.5 min-w-0 text-[10.5px] md:text-[11px] text-zinc-500 leading-tight">
+            <div className="flex items-center gap-1.5 mt-0.5 min-w-0 font-normal text-[10.5px] md:text-[11px] text-zinc-500 leading-tight">
               <span
                 className={
                   modelLabel ? "shrink-0 max-w-[42%] truncate" : "min-w-0 truncate"
@@ -686,7 +690,7 @@ export function StudioSidebar({
         )}
 
         {!options.showOriginBadge && !rt && (
-          <span className="text-[10.5px] text-zinc-600 shrink-0 tabular-nums">
+          <span className="font-normal text-[10.5px] text-zinc-600 shrink-0 tabular-nums">
             {formatRelativeTime(s.lastMessageAt)}
           </span>
         )}
