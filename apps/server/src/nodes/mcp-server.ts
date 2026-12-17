@@ -607,7 +607,7 @@ export class NodeMcpServer {
           properties: {
             pattern: {
               type: "string",
-              description: "Search query (literal by default; set regex=true for regex)",
+              description: "Search pattern (RE2 regex by default; set regex=false for literal substring search)",
             },
             path: {
               type: "string",
@@ -615,7 +615,10 @@ export class NodeMcpServer {
             },
             glob: { type: "string", description: 'Optional file glob filter (e.g. "*.ts")' },
             caseSensitive: { type: "boolean", description: "Case-sensitive search (default false)" },
-            regex: { type: "boolean", description: "Treat pattern as regex (default false)" },
+            regex: {
+              type: "boolean",
+              description: "Treat pattern as RE2 regex (default true; set false for literal substring match)",
+            },
             maxResults: {
               type: "integer",
               description: "Max matches to return (1..200, default 100)",
@@ -1014,25 +1017,34 @@ export class NodeMcpServer {
         const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path ?? "", true, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const maxResults = parsed.data.maxResults ?? 100;
-        const r = await this.runFs(
-          ctx,
-          {
-            op: "grep",
-            path: scoped.nodePath,
-            pattern: parsed.data.pattern,
-            glob: parsed.data.glob || undefined,
-            case_sensitive: Boolean(parsed.data.caseSensitive),
-            regex: Boolean(parsed.data.regex),
-            max_results: maxResults,
-          },
-          reqSignal,
-        );
-        if ("isError" in r) return r;
+        const explicitRegex = parsed.data.regex;
+        let effectiveRegex = explicitRegex ?? true;
+        const grepBaseReq = {
+          op: "grep" as const,
+          path: scoped.nodePath,
+          pattern: parsed.data.pattern,
+          glob: parsed.data.glob || undefined,
+          case_sensitive: Boolean(parsed.data.caseSensitive),
+          max_results: maxResults,
+        };
+        let r = await this.runFs(ctx, { ...grepBaseReq, regex: effectiveRegex }, reqSignal);
+        if ("isError" in r) {
+          const errText = r.content[0]?.text ?? "";
+          // Fall back to literal substring search when an omitted regex parameter fails to compile.
+          if (explicitRegex === undefined && /invalid regex/i.test(errText)) {
+            effectiveRegex = false;
+            r = await this.runFs(ctx, { ...grepBaseReq, regex: false }, reqSignal);
+            if ("isError" in r) return r;
+          } else {
+            return r;
+          }
+        }
         const all = r.grep ?? [];
         const matches = all.slice(0, maxResults);
         return mcpToolOk({
           basePath: scoped.displayPath,
           pattern: parsed.data.pattern,
+          regex: effectiveRegex,
           count: matches.length,
           truncated: Boolean(r.truncated || all.length > maxResults),
           matches,

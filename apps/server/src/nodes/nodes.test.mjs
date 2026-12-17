@@ -742,6 +742,9 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     assert.equal(treeRes.data.entries.some((e) => e.path.includes("skip.js")), false);
 
     // node_glob & node_grep
+    assert.match(schema("node_grep").properties.pattern.description, /regex=false/);
+    assert.match(schema("node_grep").properties.regex.description, /default true/);
+
     const globRes = await callTool(editToken.bearerToken, "node_glob", { pattern: "**/*.ts" });
     assert.equal(globRes.isError, false);
     assert.deepEqual(globRes.data.matches, ["apps/index.ts"]);
@@ -751,8 +754,42 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
       caseSensitive: true,
     });
     assert.equal(grepRes.isError, false);
+    assert.equal(grepRes.data.regex, true);
     assert.equal(grepRes.data.matches.length, 1);
     assert.equal(grepRes.data.matches[0].path, "apps/index.ts");
+
+    const grepRegexDefault = await callTool(editToken.bearerToken, "node_grep", {
+      pattern: "World|three",
+    });
+    assert.equal(grepRegexDefault.isError, false);
+    assert.equal(grepRegexDefault.data.regex, true);
+    assert.equal(grepRegexDefault.data.matches.length, 2);
+    assert.deepEqual(
+      grepRegexDefault.data.matches.map((m) => m.path).sort(),
+      ["README.md", "apps/index.ts"],
+    );
+
+    const grepLiteralExplicit = await callTool(editToken.bearerToken, "node_grep", {
+      pattern: "World|three",
+      regex: false,
+    });
+    assert.equal(grepLiteralExplicit.isError, false);
+    assert.equal(grepLiteralExplicit.data.regex, false);
+    assert.equal(grepLiteralExplicit.data.matches.length, 0);
+
+    const grepFallbackLiteral = await callTool(editToken.bearerToken, "node_grep", {
+      pattern: "World(",
+    });
+    assert.equal(grepFallbackLiteral.isError, false);
+    assert.equal(grepFallbackLiteral.data.regex, false);
+    assert.equal(grepFallbackLiteral.data.matches.length, 0);
+
+    const grepExplicitInvalidRegex = await callTool(editToken.bearerToken, "node_grep", {
+      pattern: "World(",
+      regex: true,
+    });
+    assert.equal(grepExplicitInvalidRegex.isError, true);
+    assert.match(grepExplicitInvalidRegex.text, /invalid regex/i);
 
     // node_read slicing + sha256 + binary reject + symlink escape reject
     const readSlice = await callTool(editToken.bearerToken, "node_read", {
@@ -2965,5 +3002,163 @@ test("NodeMcpServer exposes read-only git status, diff, and log in plan mode wit
     srv.closeAllConnections?.();
     await new Promise((resolve) => srv.close(() => resolve()));
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("NodeMcpServer node_grep defaults to RE2 regex and falls back to literal on invalid omitted regex", async () => {
+  const sampleLines = [
+    { path: "apps/index.ts", line: 1, text: "export const hello = 'World';" },
+    { path: "README.md", line: 3, text: "line three fn(arg)" },
+  ];
+  const recordedReqs = [];
+  const fakeSf = {
+    async fsRequest(_nodeId, req) {
+      recordedReqs.push({ ...req });
+      if (req.op !== "grep") {
+        return { id: "1", ok: false, error: `unsupported op: ${req.op}` };
+      }
+      if (req.path === "missing") {
+        return { id: "1", ok: false, error: "no such file or directory" };
+      }
+      if (req.regex) {
+        let rx;
+        try {
+          rx = new RegExp(req.pattern, req.case_sensitive ? "" : "i");
+        } catch (err) {
+          return {
+            id: "1",
+            ok: false,
+            error: `invalid regex: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+        return {
+          id: "1",
+          ok: true,
+          grep: sampleLines.filter((entry) => rx.test(entry.text)),
+          truncated: false,
+        };
+      }
+      const needle = req.case_sensitive ? req.pattern : req.pattern.toLowerCase();
+      return {
+        id: "1",
+        ok: true,
+        grep: sampleLines.filter((entry) => {
+          const hay = req.case_sensitive ? entry.text : entry.text.toLowerCase();
+          return hay.includes(needle);
+        }),
+        truncated: false,
+      };
+    },
+    async getNode() {
+      return { id: "n-grep", os: "linux", platform: "linux/amd64" };
+    },
+    async exec() {
+      return { exitCode: 1, output: "unused" };
+    },
+  };
+
+  let mcpPort = 0;
+  const nodeMcp = new NodeMcpServer({
+    portProvider: () => mcpPort,
+    sf: fakeSf,
+  });
+  const app = new Hono();
+  app.all("/internal/node-mcp", (c) => nodeMcp.handleRequest(c));
+  const srv = http.createServer(getRequestListener(app.fetch));
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  mcpPort = srv.address().port;
+
+  try {
+    const callMcp = async (bearer, method, params) => {
+      const res = await fetch(`http://127.0.0.1:${mcpPort}/internal/node-mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      assert.equal(res.status, 200);
+      return await res.json();
+    };
+    const callTool = async (bearer, name, args) => {
+      const rpc = await callMcp(bearer, "tools/call", { name, arguments: args });
+      const text = rpc.result?.content?.[0]?.text ?? "";
+      return {
+        isError: Boolean(rpc.result?.isError),
+        text,
+        data: rpc.result?.isError ? null : JSON.parse(text),
+      };
+    };
+
+    const tok = nodeMcp.registerTurnToken({
+      sessionId: "sess-grep",
+      turnId: "t-grep-1",
+      nodeId: "n-grep",
+      nodeName: "GrepBox",
+      nodePlatform: "linux/amd64",
+      projectPath: "",
+      permissionMode: "plan",
+    });
+
+    // 1. tools/list advertises regex default true and regex=false for literal
+    const listed = await callMcp(tok.bearerToken, "tools/list");
+    const grepSchema = listed.result.tools.find((t) => t.name === "node_grep").inputSchema;
+    assert.match(grepSchema.properties.pattern.description, /regex=false/);
+    assert.match(grepSchema.properties.regex.description, /default true/);
+
+    // 2. Default RE2 regex alternation when regex is omitted
+    const defaultRegexRes = await callTool(tok.bearerToken, "node_grep", {
+      pattern: "World|three",
+    });
+    assert.equal(defaultRegexRes.isError, false);
+    assert.equal(defaultRegexRes.data.regex, true);
+    assert.equal(defaultRegexRes.data.matches.length, 2);
+    assert.equal(recordedReqs[recordedReqs.length - 1].regex, true);
+
+    // 3. Explicit regex: false uses literal substring match
+    const explicitLiteralRes = await callTool(tok.bearerToken, "node_grep", {
+      pattern: "World|three",
+      regex: false,
+    });
+    assert.equal(explicitLiteralRes.isError, false);
+    assert.equal(explicitLiteralRes.data.regex, false);
+    assert.equal(explicitLiteralRes.data.matches.length, 0);
+    assert.equal(recordedReqs[recordedReqs.length - 1].regex, false);
+
+    // 4. Invalid regex falls back to literal when regex is omitted
+    const beforeFallback = recordedReqs.length;
+    const fallbackRes = await callTool(tok.bearerToken, "node_grep", {
+      pattern: "fn(",
+    });
+    assert.equal(recordedReqs.length - beforeFallback, 2);
+    assert.equal(recordedReqs[beforeFallback].regex, true);
+    assert.equal(recordedReqs[beforeFallback + 1].regex, false);
+    assert.equal(fallbackRes.isError, false);
+    assert.equal(fallbackRes.data.regex, false);
+    assert.equal(fallbackRes.data.matches.length, 1);
+    assert.equal(fallbackRes.data.matches[0].path, "README.md");
+
+    // 5. Explicit regex: true returns error without literal fallback
+    const beforeExplicitErr = recordedReqs.length;
+    const explicitErrRes = await callTool(tok.bearerToken, "node_grep", {
+      pattern: "fn(",
+      regex: true,
+    });
+    assert.equal(recordedReqs.length - beforeExplicitErr, 1);
+    assert.equal(recordedReqs[beforeExplicitErr].regex, true);
+    assert.equal(explicitErrRes.isError, true);
+    assert.match(explicitErrRes.text, /invalid regex/i);
+
+    // 6. Non-regex error when regex is omitted does NOT retry
+    const beforeNonRegexErr = recordedReqs.length;
+    const nonRegexErrRes = await callTool(tok.bearerToken, "node_grep", {
+      pattern: "World",
+      path: "missing",
+    });
+    assert.equal(recordedReqs.length - beforeNonRegexErr, 1);
+    assert.equal(nonRegexErrRes.isError, true);
+    assert.match(nonRegexErrRes.text, /no such file/i);
+  } finally {
+    nodeMcp.disposeAll();
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(() => resolve()));
   }
 });
