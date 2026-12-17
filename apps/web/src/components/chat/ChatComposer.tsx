@@ -765,7 +765,11 @@ export const ChatComposer = memo(function ChatComposer({
       ...(nextModelId ? { model: nextModelId } : {}),
       thinkingLevel: nextThinking,
     });
-    if (!acc.quota || !acc.quota.available) {
+    if (
+      !acc.quota ||
+      !acc.quota.available ||
+      Date.now() - acc.quota.fetchedAt >= 5 * 60_000
+    ) {
       onRefreshAgyQuota?.(false, acc.id);
     }
   };

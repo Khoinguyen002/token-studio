@@ -1050,6 +1050,21 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   }, [workspaceNodeId, refreshAgyNodeStatus, applyAgyOrchestratorToCache]);
 
   const activeAgyNodeStatus = agyStatusByNode[workspaceNodeId] ?? null;
+  const activeAgyTargetAccountId = useMemo(() => {
+    if (!activeAgyNodeStatus?.hubMode) return undefined;
+    if (
+      activeSession?.adapterId === "agy-acp" &&
+      activeSession.accountId &&
+      activeAgyNodeStatus.accounts?.some((a) => a.id === activeSession.accountId)
+    ) {
+      return activeSession.accountId;
+    }
+    return (
+      activeAgyNodeStatus.defaultAccountId ??
+      activeAgyNodeStatus.accountId ??
+      activeAgyNodeStatus.accounts?.[0]?.id
+    );
+  }, [activeAgyNodeStatus, activeSession?.adapterId, activeSession?.accountId]);
 
   const handleUpdateAgyOrchestrator = useCallback(
     async (patch: AgyOrchestratorUpdateBody) => {
@@ -1071,7 +1086,10 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   useEffect(() => {
     if (!workspaceNodeId) return;
     if (!activeAgyNodeStatus?.installed || !activeAgyNodeStatus?.authenticated) return;
-    const cached = agyQuotaByNodeRef.current[workspaceNodeId];
+    const cached =
+      (activeAgyTargetAccountId
+        ? activeAgyNodeStatus.accounts?.find((a) => a.id === activeAgyTargetAccountId)?.quota
+        : null) ?? agyQuotaByNodeRef.current[workspaceNodeId];
     if (
       cached &&
       cached.available &&
@@ -1079,11 +1097,12 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     ) {
       return;
     }
-    void refreshAgyQuota(false);
+    void refreshAgyQuota(false, activeAgyTargetAccountId);
   }, [
     workspaceNodeId,
     activeAgyNodeStatus?.installed,
     activeAgyNodeStatus?.authenticated,
+    activeAgyTargetAccountId,
     refreshAgyQuota,
   ]);
 
@@ -1366,13 +1385,17 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       studio.runningMap[activeSession.id],
   );
   const wasAgyRunningRef = useRef(false);
+  const lastRunningAgyAccountIdRef = useRef<string | undefined>(undefined);
   useEffect(() => {
+    if (isActiveAgyRunning) {
+      lastRunningAgyAccountIdRef.current = activeAgyTargetAccountId;
+    }
     const prev = wasAgyRunningRef.current;
     wasAgyRunningRef.current = isActiveAgyRunning;
     if (prev && !isActiveAgyRunning && workspaceNodeId) {
-      void refreshAgyQuota(false);
+      void refreshAgyQuota(false, lastRunningAgyAccountIdRef.current ?? activeAgyTargetAccountId);
     }
-  }, [isActiveAgyRunning, workspaceNodeId, refreshAgyQuota]);
+  }, [isActiveAgyRunning, workspaceNodeId, activeAgyTargetAccountId, refreshAgyQuota]);
   // Warm the TasksDrawer chunk while idle so the first open never waits on network.
   useEffect(() => {
     if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
@@ -1775,12 +1798,12 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         agyNodeStatusLoading={agyStatusLoading}
         onRefreshAgyStatus={() => {
           void refreshAgyNodeStatus(true);
-          void refreshAgyQuota(true);
+          void refreshAgyQuota(true, activeAgyTargetAccountId);
         }}
         onUpdateAgyOrchestrator={handleUpdateAgyOrchestrator}
         agyQuota={activeAgyQuota}
         agyQuotaLoading={agyQuotaLoading}
-        onRefreshAgyQuota={(force) => void refreshAgyQuota(force)}
+        onRefreshAgyQuota={(force, accountId) => void refreshAgyQuota(force, accountId)}
         agyRuntime={
           activeSession && activeSession.id !== DRAFT_SESSION_ID
             ? (studio.agyRuntimeBySession[activeSession.id] ?? null)
@@ -1790,7 +1813,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         codexOpenAiStatusLoading={codexOpenAiStatusLoading}
         onRefreshCodexOpenAiStatus={(force) => void refreshCodexOpenAiStatus(force ?? true)}
         codexOpenAiQuotaLoading={codexOpenAiQuotaLoading}
-        onRefreshCodexOpenAiQuota={(force) => void refreshCodexOpenAiQuota(force ?? false)}
+        onRefreshCodexOpenAiQuota={(force, accountId) =>
+          void refreshCodexOpenAiQuota(force ?? false, accountId)
+        }
         claudeCodeStatus={claudeCodeStatus}
         claudeCodeStatusLoading={claudeCodeStatusLoading}
         onRefreshClaudeCodeStatus={(force) => void refreshClaudeCodeStatus(force ?? true)}
@@ -2206,8 +2231,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             agyStatusLoading={agyStatusLoading}
             onRefreshAgyStatus={(force) => void refreshAgyNodeStatus(force ?? true)}
             onAgyHubChanged={() => {
-              void refreshAgyNodeStatus(true);
-              void refreshAgyQuota(true);
+              void refreshAgyNodeStatus(false);
+              void refreshAgyQuota(false);
             }}
             onAgyOrchestratorChanged={applyAgyOrchestratorToCache}
             claudeCodeStatus={claudeCodeStatus}

@@ -106,7 +106,11 @@ const HUB_CACHE_KEY = "__hub__";
 const HUB_LOGIN_TIMEOUT_MS = 10 * 60_000;
 
 const PROBE_CACHE_TTL_MS = 10 * 60_000;
-const QUOTA_CACHE_TTL_MS = 5 * 60_000;
+export const AGY_QUOTA_ACTIVE_TTL_MS = 5 * 60_000;
+export const AGY_QUOTA_INACTIVE_TTL_MS = 60 * 60_000;
+export const AGY_RECENT_ACCOUNT_WINDOW_MS = 60 * 60_000;
+const QUOTA_CACHE_TTL_MS = AGY_QUOTA_ACTIVE_TTL_MS;
+const QUOTA_ERROR_CACHE_TTL_MS = 15_000;
 // Keep truly idle `agy acp` processes short-lived: an idle `agy acp` holds the
 // signed-in account's OAuth token in RAM and will refresh & overwrite the OS
 // keyring ~5m before expiry if the user switched accounts externally. Active
@@ -214,6 +218,10 @@ export interface AgyRuntimeManagerOptions {
   getEgressProxy?: () => { url: string; required: boolean };
   /** Optional path to persist AGY probe/quota/email cache across server restarts. */
   cacheFilePath?: string;
+  /** Optional lookup for recently active Hub AGY account IDs (used for 5m vs 1h quota TTL). */
+  getRecentAccountIds?: (sinceMs: number) => Iterable<string>;
+  /** Optional clock override for deterministic tests. */
+  now?: () => number;
   /** Optional overrides for testing without a live sf hub. */
   spawner?: AcpStreamSpawner;
   resolveNodeAbsCwd?: (nodeId: string, projectPath: string) => Promise<string>;
@@ -284,6 +292,9 @@ export class AgyAcpRuntimeManager {
   private readonly hubBinaryPathOverride?: string;
   private readonly getEgressProxy?: () => { url: string; required: boolean };
   private readonly cacheFilePath?: string;
+  private readonly getRecentAccountIds?: (sinceMs: number) => Iterable<string>;
+  private readonly now: () => number;
+  private readonly accountLastUsedAt = new Map<string, number>();
   private readonly spawner?: AcpStreamSpawner;
   private readonly customResolveAbsCwd?: AgyRuntimeManagerOptions["resolveNodeAbsCwd"];
   private readonly customExecVersionCheck?: AgyRuntimeManagerOptions["execVersionCheck"];
@@ -338,6 +349,8 @@ export class AgyAcpRuntimeManager {
     this.hubBinaryPathOverride = opts.hubBinaryPathOverride;
     this.getEgressProxy = opts.getEgressProxy;
     this.cacheFilePath = opts.cacheFilePath;
+    this.getRecentAccountIds = opts.getRecentAccountIds;
+    this.now = opts.now ?? (() => Date.now());
     this.spawner =
       opts.spawner ??
       (this.hubMode
@@ -1358,18 +1371,65 @@ export class AgyAcpRuntimeManager {
     }
   }
 
+  private markAccountUsed(accountId: string | undefined, at = this.now()): void {
+    if (!this.hubMode || !accountId) return;
+    this.accountLastUsedAt.set(accountId, at);
+  }
+
+  private isHubAccountActiveOrRecent(
+    accountId: string,
+    now: number,
+    treatAsSelected = false,
+  ): boolean {
+    if (treatAsSelected) return true;
+    const defaultId = this.profileStore.getDefaultAccountId();
+    if (defaultId && accountId === defaultId) return true;
+    for (const slot of this.slots.values()) {
+      if (slot.hubMode && slot.accountId === accountId) return true;
+    }
+    const lastUsed = this.accountLastUsedAt.get(accountId);
+    if (lastUsed !== undefined && now - lastUsed < AGY_RECENT_ACCOUNT_WINDOW_MS) {
+      return true;
+    }
+    if (this.getRecentAccountIds) {
+      const recent = this.getRecentAccountIds(now - AGY_RECENT_ACCOUNT_WINDOW_MS);
+      for (const id of recent) {
+        if (id.trim() === accountId) return true;
+      }
+    }
+    return false;
+  }
+
+  private getQuotaCacheTtlMs(
+    accountId: string | undefined,
+    now: number,
+    treatAsSelected = false,
+  ): number {
+    if (!this.hubMode || !accountId) return AGY_QUOTA_ACTIVE_TTL_MS;
+    return this.isHubAccountActiveOrRecent(accountId, now, treatAsSelected)
+      ? AGY_QUOTA_ACTIVE_TTL_MS
+      : AGY_QUOTA_INACTIVE_TTL_MS;
+  }
+
   invalidateQuotaCache(nodeId: string, accountId?: string): void {
     if (this.quotaCache.delete(this.cacheKeyFor(nodeId, accountId))) {
       this.persistCache();
     }
   }
 
-  async getHubQuota(force = false, accountId?: string): Promise<AgyNodeQuota> {
+  async getHubQuota(
+    force = false,
+    accountId?: string,
+    opts?: { treatAsSelected?: boolean },
+  ): Promise<AgyNodeQuota> {
     if (this.hubMode) {
       const targetAccountId = accountId
         ? this.profileStore.resolveAccountId(accountId)
         : (this.profileStore.getDefaultAccountId() ?? "default");
-      const quota = await this.getNodeQuota(HUB_CACHE_KEY, force, targetAccountId);
+      const treatAsSelected = opts?.treatAsSelected ?? Boolean(accountId);
+      const quota = await this.getNodeQuota(HUB_CACHE_KEY, force, targetAccountId, {
+        treatAsSelected,
+      });
       return { ...quota, accountId: targetAccountId };
     }
     return this.getNodeQuota(HUB_CACHE_KEY, force);
@@ -1378,11 +1438,14 @@ export class AgyAcpRuntimeManager {
   async getAllHubQuotas(force = false): Promise<Record<string, AgyNodeQuota>> {
     const accounts = this.profileStore.listAccounts();
     if (accounts.length === 0) {
-      const q = await this.getHubQuota(force);
+      const q = await this.getHubQuota(force, undefined, { treatAsSelected: false });
       return { default: q };
     }
     const entries = await Promise.all(
-      accounts.map(async (rec) => [rec.id, await this.getHubQuota(force, rec.id)] as const),
+      accounts.map(
+        async (rec) =>
+          [rec.id, await this.getHubQuota(force, rec.id, { treatAsSelected: false })] as const,
+      ),
     );
     return Object.fromEntries(entries);
   }
@@ -1391,19 +1454,30 @@ export class AgyAcpRuntimeManager {
    * Query per-group Antigravity quota buckets via `agy -p "/usage" --output-format json`.
    * In Hub mode, executes per account profile centrally on the Hub through the Egress Proxy.
    */
-  async getNodeQuota(nodeId: string, force = false, accountId?: string): Promise<AgyNodeQuota> {
+  async getNodeQuota(
+    nodeId: string,
+    force = false,
+    accountId?: string,
+    opts?: { treatAsSelected?: boolean },
+  ): Promise<AgyNodeQuota> {
     const resolvedHubAccountId = this.hubMode
       ? (accountId
           ? this.profileStore.resolveAccountId(accountId)
           : (this.profileStore.getDefaultAccountId() ?? "default"))
       : undefined;
     const key = this.cacheKeyFor(nodeId, resolvedHubAccountId);
-    const now = Date.now();
+    const now = this.now();
     const cached = this.quotaCache.get(key);
-    if (!force && cached && now < cached.expiresAt) {
-      return this.hubMode
-        ? { ...cached.quota, nodeId, accountId: resolvedHubAccountId }
-        : cached.quota;
+    if (!force && cached) {
+      const fresh = cached.quota.available
+        ? now - cached.quota.fetchedAt <
+          this.getQuotaCacheTtlMs(resolvedHubAccountId, now, opts?.treatAsSelected ?? false)
+        : now < cached.expiresAt;
+      if (fresh) {
+        return this.hubMode
+          ? { ...cached.quota, nodeId, accountId: resolvedHubAccountId }
+          : cached.quota;
+      }
     }
     if (force) {
       await this.recycleNodeSlots(key, "quota_refresh");
@@ -1427,7 +1501,7 @@ export class AgyAcpRuntimeManager {
     alreadyRecycled = false,
     hubAccountId?: string,
   ): Promise<AgyNodeQuota> {
-    const fetchedAt = Date.now();
+    const fetchedAt = this.now();
     const resolvedHubAccountId = this.hubMode
       ? (hubAccountId ?? this.extractAccountIdFromCacheKey(nodeId))
       : undefined;
@@ -1527,7 +1601,7 @@ export class AgyAcpRuntimeManager {
         fetchedAt,
         error: err instanceof Error ? err.message : String(err),
       };
-      this.quotaCache.set(nodeId, { expiresAt: fetchedAt + 15_000, quota });
+      this.quotaCache.set(nodeId, { expiresAt: fetchedAt + QUOTA_ERROR_CACHE_TTL_MS, quota });
       return quota;
     }
 
@@ -1555,7 +1629,7 @@ export class AgyAcpRuntimeManager {
         fetchedAt,
         error: errText,
       };
-      this.quotaCache.set(nodeId, { expiresAt: fetchedAt + 15_000, quota });
+      this.quotaCache.set(nodeId, { expiresAt: fetchedAt + QUOTA_ERROR_CACHE_TTL_MS, quota });
       return quota;
     }
 
@@ -2207,6 +2281,7 @@ export class AgyAcpRuntimeManager {
       hitQuotaOrAuthWarning: false,
     };
     slot.lastActivityAt = Date.now();
+    this.markAccountUsed(slot.accountId);
     this.initSubagentTranscriptState(slot);
 
     const onAbort = () => {
@@ -2303,6 +2378,7 @@ export class AgyAcpRuntimeManager {
           Date.now(),
         );
       }
+      this.markAccountUsed(slot.accountId);
       this.invalidateQuotaCache(params.nodeId, slot.accountId);
 
       const cacheKey = this.cacheKeyFor(params.nodeId, slot.accountId);
@@ -3703,6 +3779,8 @@ export class AgyAcpRuntimeManager {
       }
     }
 
+    this.markAccountUsed(finalAccountId);
+
     this.hubLoginState = {
       status: "succeeded",
       accountId: finalAccountId,
@@ -3729,6 +3807,7 @@ export class AgyAcpRuntimeManager {
     if (!this.profileStore.setDefaultAccount(accountId)) {
       throw new Error(`Account "${accountId}" not found.`);
     }
+    this.markAccountUsed(accountId);
     return this.probeHub(false, accountId);
   }
 

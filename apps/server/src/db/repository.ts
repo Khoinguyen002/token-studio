@@ -1370,6 +1370,21 @@ export class StudioRepository {
       );
   }
 
+  listRecentAgyAccountIds(sinceMs: number): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT account_id FROM (
+           SELECT account_id FROM sessions
+           WHERE adapter_id = 'agy-acp' AND archived = 0 AND last_message_at >= ? AND account_id IS NOT NULL AND account_id != ''
+           UNION
+           SELECT account_id FROM turns
+           WHERE adapter_id = 'agy-acp' AND started_at >= ? AND account_id IS NOT NULL AND account_id != ''
+         )`,
+      )
+      .all(sinceMs, sinceMs) as Array<{ account_id: string }>;
+    return rows.map((r) => String(r.account_id));
+  }
+
   // ---- Turns ----
 
   createTurn(input: {

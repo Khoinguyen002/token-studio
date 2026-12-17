@@ -394,7 +394,7 @@ export function RuntimeSettingsTab({
       onAgyHubChanged?.();
       onToast("Đã đăng nhập Antigravity (Hub) thành công.", "success");
       void api
-        .getAgyHubQuota(true, { all: true })
+        .getAgyHubQuota(false, { all: true })
         .then(applyAgyQuotaResponse)
         .catch(() => {});
     } catch (err) {

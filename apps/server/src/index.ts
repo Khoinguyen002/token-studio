@@ -362,6 +362,7 @@ const agyManager = new AgyAcpRuntimeManager({
   agyHome: path.join(STUDIO_CONFIG_DIR, "agy-home"),
   getEgressProxy,
   cacheFilePath: path.join(STUDIO_CONFIG_DIR, "agy-cache.json"),
+  getRecentAccountIds: (sinceMs) => repo.listRecentAgyAccountIds(sinceMs),
   getNodeBinary: (nodeId) => config.nodeOverrides[nodeId]?.agyAcpBinary ?? undefined,
 });
 

@@ -19,6 +19,8 @@ import {
   writeAgyOrchestratorConfig,
 } from "../../dist/agy/hub-env.js";
 import { AgyAcpRuntimeManager } from "../../dist/agy/runtime-manager.js";
+import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
+import { StudioRepository } from "../../dist/db/repository.js";
 import {
   createSubagentTranscriptState,
   isBackgroundSubagentLaunch,
@@ -1249,6 +1251,212 @@ test("agy/runtime-manager (Hub mode): tracks parallel subagent lifecycles via tr
     }
   } finally {
     await new Promise((resolve) => srv.close(() => resolve()));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Hub AGY quota cache uses 5m TTL for default/active/recent accounts and 1h TTL for inactive accounts (including across restarts)", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-quota-ttl-"));
+  const agyHome = path.join(tmpRoot, "agy-home");
+  const cacheFilePath = path.join(tmpRoot, "agy-cache.json");
+
+  try {
+    const store = new AccountProfileStore({
+      baseHome: agyHome,
+      profilesRoot: path.join(tmpRoot, "agy-profiles"),
+      registryPath: path.join(tmpRoot, "agy-accounts.json"),
+    });
+    store.upsertAccount({ id: "acc_default" }, { makeDefault: true });
+    store.upsertAccount({ id: "acc_recent" });
+    store.upsertAccount({ id: "acc_idle" });
+
+    let fakeNow = 1_700_000_000_000;
+    const recentUsage = [{ id: "acc_recent", at: fakeNow }];
+    const calls = { acc_default: 0, acc_recent: 0, acc_idle: 0 };
+
+    const makeExecQuotaCheck = () => async (cacheKey) => {
+      const accId = cacheKey.split(":")[1] ?? "default";
+      calls[accId] = (calls[accId] ?? 0) + 1;
+      return {
+        exitCode: 0,
+        output: `${JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            name: "usage",
+            data: {
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [{ id: "g-5h", name: "5h", window: "5h", remaining_fraction: 0.9 }],
+                },
+              ],
+            },
+          },
+        })}\n__STUDIO_EMAIL__=${accId}@example.com\n`,
+      };
+    };
+
+    const createMgr = () =>
+      new AgyAcpRuntimeManager({
+        hubMode: true,
+        agyHome,
+        cacheFilePath,
+        now: () => fakeNow,
+        getRecentAccountIds: (sinceMs) =>
+          recentUsage.filter((item) => item.at >= sinceMs).map((item) => item.id),
+        execQuotaCheck: makeExecQuotaCheck(),
+      });
+
+    const mgr1 = createMgr();
+    try {
+      // t = 0m: initial fetch hits all 3 accounts once
+      await mgr1.getAllHubQuotas(false);
+      assert.deepEqual(calls, { acc_default: 1, acc_recent: 1, acc_idle: 1 });
+
+      // t = 4m: within 5m TTL -> all 3 cached
+      fakeNow += 4 * 60_000;
+      await mgr1.getAllHubQuotas(false);
+      assert.deepEqual(calls, { acc_default: 1, acc_recent: 1, acc_idle: 1 });
+
+      // t = 6m: default + recent expire at 5m, idle stays cached (1h TTL)
+      fakeNow += 2 * 60_000;
+      await mgr1.getAllHubQuotas(false);
+      assert.deepEqual(calls, { acc_default: 2, acc_recent: 2, acc_idle: 1 });
+
+      // t = 30m: selecting acc_idle explicitly uses 5m TTL (treatAsSelected=true), leaving others untouched
+      fakeNow += 24 * 60_000;
+      const selectedIdle = await mgr1.getHubQuota(false, "acc_idle");
+      assert.equal(selectedIdle.accountId, "acc_idle");
+      assert.deepEqual(calls, { acc_default: 2, acc_recent: 2, acc_idle: 2 });
+
+      // t = 65m: acc_recent fell outside 1h activity window (fetched at 6m -> age 59m < 60m);
+      // acc_idle was fetched at 30m (age 35m < 60m); only acc_default (fetched at 6m, default=5m) refetches
+      fakeNow += 35 * 60_000;
+      await mgr1.getAllHubQuotas(false);
+      assert.deepEqual(calls, { acc_default: 3, acc_recent: 2, acc_idle: 2 });
+    } finally {
+      await mgr1.shutdownAll();
+    }
+
+    // t = 75m across restart: persistent disk cache preserves 1h inactive TTL for acc_idle (age 45m < 60m),
+    // while acc_default (age 10m >= 5m) and now-inactive acc_recent (age 69m >= 60m) refetch
+    fakeNow += 10 * 60_000;
+    const mgr2 = createMgr();
+    try {
+      await mgr2.getAllHubQuotas(false);
+      assert.deepEqual(calls, { acc_default: 4, acc_recent: 3, acc_idle: 2 });
+
+      // t = 120m: acc_idle (fetched at 30m -> age 90m >= 60m) expires & refetches,
+      // while acc_recent (fetched at 75m -> age 45m < 60m) stays cached at 1h TTL
+      fakeNow += 45 * 60_000;
+      await mgr2.getAllHubQuotas(false);
+      assert.deepEqual(calls, { acc_default: 5, acc_recent: 3, acc_idle: 3 });
+
+      // t = 140m: acc_recent (fetched at 75m -> age 65m >= 60m) now expires while acc_idle (20m) stays cached
+      fakeNow += 20 * 60_000;
+      await mgr2.getAllHubQuotas(false);
+      assert.deepEqual(calls, { acc_default: 6, acc_recent: 4, acc_idle: 3 });
+    } finally {
+      await mgr2.shutdownAll();
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("StudioRepository.listRecentAgyAccountIds returns recent agy-acp session/turn accounts and excludes old, archived, or non-agy accounts", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-recent-acc-"));
+  const dbPath = path.join(tmpRoot, "studio.db");
+  const db = openStudioDatabase(dbPath);
+  const repo = new StudioRepository(db);
+  const now = Date.now();
+
+  try {
+    // 1. Recent active session + turn on different agy-acp accounts -> both included
+    const sRecent = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: tmpRoot,
+      isScratch: false,
+      title: "Recent AGY",
+      adapterId: "agy-acp",
+      accountId: "acc_sess_recent",
+      model: "gemini-4-neon",
+      permissionMode: "acceptEdits",
+    });
+    repo.createTurn({
+      id: "t-recent-1",
+      sessionId: sRecent.id,
+      prompt: "hello",
+      adapterId: "agy-acp",
+      accountId: "acc_turn_recent",
+      model: "gemini-4-neon",
+      permissionMode: "acceptEdits",
+      status: "completed",
+      startedAt: now - 15 * 60_000,
+    });
+    db.prepare("UPDATE sessions SET account_id = ?, last_message_at = ? WHERE id = ?").run(
+      "acc_sess_recent",
+      now - 10 * 60_000,
+      sRecent.id,
+    );
+
+    // 2. Old (>1h) agy-acp session + turn -> excluded
+    const sOld = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: tmpRoot,
+      isScratch: false,
+      title: "Old AGY",
+      adapterId: "agy-acp",
+      accountId: "acc_old",
+      model: "gemini-4-neon",
+      permissionMode: "acceptEdits",
+    });
+    repo.createTurn({
+      id: "t-old-1",
+      sessionId: sOld.id,
+      prompt: "old",
+      adapterId: "agy-acp",
+      accountId: "acc_old",
+      model: "gemini-4-neon",
+      permissionMode: "acceptEdits",
+      status: "completed",
+      startedAt: now - 90 * 60_000,
+    });
+    db.prepare("UPDATE sessions SET last_message_at = ? WHERE id = ?").run(now - 90 * 60_000, sOld.id);
+
+    // 3. Archived recent session -> excluded
+    const sArchived = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: tmpRoot,
+      isScratch: false,
+      title: "Archived AGY",
+      adapterId: "agy-acp",
+      accountId: "acc_archived",
+      model: "gemini-4-neon",
+      permissionMode: "acceptEdits",
+    });
+    db.prepare("UPDATE sessions SET archived = 1 WHERE id = ?").run(sArchived.id);
+
+    // 4. Non-agy adapter session -> excluded
+    repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: tmpRoot,
+      isScratch: false,
+      title: "Codex Session",
+      adapterId: "codex-openai",
+      accountId: "acc_codex",
+      model: "gpt-6.3-astra",
+      permissionMode: "acceptEdits",
+    });
+
+    const recentIds = repo.listRecentAgyAccountIds(now - 60 * 60_000).sort();
+    assert.deepEqual(recentIds, ["acc_sess_recent", "acc_turn_recent"]);
+  } finally {
+    closeStudioDatabase(db);
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
