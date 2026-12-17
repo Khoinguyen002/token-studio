@@ -203,13 +203,7 @@ const ThinkingBlockView = memo(function ThinkingBlockView({
       ? `Thought for ${elapsedLabel}`
       : "Thought";
 
-  if (!text.trim()) {
-    return (
-      <div className="py-1.5 sm:py-0.5 text-[13px] sm:text-[12.5px] text-zinc-400">
-        <span className={isActiveThinking ? "agy-shimmer-text font-medium" : ""}>{title}</span>
-      </div>
-    );
-  }
+  if (!text.trim()) return null;
 
   return (
     <div>

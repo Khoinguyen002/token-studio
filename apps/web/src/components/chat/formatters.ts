@@ -332,12 +332,13 @@ export function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment
   const blocks = turn.blocks;
   if (!blocks || blocks.length === 0) {
     const legacy: TurnTimelineSegment[] = [];
-    if (turn.thinking || turn.tools.length > 0) {
+    const legacyThinking = turn.thinking?.trim() ? turn.thinking : "";
+    if (legacyThinking || turn.tools.length > 0) {
       const seg: ActivityBatchSegment = {
         kind: "activity",
         id: `${turn.id}:legacy-activity`,
-        thinking: turn.thinking
-          ? { id: `${turn.id}:legacy-think`, text: turn.thinking }
+        thinking: legacyThinking
+          ? { id: `${turn.id}:legacy-think`, text: legacyThinking }
           : undefined,
         tools: turn.tools,
       };
@@ -356,8 +357,8 @@ export function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment
 
   for (const block of blocks) {
     if (block.type === "thinking") {
-      if (!block.text && block.startedAt === undefined && block.finishedAt === undefined) continue;
-      // Keep Codex reasoning visible even after a following tool group collapses.
+      if (!block.text.trim()) continue;
+      // Keep non-empty Codex reasoning visible even after a following tool group collapses.
       segments.push({
         kind: "activity",
         id: `batch:${block.id}`,
