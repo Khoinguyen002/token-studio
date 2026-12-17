@@ -9,9 +9,10 @@ import {
   type CodexOpenAiStatus,
   type FleetHubInfo,
   type ProjectRecord,
+  type RemoteNodeSummary,
+  type ResolvedProviderEnabledModels,
   type SessionContextStats,
   type SessionSummary,
-  type RemoteNodeSummary,
   type SlashCommandItem,
   type StudioEvent,
   type SubagentSummary,
@@ -42,6 +43,7 @@ import {
   isAgyOrchestratorModel,
 } from "./lib/agy-orchestrator";
 import {
+  applyEnabledModelOrder,
   buildProviderModelsCatalog,
   collectAgyModels,
   findUnifiedModel,
@@ -614,6 +616,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const [adapters, setAdapters] = useState<AdapterStatus[]>([]);
   const [models, setModels] = useState<TokenPlanModel[]>([]);
   const [enabledModels, setEnabledModels] = useState<string[] | null>(null);
+  const [enabledModelsByProvider, setEnabledModelsByProvider] =
+    useState<ResolvedProviderEnabledModels | null>(null);
   const [nightDiscountActive, setNightDiscountActive] = useState(() => isNightDiscountActive());
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [isResizingLeft, setIsResizingLeft] = useState(false);
@@ -687,6 +691,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     setAdapters(a.adapters);
     setModels(m.models);
     setEnabledModels(m.enabledModels ?? null);
+    setEnabledModelsByProvider(m.enabledModelsByProvider ?? null);
     setNightDiscountActive(Boolean(m.nightDiscountActive ?? h.nightDiscountActive));
     if (!h.apiKeyConfigured && !warnedMissingKeyRef.current) {
       warnedMissingKeyRef.current = true;
@@ -697,14 +702,10 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     }
   }, [showToast]);
 
-  const visibleModels = useMemo(() => {
-    if (!enabledModels || enabledModels.length === 0) return models;
-    const byId = new Map(models.map((m) => [m.id, m]));
-    const ordered = enabledModels
-      .map((id) => byId.get(id))
-      .filter((m): m is TokenPlanModel => Boolean(m));
-    return ordered.length > 0 ? ordered : models;
-  }, [models, enabledModels]);
+  const visibleModels = useMemo(
+    () => applyEnabledModelOrder(models, enabledModelsByProvider?.codex ?? enabledModels),
+    [models, enabledModelsByProvider, enabledModels],
+  );
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -1723,6 +1724,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         projects={studio.projects}
         adapters={adapters}
         models={visibleModels}
+        enabledModelsByProvider={enabledModelsByProvider}
         agyNodeStatus={activeAgyNodeStatus}
         agyNodeStatusLoading={agyStatusLoading}
         onRefreshAgyStatus={() => {
@@ -1822,8 +1824,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         }}
         onOpenAddProject={() => setAddProjectOpen(true)}
         onOpenSettings={(tab, subTab) => {
-          setSettingsInitialTab(tab ?? "models");
-          setSettingsInitialSubTab(subTab ?? "general");
+          setSettingsInitialTab(tab ?? "global");
+          setSettingsInitialSubTab(subTab ?? (tab ? "general" : "runtime"));
           setSettingsInitialProjectId(null);
           setSettingsOpen(true);
         }}

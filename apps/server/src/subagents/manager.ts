@@ -176,7 +176,9 @@ export class SubagentManager {
   private readonly config: Pick<
     StudioRuntimeConfig,
     "tokenPlanApiKey" | "enabledModels" | "defaultAdapter" | "defaultModel" | "defaultThinkingLevel"
-  >;
+  > & {
+    enabledModelsByProvider?: StudioRuntimeConfig["enabledModelsByProvider"];
+  };
   private readonly redactContext?: RedactContext;
   private readonly bus?: LoggerBus;
 
@@ -198,7 +200,9 @@ export class SubagentManager {
     config: Pick<
       StudioRuntimeConfig,
       "tokenPlanApiKey" | "enabledModels" | "defaultAdapter" | "defaultModel" | "defaultThinkingLevel"
-    >;
+    > & {
+      enabledModelsByProvider?: StudioRuntimeConfig["enabledModelsByProvider"];
+    };
     redactContext?: RedactContext;
     bus?: LoggerBus;
   }) {
@@ -344,6 +348,23 @@ export class SubagentManager {
       );
     }
 
+    const applyEnabledFilter = (
+      models: SubagentModelOption[],
+      enabledIds?: string[] | null,
+    ): SubagentModelOption[] => {
+      if (!enabledIds || enabledIds.length === 0) return models;
+      const byId = new Map(models.map((m) => [m.id, m]));
+      const ordered: SubagentModelOption[] = [];
+      const seen = new Set<string>();
+      for (const id of enabledIds) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const match = byId.get(id);
+        if (match) ordered.push(match);
+      }
+      return ordered.length > 0 ? ordered : models;
+    };
+
     const out: SubagentProviderCatalog[] = [];
 
     if (!filterProvider || filterProvider === "agy-acp") {
@@ -378,11 +399,20 @@ export class SubagentManager {
           });
         }
       }
+      const agyFiltered = applyEnabledFilter(
+        [...mergedModels.values()],
+        this.config.enabledModelsByProvider?.["agy-acp"],
+      );
+      const rawAgyDefault = defaultAcct?.defaultModel ?? defaultAcct?.models[0]?.id;
+      const agyDefault =
+        rawAgyDefault && agyFiltered.some((m) => m.id === rawAgyDefault)
+          ? rawAgyDefault
+          : (agyFiltered[0]?.id ?? rawAgyDefault);
       out.push({
         adapterId: "agy-acp",
         label: "Antigravity ACP",
         available: accounts.some((a) => a.authenticated),
-        defaultModel: defaultAcct?.defaultModel ?? defaultAcct?.models[0]?.id,
+        defaultModel: agyDefault,
         accounts: accounts.map((a) => ({
           id: a.id,
           ...(a.label ? { label: a.label } : {}),
@@ -391,7 +421,7 @@ export class SubagentManager {
           authenticated: a.authenticated,
           ...(a.defaultModel ? { defaultModel: a.defaultModel } : {}),
         })),
-        models: [...mergedModels.values()],
+        models: agyFiltered,
       });
     }
 
@@ -420,11 +450,20 @@ export class SubagentManager {
           });
         }
       }
+      const codexOpenAiFiltered = applyEnabledFilter(
+        [...mergedModels.values()],
+        this.config.enabledModelsByProvider?.["codex-openai"],
+      );
+      const rawCodexDefault = defaultAcct?.defaultModel ?? defaultAcct?.models[0]?.id;
+      const codexOpenAiDefault =
+        rawCodexDefault && codexOpenAiFiltered.some((m) => m.id === rawCodexDefault)
+          ? rawCodexDefault
+          : (codexOpenAiFiltered[0]?.id ?? rawCodexDefault);
       out.push({
         adapterId: "codex-openai",
         label: "Codex (ChatGPT / OpenAI)",
         available: accounts.some((a) => a.authenticated),
-        defaultModel: defaultAcct?.defaultModel ?? defaultAcct?.models[0]?.id,
+        defaultModel: codexOpenAiDefault,
         accounts: accounts.map((a) => ({
           id: a.id,
           ...(a.label ? { label: a.label } : {}),
@@ -433,26 +472,36 @@ export class SubagentManager {
           authenticated: a.authenticated,
           ...(a.defaultModel ? { defaultModel: a.defaultModel } : {}),
         })),
-        models: [...mergedModels.values()],
+        models: codexOpenAiFiltered,
       });
     }
 
     if (!filterProvider || filterProvider === "claude-code") {
       const configured = Boolean(this.claudeCodeService?.isConfigured());
       const models = this.claudeCodeService?.getModels() ?? [];
+      const mapped: SubagentModelOption[] = models.map((m) => ({
+        id: m.id,
+        label: m.label,
+        thinkingLevels:
+          m.supportsEffort === false ? [] : (m.thinkingLevels ?? []).map((t) => t.value),
+        ...(m.defaultThinkingLevel ? { defaultThinkingLevel: m.defaultThinkingLevel } : {}),
+        ...(m.description ? { description: m.description } : {}),
+      }));
+      const claudeFiltered = applyEnabledFilter(
+        mapped,
+        this.config.enabledModelsByProvider?.["claude-code"],
+      );
+      const rawClaudeDefault = this.claudeCodeService?.getDefaultModel() ?? models[0]?.id;
+      const claudeDefault =
+        rawClaudeDefault && claudeFiltered.some((m) => m.id === rawClaudeDefault)
+          ? rawClaudeDefault
+          : (claudeFiltered[0]?.id ?? rawClaudeDefault);
       out.push({
         adapterId: "claude-code",
         label: "Claude Code",
         available: configured,
-        defaultModel: this.claudeCodeService?.getDefaultModel() ?? models[0]?.id,
-        models: models.map((m) => ({
-          id: m.id,
-          label: m.label,
-          thinkingLevels:
-            m.supportsEffort === false ? [] : (m.thinkingLevels ?? []).map((t) => t.value),
-          ...(m.defaultThinkingLevel ? { defaultThinkingLevel: m.defaultThinkingLevel } : {}),
-          ...(m.description ? { description: m.description } : {}),
-        })),
+        defaultModel: claudeDefault,
+        models: claudeFiltered,
       });
     }
 
@@ -465,11 +514,19 @@ export class SubagentManager {
         : {
             models: TOKEN_PLAN_MODELS.map((m) => ({ ...m })),
           };
+      const codexEnabledIds =
+        this.config.enabledModelsByProvider?.codex !== undefined
+          ? this.config.enabledModelsByProvider.codex
+          : this.config.enabledModels;
+      const mappedCodex: SubagentModelOption[] = catalog.models.map((m) => ({
+        id: m.id,
+        label: m.label,
+        thinkingLevels: [],
+        ...(m.notes ? { description: m.notes } : {}),
+      }));
+      const filtered = applyEnabledFilter(mappedCodex, codexEnabledIds);
       const enabledSet =
-        this.config.enabledModels && this.config.enabledModels.length > 0
-          ? new Set(this.config.enabledModels)
-          : null;
-      const filtered = catalog.models.filter((m) => !enabledSet || enabledSet.has(m.id));
+        codexEnabledIds && codexEnabledIds.length > 0 ? new Set(codexEnabledIds) : null;
       const defaultCodex =
         this.config.defaultAdapter === "codex" &&
         (!enabledSet || enabledSet.has(this.config.defaultModel))
@@ -480,12 +537,7 @@ export class SubagentManager {
         label: "Codex (Alibaba Token Plan)",
         available: hasKey,
         defaultModel: defaultCodex,
-        models: filtered.map((m) => ({
-          id: m.id,
-          label: m.label,
-          thinkingLevels: [],
-          ...(m.notes ? { description: m.notes } : {}),
-        })),
+        models: filtered,
       });
     }
 

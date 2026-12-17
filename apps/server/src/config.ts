@@ -6,6 +6,7 @@ import {
   AdapterIdSchema,
   DEFAULT_CLAUDE_CODE_MODELS,
   DEFAULT_PROVIDER_CONCURRENCY_LIMITS,
+  DEFAULT_PROVIDER_ENABLED_MODELS,
   normalizeClaudeBaseUrl,
   type AdapterId,
   type ClaudeCodeAuthMode,
@@ -16,7 +17,9 @@ import {
   type McpTestCacheEntry,
   type NodeConfigOverride,
   type ProviderConcurrencyLimits,
+  type ProviderEnabledModels,
   type ResolvedProviderConcurrencyLimits,
+  type ResolvedProviderEnabledModels,
   type RulePreference,
   type SkillPreference,
 } from "@studio/protocol";
@@ -41,6 +44,7 @@ export interface StoredConfig {
   acpCommand?: string;
   acpArgs?: string;
   enabledModels?: string[] | null;
+  enabledModelsByProvider?: ProviderEnabledModels;
   nodeOverrides?: Record<string, NodeConfigOverride>;
   inlineCodeColor?: InlineCodeColor;
   inlineCodeCustomColor?: string;
@@ -94,6 +98,7 @@ export interface StudioRuntimeConfig {
   acpCommand: string;
   acpArgs: string;
   enabledModels: string[] | null;
+  enabledModelsByProvider: ResolvedProviderEnabledModels;
   nodeOverrides: Record<string, NodeConfigOverride>;
   inlineCodeColor: InlineCodeColor;
   inlineCodeCustomColor: string;
@@ -374,6 +379,32 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
   const claudeDefaultModel =
     stored.claudeCode?.defaultModel?.trim() || claudeModels[0]?.id || "claude-sonnet-4-6";
 
+  const normalizeEnabledList = (raw?: string[] | null): string[] | null => {
+    if (!Array.isArray(raw)) return null;
+    const cleaned = [...new Set(raw.map((id) => id.trim()).filter(Boolean))];
+    return cleaned.length > 0 ? cleaned : null;
+  };
+  const legacyEnabledModels = normalizeEnabledList(stored.enabledModels);
+  const storedByProv = stored.enabledModelsByProvider;
+  const enabledModelsByProvider: ResolvedProviderEnabledModels = {
+    codex:
+      storedByProv?.codex !== undefined
+        ? normalizeEnabledList(storedByProv.codex)
+        : legacyEnabledModels,
+    "codex-openai":
+      storedByProv?.["codex-openai"] !== undefined
+        ? normalizeEnabledList(storedByProv["codex-openai"])
+        : DEFAULT_PROVIDER_ENABLED_MODELS["codex-openai"],
+    "agy-acp":
+      storedByProv?.["agy-acp"] !== undefined
+        ? normalizeEnabledList(storedByProv["agy-acp"])
+        : DEFAULT_PROVIDER_ENABLED_MODELS["agy-acp"],
+    "claude-code":
+      storedByProv?.["claude-code"] !== undefined
+        ? normalizeEnabledList(storedByProv["claude-code"])
+        : DEFAULT_PROVIDER_ENABLED_MODELS["claude-code"],
+  };
+
   return {
     port,
     authToken,
@@ -399,7 +430,8 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
       stored.openCodeServerUrl ?? process.env.OPENCODE_SERVER_URL ?? "http://127.0.0.1:4096",
     acpCommand: stored.acpCommand ?? process.env.ACP_COMMAND ?? "qwen",
     acpArgs: stored.acpArgs ?? process.env.ACP_ARGS ?? "--acp",
-    enabledModels: Array.isArray(stored.enabledModels) ? stored.enabledModels : null,
+    enabledModels: enabledModelsByProvider.codex,
+    enabledModelsByProvider,
     nodeOverrides: stored.nodeOverrides ?? {},
     inlineCodeColor: stored.inlineCodeColor ?? "amber",
     inlineCodeCustomColor: stored.inlineCodeCustomColor ?? "#cabca5",

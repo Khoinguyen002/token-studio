@@ -70,6 +70,23 @@ export function normalizePermissionModeForAdapter(
   return mode;
 }
 
+export function applyEnabledModelOrder<T extends { id: string }>(
+  allModels: T[],
+  enabledIds?: string[] | null,
+): T[] {
+  if (!enabledIds || enabledIds.length === 0) return allModels;
+  const byId = new Map(allModels.map((m) => [m.id, m]));
+  const ordered: T[] = [];
+  const seen = new Set<string>();
+  for (const id of enabledIds) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const match = byId.get(id);
+    if (match) ordered.push(match);
+  }
+  return ordered.length > 0 ? ordered : allModels;
+}
+
 export function collectCodexOpenAiModels(
   status?: CodexOpenAiStatus | null,
 ): CodexOpenAiModelOption[] {

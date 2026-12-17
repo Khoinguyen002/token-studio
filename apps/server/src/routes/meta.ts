@@ -5,6 +5,7 @@ import {
   redactProxyUrl,
 } from "@studio/adapters";
 import {
+  DEFAULT_PROVIDER_ENABLED_MODELS,
   isNightDiscountActive,
   McpScopeSchema,
   ReplaceMcpSecretsBodySchema,
@@ -19,11 +20,13 @@ import {
   UpsertGlobalSkillBodySchema,
   UpsertMcpSecretBodySchema,
   UpsertMcpServerBodySchema,
+  type ConcurrencyProviderKey,
   type McpPrefOverride,
   type McpScope,
   type McpServerConfig,
   type McpTestCacheEntry,
   type PublicMcpSecretEntry,
+  type ResolvedProviderEnabledModels,
   type RulePreference,
 } from "@studio/protocol";
 import type { Hono } from "hono";
@@ -104,6 +107,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       fetchedAt: catalog.fetchedAt,
       totalLiveCount: catalog.totalLiveCount,
       enabledModels: config.enabledModels,
+      enabledModelsByProvider: config.enabledModelsByProvider,
       models: catalog.models,
       multimodalModels: catalog.multimodalModels,
       error: catalog.error,
@@ -126,6 +130,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       acpCommand: config.acpCommand,
       acpArgs: config.acpArgs,
       enabledModels: config.enabledModels,
+      enabledModelsByProvider: config.enabledModelsByProvider,
       nodeOverrides: config.nodeOverrides,
       inlineCodeColor: config.inlineCodeColor,
       inlineCodeCustomColor: config.inlineCodeCustomColor,
@@ -261,16 +266,52 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       config.acpArgs = d.acpArgs;
       toSave.acpArgs = d.acpArgs;
     }
-    if (d.enabledModels !== undefined) {
-      const normalized =
-        d.enabledModels === null
-          ? null
-          : [...new Set(d.enabledModels.map((m) => m.trim()).filter(Boolean))];
-      if (normalized !== null && normalized.length === 0) {
-        return c.json({ error: "Select at least one model or pass null to show all." }, 400);
+    if (d.enabledModels !== undefined || d.enabledModelsByProvider !== undefined) {
+      const nextByProvider: ResolvedProviderEnabledModels = {
+        ...DEFAULT_PROVIDER_ENABLED_MODELS,
+        ...(config.enabledModelsByProvider ?? {}),
+        ...(config.enabledModelsByProvider?.codex === undefined && config.enabledModels !== undefined
+          ? { codex: config.enabledModels }
+          : {}),
+      };
+
+      if (d.enabledModels !== undefined) {
+        const normalized =
+          d.enabledModels === null
+            ? null
+            : [...new Set(d.enabledModels.map((m) => m.trim()).filter(Boolean))];
+        if (normalized !== null && normalized.length === 0) {
+          return c.json({ error: "Select at least one model or pass null to show all." }, 400);
+        }
+        nextByProvider.codex = normalized;
       }
-      config.enabledModels = normalized;
-      toSave.enabledModels = normalized;
+
+      if (d.enabledModelsByProvider !== undefined) {
+        const providerKeys: ConcurrencyProviderKey[] = [
+          "codex",
+          "codex-openai",
+          "agy-acp",
+          "claude-code",
+        ];
+        for (const key of providerKeys) {
+          const val = d.enabledModelsByProvider[key];
+          if (val === undefined) continue;
+          const normalized =
+            val === null ? null : [...new Set(val.map((m) => m.trim()).filter(Boolean))];
+          if (normalized !== null && normalized.length === 0) {
+            return c.json(
+              { error: `Select at least one model for ${key} or pass null to show all.` },
+              400,
+            );
+          }
+          nextByProvider[key] = normalized;
+        }
+      }
+
+      config.enabledModelsByProvider = nextByProvider;
+      config.enabledModels = nextByProvider.codex;
+      toSave.enabledModelsByProvider = nextByProvider;
+      toSave.enabledModels = nextByProvider.codex;
     }
 
     if (d.nodeOverrides !== undefined) {
@@ -333,6 +374,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       acpCommand: config.acpCommand,
       acpArgs: config.acpArgs,
       enabledModels: config.enabledModels,
+      enabledModelsByProvider: config.enabledModelsByProvider,
       nodeOverrides: config.nodeOverrides,
       inlineCodeColor: config.inlineCodeColor,
       inlineCodeCustomColor: config.inlineCodeCustomColor,

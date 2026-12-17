@@ -348,63 +348,62 @@ export function ClaudeCodeSettingsCard({
         onToast(res.error || "Không lấy được danh sách model từ API.", "error");
         return;
       }
-      let addedCount = 0;
+      const byLowerId = new Map<string, ClaudeCodeModelOption>();
+      for (const item of res.models) {
+        byLowerId.set(item.id.toLowerCase(), item);
+      }
+
       let updatedCount = 0;
-      setModels((prev) => {
-        const byLowerId = new Map<string, ClaudeCodeModelOption>();
-        for (const item of res.models) {
-          byLowerId.set(item.id.toLowerCase(), item);
+      const merged = models.map((existing) => {
+        const fetched = byLowerId.get(existing.id.toLowerCase());
+        if (!fetched) return existing;
+        let changed = false;
+        const next: ClaudeCodeModelOption = { ...existing };
+
+        if (fetched.pricing && JSON.stringify(fetched.pricing) !== JSON.stringify(existing.pricing)) {
+          next.pricing = fetched.pricing;
+          changed = true;
         }
-        const merged = prev.map((existing) => {
-          const fetched = byLowerId.get(existing.id.toLowerCase());
-          if (!fetched) return existing;
-          let changed = false;
-          const next: ClaudeCodeModelOption = { ...existing };
-
-          if (fetched.pricing && JSON.stringify(fetched.pricing) !== JSON.stringify(existing.pricing)) {
-            next.pricing = fetched.pricing;
-            changed = true;
-          }
-          if (fetched.contextWindow && fetched.contextWindow !== existing.contextWindow) {
-            next.contextWindow = fetched.contextWindow;
-            changed = true;
-          }
+        if (fetched.contextWindow && fetched.contextWindow !== existing.contextWindow) {
+          next.contextWindow = fetched.contextWindow;
+          changed = true;
+        }
+        if (
+          existing.supportsEffort !== false &&
+          fetched.thinkingLevels &&
+          fetched.thinkingLevels.length > 0 &&
+          JSON.stringify(fetched.thinkingLevels) !== JSON.stringify(existing.thinkingLevels)
+        ) {
+          next.thinkingLevels = fetched.thinkingLevels;
           if (
-            existing.supportsEffort !== false &&
-            fetched.thinkingLevels &&
-            fetched.thinkingLevels.length > 0 &&
-            JSON.stringify(fetched.thinkingLevels) !== JSON.stringify(existing.thinkingLevels)
+            fetched.defaultThinkingLevel &&
+            (!existing.defaultThinkingLevel ||
+              !fetched.thinkingLevels.some((l) => l.value === existing.defaultThinkingLevel))
           ) {
-            next.thinkingLevels = fetched.thinkingLevels;
-            if (
-              fetched.defaultThinkingLevel &&
-              (!existing.defaultThinkingLevel ||
-                !fetched.thinkingLevels.some((l) => l.value === existing.defaultThinkingLevel))
-            ) {
-              next.defaultThinkingLevel = fetched.defaultThinkingLevel;
-            }
-            changed = true;
+            next.defaultThinkingLevel = fetched.defaultThinkingLevel;
           }
-          if (
-            fetched.label &&
-            fetched.label !== fetched.id &&
-            existing.label === existing.id &&
-            fetched.label !== existing.label
-          ) {
-            next.label = fetched.label;
-            changed = true;
-          }
-          if (changed) updatedCount += 1;
-          return next;
-        });
-
-        const existingIds = new Set(prev.map((m) => m.id.toLowerCase()));
-        const additions = res.models.filter((m) => !existingIds.has(m.id.toLowerCase()));
-        addedCount = additions.length;
-        if (additions.length === 0 && updatedCount === 0) return prev;
-        return [...merged, ...additions];
+          changed = true;
+        }
+        if (
+          fetched.label &&
+          fetched.label !== fetched.id &&
+          existing.label === existing.id &&
+          fetched.label !== existing.label
+        ) {
+          next.label = fetched.label;
+          changed = true;
+        }
+        if (changed) updatedCount += 1;
+        return next;
       });
-      setDirty(true);
+
+      const existingIds = new Set(models.map((m) => m.id.toLowerCase()));
+      const additions = res.models.filter((m) => !existingIds.has(m.id.toLowerCase()));
+      const addedCount = additions.length;
+      if (addedCount > 0 || updatedCount > 0) {
+        setModels([...merged, ...additions]);
+        setDirty(true);
+      }
       const pricedNote =
         typeof res.pricedModelsCount === "number" && res.pricedModelsCount > 0
           ? ` (${res.pricedModelsCount} model có giá${res.pricingSource === "gamikey-web" ? " từ Gamikey" : ""})`

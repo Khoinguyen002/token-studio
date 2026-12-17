@@ -12,6 +12,7 @@ import type {
   ClaudeCodeStatus,
   CodexOpenAiAccountSummary,
   CodexOpenAiStatus,
+  TokenPlanModel,
 } from "@studio/protocol";
 import {
   Check,
@@ -35,6 +36,7 @@ import { api, type EgressProxyProbeResponse, type SettingsResponse } from "../li
 import { cn } from "../lib/cn";
 import { AgyOrchestratorConfigPanel } from "./AgyOrchestratorConfigPanel";
 import { ClaudeCodeSettingsCard } from "./ClaudeCodeSettingsCard";
+import { ProviderModelsPickerSection } from "./ProviderModelsPickerSection";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
 
@@ -42,12 +44,17 @@ export interface RuntimeSettingsTabProps {
   settings: SettingsResponse | null;
   onSettingsChange: (updater: (prev: SettingsResponse | null) => SettingsResponse | null) => void;
   adapters: AdapterStatus[];
+  models: TokenPlanModel[];
+  nightDiscountActive: boolean;
+  onRefreshModels?: () => Promise<void>;
   codexOpenAiStatus?: CodexOpenAiStatus | null;
   codexOpenAiStatusLoading?: boolean;
   onRefreshCodexOpenAiStatus?: (force?: boolean) => void;
   codexOpenAiQuotaLoading?: boolean;
   onRefreshCodexOpenAiQuota?: (force?: boolean, accountId?: string) => void;
   onCodexOpenAiStatusChange?: (status: CodexOpenAiStatus | null) => void;
+  agyStatus?: AgyNodeStatus | null;
+  agyStatusLoading?: boolean;
   onAgyHubChanged?: () => void;
   onAgyOrchestratorChanged?: (orchestrator: AgyOrchestratorConfig, status?: AgyNodeStatus) => void;
   claudeCodeStatus?: ClaudeCodeStatus | null;
@@ -211,12 +218,17 @@ export function RuntimeSettingsTab({
   settings,
   onSettingsChange,
   adapters,
+  models,
+  nightDiscountActive,
+  onRefreshModels,
   codexOpenAiStatus = null,
   codexOpenAiStatusLoading = false,
   onRefreshCodexOpenAiStatus,
   codexOpenAiQuotaLoading = false,
   onRefreshCodexOpenAiQuota,
   onCodexOpenAiStatusChange,
+  agyStatus = null,
+  agyStatusLoading = false,
   onAgyHubChanged,
   onAgyOrchestratorChanged,
   claudeCodeStatus = null,
@@ -1497,7 +1509,29 @@ export function RuntimeSettingsTab({
         </div>
       </div>
 
-      {/* SECTION 2: NETWORK & SECRETS */}
+      {/* SECTION 2: VISIBLE MODELS IN CHAT & SUBAGENTS (ALL 4 PROVIDERS) */}
+      <ProviderModelsPickerSection
+        settings={settings}
+        onSettingsChange={onSettingsChange}
+        models={models}
+        nightDiscountActive={nightDiscountActive}
+        onRefreshModels={onRefreshModels}
+        claudeCodeStatus={claudeCodeStatus}
+        claudeCodeLoading={claudeCodeLoading}
+        onRefreshClaudeCode={onRefreshClaudeCode}
+        agyStatus={agyHubStatus ?? agyStatus}
+        agyStatusLoading={agyStatusLoading || agyHubBusy === "refresh"}
+        onRefreshAgyStatus={(force) => {
+          void refreshAgyHubStatus(force ?? true);
+        }}
+        codexOpenAiStatus={codexOpenAiStatus}
+        codexOpenAiStatusLoading={codexOpenAiStatusLoading}
+        onRefreshCodexOpenAiStatus={onRefreshCodexOpenAiStatus}
+        onSaved={onSaved}
+        onToast={onToast}
+      />
+
+      {/* SECTION 3: NETWORK & SECRETS */}
       <div className="space-y-2.5">
         <SectionLabel>Mạng & Secrets</SectionLabel>
 

@@ -666,7 +666,44 @@ export class ClaudeCodeService {
   async getStatus(opts?: { force?: boolean }): Promise<ClaudeCodeStatus> {
     const bin = await this.checkBinary(Boolean(opts?.force));
     const cc = this.config.claudeCode;
-    const models = this.getModels();
+    const models = this.getModels().map((m) => ({
+      ...m,
+      ...(m.pricing ? { pricing: { ...m.pricing } } : {}),
+    }));
+
+    if (
+      this.isConfigured() &&
+      (this.isGamikeyHost(cc.baseUrl) || Boolean(this.pricingPageUrlOverride)) &&
+      models.some((m) => !m.pricing)
+    ) {
+      const pricingMap = await this.loadGamikeyPricingMap();
+      if (pricingMap.size > 0) {
+        let enrichedAny = false;
+        for (const m of models) {
+          const match = pricingMap.get(m.id.toLowerCase());
+          if (!match) continue;
+          if (!m.pricing) {
+            m.pricing = { ...match.pricing };
+            enrichedAny = true;
+          }
+          if (
+            match.contextWindow &&
+            (!m.contextWindow || m.contextWindow === 200_000) &&
+            m.contextWindow !== match.contextWindow
+          ) {
+            m.contextWindow = match.contextWindow;
+            enrichedAny = true;
+          }
+        }
+        if (enrichedAny && this.config.claudeCode.models.length > 0) {
+          this.config.claudeCode.models = models.map((m) => ({
+            ...m,
+            ...(m.pricing ? { pricing: { ...m.pricing } } : {}),
+          }));
+        }
+      }
+    }
+
     const defaultModel = models.some((m) => m.id === cc.defaultModel)
       ? cc.defaultModel
       : (models[0]?.id ?? "claude-sonnet-4-6");

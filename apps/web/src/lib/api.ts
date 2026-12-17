@@ -45,6 +45,7 @@ import type {
   PermissionMode,
   ProjectRecord,
   ProviderConcurrencyLimits,
+  ProviderEnabledModels,
   PublicMcpSecretEntry,
   PublicMcpServerConfig,
   QueuedMessage,
@@ -52,6 +53,7 @@ import type {
   RemoteNodeExecResult,
   RemoteNodeSummary,
   ResolvedProviderConcurrencyLimits,
+  ResolvedProviderEnabledModels,
   RevertSessionResult,
   ScheduledJobSummary,
   SessionContextStats,
@@ -235,6 +237,7 @@ export interface SettingsResponse {
   acpCommand: string;
   acpArgs: string;
   enabledModels: string[] | null;
+  enabledModelsByProvider?: ResolvedProviderEnabledModels;
   nodeOverrides: Record<string, NodeConfigOverride>;
   inlineCodeColor: "coastal" | "amber" | "zinc" | "accent" | "custom";
   inlineCodeCustomColor: string;
@@ -290,6 +293,7 @@ export const api = {
       fetchedAt: number | null;
       totalLiveCount: number;
       enabledModels: string[] | null;
+      enabledModelsByProvider?: ResolvedProviderEnabledModels;
       models: TokenPlanModel[];
       multimodalModels?: TokenPlanModel[];
       error?: string;
@@ -306,6 +310,7 @@ export const api = {
     acpCommand?: string;
     acpArgs?: string;
     enabledModels?: string[] | null;
+    enabledModelsByProvider?: ProviderEnabledModels;
     nodeOverrides?: Record<string, NodeConfigOverride>;
     inlineCodeColor?: "coastal" | "amber" | "zinc" | "accent" | "custom";
     inlineCodeCustomColor?: string;

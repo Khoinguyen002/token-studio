@@ -6,6 +6,7 @@ import test from "node:test";
 import { AdapterRegistry, ProviderConcurrencyPool } from "@studio/adapters";
 import { Hono } from "hono";
 import { AgentSessionManager } from "../../dist/agent/sessions.js";
+import { invalidateStoredConfigCache } from "../../dist/config.js";
 import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
 import { StudioRepository } from "../../dist/db/repository.js";
 import { registerMetaRoutes } from "../../dist/routes/meta.js";
@@ -81,6 +82,7 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "studio-concurrency-meta-"));
   const prevConfigDir = process.env.STUDIO_CONFIG_DIR;
   process.env.STUDIO_CONFIG_DIR = tmpRoot;
+  invalidateStoredConfigCache();
   const db = openStudioDatabase(path.join(tmpRoot, "studio.db"));
   const repo = new StudioRepository(db);
   const registry = new AdapterRegistry({
@@ -105,6 +107,12 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
     acpCommand: "qwen",
     acpArgs: "--acp",
     enabledModels: null,
+    enabledModelsByProvider: {
+      codex: null,
+      "codex-openai": null,
+      "agy-acp": null,
+      "claude-code": null,
+    },
     nodeOverrides: {},
     inlineCodeColor: "amber",
     inlineCodeCustomColor: "#cabca5",
@@ -156,8 +164,61 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
       "agy-acp": { active: 0, queued: 0, max: 5 },
       "claude-code": { active: 0, queued: 0, max: 6 },
     });
+
+    // Per-provider enabledModelsByProvider persistence, validation, and legacy codex sync
+    const emptyErrRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        enabledModelsByProvider: { "claude-code": [] },
+      }),
+    });
+    assert.equal(emptyErrRes.status, 400);
+
+    const saveModelsRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        enabledModelsByProvider: {
+          "claude-code": ["claude-sonnet-5-5", "claude-opus-4-6", "claude-sonnet-5-5"],
+          "agy-acp": ["gemini-4-neon"],
+          "codex-openai": ["gpt-5.4"],
+          codex: ["glm-5.3"],
+        },
+      }),
+    });
+    assert.equal(saveModelsRes.status, 200);
+    const saveModelsJson = await saveModelsRes.json();
+    assert.deepEqual(saveModelsJson.enabledModelsByProvider, {
+      codex: ["glm-5.3"],
+      "codex-openai": ["gpt-5.4"],
+      "agy-acp": ["gemini-4-neon"],
+      "claude-code": ["claude-sonnet-5-5", "claude-opus-4-6"],
+    });
+    assert.deepEqual(saveModelsJson.enabledModels, ["glm-5.3"]);
+
+    const getSettingsJson = await (await app.request("/api/settings")).json();
+    assert.deepEqual(getSettingsJson.enabledModelsByProvider, saveModelsJson.enabledModelsByProvider);
+    const getModelsJson = await (await app.request("/api/models")).json();
+    assert.deepEqual(getModelsJson.enabledModelsByProvider, saveModelsJson.enabledModelsByProvider);
+
+    // Reset one provider to null and verify legacy enabledModels stays synced
+    const resetRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        enabledModelsByProvider: { "claude-code": null, codex: null },
+      }),
+    });
+    assert.equal(resetRes.status, 200);
+    const resetJson = await resetRes.json();
+    assert.equal(resetJson.enabledModelsByProvider["claude-code"], null);
+    assert.equal(resetJson.enabledModelsByProvider.codex, null);
+    assert.equal(resetJson.enabledModels, null);
+    assert.deepEqual(resetJson.enabledModelsByProvider["agy-acp"], ["gemini-4-neon"]);
   } finally {
     closeStudioDatabase(db);
+    invalidateStoredConfigCache();
     if (prevConfigDir === undefined) delete process.env.STUDIO_CONFIG_DIR;
     else process.env.STUDIO_CONFIG_DIR = prevConfigDir;
     fs.rmSync(tmpRoot, { recursive: true, force: true });

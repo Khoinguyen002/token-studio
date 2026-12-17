@@ -151,6 +151,28 @@ export const DEFAULT_PROVIDER_CONCURRENCY_LIMITS: ResolvedProviderConcurrencyLim
   "claude-code": 4,
 };
 
+export const ProviderEnabledModelsSchema = z.object({
+  codex: z.array(z.string().min(1)).nullable().optional(),
+  "codex-openai": z.array(z.string().min(1)).nullable().optional(),
+  "agy-acp": z.array(z.string().min(1)).nullable().optional(),
+  "claude-code": z.array(z.string().min(1)).nullable().optional(),
+});
+export type ProviderEnabledModels = z.infer<typeof ProviderEnabledModelsSchema>;
+
+export interface ResolvedProviderEnabledModels {
+  codex: string[] | null;
+  "codex-openai": string[] | null;
+  "agy-acp": string[] | null;
+  "claude-code": string[] | null;
+}
+
+export const DEFAULT_PROVIDER_ENABLED_MODELS: ResolvedProviderEnabledModels = {
+  codex: null,
+  "codex-openai": null,
+  "agy-acp": null,
+  "claude-code": null,
+};
+
 export const UpdateSettingsSchema = z.object({
   defaultAdapter: AdapterIdSchema.optional(),
   defaultModel: z.string().trim().min(1).max(120).optional(),
@@ -162,6 +184,7 @@ export const UpdateSettingsSchema = z.object({
   acpCommand: z.string().min(1).optional(),
   acpArgs: z.string().optional(),
   enabledModels: z.array(z.string().min(1)).nullable().optional(),
+  enabledModelsByProvider: ProviderEnabledModelsSchema.optional(),
   /** Per-remote-node config layer: global > node > project inheritance. */
   nodeOverrides: z.record(z.string().min(1), NodeConfigOverrideSchema).optional(),
   inlineCodeColor: InlineCodeColorSchema.optional(),

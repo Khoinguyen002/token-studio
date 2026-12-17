@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  applyEnabledModelOrder,
   buildProviderModelsCatalog,
   formatDefaultModelSummary,
   normalizePermissionModeForAdapter,
@@ -237,4 +238,19 @@ test("formatDefaultModelSummary & normalizePermissionModeForAdapter produce expe
     thinkingLevel: "high",
     source: "global",
   });
+});
+
+test("applyEnabledModelOrder filters, preserves custom order, and falls back safely", () => {
+  const catalog = [
+    { id: "m1", label: "M1" },
+    { id: "m2", label: "M2" },
+    { id: "m3", label: "M3" },
+  ];
+  assert.deepEqual(applyEnabledModelOrder(catalog, null), catalog);
+  assert.deepEqual(applyEnabledModelOrder(catalog, []), catalog);
+  assert.deepEqual(
+    applyEnabledModelOrder(catalog, ["m3", "stale-id", "m1", "m3"]).map((m) => m.id),
+    ["m3", "m1"],
+  );
+  assert.deepEqual(applyEnabledModelOrder(catalog, ["nonexistent-only"]), catalog);
 });

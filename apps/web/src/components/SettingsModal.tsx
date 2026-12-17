@@ -18,28 +18,21 @@ import {
   type TokenPlanModel,
 } from "@studio/protocol";
 import {
-  ArrowDown,
-  ArrowRight,
-  ArrowUp,
   Bell,
   BookOpen,
   Cpu,
   FolderGit2,
   Globe,
-  GripVertical,
   ListChecks,
   Plug,
-  Plus,
   RefreshCw,
   RotateCcw,
   Save,
   ScrollText,
-  Search,
   Server,
   SlidersHorizontal,
   Smartphone,
   Sparkles,
-  Trash2,
   X,
 } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
@@ -72,7 +65,6 @@ export type SettingsDomainSubTab = "general" | "runtime" | "skills" | "rules" | 
 export type SettingsTab =
   | "global"
   | "projects"
-  | "models"
   | "observability"
   | "notifications"
   | "mobile"
@@ -203,16 +195,6 @@ function chipFgFor(hex: string): string {
   const n = parseInt(hex.slice(1), 16);
   const lum = (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
   return lum > 0.35 ? hex : `color-mix(in srgb, ${hex} 45%, white)`;
-}
-
-interface DragPayload {
-  id: string;
-  from: "left" | "right";
-}
-
-interface DropIndicator {
-  targetId: string;
-  position: "before" | "after";
 }
 
 export function SettingsModal({
@@ -361,14 +343,6 @@ export function SettingsModal({
     ...DEFAULT_PROVIDER_CONCURRENCY_LIMITS,
   });
 
-  // Transfer table state for Visible Models (ordered)
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [leftSearch, setLeftSearch] = useState("");
-  const dragRef = useRef<DragPayload | null>(null);
-  const [draggingId, setDraggingId] = useState<string | null>(null);
-  const [dropIndicator, setDropIndicator] = useState<DropIndicator | null>(null);
-  const [overZone, setOverZone] = useState<"left" | "right" | null>(null);
-
   // Project-level override draft state
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [projInheritModel, setProjInheritModel] = useState(true);
@@ -400,7 +374,6 @@ export function SettingsModal({
   >("amber");
   const [inlineCodeCustomColor, setInlineCodeCustomColor] = useState("#cabca5");
 
-  const modelById = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
   const providerModelsCatalog = useMemo(
     () =>
       buildProviderModelsCatalog({
@@ -485,8 +458,6 @@ export function SettingsModal({
 
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
-  const modelsRef = useRef(models);
-  modelsRef.current = models;
   const nodesRef = useRef(nodes);
   nodesRef.current = nodes;
   const activeProjectIdRef = useRef(activeProjectId);
@@ -519,7 +490,6 @@ export function SettingsModal({
     setProjectSubTab(
       initialTab === "projects" && initialSubTab !== "runtime" ? initialSubTab : "general",
     );
-    setLeftSearch("");
     void loadGlobalExtensionsRef.current(false);
     if (!codexStatusRef.current) {
       onRefreshCodexRef.current?.(false);
@@ -569,14 +539,6 @@ export function SettingsModal({
         setNodeOverrides(s.nodeOverrides ?? {});
         setInlineCodeColor(s.inlineCodeColor ?? "amber");
         setInlineCodeCustomColor(s.inlineCodeCustomColor ?? "#cabca5");
-        const latestModels = modelsRef.current;
-        if (s.enabledModels && s.enabledModels.length > 0) {
-          const knownIds = new Set(latestModels.map((m) => m.id));
-          const valid = s.enabledModels.filter((id) => knownIds.has(id));
-          setSelectedIds(valid.length > 0 ? valid : latestModels.map((m) => m.id));
-        } else {
-          setSelectedIds(latestModels.map((m) => m.id));
-        }
       })
       .catch((err) => {
         onToastRef.current(err instanceof Error ? err.message : "Failed to load settings", "error");
@@ -715,89 +677,6 @@ export function SettingsModal({
       : nodeText;
   }, [systemPrompt, nodePromptOverride, nodeInheritPrompt]);
 
-  // Transfer table derived lists
-  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
-  const selectedModels = useMemo(
-    () =>
-      selectedIds
-        .map((id) => modelById.get(id))
-        .filter((m): m is TokenPlanModel => Boolean(m)),
-    [selectedIds, modelById],
-  );
-
-  const availableModels = useMemo(() => {
-    const q = leftSearch.trim().toLowerCase();
-    return models.filter((m) => {
-      if (selectedSet.has(m.id)) return false;
-      if (!q) return true;
-      return (
-        m.label.toLowerCase().includes(q) ||
-        m.id.toLowerCase().includes(q) ||
-        m.vendor.toLowerCase().includes(q)
-      );
-    });
-  }, [models, selectedSet, leftSearch]);
-
-  const emptySelection = selectedModels.length === 0;
-  const isDefaultAllOrder =
-    selectedModels.length === models.length &&
-    models.every((m, idx) => selectedModels[idx]?.id === m.id);
-
-  const addModelAt = (id: string, targetId?: string, position: "before" | "after" = "after") => {
-    setSelectedIds((prev) => {
-      const next = prev.filter((item) => item !== id);
-      if (!targetId) {
-        next.push(id);
-        return next;
-      }
-      const targetIdx = next.indexOf(targetId);
-      if (targetIdx === -1) {
-        next.push(id);
-        return next;
-      }
-      const insertIdx = position === "before" ? targetIdx : targetIdx + 1;
-      next.splice(insertIdx, 0, id);
-      return next;
-    });
-  };
-
-  const removeModel = (id: string) => {
-    setSelectedIds((prev) => prev.filter((item) => item !== id));
-  };
-
-  const nudgeModel = (id: string, delta: -1 | 1) => {
-    setSelectedIds((prev) => {
-      const idx = prev.indexOf(id);
-      if (idx === -1) return prev;
-      const nextIdx = idx + delta;
-      if (nextIdx < 0 || nextIdx >= prev.length) return prev;
-      const copy = [...prev];
-      const [moved] = copy.splice(idx, 1);
-      copy.splice(nextIdx, 0, moved!);
-      return copy;
-    });
-  };
-
-  const clearDragState = () => {
-    dragRef.current = null;
-    setDraggingId(null);
-    setDropIndicator(null);
-    setOverZone(null);
-  };
-
-  const handleRefreshModels = async () => {
-    if (!onRefreshModels || refreshingModels) return;
-    setRefreshingModels(true);
-    try {
-      await onRefreshModels();
-      onToast("Đã đồng bộ danh sách model mới nhất từ Alibaba Token Plan.", "success");
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Failed to refresh models", "error");
-    } finally {
-      setRefreshingModels(false);
-    }
-  };
-
   const handleRefreshAllProviders = async () => {
     setRefreshingModels(true);
     try {
@@ -805,6 +684,7 @@ export function SettingsModal({
         onRefreshModels?.(),
         Promise.resolve(onRefreshCodexOpenAiStatus?.(true)),
         Promise.resolve(onRefreshAgyStatus?.(true)),
+        Promise.resolve(onRefreshClaudeCodeStatus?.(true)),
       ]);
       onToast("Đã đồng bộ danh sách model từ tất cả providers.", "success");
     } catch (err) {
@@ -815,10 +695,6 @@ export function SettingsModal({
   };
 
   const handleSaveGlobal = async () => {
-    if (emptySelection) {
-      onToast("Chọn ít nhất 1 model sang cột Selected hoặc bấm All trước khi lưu.", "warning");
-      return;
-    }
     setSaving(true);
     try {
       const savedThinking =
@@ -857,7 +733,6 @@ export function SettingsModal({
         systemPrompt,
         maxConcurrentAgents: sanitizedLimits.codex,
         providerConcurrencyLimits: sanitizedLimits,
-        enabledModels: isDefaultAllOrder ? null : selectedModels.map((m) => m.id),
         inlineCodeColor,
         inlineCodeCustomColor,
       });
@@ -947,7 +822,7 @@ export function SettingsModal({
     [projInheritedSelection, providerModelsCatalog],
   );
   const providersLoading = Boolean(
-    refreshingModels || codexOpenAiStatusLoading || agyStatusLoading,
+    refreshingModels || codexOpenAiStatusLoading || agyStatusLoading || claudeCodeStatusLoading,
   );
 
   const tabs: Array<{ id: SettingsTab; label: string; icon: typeof Globe; badge?: string }> = [
@@ -958,12 +833,6 @@ export function SettingsModal({
       label: "Projects",
       icon: FolderGit2,
       badge: projects.length > 0 ? String(projects.length) : undefined,
-    },
-    {
-      id: "models",
-      label: "Models",
-      icon: Sparkles,
-      badge: `${selectedModels.length}/${models.length}`,
     },
     { id: "notifications", label: "Notifications", icon: Bell },
     { id: "mobile", label: "Android App", icon: Smartphone },
@@ -1331,12 +1200,17 @@ export function SettingsModal({
                 settings={settings}
                 onSettingsChange={setSettings}
                 adapters={adapters}
+                models={models}
+                nightDiscountActive={nightDiscountActive}
+                onRefreshModels={onRefreshModels}
                 codexOpenAiStatus={codexOpenAiStatus}
                 codexOpenAiStatusLoading={codexOpenAiStatusLoading}
                 onRefreshCodexOpenAiStatus={onRefreshCodexOpenAiStatus}
                 codexOpenAiQuotaLoading={codexOpenAiQuotaLoading}
                 onRefreshCodexOpenAiQuota={onRefreshCodexOpenAiQuota}
                 onCodexOpenAiStatusChange={onCodexOpenAiStatusChange}
+                agyStatus={agyStatus}
+                agyStatusLoading={agyStatusLoading}
                 onAgyHubChanged={onAgyHubChanged}
                 onAgyOrchestratorChanged={onAgyOrchestratorChanged}
                 claudeCodeStatus={claudeCodeStatus}
@@ -1656,293 +1530,6 @@ export function SettingsModal({
           </div>
         )}
 
-        {/* TAB 3: MODELS — DRAG & DROP TRANSFER TABLE */}
-        {activeTab === "models" && (
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="space-y-0.5">
-                <div className="text-xs font-semibold text-zinc-200 flex flex-wrap items-center gap-2">
-                  <span>
-                    Visible Models in Chat ({selectedModels.length}/{models.length})
-                  </span>
-                  <span
-                    className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
-                      nightDiscountActive
-                        ? "bg-amber-500/15 border-amber-400/30 text-amber-300"
-                        : "bg-white/[0.04] border-white/[0.08] text-zinc-400"
-                    }`}
-                  >
-                    {nightDiscountActive
-                      ? "Night Discount Active (21:00–07:00 VN)"
-                      : "Night Discount: 21:00–07:00 VN"}
-                  </span>
-                </div>
-                <p className="text-[11px] text-zinc-500">
-                  Kéo từ cột All sang Selected để hiển thị trong chat; kéo hoặc dùng mũi tên ở cột Selected để đổi thứ tự.
-                </p>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Button size="sm" variant="secondary" onClick={() => setSelectedIds(models.map((m) => m.id))} className="gap-1">
-                  <ArrowRight className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                  <span>All</span>
-                </Button>
-                <Button size="sm" variant="secondary" onClick={() => setSelectedIds([])} className="gap-1">
-                  <Trash2 className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                  <span>Clear</span>
-                </Button>
-                {onRefreshModels && (
-                  <Button
-                    size="icon-sm"
-                    variant="secondary"
-                    disabled={refreshingModels}
-                    onClick={() => void handleRefreshModels()}
-                    title="Sync latest models from Alibaba Token Plan"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 sm:w-3 sm:h-3 ${refreshingModels ? "animate-spin" : ""}`} />
-                  </Button>
-                )}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {/* Left Column: All / Available Models */}
-              <div
-                onDragOver={(e) => {
-                  if (dragRef.current?.from === "right") {
-                    e.preventDefault();
-                    e.dataTransfer.dropEffect = "move";
-                    setOverZone("left");
-                    setDropIndicator(null);
-                  }
-                }}
-                onDragLeave={() => {
-                  setOverZone((curr) => (curr === "left" ? null : curr));
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  const payload = dragRef.current;
-                  if (payload?.from === "right") {
-                    removeModel(payload.id);
-                  }
-                  clearDragState();
-                }}
-                className={`rounded-xl border flex flex-col bg-agy-sidebar/70 transition-colors ${
-                  overZone === "left"
-                    ? "border-rose-400/50 bg-rose-950/10"
-                    : "border-white/[0.07]"
-                }`}
-              >
-                <div className="px-2.5 py-2 border-b border-white/[0.06] flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-zinc-300">
-                    All ({availableModels.length})
-                  </span>
-                  <div className="relative flex-1 max-w-44">
-                    <Search className="w-3 h-3 text-zinc-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      value={leftSearch}
-                      onChange={(e) => setLeftSearch(e.target.value)}
-                      placeholder="Filter..."
-                      className="w-full bg-agy-surface border border-white/[0.08] rounded-lg pl-6 pr-2 py-1.5 sm:py-0.5 text-base sm:text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-amber-400/50"
-                    />
-                  </div>
-                </div>
-
-                <div className="p-1.5 space-y-1 h-80 overflow-y-auto">
-                  {availableModels.length === 0 ? (
-                    <div className="h-full flex items-center justify-center text-[11px] text-zinc-500 px-3 text-center">
-                      {leftSearch.trim()
-                        ? "Không khớp model nào"
-                        : "Tất cả model đã nằm bên Selected (kéo về đây để ẩn)"}
-                    </div>
-                  ) : (
-                    availableModels.map((m) => (
-                      <div
-                        key={m.id}
-                        draggable
-                        onDragStart={(e) => {
-                          dragRef.current = { id: m.id, from: "left" };
-                          setDraggingId(m.id);
-                          e.dataTransfer.effectAllowed = "move";
-                          e.dataTransfer.setData("text/plain", m.id);
-                        }}
-                        onDragEnd={clearDragState}
-                        onDoubleClick={() => addModelAt(m.id)}
-                        className={`group flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-white/[0.06] bg-agy-surface/75 hover:bg-agy-elevated hover:border-white/[0.12] text-xs cursor-grab active:cursor-grabbing select-none ${
-                          draggingId === m.id ? "opacity-45" : ""
-                        }`}
-                      >
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <GripVertical className="w-3.5 h-3.5 text-zinc-600 group-hover:text-zinc-400 shrink-0" />
-                          <span className="truncate text-zinc-200 font-medium">{m.label}</span>
-                        </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-white/[0.06] text-zinc-400">
-                            {m.tier}
-                          </span>
-                          {nightDiscountActive && m.nightDiscountPercent && (
-                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-300">
-                              -{m.nightDiscountPercent}%
-                            </span>
-                          )}
-                          <Button
-                            variant="bare"
-                            size="icon-2xs"
-                            onClick={() => addModelAt(m.id)}
-                            title="Add to Selected"
-                            className="text-zinc-400 hover:bg-amber-500/20 hover:text-amber-300"
-                          >
-                            <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                          </Button>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-
-              {/* Right Column: Selected Models (Ordered) */}
-              <div
-                onDragOver={(e) => {
-                  if (dragRef.current) {
-                    e.preventDefault();
-                    e.dataTransfer.dropEffect = "move";
-                    setOverZone("right");
-                  }
-                }}
-                onDragLeave={(e) => {
-                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                    setOverZone((curr) => (curr === "right" ? null : curr));
-                    setDropIndicator(null);
-                  }
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  const payload = dragRef.current;
-                  if (payload) {
-                    addModelAt(
-                      payload.id,
-                      dropIndicator?.targetId,
-                      dropIndicator?.position ?? "after",
-                    );
-                  }
-                  clearDragState();
-                }}
-                className={`rounded-xl border flex flex-col bg-agy-sidebar/70 transition-colors ${
-                  overZone === "right"
-                    ? "border-amber-400/50 bg-amber-500/10"
-                    : "border-white/[0.07]"
-                }`}
-              >
-                <div className="px-2.5 py-2 border-b border-white/[0.06] flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-amber-300">
-                    Selected ({selectedModels.length})
-                  </span>
-                  <span className="text-[10px] text-zinc-500">Thứ tự dropdown chat</span>
-                </div>
-
-                <div className="p-1.5 space-y-1 h-80 overflow-y-auto">
-                  {selectedModels.length === 0 ? (
-                    <div className="h-full flex items-center justify-center text-[11px] text-zinc-500 px-3 text-center border border-dashed border-white/[0.08] rounded-lg">
-                      Kéo model từ cột All bên trái thả vào đây
-                    </div>
-                  ) : (
-                    selectedModels.map((m, idx) => {
-                      const showBefore =
-                        dropIndicator?.targetId === m.id && dropIndicator.position === "before";
-                      const showAfter =
-                        dropIndicator?.targetId === m.id && dropIndicator.position === "after";
-                      return (
-                        <div
-                          key={m.id}
-                          draggable
-                          onDragStart={(e) => {
-                            dragRef.current = { id: m.id, from: "right" };
-                            setDraggingId(m.id);
-                            e.dataTransfer.effectAllowed = "move";
-                            e.dataTransfer.setData("text/plain", m.id);
-                          }}
-                          onDragOver={(e) => {
-                            if (!dragRef.current || dragRef.current.id === m.id) return;
-                            e.preventDefault();
-                            e.stopPropagation();
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            const position =
-                              e.clientY - rect.top < rect.height / 2 ? "before" : "after";
-                            setOverZone("right");
-                            setDropIndicator({ targetId: m.id, position });
-                          }}
-                          onDrop={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            const payload = dragRef.current;
-                            if (payload && payload.id !== m.id) {
-                              const rect = e.currentTarget.getBoundingClientRect();
-                              const position =
-                                e.clientY - rect.top < rect.height / 2 ? "before" : "after";
-                              addModelAt(payload.id, m.id, position);
-                            }
-                            clearDragState();
-                          }}
-                          onDragEnd={clearDragState}
-                          className={`group flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-amber-400/25 bg-agy-surface hover:border-amber-400/45 text-xs cursor-grab active:cursor-grabbing select-none ${
-                            draggingId === m.id ? "opacity-45" : ""
-                          } ${showBefore ? "border-t-2 border-t-amber-400" : ""} ${
-                            showAfter ? "border-b-2 border-b-amber-400" : ""
-                          }`}
-                        >
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <GripVertical className="w-3.5 h-3.5 text-zinc-500 group-hover:text-amber-300 shrink-0" />
-                            <span className="text-[10px] font-mono text-zinc-500 w-4 text-right shrink-0">
-                              {idx + 1}.
-                            </span>
-                            <span className="truncate text-zinc-100 font-medium">{m.label}</span>
-                          </div>
-                          <div className="flex items-center gap-0.5 shrink-0">
-                            {nightDiscountActive && m.nightDiscountPercent && (
-                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-300 mr-0.5">
-                                -{m.nightDiscountPercent}%
-                              </span>
-                            )}
-                            <Button
-                              variant="bare"
-                              size="icon-2xs"
-                              disabled={idx === 0}
-                              onClick={() => nudgeModel(m.id, -1)}
-                              title="Move up"
-                              className="text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
-                            >
-                              <ArrowUp className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                            </Button>
-                            <Button
-                              variant="bare"
-                              size="icon-2xs"
-                              disabled={idx === selectedModels.length - 1}
-                              onClick={() => nudgeModel(m.id, 1)}
-                              title="Move down"
-                              className="text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
-                            >
-                              <ArrowDown className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                            </Button>
-                            <Button
-                              variant="bare"
-                              size="icon-2xs"
-                              onClick={() => removeModel(m.id)}
-                              title="Remove from Selected"
-                              className="text-zinc-400 hover:bg-rose-500/15 hover:text-rose-300"
-                            >
-                              <X className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                            </Button>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
         {/* TAB: NODES — middle layer of global > node > project */}
         {activeTab === "nodes" && (
           <div className="space-y-3">
@@ -2249,7 +1836,7 @@ export function SettingsModal({
             <Button
               variant="primary"
               size="md"
-              disabled={saving || emptySelection}
+              disabled={saving}
               onClick={() => void handleSaveGlobal()}
               className="gap-1.5 font-semibold"
             >

@@ -938,6 +938,32 @@ test("ClaudeCodeService enriches pricing + context via pricingPageUrlOverride an
     const putJson = await putRes.json();
     assert.equal(putJson.status.models[0].pricing.inputPerMillion, 2);
 
+    // 1b. getStatus() auto-enriches pre-existing saved Gamikey models that lacked pricing & 1M context
+    await app.request("/api/claude-code/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        models: [
+          {
+            id: "claude-sonnet-5-5",
+            label: "Claude Sonnet 5.5",
+            contextWindow: 200_000,
+            supportsEffort: true,
+          },
+        ],
+        defaultModel: "claude-sonnet-5-5",
+      }),
+    });
+    const enrichedStatusJson = await (await app.request("/api/claude-code/status")).json();
+    assert.equal(enrichedStatusJson.status.models[0].contextWindow, 1_000_000);
+    assert.deepEqual(enrichedStatusJson.status.models[0].pricing, {
+      inputPerMillion: 2,
+      outputPerMillion: 10,
+      cacheReadPerMillion: 0.1,
+      currency: "USD",
+      source: "gamikey-web",
+    });
+
     // 2. GET /api/claude-code/quota -> Gamikey balance primary path + 60s cache + status attachment
     const q1Res = await app.request("/api/claude-code/quota");
     assert.equal(q1Res.status, 200);

@@ -21,6 +21,7 @@ import type {
   PermissionMode,
   ProjectRecord,
   QueuedMessage,
+  ResolvedProviderEnabledModels,
   SendNowPendingState,
   SessionDetail,
   SlashCommandItem,
@@ -57,6 +58,7 @@ import {
 } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../../hooks/useStudioSessions";
+import { applyEnabledModelOrder } from "../../lib/defaultModel";
 import { buildApiAssetUrl } from "../../lib/api";
 import { guardClickAfterDismiss } from "../../lib/click-guard";
 import { cn } from "../../lib/cn";
@@ -91,6 +93,7 @@ export interface ChatComposerProps {
   projects: ProjectRecord[];
   adapters: AdapterStatus[];
   models: TokenPlanModel[];
+  enabledModelsByProvider?: ResolvedProviderEnabledModels | null;
   agyNodeStatus?: AgyNodeStatus | null;
   agyNodeStatusLoading?: boolean;
   onRefreshAgyStatus?: () => void;
@@ -332,6 +335,7 @@ export const ChatComposer = memo(function ChatComposer({
   projects,
   adapters,
   models,
+  enabledModelsByProvider = null,
   agyNodeStatus,
   agyNodeStatusLoading = false,
   onRefreshAgyStatus,
@@ -556,7 +560,23 @@ export const ChatComposer = memo(function ChatComposer({
     activeCodexAccount && activeCodexAccount.models.length > 0
       ? activeCodexAccount.models
       : (codexOpenAiStatus?.models ?? []);
+  const visibleCodexOpenAiModels = useMemo(
+    () =>
+      applyEnabledModelOrder(
+        codexOpenAiModels,
+        enabledModelsByProvider?.["codex-openai"],
+      ),
+    [codexOpenAiModels, enabledModelsByProvider],
+  );
   const claudeCodeModels: ClaudeCodeModelOption[] = claudeCodeStatus?.models ?? [];
+  const visibleClaudeCodeModels = useMemo(
+    () =>
+      applyEnabledModelOrder(
+        claudeCodeModels,
+        enabledModelsByProvider?.["claude-code"],
+      ),
+    [claudeCodeModels, enabledModelsByProvider],
+  );
   const useLiveAgyRuntime = Boolean(
     agyRuntime?.connected &&
       (!agyNodeStatus ||
@@ -605,6 +625,11 @@ export const ChatComposer = memo(function ChatComposer({
     }
     return agyAccountModelsSource;
   }, [useLiveAgyRuntime, agyRuntime?.configOptions, agyRuntime?.activeModel, agyAccountModelsSource]);
+
+  const visibleAgyModels = useMemo(
+    () => applyEnabledModelOrder(agyModels, enabledModelsByProvider?.["agy-acp"]),
+    [agyModels, enabledModelsByProvider],
+  );
 
   const getModelThinkingLevels = (m?: AgyNodeModelOption | null): AcpConfigSelectOption[] => {
     if (!m) return [];
@@ -2097,7 +2122,7 @@ export const ChatComposer = memo(function ChatComposer({
                         ) : codexOpenAiModels.length > 0 ? (
                           <>
                             {isCodexOpenAi &&
-                              !codexOpenAiModels.some((m) => m.id === model) &&
+                              !visibleCodexOpenAiModels.some((m) => m.id === model) &&
                               model && (
                                 <Button
                                   align="between"
@@ -2111,7 +2136,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                 </Button>
                               )}
-                            {codexOpenAiModels.map((m) => {
+                            {visibleCodexOpenAiModels.map((m) => {
                               const selected = isCodexOpenAi && m.id === model;
                               const disabled = engineSwitchBlocked && !isCodexOpenAi;
                               const levels = m.thinkingLevels ?? [];
@@ -2253,6 +2278,22 @@ export const ChatComposer = memo(function ChatComposer({
                                 {agyNodeStatus.versionWarning}
                               </div>
                             )}
+                            {isAgyAcp &&
+                              !visibleAgyModels.some((m) => m.id === model) &&
+                              !isAgyOrchestratorModel(model) &&
+                              model && (
+                                <Button
+                                  align="between"
+                                  variant="ghost"
+                                  size="sm"
+                                  fullWidth
+                                  onClick={() => setOpenMenu(null)}
+                                  className="gap-2 bg-white/[0.07] text-zinc-200"
+                                >
+                                  <span className="truncate">{model}</span>
+                                  <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                </Button>
+                              )}
                             {(() => {
                               const canConfigOrchestrator = Boolean(
                                 onUpdateAgyOrchestrator && agyNodeStatus?.hubMode !== false,
@@ -2269,7 +2310,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 agyModels,
                               );
                               const pickerEntries = collapseAgyModelsForPicker(
-                                agyModels,
+                                visibleAgyModels,
                                 agyNodeStatus?.orchestrator,
                                 isAgyAcp ? model : null,
                               );
@@ -2540,7 +2581,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 </div>
                               );
                             })()}
-                            {isClaudeCode && !claudeCodeModels.some((m) => m.id === model) && model && (
+                            {isClaudeCode && !visibleClaudeCodeModels.some((m) => m.id === model) && model && (
                               <Button
                                 align="between"
                                 variant="ghost"
@@ -2553,7 +2594,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                               </Button>
                             )}
-                            {claudeCodeModels.map((m) => {
+                            {visibleClaudeCodeModels.map((m) => {
                               const selected = isClaudeCode && m.id === model;
                               const disabled = engineSwitchBlocked && !isClaudeCode;
                               const levels = m.supportsEffort === false ? [] : (m.thinkingLevels ?? []);
@@ -3150,7 +3191,6 @@ export const ChatComposer = memo(function ChatComposer({
                         </div>
                       </div>
                     )}
-                    {modelTab === "codex" && (
                       <div className="mt-1 pt-1 border-t border-white/[0.07] shrink-0">
                         <Button
                           align="start"
@@ -3159,7 +3199,7 @@ export const ChatComposer = memo(function ChatComposer({
                           fullWidth
                           onClick={() => {
                             setOpenMenu(null);
-                            onOpenSettings();
+                            onOpenSettings("global", "runtime");
                           }}
                           className="gap-2"
                         >
@@ -3167,7 +3207,6 @@ export const ChatComposer = memo(function ChatComposer({
                           <span>Quản lý model hiển thị</span>
                         </Button>
                       </div>
-                    )}
                   </div>
                 )}
               </div>
