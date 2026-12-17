@@ -14,7 +14,13 @@ import {
   resolveClaudeAuthHeaderMode,
 } from "@studio/protocol";
 import { Hono } from "hono";
-import { ClaudeCodeService } from "../../dist/claude-code/service.js";
+import {
+  ClaudeCodeService,
+  parseContextLabel,
+  parseGamikeyPricingHtml,
+  parseModelsPayload,
+  parseVietnameseDecimal,
+} from "../../dist/claude-code/service.js";
 import { invalidateStoredConfigCache } from "../../dist/config.js";
 import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
 import { StudioRepository } from "../../dist/db/repository.js";
@@ -685,5 +691,300 @@ setInterval(() => {}, 1000);
     assert.equal(fs.existsSync(createdMcpPath), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseVietnameseDecimal, parseContextLabel, parseGamikeyPricingHtml, and parseModelsPayload parse pricing & metadata", () => {
+  assert.equal(parseVietnameseDecimal("5,00"), 5);
+  assert.equal(parseVietnameseDecimal("0,10"), 0.1);
+  assert.equal(parseVietnameseDecimal("0.075"), 0.075);
+  assert.equal(parseVietnameseDecimal("—"), undefined);
+  assert.equal(parseVietnameseDecimal("-"), undefined);
+
+  assert.equal(parseContextLabel("1M"), 1_000_000);
+  assert.equal(parseContextLabel("1,05M"), 1_050_000);
+  assert.equal(parseContextLabel("200K"), 200_000);
+  assert.equal(parseContextLabel("—"), undefined);
+
+  const sampleHtml = `
+    <div class="rt-row">
+      <span class="rt-m"><img src="/a.svg" alt=""/><span><b>Claude Opus 4.6</b><span class="mono">claude-opus-4-6</span></span></span>
+      <span class="r mono rt-ctx" data-l="Ngữ cảnh">1M</span>
+      <span class="rt-grp"><span class="r mono rt-p" data-l="Vào">5,00</span><span class="r mono rt-p" data-l="Ra">25,00</span><span class="r mono rt-p" data-l="Đọc cache">0,50</span><span class="r mono rt-p" data-l="Ghi cache">—</span></span>
+      <button type="button" class="rt-tg"></button>
+    </div>
+    <div class="rt-row">
+      <span class="rt-m"><span><b>GPT-6 Luna</b><span class="mono">gpt-6-luna</span></span></span>
+      <span class="r mono rt-ctx" data-l="Ngữ cảnh">1,05M</span>
+      <span class="rt-grp"><span class="r mono rt-p" data-l="Vào">0,10</span><span class="r mono rt-p" data-l="Ra">0,50</span><span class="r mono rt-p" data-l="Đọc cache">0,01</span><span class="r mono rt-p" data-l="Ghi cache">0,02</span></span>
+      <button type="button" class="rt-tg"></button>
+    </div>
+    <div class="rt-row">
+      <span class="rt-m"><span><b>No Price Row</b><span class="mono">free-model</span></span></span>
+      <span class="r mono rt-ctx" data-l="Ngữ cảnh">200K</span>
+      <span class="rt-grp"><span class="r mono rt-p" data-l="Vào">—</span><span class="r mono rt-p" data-l="Ra">—</span><span class="r mono rt-p" data-l="Đọc cache">—</span><span class="r mono rt-p" data-l="Ghi cache">—</span></span>
+      <button type="button" class="rt-tg"></button>
+    </div>
+  `;
+  const priceMap = parseGamikeyPricingHtml(sampleHtml);
+  assert.equal(priceMap.size, 2);
+  const opus = priceMap.get("claude-opus-4-6");
+  assert.equal(opus?.contextWindow, 1_000_000);
+  assert.deepEqual(opus?.pricing, {
+    inputPerMillion: 5,
+    outputPerMillion: 25,
+    cacheReadPerMillion: 0.5,
+    currency: "USD",
+    source: "gamikey-web",
+  });
+  const luna = priceMap.get("gpt-6-luna");
+  assert.equal(luna?.contextWindow, 1_050_000);
+  assert.equal(luna?.pricing.cacheWritePerMillion, 0.02);
+
+  const parsedModels = parseModelsPayload({
+    data: [
+      {
+        id: "gpt-6-luna",
+        name: "GPT-6 Luna",
+        context_length: 1_048_576,
+        reasoning_efforts: ["low", "medium", "high", "xhigh"],
+      },
+      {
+        id: "claude-opus-5-thinking",
+        name: "Claude Opus 5 Thinking",
+        context_length: 0, // zero should fall back cleanly
+        pricing: {
+          prompt: "0.000003",
+          completion: "0.000015",
+          input_cache_read: "0.0000003",
+        },
+      },
+    ],
+  });
+  assert.equal(parsedModels.length, 2);
+  assert.equal(parsedModels[0].contextWindow, 1_048_576);
+  assert.deepEqual(
+    parsedModels[0].thinkingLevels?.map((l) => l.value),
+    ["low", "medium", "high", "xhigh"],
+  );
+  assert.equal(parsedModels[1].contextWindow, 200_000);
+  assert.deepEqual(parsedModels[1].pricing, {
+    inputPerMillion: 3,
+    outputPerMillion: 15,
+    cacheReadPerMillion: 0.3,
+    currency: "USD",
+    source: "api",
+  });
+});
+
+test("ClaudeCodeService enriches pricing + context via pricingPageUrlOverride and probes balance & billing fallbacks", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "studio-claude-pricing-quota-"));
+  const prevConfigDir = process.env.STUDIO_CONFIG_DIR;
+  process.env.STUDIO_CONFIG_DIR = tmpRoot;
+  invalidateStoredConfigCache();
+
+  const fakeBin = path.join(tmpRoot, "claude");
+  fs.writeFileSync(
+    fakeBin,
+    "#!/usr/bin/env node\nif (process.argv.includes('--version')) { console.log('2.1.351 (Claude Code)'); process.exit(0); }\n",
+    { mode: 0o755 },
+  );
+
+  let mode = "gamikey-balance";
+  let balanceHits = 0;
+  let usageHits = 0;
+  const mockServer = http.createServer((req, res) => {
+    const urlPath = (req.url || "").split("?")[0];
+    if (urlPath === "/bang-gia") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(`
+        <div class="rt-row">
+          <span class="rt-m"><span><b>Claude Sonnet 5.5</b><span class="mono">claude-sonnet-5-5</span></span></span>
+          <span class="r mono rt-ctx" data-l="Ngữ cảnh">1M</span>
+          <span class="rt-grp"><span class="r mono rt-p" data-l="Vào">2,00</span><span class="r mono rt-p" data-l="Ra">10,00</span><span class="r mono rt-p" data-l="Đọc cache">0,10</span><span class="r mono rt-p" data-l="Ghi cache">—</span></span>
+          <button type="button"></button>
+        </div>
+      `);
+      return;
+    }
+    if (urlPath === "/v1/models") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            { id: "Claude-Sonnet-5-5", name: "Claude Sonnet 5.5", context_length: 0 },
+            {
+              id: "gpt-6.2-sol",
+              name: "GPT-6.2 Sol",
+              context_length: 1_050_000,
+              reasoning_efforts: ["low", "high", "max"],
+              pricing: { inputPerMillion: 2, outputPerMillion: 10 },
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (urlPath === "/v1/gamikey/balance") {
+      balanceHits += 1;
+      if (mode === "gamikey-balance") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "gamikey.balance",
+            limit_usd: 25,
+            spent_usd: 7.5,
+            remaining_usd: 17.5,
+            expires_at: "2027-01-01T00:00:00.000Z",
+            status: "active",
+            updated_at: "2026-12-17T00:00:00.000Z",
+          }),
+        );
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Not found" } }));
+      return;
+    }
+    if (urlPath === "/v1/dashboard/billing/subscription") {
+      if (mode === "billing-fallback") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "billing_subscription",
+            hard_limit_usd: 50,
+            access_until: 1798761600,
+          }),
+        );
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Not found" } }));
+      return;
+    }
+    if (urlPath === "/v1/dashboard/billing/usage") {
+      usageHits += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          object: "list",
+          total_usage: 1234.5, // cents -> $12.345
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const mockPort = mockServer.address().port;
+
+  const runtimeConfig = {
+    claudeCode: {
+      baseUrl: `http://127.0.0.1:${mockPort}`,
+      baseUrlSource: "config",
+      authToken: "sk-gamikey-quota-test-123456",
+      authTokenSource: "config",
+      authMode: "auth-token",
+      defaultModel: "claude-sonnet-4-6",
+      models: DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m })),
+    },
+  };
+
+  const svc = new ClaudeCodeService({
+    config: runtimeConfig,
+    claudeHomeDir: path.join(tmpRoot, "claude-home"),
+    binaryPathOverride: fakeBin,
+    pricingPageUrlOverride: `http://127.0.0.1:${mockPort}/bang-gia`,
+  });
+
+  const app = new Hono();
+  registerClaudeCodeRoutes(app, { claudeCodeService: svc });
+
+  try {
+    // 1. fetchModels merges API pricing + Gamikey HTML fallback (case-insensitive) + persists via PUT
+    const fetched = await svc.fetchModels();
+    assert.equal(fetched.ok, true);
+    assert.equal(fetched.pricingSource, "mixed");
+    assert.equal(fetched.pricedModelsCount, 2);
+    const sonnet = fetched.models.find((m) => m.id === "Claude-Sonnet-5-5");
+    assert.equal(sonnet?.contextWindow, 1_000_000);
+    assert.deepEqual(sonnet?.pricing, {
+      inputPerMillion: 2,
+      outputPerMillion: 10,
+      cacheReadPerMillion: 0.1,
+      currency: "USD",
+      source: "gamikey-web",
+    });
+    const gpt = fetched.models.find((m) => m.id === "gpt-6.2-sol");
+    assert.equal(gpt?.contextWindow, 1_050_000);
+    assert.deepEqual(
+      gpt?.thinkingLevels?.map((l) => l.value),
+      ["low", "high", "max"],
+    );
+    assert.equal(gpt?.pricing?.source, "api");
+
+    const putRes = await app.request("/api/claude-code/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        baseUrl: `http://127.0.0.1:${mockPort}`,
+        authToken: "sk-gamikey-quota-test-123456",
+        authMode: "auth-token",
+        models: fetched.models,
+        defaultModel: "Claude-Sonnet-5-5",
+      }),
+    });
+    assert.equal(putRes.status, 200);
+    const putJson = await putRes.json();
+    assert.equal(putJson.status.models[0].pricing.inputPerMillion, 2);
+
+    // 2. GET /api/claude-code/quota -> Gamikey balance primary path + 60s cache + status attachment
+    const q1Res = await app.request("/api/claude-code/quota");
+    assert.equal(q1Res.status, 200);
+    const q1Json = await q1Res.json();
+    assert.equal(q1Json.quota.available, true);
+    assert.equal(q1Json.quota.source, "gamikey-balance");
+    assert.equal(q1Json.quota.limitUsd, 25);
+    assert.equal(q1Json.quota.spentUsd, 7.5);
+    assert.equal(q1Json.quota.remainingUsd, 17.5);
+    assert.equal(q1Json.quota.remainingPercent, 70);
+    assert.equal(q1Json.quota.status, "active");
+
+    // Second call hits 60s cache (balanceHits stays 1)
+    await app.request("/api/claude-code/quota");
+    assert.equal(balanceHits, 1);
+
+    const statusJson = await (await app.request("/api/claude-code/status")).json();
+    assert.equal(statusJson.status.quota.remainingUsd, 17.5);
+
+    // 3. Billing subscription + usage fallback (?refresh=1 forces re-probe)
+    mode = "billing-fallback";
+    const q2Json = await (await app.request("/api/claude-code/quota?refresh=1")).json();
+    assert.equal(q2Json.quota.available, true);
+    assert.equal(q2Json.quota.source, "billing-subscription");
+    assert.equal(q2Json.quota.limitUsd, 50);
+    assert.equal(q2Json.quota.spentUsd, 12.345);
+    assert.equal(q2Json.quota.remainingUsd, 37.655);
+    assert.equal(usageHits, 1);
+
+    // 4. Unsupported gateway (both return 404)
+    mode = "unsupported";
+    const q3Json = await (await app.request("/api/claude-code/quota?refresh=1")).json();
+    assert.equal(q3Json.quota.available, false);
+    assert.equal(q3Json.quota.unsupported, true);
+
+    // 5. Official Anthropic skips probing cleanly
+    await svc.updateConfig({ baseUrl: "https://api.anthropic.com", authMode: "auto" });
+    const hitsBeforeAnthropic = balanceHits;
+    const q4Json = await (await app.request("/api/claude-code/quota?refresh=1")).json();
+    assert.equal(q4Json.quota.available, false);
+    assert.equal(q4Json.quota.unsupported, true);
+    assert.equal(balanceHits, hitsBeforeAnthropic);
+  } finally {
+    await new Promise((resolve) => mockServer.close(resolve));
+    invalidateStoredConfigCache();
+    if (prevConfigDir === undefined) delete process.env.STUDIO_CONFIG_DIR;
+    else process.env.STUDIO_CONFIG_DIR = prevConfigDir;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

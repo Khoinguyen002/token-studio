@@ -12,6 +12,7 @@ import type {
   AttachedContext,
   BackgroundTaskSummary,
   ClaudeCodeFetchModelsResult,
+  ClaudeCodeQuota,
   ClaudeCodeStatus,
   ClaudeCodeTestResult,
   CompactSessionResult,
@@ -1292,6 +1293,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  getClaudeCodeQuota: (refresh = false) =>
+    requestJson<{ quota: ClaudeCodeQuota }>(
+      `/api/claude-code/quota${refresh ? "?refresh=1" : ""}`,
+    ),
 
   // Smart Home (Hunonic Door)
   getHunonicStatus: () =>

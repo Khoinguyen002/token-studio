@@ -61,4 +61,14 @@ export function registerClaudeCodeRoutes(app: Hono, deps: ServerDeps): void {
     const result = await svc.fetchModels(parsed.data);
     return c.json(result, result.ok ? 200 : 400);
   });
+
+  app.get("/api/claude-code/quota", async (c) => {
+    const svc = deps.claudeCodeService;
+    if (!svc) {
+      return c.json({ error: "Claude Code service is not initialized." }, 503);
+    }
+    const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const quota = await svc.getQuota({ force });
+    return c.json({ quota });
+  });
 }

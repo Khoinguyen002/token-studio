@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { findBinary, getBinaryVersion } from "@studio/adapters";
@@ -13,8 +14,12 @@ import {
   type ClaudeCodeAuthMode,
   type ClaudeCodeFetchModelsResult,
   type ClaudeCodeModelOption,
+  type ClaudeCodeModelPricing,
+  type ClaudeCodeQuota,
+  type ClaudeCodeQuotaStatus,
   type ClaudeCodeStatus,
   type ClaudeCodeTestResult,
+  type ClaudeCodeThinkingOption,
   type UpdateClaudeCodeConfigBody,
 } from "@studio/protocol";
 import {
@@ -33,9 +38,14 @@ import type { LoggerBus } from "../logging/bus.js";
 import { maskSecretValue } from "../logging/redact.js";
 
 const BINARY_CACHE_TTL_MS = 30_000;
+const QUOTA_CACHE_TTL_MS = 60_000;
+const PRICING_CACHE_TTL_MS = 15 * 60_000;
 const HTTP_TIMEOUT_MS = 15_000;
+const QUOTA_TIMEOUT_MS = 5_000;
+const PRICING_TIMEOUT_MS = 8_000;
 const TEST_MESSAGE_TIMEOUT_MS = 20_000;
 const TITLE_TIMEOUT_MS = 15_000;
+const GAMIKEY_PRICING_URL = "https://gamikey.com/ai-api/bang-gia";
 
 const IMAGE_EXT_MIMES: Record<string, string> = {
   ".png": "image/png",
@@ -50,7 +60,158 @@ export interface ClaudeCodeServiceOptions {
   claudeHomeDir?: string;
   loggerBus?: LoggerBus;
   binaryPathOverride?: string;
+  pricingPageUrlOverride?: string;
   fetchImpl?: typeof fetch;
+}
+
+const EFFORT_LABELS: Record<string, string> = {
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max",
+};
+
+function roundPrice(n: number): number {
+  return Math.round(n * 1_000_000) / 1_000_000;
+}
+
+function finiteNonNegative(val: unknown): number | undefined {
+  if (typeof val === "number") {
+    return Number.isFinite(val) && val >= 0 ? roundPrice(val) : undefined;
+  }
+  if (typeof val === "string") {
+    return parseVietnameseDecimal(val);
+  }
+  return undefined;
+}
+
+function finitePerTokenToMillion(val: unknown): number | undefined {
+  const n =
+    typeof val === "number"
+      ? val
+      : typeof val === "string"
+        ? Number(val.trim())
+        : Number.NaN;
+  if (!Number.isFinite(n) || n < 0) return undefined;
+  return roundPrice(n * 1_000_000);
+}
+
+export function sanitizeClaudePricing(
+  raw?: Partial<ClaudeCodeModelPricing> | null,
+): ClaudeCodeModelPricing | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const inputPerMillion = finiteNonNegative(raw.inputPerMillion);
+  const outputPerMillion = finiteNonNegative(raw.outputPerMillion);
+  const cacheReadPerMillion = finiteNonNegative(raw.cacheReadPerMillion);
+  const cacheWritePerMillion = finiteNonNegative(raw.cacheWritePerMillion);
+  if (
+    inputPerMillion === undefined &&
+    outputPerMillion === undefined &&
+    cacheReadPerMillion === undefined &&
+    cacheWritePerMillion === undefined
+  ) {
+    return undefined;
+  }
+  const currency =
+    typeof raw.currency === "string" && raw.currency.trim() ? raw.currency.trim() : "USD";
+  const source =
+    raw.source === "api" || raw.source === "gamikey-web" || raw.source === "manual"
+      ? raw.source
+      : undefined;
+  return {
+    ...(inputPerMillion !== undefined ? { inputPerMillion } : {}),
+    ...(outputPerMillion !== undefined ? { outputPerMillion } : {}),
+    ...(cacheReadPerMillion !== undefined ? { cacheReadPerMillion } : {}),
+    ...(cacheWritePerMillion !== undefined ? { cacheWritePerMillion } : {}),
+    currency,
+    ...(source ? { source } : {}),
+  };
+}
+
+export function parseVietnameseDecimal(raw: string): number | undefined {
+  const cleaned = raw.trim().replace(/\s+/g, "").replace(/^\$/, "");
+  if (!cleaned || cleaned === "—" || cleaned === "-" || cleaned === "--" || /^n\/?a$/i.test(cleaned)) {
+    return undefined;
+  }
+  let normalized = cleaned;
+  if (/^\d{1,3}(?:\.\d{3})+,\d+$/.test(cleaned)) {
+    normalized = cleaned.replace(/\./g, "").replace(",", ".");
+  } else if (/^\d{1,3}(?:,\d{3})+\.\d+$/.test(cleaned)) {
+    normalized = cleaned.replace(/,/g, "");
+  } else if (cleaned.includes(",") && !cleaned.includes(".")) {
+    normalized = cleaned.replace(",", ".");
+  }
+  const n = Number(normalized);
+  return Number.isFinite(n) && n >= 0 ? roundPrice(n) : undefined;
+}
+
+export function parseContextLabel(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "—" || trimmed === "-" || trimmed === "--") return undefined;
+  const m = /^([0-9]+(?:[.,][0-9]+)?)\s*(m|k)?$/i.exec(trimmed);
+  if (!m) return undefined;
+  const base = parseVietnameseDecimal(m[1]!);
+  if (base === undefined || base <= 0) return undefined;
+  const unit = m[2]?.toLowerCase();
+  const tokens =
+    unit === "m"
+      ? Math.round(base * 1_000_000)
+      : unit === "k"
+        ? Math.round(base * 1_000)
+        : Math.round(base);
+  if (!Number.isFinite(tokens) || tokens < 1_000 || tokens > 10_000_000) return undefined;
+  return tokens;
+}
+
+function decodeHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&mdash;/gi, "—")
+    .replace(/&ndash;/gi, "-")
+    .replace(/&amp;/gi, "&")
+    .trim();
+}
+
+function extractGamikeyCell(chunk: string, label: string): string {
+  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`data-l=(["'])${escaped}\\1[^>]*>([^<]*)<`, "i");
+  const m = re.exec(chunk);
+  return m?.[2] ? decodeHtmlEntities(m[2]) : "";
+}
+
+export function parseGamikeyPricingHtml(
+  html: string,
+): Map<string, { pricing: ClaudeCodeModelPricing; contextWindow?: number }> {
+  const out = new Map<string, { pricing: ClaudeCodeModelPricing; contextWindow?: number }>();
+  if (!html) return out;
+  const parts = html.split(/<div\b[^>]*class=(["'])[^"']*\brt-row\b[^"']*\1[^>]*>/i);
+  // split with capturing group emits the quote char in odd indices
+  for (let i = 2; i < parts.length; i += 2) {
+    const rawChunk = parts[i] ?? "";
+    const endIdx = rawChunk.search(/<\/button>|(?:<\/div>\s*){2,}|<footer|<script/i);
+    const chunk = endIdx >= 0 ? rawChunk.slice(0, endIdx) : rawChunk;
+    const idMatch =
+      /<span\b[^>]*class=(["'])mono\1[^>]*>([^<]+)<\/span>/i.exec(chunk) ??
+      /<span\b[^>]*class=(["'])[^"']*\bmono\b[^"']*\1[^>]*>([^<]+)<\/span>/i.exec(chunk);
+    const id = idMatch?.[2]?.trim();
+    if (!id) continue;
+
+    const contextWindow = parseContextLabel(extractGamikeyCell(chunk, "Ngữ cảnh"));
+    const pricing = sanitizeClaudePricing({
+      inputPerMillion: parseVietnameseDecimal(extractGamikeyCell(chunk, "Vào")),
+      outputPerMillion: parseVietnameseDecimal(extractGamikeyCell(chunk, "Ra")),
+      cacheReadPerMillion: parseVietnameseDecimal(extractGamikeyCell(chunk, "Đọc cache")),
+      cacheWritePerMillion: parseVietnameseDecimal(extractGamikeyCell(chunk, "Ghi cache")),
+      currency: "USD",
+      source: "gamikey-web",
+    });
+    if (!pricing) continue;
+    out.set(id, {
+      pricing,
+      ...(contextWindow ? { contextWindow } : {}),
+    });
+  }
+  return out;
 }
 
 function assertValidHttpBaseUrl(raw: string): string {
@@ -91,6 +252,7 @@ function normalizeModelList(rawModels: ClaudeCodeModelOption[]): ClaudeCodeModel
           : (thinkingLevels.find((l) => l.value === inferred.defaultThinkingLevel)?.value ??
             thinkingLevels[0]?.value)
         : undefined;
+    const pricing = sanitizeClaudePricing(item.pricing);
 
     normalized.push({
       id,
@@ -100,6 +262,7 @@ function normalizeModelList(rawModels: ClaudeCodeModelOption[]): ClaudeCodeModel
       supportsEffort,
       thinkingLevels,
       ...(defaultThinkingLevel ? { defaultThinkingLevel } : {}),
+      ...(pricing ? { pricing } : {}),
     });
   }
   return normalized;
@@ -145,8 +308,86 @@ function extractApiErrorMessage(rawText: string, status: number): string {
   return `HTTP ${status}: ${trimmed.slice(0, 240)}`;
 }
 
-function parseModelsPayload(payload: unknown): ClaudeCodeModelOption[] {
-  if (!payload || typeof payload !== "object") return [];
+function extractPositiveContextWindow(rec: Record<string, unknown>): number | undefined {
+  const topProvider =
+    rec.top_provider && typeof rec.top_provider === "object"
+      ? (rec.top_provider as Record<string, unknown>)
+      : null;
+  const candidates = [
+    rec.context_length,
+    topProvider?.context_length,
+    rec.max_context_tokens,
+    rec.context_window,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw === "number" && Number.isFinite(raw)) {
+      const n = Math.round(raw);
+      if (n >= 1_000 && n <= 10_000_000) return n;
+    }
+  }
+  return undefined;
+}
+
+function parseReasoningEfforts(raw: unknown): ClaudeCodeThinkingOption[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: ClaudeCodeThinkingOption[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const value = item.trim();
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    const key = value.toLowerCase();
+    const name =
+      EFFORT_LABELS[key] ?? value.charAt(0).toUpperCase() + value.slice(1);
+    out.push({ value, name });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function extractInlineApiPricing(raw: unknown): ClaudeCodeModelPricing | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const p = raw as Record<string, unknown>;
+  const hasDirectPerMillion =
+    p.inputPerMillion !== undefined ||
+    p.input_per_million !== undefined ||
+    p.outputPerMillion !== undefined ||
+    p.output_per_million !== undefined ||
+    p.cacheReadPerMillion !== undefined ||
+    p.cache_read_per_million !== undefined ||
+    p.cacheWritePerMillion !== undefined ||
+    p.cache_write_per_million !== undefined;
+
+  if (hasDirectPerMillion) {
+    return sanitizeClaudePricing({
+      inputPerMillion: finiteNonNegative(p.inputPerMillion ?? p.input_per_million),
+      outputPerMillion: finiteNonNegative(p.outputPerMillion ?? p.output_per_million),
+      cacheReadPerMillion: finiteNonNegative(p.cacheReadPerMillion ?? p.cache_read_per_million),
+      cacheWritePerMillion: finiteNonNegative(p.cacheWritePerMillion ?? p.cache_write_per_million),
+      currency: typeof p.currency === "string" ? p.currency : "USD",
+      source: "api",
+    });
+  }
+
+  return sanitizeClaudePricing({
+    inputPerMillion: finitePerTokenToMillion(p.prompt),
+    outputPerMillion: finitePerTokenToMillion(p.completion),
+    cacheReadPerMillion: finitePerTokenToMillion(p.input_cache_read),
+    cacheWritePerMillion: finitePerTokenToMillion(p.input_cache_write),
+    currency: typeof p.currency === "string" ? p.currency : "USD",
+    source: "api",
+  });
+}
+
+interface ParsedApiModels {
+  models: ClaudeCodeModelOption[];
+  explicitContextIds: Set<string>;
+}
+
+function parseModelsPayloadDetailed(payload: unknown): ParsedApiModels {
+  if (!payload || typeof payload !== "object") {
+    return { models: [], explicitContextIds: new Set() };
+  }
   const obj = payload as { data?: unknown; models?: unknown };
   const rawList = Array.isArray(obj.data)
     ? obj.data
@@ -155,9 +396,11 @@ function parseModelsPayload(payload: unknown): ClaudeCodeModelOption[] {
       : [];
   const seen = new Set<string>();
   const models: ClaudeCodeModelOption[] = [];
+  const explicitContextIds = new Set<string>();
+
   for (const item of rawList) {
     if (!item || typeof item !== "object") continue;
-    const rec = item as { id?: unknown; display_name?: unknown; name?: unknown };
+    const rec = item as Record<string, unknown>;
     const id = typeof rec.id === "string" ? rec.id.trim() : "";
     if (!id || seen.has(id)) continue;
     seen.add(id);
@@ -167,9 +410,74 @@ function parseModelsPayload(payload: unknown): ClaudeCodeModelOption[] {
         : typeof rec.name === "string" && rec.name.trim()
           ? rec.name.trim()
           : undefined;
-    models.push(inferClaudeModelMeta(id, displayName));
+    const base = inferClaudeModelMeta(id, displayName);
+    const explicitCtx = extractPositiveContextWindow(rec);
+    if (explicitCtx !== undefined) {
+      explicitContextIds.add(id);
+    }
+    const efforts = parseReasoningEfforts(rec.reasoning_efforts);
+    const thinkingLevels = efforts ?? base.thinkingLevels;
+    const defaultThinkingLevel =
+      efforts && efforts.length > 0
+        ? base.defaultThinkingLevel && efforts.some((l) => l.value === base.defaultThinkingLevel)
+          ? base.defaultThinkingLevel
+          : (efforts.find((l) => l.value === "medium")?.value ??
+            efforts.find((l) => l.value === "high")?.value ??
+            efforts[0]!.value)
+        : base.defaultThinkingLevel;
+    const pricing = extractInlineApiPricing(rec.pricing);
+
+    models.push({
+      ...base,
+      ...(explicitCtx !== undefined ? { contextWindow: explicitCtx } : {}),
+      ...(efforts ? { supportsEffort: true, thinkingLevels, defaultThinkingLevel } : {}),
+      ...(pricing ? { pricing } : {}),
+    });
   }
-  return models;
+  return { models, explicitContextIds };
+}
+
+export function parseModelsPayload(payload: unknown): ClaudeCodeModelOption[] {
+  return parseModelsPayloadDetailed(payload).models;
+}
+
+function parseQuotaStatus(raw: unknown): ClaudeCodeQuotaStatus | undefined {
+  if (typeof raw !== "string") return undefined;
+  const s = raw.trim().toLowerCase();
+  if (s === "active" || s === "paused" || s === "exhausted" || s === "expired") {
+    return s;
+  }
+  return s ? "unknown" : undefined;
+}
+
+function finiteNumberOrNull(val: unknown): number | null {
+  if (typeof val === "number" && Number.isFinite(val)) {
+    return roundPrice(val);
+  }
+  return null;
+}
+
+function computeRemainingPercent(limitUsd: number | null, remainingUsd: number | null): number | null {
+  if (limitUsd === null || remainingUsd === null || limitUsd <= 0) return null;
+  const pct = (remainingUsd / limitUsd) * 100;
+  return Math.max(0, Math.min(100, Math.round(pct * 10) / 10));
+}
+
+function parseRetryAfterMs(headerVal: string | null): number {
+  if (!headerVal) return 60_000;
+  const num = Number(headerVal.trim());
+  if (Number.isFinite(num) && num > 0) {
+    return Math.max(1_000, Math.min(120_000, Math.round(num * 1_000)));
+  }
+  const ts = Date.parse(headerVal);
+  if (Number.isFinite(ts)) {
+    return Math.max(1_000, Math.min(120_000, ts - Date.now()));
+  }
+  return 60_000;
+}
+
+function formatUtcYmd(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
 }
 
 export class ClaudeCodeService {
@@ -177,6 +485,7 @@ export class ClaudeCodeService {
   private readonly claudeHomeDir: string;
   private readonly loggerBus?: LoggerBus;
   private readonly binaryPathOverride?: string;
+  private readonly pricingPageUrlOverride?: string;
   private readonly fetchImpl: typeof fetch;
   private cachedBinary?: {
     installed: boolean;
@@ -184,13 +493,100 @@ export class ClaudeCodeService {
     version?: string;
     checkedAt: number;
   };
+  private cachedGamikeyPricing?: {
+    fetchedAt: number;
+    url: string;
+    byLowerId: Map<string, { pricing: ClaudeCodeModelPricing; contextWindow?: number }>;
+  };
+  private cachedQuota?: {
+    fingerprint: string;
+    quota: ClaudeCodeQuota;
+  };
+  private quotaRateLimitedUntil = 0;
+  private inFlightQuota?: {
+    fingerprint: string;
+    promise: Promise<ClaudeCodeQuota>;
+  };
 
   constructor(options: ClaudeCodeServiceOptions) {
     this.config = options.config;
     this.claudeHomeDir = options.claudeHomeDir?.trim() || STUDIO_CLAUDE_HOME_DIR;
     this.loggerBus = options.loggerBus;
     this.binaryPathOverride = options.binaryPathOverride?.trim() || undefined;
+    this.pricingPageUrlOverride = options.pricingPageUrlOverride?.trim() || undefined;
     this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  private isGamikeyHost(baseUrl: string): boolean {
+    try {
+      const host = new URL(baseUrl).hostname.toLowerCase();
+      return host === "ai.gamikey.com" || host.endsWith(".gamikey.com");
+    } catch {
+      return false;
+    }
+  }
+
+  private isAnthropicOfficialHost(baseUrl: string): boolean {
+    try {
+      const host = new URL(baseUrl).hostname.toLowerCase();
+      return host === "api.anthropic.com" || host.endsWith(".anthropic.com");
+    } catch {
+      return false;
+    }
+  }
+
+  private computeFingerprint(
+    baseUrl: string,
+    authToken: string,
+    authHeaderMode: ClaudeCodeAuthHeaderMode,
+  ): string {
+    const hash = crypto.createHash("sha256").update(authToken).digest("hex");
+    return `${baseUrl}|${hash}|${authHeaderMode}`;
+  }
+
+  private getCurrentFingerprint(): string | null {
+    const creds = this.getTurnCredentials();
+    if (!creds) return null;
+    return this.computeFingerprint(creds.baseUrl, creds.authToken, creds.authHeaderMode);
+  }
+
+  private async loadGamikeyPricingMap(): Promise<
+    Map<string, { pricing: ClaudeCodeModelPricing; contextWindow?: number }>
+  > {
+    const url = this.pricingPageUrlOverride || GAMIKEY_PRICING_URL;
+    if (
+      this.cachedGamikeyPricing &&
+      this.cachedGamikeyPricing.url === url &&
+      Date.now() - this.cachedGamikeyPricing.fetchedAt < PRICING_CACHE_TTL_MS
+    ) {
+      return this.cachedGamikeyPricing.byLowerId;
+    }
+    try {
+      const res = await this.fetchImpl(url, {
+        method: "GET",
+        headers: { accept: "text/html,application/xhtml+xml" },
+        signal: AbortSignal.timeout(PRICING_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        return this.cachedGamikeyPricing?.url === url ? this.cachedGamikeyPricing.byLowerId : new Map();
+      }
+      const html = await res.text();
+      const parsed = parseGamikeyPricingHtml(html);
+      const byLowerId = new Map<string, { pricing: ClaudeCodeModelPricing; contextWindow?: number }>();
+      for (const [id, entry] of parsed) {
+        byLowerId.set(id.toLowerCase(), entry);
+      }
+      if (byLowerId.size > 0) {
+        this.cachedGamikeyPricing = {
+          fetchedAt: Date.now(),
+          url,
+          byLowerId,
+        };
+      }
+      return byLowerId;
+    } catch {
+      return this.cachedGamikeyPricing?.url === url ? this.cachedGamikeyPricing.byLowerId : new Map();
+    }
   }
 
   isConfigured(): boolean {
@@ -275,6 +671,11 @@ export class ClaudeCodeService {
       ? cc.defaultModel
       : (models[0]?.id ?? "claude-sonnet-4-6");
     const resolvedAuthHeader = resolveClaudeAuthHeaderMode(cc.baseUrl, cc.authMode);
+    const currentFp = this.getCurrentFingerprint();
+    const quota =
+      currentFp && this.cachedQuota && this.cachedQuota.fingerprint === currentFp
+        ? this.cachedQuota.quota
+        : undefined;
 
     return {
       installed: bin.installed,
@@ -290,6 +691,7 @@ export class ClaudeCodeService {
       resolvedAuthHeader,
       defaultModel,
       models,
+      ...(quota ? { quota } : {}),
       ...(!bin.installed
         ? { error: "Binary `claude` chưa được cài đặt trên Hub host." }
         : {}),
@@ -297,6 +699,7 @@ export class ClaudeCodeService {
   }
 
   async updateConfig(patch: UpdateClaudeCodeConfigBody): Promise<ClaudeCodeStatus> {
+    const prevFp = this.getCurrentFingerprint();
     const stored = loadStoredConfig();
     const prev = stored.claudeCode ?? {};
 
@@ -352,6 +755,12 @@ export class ClaudeCodeService {
       defaultModel: nextDefaultModel,
       models: effectiveModels.map((m) => ({ ...m })),
     };
+
+    const nextFp = this.getCurrentFingerprint();
+    if (prevFp !== nextFp || patch.clearAuthToken) {
+      this.cachedQuota = undefined;
+      this.quotaRateLimitedUntil = 0;
+    }
 
     this.loggerBus?.info(
       "agent",
@@ -435,7 +844,8 @@ export class ClaudeCodeService {
       }
 
       const payload = (await res.json()) as unknown;
-      const models = parseModelsPayload(payload);
+      const parsed = parseModelsPayloadDetailed(payload);
+      const models = parsed.models;
       if (models.length === 0) {
         return {
           ok: false,
@@ -445,11 +855,48 @@ export class ClaudeCodeService {
           error: "Endpoint /v1/models trả về danh sách rỗng — hãy thêm model thủ công bên dưới.",
         };
       }
+
+      if (this.isGamikeyHost(creds.baseUrl) || Boolean(this.pricingPageUrlOverride)) {
+        const pricingMap = await this.loadGamikeyPricingMap();
+        if (pricingMap.size > 0) {
+          for (const model of models) {
+            const match = pricingMap.get(model.id.toLowerCase());
+            if (!match) continue;
+            if (!model.pricing) {
+              model.pricing = { ...match.pricing };
+            }
+            if (!parsed.explicitContextIds.has(model.id) && match.contextWindow) {
+              model.contextWindow = match.contextWindow;
+            }
+          }
+        }
+      }
+
+      let hasApiPricing = false;
+      let hasWebPricing = false;
+      let pricedModelsCount = 0;
+      for (const model of models) {
+        if (!model.pricing) continue;
+        pricedModelsCount += 1;
+        if (model.pricing.source === "api") hasApiPricing = true;
+        else if (model.pricing.source === "gamikey-web") hasWebPricing = true;
+      }
+      const pricingSource: ClaudeCodeFetchModelsResult["pricingSource"] =
+        hasApiPricing && hasWebPricing
+          ? "mixed"
+          : hasApiPricing
+            ? "api"
+            : hasWebPricing
+              ? "gamikey-web"
+              : null;
+
       return {
         ok: true,
         models,
-        latencyMs,
+        latencyMs: Date.now() - startedAt,
         httpStatus: res.status,
+        pricingSource,
+        pricedModelsCount,
       };
     } catch (err) {
       return {
@@ -458,6 +905,280 @@ export class ClaudeCodeService {
         latencyMs: Date.now() - startedAt,
         error: `Lỗi kết nối ${creds.baseUrl}: ${err instanceof Error ? err.message : String(err)}`,
       };
+    }
+  }
+
+  async getQuota(opts?: { force?: boolean }): Promise<ClaudeCodeQuota> {
+    const creds = this.getTurnCredentials();
+    if (!creds) {
+      this.cachedQuota = undefined;
+      return {
+        available: false,
+        fetchedAt: Date.now(),
+        error: "Chưa cấu hình Base URL hoặc Auth Token.",
+      };
+    }
+
+    const fp = this.computeFingerprint(creds.baseUrl, creds.authToken, creds.authHeaderMode);
+    if (
+      !opts?.force &&
+      this.cachedQuota &&
+      this.cachedQuota.fingerprint === fp &&
+      Date.now() - this.cachedQuota.quota.fetchedAt < QUOTA_CACHE_TTL_MS
+    ) {
+      return this.cachedQuota.quota;
+    }
+
+    if (this.quotaRateLimitedUntil > Date.now()) {
+      if (this.cachedQuota && this.cachedQuota.fingerprint === fp) {
+        return this.cachedQuota.quota;
+      }
+      return {
+        available: false,
+        fetchedAt: Date.now(),
+        error: "Gateway đang giới hạn tần suất (HTTP 429). Vui lòng thử lại sau.",
+      };
+    }
+
+    if (this.inFlightQuota && this.inFlightQuota.fingerprint === fp) {
+      return this.inFlightQuota.promise;
+    }
+
+    const cacheIfCurrent = (quota: ClaudeCodeQuota) => {
+      if (this.getCurrentFingerprint() === fp) {
+        this.cachedQuota = { fingerprint: fp, quota };
+      }
+      return quota;
+    };
+
+    const promise = (async (): Promise<ClaudeCodeQuota> => {
+      if (this.isAnthropicOfficialHost(creds.baseUrl)) {
+        return cacheIfCurrent({
+          available: false,
+          unsupported: true,
+          fetchedAt: Date.now(),
+        });
+      }
+
+      const headers = buildAuthHeaders(creds.authToken, creds.authHeaderMode);
+      try {
+        // Probe 1: Gamikey native balance endpoint
+        const balRes = await this.fetchImpl(`${creds.baseUrl}/v1/gamikey/balance`, {
+          method: "GET",
+          headers,
+          signal: AbortSignal.timeout(QUOTA_TIMEOUT_MS),
+        });
+
+        if (balRes.status === 429) {
+          this.quotaRateLimitedUntil = Date.now() + parseRetryAfterMs(balRes.headers.get("retry-after"));
+          const errBody = await balRes.text().catch(() => "");
+          return {
+            available: false,
+            fetchedAt: Date.now(),
+            error: extractApiErrorMessage(errBody, 429),
+          };
+        }
+
+        if (balRes.status === 401 || balRes.status === 403) {
+          const errBody = await balRes.text().catch(() => "");
+          return {
+            available: false,
+            fetchedAt: Date.now(),
+            error: extractApiErrorMessage(errBody, balRes.status),
+          };
+        }
+
+        if (balRes.ok) {
+          const balJson = (await balRes.json().catch(() => null)) as Record<string, unknown> | null;
+          if (balJson && typeof balJson === "object") {
+            const limitUsd = finiteNumberOrNull(balJson.limit_usd);
+            let spentUsd = finiteNumberOrNull(balJson.spent_usd);
+            let remainingUsd = finiteNumberOrNull(balJson.remaining_usd);
+            const looksLikeBalance =
+              balJson.object === "gamikey.balance" ||
+              limitUsd !== null ||
+              spentUsd !== null ||
+              remainingUsd !== null;
+            if (looksLikeBalance) {
+              if (remainingUsd === null && limitUsd !== null && spentUsd !== null) {
+                remainingUsd = Math.max(0, roundPrice(limitUsd - spentUsd));
+              }
+              if (spentUsd === null && limitUsd !== null && remainingUsd !== null) {
+                spentUsd = Math.max(0, roundPrice(limitUsd - remainingUsd));
+              }
+              const remainingPercent = computeRemainingPercent(limitUsd, remainingUsd);
+              const status =
+                parseQuotaStatus(balJson.status) ??
+                (limitUsd !== null && remainingUsd === 0 ? "exhausted" : "active");
+              const expiresAt = typeof balJson.expires_at === "string" ? balJson.expires_at : null;
+              const updatedAt = typeof balJson.updated_at === "string" ? balJson.updated_at : null;
+              return cacheIfCurrent({
+                available: true,
+                source: "gamikey-balance",
+                limitUsd,
+                spentUsd,
+                remainingUsd,
+                remainingPercent,
+                status,
+                expiresAt,
+                updatedAt,
+                fetchedAt: Date.now(),
+              });
+            }
+          }
+        } else if (balRes.status !== 404 && balRes.status !== 405 && balRes.status !== 501) {
+          const errBody = await balRes.text().catch(() => "");
+          return {
+            available: false,
+            fetchedAt: Date.now(),
+            error: extractApiErrorMessage(errBody, balRes.status),
+          };
+        }
+
+        // Probe 2: OpenAI-compatible billing subscription (+ usage fallback)
+        const subRes = await this.fetchImpl(`${creds.baseUrl}/v1/dashboard/billing/subscription`, {
+          method: "GET",
+          headers,
+          signal: AbortSignal.timeout(QUOTA_TIMEOUT_MS),
+        });
+
+        if (subRes.status === 429) {
+          this.quotaRateLimitedUntil = Date.now() + parseRetryAfterMs(subRes.headers.get("retry-after"));
+          const errBody = await subRes.text().catch(() => "");
+          return {
+            available: false,
+            fetchedAt: Date.now(),
+            error: extractApiErrorMessage(errBody, 429),
+          };
+        }
+
+        if (subRes.status === 401 || subRes.status === 403) {
+          const errBody = await subRes.text().catch(() => "");
+          return {
+            available: false,
+            fetchedAt: Date.now(),
+            error: extractApiErrorMessage(errBody, subRes.status),
+          };
+        }
+
+        if (subRes.status === 404 || subRes.status === 405 || subRes.status === 501) {
+          return cacheIfCurrent({
+            available: false,
+            unsupported: true,
+            fetchedAt: Date.now(),
+          });
+        }
+
+        if (!subRes.ok) {
+          const errBody = await subRes.text().catch(() => "");
+          return {
+            available: false,
+            fetchedAt: Date.now(),
+            error: extractApiErrorMessage(errBody, subRes.status),
+          };
+        }
+
+        const subJson = (await subRes.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!subJson || typeof subJson !== "object") {
+          return cacheIfCurrent({
+            available: false,
+            unsupported: true,
+            fetchedAt: Date.now(),
+          });
+        }
+
+        const limitUsd =
+          finiteNumberOrNull(subJson.hard_limit_usd) ??
+          finiteNumberOrNull(subJson.soft_limit_usd) ??
+          finiteNumberOrNull(subJson.system_hard_limit_usd);
+        const expiresAt =
+          typeof subJson.access_until === "number" &&
+          Number.isFinite(subJson.access_until) &&
+          subJson.access_until > 0
+            ? new Date(subJson.access_until * 1_000).toISOString()
+            : null;
+        const gk =
+          subJson.gamikey && typeof subJson.gamikey === "object"
+            ? (subJson.gamikey as Record<string, unknown>)
+            : null;
+        let spentUsd = gk ? finiteNumberOrNull(gk.spent_usd) : null;
+        let remainingUsd = gk ? finiteNumberOrNull(gk.remaining_usd) : null;
+        const status = gk ? parseQuotaStatus(gk.status) : undefined;
+        const updatedAt = gk && typeof gk.updated_at === "string" ? gk.updated_at : null;
+
+        if (spentUsd === null && limitUsd !== null) {
+          try {
+            const nowMs = Date.now();
+            const startDate = formatUtcYmd(nowMs - 89 * 86_400_000);
+            const endDate = formatUtcYmd(nowMs + 86_400_000);
+            const usageRes = await this.fetchImpl(
+              `${creds.baseUrl}/v1/dashboard/billing/usage?start_date=${startDate}&end_date=${endDate}`,
+              {
+                method: "GET",
+                headers,
+                signal: AbortSignal.timeout(QUOTA_TIMEOUT_MS),
+              },
+            );
+            if (usageRes.ok) {
+              const usageJson = (await usageRes.json().catch(() => null)) as Record<string, unknown> | null;
+              if (
+                usageJson &&
+                typeof usageJson.total_usage === "number" &&
+                Number.isFinite(usageJson.total_usage) &&
+                usageJson.total_usage >= 0
+              ) {
+                spentUsd = roundPrice(usageJson.total_usage / 100);
+              }
+            }
+          } catch {
+            // Optional fallback — subscription limit still usable even without usage breakdown
+          }
+        }
+
+        if (remainingUsd === null && limitUsd !== null && spentUsd !== null) {
+          remainingUsd = Math.max(0, roundPrice(limitUsd - spentUsd));
+        }
+        if (spentUsd === null && limitUsd !== null && remainingUsd !== null) {
+          spentUsd = Math.max(0, roundPrice(limitUsd - remainingUsd));
+        }
+
+        if (limitUsd === null && remainingUsd === null && spentUsd === null) {
+          return cacheIfCurrent({
+            available: false,
+            unsupported: true,
+            fetchedAt: Date.now(),
+          });
+        }
+
+        const remainingPercent = computeRemainingPercent(limitUsd, remainingUsd);
+        return cacheIfCurrent({
+          available: true,
+          source: "billing-subscription",
+          limitUsd,
+          spentUsd,
+          remainingUsd,
+          remainingPercent,
+          status: status ?? (limitUsd !== null && remainingUsd === 0 ? "exhausted" : "active"),
+          expiresAt,
+          updatedAt,
+          fetchedAt: Date.now(),
+        });
+      } catch (err) {
+        return {
+          available: false,
+          fetchedAt: Date.now(),
+          error: `Không lấy được quota từ ${creds.baseUrl}: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    })();
+
+    this.inFlightQuota = { fingerprint: fp, promise };
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightQuota?.promise === promise) {
+        this.inFlightQuota = undefined;
+      }
     }
   }
 

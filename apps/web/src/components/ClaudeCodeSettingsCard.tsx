@@ -5,6 +5,8 @@ import {
   inferClaudeModelMeta,
   type ClaudeCodeAuthMode,
   type ClaudeCodeModelOption,
+  type ClaudeCodeModelPricing,
+  type ClaudeCodeQuota,
   type ClaudeCodeStatus,
   type ClaudeCodeTestResult,
 } from "@studio/protocol";
@@ -17,11 +19,12 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Sparkles,
   Star,
   Trash2,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api } from "../lib/api";
 import { cn } from "../lib/cn";
 import type { NotifyFn } from "./ToastViewport";
@@ -38,8 +41,154 @@ interface ClaudeCodeSettingsCardProps {
 
 function formatContextShort(tokens?: number): string {
   if (!tokens) return "200k";
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`;
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    if (Number.isInteger(m)) return `${m}M`;
+    return `${Number(m.toFixed(2))}M`;
+  }
   return `${Math.round(tokens / 1_000)}k`;
+}
+
+function formatPriceUsd(val: number): string {
+  if (val === 0) return "$0";
+  if (Number.isInteger(val)) return `$${val}`;
+  const str = Number(val.toFixed(6)).toString();
+  const dotIdx = str.indexOf(".");
+  if (dotIdx >= 0 && str.length - dotIdx - 1 === 1) {
+    return `$${val.toFixed(2)}`;
+  }
+  return `$${str}`;
+}
+
+function formatPricingLine(pricing?: ClaudeCodeModelPricing): string | null {
+  if (!pricing) return null;
+  const parts: string[] = [];
+  if (pricing.inputPerMillion !== undefined) {
+    parts.push(`In ${formatPriceUsd(pricing.inputPerMillion)}`);
+  }
+  if (pricing.outputPerMillion !== undefined) {
+    parts.push(`Out ${formatPriceUsd(pricing.outputPerMillion)}`);
+  }
+  if (pricing.cacheReadPerMillion !== undefined) {
+    parts.push(`Cache ${formatPriceUsd(pricing.cacheReadPerMillion)}`);
+  }
+  if (pricing.cacheWritePerMillion !== undefined) {
+    parts.push(`Write ${formatPriceUsd(pricing.cacheWritePerMillion)}`);
+  }
+  return parts.length > 0 ? `${parts.join(" · ")} /1M` : null;
+}
+
+function formatQuotaMoney(val?: number | null): string {
+  if (typeof val !== "number" || !Number.isFinite(val)) return "—";
+  return `$${val.toFixed(2)}`;
+}
+
+function formatQuotaExpiry(iso?: string | null): string | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const yyyy = d.getFullYear();
+  const diffDays = Math.ceil((ms - Date.now()) / 86_400_000);
+  const suffix = diffDays > 0 ? ` (còn ${diffDays} ngày)` : " (hết hạn)";
+  return `HSD ${dd}/${mm}/${yyyy}${suffix}`;
+}
+
+function QuotaBanner({ quota }: { quota: ClaudeCodeQuota }) {
+  if (quota.unsupported) return null;
+  if (!quota.available) {
+    if (!quota.error) return null;
+    return (
+      <div className="px-3 py-2 rounded-lg bg-agy-code/60 border border-white/[0.07] text-[10.5px] text-zinc-400 break-words">
+        Không đọc được số dư API: {quota.error}
+      </div>
+    );
+  }
+
+  const pct =
+    typeof quota.remainingPercent === "number" && Number.isFinite(quota.remainingPercent)
+      ? Math.max(0, Math.min(100, Math.round(quota.remainingPercent)))
+      : null;
+  const barTone =
+    pct === null
+      ? "bg-zinc-600"
+      : pct >= 50
+        ? "bg-emerald-400"
+        : pct >= 15
+          ? "bg-amber-400"
+          : "bg-rose-400";
+  const pctTone =
+    pct === null
+      ? "text-zinc-400"
+      : pct >= 50
+        ? "text-emerald-300"
+        : pct >= 15
+          ? "text-amber-300"
+          : "text-rose-300";
+
+  const statusMeta: Record<string, { cls: string; label: string }> = {
+    active: {
+      cls: "bg-emerald-500/12 border-emerald-400/25 text-emerald-300",
+      label: "Hoạt động",
+    },
+    paused: {
+      cls: "bg-amber-500/12 border-amber-400/25 text-amber-300",
+      label: "Tạm khoá",
+    },
+    exhausted: {
+      cls: "bg-rose-500/12 border-rose-400/25 text-rose-300",
+      label: "Hết hạn mức",
+    },
+    expired: {
+      cls: "bg-rose-500/12 border-rose-400/25 text-rose-300",
+      label: "Hết hạn",
+    },
+  };
+  const badge = quota.status ? statusMeta[quota.status] : undefined;
+  const expiryText = formatQuotaExpiry(quota.expiresAt);
+
+  return (
+    <div className="px-3 py-2.5 rounded-lg bg-agy-code/60 border border-white/[0.07] space-y-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-zinc-400 font-medium">Số dư API</span>
+          <span className="font-mono font-medium text-zinc-100 tabular-nums">
+            {formatQuotaMoney(quota.remainingUsd)} / {formatQuotaMoney(quota.limitUsd)}
+          </span>
+          {typeof quota.spentUsd === "number" && (
+            <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
+              (đã dùng {formatQuotaMoney(quota.spentUsd)})
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {badge && (
+            <span className={cn("text-[10px] font-mono px-1.5 py-px rounded border", badge.cls)}>
+              {badge.label}
+            </span>
+          )}
+          {pct !== null && (
+            <span className={cn("font-mono font-medium tabular-nums text-[10.5px]", pctTone)}>
+              {pct}%
+            </span>
+          )}
+        </div>
+      </div>
+
+      {pct !== null && (
+        <div className="h-1 w-full rounded-full bg-white/[0.07] overflow-hidden">
+          <div
+            className={cn("h-full rounded-full transition-all duration-300", barTone)}
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+      )}
+
+      {expiryText && <div className="text-[10px] font-mono text-zinc-500">{expiryText}</div>}
+    </div>
+  );
 }
 
 export function ClaudeCodeSettingsCard({
@@ -66,6 +215,15 @@ export function ClaudeCodeSettingsCard({
   const [newModelLabel, setNewModelLabel] = useState("");
   const [newModelCtx, setNewModelCtx] = useState<"200k" | "1m">("200k");
   const [newModelEffort, setNewModelEffort] = useState(true);
+  const [modelFilter, setModelFilter] = useState("");
+
+  const filteredModels = useMemo(() => {
+    const q = modelFilter.trim().toLowerCase();
+    if (!q) return models;
+    return models.filter(
+      (m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q),
+    );
+  }, [models, modelFilter]);
 
   const [busy, setBusy] = useState<"test" | "fetch" | "save" | "clear" | null>(null);
   const [testResult, setTestResult] = useState<ClaudeCodeTestResult | null>(null);
@@ -191,17 +349,70 @@ export function ClaudeCodeSettingsCard({
         return;
       }
       let addedCount = 0;
+      let updatedCount = 0;
       setModels((prev) => {
+        const byLowerId = new Map<string, ClaudeCodeModelOption>();
+        for (const item of res.models) {
+          byLowerId.set(item.id.toLowerCase(), item);
+        }
+        const merged = prev.map((existing) => {
+          const fetched = byLowerId.get(existing.id.toLowerCase());
+          if (!fetched) return existing;
+          let changed = false;
+          const next: ClaudeCodeModelOption = { ...existing };
+
+          if (fetched.pricing && JSON.stringify(fetched.pricing) !== JSON.stringify(existing.pricing)) {
+            next.pricing = fetched.pricing;
+            changed = true;
+          }
+          if (fetched.contextWindow && fetched.contextWindow !== existing.contextWindow) {
+            next.contextWindow = fetched.contextWindow;
+            changed = true;
+          }
+          if (
+            existing.supportsEffort !== false &&
+            fetched.thinkingLevels &&
+            fetched.thinkingLevels.length > 0 &&
+            JSON.stringify(fetched.thinkingLevels) !== JSON.stringify(existing.thinkingLevels)
+          ) {
+            next.thinkingLevels = fetched.thinkingLevels;
+            if (
+              fetched.defaultThinkingLevel &&
+              (!existing.defaultThinkingLevel ||
+                !fetched.thinkingLevels.some((l) => l.value === existing.defaultThinkingLevel))
+            ) {
+              next.defaultThinkingLevel = fetched.defaultThinkingLevel;
+            }
+            changed = true;
+          }
+          if (
+            fetched.label &&
+            fetched.label !== fetched.id &&
+            existing.label === existing.id &&
+            fetched.label !== existing.label
+          ) {
+            next.label = fetched.label;
+            changed = true;
+          }
+          if (changed) updatedCount += 1;
+          return next;
+        });
+
         const existingIds = new Set(prev.map((m) => m.id.toLowerCase()));
         const additions = res.models.filter((m) => !existingIds.has(m.id.toLowerCase()));
         addedCount = additions.length;
-        return additions.length > 0 ? [...prev, ...additions] : prev;
+        if (additions.length === 0 && updatedCount === 0) return prev;
+        return [...merged, ...additions];
       });
       setDirty(true);
+      const pricedNote =
+        typeof res.pricedModelsCount === "number" && res.pricedModelsCount > 0
+          ? ` (${res.pricedModelsCount} model có giá${res.pricingSource === "gamikey-web" ? " từ Gamikey" : ""})`
+          : "";
       onToast(
-        addedCount > 0
-          ? `Đã thêm ${addedCount} model mới từ /v1/models (bấm Lưu để áp dụng).`
-          : `Tìm thấy ${res.models.length} model trên endpoint (đều đã có trong danh sách).`,
+        addedCount > 0 || updatedCount > 0
+          ? `Đã thêm ${addedCount} và cập nhật ${updatedCount} model${pricedNote} — bấm Lưu để áp dụng.`
+          : `Tìm thấy ${res.models.length} model trên endpoint${pricedNote} (đã khớp danh sách).`,
         "success",
       );
     } catch (err) {
@@ -229,6 +440,16 @@ export function ClaudeCodeSettingsCard({
       setDefaultModel(res.status.defaultModel);
       onStatusChange?.(res.status);
       await onSaved?.();
+      if (res.status.configured) {
+        void api
+          .getClaudeCodeQuota(true)
+          .then((qRes) => {
+            onStatusChange?.({ ...res.status, quota: qRes.quota });
+          })
+          .catch(() => {
+            // ignore transient quota refresh error after save
+          });
+      }
       onToast("Đã lưu cấu hình Claude Code.", "success");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Không lưu được cấu hình Claude Code.", "error");
@@ -529,11 +750,14 @@ export function ClaudeCodeSettingsCard({
           </div>
         )}
 
+        {status?.configured && status.quota && <QuotaBanner quota={status.quota} />}
+
         {/* Flexible Model List */}
         <div className="pt-2.5 border-t border-white/[0.06] space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] font-medium text-zinc-300">
-              Danh sách Model ({models.length})
+              Danh sách Model (
+              {modelFilter.trim() ? `${filteredModels.length}/${models.length}` : models.length})
             </span>
             <button
               type="button"
@@ -549,16 +773,35 @@ export function ClaudeCodeSettingsCard({
             </button>
           </div>
 
+          {models.length > 8 && (
+            <div className="relative flex items-center">
+              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 pointer-events-none" />
+              <input
+                type="text"
+                value={modelFilter}
+                onChange={(e) => setModelFilter(e.target.value)}
+                placeholder="Tìm model theo ID hoặc tên..."
+                className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-8 pr-3 py-1.5 sm:py-1 text-base sm:text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+              />
+            </div>
+          )}
+
           <div className="rounded-lg bg-agy-code/60 border border-white/[0.07] divide-y divide-white/[0.06] max-h-60 overflow-y-auto">
-            {models.map((m) => {
+            {filteredModels.length === 0 ? (
+              <div className="px-3 py-4 text-center text-[11px] text-zinc-500">
+                Không có model khớp bộ lọc.
+              </div>
+            ) : (
+            filteredModels.map((m) => {
               const isDefault = m.id === defaultModel;
               const effortOn = m.supportsEffort !== false;
+              const pricingLine = formatPricingLine(m.pricing);
               return (
                 <div
                   key={m.id}
                   className="px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]"
                 >
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="font-medium text-zinc-100 truncate">{m.label}</span>
                       <span className="font-mono text-[10px] text-zinc-400 bg-white/[0.04] px-1.5 py-px rounded">
@@ -568,6 +811,11 @@ export function ClaudeCodeSettingsCard({
                         {formatContextShort(m.contextWindow)}
                       </span>
                     </div>
+                    {pricingLine && (
+                      <div className="font-mono text-[10px] text-zinc-400 truncate">
+                        {pricingLine}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">
@@ -620,7 +868,7 @@ export function ClaudeCodeSettingsCard({
                   </div>
                 </div>
               );
-            })}
+            }))}
           </div>
 
           {/* Add custom model row */}

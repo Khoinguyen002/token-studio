@@ -1147,6 +1147,18 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     try {
       const res = await api.getClaudeCodeStatus(force);
       setClaudeCodeStatus(res.status);
+      if (res.status.configured) {
+        void api
+          .getClaudeCodeQuota(force)
+          .then((qRes) => {
+            setClaudeCodeStatus((prev) =>
+              prev ? { ...prev, quota: qRes.quota } : prev,
+            );
+          })
+          .catch(() => {
+            // ignore transient quota fetch errors
+          });
+      }
     } catch {
       // ignore transient probe errors; explicit refresh in Settings shows feedback
     } finally {

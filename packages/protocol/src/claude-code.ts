@@ -26,6 +26,16 @@ export const HAIKU_CLAUDE_EFFORT_LEVELS: ClaudeCodeThinkingOption[] = [
   { value: "high", name: "High" },
 ];
 
+export const ClaudeCodeModelPricingSchema = z.object({
+  inputPerMillion: z.number().min(0).optional(),
+  outputPerMillion: z.number().min(0).optional(),
+  cacheReadPerMillion: z.number().min(0).optional(),
+  cacheWritePerMillion: z.number().min(0).optional(),
+  currency: z.string().trim().min(1).max(20).optional(),
+  source: z.enum(["api", "gamikey-web", "manual"]).optional(),
+});
+export type ClaudeCodeModelPricing = z.infer<typeof ClaudeCodeModelPricingSchema>;
+
 export const ClaudeCodeModelOptionSchema = z.object({
   id: z.string().trim().min(1).max(200),
   label: z.string().trim().min(1).max(200),
@@ -34,8 +44,34 @@ export const ClaudeCodeModelOptionSchema = z.object({
   supportsEffort: z.boolean().default(true),
   thinkingLevels: z.array(ClaudeCodeThinkingOptionSchema).optional(),
   defaultThinkingLevel: z.string().trim().min(1).max(60).optional(),
+  pricing: ClaudeCodeModelPricingSchema.optional(),
 });
 export type ClaudeCodeModelOption = z.infer<typeof ClaudeCodeModelOptionSchema>;
+
+export const ClaudeCodeQuotaStatusSchema = z.enum([
+  "active",
+  "paused",
+  "exhausted",
+  "expired",
+  "unknown",
+]);
+export type ClaudeCodeQuotaStatus = z.infer<typeof ClaudeCodeQuotaStatusSchema>;
+
+export const ClaudeCodeQuotaSchema = z.object({
+  available: z.boolean(),
+  unsupported: z.boolean().optional(),
+  source: z.enum(["gamikey-balance", "billing-subscription"]).optional(),
+  limitUsd: z.number().nullable().optional(),
+  spentUsd: z.number().nullable().optional(),
+  remainingUsd: z.number().nullable().optional(),
+  remainingPercent: z.number().min(0).max(100).nullable().optional(),
+  status: ClaudeCodeQuotaStatusSchema.optional(),
+  expiresAt: z.string().nullable().optional(),
+  updatedAt: z.string().nullable().optional(),
+  fetchedAt: z.number(),
+  error: z.string().optional(),
+});
+export type ClaudeCodeQuota = z.infer<typeof ClaudeCodeQuotaSchema>;
 
 export const DEFAULT_CLAUDE_CODE_MODELS: ClaudeCodeModelOption[] = [
   {
@@ -81,6 +117,7 @@ export const ClaudeCodeStatusSchema = z.object({
   resolvedAuthHeader: ClaudeCodeAuthHeaderModeSchema,
   defaultModel: z.string(),
   models: z.array(ClaudeCodeModelOptionSchema),
+  quota: ClaudeCodeQuotaSchema.optional(),
   error: z.string().optional(),
 });
 export type ClaudeCodeStatus = z.infer<typeof ClaudeCodeStatusSchema>;
@@ -118,6 +155,8 @@ export interface ClaudeCodeFetchModelsResult {
   models: ClaudeCodeModelOption[];
   latencyMs: number;
   httpStatus?: number;
+  pricingSource?: "api" | "gamikey-web" | "mixed" | null;
+  pricedModelsCount?: number;
   error?: string;
 }
 

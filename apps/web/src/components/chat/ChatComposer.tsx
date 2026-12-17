@@ -79,6 +79,7 @@ import type { SettingsDomainSubTab, SettingsTab } from "../SettingsModal";
 import type { NotifyFn } from "../ToastViewport";
 import { Button, TOOLBAR_BTN } from "../ui/Button";
 import { OverflowTooltip } from "../ui/OverflowTooltip";
+import { TabRail } from "../ui/TabRail";
 import { formatBytes } from "./formatters";
 import type { PreviewImageItem } from "./ImagePreviewModal";
 import { extractUserPromptHistory, stepPromptHistory } from "./input-history";
@@ -2003,28 +2004,37 @@ export const ChatComposer = memo(function ChatComposer({
                     className="fixed inset-x-0 bottom-0 z-50 flex h-[min(540px,85dvh)] flex-col overflow-hidden rounded-t-2xl border border-white/10 bg-agy-canvas p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:absolute sm:inset-x-auto sm:left-0 sm:bottom-full sm:mb-2 sm:h-[min(520px,calc(100dvh-7rem))] sm:w-[360px] sm:max-w-[calc(100vw-2rem)] sm:rounded-xl"
                   >
                     <div className="mb-2 flex items-center gap-1 shrink-0">
-                      <div className="grid min-w-0 flex-1 grid-cols-4 gap-1 rounded-lg bg-white/5 p-1">
-                        {([
-                          ["codex-openai", "Codex", chatGptLogo],
-                          ["agy-acp", "Antigravity", antigravityLogo],
-                          ["claude-code", "Claude", claudeLogo],
-                          ["codex", "Token Plan", alibabaLogo],
-                        ] as const).map(([id, label, logo]) => (
-                          <button
-                            key={id}
-                            type="button"
-                            aria-pressed={modelTab === id}
-                            onClick={() => {
-                              setModelTab(id);
-                            }}
-                            className="flex flex-col items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-medium text-zinc-400 hover:text-white aria-pressed:bg-white/10 aria-pressed:text-white sm:flex-row"
-                          >
-                            <ProviderLogo src={logo} className="size-4 shrink-0" />
-                            {label}
-                          </button>
-                        ))}
+                      <div className="min-w-0 flex-1 overflow-hidden rounded-lg bg-white/5">
+                        <TabRail
+                          ariaLabel="Chọn provider"
+                          role="tablist"
+                          centerKey={modelTab}
+                          fadeFrom="from-agy-surface"
+                          className="gap-1 p-1"
+                        >
+                          {([
+                            ["codex-openai", "Codex", chatGptLogo],
+                            ["agy-acp", "Antigravity", antigravityLogo],
+                            ["claude-code", "Claude", claudeLogo],
+                            ["codex", "Token Plan", alibabaLogo],
+                          ] as const).map(([id, label, logo]) => (
+                            <button
+                              key={id}
+                              type="button"
+                              role="tab"
+                              aria-selected={modelTab === id}
+                              onClick={() => {
+                                setModelTab(id);
+                              }}
+                              className="shrink-0 whitespace-nowrap inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] font-medium text-zinc-400 transition-colors hover:text-white aria-selected:bg-white/10 aria-selected:text-white"
+                            >
+                              <ProviderLogo src={logo} className="size-4 shrink-0" />
+                              {label}
+                            </button>
+                          ))}
+                        </TabRail>
                       </div>
-                      <button type="button" aria-label="Đóng" className="p-2 text-zinc-400 hover:text-white" onClick={() => setOpenMenu(null)}>
+                      <button type="button" aria-label="Đóng" className="shrink-0 p-2 text-zinc-400 hover:text-white" onClick={() => setOpenMenu(null)}>
                         <X className="size-4" />
                       </button>
                     </div>
@@ -2475,6 +2485,61 @@ export const ChatComposer = memo(function ChatComposer({
                           </div>
                         ) : (
                           <>
+                            {claudeCodeStatus?.quota?.available && (() => {
+                              const q = claudeCodeStatus.quota;
+                              const pct =
+                                typeof q.remainingPercent === "number" && Number.isFinite(q.remainingPercent)
+                                  ? Math.max(0, Math.min(100, Math.round(q.remainingPercent)))
+                                  : null;
+                              const barCls =
+                                pct === null
+                                  ? "bg-zinc-600"
+                                  : pct >= 50
+                                    ? "bg-emerald-400"
+                                    : pct >= 15
+                                      ? "bg-amber-400"
+                                      : "bg-rose-400";
+                              const pctCls =
+                                pct === null
+                                  ? "text-zinc-400"
+                                  : pct >= 50
+                                    ? "text-emerald-300"
+                                    : pct >= 15
+                                      ? "text-amber-300"
+                                      : "text-rose-300";
+                              const expDate = q.expiresAt ? new Date(q.expiresAt) : null;
+                              const expLabel =
+                                expDate && Number.isFinite(expDate.getTime())
+                                  ? `HSD ${String(expDate.getDate()).padStart(2, "0")}/${String(expDate.getMonth() + 1).padStart(2, "0")}`
+                                  : null;
+                              return (
+                                <div className="mx-1.5 mb-1.5 px-2.5 py-1.5 rounded-lg bg-agy-surface/75 border border-white/[0.06] space-y-1">
+                                  <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono tabular-nums">
+                                    <span className="text-zinc-200 truncate">
+                                      ${typeof q.remainingUsd === "number" ? q.remainingUsd.toFixed(2) : "—"} /{" "}
+                                      ${typeof q.limitUsd === "number" ? q.limitUsd.toFixed(2) : "—"}
+                                    </span>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      {q.status && q.status !== "active" && (
+                                        <span className="text-[9.5px] text-rose-300 uppercase">
+                                          {q.status}
+                                        </span>
+                                      )}
+                                      {expLabel && <span className="text-[9.5px] text-zinc-500">{expLabel}</span>}
+                                      {pct !== null && <span className={pctCls}>{pct}%</span>}
+                                    </div>
+                                  </div>
+                                  {pct !== null && (
+                                    <div className="h-1 w-full rounded-full bg-white/[0.07] overflow-hidden">
+                                      <div
+                                        className={cn("h-full rounded-full transition-all", barCls)}
+                                        style={{ width: `${pct}%` }}
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })()}
                             {isClaudeCode && !claudeCodeModels.some((m) => m.id === model) && model && (
                               <Button
                                 align="between"
@@ -2511,6 +2576,41 @@ export const ChatComposer = memo(function ChatComposer({
                                 ? (levels.find((l) => l.value === rowEffortValue)?.name ??
                                     rowEffortValue)
                                 : null;
+                              const ctxShort = m.contextWindow
+                                ? m.contextWindow >= 1_000_000
+                                  ? `${Number((m.contextWindow / 1_000_000).toFixed(2))}M`
+                                  : `${Math.round(m.contextWindow / 1_000)}k`
+                                : "200k";
+                              const pricingParts = m.pricing
+                                ? [
+                                    m.pricing.inputPerMillion !== undefined
+                                      ? `In $${m.pricing.inputPerMillion}`
+                                      : null,
+                                    m.pricing.outputPerMillion !== undefined
+                                      ? `Out $${m.pricing.outputPerMillion}`
+                                      : null,
+                                    m.pricing.cacheReadPerMillion !== undefined
+                                      ? `Cache $${m.pricing.cacheReadPerMillion}`
+                                      : null,
+                                    m.pricing.cacheWritePerMillion !== undefined
+                                      ? `Write $${m.pricing.cacheWritePerMillion}`
+                                      : null,
+                                  ].filter(Boolean)
+                                : [];
+                              const titleText = disabled
+                                ? "Đang chạy turn — chờ hoàn tất để chuyển sang Claude Code"
+                                : [
+                                    m.description || m.id,
+                                    `Context ${ctxShort}`,
+                                    pricingParts.length > 0 ? `${pricingParts.join(" · ")} /1M` : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" · ");
+                              const shortPrice =
+                                m.pricing?.inputPerMillion !== undefined &&
+                                m.pricing?.outputPerMillion !== undefined
+                                  ? `$${Number(m.pricing.inputPerMillion.toFixed(2))}/$${Number(m.pricing.outputPerMillion.toFixed(2))}`
+                                  : null;
                               return (
                                 <div
                                   key={`claude-code:${m.id}`}
@@ -2525,17 +2625,18 @@ export const ChatComposer = memo(function ChatComposer({
                                   <button
                                     type="button"
                                     disabled={disabled}
-                                    title={
-                                      disabled
-                                        ? "Đang chạy turn — chờ hoàn tất để chuyển sang Claude Code"
-                                        : (m.description || m.id)
-                                    }
+                                    title={titleText}
                                     onClick={() => selectClaudeCodeModel(m)}
                                     className="flex-1 min-w-0 h-full inline-flex items-center pl-[12px] pr-1 text-left text-[12px] font-medium truncate outline-none rounded-l-full focus-visible:ring-2 focus-visible:ring-agy-accent/40 disabled:pointer-events-none"
                                   >
                                     <span className="truncate">{m.label}</span>
                                   </button>
                                   <div className="flex items-center gap-1 pr-2 shrink-0">
+                                    {shortPrice && (
+                                      <span className="text-[10px] font-mono text-zinc-500 tabular-nums">
+                                        {shortPrice}
+                                      </span>
+                                    )}
                                     {levels.length > 1 && rowEffortValue ? (
                                       <InlineEffortSelect
                                         value={rowEffortValue}
