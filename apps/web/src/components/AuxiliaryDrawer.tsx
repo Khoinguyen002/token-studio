@@ -58,9 +58,13 @@ interface AuxiliaryDrawerProps {
   fullScreen?: boolean;
   title?: string;
   initialTab?: DrawerTab;
+  /** Optional controlled active tab (used for per-conversation drawer state in App). */
+  activeTab?: DrawerTab;
+  onTabChange?: (tab: DrawerTab) => void;
   /** Force a tab from outside (e.g. "Open terminal" in the chat header). */
   requestedTab?: { tab: DrawerTab; nonce: number } | null;
   requestedSubagentId?: { id: string; nonce: number } | null;
+  onRequestedSubagentHandled?: (nonce: number) => void;
   subagents?: SubagentSummary[];
   subscribeRawEvents?: (fn: (ev: StudioEvent) => void) => () => void;
   wsReconnectNonce?: number;
@@ -81,6 +85,7 @@ interface AuxiliaryDrawerProps {
     startLine?: number;
     endLine?: number;
   } | null;
+  onRequestedFileHandled?: (nonce: number) => void;
   onAttachContext?: (ctx: AttachedContext) => void;
   onClose?: () => void;
   onToast: NotifyFn;
@@ -99,8 +104,11 @@ export function AuxiliaryDrawer({
   fullScreen = false,
   title,
   initialTab = "editor",
+  activeTab: controlledTab,
+  onTabChange,
   requestedTab = null,
   requestedSubagentId = null,
+  onRequestedSubagentHandled,
   subagents = [],
   subscribeRawEvents,
   wsReconnectNonce = 0,
@@ -109,14 +117,26 @@ export function AuxiliaryDrawer({
   onInspectTurn,
   refreshNonce = 0,
   requestedFile,
+  onRequestedFileHandled,
   onAttachContext,
   onClose,
   onToast,
 }: AuxiliaryDrawerProps) {
-  const [activeTab, setActiveTab] = useState<DrawerTab>(initialTab);
-  const [terminalMounted, setTerminalMounted] = useState(initialTab === "terminal");
-  const [gitMounted, setGitMounted] = useState(initialTab === "git");
-  const [subagentsMounted, setSubagentsMounted] = useState(initialTab === "subagents");
+  const [uncontrolledTab, setUncontrolledTab] = useState<DrawerTab>(initialTab);
+  const activeTab = controlledTab ?? uncontrolledTab;
+  const setActiveTab = useCallback(
+    (nextTab: DrawerTab) => {
+      if (onTabChange) {
+        onTabChange(nextTab);
+      } else {
+        setUncontrolledTab(nextTab);
+      }
+    },
+    [onTabChange],
+  );
+  const [terminalMounted, setTerminalMounted] = useState(activeTab === "terminal");
+  const [gitMounted, setGitMounted] = useState(activeTab === "git");
+  const [subagentsMounted, setSubagentsMounted] = useState(activeTab === "subagents");
   const [showTree, setShowTree] = useState(true);
   const [tree, setTree] = useState<FileNode[]>([]);
   const [gitBranch, setGitBranch] = useState<string | undefined>(undefined);
@@ -128,7 +148,9 @@ export function AuxiliaryDrawer({
   const [lastTabNonce, setLastTabNonce] = useState<number | null>(null);
   if (visible && requestedTab && requestedTab.nonce !== lastTabNonce) {
     setLastTabNonce(requestedTab.nonce);
-    setActiveTab(requestedTab.tab);
+    if (controlledTab === undefined) {
+      setUncontrolledTab(requestedTab.tab);
+    }
   }
   const [lastSubagentNonce, setLastSubagentNonce] = useState<number | null>(null);
   const [forcedSubagentId, setForcedSubagentId] = useState<string | null>(null);
@@ -140,8 +162,17 @@ export function AuxiliaryDrawer({
   if (requestedSubagentId && requestedSubagentId.nonce !== lastSubagentNonce) {
     setLastSubagentNonce(requestedSubagentId.nonce);
     setForcedSubagentId(requestedSubagentId.id);
-    setActiveTab("subagents");
+    if (controlledTab === undefined) {
+      setUncontrolledTab("subagents");
+    }
   }
+  const onRequestedSubagentHandledRef = useRef(onRequestedSubagentHandled);
+  onRequestedSubagentHandledRef.current = onRequestedSubagentHandled;
+  useEffect(() => {
+    if (!requestedSubagentId) return;
+    if (requestedSubagentId.nonce !== lastSubagentNonce) return;
+    onRequestedSubagentHandledRef.current?.(requestedSubagentId.nonce);
+  }, [requestedSubagentId?.nonce, lastSubagentNonce]);
   if (activeTab === "terminal" && !terminalMounted) setTerminalMounted(true);
   if (activeTab === "git" && !gitMounted) setGitMounted(true);
   if (activeTab === "subagents" && !subagentsMounted) setSubagentsMounted(true);
@@ -379,7 +410,7 @@ export function AuxiliaryDrawer({
         onToast(err instanceof Error ? err.message : "Failed to open file", "error");
       }
     },
-    [tabs, updateWorkDirCache, onToast, normalizeRelPath],
+    [tabs, updateWorkDirCache, onToast, normalizeRelPath, setActiveTab],
   );
 
   // Open file requested by clicking a tool call in ChatCanvas. Each nonce is
@@ -390,18 +421,21 @@ export function AuxiliaryDrawer({
   const handleOpenFileRef = useRef(handleOpenFile);
   handleOpenFileRef.current = handleOpenFile;
   const handledRequestRef = useRef(0);
+  const onRequestedFileHandledRef = useRef(onRequestedFileHandled);
+  onRequestedFileHandledRef.current = onRequestedFileHandled;
   useEffect(() => {
     if (!requestedFile) return;
     if (requestedFile.sessionId !== sessionIdRef.current) return;
     if (requestedFile.nonce === handledRequestRef.current) return;
     handledRequestRef.current = requestedFile.nonce;
+    onRequestedFileHandledRef.current?.(requestedFile.nonce);
     void handleOpenFileRef.current(requestedFile.path, {
       diff: requestedFile.diff ?? false,
       startLine: requestedFile.startLine,
       endLine: requestedFile.endLine,
       nonce: requestedFile.nonce,
     });
-  }, [requestedFile?.nonce, requestedFile?.sessionId]);
+  }, [requestedFile?.nonce, requestedFile?.sessionId, sessionId]);
 
   const handleSaveTab = useCallback(
     async (relPath: string, force = false) => {

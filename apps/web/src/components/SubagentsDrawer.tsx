@@ -15,11 +15,17 @@ import {
   Square,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { applyEventToTurn } from "../hooks/useStudioSessions";
 import { api } from "../lib/api";
 import { cn } from "../lib/cn";
 import { normalizeDefaultAdapter, providerDisplayName } from "../lib/defaultModel";
+import {
+  hasScrollableDownAncestor,
+  hasScrollableUpAncestor,
+  resolveNearBottomAfterScroll,
+  syncDetachedDistanceOnResize,
+} from "./chat/chat-scroll";
 import type { OpenFileOptions } from "./chat/formatters";
 import { TurnItem } from "./chat/TurnItem";
 import type { NotifyFn } from "./ToastViewport";
@@ -177,7 +183,11 @@ export function SubagentsDrawer({
   const [copiedId, setCopiedId] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const stickyRef = useRef(true);
+  const prevScrollTopRef = useRef(0);
+  const prevDistanceFromBottomRef = useRef(0);
+  const touchStartYRef = useRef<number | null>(null);
   const detailIdRef = useRef<string | null>(null);
   const hydratingSubIdRef = useRef<string | null>(null);
   const hydrationBufferRef = useRef<StudioEvent[]>([]);
@@ -217,12 +227,14 @@ export function SubagentsDrawer({
       if (isSwitch) {
         setDetail(null);
         setPendingSendNow(null);
+        stickyRef.current = true;
+        prevScrollTopRef.current = 0;
+        prevDistanceFromBottomRef.current = 0;
       }
 
       hydratingSubIdRef.current = subId;
       hydrationBufferRef.current = [];
       setLoading(true);
-      stickyRef.current = true;
 
       void api
         .getSession(subId, ac.signal, { turnLimit: 60 })
@@ -343,20 +355,123 @@ export function SubagentsDrawer({
     });
   }, [effectiveId, subscribeRawEvents]);
 
-  const pinToBottom = () => {
+  const pinToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el || !stickyRef.current) return;
-    el.scrollTop = el.scrollHeight;
-  };
+    const target = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (Math.abs(el.scrollTop - target) > 1) {
+      el.scrollTop = target;
+    }
+    prevScrollTopRef.current = el.scrollTop;
+    prevDistanceFromBottomRef.current = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
+  }, []);
+
+  useLayoutEffect(() => {
+    stickyRef.current = true;
+    prevScrollTopRef.current = 0;
+    prevDistanceFromBottomRef.current = 0;
+  }, [effectiveId]);
+
+  useLayoutEffect(() => {
+    pinToBottom();
+  }, [detail?.id, detail?.turns, pinToBottom]);
 
   useEffect(() => {
-    pinToBottom();
-  }, [detail?.turns]);
+    const el = scrollRef.current;
+    if (!el) return;
+
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY < 0 && el.scrollTop > 0 && !hasScrollableUpAncestor(e.target, el)) {
+        stickyRef.current = false;
+      } else if (
+        e.deltaY > 0 &&
+        el.scrollHeight - el.scrollTop - el.clientHeight <= 2 &&
+        !hasScrollableDownAncestor(e.target, el)
+      ) {
+        stickyRef.current = true;
+      }
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      touchStartYRef.current = e.touches[0]?.clientY ?? null;
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (touchStartYRef.current === null) return;
+      const currY = e.touches[0]?.clientY;
+      if (currY === undefined) return;
+      const deltaY = currY - touchStartYRef.current;
+      if (deltaY > 8 && el.scrollTop > 0 && !hasScrollableUpAncestor(e.target, el)) {
+        stickyRef.current = false;
+      } else if (
+        deltaY < -8 &&
+        el.scrollHeight - el.scrollTop - el.clientHeight <= 2 &&
+        !hasScrollableDownAncestor(e.target, el)
+      ) {
+        stickyRef.current = true;
+      }
+    };
+
+    const clearTouch = () => {
+      touchStartYRef.current = null;
+    };
+
+    el.addEventListener("wheel", onWheel, { passive: true });
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: true });
+    el.addEventListener("touchend", clearTouch, { passive: true });
+    el.addEventListener("touchcancel", clearTouch, { passive: true });
+
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", clearTouch);
+      el.removeEventListener("touchcancel", clearTouch);
+    };
+  }, [effectiveId]);
+
+  const hasDetailTurns = Boolean(detail && detail.turns.length > 0);
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller || typeof ResizeObserver === "undefined") return;
+
+    const ro = new ResizeObserver(() => {
+      if (stickyRef.current) {
+        pinToBottom();
+      } else {
+        prevDistanceFromBottomRef.current = syncDetachedDistanceOnResize({
+          isNearBottom: false,
+          prevScrollTop: prevScrollTopRef.current,
+          prevDistanceFromBottom: prevDistanceFromBottomRef.current,
+          currScrollTop: scroller.scrollTop,
+          currScrollHeight: scroller.scrollHeight,
+          currClientHeight: scroller.clientHeight,
+        });
+      }
+    });
+    ro.observe(scroller);
+    if (contentRef.current) {
+      ro.observe(contentRef.current);
+    }
+    return () => ro.disconnect();
+  }, [effectiveId, hasDetailTurns, pinToBottom]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    stickyRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+    const currScrollTop = el.scrollTop;
+    const nextSticky = resolveNearBottomAfterScroll({
+      wasNearBottom: stickyRef.current,
+      prevScrollTop: prevScrollTopRef.current,
+      prevDistanceFromBottom: prevDistanceFromBottomRef.current,
+      currScrollTop,
+      currScrollHeight: el.scrollHeight,
+      currClientHeight: el.clientHeight,
+    });
+    stickyRef.current = nextSticky.isNearBottom;
+    prevScrollTopRef.current = currScrollTop;
+    prevDistanceFromBottomRef.current = nextSticky.distanceFromBottom;
   };
 
   const isSelectedActive = useMemo(() => {
@@ -601,39 +716,54 @@ export function SubagentsDrawer({
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-5"
+        className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain px-3 py-3"
       >
-        {loading && !detail ? (
-          <div className="h-full flex items-center justify-center text-xs text-zinc-500 gap-2">
-            <Loader2 className="w-4 h-4 animate-spin text-amber-300" />
-            <span>Đang tải hội thoại subagent...</span>
-          </div>
-        ) : detail && detail.turns.length > 0 ? (
-          detail.turns.map((turn, idx) => (
-            <div key={turn.id} className="space-y-2">
-              <TurnItem
-                turn={turn}
-                workDir={detail.workDir}
-                isHistorical={idx < detail.turns.length - 1 && turn.status !== "running" && turn.status !== "queued"}
-                onOpenFile={onOpenFile ?? (() => {})}
-                onInspectTurn={onInspectTurn ?? (() => {})}
-                onRespondPermission={
-                  onRespondPermission
-                    ? (reqId, optId, allow) =>
-                        void onRespondPermission(detail.id, reqId, optId, allow)
-                    : undefined
-                }
-                onPreviewImages={() => {}}
-                onStreamProgress={pinToBottom}
-                onNotify={onNotify}
-              />
+        <div
+          ref={contentRef}
+          className={detail && detail.turns.length > 0 ? "space-y-5" : "h-full"}
+        >
+          {loading && !detail ? (
+            <div className="h-full flex items-center justify-center text-xs text-zinc-500 gap-2">
+              <Loader2 className="w-4 h-4 animate-spin text-amber-300" />
+              <span>Đang tải hội thoại subagent...</span>
             </div>
-          ))
-        ) : (
-          <div className="h-full flex items-center justify-center text-xs text-zinc-500">
-            Subagent chưa bắt đầu turn nào.
-          </div>
-        )}
+          ) : detail && detail.turns.length > 0 ? (
+            detail.turns.map((turn, idx) => {
+              const isLastTurn = idx === detail.turns.length - 1;
+              const isTurnLive = turn.status === "running" || turn.status === "queued";
+              return (
+                <div
+                  key={turn.id}
+                  className={cn(
+                    "space-y-2",
+                    isLastTurn && isTurnLive && "[overflow-anchor:none]",
+                  )}
+                >
+                  <TurnItem
+                    turn={turn}
+                    workDir={detail.workDir}
+                    isHistorical={!isLastTurn && !isTurnLive}
+                    onOpenFile={onOpenFile ?? (() => {})}
+                    onInspectTurn={onInspectTurn ?? (() => {})}
+                    onRespondPermission={
+                      onRespondPermission
+                        ? (reqId, optId, allow) =>
+                            void onRespondPermission(detail.id, reqId, optId, allow)
+                        : undefined
+                    }
+                    onPreviewImages={() => {}}
+                    onStreamProgress={pinToBottom}
+                    onNotify={onNotify}
+                  />
+                </div>
+              );
+            })
+          ) : (
+            <div className="h-full flex items-center justify-center text-xs text-zinc-500">
+              Subagent chưa bắt đầu turn nào.
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Bottom Interactive Follow-up Composer */}

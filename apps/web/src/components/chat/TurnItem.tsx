@@ -142,7 +142,7 @@ export const TurnItem = memo(function TurnItem({
   const finishedAt = turn.finishedAt ?? turn.startedAt + (turn.durationMs ?? 0);
 
   return (
-    <div className={isHistorical ? "space-y-3 agy-turn-virtual" : "space-y-3"}>
+    <div className="space-y-3">
       {isSystemTrigger && turn.adapterId === "agy-acp" && !turn.prompt.trim() ? (
         <div className="flex items-center gap-1.5 text-[11.5px] text-coastal-300/90 py-0.5">
           <Activity className="w-3.5 h-3.5 shrink-0" />
@@ -468,6 +468,7 @@ export const TurnItem = memo(function TurnItem({
               key={`${turn.id}:a:${seg.id}`}
               animateOnMount={isNewSegment}
               lambda={15}
+              enabled={!isHistorical}
             >
               <div className="pb-2">
                 <ActivityBatchView

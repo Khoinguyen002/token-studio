@@ -297,11 +297,6 @@ a:focus-visible,
   -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 22px, black 100%);
 }
 
-.agy-turn-virtual {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 180px;
-}
-
 .agy-editor-edit-highlight {
   background-color: rgba(182, 148, 95, 0.14);
   border-left: 2px solid #cabca5;

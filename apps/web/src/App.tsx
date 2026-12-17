@@ -632,14 +632,13 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     typeof window !== "undefined" ? window.innerWidth < 768 : false,
   );
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [showDrawer, setShowDrawer] = useState(false);
-  const [drawerTabRequest, setDrawerTabRequest] = useState<{
-    tab: DrawerTab;
-    nonce: number;
-  } | null>(null);
+  const [drawerBySession, setDrawerBySession] = useState<
+    Record<string, { open: boolean; tab: DrawerTab }>
+  >({});
   const [requestedSubagentId, setRequestedSubagentId] = useState<{
     id: string;
     nonce: number;
+    sessionId: string;
   } | null>(null);
   const [drawerMounted, setDrawerMounted] = useState(false);
   const [drawerVisible, setDrawerVisible] = useState(false);
@@ -735,6 +734,38 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   }, [refreshMeta, showToast]);
 
   const studio = useStudioSessions(showToast, workspaceNodeId);
+  const activeSession = studio.activeSession;
+  const drawerReqNonceRef = useRef(0);
+
+  const updateSessionDrawer = useCallback(
+    (
+      sessionId: string | null | undefined,
+      updater: (prev: { open: boolean; tab: DrawerTab }) => { open: boolean; tab: DrawerTab },
+    ) => {
+      if (!sessionId || sessionId === DRAFT_SESSION_ID) return;
+      setDrawerBySession((prev) => {
+        const current = prev[sessionId] ?? { open: false, tab: "editor" };
+        const next = updater(current);
+        if (next.open === current.open && next.tab === current.tab) return prev;
+        return { ...prev, [sessionId]: next };
+      });
+    },
+    [],
+  );
+
+  const activeDrawerSessionId =
+    studio.activeSessionId && studio.activeSessionId !== DRAFT_SESSION_ID
+      ? studio.activeSessionId
+      : null;
+  const hydratedDrawerSession =
+    activeSession && activeDrawerSessionId && activeSession.id === activeDrawerSessionId
+      ? activeSession
+      : null;
+  const activeDrawerState = hydratedDrawerSession
+    ? drawerBySession[hydratedDrawerSession.id]
+    : undefined;
+  const showDrawer = Boolean(activeDrawerState?.open);
+  const activeDrawerTab: DrawerTab = activeDrawerState?.tab ?? "editor";
 
   const navigate = useNavigate();
   const selectSessionRef = useRef(studio.selectSession);
@@ -1256,33 +1287,36 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   );
 
   const toggleDrawer = useCallback(() => {
-    setShowDrawer((prev) => {
-      const next = !prev;
-      if (next && window.innerWidth < 1360) {
-        setSidebarCollapsed(true);
-      }
-      return next;
-    });
-  }, []);
+    if (!hydratedDrawerSession) return;
+    const willOpen = !showDrawer;
+    updateSessionDrawer(hydratedDrawerSession.id, (curr) => ({
+      ...curr,
+      open: !curr.open,
+    }));
+    if (willOpen && window.innerWidth < 1360) {
+      setSidebarCollapsed(true);
+    }
+  }, [hydratedDrawerSession, showDrawer, updateSessionDrawer]);
 
   const openFileInDrawer = useCallback(
     (relPath: string, opts?: OpenFileOptions) => {
-      setShowDrawer(true);
+      if (!hydratedDrawerSession) return;
+      const ownerId = hydratedDrawerSession.id;
+      updateSessionDrawer(ownerId, () => ({ open: true, tab: "editor" }));
       if (window.innerWidth < 1360) {
         setSidebarCollapsed(true);
       }
-      const ownerId = studio.activeSession?.id;
-      if (!ownerId) return;
+      setRequestedSubagentId((prev) => (prev?.sessionId === ownerId ? null : prev));
       setRequestedFile({
         path: relPath,
-        nonce: Date.now(),
+        nonce: ++drawerReqNonceRef.current,
         sessionId: ownerId,
         diff: opts?.diff,
         startLine: opts?.startLine,
         endLine: opts?.endLine,
       });
     },
-    [studio.activeSession?.id],
+    [hydratedDrawerSession, updateSessionDrawer],
   );
 
   const handleResizeLeft = useCallback(
@@ -1325,7 +1359,6 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     [sidebarCollapsed, leftWidth],
   );
 
-  const activeSession = studio.activeSession;
   const isActiveAgyRunning = Boolean(
     activeSession &&
       activeSession.adapterId === "agy-acp" &&
@@ -1534,12 +1567,12 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
 
   const canShowDrawer = Boolean(
     showDrawer &&
-      activeSession &&
-      activeSession.id !== DRAFT_SESSION_ID &&
-      (activeSession.workDirExists ||
-        drawerTabRequest?.tab === "subagents" ||
-        (activeSession.subagentCount ?? 0) > 0),
+      hydratedDrawerSession &&
+      (hydratedDrawerSession.workDirExists ||
+        activeDrawerTab === "subagents" ||
+        (hydratedDrawerSession.subagentCount ?? 0) > 0),
   );
+  const effectiveDrawerOpen = drawerOpenVisual && canShowDrawer;
 
   useEffect(() => {
     if (canShowDrawer) {
@@ -1561,18 +1594,23 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
 
   const openSubagentsDrawer = useCallback(
     (subagentId?: string) => {
-      const nonce = Date.now();
-      setDrawerTabRequest({ tab: "subagents", nonce });
+      if (!hydratedDrawerSession) return;
+      const ownerId = hydratedDrawerSession.id;
+      updateSessionDrawer(ownerId, () => ({ open: true, tab: "subagents" }));
+      setRequestedFile((prev) => (prev?.sessionId === ownerId ? null : prev));
       if (subagentId) {
-        setRequestedSubagentId({ id: subagentId, nonce });
+        setRequestedSubagentId({
+          id: subagentId,
+          nonce: ++drawerReqNonceRef.current,
+          sessionId: ownerId,
+        });
+      } else {
+        setRequestedSubagentId((prev) => (prev?.sessionId === ownerId ? null : prev));
       }
-      setShowDrawer(true);
-      if (activeSession && activeSession.id !== DRAFT_SESSION_ID) {
-        void studio.refreshSubagents(activeSession.id);
-      }
+      void studio.refreshSubagents(ownerId);
       if (window.innerWidth < 1360) setSidebarCollapsed(true);
     },
-    [activeSession, studio],
+    [hydratedDrawerSession, studio, updateSessionDrawer],
   );
 
   return (
@@ -1665,6 +1703,14 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         onDeleteSession={async (id) => {
           try {
             await studio.deleteSession(id);
+            setDrawerBySession((prev) => {
+              if (!prev[id]) return prev;
+              const next = { ...prev };
+              delete next[id];
+              return next;
+            });
+            setRequestedFile((prev) => (prev?.sessionId === id ? null : prev));
+            setRequestedSubagentId((prev) => (prev?.sessionId === id ? null : prev));
             showToast("Đã xóa phiên chat.", "info");
           } catch (err) {
             showToast(err instanceof Error ? err.message : "Failed to delete session", "error");
@@ -1757,8 +1803,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         showDrawer={showDrawer}
         onToggleDrawer={toggleDrawer}
         onOpenTerminal={() => {
-          setDrawerTabRequest({ tab: "terminal", nonce: Date.now() });
-          setShowDrawer(true);
+          if (!hydratedDrawerSession) return;
+          const ownerId = hydratedDrawerSession.id;
+          setRequestedFile((prev) => (prev?.sessionId === ownerId ? null : prev));
+          setRequestedSubagentId((prev) => (prev?.sessionId === ownerId ? null : prev));
+          updateSessionDrawer(ownerId, () => ({ open: true, tab: "terminal" }));
           if (window.innerWidth < 1360) setSidebarCollapsed(true);
         }}
         onOpenFileInDrawer={openFileInDrawer}
@@ -1984,10 +2033,10 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         activeSession &&
         activeSession.id !== DRAFT_SESSION_ID &&
         (activeSession.workDirExists ||
-          drawerTabRequest?.tab === "subagents" ||
+          (drawerBySession[activeSession.id]?.tab ?? "editor") === "subagents" ||
           (activeSession.subagentCount ?? 0) > 0) && (
         <>
-          {drawerOpenVisual && !isMobile && (
+          {effectiveDrawerOpen && !isMobile && (
             <ResizeHandle
               ariaLabel="Resize workspace drawer"
               onResize={handleResizeRight}
@@ -2003,11 +2052,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             />
           )}
           <div
-            aria-hidden={!drawerOpenVisual}
+            aria-hidden={!effectiveDrawerOpen}
             style={{
               width: isMobile
                 ? "100%"
-                : (drawerOpenVisual ? `${rightWidth}px` : "0px"),
+                : (effectiveDrawerOpen ? `${rightWidth}px` : "0px"),
             }}
             className={`absolute inset-0 z-40 md:relative md:inset-auto md:z-auto shrink-0 h-full overflow-hidden border-l border-white/[0.06] bg-agy-sidebar ${
               isResizingRight
@@ -2015,15 +2064,15 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
                 : "transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] md:transition-[width]"
             } ${
               isMobile
-                ? (drawerOpenVisual ? "translate-x-0" : "translate-x-full pointer-events-none")
-                : (drawerOpenVisual ? "translate-x-0" : "pointer-events-none")
+                ? (effectiveDrawerOpen ? "translate-x-0" : "translate-x-full pointer-events-none")
+                : (effectiveDrawerOpen ? "translate-x-0" : "pointer-events-none")
             } ${
               !drawerVisible ? "invisible pointer-events-none" : ""
             }`}
           >
             <div
               className={`h-full md:transition-opacity md:duration-150 ${
-                drawerOpenVisual
+                effectiveDrawerOpen
                   ? "opacity-100 pointer-events-auto md:delay-75"
                   : "md:opacity-0 pointer-events-none"
               }`}
@@ -2040,10 +2089,21 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
                   workDir={activeSession.workDir}
                   nodeId={activeSession.nodeId ?? null}
                   width={rightWidth}
-                  visible={drawerOpenVisual}
+                  visible={effectiveDrawerOpen}
                   refreshNonce={studio.workspaceRefreshNonce}
-                  requestedTab={drawerTabRequest}
-                  requestedSubagentId={requestedSubagentId}
+                  activeTab={drawerBySession[activeSession.id]?.tab ?? "editor"}
+                  onTabChange={(tab) => {
+                    if (hydratedDrawerSession?.id !== activeSession.id) return;
+                    updateSessionDrawer(activeSession.id, (curr) => ({ ...curr, tab }));
+                  }}
+                  requestedSubagentId={
+                    hydratedDrawerSession && requestedSubagentId?.sessionId === hydratedDrawerSession.id
+                      ? requestedSubagentId
+                      : null
+                  }
+                  onRequestedSubagentHandled={(nonce) =>
+                    setRequestedSubagentId((prev) => (prev?.nonce === nonce ? null : prev))
+                  }
                   subagents={studio.subagentsBySession[activeSession.id] ?? []}
                   subscribeRawEvents={studio.subscribeRawEvents}
                   wsReconnectNonce={studio.wsReconnectNonce}
@@ -2054,10 +2114,18 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
                     setLogsOpen(true);
                   }}
                   requestedFile={
-                    requestedFile?.sessionId === activeSession.id ? requestedFile : null
+                    hydratedDrawerSession && requestedFile?.sessionId === hydratedDrawerSession.id
+                      ? requestedFile
+                      : null
+                  }
+                  onRequestedFileHandled={(nonce) =>
+                    setRequestedFile((prev) => (prev?.nonce === nonce ? null : prev))
                   }
                   onAttachContext={(ctx) => studio.addAttachedContext(activeSession.id, ctx)}
-                  onClose={() => setShowDrawer(false)}
+                  onClose={() => {
+                    if (hydratedDrawerSession?.id !== activeSession.id) return;
+                    updateSessionDrawer(activeSession.id, (curr) => ({ ...curr, open: false }));
+                  }}
                   onToast={showToast}
                 />
               </Suspense>

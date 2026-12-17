@@ -105,6 +105,13 @@ import {
   classifyArtifactKindFromPath,
   resolveProjectRelFromAbsPath,
 } from "./markdown-links";
+import {
+  computeAnchoredPrependScrollTop,
+  hasScrollableDownAncestor,
+  hasScrollableUpAncestor,
+  resolveNearBottomAfterScroll,
+  syncDetachedDistanceOnResize,
+} from "./chat/chat-scroll";
 import { TurnItem } from "./chat/TurnItem";
 import { TurnNavDots } from "./chat/TurnNavDots";
 import { ModalShell } from "./ModalShell";
@@ -241,16 +248,13 @@ function matchSessionMedia(items: PreviewImageItem[], ref: string): PreviewImage
   );
 }
 
-function hasScrollableUpAncestor(target: EventTarget | null, root: HTMLElement): boolean {
-  let node = target instanceof HTMLElement ? target : null;
-  while (node && node !== root) {
-    if (node.scrollTop > 1 && node.scrollHeight > node.clientHeight + 1) {
-      const oy = window.getComputedStyle(node).overflowY;
-      if (oy === "auto" || oy === "scroll" || oy === "overlay") return true;
-    }
-    node = node.parentElement;
-  }
-  return false;
+function measureTurnRelTop(scroller: HTMLElement, turnId: string): number | null {
+  const escaped = CSS.escape(turnId);
+  const turnEl =
+    scroller.querySelector<HTMLElement>(`[data-turn-anchor="${escaped}"]`) ??
+    scroller.querySelector<HTMLElement>(`[data-turn-id="${escaped}"]`);
+  if (!turnEl) return null;
+  return turnEl.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
 }
 
 function ChatTurnsSkeleton() {
@@ -811,13 +815,16 @@ export function ChatCanvas({
   const contentRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef(true);
   const prevScrollTopRef = useRef(0);
+  const prevDistanceFromBottomRef = useRef(0);
   const touchStartYRef = useRef<number | null>(null);
   const scrollCaretTimerRef = useRef<number | null>(null);
   const prependAnchorRef = useRef<{
     sessionId: string;
-    prevScrollHeight: number;
-    prevScrollTop: number;
-    prevFirstTurnId: string | undefined;
+    anchorTurnId: string;
+    anchorRelTop: number;
+    seenLoading: boolean;
+    wasNearBottomBeforeLoad: boolean;
+    userScrolledDuringLoad: boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -830,15 +837,26 @@ export function ChatCanvas({
 
   const triggerLoadOlderTurns = useCallback(() => {
     if (!session?.hasMoreTurns || loadingOlderTurns || !onLoadOlderTurns) return;
+    const firstTurn = session.turns[0];
+    if (!firstTurn || firstTurn.seq <= 1) return;
+    const wasNearBottomBeforeLoad = isNearBottomRef.current;
     isNearBottomRef.current = false;
     const el = scrollRef.current;
     if (el) {
-      prependAnchorRef.current = {
-        sessionId: session.id,
-        prevScrollHeight: el.scrollHeight,
-        prevScrollTop: el.scrollTop,
-        prevFirstTurnId: session.turns[0]?.id,
-      };
+      const relTop = measureTurnRelTop(el, firstTurn.id);
+      prependAnchorRef.current =
+        relTop !== null
+          ? {
+              sessionId: session.id,
+              anchorTurnId: firstTurn.id,
+              anchorRelTop: relTop,
+              seenLoading: false,
+              wasNearBottomBeforeLoad,
+              userScrolledDuringLoad: false,
+            }
+          : null;
+    } else {
+      prependAnchorRef.current = null;
     }
     onLoadOlderTurns();
   }, [session?.id, session?.hasMoreTurns, session?.turns, loadingOlderTurns, onLoadOlderTurns]);
@@ -847,16 +865,38 @@ export function ChatCanvas({
     const el = scrollRef.current;
     if (!el) return;
     const currScrollTop = el.scrollTop;
-    const distanceFromBottom = el.scrollHeight - currScrollTop - el.clientHeight;
-    if (distanceFromBottom <= 48) {
-      isNearBottomRef.current = true;
-    } else if (currScrollTop < prevScrollTopRef.current - 2) {
-      isNearBottomRef.current = false;
-    }
+    const prevTop = prevScrollTopRef.current;
+    const nextSticky = resolveNearBottomAfterScroll({
+      wasNearBottom: isNearBottomRef.current,
+      prevScrollTop: prevTop,
+      prevDistanceFromBottom: prevDistanceFromBottomRef.current,
+      currScrollTop,
+      currScrollHeight: el.scrollHeight,
+      currClientHeight: el.clientHeight,
+    });
+    isNearBottomRef.current = nextSticky.isNearBottom;
     prevScrollTopRef.current = currScrollTop;
+    prevDistanceFromBottomRef.current = nextSticky.distanceFromBottom;
+
+    const pendingAnchor = prependAnchorRef.current;
+    if (pendingAnchor && pendingAnchor.sessionId === session?.id) {
+      if (Math.abs(currScrollTop - prevTop) > 0.5) {
+        pendingAnchor.userScrolledDuringLoad = true;
+      }
+      const liveRelTop = measureTurnRelTop(el, pendingAnchor.anchorTurnId);
+      if (liveRelTop !== null) {
+        pendingAnchor.anchorRelTop = liveRelTop;
+      }
+    }
 
     // Auto-load older turns when scrolling near top
-    if (currScrollTop < 120 && session?.hasMoreTurns && !loadingOlderTurns && !loading) {
+    if (
+      !isNearBottomRef.current &&
+      currScrollTop < 120 &&
+      session?.hasMoreTurns &&
+      !loadingOlderTurns &&
+      !loading
+    ) {
       triggerLoadOlderTurns();
     }
 
@@ -902,15 +942,36 @@ export function ChatCanvas({
       prependAnchorRef.current = null;
       return;
     }
-    if (firstTurnId && firstTurnId !== anchor.prevFirstTurnId) {
-      const delta = el.scrollHeight - anchor.prevScrollHeight;
-      if (delta > 0) {
-        el.scrollTop = anchor.prevScrollTop + delta;
-        prevScrollTopRef.current = el.scrollTop;
+    if (loadingOlderTurns) {
+      anchor.seenLoading = true;
+    }
+    if (firstTurnId && firstTurnId !== anchor.anchorTurnId) {
+      const currRelTop = measureTurnRelTop(el, anchor.anchorTurnId);
+      if (currRelTop !== null) {
+        const nextScrollTop = computeAnchoredPrependScrollTop({
+          currentScrollTop: el.scrollTop,
+          prevAnchorRelTop: anchor.anchorRelTop,
+          currAnchorRelTop: currRelTop,
+        });
+        if (nextScrollTop !== null) {
+          el.scrollTop = nextScrollTop;
+        }
+      }
+      prevScrollTopRef.current = el.scrollTop;
+      prevDistanceFromBottomRef.current = Math.max(
+        0,
+        el.scrollHeight - el.scrollTop - el.clientHeight,
+      );
+      prependAnchorRef.current = null;
+      return;
+    }
+    if (anchor.seenLoading && !loadingOlderTurns) {
+      if (anchor.wasNearBottomBeforeLoad && !anchor.userScrolledDuringLoad) {
+        isNearBottomRef.current = true;
       }
       prependAnchorRef.current = null;
     }
-  }, [session?.id, firstTurnId, session?.turns.length]);
+  }, [session?.id, firstTurnId, session?.turns.length, loadingOlderTurns]);
 
   const pinToBottom = useCallback(() => {
     const el = scrollRef.current;
@@ -920,7 +981,15 @@ export function ChatCanvas({
       el.scrollTop = target;
     }
     prevScrollTopRef.current = el.scrollTop;
+    prevDistanceFromBottomRef.current = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
   }, []);
+
+  const handleBeforeTurnJump = useCallback(
+    (_turn: StoredTurn, meta: { landsAtBottom: boolean }) => {
+      isNearBottomRef.current = meta.landsAtBottom;
+    },
+    [],
+  );
 
   const handleSendFromCanvas = useCallback(
     (prompt: string, opts: Parameters<ChatCanvasProps["onSendPrompt"]>[1]) => {
@@ -944,6 +1013,13 @@ export function ChatCanvas({
   const scrollSignal = `${session?.id ?? ""}:${session?.turns.length ?? 0}:${lastTurn?.id ?? ""}:${lastTurn?.blocks?.length ?? 0}:${lastTurn?.thinking.length ?? 0}:${lastTurn?.text.length ?? 0}:${lastTurn?.tools.length ?? 0}`;
 
   useLayoutEffect(() => {
+    isNearBottomRef.current = true;
+    prevScrollTopRef.current = 0;
+    prevDistanceFromBottomRef.current = 0;
+    prependAnchorRef.current = null;
+  }, [session?.id]);
+
+  useLayoutEffect(() => {
     pinToBottom();
   }, [scrollSignal, pinToBottom]);
 
@@ -952,8 +1028,20 @@ export function ChatCanvas({
     if (!el) return;
 
     const onWheel = (e: WheelEvent) => {
-      if (e.deltaY < 0 && el.scrollTop > 0 && !hasScrollableUpAncestor(e.target, el)) {
-        isNearBottomRef.current = false;
+      if (e.deltaY < 0 && !hasScrollableUpAncestor(e.target, el)) {
+        if (prependAnchorRef.current) {
+          prependAnchorRef.current.userScrolledDuringLoad = true;
+        }
+        if (el.scrollTop > 0) {
+          isNearBottomRef.current = false;
+        }
+      } else if (e.deltaY > 0 && !hasScrollableDownAncestor(e.target, el)) {
+        if (prependAnchorRef.current) {
+          prependAnchorRef.current.userScrolledDuringLoad = true;
+        }
+        if (el.scrollHeight - el.scrollTop - el.clientHeight <= 2) {
+          isNearBottomRef.current = true;
+        }
       }
     };
 
@@ -965,12 +1053,21 @@ export function ChatCanvas({
       if (touchStartYRef.current === null) return;
       const currY = e.touches[0]?.clientY;
       if (currY === undefined) return;
-      if (
-        currY - touchStartYRef.current > 8 &&
-        el.scrollTop > 0 &&
-        !hasScrollableUpAncestor(e.target, el)
-      ) {
-        isNearBottomRef.current = false;
+      const deltaY = currY - touchStartYRef.current;
+      if (deltaY > 8 && !hasScrollableUpAncestor(e.target, el)) {
+        if (prependAnchorRef.current) {
+          prependAnchorRef.current.userScrolledDuringLoad = true;
+        }
+        if (el.scrollTop > 0) {
+          isNearBottomRef.current = false;
+        }
+      } else if (deltaY < -8 && !hasScrollableDownAncestor(e.target, el)) {
+        if (prependAnchorRef.current) {
+          prependAnchorRef.current.userScrolledDuringLoad = true;
+        }
+        if (el.scrollHeight - el.scrollTop - el.clientHeight <= 2) {
+          isNearBottomRef.current = true;
+        }
       }
     };
 
@@ -1000,6 +1097,15 @@ export function ChatCanvas({
     const ro = new ResizeObserver(() => {
       if (isNearBottomRef.current) {
         pinToBottom();
+      } else {
+        prevDistanceFromBottomRef.current = syncDetachedDistanceOnResize({
+          isNearBottom: false,
+          prevScrollTop: prevScrollTopRef.current,
+          prevDistanceFromBottom: prevDistanceFromBottomRef.current,
+          currScrollTop: scroller.scrollTop,
+          currScrollHeight: scroller.scrollHeight,
+          currClientHeight: scroller.clientHeight,
+        });
       }
     });
     ro.observe(scroller);
@@ -1010,8 +1116,6 @@ export function ChatCanvas({
   }, [session?.id, showChatSkeleton, pinToBottom]);
 
   useEffect(() => {
-    isNearBottomRef.current = true;
-    prevScrollTopRef.current = 0;
     if (session && !session.workDirExists) {
       onNotify(`Thư mục làm việc không còn tồn tại trên đĩa: ${session.workDir}`, "error");
     }
@@ -2293,29 +2397,6 @@ export function ChatCanvas({
               </div>
             )}
 
-            {!isDraftSession &&
-              onOpenSubagents &&
-              (subagents.length > 0 || runningSubagentCount > 0) && (
-                <Button
-                  variant="bare"
-                  size="md"
-                  onClick={() => onOpenSubagents()}
-                  style={{ paddingLeft: 8, paddingRight: 8 }}
-                  title={`Xem Subagents (${runningSubagentCount} đang chạy / ${subagents.length} tổng)`}
-                  className={cn(
-                    TOOLBAR_BTN,
-                    "gap-1.5 transition-colors px-2 md:px-2",
-                    runningSubagentCount > 0 &&
-                      "border-amber-400/35 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20",
-                  )}
-                >
-                  <Bot className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                  <span className="text-[11px] font-mono tabular-nums">
-                    {runningSubagentCount > 0 ? runningSubagentCount : subagents.length}
-                  </span>
-                </Button>
-              )}
-
             <Button
               variant="bare"
               size="md"
@@ -2346,7 +2427,11 @@ export function ChatCanvas({
       {/* Turns Stream */}
       <div className="relative flex-1 min-h-0 flex flex-col">
         {!showChatSkeleton && !loading && session.turns.length >= 2 && (
-          <TurnNavDots turns={session.turns} scrollRef={scrollRef} />
+          <TurnNavDots
+            turns={session.turns}
+            scrollRef={scrollRef}
+            onBeforeJump={handleBeforeTurnJump}
+          />
         )}
         <div
           ref={scrollRef}
@@ -2442,39 +2527,41 @@ export function ChatCanvas({
                         <div className="h-px flex-1 bg-white/[0.07]" />
                       </div>
                     )}
-                    <TurnItem
-                      turn={turn}
-                      workDir={session.workDir}
-                      llmCount={turnLlmCounts[turn.id]}
-                      canResume={canResume}
-                      hasExternalSession={hasMatchingExternalSession}
-                      isHistorical={isHistorical}
-                      onOpenFile={onOpenFileInDrawer}
-                      onOpenFileRef={session ? handleOpenFileRef : undefined}
-                      onOpenMediaRef={handleOpenMediaRef}
-                      onInspectTurn={onInspectTurn}
-                      onResumeTurn={(stoppedTurn) => {
-                        const resumePrompt = hasMatchingExternalSession
-                          ? "Continue from where you stopped and finish answering my previous request."
-                          : stoppedTurn.prompt;
-                        handleSendFromCanvas(resumePrompt, {
-                          adapterId: session.adapterId,
-                          accountId: session.accountId,
-                          model: session.model || stoppedTurn.model,
-                          thinkingLevel: session.thinkingLevel,
-                          permissionMode: session.permissionMode ?? stoppedTurn.permissionMode,
-                        });
-                      }}
-                      onPreviewImages={openImagePreview}
-                      onStreamProgress={pinToBottom}
-                      onNotify={onNotify}
-                      onRevertTurn={
-                        onRevertTurn && !isAgyTurnSession ? handleRevertTurn : undefined
-                      }
-                      onRespondPermission={onRespondPermission}
-                      onOpenSubagent={onOpenSubagents}
-                      revertDisabled={isRunning || isCompacting}
-                    />
+                    <div data-turn-anchor={turn.id}>
+                      <TurnItem
+                        turn={turn}
+                        workDir={session.workDir}
+                        llmCount={turnLlmCounts[turn.id]}
+                        canResume={canResume}
+                        hasExternalSession={hasMatchingExternalSession}
+                        isHistorical={isHistorical}
+                        onOpenFile={onOpenFileInDrawer}
+                        onOpenFileRef={session ? handleOpenFileRef : undefined}
+                        onOpenMediaRef={handleOpenMediaRef}
+                        onInspectTurn={onInspectTurn}
+                        onResumeTurn={(stoppedTurn) => {
+                          const resumePrompt = hasMatchingExternalSession
+                            ? "Continue from where you stopped and finish answering my previous request."
+                            : stoppedTurn.prompt;
+                          handleSendFromCanvas(resumePrompt, {
+                            adapterId: session.adapterId,
+                            accountId: session.accountId,
+                            model: session.model || stoppedTurn.model,
+                            thinkingLevel: session.thinkingLevel,
+                            permissionMode: session.permissionMode ?? stoppedTurn.permissionMode,
+                          });
+                        }}
+                        onPreviewImages={openImagePreview}
+                        onStreamProgress={pinToBottom}
+                        onNotify={onNotify}
+                        onRevertTurn={
+                          onRevertTurn && !isAgyTurnSession ? handleRevertTurn : undefined
+                        }
+                        onRespondPermission={onRespondPermission}
+                        onOpenSubagent={onOpenSubagents}
+                        revertDisabled={isRunning || isCompacting}
+                      />
+                    </div>
                   </div>
                 );
               })}

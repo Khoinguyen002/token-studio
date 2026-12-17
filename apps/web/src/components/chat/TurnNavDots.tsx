@@ -2,13 +2,19 @@ import type { StoredTurn } from "@studio/protocol";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { cn } from "../../lib/cn";
 import { normalizeDefaultAdapter, providerDisplayName } from "../../lib/defaultModel";
+import { doesJumpLandAtBottom } from "./chat-scroll";
 
 interface TurnNavDotsProps {
   turns: StoredTurn[];
   scrollRef: RefObject<HTMLDivElement | null>;
+  onBeforeJump?: (turn: StoredTurn, meta: { landsAtBottom: boolean }) => void;
 }
 
-export const TurnNavDots = memo(function TurnNavDots({ turns, scrollRef }: TurnNavDotsProps) {
+export const TurnNavDots = memo(function TurnNavDots({
+  turns,
+  scrollRef,
+  onBeforeJump,
+}: TurnNavDotsProps) {
   const questionTurns = useMemo(
     () => turns.filter((t) => (!t.trigger || t.trigger === "user") && t.prompt.trim().length > 0),
     [turns],
@@ -92,9 +98,17 @@ export const TurnNavDots = memo(function TurnNavDots({ turns, scrollRef }: TurnN
       const el = container.querySelector<HTMLElement>(`[data-turn-id="${CSS.escape(turn.id)}"]`);
       if (!el) return;
       setActiveId(turn.id);
+      const landsAtBottom = doesJumpLandAtBottom({
+        currentScrollTop: container.scrollTop,
+        targetRelTop: el.getBoundingClientRect().top - container.getBoundingClientRect().top,
+        scrollMarginTop: Number.parseFloat(window.getComputedStyle(el).scrollMarginTop) || 0,
+        scrollHeight: container.scrollHeight,
+        clientHeight: container.clientHeight,
+      });
+      onBeforeJump?.(turn, { landsAtBottom });
       el.scrollIntoView({ behavior: "smooth", block: "start" });
     },
-    [scrollRef],
+    [scrollRef, onBeforeJump],
   );
 
   if (questionTurns.length < 2) return null;

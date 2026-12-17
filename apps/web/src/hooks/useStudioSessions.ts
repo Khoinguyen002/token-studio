@@ -337,6 +337,8 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   const refreshSubagentsRef = useRef<(sessionId: string) => Promise<void>>(async () => {});
   const creatingDraftRef = useRef(false);
   const loadingOlderRef = useRef(false);
+  const olderTurnsAbortRef = useRef<AbortController | null>(null);
+  const olderTurnsSeqRef = useRef(0);
   const fetchAbortRef = useRef<AbortController | null>(null);
   const hydratingSessionIdRef = useRef<string | null>(null);
   const hydrationBufferRef = useRef<StudioEvent[]>([]);
@@ -441,6 +443,20 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     };
   }, [workspaceNodeId]);
 
+  const cancelOlderTurnsLoad = useCallback(() => {
+    olderTurnsSeqRef.current += 1;
+    olderTurnsAbortRef.current?.abort();
+    olderTurnsAbortRef.current = null;
+    loadingOlderRef.current = false;
+    setLoadingOlderTurns(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      olderTurnsAbortRef.current?.abort();
+    };
+  }, []);
+
   const loadSessionDetail = useCallback(
     async (sessionId: string) => {
       fetchAbortRef.current?.abort();
@@ -449,8 +465,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
 
       hydratingSessionIdRef.current = sessionId;
       hydrationBufferRef.current = [];
-      loadingOlderRef.current = false;
-      setLoadingOlderTurns(false);
+      cancelOlderTurnsLoad();
       setLoadingSession(true);
 
       try {
@@ -584,7 +599,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         }
       }
     },
-    [onToast],
+    [cancelOlderTurnsLoad, onToast],
   );
 
   const loadOlderTurns = useCallback(async () => {
@@ -595,12 +610,24 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     if (earliestSeq === undefined || earliestSeq <= 1) return;
 
     const targetSessionId = current.id;
+    const reqSeq = ++olderTurnsSeqRef.current;
+    olderTurnsAbortRef.current?.abort();
+    const ac = new AbortController();
+    olderTurnsAbortRef.current = ac;
     loadingOlderRef.current = true;
     setLoadingOlderTurns(true);
     try {
-      const page = await api.listOlderTurns(targetSessionId, earliestSeq, OLDER_TURN_PAGE_SIZE);
+      const page = await api.listOlderTurns(
+        targetSessionId,
+        earliestSeq,
+        OLDER_TURN_PAGE_SIZE,
+        ac.signal,
+      );
+      if (ac.signal.aborted || olderTurnsSeqRef.current !== reqSeq) return;
       setActiveSession((prev) => {
-        if (!prev || prev.id !== targetSessionId) return prev;
+        if (!prev || prev.id !== targetSessionId || olderTurnsSeqRef.current !== reqSeq) {
+          return prev;
+        }
         const existingIds = new Set(prev.turns.map((t) => t.id));
         const uniqueOlder = page.turns.filter((t) => !existingIds.has(t.id));
         return {
@@ -611,18 +638,26 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         };
       });
     } catch (err) {
-      if ((err as Error).name === "AbortError") return;
+      if (
+        ac.signal.aborted ||
+        olderTurnsSeqRef.current !== reqSeq ||
+        (err as Error).name === "AbortError"
+      ) {
+        return;
+      }
       onToast(err instanceof Error ? err.message : "Failed to load earlier turns", "error");
     } finally {
-      loadingOlderRef.current = false;
-      setLoadingOlderTurns(false);
+      if (olderTurnsSeqRef.current === reqSeq) {
+        olderTurnsAbortRef.current = null;
+        loadingOlderRef.current = false;
+        setLoadingOlderTurns(false);
+      }
     }
   }, [onToast]);
 
   const selectSession = useCallback(
     (sessionId: string | null) => {
-      loadingOlderRef.current = false;
-      setLoadingOlderTurns(false);
+      cancelOlderTurnsLoad();
       explicitSelectionRef.current = true;
       activeSessionIdRef.current = sessionId;
       setActiveSessionId(sessionId);
@@ -640,7 +675,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         setActiveSession(null);
       }
     },
-    [loadSessionDetail, storageKey],
+    [cancelOlderTurnsLoad, loadSessionDetail, storageKey],
   );
 
   useEffect(() => {

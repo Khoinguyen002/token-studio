@@ -590,7 +590,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
 
     if (editInfo) {
       return (
-        <div className="[overflow-anchor:none]">
+        <div className={isLive ? "[overflow-anchor:none]" : undefined}>
           <EditToolRow
             tool={tool}
             editInfo={editInfo}
@@ -618,7 +618,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
     const subagentId = extractSubagentIdFromTool(tool);
 
     return (
-      <div className="[overflow-anchor:none]">
+      <div className={isLive ? "[overflow-anchor:none]" : undefined}>
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
@@ -698,7 +698,7 @@ export const ActivityBatchView = memo(function ActivityBatchView({
   const effectiveSingleEditOpen = showBody ? singleEditOpen : latchedSingleEditOpen;
 
   return (
-    <div className="[overflow-anchor:none]">
+    <div className={isLive ? "[overflow-anchor:none]" : undefined}>
       <SmoothCollapse open={showParentHeader} lambda={14}>
         {singleEditTool && singleEditInfo ? (
           <EditToolRow
