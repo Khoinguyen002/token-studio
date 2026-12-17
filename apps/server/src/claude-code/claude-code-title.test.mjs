@@ -6,10 +6,17 @@ import path from "node:path";
 import test from "node:test";
 import { DEFAULT_CLAUDE_CODE_MODELS } from "@studio/protocol";
 import { ClaudeCodeService, pickTitleModel } from "../../dist/claude-code/service.js";
+import { sanitizeSessionTitle } from "../../dist/agent/title.js";
 
 const SONNET = DEFAULT_CLAUDE_CODE_MODELS.find((m) => m.id === "claude-sonnet-4-6");
 const HAIKU_4_5_DATED = { id: "claude-haiku-4-5-20251001", label: "Claude Haiku 4.5", contextWindow: 200_000, supportsEffort: false };
 const HAIKU_5_5 = { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", contextWindow: 200_000, supportsEffort: true };
+
+test("sanitizeSessionTitle: sentence-cases the first letter, Vietnamese-aware", () => {
+  assert.equal(sanitizeSessionTitle("so sánh giá Claude Haiku"), "So sánh giá Claude Haiku");
+  assert.equal(sanitizeSessionTitle("  \"đổi tên session\".  "), "Đổi tên session");
+  assert.equal(sanitizeSessionTitle("Đã viết hoa sẵn"), "Đã viết hoa sẵn");
+});
 
 test("pickTitleModel: keeps lightweight session model, otherwise newest Claude haiku (not first listed)", () => {
   const models = [SONNET, HAIKU_4_5_DATED, HAIKU_5_5];

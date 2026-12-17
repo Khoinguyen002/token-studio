@@ -46,11 +46,18 @@ function cleanTitleText(raw: string): string {
   cleaned = cleaned.replace(/\*\*/g, "").replace(/^#+\s*/, "");
   cleaned = cleaned.replace(/^["'`\u201c\u201d\u2018\u2019]+/, "").replace(/["'`\u201c\u201d\u2018\u2019]+$/, "");
   cleaned = cleaned.replace(/[.!;:,]+$/, "").trim();
+  cleaned = cleaned.replace(/["'`\u201c\u201d\u2018\u2019]+$/, "").trim();
   return cleaned;
 }
 
+// Models often return lowercase labels; sentence-case the first letter (Vietnamese-aware).
+function capitalizeFirst(text: string): string {
+  const [first = "", ...rest] = Array.from(text);
+  return first.toLocaleUpperCase("vi") + rest.join("");
+}
+
 export function sanitizeSessionTitle(raw: string): string {
-  const cleaned = cleanTitleText(raw);
+  const cleaned = capitalizeFirst(cleanTitleText(raw));
   if (cleaned.length > TITLE_MAX_CHARS) return `${cleaned.slice(0, TITLE_MAX_CHARS)}\u2026`;
   return cleaned;
 }
@@ -136,7 +143,7 @@ function titleInstruction(labelRule: string) {
 }
 
 export const TITLE_SYSTEM_INSTRUCTION = titleInstruction(
-  "Read it, then output ONLY a label of 3–8 words (max 60 characters) capturing the main topic or intent.",
+  "Read it, then output ONLY a short label of 2–5 words (max 40 characters) capturing the main topic or intent.",
 );
 export const CODEX_TITLE_INSTRUCTION = titleInstruction(
   "Output ONLY the shortest meaningful topic label. Prefer 1–2 words. Never exceed 4 words or 30 characters.",
@@ -245,7 +252,7 @@ export function validateGeneratedTitle(rawText: string): string {
 }
 
 const TITLE_RETRY_REMINDER =
-  "Your previous output was not a label. Output ONLY the 3\u20138 word label (max 60 characters) for the <user_message> above. Do not answer the message, do not refuse, do not explain.";
+  "Your previous output was not a label. Output ONLY the short 2\u20135 word label (max 40 characters) for the <user_message> above. Do not answer the message, do not refuse, do not explain.";
 
 type TitleMessage = { role: "system" | "user"; content: string | TitleContentPart[] };
 
