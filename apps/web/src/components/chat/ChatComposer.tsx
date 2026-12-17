@@ -77,12 +77,13 @@ import {
 } from "../../lib/agy-orchestrator";
 import { isAndroidApp } from "../../lib/notifications";
 import { AgyOrchestratorConfigPanel } from "../AgyOrchestratorConfigPanel";
+import { ModalShell } from "../ModalShell";
 import type { SettingsDomainSubTab, SettingsTab } from "../SettingsModal";
 import type { NotifyFn } from "../ToastViewport";
 import { Button, TOOLBAR_BTN } from "../ui/Button";
 import { OverflowTooltip } from "../ui/OverflowTooltip";
 import { TabRail } from "../ui/TabRail";
-import { formatBytes } from "./formatters";
+import { formatBytes, formatRelativeAgo } from "./formatters";
 import type { PreviewImageItem } from "./ImagePreviewModal";
 import { extractUserPromptHistory, stepPromptHistory } from "./input-history";
 import { SlashTokenInput, type SlashTokenInputHandle } from "./SlashTokenInput";
@@ -397,6 +398,14 @@ export const ChatComposer = memo(function ChatComposer({
       setOrchestratorConfigOpen(false);
     }
   }, [openMenu]);
+
+  const [pickerNowMs, setPickerNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (openMenu !== "model") return;
+    setPickerNowMs(Date.now());
+    const timer = window.setInterval(() => setPickerNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [openMenu]);
   const [dragActive, setDragActive] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -428,7 +437,6 @@ export const ChatComposer = memo(function ChatComposer({
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const attachMenuRef = useRef<HTMLDivElement | null>(null);
   const projectMenuRef = useRef<HTMLDivElement | null>(null);
-  const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
   const historyCursorRef = useRef<number | null>(null);
@@ -459,17 +467,15 @@ export const ChatComposer = memo(function ChatComposer({
 
   // Close custom popovers on outside click (including elsewhere inside composer) or Escape
   useEffect(() => {
-    if (!openMenu) return;
+    if (!openMenu || openMenu === "model") return;
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       const activeContainer =
         openMenu === "project"
           ? projectMenuRef.current
-          : openMenu === "model"
-            ? modelMenuRef.current
-            : openMenu === "attach"
-              ? attachMenuRef.current
-              : modeMenuRef.current;
+          : openMenu === "attach"
+            ? attachMenuRef.current
+            : modeMenuRef.current;
       if (target && (!activeContainer || !activeContainer.contains(target))) {
         guardClickAfterDismiss();
         setOpenMenu(null);
@@ -1947,8 +1953,8 @@ export const ChatComposer = memo(function ChatComposer({
                 )}
               </div>
 
-              {/* Custom Model Selector Popover (Unified Codex Official + Antigravity ACP + Token Plan) */}
-              <div ref={modelMenuRef} className="min-w-0 flex sm:relative">
+              {/* Model Selector Modal (Unified Codex Official + Antigravity ACP + Claude + Token Plan) */}
+              <div className="min-w-0 flex">
                 <Button
                   align="start"
                   variant="ghost"
@@ -2026,47 +2032,59 @@ export const ChatComposer = memo(function ChatComposer({
                   />
                 </Button>
 
-                {openMenu === "model" && (
-                  <div
-                    role="dialog"
-                    aria-label="Chọn model"
-                    className="fixed inset-x-0 bottom-0 z-50 flex h-[min(580px,85dvh)] flex-col overflow-hidden rounded-t-2xl border border-white/10 bg-agy-canvas p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:absolute sm:inset-x-auto sm:left-0 sm:bottom-full sm:mb-2 sm:h-[min(580px,calc(100dvh-6rem))] sm:w-[360px] sm:max-w-[calc(100vw-2rem)] sm:rounded-xl"
-                  >
-                    <div className="mb-2 flex items-center gap-1 shrink-0">
-                      <div className="min-w-0 flex-1 overflow-hidden rounded-lg bg-white/5">
-                        <TabRail
-                          ariaLabel="Chọn provider"
-                          role="tablist"
-                          centerKey={modelTab}
-                          fadeFrom="from-agy-surface"
-                          className="gap-1 p-1"
-                        >
-                          {([
-                            ["codex-openai", "Codex", chatGptLogo],
-                            ["agy-acp", "Antigravity", antigravityLogo],
-                            ["claude-code", "Claude", claudeLogo],
-                            ["codex", "Token Plan", alibabaLogo],
-                          ] as const).map(([id, label, logo]) => (
-                            <button
-                              key={id}
-                              type="button"
-                              role="tab"
-                              aria-selected={modelTab === id}
-                              onClick={() => {
-                                setModelTab(id);
-                              }}
-                              className="shrink-0 whitespace-nowrap inline-flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] font-medium text-zinc-400 transition-colors hover:text-white aria-selected:bg-white/10 aria-selected:text-white"
-                            >
-                              <ProviderLogo src={logo} className="size-4 shrink-0" />
-                              {label}
-                            </button>
-                          ))}
-                        </TabRail>
+                <ModalShell
+                  open={openMenu === "model"}
+                  onClose={() => setOpenMenu(null)}
+                  ariaLabel="Chọn model"
+                  mobileSize="full"
+                  panelClassName="sm:max-w-md sm:h-[min(660px,86vh)] bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
+                >
+                  <div className="px-4 sm:px-5 pt-1 sm:pt-3.5 pb-3 border-b border-white/[0.06] space-y-2.5 shrink-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                        <Sparkles className="w-4 h-4 text-amber-400" />
+                        <span>Chọn model</span>
                       </div>
-                      <button type="button" aria-label="Đóng" className="shrink-0 p-2 text-zinc-400 hover:text-white" onClick={() => setOpenMenu(null)}>
-                        <X className="size-4" />
-                      </button>
+                      <Button
+                        size="icon-md"
+                        onClick={() => setOpenMenu(null)}
+                        aria-label="Đóng chọn model"
+                      >
+                        <X className="w-5 h-5 sm:w-4 sm:h-4" />
+                      </Button>
                     </div>
+                    <div className="min-w-0 overflow-hidden rounded-full bg-agy-sidebar border border-white/[0.06]">
+                      <TabRail
+                        ariaLabel="Chọn provider"
+                        role="tablist"
+                        centerKey={modelTab}
+                        fadeFrom="from-agy-sidebar"
+                        className="gap-0.5 sm:gap-1 p-1"
+                      >
+                        {([
+                          ["codex-openai", "Codex", chatGptLogo],
+                          ["agy-acp", "Antigravity", antigravityLogo],
+                          ["claude-code", "Claude", claudeLogo],
+                          ["codex", "Token Plan", alibabaLogo],
+                        ] as const).map(([id, label, logo]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            role="tab"
+                            aria-selected={modelTab === id}
+                            onClick={() => {
+                              setModelTab(id);
+                            }}
+                            className="shrink-0 whitespace-nowrap inline-flex items-center justify-center gap-1.5 rounded-full min-h-9 sm:min-h-0 px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:text-zinc-200 hover:bg-white/[0.03] aria-selected:bg-agy-elevated aria-selected:text-zinc-100 aria-selected:shadow-xs"
+                          >
+                            <ProviderLogo src={logo} className="size-4 shrink-0" />
+                            <span>{label}</span>
+                          </button>
+                        ))}
+                      </TabRail>
+                    </div>
+                  </div>
+                  <div className="flex-1 min-h-0 flex flex-col overflow-hidden px-3 sm:px-4 py-2.5">
                     {viewingOtherProviderWithHistory ? (
                       <div className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-agy-secondary-surface/55 border border-agy-secondary/25 text-[10.5px] text-coastal-200/95 leading-snug shrink-0">
                         {engineSwitchBlocked
@@ -2802,7 +2820,7 @@ export const ChatComposer = memo(function ChatComposer({
                     {modelTab === "codex-openai" && (
                       <>
                         {codexAccounts.length > 0 && (
-                          <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[24%] shrink-0 flex-col gap-1 overflow-hidden">
+                          <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[28%] shrink-0 flex-col gap-1 overflow-hidden">
                             <div className="flex items-center justify-between gap-1.5 px-1 shrink-0">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                                 Accounts ({codexAccounts.length})
@@ -2825,6 +2843,16 @@ export const ChatComposer = memo(function ChatComposer({
                               {codexAccounts.map((acc) => {
                                 const isSel = acc.id === activeCodexAccountId;
                                 const disabled = engineSwitchBlocked && (!isCodexOpenAi || !isSel);
+                                const accQuota =
+                                  acc.quota ??
+                                  (codexAccounts.length <= 1 || acc.id === codexOpenAiStatus?.accountId
+                                    ? codexOpenAiStatus?.quota
+                                    : null);
+                                const syncedAt =
+                                  accQuota?.available && typeof accQuota.fetchedAt === "number"
+                                    ? accQuota.fetchedAt
+                                    : undefined;
+                                const syncAgo = formatRelativeAgo(syncedAt, pickerNowMs);
                                 return (
                                   <button
                                     key={acc.id}
@@ -2858,8 +2886,18 @@ export const ChatComposer = memo(function ChatComposer({
                                         </span>
                                       )}
                                     </span>
-                                    <span className="flex items-center gap-1 shrink-0">
-                                      {isSel && <Check className="w-3 h-3 text-amber-300" />}
+                                    <span className="flex items-center gap-1.5 shrink-0">
+                                      <span
+                                        className="text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
+                                        title={
+                                          syncedAt
+                                            ? `Sync quota lúc ${new Date(syncedAt).toLocaleString("vi-VN")}`
+                                            : "Chưa sync quota"
+                                        }
+                                      >
+                                        {syncAgo ?? "—"}
+                                      </span>
+                                      {isSel && <Check className="w-3 h-3 text-amber-300 shrink-0" />}
                                     </span>
                                   </button>
                                 );
@@ -2868,7 +2906,7 @@ export const ChatComposer = memo(function ChatComposer({
                           </div>
                         )}
 
-                        <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[28%] shrink-0 flex-col gap-1.5 overflow-hidden">
+                        <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[30%] shrink-0 flex-col gap-1.5 overflow-hidden">
                           <div className="flex items-center justify-between gap-1.5 px-1 shrink-0">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -2884,25 +2922,36 @@ export const ChatComposer = memo(function ChatComposer({
                                 </span>
                               )}
                             </div>
-                            {onRefreshCodexOpenAiQuota && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onRefreshCodexOpenAiQuota(true, activeCodexAccountId);
-                                }}
-                                disabled={codexOpenAiQuotaLoading}
-                                title="Làm mới quota ChatGPT"
-                                className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50 shrink-0"
-                              >
-                                <RefreshCw
-                                  className={cn(
-                                    "w-3 h-3",
-                                    codexOpenAiQuotaLoading && "animate-spin",
-                                  )}
-                                />
-                              </button>
-                            )}
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {displayedCodexQuota?.available &&
+                                typeof displayedCodexQuota.fetchedAt === "number" && (
+                                  <span
+                                    className="text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
+                                    title={`Sync quota lúc ${new Date(displayedCodexQuota.fetchedAt).toLocaleString("vi-VN")}`}
+                                  >
+                                    {formatRelativeAgo(displayedCodexQuota.fetchedAt, pickerNowMs)}
+                                  </span>
+                                )}
+                              {onRefreshCodexOpenAiQuota && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onRefreshCodexOpenAiQuota(true, activeCodexAccountId);
+                                  }}
+                                  disabled={codexOpenAiQuotaLoading}
+                                  title="Làm mới quota ChatGPT"
+                                  className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50 shrink-0"
+                                >
+                                  <RefreshCw
+                                    className={cn(
+                                      "w-3 h-3",
+                                      codexOpenAiQuotaLoading && "animate-spin",
+                                    )}
+                                  />
+                                </button>
+                              )}
+                            </div>
                           </div>
 
                           <div className="min-h-0 overflow-y-auto overscroll-contain">
@@ -2995,7 +3044,7 @@ export const ChatComposer = memo(function ChatComposer({
                     {modelTab === "agy-acp" && (
                       <>
                         {agyAccounts.length > 0 && (
-                          <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[24%] shrink-0 flex-col gap-1 overflow-hidden">
+                          <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[28%] shrink-0 flex-col gap-1 overflow-hidden">
                             <div className="flex items-center justify-between gap-1.5 px-1 shrink-0">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                                 Accounts ({agyAccounts.length})
@@ -3018,6 +3067,16 @@ export const ChatComposer = memo(function ChatComposer({
                               {agyAccounts.map((acc) => {
                                 const isSel = acc.id === activeAgyAccountId;
                                 const disabled = engineSwitchBlocked && !isAgyAcp;
+                                const accQuota =
+                                  acc.quota ??
+                                  (agyAccounts.length <= 1 || acc.id === agyNodeStatus?.accountId
+                                    ? agyQuota
+                                    : null);
+                                const syncedAt =
+                                  accQuota?.available && typeof accQuota.fetchedAt === "number"
+                                    ? accQuota.fetchedAt
+                                    : undefined;
+                                const syncAgo = formatRelativeAgo(syncedAt, pickerNowMs);
                                 return (
                                   <button
                                     key={acc.id}
@@ -3051,8 +3110,18 @@ export const ChatComposer = memo(function ChatComposer({
                                         </span>
                                       )}
                                     </span>
-                                    <span className="flex items-center gap-1 shrink-0">
-                                      {isSel && <Check className="w-3 h-3 text-amber-300" />}
+                                    <span className="flex items-center gap-1.5 shrink-0">
+                                      <span
+                                        className="text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
+                                        title={
+                                          syncedAt
+                                            ? `Sync quota lúc ${new Date(syncedAt).toLocaleString("vi-VN")}`
+                                            : "Chưa sync quota"
+                                        }
+                                      >
+                                        {syncAgo ?? "—"}
+                                      </span>
+                                      {isSel && <Check className="w-3 h-3 text-amber-300 shrink-0" />}
                                     </span>
                                   </button>
                                 );
@@ -3061,7 +3130,7 @@ export const ChatComposer = memo(function ChatComposer({
                           </div>
                         )}
 
-                        <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[28%] shrink-0 flex-col gap-1.5 overflow-hidden">
+                        <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[30%] shrink-0 flex-col gap-1.5 overflow-hidden">
                           <div className="flex items-center justify-between gap-1.5 px-1 shrink-0">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -3077,22 +3146,33 @@ export const ChatComposer = memo(function ChatComposer({
                                 </span>
                               )}
                             </div>
-                            {onRefreshAgyQuota && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onRefreshAgyQuota(true, activeAgyAccountId);
-                                }}
-                                disabled={agyQuotaLoading}
-                                title="Làm mới quota"
-                                className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50 shrink-0"
-                              >
-                                <RefreshCw
-                                  className={cn("w-3 h-3", agyQuotaLoading && "animate-spin")}
-                                />
-                              </button>
-                            )}
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {displayedAgyQuota?.available &&
+                                typeof displayedAgyQuota.fetchedAt === "number" && (
+                                  <span
+                                    className="text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
+                                    title={`Sync quota lúc ${new Date(displayedAgyQuota.fetchedAt).toLocaleString("vi-VN")}`}
+                                  >
+                                    {formatRelativeAgo(displayedAgyQuota.fetchedAt, pickerNowMs)}
+                                  </span>
+                                )}
+                              {onRefreshAgyQuota && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onRefreshAgyQuota(true, activeAgyAccountId);
+                                  }}
+                                  disabled={agyQuotaLoading}
+                                  title="Làm mới quota"
+                                  className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50 shrink-0"
+                                >
+                                  <RefreshCw
+                                    className={cn("w-3 h-3", agyQuotaLoading && "animate-spin")}
+                                  />
+                                </button>
+                              )}
+                            </div>
                           </div>
 
                           <div className="min-h-0 overflow-y-auto overscroll-contain">
@@ -3209,24 +3289,24 @@ export const ChatComposer = memo(function ChatComposer({
                         </div>
                       </>
                     )}
-                      <div className="mt-1.5 pt-1 border-t border-white/[0.07] shrink-0">
-                        <Button
-                          align="start"
-                          variant="ghost"
-                          size="sm"
-                          fullWidth
-                          onClick={() => {
-                            setOpenMenu(null);
-                            onOpenSettings("global", "runtime");
-                          }}
-                          className="gap-2"
-                        >
-                          <SlidersHorizontal className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                          <span>Quản lý model hiển thị</span>
-                        </Button>
-                      </div>
                   </div>
-                )}
+                  <div className="px-3 sm:px-4 py-2 border-t border-white/[0.06] shrink-0">
+                    <Button
+                      align="start"
+                      variant="ghost"
+                      size="sm"
+                      fullWidth
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onOpenSettings("global", "runtime");
+                      }}
+                      className="gap-2"
+                    >
+                      <SlidersHorizontal className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                      <span>Quản lý model hiển thị</span>
+                    </Button>
+                  </div>
+                </ModalShell>
               </div>
 
               {/* Custom Sandbox / Permission Mode Popover */}
