@@ -344,6 +344,26 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
     }
   });
 
+  app.post("/api/sessions/:id/subagents/:subId/close", async (c) => {
+    const sessionId = c.req.param("id");
+    const subId = c.req.param("subId");
+    const parent = repo.getSession(sessionId);
+    if (!parent) {
+      return c.json({ error: "Session not found" }, 404);
+    }
+    try {
+      const result = await deps.subagentManager.closeSubagent(
+        { sessionId: parent.id },
+        subId,
+      );
+      return c.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = /not found/i.test(msg) ? 404 : 400;
+      return c.json({ error: msg }, status);
+    }
+  });
+
   app.patch("/api/sessions/:id", async (c) => {
     const sessionId = c.req.param("id");
     const parsed = UpdateSessionSchema.safeParse(await c.req.json());

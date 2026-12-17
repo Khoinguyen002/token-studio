@@ -68,9 +68,14 @@ const INITIAL_TURN_LIMIT = 12;
 const OLDER_TURN_PAGE_SIZE = 15;
 
 function sortSubagentSummaries(list: SubagentSummary[]): SubagentSummary[] {
+  const rank = (s: SubagentSummary): number => {
+    if (s.status === "running" || s.status === "queued") return 0;
+    if (!s.closed && s.status !== "closed") return 1;
+    return 2;
+  };
   return [...list].sort((a, b) => {
-    const ar = a.status === "running" || a.status === "queued" ? 0 : 1;
-    const br = b.status === "running" || b.status === "queued" ? 0 : 1;
+    const ar = rank(a);
+    const br = rank(b);
     if (ar !== br) return ar - br;
     return b.lastMessageAt - a.lastMessageAt || b.createdAt - a.createdAt;
   });

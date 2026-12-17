@@ -6,6 +6,7 @@ import type {
   SubagentSummary,
 } from "@studio/protocol";
 import {
+  Archive,
   ArrowUp,
   Bot,
   Check,
@@ -149,7 +150,7 @@ function statusLabel(status: SubagentSummary["status"]): string {
     case "aborted":
       return "Đã dừng";
     case "closed":
-      return "Đã đóng";
+      return "Lưu trữ";
     case "idle":
     default:
       return "Chờ lệnh";
@@ -175,6 +176,8 @@ export function SubagentsDrawer({
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
   const [sending, setSending] = useState(false);
   const [forcingCut, setForcingCut] = useState(false);
   const [pendingSendNow, setPendingSendNow] = useState<SendNowPendingState | null>(null);
@@ -197,8 +200,21 @@ export function SubagentsDrawer({
   useEffect(() => {
     if (selectedSubagentId) {
       setInternalSelectedId(selectedSubagentId);
+      const hit = subagents.find((s) => s.id === selectedSubagentId);
+      if (hit && (hit.closed || hit.status === "closed")) {
+        setShowArchived(true);
+      }
     }
-  }, [selectedSubagentId]);
+  }, [selectedSubagentId, subagents]);
+
+  const openSubagents = useMemo(
+    () => subagents.filter((s) => !s.closed && s.status !== "closed"),
+    [subagents],
+  );
+  const archivedSubagents = useMemo(
+    () => subagents.filter((s) => s.closed || s.status === "closed"),
+    [subagents],
+  );
 
   const effectiveId = useMemo(() => {
     if (internalSelectedId && subagents.some((s) => s.id === internalSelectedId)) {
@@ -207,9 +223,9 @@ export function SubagentsDrawer({
     if (selectedSubagentId && subagents.some((s) => s.id === selectedSubagentId)) {
       return selectedSubagentId;
     }
-    const active = subagents.find((s) => s.status === "running" || s.status === "queued");
-    return active?.id ?? subagents[0]?.id ?? null;
-  }, [internalSelectedId, selectedSubagentId, subagents]);
+    const active = openSubagents.find((s) => s.status === "running" || s.status === "queued");
+    return active?.id ?? openSubagents[0]?.id ?? subagents[0]?.id ?? null;
+  }, [internalSelectedId, selectedSubagentId, subagents, openSubagents]);
 
   const selectedSummary = useMemo(
     () => (effectiveId ? subagents.find((s) => s.id === effectiveId) ?? null : null),
@@ -519,6 +535,26 @@ export function SubagentsDrawer({
     }
   };
 
+  const handleCloseSubagent = async () => {
+    if (!effectiveId || closing) return;
+    setClosing(true);
+    try {
+      await api.closeSubagent(parentSessionId, effectiveId);
+      setPendingSendNow(null);
+      const nextOpen = openSubagents.find((s) => s.id !== effectiveId);
+      if (nextOpen) {
+        setInternalSelectedId(nextOpen.id);
+        onSelectSubagent?.(nextOpen.id);
+      }
+      onRefreshSubagents();
+      onNotify("Đã lưu trữ subagent.", "info");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không lưu trữ được subagent.", "error");
+    } finally {
+      setClosing(false);
+    }
+  };
+
   const handleForceCut = async () => {
     if (!effectiveId || forcingCut) return;
     setForcingCut(true);
@@ -598,7 +634,10 @@ export function SubagentsDrawer({
       {/* Top Subagent Selector Pills */}
       <div className="shrink-0 px-2.5 py-2 border-b border-white/[0.06] bg-agy-sidebar/75 flex items-center gap-1.5">
         <div className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-          {subagents.map((sub) => {
+          {(showArchived || openSubagents.length === 0
+            ? [...openSubagents, ...archivedSubagents]
+            : openSubagents
+          ).map((sub) => {
             const active = sub.id === effectiveId;
             return (
               <button
@@ -614,6 +653,7 @@ export function SubagentsDrawer({
                   active
                     ? "bg-agy-elevated border-amber-400/35 text-zinc-100"
                     : "bg-agy-surface/70 border-white/[0.07] text-zinc-400 hover:text-zinc-200 hover:border-white/[0.14]",
+                  (sub.closed || sub.status === "closed") && !active && "opacity-75",
                 )}
               >
                 <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", statusDotClass(sub.status))} />
@@ -626,6 +666,23 @@ export function SubagentsDrawer({
               </button>
             );
           })}
+          {archivedSubagents.length > 0 && openSubagents.length > 0 && (
+            <button
+              type="button"
+              aria-pressed={showArchived}
+              onClick={() => setShowArchived((v) => !v)}
+              title={showArchived ? "Ẩn subagent đã lưu trữ" : "Hiện subagent đã lưu trữ"}
+              className={cn(
+                "inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10.5px] shrink-0 transition-colors",
+                showArchived
+                  ? "bg-agy-elevated border-white/[0.16] text-zinc-200"
+                  : "bg-agy-surface/50 border-white/[0.07] text-zinc-500 hover:text-zinc-300 hover:border-white/[0.14]",
+              )}
+            >
+              <Archive className="w-3 h-3 shrink-0" />
+              <span>Lưu trữ ({archivedSubagents.length})</span>
+            </button>
+          )}
         </div>
         <Button
           variant="ghost"
@@ -691,7 +748,7 @@ export function SubagentsDrawer({
               )}
               <span>{selectedSummary.id.slice(0, 8)}</span>
             </Button>
-            {isSelectedActive && (
+            {isSelectedActive ? (
               <Button
                 variant="destructive"
                 size="sm"
@@ -707,6 +764,25 @@ export function SubagentsDrawer({
                 )}
                 <span>Stop</span>
               </Button>
+            ) : (
+              !selectedSummary.closed &&
+              selectedSummary.status !== "closed" && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={closing}
+                  onClick={() => void handleCloseSubagent()}
+                  title="Lưu trữ subagent (chỉ giữ lịch sử đọc)"
+                  className="gap-1 px-2 py-1 text-[11px]"
+                >
+                  {closing ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Archive className="w-3 h-3" />
+                  )}
+                  <span>Lưu trữ</span>
+                </Button>
+              )
             )}
           </div>
         </div>

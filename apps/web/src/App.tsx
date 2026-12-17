@@ -2024,6 +2024,16 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             showToast(err instanceof Error ? err.message : "Không dừng được subagent.", "error");
           }
         }}
+        onCloseSubagent={async (subId) => {
+          if (!activeSession || activeSession.id === DRAFT_SESSION_ID) return;
+          try {
+            await api.closeSubagent(activeSession.id, subId);
+            void studio.refreshSubagents(activeSession.id);
+            showToast("Đã lưu trữ subagent.", "info");
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : "Không lưu trữ được subagent.", "error");
+          }
+        }}
         onOpenSubagents={openSubagentsDrawer}
         onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
         onNotify={showToast}

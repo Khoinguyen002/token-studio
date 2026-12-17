@@ -4,8 +4,11 @@ import { resolveNodeScopedPath } from "./paths.js";
 import type { SfClient } from "./sf-client.js";
 
 const GIT_STATUS_TIMEOUT_MS = 15_000;
+const GIT_DIFF_TIMEOUT_MS = 20_000;
 const GIT_PROBE_TIMEOUT_MS = 10_000;
+const GIT_DIFF_DEFAULT_MAX_CHARS = 40_000;
 const GIT_LOG_FORMAT = "--pretty=format:%H%x1f%P%x1f%h%x1f%an%x1f%at%x1f%s%x1f%D";
+const SAFE_GIT_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/^~:-]*$/;
 
 /**
  * Quote a single git CLI argument safely for bash (POSIX) or powershell.exe (Windows).
@@ -22,10 +25,41 @@ export function shellQuote(arg: string, isWindows: boolean): string {
 }
 
 async function resolveNodeIsWindows(sf: SfClient, nodeId: string): Promise<boolean> {
-  const node = await sf.getNode(nodeId).catch(() => null);
+  const node = await sf.getNode?.(nodeId)?.catch(() => null);
   const os = node?.os?.toLowerCase() ?? "";
   const platform = node?.platform?.toLowerCase() ?? "";
   return os === "windows" || platform.startsWith("windows");
+}
+
+export function validateGitRef(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 200 ||
+    trimmed.startsWith("-") ||
+    trimmed.includes("../") ||
+    trimmed.includes("/..") ||
+    trimmed.endsWith("/.") ||
+    trimmed.endsWith("..") ||
+    !SAFE_GIT_REF_RE.test(trimmed)
+  ) {
+    throw new PathSecurityError(`Invalid git ref: ${raw}`);
+  }
+  return trimmed;
+}
+
+function validateScopedRepoPath(basePath: string, rawPath: string): string {
+  if (/[\0\r\n]/.test(rawPath)) {
+    throw new PathSecurityError("Invalid control character in git path.");
+  }
+  const scoped = resolveNodeScopedPath(basePath, rawPath, true);
+  if (!scoped.ok) {
+    throw new PathSecurityError(scoped.error);
+  }
+  if (/[\0\r\n]/.test(scoped.displayPath)) {
+    throw new PathSecurityError("Invalid control character in git path.");
+  }
+  return scoped.displayPath || ".";
 }
 
 function parseBranchHeader(headerLine: string): string | undefined {
@@ -80,6 +114,7 @@ export async function getNodeGitStatus(
   sf: SfClient,
   nodeId: string,
   basePath: string,
+  signal?: AbortSignal,
 ): Promise<{
   isGitRepo: boolean;
   branch?: string;
@@ -90,6 +125,7 @@ export async function getNodeGitStatus(
     "git -c core.quotepath=false status --porcelain=v1 -b -uall",
     basePath,
     GIT_STATUS_TIMEOUT_MS,
+    signal,
   );
   if (statusRes.exitCode !== 0) {
     return { isGitRepo: false, entries: [] };
@@ -108,15 +144,19 @@ export async function getNodeGitLog(
   nodeId: string,
   basePath: string,
   limit = 60,
+  opts?: { path?: string; signal?: AbortSignal },
 ): Promise<{ isGitRepo: boolean; commits: GitLogEntry[] }> {
+  const scopedPath = opts?.path?.trim() ? validateScopedRepoPath(basePath, opts.path) : undefined;
   const isWindows = await resolveNodeIsWindows(sf, nodeId);
   const safeLimit = Math.min(200, Math.max(1, Math.floor(limit)));
   const fmt = shellQuote(GIT_LOG_FORMAT, isWindows);
+  const pathArg = scopedPath ? ` -- ${shellQuote(scopedPath, isWindows)}` : "";
   const logRes = await sf.exec(
     nodeId,
-    `git -c core.quotepath=false log --topo-order -n ${safeLimit} ${fmt}`,
+    `git -c core.quotepath=false log --topo-order -n ${safeLimit} ${fmt}${pathArg}`,
     basePath,
     GIT_STATUS_TIMEOUT_MS,
+    opts?.signal,
   );
 
   if (logRes.exitCode !== 0) {
@@ -136,6 +176,7 @@ export async function getNodeGitLog(
       "git rev-parse --is-inside-work-tree",
       basePath,
       GIT_PROBE_TIMEOUT_MS,
+      opts?.signal,
     );
     return {
       isGitRepo: probeRes.exitCode === 0 && probeRes.output.trim() === "true",
@@ -162,6 +203,92 @@ export async function getNodeGitLog(
     }
   }
   return { isGitRepo: true, commits };
+}
+
+export async function getNodeGitDiff(
+  sf: SfClient,
+  nodeId: string,
+  basePath: string,
+  opts?: {
+    ref?: string;
+    staged?: boolean;
+    paths?: string[];
+    statOnly?: boolean;
+    contextLines?: number;
+    maxChars?: number;
+    offset?: number;
+    signal?: AbortSignal;
+  },
+): Promise<{
+  isGitRepo: boolean;
+  diff: string;
+  totalChars: number;
+  truncated: boolean;
+  nextOffset: number | null;
+}> {
+  const safeRef = opts?.ref?.trim() ? validateGitRef(opts.ref) : undefined;
+  const rawPaths = opts?.paths ?? [];
+  if (rawPaths.length > 50) {
+    throw new PathSecurityError("Too many paths specified for git diff (max 50).");
+  }
+  const safePaths = rawPaths.map((p) => validateScopedRepoPath(basePath, p));
+  const isWindows = await resolveNodeIsWindows(sf, nodeId);
+
+  const parts = [
+    "git -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color",
+  ];
+  if (opts?.staged) {
+    parts.push("--cached");
+  }
+  if (opts?.statOnly) {
+    parts.push("--stat");
+  } else if (opts?.contextLines !== undefined) {
+    const ctx = Math.min(20, Math.max(0, Math.floor(opts.contextLines)));
+    parts.push(`-U${ctx}`);
+  }
+  if (safeRef) {
+    parts.push(shellQuote(safeRef, isWindows));
+  }
+  if (safePaths.length > 0) {
+    parts.push("--", ...safePaths.map((p) => shellQuote(p, isWindows)));
+  }
+
+  const res = await sf.exec(
+    nodeId,
+    parts.join(" "),
+    basePath,
+    GIT_DIFF_TIMEOUT_MS,
+    opts?.signal,
+  );
+  if (res.exitCode !== 0) {
+    if (/not a git repository/i.test(res.output ?? "")) {
+      return {
+        isGitRepo: false,
+        diff: "",
+        totalChars: 0,
+        truncated: false,
+        nextOffset: null,
+      };
+    }
+    throw new Error(res.output.trim() || `git diff failed (exit ${res.exitCode})`);
+  }
+
+  const full = res.output ?? "";
+  const totalChars = full.length;
+  const maxChars = Math.min(
+    120_000,
+    Math.max(500, Math.floor(opts?.maxChars ?? GIT_DIFF_DEFAULT_MAX_CHARS)),
+  );
+  const offset = Math.max(0, Math.floor(opts?.offset ?? 0));
+  const diff = full.slice(offset, offset + maxChars);
+  const truncated = offset + diff.length < totalChars;
+  return {
+    isGitRepo: true,
+    diff,
+    totalChars,
+    truncated,
+    nextOffset: truncated ? offset + diff.length : null,
+  };
 }
 
 export async function getNodeGitFileOriginal(

@@ -48,10 +48,15 @@ const SendToSubagentArgsSchema = z.object({
   mode: z.enum(["queue", "graceful", "force"]).optional(),
 });
 
+const ListSubagentsArgsSchema = z.object({
+  includeClosed: z.boolean().optional(),
+});
+
 const ReadSubagentArgsSchema = z.object({
   subagentId: z.string().trim().min(1).max(120),
   turnSeq: z.number().int().min(1).optional(),
   includeTools: z.boolean().optional(),
+  includePrompt: z.boolean().optional(),
   maxChars: z.number().int().min(500).max(40_000).optional(),
   offset: z.number().int().min(0).optional(),
 });
@@ -68,6 +73,7 @@ const SubagentIdArgsSchema = z.object({
 
 const MessageParentArgsSchema = z.object({
   message: z.string().trim().min(1),
+  kind: z.enum(["info", "blocked"]).optional(),
 });
 
 function combineSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
@@ -195,7 +201,7 @@ export class SubagentMcpServer {
         {
           name: "message_parent",
           description:
-            "Send an asynchronous progress update or question back to your parent K Studio session. (Your final response when your turn ends is also delivered to the parent automatically.)",
+            "Send an update or blocking question back to your parent K Studio session. Use `kind=\"info\"` (default) for non-blocking progress notes while you keep working (buffered and coalesced with your next update/completion without interrupting the parent), OR `kind=\"blocked\"` ONLY when you cannot proceed without an answer and want to wake the parent immediately.",
           annotations: {
             readOnlyHint: false,
             destructiveHint: false,
@@ -206,7 +212,13 @@ export class SubagentMcpServer {
             properties: {
               message: {
                 type: "string",
-                description: "Concise status update, question, or partial finding for the parent agent.",
+                description: "Concise status update, blocking question, or partial finding for the parent agent.",
+              },
+              kind: {
+                type: "string",
+                enum: ["info", "blocked"],
+                description:
+                  "Delivery semantics: 'info' (default, non-blocking progress buffered until turn end) or 'blocked' (wakes parent immediately because you are blocked waiting for input).",
               },
             },
             required: ["message"],
@@ -296,7 +308,7 @@ export class SubagentMcpServer {
       {
         name: "list_subagents",
         description:
-          "List all subagents spawned by this parent conversation with their current status, model, role, turnCount, and last output preview.",
+          "List subagents spawned by this parent conversation with their current status, model, role, turnCount, and last output preview.",
         annotations: {
           readOnlyHint: true,
           destructiveHint: false,
@@ -304,13 +316,18 @@ export class SubagentMcpServer {
         },
         inputSchema: {
           type: "object",
-          properties: {},
+          properties: {
+            includeClosed: {
+              type: "boolean",
+              description: "Include closed/archived subagents (default true; set false to hide closed/archived items).",
+            },
+          },
         },
       },
       {
         name: "read_subagent",
         description:
-          "Read the full redacted prompt, output text, and tool call details of a subagent's latest (or specific) turn, even while running live.",
+          "Read the output text, prompt preview/char count, and tool call details of a subagent's latest (or specific) turn, even while running live. Reading a completed/aborted/errored turn acknowledges its pending wakeup notification.",
         annotations: {
           readOnlyHint: true,
           destructiveHint: false,
@@ -322,6 +339,7 @@ export class SubagentMcpServer {
             subagentId: { type: "string", description: "Subagent session ID." },
             turnSeq: { type: "integer", minimum: 1, description: "Optional 1-based turn number (defaults to latest turn)." },
             includeTools: { type: "boolean", description: "Include tool call summaries (default true)." },
+            includePrompt: { type: "boolean", description: "Include full redacted prompt text (default false; promptPreview and promptTotalChars are always returned)." },
             maxChars: { type: "integer", minimum: 500, maximum: 40000, description: "Max response chars (default 16000)." },
             offset: { type: "integer", minimum: 0, description: "Character offset into response text." },
           },
@@ -411,7 +429,9 @@ export class SubagentMcpServer {
         if (!parsed.success) {
           return mcpToolErr(`Invalid arguments: ${parsed.error.issues.map((i) => i.message).join("; ")}`);
         }
-        return mcpToolOk(this.manager.messageParent(ctx, parsed.data.message));
+        return mcpToolOk(
+          this.manager.messageParent(ctx, parsed.data.message, parsed.data.kind ?? "info"),
+        );
       }
 
       if (ctx.sessionType === "sub") {
@@ -439,7 +459,34 @@ export class SubagentMcpServer {
       }
 
       if (toolName === "list_subagents") {
-        return mcpToolOk({ subagents: this.manager.listSubagents(ctx.sessionId) });
+        const parsed = ListSubagentsArgsSchema.safeParse(rawArgs ?? {});
+        if (!parsed.success) {
+          return mcpToolErr(`Invalid arguments: ${parsed.error.issues.map((i) => i.message).join("; ")}`);
+        }
+        const includeClosed = parsed.data.includeClosed ?? true;
+        const allSubs = this.manager.listSubagents(ctx.sessionId);
+        let activeCount = 0;
+        let openCount = 0;
+        let closedCount = 0;
+        for (const s of allSubs) {
+          if (s.closed || s.status === "closed") {
+            closedCount += 1;
+          } else {
+            openCount += 1;
+            if (s.status === "running" || s.status === "queued") {
+              activeCount += 1;
+            }
+          }
+        }
+        const subagents = includeClosed
+          ? allSubs
+          : allSubs.filter((s) => !s.closed && s.status !== "closed");
+        return mcpToolOk({
+          activeCount,
+          openCount,
+          closedCount,
+          subagents,
+        });
       }
 
       if (toolName === "read_subagent") {

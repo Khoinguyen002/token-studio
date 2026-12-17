@@ -55,14 +55,14 @@ Use this workflow to delegate whatever task the user specifies to a K Studio sub
   - Exact objective, scope, and deliverables from the user's request
   - Relevant file paths, symbol names, or conversation IDs
   - Constraints (e.g. read-only vs. making edits/tests, design tokens, no git commit)
-- If the user delegates a **review / audit** (of uncommitted diffs, files, plans, or another conversation), instruct the subagent to stay read-only unless edits were requested, inspect via \`studio_node\` (e.g. \`git diff\`, \`node_read\`, \`node_grep\`) or \`studio_conversations\` (\`search_conversations\`, \`get_conversation\`, \`read_conversation_turn\`), and return concrete findings ordered by severity (\`[CRITICAL]\`, \`[HIGH]\`, \`[MEDIUM]\`, \`[LOW]\`) citing exact file/line ranges or turn \`#seq\`.
+- If the user delegates a **review / audit** (of uncommitted diffs, files, plans, or another conversation), instruct the subagent to stay read-only unless edits were requested, inspect via \`studio_node\` (including \`node_git_status\`, \`node_git_diff\`, \`node_git_log\`, \`node_read\`, \`node_grep\` — all available even in \`permissionMode: "plan"\`) or \`studio_conversations\` (\`search_conversations\`, \`get_conversation\`, \`read_conversation_turn\`), and return concrete findings ordered by severity (\`[CRITICAL]\`, \`[HIGH]\`, \`[MEDIUM]\`, \`[LOW]\`) citing exact file/line ranges or turn \`#seq\`.
 - Tell the user briefly that the subagent is running and can be inspected live in the **Subagents** split panel tab.
 
 ## 3. Coordinate Without Deadlocking
-- **Default async pattern**: After spawning one or more subagents, finish your turn (or work on independent tasks). When a subagent finishes or sends a mid-turn update via \`message_parent\`, the Hub automatically wakes you up with a \`[SUBAGENT NOTIFICATION]\`.
+- **Default async pattern**: After spawning one or more subagents, finish your turn (or work on independent tasks). When a subagent finishes or sends an urgent \`kind="blocked"\` question via \`message_parent\`, the Hub automatically wakes you up with a \`[SUBAGENT NOTIFICATION]\`. Non-blocking \`message_parent\` updates (\`kind="info"\`, default) are buffered silently until the next wakeup or user turn.
 - Only use \`wait_subagent\` when you genuinely need the result inside the same turn AND it would not block on a single-slot provider pool (\`would_deadlock\`). If \`wait_subagent\` returns \`would_deadlock\`, end your turn cleanly and wait for automatic wakeup.
 - Use \`send_to_subagent\` to steer or answer a subagent: \`mode="queue"\` (safe default), \`mode="graceful"\` (wait for current tool call cleanly, then inject), or \`mode="force"\` (immediate interrupt).
-- Use \`read_subagent\` to inspect untruncated output/tool traces, \`stop_subagent\` to abort a run, and \`close_subagent\` once no follow-up is needed.`,
+- Use \`read_subagent\` to inspect untruncated output/tool traces (\`includePrompt: false\` by default to keep payloads small — pass \`includePrompt: true\` if you need the full prompt), \`stop_subagent\` to abort a run, and \`close_subagent\` once finished to archive completed subagents (use \`list_subagents({ includeClosed: false })\` for open subagents only).`,
   }),
   buildBuiltinSkill({
     name: "check-conv",
@@ -150,6 +150,9 @@ export function getBuiltinMcpServers(): PublicMcpServerConfig[] {
         { name: "node_read", description: "Read text file slices with line numbers and sha256 hash." },
         { name: "node_read_image", description: "Read an image and generate a chat markdown link." },
         { name: "node_pull_attachment", description: "Copy a node file into downloadable session attachments." },
+        { name: "node_git_status", description: "Read-only `git status` for the active node workspace (available in plan mode)." },
+        { name: "node_git_diff", description: "Read-only `git diff` with ref, staged, paths, stat, and pagination (available in plan mode)." },
+        { name: "node_git_log", description: "Read-only `git log` for commits and optional path history (available in plan mode)." },
         { name: "node_push_attachment", description: "List or push uploaded chat attachments onto the node." },
         { name: "node_edit", description: "Apply a single exact text replacement on a node file." },
         { name: "node_edit_batch", description: "Apply multiple atomic edits to one node file." },

@@ -912,6 +912,18 @@ export class SubagentManager {
     const trigger: TurnTrigger = args.trigger ?? "subagent";
     const defaults = this.sessionHost.getRuntimeDefaultsSafe();
     const isActive = this.sessionHost.isSessionActive(sub.id);
+    if (!isActive && sub.turnCount > 0) {
+      this.wakeupDispatcher.consumeSubagentNotifications(ctx.sessionId, sub.id, {
+        upToTurnSeq: sub.turnCount,
+        includeMessages: true,
+      });
+    } else if (isActive) {
+      this.wakeupDispatcher.consumeSubagentNotifications(ctx.sessionId, sub.id, {
+        ...(sub.turnCount > 1 ? { upToTurnSeq: sub.turnCount - 1 } : {}),
+        includeMessages: true,
+        pruneAllMessages: true,
+      });
+    }
     const effectivePermissionMode =
       PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[sub.permissionMode]
         ? ctx.permissionMode
@@ -987,8 +999,12 @@ export class SubagentManager {
     return { ok: true, subagentId: sub.id, delivery: "queued" };
   }
 
-  listSubagents(parentSessionId: string): SubagentSummary[] {
-    return this.repo.listSubagents(parentSessionId).map((row) => this.mapRowToSummary(row));
+  listSubagents(parentSessionId: string, opts?: { includeClosed?: boolean }): SubagentSummary[] {
+    const list = this.repo.listSubagents(parentSessionId).map((row) => this.mapRowToSummary(row));
+    if (opts?.includeClosed === false) {
+      return list.filter((s) => !s.closed && s.status !== "closed");
+    }
+    return list;
   }
 
   readSubagent(
@@ -997,6 +1013,7 @@ export class SubagentManager {
       subagentId: string;
       turnSeq?: number;
       includeTools?: boolean;
+      includePrompt?: boolean;
       maxChars?: number;
       offset?: number;
     },
@@ -1020,12 +1037,26 @@ export class SubagentManager {
       };
     }
 
+    if (
+      targetTurn.status === "completed" ||
+      targetTurn.status === "aborted" ||
+      targetTurn.status === "error"
+    ) {
+      this.wakeupDispatcher.consumeSubagentNotifications(ctx.sessionId, sub.id, {
+        upToTurnSeq: targetTurn.seq,
+        includeMessages: true,
+      });
+    }
+
     const maxChars = args.maxChars ?? 16_000;
     const offset = args.offset ?? 0;
+    const redactedPrompt = redactString(targetTurn.prompt, this.redactContext);
+    const promptPreview = clipText(targetTurn.prompt, 240, this.redactContext) ?? "";
     const redactedText = redactString(targetTurn.text, this.redactContext);
     const slice = redactedText.slice(offset, offset + maxChars);
     const truncated = offset + slice.length < redactedText.length;
     const includeTools = args.includeTools ?? true;
+    const includePrompt = args.includePrompt === true;
 
     return {
       subagent: summary,
@@ -1039,12 +1070,14 @@ export class SubagentManager {
         thinkingLevel: targetTurn.thinkingLevel ?? null,
         startedAt: targetTurn.startedAt,
         durationMs: targetTurn.durationMs ?? null,
-        prompt: redactString(targetTurn.prompt, this.redactContext),
         text: slice,
         textTotalChars: redactedText.length,
         truncated,
         nextOffset: truncated ? offset + slice.length : null,
         error: targetTurn.error ? redactString(targetTurn.error, this.redactContext) : null,
+        promptPreview,
+        promptTotalChars: redactedPrompt.length,
+        ...(includePrompt ? { prompt: redactedPrompt } : {}),
         ...(includeTools
           ? {
               toolCount: targetTurn.tools.length,
@@ -1077,6 +1110,9 @@ export class SubagentManager {
       this.suppressedWakeups.add(sub.id);
       await this.sessionHost.abortAndWait(sub.id, 3000);
     }
+    this.wakeupDispatcher.consumeSubagentNotifications(ctx.sessionId, sub.id, {
+      pruneAllMessages: true,
+    });
     this.broadcastSubagentUpdated(ctx.sessionId, sub.id);
     return { ok: true, subagent: this.buildSummaryForSessionId(sub.id) };
   }
@@ -1094,6 +1130,7 @@ export class SubagentManager {
     }
     await this.taskManager?.killSessionTasks(sub.id);
     this.scheduleManager?.cancelSessionJobs(sub.id);
+    this.wakeupDispatcher.consumeSubagentNotifications(ctx.sessionId, sub.id);
     this.wakeupDispatcher.clearSession(sub.id);
     await this.agyManager?.closeSession(sub.id).catch(() => {});
     this.agyManager?.forgetSession(sub.id);
@@ -1105,7 +1142,13 @@ export class SubagentManager {
   messageParent(
     ctx: { sessionId: string },
     message: string,
-  ): { ok: boolean; parentSessionId: string; delivered: "wakeup_queued" } {
+    kind: "info" | "blocked" = "info",
+  ): {
+    ok: boolean;
+    parentSessionId: string;
+    kind: "info" | "blocked";
+    delivered: "wakeup_queued" | "buffered_for_next_update";
+  } {
     const sub = this.repo.getSession(ctx.sessionId);
     if (!sub || sub.sessionType !== "sub" || !sub.parentSessionId) {
       throw new Error("message_parent can only be called from inside a subagent ('sub') session.");
@@ -1114,14 +1157,23 @@ export class SubagentManager {
     if (!parent) {
       throw new Error(`Parent session ${sub.parentSessionId} no longer exists.`);
     }
+    const live = this.sessionHost.getSessionWithLiveState(sub.id, { turnLimit: 1 });
+    const activeSeq = live?.turns[live.turns.length - 1]?.seq ?? sub.turnCount;
     this.wakeupDispatcher.enqueueSubagentMessage({
       parentSessionId: parent.id,
       subagentId: sub.id,
       role: sub.subagentRole || "subagent",
       title: redactString(sub.title, this.redactContext),
       message: redactString(message, this.redactContext),
+      messageKind: kind,
+      ...(activeSeq > 0 ? { turnSeq: activeSeq } : {}),
     });
-    return { ok: true, parentSessionId: parent.id, delivered: "wakeup_queued" };
+    return {
+      ok: true,
+      parentSessionId: parent.id,
+      kind,
+      delivered: kind === "blocked" ? "wakeup_queued" : "buffered_for_next_update",
+    };
   }
 
   async waitSubagents(

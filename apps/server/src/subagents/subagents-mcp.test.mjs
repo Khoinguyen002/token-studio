@@ -925,3 +925,336 @@ test("SubagentManager enforces permissionMode rank cap, skips unauthenticated de
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Subagent lifecycle: read_subagent includePrompt/ack, sendToSubagent stale suppression, message_parent info vs blocked, and archive route/filter", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ts-sub-lifecycle-"));
+  const db = openStudioDatabase(path.join(root, "studio.db"));
+  const repo = new StudioRepository(db);
+  const latches = new Map();
+  let parentWakeupCount = 0;
+
+  const adapter = {
+    id: "codex-openai",
+    displayName: "Fake Codex OpenAI",
+    supportsResume: true,
+    isAvailable: async () => ({
+      id: "codex-openai",
+      displayName: "Fake Codex OpenAI",
+      available: true,
+      supportsResume: true,
+    }),
+    runTurn: async (opts, emit, signal) => {
+      const sess = repo.getSession(opts.sessionId);
+      if (sess?.sessionType !== "sub") {
+        parentWakeupCount += 1;
+        emit({ type: "text_delta", sessionId: opts.sessionId, turnId: opts.turnId, delta: "Parent ack" });
+        return { aborted: false };
+      }
+
+      if (opts.prompt.includes("MSG_INFO") && opts.subagentMcp) {
+        const res = await callSubagentMcp(app, opts.subagentMcp.bearerToken, "tools/call", {
+          name: "message_parent",
+          arguments: { message: "Still checking diffs (passive)" },
+        });
+        const infoOut = JSON.parse(res.body.result.content[0].text);
+        assert.equal(infoOut.kind, "info");
+        assert.equal(infoOut.delivered, "buffered_for_next_update");
+        await new Promise((resolve) => {
+          latches.set("info", resolve);
+          signal.addEventListener("abort", resolve, { once: true });
+        });
+      } else if (opts.prompt.includes("MSG_BLOCKED") && opts.subagentMcp) {
+        const res = await callSubagentMcp(app, opts.subagentMcp.bearerToken, "tools/call", {
+          name: "message_parent",
+          arguments: { message: "Need parent decision now", kind: "blocked" },
+        });
+        const blkOut = JSON.parse(res.body.result.content[0].text);
+        assert.equal(blkOut.kind, "blocked");
+        assert.equal(blkOut.delivered, "wakeup_queued");
+        await new Promise((resolve) => {
+          latches.set("blocked", resolve);
+          signal.addEventListener("abort", resolve, { once: true });
+        });
+      }
+
+      if (signal.aborted) return { aborted: true };
+      emit({
+        type: "text_delta",
+        sessionId: opts.sessionId,
+        turnId: opts.turnId,
+        delta: `Sub done: ${opts.prompt.slice(0, 40)}`,
+      });
+      return { aborted: false };
+    },
+  };
+
+  const registry = makeMockRegistry([adapter]);
+  const modelCatalog = new ModelCatalogService();
+  const agyManager = {
+    isHubMode: () => false,
+    setCallbacks: () => {},
+    resolveHubAccountId: (id) => id ?? undefined,
+    getRuntimeState: () => null,
+    closeSession: async () => {},
+    forgetSession: () => {},
+    shutdownAll: async () => {},
+    getCachedHubModelsSnapshot: () => ({ defaultAccountId: undefined, accounts: [] }),
+    getHubModelCatalog: async () => ({ defaultAccountId: undefined, accounts: [] }),
+  };
+  const codexCatalogSnapshot = {
+    defaultAccountId: "acc-1",
+    accounts: [
+      {
+        id: "acc-1",
+        isDefault: true,
+        authenticated: true,
+        account: { type: "chatgpt", email: "user@example.com" },
+        defaultModel: "gpt-5.4",
+        models: [
+          {
+            id: "gpt-5.4",
+            label: "GPT-5.4",
+            thinkingLevels: [
+              { value: "low", name: "Low" },
+              { value: "medium", name: "Medium" },
+              { value: "high", name: "High" },
+            ],
+            defaultThinkingLevel: "medium",
+          },
+        ],
+      },
+    ],
+  };
+  const codexOpenAiService = {
+    resolveAccountId: (id) => id ?? "acc-1",
+    resolveAccountHome: (id) => ({ codexHome: path.join(root, "codex-homes", id ?? "acc-1") }),
+    getModelSupportsVision: () => true,
+    getCachedAccountType: () => "chatgpt",
+    getCachedModelsSnapshot: () => codexCatalogSnapshot,
+    getModelCatalog: async () => codexCatalogSnapshot,
+  };
+
+  const sessionManager = new AgentSessionManager(registry, repo, undefined, undefined, () => ({
+    apiKey: "test-key",
+  }));
+  const taskManager = new BackgroundTaskManager({
+    repo,
+    redactContext: { getExactSecrets: () => [] },
+    callbacks: { onTaskUpdated: () => {}, onTaskFinished: () => {}, onPatternMatched: () => {} },
+  });
+  const scheduleManager = new ScheduleManager({
+    repo,
+    callbacks: { onScheduleUpdated: () => {}, onJobFired: () => {} },
+  });
+  const wakeupDispatcher = new WakeupDispatcher({
+    repo,
+    scheduleManager,
+    coalesceMs: 120,
+    host: {
+      isSessionBusy: (id) => sessionManager.isSessionActive(id),
+      isQueuePaused: (id) => sessionManager.isQueuePaused(id),
+      clearQueuePaused: (id) => sessionManager.clearQueuePaused(id),
+      hasQueuedMessages: (id) => sessionManager.hasQueuedMessages(id),
+      getRuntimeDefaultsSafe: () => ({ apiKey: "test-key" }),
+      runWakeupTurn: (p) => sessionManager.runTurn(p),
+      broadcast: (ev) => sessionManager.broadcastEvent(ev),
+    },
+  });
+  const subagentManager = new SubagentManager({
+    repo,
+    sessionHost: {
+      isSessionActive: (id) => sessionManager.isSessionActive(id),
+      getSessionWithLiveState: (id, opts) => sessionManager.getSessionWithLiveState(id, opts),
+      runTurn: (p, opts) => sessionManager.runTurn(p, opts),
+      abortTurn: (id) => sessionManager.abortTurn(id),
+      abortAndWait: (id, ms) => sessionManager.abortAndWait(id, ms),
+      pauseQueue: (id) => sessionManager.pauseQueue(id),
+      clearQueue: (id) => sessionManager.clearQueue(id),
+      enqueueMessage: (p) => sessionManager.enqueueMessage(p),
+      sendQueuedNow: (id, msgId, opts) => sessionManager.sendQueuedNow(id, msgId, opts),
+      getRuntimeDefaultsSafe: () => sessionManager.getRuntimeDefaultsSafe(),
+      broadcast: (ev) => sessionManager.broadcastEvent(ev),
+    },
+    wakeupDispatcher,
+    registry,
+    agyManager,
+    codexOpenAiService,
+    taskManager,
+    scheduleManager,
+    modelCatalog,
+    config: {
+      tokenPlanApiKey: "test-key",
+      enabledModels: [],
+      defaultAdapter: "codex-openai",
+      defaultModel: "gpt-5.4",
+    },
+  });
+  const subagentMcpServer = new SubagentMcpServer({
+    portProvider: () => 4100,
+    manager: subagentManager,
+  });
+  sessionManager.setTaskServices({
+    taskManager,
+    scheduleManager,
+    wakeupDispatcher,
+    subagentMcpServer,
+    subagentManager,
+    codexOpenAiService,
+  });
+
+  const app = new Hono();
+  app.all("/internal/subagent-mcp", (c) => subagentMcpServer.handleRequest(c));
+  registerSessionRoutes(app, {
+    config: {
+      authMode: "token",
+      defaultAdapter: "codex-openai",
+      defaultModel: "gpt-5.4",
+      maxConcurrentAgents: 2,
+      tokenPlanApiKey: "test-key",
+      apiKeySource: "env",
+      nodeOverrides: {},
+      allowedHosts: new Set(["127.0.0.1"]),
+      sfHub: { url: "", token: "" },
+      cfAccess: { teamDomain: "", aud: "" },
+      port: 4100,
+    },
+    repo,
+    sfClient: { isConfigured: () => false, getNode: async () => null },
+    agyManager,
+    codexOpenAiService,
+    registry,
+    modelCatalog,
+    sessionManager,
+    scheduleManager,
+    taskManager,
+    wakeupDispatcher,
+    subagentManager,
+    subagentMcpServer,
+    allowedHostSet: new Set(["127.0.0.1"]),
+  });
+
+  try {
+    const parent = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Lifecycle Parent",
+      adapterId: "codex-openai",
+      model: "gpt-5.4",
+      permissionMode: "acceptEdits",
+    });
+    const parentTokenCfg = subagentMcpServer.registerTurnToken({
+      sessionId: parent.id,
+      turnId: "p-turn-1",
+      sessionType: "main",
+      permissionMode: "acceptEdits",
+    });
+
+    // 1. Spawn Turn #1 -> completes quickly, parent calls read_subagent BEFORE coalesce window expires ->
+    //    omits prompt by default, returns full prompt when requested, and suppresses redundant finish wakeup.
+    const spawn1 = await callSubagentMcp(app, parentTokenCfg.bearerToken, "tools/call", {
+      name: "spawn_subagent",
+      arguments: { role: "Reviewer", prompt: "VERY_UNIQUE_LONG_PROMPT_FOR_READ_TEST" },
+    });
+    const subId = JSON.parse(spawn1.body.result.content[0].text).subagentId;
+    await waitUntil(() => repo.getSessionWithTurns(subId)?.turns[0]?.status === "completed");
+
+    const readDefaultRes = await callSubagentMcp(app, parentTokenCfg.bearerToken, "tools/call", {
+      name: "read_subagent",
+      arguments: { subagentId: subId, includeTools: false },
+    });
+    const readDefault = JSON.parse(readDefaultRes.body.result.content[0].text);
+    assert.equal("prompt" in readDefault.turn, false);
+    assert.match(readDefault.turn.promptPreview, /VERY_UNIQUE_LONG_PROMPT/);
+    assert.equal(readDefault.turn.promptTotalChars, "VERY_UNIQUE_LONG_PROMPT_FOR_READ_TEST".length);
+
+    const readWithPromptRes = await callSubagentMcp(app, parentTokenCfg.bearerToken, "tools/call", {
+      name: "read_subagent",
+      arguments: { subagentId: subId, includePrompt: true, includeTools: false },
+    });
+    const readWithPrompt = JSON.parse(readWithPromptRes.body.result.content[0].text);
+    assert.equal(readWithPrompt.turn.prompt, "VERY_UNIQUE_LONG_PROMPT_FOR_READ_TEST");
+
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(parentWakeupCount, 0, "read_subagent on finished turn suppresses redundant wakeup");
+
+    // 2. Turn #2 finishes, send_to_subagent before coalesce flushes suppresses Turn #2 wakeup;
+    //    message_parent(info) holds quietly while subagent is still open, then coalesces on finish.
+    await callSubagentMcp(app, parentTokenCfg.bearerToken, "tools/call", {
+      name: "send_to_subagent",
+      arguments: { subagentId: subId, message: "QUICK_TURN_2" },
+    });
+    await waitUntil(() => repo.getSessionWithTurns(subId)?.turns[1]?.status === "completed");
+
+    await callSubagentMcp(app, parentTokenCfg.bearerToken, "tools/call", {
+      name: "send_to_subagent",
+      arguments: { subagentId: subId, message: "MSG_INFO turn 3" },
+    });
+    await waitUntil(() => latches.has("info"));
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(parentWakeupCount, 0, "info message + superseded Turn #2 must NOT wake parent mid-turn");
+
+    // Release MSG_INFO -> Turn #3 finishes -> parent wakes ONCE with coalesced info + Turn #3 (not Turn #2)
+    latches.get("info")();
+    latches.delete("info");
+    await waitUntil(() => parentWakeupCount === 1);
+    const wake1Prompt = repo.getSessionWithTurns(parent.id)?.turns[0]?.prompt ?? "";
+    assert.match(wake1Prompt, /Kind: info \(non-blocking progress\) \| Turn #3/);
+    assert.match(wake1Prompt, /Still checking diffs \(passive\)/);
+    assert.match(wake1Prompt, /Turn #3/);
+    assert.doesNotMatch(wake1Prompt, /Turn #2/);
+
+    // 3. message_parent(kind="blocked") wakes parent IMMEDIATELY while subagent turn is still held open
+    await callSubagentMcp(app, parentTokenCfg.bearerToken, "tools/call", {
+      name: "send_to_subagent",
+      arguments: { subagentId: subId, message: "MSG_BLOCKED turn 4" },
+    });
+    await waitUntil(() => latches.has("blocked"));
+    await waitUntil(() => parentWakeupCount === 2);
+    const wake2Prompt = repo.getSessionWithTurns(parent.id)?.turns[1]?.prompt ?? "";
+    assert.match(wake2Prompt, /Kind: blocked \(waiting for parent input\) \| Turn #4/);
+    assert.match(wake2Prompt, /Need parent decision now/);
+
+    latches.get("blocked")();
+    latches.delete("blocked");
+    await waitUntil(() => repo.getSessionWithTurns(subId)?.turns[3]?.status === "completed");
+
+    // 4. Archive via HTTP POST /close and verify list_subagents filtering
+    const closeHttpRes = await app.request(
+      `http://127.0.0.1/api/sessions/${parent.id}/subagents/${subId}/close`,
+      { method: "POST" },
+    );
+    assert.equal(closeHttpRes.status, 200);
+    const closeJson = await closeHttpRes.json();
+    assert.equal(closeJson.ok, true);
+    assert.equal(closeJson.subagent?.status, "closed");
+
+    const listAllRes = await callSubagentMcp(app, parentTokenCfg.bearerToken, "tools/call", {
+      name: "list_subagents",
+      arguments: {},
+    });
+    const listAll = JSON.parse(listAllRes.body.result.content[0].text);
+    assert.equal(listAll.openCount, 0);
+    assert.equal(listAll.closedCount, 1);
+    assert.equal(listAll.subagents.length, 1);
+
+    const listOpenRes = await callSubagentMcp(app, parentTokenCfg.bearerToken, "tools/call", {
+      name: "list_subagents",
+      arguments: { includeClosed: false },
+    });
+    const listOpen = JSON.parse(listOpenRes.body.result.content[0].text);
+    assert.equal(listOpen.openCount, 0);
+    assert.equal(listOpen.closedCount, 1);
+    assert.deepEqual(listOpen.subagents, []);
+  } finally {
+    for (const rel of latches.values()) rel();
+    await sessionManager.abortAllAndShutdown();
+    wakeupDispatcher.disposeAll();
+    scheduleManager.shutdownAll();
+    await taskManager.shutdownAll(500);
+    closeStudioDatabase(db);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

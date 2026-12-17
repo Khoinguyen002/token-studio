@@ -126,9 +126,9 @@ function nodeWorkPromptBlock(
   return [
     `[REMOTE NODE WORKSPACE (studio_node MCP)]`,
     `This session works on the user's remote machine "${nodeName}"${platform ? ` (${platform})` : ""} (connected via tunnel).`,
-    `You have MCP tools: node_list, node_tree, node_glob, node_grep, node_read, node_read_image, node_pull_attachment, node_edit, node_edit_batch, node_write, node_push_attachment, node_mkdir, node_delete, node_exec.`,
+    `You have MCP tools: node_list, node_tree, node_glob, node_grep, node_read, node_read_image, node_pull_attachment, node_git_status, node_git_diff, node_git_log, node_edit, node_edit_batch, node_write, node_push_attachment, node_mkdir, node_delete, node_exec.`,
     `- Working scope: ${scopeDesc}.`,
-    `- Use node_tree / node_glob / node_grep / node_list / node_read (supports startLine/endLine) instead of shell commands for reading, listing, and searching files.`,
+    `- Use node_tree / node_glob / node_grep / node_list / node_read / node_git_status / node_git_diff / node_git_log instead of shell commands for reading, searching, and inspecting git state (all read-only git tools work in plan mode too).`,
     `- Tool efficiency: batch independent node_read / node_grep / node_glob / node_list calls in parallel in one step instead of calling them one by one.`,
     `- Editing efficiency: use \`node_edit\` for one replacement and \`node_edit_batch\` for multiple changes in one file (1–50 sequential {oldString,newString} objects in edits[]); pass \`expectedHash\` when available.`,
     `- Images & screenshots: use \`node_read_image\` to read PNG/JPEG/WebP/GIF images on the node and embed its returned \`markdown\` (\`![caption](/api/sessions/.../attachments/...)\`) verbatim in your reply so images render inline in chat.`,
@@ -158,8 +158,9 @@ function subagentPromptBlock(session: SessionSummary): string {
       "[HUB SUBAGENT CONTEXT (studio_subagent MCP)]",
       `You are a K Studio subagent session (role: ${session.subagentRole || "subagent"}, subagentId: ${session.id}) spawned by parent session ${session.parentSessionId || "(unknown)"}.`,
       "- You work directly with the project/node/tools configured for this turn.",
+      "- In read-only `plan` mode, you can inspect uncommitted changes directly via `studio_node:node_git_status`, `node_git_diff`, and `node_git_log` without asking the parent to paste diffs.",
       "- When you finish your turn, your summary/result is automatically delivered to the parent session.",
-      "- If you need urgent guidance or want to report intermediate progress mid-turn, use `studio_subagent:message_parent`.",
+      "- Only use `studio_subagent:message_parent` with `kind=\"blocked\"` if you are genuinely blocked and must wake the parent immediately; use `kind=\"info\"` (default) for non-blocking progress updates that can wait until turn end.",
       "- You cannot spawn nested subagents from a subagent session.",
     ].join("\n");
   }
@@ -167,6 +168,8 @@ function subagentPromptBlock(session: SessionSummary): string {
     "[HUB SUBAGENTS (studio_subagent MCP)]",
     "You have MCP tools under `studio_subagent` (`list_subagent_models`, `spawn_subagent`, `send_to_subagent`, `list_subagents`, `read_subagent`, `wait_subagent`, `stop_subagent`, `close_subagent`) to orchestrate K Studio subagent sessions.",
     "- Call `studio_subagent:list_subagent_models` when you need live/available provider IDs, accounts, model IDs, or supported thinkingLevels.",
+    "- Read-only subagents (`permissionMode: \"plan\"`) already have `node_git_status`, `node_git_diff`, and `node_git_log` on `studio_node`, so you don't need to paste raw git diffs into their prompt.",
+    "- `read_subagent` defaults `includePrompt: false` (returning `promptPreview`, `promptTotalChars`, and full `text`) to avoid oversized tool payloads; pass `includePrompt: true` only when needed. Call `close_subagent` once finished to archive completed subagents.",
     "- Each subagent runs as its own K Studio sub-session (`session_type='sub'`) observable live in the Subagents split tab.",
     "- Prefer letting a subagent run asynchronously and finishing your turn (or doing independent work) instead of calling `wait_subagent`, unless you truly must block. Never use `wait_subagent` while blocking on a single-slot provider pool shared with the child subagent.",
   ].join("\n");

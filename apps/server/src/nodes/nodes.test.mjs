@@ -944,7 +944,12 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
       permissionMode: "plan",
     });
     const planTools = await callMcp(planToken.bearerToken, "tools/list");
-    assert.equal(planTools.result.tools.length, 7);
+    assert.equal(planTools.result.tools.length, 10);
+    const planToolNames = planTools.result.tools.map((t) => t.name);
+    assert.ok(planToolNames.includes("node_git_status"));
+    assert.ok(planToolNames.includes("node_git_diff"));
+    assert.ok(planToolNames.includes("node_git_log"));
+    assert.ok(!planToolNames.includes("node_exec"));
     const planWrite = await callTool(planToken.bearerToken, "node_write", {
       path: "apps/blocked.txt",
       content: "nope",
@@ -2781,6 +2786,180 @@ test("NodeMcpServer node_pull_attachment pulls files <=10MB, works in plan mode,
       buildAttachmentDisposition("a1b2c3d4-Dashboard.html"),
       `attachment; filename="Dashboard.html"; filename*=UTF-8''Dashboard.html`,
     );
+  } finally {
+    nodeMcp.disposeAll();
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("NodeMcpServer exposes read-only git status, diff, and log in plan mode with strict ref/path validation", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ts-node-git-mcp-"));
+  const repoDir = path.join(tmp, "repo");
+  fs.mkdirSync(path.join(repoDir, "src"), { recursive: true });
+
+  execFileSync("git", ["init"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Tester"], { cwd: repoDir, stdio: "ignore" });
+
+  const longLinesV1 = Array.from({ length: 30 }, (_, i) => `export const line${i} = "alpha-${i}";`).join("\n") + "\n";
+  fs.writeFileSync(path.join(repoDir, "src/a.ts"), longLinesV1, "utf8");
+  fs.writeFileSync(path.join(repoDir, "src/b.ts"), "export const b = 1;\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "chore: commit 1"], { cwd: repoDir, stdio: "ignore" });
+
+  fs.writeFileSync(path.join(repoDir, "src/b.ts"), "export const b = 2;\n", "utf8");
+  execFileSync("git", ["add", "src/b.ts"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "feat: commit 2"], { cwd: repoDir, stdio: "ignore" });
+
+  // Staged change on src/b.ts, unstaged change on src/a.ts, plus untracked file
+  fs.writeFileSync(path.join(repoDir, "src/b.ts"), "export const b = 3;\n", "utf8");
+  execFileSync("git", ["add", "src/b.ts"], { cwd: repoDir, stdio: "ignore" });
+  const longLinesV2 = Array.from({ length: 30 }, (_, i) => `export const line${i} = "beta-${i}";`).join("\n") + "\n";
+  fs.writeFileSync(path.join(repoDir, "src/a.ts"), longLinesV2, "utf8");
+  fs.writeFileSync(path.join(repoDir, "notes.txt"), "scratch\n", "utf8");
+
+  const execCommands = [];
+  const fakeSf = {
+    async fsRequest() {
+      return { id: "1", ok: false, error: "unused" };
+    },
+    async getNode() {
+      return { id: "n-git", os: "linux", platform: "linux/amd64" };
+    },
+    async exec(_nodeId, command, dir) {
+      execCommands.push({ command, dir });
+      const targetCwd = dir ? path.join(tmp, dir) : tmp;
+      try {
+        const stdout = execFileSync("bash", ["-c", command], {
+          cwd: targetCwd,
+          encoding: "utf8",
+        });
+        return { exitCode: 0, output: stdout };
+      } catch (err) {
+        const e = /** @type {any} */ (err);
+        return {
+          exitCode: typeof e.status === "number" ? e.status : 1,
+          output: `${e.stdout ?? ""}${e.stderr ?? ""}`,
+        };
+      }
+    },
+  };
+
+  let mcpPort = 0;
+  const nodeMcp = new NodeMcpServer({
+    portProvider: () => mcpPort,
+    sf: fakeSf,
+  });
+  const app = new Hono();
+  app.all("/internal/node-mcp", (c) => nodeMcp.handleRequest(c));
+  const srv = http.createServer(getRequestListener(app.fetch));
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  mcpPort = srv.address().port;
+
+  try {
+    const callMcp = async (bearer, method, params) => {
+      const res = await fetch(`http://127.0.0.1:${mcpPort}/internal/node-mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      assert.equal(res.status, 200);
+      return await res.json();
+    };
+    const callTool = async (bearer, name, args) => {
+      const rpc = await callMcp(bearer, "tools/call", { name, arguments: args });
+      return rpc.result;
+    };
+
+    const planTok = nodeMcp.registerTurnToken({
+      sessionId: "sess-git-plan",
+      turnId: "t-git-1",
+      nodeId: "n-git",
+      nodeName: "GitBox",
+      nodePlatform: "linux/amd64",
+      projectPath: "repo",
+      permissionMode: "plan",
+    });
+
+    // 1. node_git_status works in plan mode
+    const statusRes = await callTool(planTok.bearerToken, "node_git_status", {});
+    assert.equal(statusRes.isError, false);
+    const statusData = JSON.parse(statusRes.content[0].text);
+    assert.equal(statusData.isGitRepo, true);
+    assert.equal(statusData.counts.total, 3);
+    assert.equal(statusData.counts.staged, 1);
+    assert.equal(statusData.counts.untracked, 1);
+
+    // 2. node_git_diff unstaged, staged, ref, paths, statOnly, pagination
+    const unstagedRes = await callTool(planTok.bearerToken, "node_git_diff", {
+      maxChars: 500,
+      offset: 0,
+    });
+    assert.equal(unstagedRes.isError, false);
+    const unstaged = JSON.parse(unstagedRes.content[0].text);
+    assert.equal(unstaged.isGitRepo, true);
+    assert.ok(unstaged.totalChars > 500);
+    assert.equal(unstaged.truncated, true);
+    assert.equal(unstaged.nextOffset, 500);
+    assert.match(unstaged.diff, /alpha-0/);
+
+    let combinedDiff = unstaged.diff;
+    let cursor = unstaged.nextOffset;
+    while (cursor !== null) {
+      const nextRes = await callTool(planTok.bearerToken, "node_git_diff", {
+        maxChars: 500,
+        offset: cursor,
+      });
+      assert.equal(nextRes.isError, false);
+      const nextPage = JSON.parse(nextRes.content[0].text);
+      combinedDiff += nextPage.diff;
+      cursor = nextPage.nextOffset;
+    }
+    assert.equal(combinedDiff.length, unstaged.totalChars);
+    assert.match(combinedDiff, /beta-0/);
+
+    const stagedRes = await callTool(planTok.bearerToken, "node_git_diff", { staged: true });
+    assert.equal(stagedRes.isError, false);
+    const stagedData = JSON.parse(stagedRes.content[0].text);
+    assert.match(stagedData.diff, /\+export const b = 3;/);
+
+    const refStatRes = await callTool(planTok.bearerToken, "node_git_diff", {
+      ref: "HEAD~1",
+      paths: ["src/b.ts"],
+      statOnly: true,
+    });
+    assert.equal(refStatRes.isError, false);
+    const refStat = JSON.parse(refStatRes.content[0].text);
+    assert.match(refStat.diff, /src\/b\.ts/);
+
+    // 3. node_git_log works in plan mode and filters by path
+    const logRes = await callTool(planTok.bearerToken, "node_git_log", {
+      limit: 10,
+      path: "src/b.ts",
+    });
+    assert.equal(logRes.isError, false);
+    const logData = JSON.parse(logRes.content[0].text);
+    assert.equal(logData.isGitRepo, true);
+    assert.equal(logData.commits.length, 2);
+    assert.equal(logData.commits[0].subject, "feat: commit 2");
+
+    // 4. Rejects malicious refs/paths and still disables node_exec
+    const execBeforeBad = execCommands.length;
+    for (const badRef of ["--exec=id", "-p", "HEAD/..", "HEAD$(id)"]) {
+      const errRes = await callTool(planTok.bearerToken, "node_git_diff", { ref: badRef });
+      assert.equal(errRes.isError, true);
+    }
+    for (const badPath of ["../secret.ts", "/etc/passwd"]) {
+      const errRes = await callTool(planTok.bearerToken, "node_git_diff", { paths: [badPath] });
+      assert.equal(errRes.isError, true);
+    }
+    assert.equal(execCommands.length, execBeforeBad, "invalid refs/paths must fail before exec");
+
+    const blockedExec = await callTool(planTok.bearerToken, "node_exec", { command: "git diff" });
+    assert.equal(blockedExec.isError, true);
+    assert.match(blockedExec.content[0].text, /plan mode/);
   } finally {
     nodeMcp.disposeAll();
     srv.closeAllConnections?.();

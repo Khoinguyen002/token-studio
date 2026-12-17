@@ -170,9 +170,12 @@ export const TurnItem = memo(function TurnItem({
               (isTaskPattern && !isPatternRunning && !isPatternDone) ||
               (isSubagentFinished && (firstItem.status === "error" || firstItem.status === "aborted"));
 
+            const isSubagentBlocked = isSubagentMessage && firstItem?.status === "blocked";
             let rowIcon =
               turn.trigger === "schedule" ? (
                 <Clock className="w-3.5 h-3.5 text-coastal-300 shrink-0" />
+              ) : isSubagentBlocked ? (
+                <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               ) : isSubagentWakeup || isSubagentMessage ? (
                 <Bot className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               ) : (

@@ -506,6 +506,11 @@ export const api = {
       `/api/sessions/${encodeURIComponent(parentSessionId)}/subagents/${encodeURIComponent(subagentId)}/stop`,
       { method: "POST" },
     ),
+  closeSubagent: (parentSessionId: string, subagentId: string) =>
+    requestJson<{ ok: boolean; subagent: SubagentSummary | null }>(
+      `/api/sessions/${encodeURIComponent(parentSessionId)}/subagents/${encodeURIComponent(subagentId)}/close`,
+      { method: "POST" },
+    ),
   revertSession: (id: string, turnId: string) =>
     requestJson<RevertSessionResult>(`/api/sessions/${encodeURIComponent(id)}/revert`, {
       method: "POST",

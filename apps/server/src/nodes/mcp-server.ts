@@ -14,6 +14,7 @@ import {
   resolveNodeScopedPath,
   SfHubError,
 } from "./paths.js";
+import { getNodeGitDiff, getNodeGitLog, getNodeGitStatus } from "./git.js";
 import type { SfClient, SfFsRequest, SfFsResponse } from "./sf-client.js";
 import { sha256 } from "../workspace/fs.js";
 import type { TurnToolGate } from "../agent/turn-tool-gate.js";
@@ -206,6 +207,20 @@ function matchSessionAttachment(
 const ExecArgs = z.object({
   command: z.string().min(1).max(20_000),
   cwd: z.string().max(4096).optional(),
+});
+const GitStatusArgs = z.object({});
+const GitDiffArgs = z.object({
+  ref: z.string().trim().min(1).max(200).optional(),
+  staged: z.boolean().optional(),
+  paths: z.array(z.string().trim().min(1).max(4096)).max(50).optional(),
+  statOnly: z.boolean().optional(),
+  contextLines: z.number().int().min(0).max(20).optional(),
+  maxChars: z.number().int().min(500).max(120_000).optional(),
+  offset: z.number().int().min(0).optional(),
+});
+const GitLogArgs = z.object({
+  limit: z.number().int().min(1).max(50).optional(),
+  path: z.string().trim().min(1).max(4096).optional(),
 });
 
 interface LineDiffHunk {
@@ -655,6 +670,83 @@ export class NodeMcpServer {
             label: { type: "string", description: "Optional display label for the markdown link" },
           },
           required: ["path"],
+        },
+      },
+      {
+        name: "node_git_status",
+        description:
+          "Read-only `git status` in the current workspace on the remote node (available even in `plan` mode). Returns branch name, counts, and dirty/untracked file entries.",
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+        inputSchema: {
+          type: "object",
+          properties: {},
+        },
+      },
+      {
+        name: "node_git_diff",
+        description:
+          "Read-only `git diff` in the current workspace on the remote node (available even in `plan` mode). Supports unstaged/staged diff, comparison ref (e.g. `HEAD`, `origin/main`), path scoping, `--stat`, context lines, and character pagination (`maxChars`/`offset`).",
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+        inputSchema: {
+          type: "object",
+          properties: {
+            ref: {
+              type: "string",
+              description: "Optional git revision/range (e.g. `HEAD`, `origin/main`, `HEAD~3..HEAD`).",
+            },
+            staged: {
+              type: "boolean",
+              description: "Inspect staged (`--cached`) changes instead of working tree changes.",
+            },
+            paths: {
+              type: "array",
+              maxItems: 50,
+              items: { type: "string" },
+              description: `Optional list of relative paths inside scope${winPathHint} to filter the diff.`,
+            },
+            statOnly: {
+              type: "boolean",
+              description: "Return `--stat` summary instead of patch hunks.",
+            },
+            contextLines: {
+              type: "integer",
+              minimum: 0,
+              maximum: 20,
+              description: "Unified diff context lines (`-U`, 0..20).",
+            },
+            maxChars: {
+              type: "integer",
+              minimum: 500,
+              maximum: 120000,
+              description: "Max diff characters returned per call (default 40000).",
+            },
+            offset: {
+              type: "integer",
+              minimum: 0,
+              description: "Character offset into the diff output for pagination.",
+            },
+          },
+        },
+      },
+      {
+        name: "node_git_log",
+        description:
+          "Read-only `git log` in the current workspace on the remote node (available even in `plan` mode). Supports commit limit (1..50) and optional relative file/directory filter.",
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+        inputSchema: {
+          type: "object",
+          properties: {
+            limit: {
+              type: "integer",
+              minimum: 1,
+              maximum: 50,
+              description: "Max commits to return (1..50, default 20).",
+            },
+            path: {
+              type: "string",
+              description: `Optional relative file or directory path${winPathHint} to filter history.`,
+            },
+          },
         },
       },
     ];
@@ -1536,6 +1628,92 @@ export class NodeMcpServer {
         const r = await this.runFs(ctx, { op: "delete", path: scoped.nodePath }, reqSignal);
         if ("isError" in r) return r;
         return mcpToolOk({ ok: true, path: scoped.displayPath });
+      }
+      case "node_git_status": {
+        const parsed = GitStatusArgs.safeParse(a);
+        if (!parsed.success) return mcpToolErr("Invalid args for node_git_status");
+        const scoped = resolveNodeScopedPath(ctx.projectPath, "", true);
+        if (!scoped.ok) return mcpToolErr(scoped.error);
+        try {
+          const res = await getNodeGitStatus(
+            this.sf,
+            ctx.nodeId,
+            scoped.nodePath,
+            combineSignals(ctx.abortSignal, reqSignal),
+          );
+          let staged = 0;
+          let modified = 0;
+          let untracked = 0;
+          for (const e of res.entries) {
+            if (e.staged) staged += 1;
+            if (e.status === "??") untracked += 1;
+            else modified += 1;
+          }
+          return mcpToolOk({
+            isGitRepo: res.isGitRepo,
+            branch: res.branch ?? null,
+            counts: {
+              total: res.entries.length,
+              staged,
+              modified,
+              untracked,
+            },
+            entries: res.entries.slice(0, 500),
+            truncated: res.entries.length > 500,
+          });
+        } catch (err) {
+          return this.translateError(ctx, err);
+        }
+      }
+      case "node_git_diff": {
+        const parsed = GitDiffArgs.safeParse(a);
+        if (!parsed.success) {
+          return mcpToolErr(
+            `Invalid args: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+          );
+        }
+        const scoped = resolveNodeScopedPath(ctx.projectPath, "", true);
+        if (!scoped.ok) return mcpToolErr(scoped.error);
+        try {
+          const res = await getNodeGitDiff(this.sf, ctx.nodeId, scoped.nodePath, {
+            ref: parsed.data.ref,
+            staged: parsed.data.staged,
+            paths: parsed.data.paths,
+            statOnly: parsed.data.statOnly,
+            contextLines: parsed.data.contextLines,
+            maxChars: parsed.data.maxChars,
+            offset: parsed.data.offset,
+            signal: combineSignals(ctx.abortSignal, reqSignal),
+          });
+          return mcpToolOk(res);
+        } catch (err) {
+          return this.translateError(ctx, err);
+        }
+      }
+      case "node_git_log": {
+        const parsed = GitLogArgs.safeParse(a);
+        if (!parsed.success) {
+          return mcpToolErr(
+            `Invalid args: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+          );
+        }
+        const scoped = resolveNodeScopedPath(ctx.projectPath, "", true);
+        if (!scoped.ok) return mcpToolErr(scoped.error);
+        try {
+          const res = await getNodeGitLog(
+            this.sf,
+            ctx.nodeId,
+            scoped.nodePath,
+            parsed.data.limit ?? 20,
+            {
+              path: parsed.data.path,
+              signal: combineSignals(ctx.abortSignal, reqSignal),
+            },
+          );
+          return mcpToolOk(res);
+        } catch (err) {
+          return this.translateError(ctx, err);
+        }
       }
       case "node_exec": {
         if (ctx.permissionMode === "plan") return mcpToolErr("plan mode: exec is disabled");

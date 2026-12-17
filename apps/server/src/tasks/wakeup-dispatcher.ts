@@ -53,6 +53,8 @@ export type PendingWakeupItem =
       role: string;
       title: string;
       message: string;
+      messageKind: "info" | "blocked";
+      turnSeq?: number;
     };
 
 export interface WakeupHost {
@@ -125,7 +127,11 @@ function formatWakeupItems(items: PendingWakeupItem[]): string {
     } else if (item.kind === "subagent_message") {
       sections.push(
         `\n### Message from Subagent: ${item.subagentId} (${item.role || item.title})`,
-        `- Title: ${item.title}`,
+        `- Title: ${item.title} | Kind: ${
+          item.messageKind === "blocked"
+            ? "blocked (waiting for parent input)"
+            : "info (non-blocking progress)"
+        }${item.turnSeq ? ` | Turn #${item.turnSeq}` : ""}`,
         `- Message:\n${item.message}`,
       );
     } else {
@@ -150,6 +156,11 @@ export class WakeupDispatcher {
   private readonly maxAutoWakeups: number;
 
   private readonly pendingBySession = new Map<string, PendingWakeupItem[]>();
+  private readonly passiveSubagentMessages = new Map<
+    string,
+    Array<Extract<PendingWakeupItem, { kind: "subagent_message" }>>
+  >();
+  private readonly acknowledgedSubagentTurnSeq = new Map<string, number>();
   private readonly flushTimers = new Map<string, NodeJS.Timeout>();
   private readonly consecutiveCounts = new Map<string, number>();
   private readonly pausedBySession = new Map<string, WakeupPausedState>();
@@ -209,6 +220,37 @@ export class WakeupDispatcher {
     });
   }
 
+  private subagentAckKey(parentSessionId: string, subagentId: string): string {
+    return `${parentSessionId}:${subagentId}`;
+  }
+
+  private isSubagentItemStale(parentSessionId: string, item: PendingWakeupItem): boolean {
+    if (item.kind !== "subagent_finished" && item.kind !== "subagent_message") {
+      return false;
+    }
+    const ackSeq =
+      this.acknowledgedSubagentTurnSeq.get(this.subagentAckKey(parentSessionId, item.subagentId)) ??
+      0;
+    if (item.kind === "subagent_finished" && item.turnSeq <= ackSeq) {
+      return true;
+    }
+    if (item.kind === "subagent_message" && item.turnSeq !== undefined && item.turnSeq <= ackSeq) {
+      return true;
+    }
+    const sub = this.repo.getSession(item.subagentId);
+    if (!sub || sub.archived || sub.subagentClosed) {
+      return true;
+    }
+    if (item.turnSeq !== undefined && sub.turnCount > item.turnSeq) {
+      return true;
+    }
+    return false;
+  }
+
+  private filterStaleItems(parentSessionId: string, items: PendingWakeupItem[]): PendingWakeupItem[] {
+    return items.filter((item) => !this.isSubagentItemStale(parentSessionId, item));
+  }
+
   enqueueSubagentFinished(params: {
     parentSessionId: string;
     subagentId: string;
@@ -222,6 +264,13 @@ export class WakeupDispatcher {
     error?: string;
     durationMs: number;
   }): void {
+    const ackSeq =
+      this.acknowledgedSubagentTurnSeq.get(
+        this.subagentAckKey(params.parentSessionId, params.subagentId),
+      ) ?? 0;
+    if (params.turnSeq <= ackSeq) {
+      return;
+    }
     this.pushItem(params.parentSessionId, {
       kind: "subagent_finished",
       timestamp: Date.now(),
@@ -244,15 +293,107 @@ export class WakeupDispatcher {
     role: string;
     title: string;
     message: string;
+    messageKind?: "info" | "blocked";
+    turnSeq?: number;
   }): void {
-    this.pushItem(params.parentSessionId, {
+    if (this.shuttingDown) return;
+    const messageKind = params.messageKind ?? "info";
+    const ackSeq =
+      this.acknowledgedSubagentTurnSeq.get(
+        this.subagentAckKey(params.parentSessionId, params.subagentId),
+      ) ?? 0;
+    if (params.turnSeq !== undefined && params.turnSeq <= ackSeq) {
+      return;
+    }
+    const item: Extract<PendingWakeupItem, { kind: "subagent_message" }> = {
       kind: "subagent_message",
       timestamp: Date.now(),
       subagentId: params.subagentId,
       role: params.role,
       title: params.title,
       message: params.message,
-    });
+      messageKind,
+      ...(params.turnSeq !== undefined ? { turnSeq: params.turnSeq } : {}),
+    };
+    if (messageKind === "blocked") {
+      this.pushItem(params.parentSessionId, item);
+      return;
+    }
+    const existing = this.passiveSubagentMessages.get(params.parentSessionId) ?? [];
+    const next = [...existing, item];
+    if (next.length > 20) {
+      next.splice(0, next.length - 20);
+    }
+    this.passiveSubagentMessages.set(params.parentSessionId, next);
+  }
+
+  consumeSubagentNotifications(
+    parentSessionId: string,
+    subagentId: string,
+    opts?: { upToTurnSeq?: number; includeMessages?: boolean; pruneAllMessages?: boolean },
+  ): number {
+    if (opts?.upToTurnSeq !== undefined && opts.upToTurnSeq > 0) {
+      const key = this.subagentAckKey(parentSessionId, subagentId);
+      const prev = this.acknowledgedSubagentTurnSeq.get(key) ?? 0;
+      if (opts.upToTurnSeq > prev) {
+        this.acknowledgedSubagentTurnSeq.set(key, opts.upToTurnSeq);
+      }
+    }
+    const includeMessages = opts?.includeMessages ?? true;
+    const pruneAllMessages = opts?.pruneAllMessages ?? false;
+    const shouldDrop = (item: PendingWakeupItem): boolean => {
+      if (item.kind === "subagent_finished") {
+        if (item.subagentId !== subagentId) return false;
+        return opts?.upToTurnSeq === undefined || item.turnSeq <= opts.upToTurnSeq;
+      }
+      if (item.kind === "subagent_message") {
+        if (!includeMessages || item.subagentId !== subagentId) return false;
+        if (pruneAllMessages || opts?.upToTurnSeq === undefined) return true;
+        return (item.turnSeq ?? 0) <= opts.upToTurnSeq;
+      }
+      return false;
+    };
+
+    let removed = 0;
+    const active = this.pendingBySession.get(parentSessionId);
+    if (active && active.length > 0) {
+      const kept = active.filter((it) => {
+        if (shouldDrop(it)) {
+          removed += 1;
+          return false;
+        }
+        return true;
+      });
+      if (kept.length === 0) {
+        this.pendingBySession.delete(parentSessionId);
+        const t = this.flushTimers.get(parentSessionId);
+        if (t) {
+          clearTimeout(t);
+          this.flushTimers.delete(parentSessionId);
+        }
+        this.pausedBySession.delete(parentSessionId);
+      } else if (kept.length !== active.length) {
+        this.pendingBySession.set(parentSessionId, kept);
+      }
+    }
+
+    const passive = this.passiveSubagentMessages.get(parentSessionId);
+    if (passive && passive.length > 0) {
+      const keptPassive = passive.filter((it) => {
+        if (shouldDrop(it)) {
+          removed += 1;
+          return false;
+        }
+        return true;
+      });
+      if (keptPassive.length === 0) {
+        this.passiveSubagentMessages.delete(parentSessionId);
+      } else if (keptPassive.length !== passive.length) {
+        this.passiveSubagentMessages.set(parentSessionId, keptPassive);
+      }
+    }
+
+    return removed;
   }
 
   private pushItem(sessionId: string, item: PendingWakeupItem): void {
@@ -287,10 +428,14 @@ export class WakeupDispatcher {
       clearTimeout(t);
       this.flushTimers.delete(sessionId);
     }
-    const items = this.pendingBySession.get(sessionId);
-    if (!items || items.length === 0) return null;
+    const items = this.pendingBySession.get(sessionId) ?? [];
+    const passive = this.passiveSubagentMessages.get(sessionId) ?? [];
     this.pendingBySession.delete(sessionId);
-    return formatWakeupItems(items);
+    this.passiveSubagentMessages.delete(sessionId);
+    const fresh = this.filterStaleItems(sessionId, [...items, ...passive]);
+    if (fresh.length === 0) return null;
+    fresh.sort((a, b) => a.timestamp - b.timestamp);
+    return formatWakeupItems(fresh);
   }
 
   resumeSession(sessionId: string): void {
@@ -326,6 +471,13 @@ export class WakeupDispatcher {
       this.flushTimers.delete(sessionId);
     }
     this.pendingBySession.delete(sessionId);
+    this.passiveSubagentMessages.delete(sessionId);
+    const prefix = `${sessionId}:`;
+    for (const key of this.acknowledgedSubagentTurnSeq.keys()) {
+      if (key.startsWith(prefix)) {
+        this.acknowledgedSubagentTurnSeq.delete(key);
+      }
+    }
     this.consecutiveCounts.delete(sessionId);
     this.pausedBySession.delete(sessionId);
     const cronIds = this.inflightCronJobsBySession.get(sessionId);
@@ -340,6 +492,8 @@ export class WakeupDispatcher {
     for (const t of this.flushTimers.values()) clearTimeout(t);
     this.flushTimers.clear();
     this.pendingBySession.clear();
+    this.passiveSubagentMessages.clear();
+    this.acknowledgedSubagentTurnSeq.clear();
     this.activeCronJobIds.clear();
     this.inflightCronJobsBySession.clear();
   }
@@ -366,7 +520,30 @@ export class WakeupDispatcher {
     const session = this.repo.getSession(sessionId);
     if (!session || session.archived || session.subagentClosed) {
       this.pendingBySession.delete(sessionId);
+      this.passiveSubagentMessages.delete(sessionId);
       return false;
+    }
+
+    const freshItems = this.filterStaleItems(sessionId, items);
+    if (freshItems.length === 0) {
+      this.pendingBySession.delete(sessionId);
+      this.pausedBySession.delete(sessionId);
+      const passive = this.passiveSubagentMessages.get(sessionId);
+      if (passive) {
+        const freshPassive = this.filterStaleItems(sessionId, passive);
+        if (freshPassive.length === 0) {
+          this.passiveSubagentMessages.delete(sessionId);
+        } else {
+          this.passiveSubagentMessages.set(
+            sessionId,
+            freshPassive as Array<Extract<PendingWakeupItem, { kind: "subagent_message" }>>,
+          );
+        }
+      }
+      return false;
+    }
+    if (freshItems.length !== items.length) {
+      this.pendingBySession.set(sessionId, freshItems);
     }
 
     if (this.host.isSessionBusy(sessionId) || this.host.hasQueuedMessages(sessionId)) {
@@ -374,7 +551,7 @@ export class WakeupDispatcher {
     }
 
     if (this.host.isQueuePaused(sessionId)) {
-      this.setPaused(sessionId, "Auto-wakeup paused after manual Stop.", items.length);
+      this.setPaused(sessionId, "Auto-wakeup paused after manual Stop.", freshItems.length);
       return false;
     }
 
@@ -383,7 +560,7 @@ export class WakeupDispatcher {
       this.setPaused(
         sessionId,
         `Auto-wakeup paused after ${this.maxAutoWakeups} consecutive background turns without user input.`,
-        items.length,
+        freshItems.length,
       );
       return false;
     }
@@ -394,19 +571,24 @@ export class WakeupDispatcher {
       this.bus?.warn("agent", "wakeup.no_api_key", "Skipped auto-wakeup: API key is not configured", {
         sessionId,
       });
-      this.setPaused(sessionId, "Auto-wakeup paused: API key is not configured.", items.length);
+      this.setPaused(sessionId, "Auto-wakeup paused: API key is not configured.", freshItems.length);
       return false;
     }
 
-    // Consume pending batch atomically
+    // Consume pending active items and coalesce any buffered non-blocking subagent messages
     this.pendingBySession.delete(sessionId);
+    const passiveRaw = this.passiveSubagentMessages.get(sessionId) ?? [];
+    this.passiveSubagentMessages.delete(sessionId);
+    const freshPassive = this.filterStaleItems(sessionId, passiveRaw);
+    const batch = [...freshItems, ...freshPassive].sort((a, b) => a.timestamp - b.timestamp);
+
     this.pausedBySession.delete(sessionId);
     this.consecutiveCounts.set(sessionId, consecutive + 1);
 
     const cronJobIds: string[] = [];
     let hasSchedule = false;
     let hasSubagent = false;
-    for (const item of items) {
+    for (const item of batch) {
       if (item.kind === "schedule") {
         hasSchedule = true;
         if (item.job.kind === "cron") {
@@ -421,7 +603,7 @@ export class WakeupDispatcher {
       this.inflightCronJobsBySession.set(sessionId, cronJobIds);
     }
 
-    const prompt = formatWakeupItems(items);
+    const prompt = formatWakeupItems(batch);
     const trigger: "wakeup" | "schedule" | "subagent" = hasSchedule
       ? "schedule"
       : hasSubagent

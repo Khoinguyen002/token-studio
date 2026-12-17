@@ -779,12 +779,18 @@ export function parseSystemWakeupPrompt(
         outputTail: [subErr ? `Error: ${subErr}` : "", subOut].filter(Boolean).join("\n\n") || undefined,
       });
     } else if (subMsgMatch) {
+      const kindMatch = /^-\s*Title:[^\n]*\|\s*Kind:\s*(blocked|info)\b/im.exec(body);
+      const msgKind = kindMatch?.[1]?.toLowerCase() === "blocked" ? "blocked" : "info";
       const msgBody = /^- Message:\s*\n([\s\S]*)$/m.exec(body)?.[1]?.trim();
+      const senderLabel = subMsgMatch[2]!.trim();
       items.push({
         kind: "subagent_message",
         id: subMsgMatch[1]!,
-        summary: `Message from ${subMsgMatch[2]!.trim()}`,
-        status: "running",
+        summary:
+          msgKind === "blocked"
+            ? `${senderLabel} needs input`
+            : `Message from ${senderLabel}`,
+        status: msgKind,
         outputTail: msgBody,
       });
     } else if (schedMatch) {
@@ -889,6 +895,19 @@ function describeStudioMcpTool(tool: StoredToolTrace, isRunningTool: boolean): s
     const seq = typeof inObj?.seq === "number" ? ` #${inObj.seq}` : "";
     return `${isRunningTool ? "Reading turn" : "Read turn"}${seq}`;
   }
+  if (base === "node_git_status") {
+    return isRunningTool ? "Checking git status…" : "Checked git status";
+  }
+  if (base === "node_git_diff") {
+    const ref =
+      typeof inObj?.ref === "string" && inObj.ref.trim()
+        ? ` (${compactText(inObj.ref.trim(), 24)})`
+        : "";
+    return `${isRunningTool ? "Inspecting git diff" : "Inspected git diff"}${ref}`;
+  }
+  if (base === "node_git_log") {
+    return isRunningTool ? "Checking git log…" : "Checked git log";
+  }
   if (base === "list_subagent_models") {
     return isRunningTool ? "Checking available models…" : "Checked subagent models";
   }
@@ -918,7 +937,14 @@ function describeStudioMcpTool(tool: StoredToolTrace, isRunningTool: boolean): s
     return isRunningTool ? "Closing subagent…" : "Closed subagent";
   }
   if (base === "message_parent") {
-    return isRunningTool ? "Notifying parent session…" : "Sent update to parent";
+    const isBlocked = inObj?.kind === "blocked";
+    return isRunningTool
+      ? isBlocked
+        ? "Asking parent for input…"
+        : "Notifying parent session…"
+      : isBlocked
+        ? "Asked parent for input"
+        : "Sent progress to parent";
   }
   return null;
 }

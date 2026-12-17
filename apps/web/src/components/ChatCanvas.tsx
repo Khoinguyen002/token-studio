@@ -30,10 +30,12 @@ import {
 } from "@studio/protocol";
 import {
   Activity,
+  Archive,
   ArrowLeftRight,
   Bot,
   Check,
   ChevronDown,
+  ChevronRight,
   Clock,
   Download,
   ExternalLink,
@@ -220,6 +222,7 @@ interface ChatCanvasProps {
   runningSubagentCount?: number;
   onRefreshSubagents?: () => void;
   onStopSubagent?: (subagentId: string) => Promise<void>;
+  onCloseSubagent?: (subagentId: string) => Promise<void>;
   onOpenSubagents?: (subagentId?: string) => void;
   /** Open the workspace drawer on the Terminal tab. */
   onOpenTerminal?: () => void;
@@ -368,6 +371,7 @@ export function ChatCanvas({
   runningSubagentCount = 0,
   onRefreshSubagents,
   onStopSubagent,
+  onCloseSubagent,
   onOpenSubagents,
   onOpenTerminal,
   onOpenMobileSidebar,
@@ -393,6 +397,8 @@ export function ChatCanvas({
   }>({ agyNative: false, subagents: false, tasks: false, schedules: false, attachments: false });
   const [cancellingScheduleId, setCancellingScheduleId] = useState<string | null>(null);
   const [stoppingSubagentId, setStoppingSubagentId] = useState<string | null>(null);
+  const [closingSubagentId, setClosingSubagentId] = useState<string | null>(null);
+  const [showArchivedSubagents, setShowArchivedSubagents] = useState(false);
   const onRefreshTasksRef = useRef(onRefreshTasks);
   useEffect(() => {
     onRefreshTasksRef.current = onRefreshTasks;
@@ -464,6 +470,8 @@ export function ChatCanvas({
     });
     setCancellingScheduleId(null);
     setStoppingSubagentId(null);
+    setClosingSubagentId(null);
+    setShowArchivedSubagents(false);
   } else if (prevCompactedAt !== session?.compactedAt) {
     setPrevCompactedAt(session?.compactedAt);
     setShowSummaryPreview(false);
@@ -1796,11 +1804,143 @@ export function ChatCanvas({
 
                           {/* Subagents Section */}
                           {(() => {
-                            const totalDisplay = Math.max(subagents.length, runningSubagentCount);
+                            const openSubagents = subagents.filter(
+                              (s) => !s.closed && s.status !== "closed",
+                            );
+                            const archivedSubagents = subagents.filter(
+                              (s) => s.closed || s.status === "closed",
+                            );
+                            const totalOpen = Math.max(openSubagents.length, runningSubagentCount);
                             const subagentCountText =
-                              runningSubagentCount > 0 && runningSubagentCount < totalDisplay
-                                ? `${runningSubagentCount}/${totalDisplay}`
-                                : String(totalDisplay);
+                              runningSubagentCount > 0 && runningSubagentCount < totalOpen
+                                ? `${runningSubagentCount}/${totalOpen}`
+                                : String(totalOpen);
+                            const renderSubagentRow = (sub: SubagentSummary) => {
+                              const isSubActive =
+                                sub.status === "running" || sub.status === "queued";
+                              const isSubClosed = sub.closed || sub.status === "closed";
+                              const subStatusText =
+                                sub.status === "aborted"
+                                  ? "stopped"
+                                  : sub.status === "completed"
+                                    ? "done"
+                                    : sub.status === "closed"
+                                      ? "archived"
+                                      : sub.status;
+                              return (
+                                <div
+                                  key={sub.id}
+                                  className="flex items-center gap-1 rounded-lg hover:bg-white/[0.05] pr-1 transition-colors"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setHeaderMenuOpen(false);
+                                      onOpenSubagents?.(sub.id);
+                                    }}
+                                    className="flex-1 min-w-0 flex items-start gap-2 px-2.5 py-1.5 text-left"
+                                  >
+                                    <span
+                                      className={cn(
+                                        "w-1.5 h-1.5 rounded-full shrink-0 mt-[5px]",
+                                        sub.status === "running"
+                                          ? "bg-amber-400 animate-pulse"
+                                          : sub.status === "queued"
+                                            ? "bg-amber-300/70 animate-pulse"
+                                            : sub.status === "completed"
+                                              ? "bg-emerald-400"
+                                              : sub.status === "error"
+                                                ? "bg-rose-400"
+                                                : "bg-zinc-500",
+                                      )}
+                                    />
+                                    <span className="flex-1 min-w-0 flex flex-col gap-0.5">
+                                      <span
+                                        className={cn(
+                                          "truncate text-[11.5px] leading-tight",
+                                          isSubActive
+                                            ? "agy-shimmer-text font-medium"
+                                            : isSubClosed
+                                              ? "text-zinc-400"
+                                              : "text-zinc-300",
+                                        )}
+                                        title={sub.title || sub.role}
+                                      >
+                                        {sub.title || sub.role}
+                                      </span>
+                                      <span className="text-[10px] font-mono leading-tight text-zinc-500 truncate">
+                                        {sub.status === "running" ? (
+                                          <span className="text-amber-300">running</span>
+                                        ) : sub.status === "queued" ? (
+                                          <span className="text-amber-200">queued</span>
+                                        ) : sub.status === "completed" ? (
+                                          <span className="text-emerald-300/80">done</span>
+                                        ) : sub.status === "error" ? (
+                                          <span className="text-rose-300">error</span>
+                                        ) : sub.status === "aborted" ? (
+                                          <span className="text-zinc-400">stopped</span>
+                                        ) : sub.status === "closed" ? (
+                                          <span className="text-zinc-500">archived</span>
+                                        ) : (
+                                          subStatusText
+                                        )}
+                                        {` · ${sub.model} · ${sub.turnCount}t`}
+                                      </span>
+                                    </span>
+                                  </button>
+                                  {isSubActive && onStopSubagent && (
+                                    <button
+                                      type="button"
+                                      disabled={stoppingSubagentId === sub.id}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (stoppingSubagentId === sub.id) return;
+                                        setStoppingSubagentId(sub.id);
+                                        void onStopSubagent(sub.id).finally(() => {
+                                          setStoppingSubagentId((cur) =>
+                                            cur === sub.id ? null : cur,
+                                          );
+                                        });
+                                      }}
+                                      title="Dừng subagent"
+                                      aria-label={`Stop subagent ${sub.id}`}
+                                      className="p-1.5 rounded-md text-zinc-500 hover:text-rose-200 hover:bg-rose-500/20 shrink-0 transition-colors disabled:opacity-50"
+                                    >
+                                      {stoppingSubagentId === sub.id ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : (
+                                        <Square className="w-3 h-3 fill-current" />
+                                      )}
+                                    </button>
+                                  )}
+                                  {!isSubActive && !isSubClosed && onCloseSubagent && (
+                                    <button
+                                      type="button"
+                                      disabled={closingSubagentId === sub.id}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        if (closingSubagentId === sub.id) return;
+                                        setClosingSubagentId(sub.id);
+                                        void onCloseSubagent(sub.id).finally(() => {
+                                          setClosingSubagentId((cur) =>
+                                            cur === sub.id ? null : cur,
+                                          );
+                                        });
+                                      }}
+                                      title="Lưu trữ subagent"
+                                      aria-label={`Archive subagent ${sub.id}`}
+                                      className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.08] shrink-0 transition-colors disabled:opacity-50"
+                                    >
+                                      {closingSubagentId === sub.id ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : (
+                                        <Archive className="w-3.5 h-3.5" />
+                                      )}
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            };
                             return (
                               <div className="mt-1 pt-1 border-t border-white/[0.07]">
                                 <div className="flex items-center gap-1 pr-0.5">
@@ -1819,7 +1959,7 @@ export function ChatCanvas({
                                     <Bot
                                       className={cn(
                                         "w-3.5 h-3.5 shrink-0",
-                                        subagents.length > 0 || runningSubagentCount > 0
+                                        openSubagents.length > 0 || runningSubagentCount > 0
                                           ? "text-amber-300"
                                           : "text-zinc-500",
                                       )}
@@ -1827,7 +1967,7 @@ export function ChatCanvas({
                                     <span
                                       className={cn(
                                         "flex-1 min-w-0 truncate text-xs font-medium",
-                                        subagents.length === 0 &&
+                                        openSubagents.length === 0 &&
                                           runningSubagentCount === 0 &&
                                           "text-zinc-500",
                                       )}
@@ -1867,101 +2007,33 @@ export function ChatCanvas({
                                         : "Chưa có subagent nào"}
                                     </div>
                                   ) : (
-                                    <div className="max-h-48 overflow-y-auto space-y-0.5">
-                                      {subagents.map((sub) => {
-                                        const isSubActive =
-                                          sub.status === "running" || sub.status === "queued";
-                                        const subStatusText =
-                                          sub.status === "aborted"
-                                            ? "stopped"
-                                            : sub.status === "completed"
-                                              ? "done"
-                                              : sub.status;
-                                        return (
-                                          <div
-                                            key={sub.id}
-                                            className="flex items-center gap-1 rounded-lg hover:bg-white/[0.05] pr-1 transition-colors"
+                                    <div className="max-h-56 overflow-y-auto space-y-0.5">
+                                      {openSubagents.map((sub) => renderSubagentRow(sub))}
+                                      {archivedSubagents.length > 0 && (
+                                        <div className={openSubagents.length > 0 ? "pt-1 mt-1 border-t border-white/[0.06]" : ""}>
+                                          <button
+                                            type="button"
+                                            onClick={() => setShowArchivedSubagents((v) => !v)}
+                                            className="w-full flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[10.5px] text-zinc-500 hover:text-zinc-300 hover:bg-white/[0.04] transition-colors"
                                           >
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                setHeaderMenuOpen(false);
-                                                onOpenSubagents?.(sub.id);
-                                              }}
-                                              className="flex-1 min-w-0 flex items-start gap-2 px-2.5 py-1.5 text-left"
-                                            >
-                                              <span
-                                                className={cn(
-                                                  "w-1.5 h-1.5 rounded-full shrink-0 mt-[5px]",
-                                                  sub.status === "running"
-                                                    ? "bg-amber-400 animate-pulse"
-                                                    : sub.status === "queued"
-                                                      ? "bg-amber-300/70 animate-pulse"
-                                                      : sub.status === "completed"
-                                                        ? "bg-emerald-400"
-                                                        : sub.status === "error"
-                                                          ? "bg-rose-400"
-                                                          : "bg-zinc-500",
-                                                )}
-                                              />
-                                              <span className="flex-1 min-w-0 flex flex-col gap-0.5">
-                                                <span
-                                                  className={cn(
-                                                    "truncate text-[11.5px] leading-tight",
-                                                    isSubActive
-                                                      ? "agy-shimmer-text font-medium"
-                                                      : "text-zinc-300",
-                                                  )}
-                                                  title={sub.title || sub.role}
-                                                >
-                                                  {sub.title || sub.role}
-                                                </span>
-                                                <span className="text-[10px] font-mono leading-tight text-zinc-500 truncate">
-                                                  {sub.status === "running" ? (
-                                                    <span className="text-amber-300">running</span>
-                                                  ) : sub.status === "queued" ? (
-                                                    <span className="text-amber-200">queued</span>
-                                                  ) : sub.status === "completed" ? (
-                                                    <span className="text-emerald-300/80">done</span>
-                                                  ) : sub.status === "error" ? (
-                                                    <span className="text-rose-300">error</span>
-                                                  ) : sub.status === "aborted" ? (
-                                                    <span className="text-zinc-400">stopped</span>
-                                                  ) : (
-                                                    subStatusText
-                                                  )}
-                                                  {` · ${sub.model} · ${sub.turnCount}t`}
-                                                </span>
-                                              </span>
-                                            </button>
-                                            {isSubActive && onStopSubagent && (
-                                              <button
-                                                type="button"
-                                                disabled={stoppingSubagentId === sub.id}
-                                                onClick={(e) => {
-                                                  e.stopPropagation();
-                                                  if (stoppingSubagentId === sub.id) return;
-                                                  setStoppingSubagentId(sub.id);
-                                                  void onStopSubagent(sub.id).finally(() => {
-                                                    setStoppingSubagentId((cur) =>
-                                                      cur === sub.id ? null : cur,
-                                                    );
-                                                  });
-                                                }}
-                                                title="Dừng subagent"
-                                                aria-label={`Stop subagent ${sub.id}`}
-                                                className="p-1.5 rounded-md text-zinc-500 hover:text-rose-200 hover:bg-rose-500/20 shrink-0 transition-colors disabled:opacity-50"
-                                              >
-                                                {stoppingSubagentId === sub.id ? (
-                                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                                ) : (
-                                                  <Square className="w-3 h-3 fill-current" />
-                                                )}
-                                              </button>
-                                            )}
-                                          </div>
-                                        );
-                                      })}
+                                            <ChevronRight
+                                              className={cn(
+                                                "w-3 h-3 shrink-0 transition-transform duration-150",
+                                                showArchivedSubagents && "rotate-90",
+                                              )}
+                                            />
+                                            <Archive className="w-3 h-3 shrink-0 opacity-80" />
+                                            <span className="flex-1 text-left">
+                                              Đã lưu trữ ({archivedSubagents.length})
+                                            </span>
+                                          </button>
+                                          {showArchivedSubagents && (
+                                            <div className="mt-0.5 space-y-0.5 opacity-80">
+                                              {archivedSubagents.map((sub) => renderSubagentRow(sub))}
+                                            </div>
+                                          )}
+                                        </div>
+                                      )}
                                     </div>
                                   )}
                                 </MenuCollapse>
