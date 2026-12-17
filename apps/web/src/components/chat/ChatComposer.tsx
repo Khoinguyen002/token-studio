@@ -2026,7 +2026,7 @@ export const ChatComposer = memo(function ChatComposer({
                   <div
                     role="dialog"
                     aria-label="Chọn model"
-                    className="fixed inset-x-0 bottom-0 z-50 flex h-[min(540px,85dvh)] flex-col overflow-hidden rounded-t-2xl border border-white/10 bg-agy-canvas p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:absolute sm:inset-x-auto sm:left-0 sm:bottom-full sm:mb-2 sm:h-[min(520px,calc(100dvh-7rem))] sm:w-[360px] sm:max-w-[calc(100vw-2rem)] sm:rounded-xl"
+                    className="fixed inset-x-0 bottom-0 z-50 flex h-[min(580px,85dvh)] flex-col overflow-hidden rounded-t-2xl border border-white/10 bg-agy-canvas p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:absolute sm:inset-x-auto sm:left-0 sm:bottom-full sm:mb-2 sm:h-[min(580px,calc(100dvh-6rem))] sm:w-[360px] sm:max-w-[calc(100vw-2rem)] sm:rounded-xl"
                   >
                     <div className="mb-2 flex items-center gap-1 shrink-0">
                       <div className="min-w-0 flex-1 overflow-hidden rounded-lg bg-white/5">
@@ -2081,10 +2081,10 @@ export const ChatComposer = memo(function ChatComposer({
                         </div>
                       )
                     )}
-                    <div key={modelTab} className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
+                    <div key={modelTab} className="flex min-h-0 flex-1 flex-col overflow-hidden">
                       {modelTab === "codex-openai" && (
                         <>
-                        <div className="flex items-center justify-between gap-1.5 px-2 pt-1.5 pb-1">
+                        <div className="flex items-center justify-between gap-1.5 px-2 pt-1 pb-1 shrink-0">
                           <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-coastal-300">
                             <ProviderLogo src={chatGptLogo} className="size-3.5 shrink-0" />
                             <span className="truncate">Codex</span>
@@ -2114,6 +2114,7 @@ export const ChatComposer = memo(function ChatComposer({
                           )}
                         </div>
 
+                        <div className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
                         {codexOpenAiStatusLoading && codexOpenAiModels.length === 0 ? (
                           <div className="px-2.5 py-2 text-[11px] text-zinc-500 flex items-center gap-1.5">
                             <Loader2 className="w-3 h-3 animate-spin" />
@@ -2234,11 +2235,12 @@ export const ChatComposer = memo(function ChatComposer({
                             </Button>
                           </div>
                         )}
+                        </div>
                         </>
                       )}
                       {modelTab === "agy-acp" && (
                         <>
-                        <div className="flex items-center justify-between gap-1.5 px-2 pt-2.5 pb-1 mt-1 border-t border-white/[0.06]">
+                        <div className="flex items-center justify-between gap-1.5 px-2 pt-1 pb-1 shrink-0">
                           <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-agy-accent">
                             <img src={antigravityLogo} alt="" className="size-3.5 shrink-0" />
                             <span>Antigravity</span>
@@ -2266,6 +2268,7 @@ export const ChatComposer = memo(function ChatComposer({
                           )}
                         </div>
 
+                        <div className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
                         {agyNodeStatusLoading && agyModels.length === 0 ? (
                           <div className="px-2.5 py-2 text-[11px] text-zinc-500 flex items-center gap-1.5">
                             <Loader2 className="w-3 h-3 animate-spin" />
@@ -2473,11 +2476,12 @@ export const ChatComposer = memo(function ChatComposer({
                             )}
                           </div>
                         )}
+                        </div>
                         </>
                       )}
                       {modelTab === "claude-code" && (
                         <>
-                        <div className="flex items-center justify-between gap-1.5 px-2 pt-1.5 pb-1">
+                        <div className="flex items-center justify-between gap-1.5 px-2 pt-1 pb-1 shrink-0">
                           <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
                             <img src={claudeLogo} alt="" className="size-3.5 shrink-0" />
                             <span className="truncate">Claude Code</span>
@@ -2506,6 +2510,7 @@ export const ChatComposer = memo(function ChatComposer({
                         </div>
 
                         {claudeCodeStatus && (!claudeCodeStatus.installed || !claudeCodeStatus.configured) ? (
+                          <div className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
                           <div className="mx-1.5 mb-1 px-2.5 py-2 rounded-lg bg-agy-surface border border-white/[0.06] text-[11px] text-zinc-400 leading-snug space-y-1.5">
                             <div>
                               {!claudeCodeStatus.installed
@@ -2523,6 +2528,7 @@ export const ChatComposer = memo(function ChatComposer({
                             >
                               Cấu hình Claude Code...
                             </Button>
+                          </div>
                           </div>
                         ) : (
                           <>
@@ -2554,7 +2560,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   ? `HSD ${String(expDate.getDate()).padStart(2, "0")}/${String(expDate.getMonth() + 1).padStart(2, "0")}`
                                   : null;
                               return (
-                                <div className="mx-1.5 mb-1.5 px-2.5 py-1.5 rounded-lg bg-agy-surface/75 border border-white/[0.06] space-y-1">
+                                <div className="mx-1.5 mb-1.5 px-2.5 py-1.5 rounded-lg bg-agy-surface/75 border border-white/[0.06] space-y-1 shrink-0">
                                   <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono tabular-nums">
                                     <span className="text-zinc-200 truncate">
                                       ${typeof q.remainingUsd === "number" ? q.remainingUsd.toFixed(2) : "—"} /{" "}
@@ -2581,6 +2587,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 </div>
                               );
                             })()}
+                            <div className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
                             {isClaudeCode && !visibleClaudeCodeModels.some((m) => m.id === model) && model && (
                               <Button
                                 align="between"
@@ -2702,17 +2709,19 @@ export const ChatComposer = memo(function ChatComposer({
                                 </div>
                               );
                             })}
+                            </div>
                           </>
                         )}
                         </>
                       )}
                       {modelTab === "codex" && (
                         <>
-                        <div className="flex items-center gap-1.5 px-2 pt-1.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                        <div className="flex items-center gap-1.5 px-2 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400 shrink-0">
                           <img src={alibabaLogo} alt="" className="size-3.5 shrink-0" />
                           Alibaba Cloud Token Plan
                         </div>
 
+                        <div className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
                         {isTokenPlan && !models.some((m) => m.id === model) && model && (
                           <Button
                             align="between"
@@ -2782,14 +2791,15 @@ export const ChatComposer = memo(function ChatComposer({
                             </Button>
                           );
                         })}
+                        </div>
                         </>
                       )}
                     </div>
                     {modelTab === "codex-openai" && (
-                      <div className="min-h-0 max-h-[48%] shrink-0 space-y-2 overflow-y-auto overscroll-contain">
+                      <>
                         {codexAccounts.length > 0 && (
-                          <div className="pt-2 border-t border-white/[0.08] space-y-1 shrink-0">
-                            <div className="flex items-center justify-between gap-1.5 px-1">
+                          <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[24%] shrink-0 flex-col gap-1 overflow-hidden">
+                            <div className="flex items-center justify-between gap-1.5 px-1 shrink-0">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                                 Accounts ({codexAccounts.length})
                               </span>
@@ -2807,7 +2817,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 <span>Thêm</span>
                               </button>
                             </div>
-                            <div className="max-h-24 overflow-y-auto space-y-0.5">
+                            <div className="min-h-0 overflow-y-auto overscroll-contain space-y-0.5">
                               {codexAccounts.map((acc) => {
                                 const isSel = acc.id === activeCodexAccountId;
                                 const disabled = engineSwitchBlocked && (!isCodexOpenAi || !isSel);
@@ -2854,8 +2864,8 @@ export const ChatComposer = memo(function ChatComposer({
                           </div>
                         )}
 
-                        <div className="pt-2 border-t border-white/[0.08] space-y-2 shrink-0">
-                          <div className="flex items-center justify-between gap-1.5 px-1">
+                        <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[28%] shrink-0 flex-col gap-1.5 overflow-hidden">
+                          <div className="flex items-center justify-between gap-1.5 px-1 shrink-0">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                                 Quota còn lại · ChatGPT
@@ -2891,6 +2901,7 @@ export const ChatComposer = memo(function ChatComposer({
                             )}
                           </div>
 
+                          <div className="min-h-0 overflow-y-auto overscroll-contain">
                           {codexOpenAiQuotaLoading && !displayedCodexQuota?.available ? (
                             <div className="px-1 py-1 text-[10.5px] text-zinc-500 flex items-center gap-1.5">
                               <Loader2 className="w-3 h-3 animate-spin" />
@@ -2973,14 +2984,15 @@ export const ChatComposer = memo(function ChatComposer({
                               )}
                             </div>
                           )}
+                          </div>
                         </div>
-                      </div>
+                      </>
                     )}
                     {modelTab === "agy-acp" && (
-                      <div className="min-h-0 max-h-[48%] shrink-0 space-y-2 overflow-y-auto overscroll-contain">
+                      <>
                         {agyAccounts.length > 0 && (
-                          <div className="pt-2 border-t border-white/[0.08] space-y-1 shrink-0">
-                            <div className="flex items-center justify-between gap-1.5 px-1">
+                          <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[24%] shrink-0 flex-col gap-1 overflow-hidden">
+                            <div className="flex items-center justify-between gap-1.5 px-1 shrink-0">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                                 Accounts ({agyAccounts.length})
                               </span>
@@ -2998,7 +3010,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 <span>Thêm</span>
                               </button>
                             </div>
-                            <div className="max-h-24 overflow-y-auto space-y-0.5">
+                            <div className="min-h-0 overflow-y-auto overscroll-contain space-y-0.5">
                               {agyAccounts.map((acc) => {
                                 const isSel = acc.id === activeAgyAccountId;
                                 const disabled = engineSwitchBlocked && !isAgyAcp;
@@ -3045,8 +3057,8 @@ export const ChatComposer = memo(function ChatComposer({
                           </div>
                         )}
 
-                        <div className="pt-2 border-t border-white/[0.08] space-y-2 shrink-0">
-                          <div className="flex items-center justify-between gap-1.5 px-1">
+                        <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[28%] shrink-0 flex-col gap-1.5 overflow-hidden">
+                          <div className="flex items-center justify-between gap-1.5 px-1 shrink-0">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                                 Quota còn lại
@@ -3079,6 +3091,7 @@ export const ChatComposer = memo(function ChatComposer({
                             )}
                           </div>
 
+                          <div className="min-h-0 overflow-y-auto overscroll-contain">
                           {agyQuotaLoading && !displayedAgyQuota ? (
                             <div className="px-1 py-1.5 text-[11px] text-zinc-500 flex items-center gap-1.5">
                               <Loader2 className="w-3 h-3 animate-spin shrink-0" />
@@ -3188,10 +3201,11 @@ export const ChatComposer = memo(function ChatComposer({
                               )}
                             </div>
                           )}
+                          </div>
                         </div>
-                      </div>
+                      </>
                     )}
-                      <div className="mt-1 pt-1 border-t border-white/[0.07] shrink-0">
+                      <div className="mt-1.5 pt-1 border-t border-white/[0.07] shrink-0">
                         <Button
                           align="start"
                           variant="ghost"
