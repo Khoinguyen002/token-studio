@@ -39,10 +39,10 @@ export const BUILTIN_SKILLS: readonly BuiltinSkillDefinition[] = [
     name: "subagent",
     aliases: ["sub"],
     description:
-      "Spawn and coordinate a K Studio subagent session (live in the Subagents split panel) with optional explicit provider/model.",
-    content: `# K Studio Subagent Orchestration (/subagent)
+      "Delegate any focused task (coding, review, debugging, research, etc.) to a K Studio subagent session (live in the Subagents split panel) with optional explicit provider/model.",
+    content: `# K Studio Subagent Delegation (/subagent)
 
-Use this workflow to delegate a focused task to a K Studio subagent session via the \`studio_subagent\` MCP server. Subagents run as normal K Studio sessions (\`sessionType: "sub"\`, hidden from the main sidebar, viewable live in the **Subagents** split panel tab).
+Use this workflow to delegate whatever task the user specifies to a K Studio subagent session via the \`studio_subagent\` MCP server. Subagents run as normal K Studio sessions (\`sessionType: "sub"\`, hidden from the main sidebar, viewable live in the **Subagents** split panel tab).
 
 ## 1. Check Valid Models Before Choosing an Explicit Model
 - Never guess provider names, model IDs, or thinking levels from memory — MCP startup caches can lag or accounts can change.
@@ -51,40 +51,18 @@ Use this workflow to delegate a focused task to a K Studio subagent session via 
 
 ## 2. Spawn With Self-Contained Context
 - Subagents start a fresh conversation turn and do NOT inherit your parent chat transcript.
-- Pass a short 2–5 word \`role\` (e.g. \`"Frontend Reviewer"\`, \`"Test Writer"\`) and a self-contained \`prompt\` including:
-  - Exact objective and deliverables
+- Pass a short 2–5 word \`role\` matching what the user asked for (e.g. \`"Code Reviewer"\`, \`"Test Writer"\`, \`"Bug Investigator"\`) and a self-contained \`prompt\` including:
+  - Exact objective, scope, and deliverables from the user's request
   - Relevant file paths, symbol names, or conversation IDs
-  - Constraints (e.g. read-only review vs. making edits/tests, design tokens, no git commit)
+  - Constraints (e.g. read-only vs. making edits/tests, design tokens, no git commit)
+- If the user delegates a **review / audit** (of uncommitted diffs, files, plans, or another conversation), instruct the subagent to stay read-only unless edits were requested, inspect via \`studio_node\` (e.g. \`git diff\`, \`node_read\`, \`node_grep\`) or \`studio_conversations\` (\`search_conversations\`, \`get_conversation\`, \`read_conversation_turn\`), and return concrete findings ordered by severity (\`[CRITICAL]\`, \`[HIGH]\`, \`[MEDIUM]\`, \`[LOW]\`) citing exact file/line ranges or turn \`#seq\`.
 - Tell the user briefly that the subagent is running and can be inspected live in the **Subagents** split panel tab.
 
 ## 3. Coordinate Without Deadlocking
 - **Default async pattern**: After spawning one or more subagents, finish your turn (or work on independent tasks). When a subagent finishes or sends a mid-turn update via \`message_parent\`, the Hub automatically wakes you up with a \`[SUBAGENT NOTIFICATION]\`.
 - Only use \`wait_subagent\` when you genuinely need the result inside the same turn AND it would not block on a single-slot provider pool (\`would_deadlock\`). If \`wait_subagent\` returns \`would_deadlock\`, end your turn cleanly and wait for automatic wakeup.
 - Use \`send_to_subagent\` to steer or answer a subagent: \`mode="queue"\` (safe default), \`mode="graceful"\` (wait for current tool call cleanly, then inject), or \`mode="force"\` (immediate interrupt).
-- Use \`read_subagent\` to inspect untruncated output/tool traces, \`stop_subagent\` to abort a run, and \`close_subagent\` when done.`,
-  }),
-  buildBuiltinSkill({
-    name: "subagent-review",
-    aliases: ["sub-review"],
-    description:
-      "Delegate an independent code, diff, plan, or conversation audit to a dedicated K Studio reviewer subagent.",
-    content: `# Independent Subagent Review (/subagent-review)
-
-Use this workflow when the user wants a second pair of eyes (potentially from a different model/provider) to review changes, architecture, tests, or another conversation.
-
-## 1. Pick Model & Scope
-- If the user requested a reviewer model/provider (e.g. Codex Official, Antigravity Claude/Gemini, Token Plan), call \`studio_subagent:list_subagent_models\` first to verify exact \`adapterId\`, \`model\`, \`accountId\`, and \`thinkingLevel\`.
-- Decide what the reviewer should inspect:
-  - Uncommitted workspace changes / specific files via \`studio_node\` (\`node_exec\` with \`git diff\`, \`node_read\`, \`node_grep\`)
-  - Another K Studio conversation or turn via \`studio_conversations\` (\`search_conversations\`, \`get_conversation\`, \`read_conversation_turn\`)
-
-## 2. Spawn Reviewer Subagent
-- Call \`studio_subagent:spawn_subagent\` with \`role: "Independent Reviewer"\` and an explicit **read-only review** instruction in \`prompt\` unless the user asked the reviewer to fix code.
-- Ask the reviewer to return concrete findings ordered by severity (\`[CRITICAL]\`, \`[HIGH]\`, \`[MEDIUM]\`, \`[LOW]\`), citing exact file paths/line ranges or turn sequence numbers, verification gaps, and concrete fix suggestions.
-
-## 3. Synthesize Results
-- Either let the reviewer wake you automatically via \`[SUBAGENT NOTIFICATION]\` (preferred) or inspect its output via \`studio_subagent:read_subagent\`.
-- Summarize the verified findings concisely and close the reviewer subagent with \`close_subagent\` once no follow-up is needed.`,
+- Use \`read_subagent\` to inspect untruncated output/tool traces, \`stop_subagent\` to abort a run, and \`close_subagent\` once no follow-up is needed.`,
   }),
   buildBuiltinSkill({
     name: "check-conv",

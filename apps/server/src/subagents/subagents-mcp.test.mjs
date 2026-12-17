@@ -104,7 +104,7 @@ test("Built-in skills & MCPs appear at Global scope read-only, exclude from node
     const builtins = ext.skills.filter((s) => s.source === "builtin");
     assert.deepEqual(
       builtins.map((s) => s.name).sort(),
-      ["check-conv", "subagent", "subagent-review"],
+      ["check-conv", "subagent"],
     );
     assert.equal(builtins.every((s) => s.builtin === true && s.editable === false), true);
 
@@ -633,8 +633,8 @@ test("Built-in skill alias shadowing prevention: custom global skills matching b
   clearProjectExtensionsCache();
 
   try {
-    // Drop custom global skills colliding with built-in aliases ("sub", "sub-review", "conv", "review-conv")
-    for (const aliasName of ["sub", "sub-review", "conv", "review-conv"]) {
+    // Drop custom global skills colliding with built-in aliases ("sub", "conv", "review-conv")
+    for (const aliasName of ["sub", "conv", "review-conv"]) {
       const skillDir = path.join(root, ".agents", "skills", aliasName);
       fs.mkdirSync(skillDir, { recursive: true });
       fs.writeFileSync(
@@ -655,11 +655,11 @@ test("Built-in skill alias shadowing prevention: custom global skills matching b
     const builtins = ext.skills.filter((s) => s.source === "builtin");
     assert.deepEqual(
       builtins.map((s) => s.name).sort(),
-      ["check-conv", "subagent", "subagent-review"],
+      ["check-conv", "subagent"],
     );
     assert.equal(
       ext.skills.some(
-        (s) => ["sub", "sub-review", "conv", "review-conv"].includes(s.name) && s.source !== "builtin",
+        (s) => ["sub", "conv", "review-conv"].includes(s.name) && s.source !== "builtin",
       ),
       false,
       "alias skills must be suppressed instead of shadowing built-ins",
