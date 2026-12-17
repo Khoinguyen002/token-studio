@@ -1,7 +1,7 @@
 import type { AdapterId, AdapterStatus, AgentEngine } from "@studio/protocol";
 import { AcpAdapter, type AcpAdapterOptions } from "./acp.js";
 import { AgyAcpAdapter } from "./agy-acp.js";
-import { ClaudeCodeAdapter } from "./claude-code.js";
+import { ClaudeCodeAdapter, type ClaudeCodeAdapterOptions } from "./claude-code.js";
 import { CodexOpenAiAdapter, type CodexOpenAiAdapterOptions } from "./codex-openai.js";
 import { CodexAdapter, type CodexAdapterOptions } from "./codex.js";
 import { OpenCodeAdapter, type OpenCodeAdapterOptions } from "./opencode.js";
@@ -18,6 +18,7 @@ export interface AdapterRegistryOptions {
   acp: AcpAdapterOptions;
   codex?: CodexAdapterOptions;
   codexOpenAi?: CodexOpenAiAdapterOptions;
+  claudeCode?: ClaudeCodeAdapterOptions;
 }
 
 export class AdapterRegistry {
@@ -32,10 +33,11 @@ export class AdapterRegistry {
       codex: codexLimit,
       "codex-openai": options.providerConcurrencyLimits?.["codex-openai"] ?? 4,
       "agy-acp": options.providerConcurrencyLimits?.["agy-acp"] ?? 4,
+      "claude-code": options.providerConcurrencyLimits?.["claude-code"] ?? 4,
     });
     this.semaphore = this.concurrency.semaphoreFor("codex");
     this.adapters = new Map<AdapterId, AgentEngine>([
-      ["claude-code", new ClaudeCodeAdapter()],
+      ["claude-code", new ClaudeCodeAdapter(options.claudeCode)],
       ["codex", new CodexAdapter(options.codex)],
       ["codex-openai", new CodexOpenAiAdapter(options.codexOpenAi)],
       ["opencode", new OpenCodeAdapter(options.opencode)],

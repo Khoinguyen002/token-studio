@@ -11,6 +11,7 @@ import {
   type AgySessionRuntimeState,
   type AttachedContext,
   type BackgroundTaskSummary,
+  type ClaudeCodeStatus,
   type CodexOpenAiStatus,
   type FileNode,
   type PermissionMode,
@@ -136,6 +137,9 @@ interface ChatCanvasProps {
   onRefreshCodexOpenAiStatus?: (force?: boolean) => void;
   codexOpenAiQuotaLoading?: boolean;
   onRefreshCodexOpenAiQuota?: (force?: boolean, accountId?: string) => void;
+  claudeCodeStatus?: ClaudeCodeStatus | null;
+  claudeCodeStatusLoading?: boolean;
+  onRefreshClaudeCodeStatus?: (force?: boolean) => void;
   nightDiscountActive: boolean;
   runningMap: Record<string, ActiveSessionRuntimeSummary>;
   draft: string;
@@ -303,6 +307,9 @@ export function ChatCanvas({
   onRefreshCodexOpenAiStatus,
   codexOpenAiQuotaLoading = false,
   onRefreshCodexOpenAiQuota,
+  claudeCodeStatus = null,
+  claudeCodeStatusLoading = false,
+  onRefreshClaudeCodeStatus,
   nightDiscountActive,
   runningMap,
   draft,
@@ -1148,6 +1155,9 @@ export function ChatCanvas({
     contextStats.contextWindowTokens > 0
       ? contextStats.contextWindowTokens
       : undefined) ??
+    (session.adapterId === "claude-code"
+      ? claudeCodeStatus?.models.find((m) => m.id === session.model)?.contextWindow
+      : undefined) ??
     models.find((m) => m.id === session.model)?.contextWindow ??
     getModelContextWindow(session.model);
 
@@ -1236,7 +1246,9 @@ export function ChatCanvas({
       ? codexOpenAiStatus?.models.find((m) => m.id === session.model)?.label
       : session.adapterId === "agy-acp"
         ? agyNodeStatus?.models.find((m) => m.id === session.model)?.label
-        : models.find((m) => m.id === session.model)?.label) ?? session.model;
+        : session.adapterId === "claude-code"
+          ? claudeCodeStatus?.models.find((m) => m.id === session.model)?.label
+          : models.find((m) => m.id === session.model)?.label) ?? session.model;
   // Branch chỉ hiện khi đã load xong session đang xem (lúc chuyển session thì ẩn).
   const headerBranch = isSwitching ? null : (gitBranch ?? projectRecord?.gitBranch ?? null);
   const headerModeId = session.permissionMode === "dontAsk" ? "acceptEdits" : session.permissionMode;
@@ -2498,6 +2510,9 @@ export function ChatCanvas({
         onRefreshCodexOpenAiStatus={onRefreshCodexOpenAiStatus}
         codexOpenAiQuotaLoading={codexOpenAiQuotaLoading}
         onRefreshCodexOpenAiQuota={onRefreshCodexOpenAiQuota}
+        claudeCodeStatus={claudeCodeStatus}
+        claudeCodeStatusLoading={claudeCodeStatusLoading}
+        onRefreshClaudeCodeStatus={onRefreshClaudeCodeStatus}
         nightDiscountActive={nightDiscountActive}
         isRunning={isRunning}
         isSubmitting={isSubmitting}

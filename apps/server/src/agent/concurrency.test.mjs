@@ -15,6 +15,7 @@ test("ProviderConcurrencyPool isolates providers, drains on setLimits, and handl
     codex: 1,
     "codex-openai": 2,
     "agy-acp": 2,
+    "claude-code": 3,
   });
 
   const snapshots = [];
@@ -32,19 +33,21 @@ test("ProviderConcurrencyPool isolates providers, drains on setLimits, and handl
   });
   assert.equal(pool.statsFor("codex").queued, 1);
 
-  // codex-openai and agy-acp acquire immediately without being blocked by codex
+  // codex-openai, agy-acp, and claude-code acquire immediately without being blocked by codex
   const relOpenAi1 = await pool.acquire("codex-openai");
   const relOpenAi2 = await pool.acquire("codex-openai");
   const relAgy1 = await pool.acquire("agy-acp");
+  const relClaude1 = await pool.acquire("claude-code");
   assert.equal(codex2Acquired, false);
 
   const mid = pool.stats();
-  assert.equal(mid.active, 4);
+  assert.equal(mid.active, 5);
   assert.equal(mid.queued, 1);
-  assert.equal(mid.max, 5);
+  assert.equal(mid.max, 8);
   assert.deepEqual(mid.byProvider.codex, { active: 1, queued: 1, max: 1 });
   assert.deepEqual(mid.byProvider["codex-openai"], { active: 2, queued: 0, max: 2 });
   assert.deepEqual(mid.byProvider["agy-acp"], { active: 1, queued: 0, max: 2 });
+  assert.deepEqual(mid.byProvider["claude-code"], { active: 1, queued: 0, max: 3 });
 
   // Aborting a queued waiter on codex-openai does not affect active slots
   const ac = new AbortController();
@@ -56,18 +59,20 @@ test("ProviderConcurrencyPool isolates providers, drains on setLimits, and handl
 
   // Raising codex limit via setLimits drains the queued waiter and emits once
   const beforeCount = snapshots.length;
-  pool.setLimits({ codex: 2, "agy-acp": 3 });
+  pool.setLimits({ codex: 2, "agy-acp": 3, "claude-code": 4 });
   assert.equal(snapshots.length, beforeCount + 1);
   const relCodex2 = await codex2Promise;
   assert.equal(codex2Acquired, true);
   assert.equal(pool.statsFor("codex").active, 2);
   assert.equal(pool.statsFor("agy-acp").max, 3);
+  assert.equal(pool.statsFor("claude-code").max, 4);
 
   relCodex1();
   relCodex2();
   relOpenAi1();
   relOpenAi2();
   relAgy1();
+  relClaude1();
   assert.equal(pool.stats().active, 0);
   assert.equal(pool.stats().queued, 0);
 });
@@ -80,7 +85,7 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
   const repo = new StudioRepository(db);
   const registry = new AdapterRegistry({
     maxConcurrentAgents: 2,
-    providerConcurrencyLimits: { codex: 2, "codex-openai": 4, "agy-acp": 4 },
+    providerConcurrencyLimits: { codex: 2, "codex-openai": 4, "agy-acp": 4, "claude-code": 4 },
     opencode: { getServerUrl: () => "http://127.0.0.1:4096" },
     acp: { getCommand: () => ({ command: "qwen", args: ["--acp"] }) },
   });
@@ -95,7 +100,7 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
     defaultThinkingLevel: null,
     systemPrompt: "",
     maxConcurrentAgents: 2,
-    providerConcurrencyLimits: { codex: 2, "codex-openai": 4, "agy-acp": 4 },
+    providerConcurrencyLimits: { codex: 2, "codex-openai": 4, "agy-acp": 4, "claude-code": 4 },
     openCodeServerUrl: "http://127.0.0.1:4096",
     acpCommand: "qwen",
     acpArgs: "--acp",
@@ -127,6 +132,7 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
           codex: 1,
           "codex-openai": 3,
           "agy-acp": 5,
+          "claude-code": 6,
         },
       }),
     });
@@ -136,17 +142,19 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
       codex: 1,
       "codex-openai": 3,
       "agy-acp": 5,
+      "claude-code": 6,
     });
     assert.equal(putJson.maxConcurrentAgents, 1);
 
     const healthRes = await app.request("/api/health");
     assert.equal(healthRes.status, 200);
     const healthJson = await healthRes.json();
-    assert.equal(healthJson.concurrency.max, 9);
+    assert.equal(healthJson.concurrency.max, 15);
     assert.deepEqual(healthJson.concurrency.byProvider, {
       codex: { active: 0, queued: 0, max: 1 },
       "codex-openai": { active: 0, queued: 0, max: 3 },
       "agy-acp": { active: 0, queued: 0, max: 5 },
+      "claude-code": { active: 0, queued: 0, max: 6 },
     });
   } finally {
     closeStudioDatabase(db);

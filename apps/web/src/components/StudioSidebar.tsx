@@ -303,6 +303,7 @@ export function StudioSidebar({
     const entries: Array<{ label: string; active: number; queued: number; max: number }> = [
       { label: "Antigravity", ...bp["agy-acp"] },
       { label: "Codex", ...bp["codex-openai"] },
+      ...(bp["claude-code"] ? [{ label: "Claude", ...bp["claude-code"] }] : []),
       { label: "Token Plan", ...bp.codex },
     ];
     const saturated = entries.filter((e) => e.active >= e.max || e.queued > 0);

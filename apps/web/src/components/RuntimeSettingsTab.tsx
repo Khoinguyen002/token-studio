@@ -9,6 +9,7 @@ import type {
   AgyNodeStatus,
   AgyOrchestratorConfig,
   AgyOrchestratorUpdateBody,
+  ClaudeCodeStatus,
   CodexOpenAiAccountSummary,
   CodexOpenAiStatus,
 } from "@studio/protocol";
@@ -33,6 +34,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type EgressProxyProbeResponse, type SettingsResponse } from "../lib/api";
 import { cn } from "../lib/cn";
 import { AgyOrchestratorConfigPanel } from "./AgyOrchestratorConfigPanel";
+import { ClaudeCodeSettingsCard } from "./ClaudeCodeSettingsCard";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
 
@@ -48,6 +50,10 @@ export interface RuntimeSettingsTabProps {
   onCodexOpenAiStatusChange?: (status: CodexOpenAiStatus | null) => void;
   onAgyHubChanged?: () => void;
   onAgyOrchestratorChanged?: (orchestrator: AgyOrchestratorConfig, status?: AgyNodeStatus) => void;
+  claudeCodeStatus?: ClaudeCodeStatus | null;
+  claudeCodeLoading?: boolean;
+  onRefreshClaudeCode?: (force?: boolean) => void;
+  onClaudeCodeStatusChange?: (status: ClaudeCodeStatus) => void;
   onSaved: () => Promise<void>;
   onToast: NotifyFn;
 }
@@ -213,6 +219,10 @@ export function RuntimeSettingsTab({
   onCodexOpenAiStatusChange,
   onAgyHubChanged,
   onAgyOrchestratorChanged,
+  claudeCodeStatus = null,
+  claudeCodeLoading = false,
+  onRefreshClaudeCode,
+  onClaudeCodeStatusChange,
   onSaved,
   onToast,
 }: RuntimeSettingsTabProps) {
@@ -839,14 +849,22 @@ export function RuntimeSettingsTab({
   const pureHubAdapters = useMemo(
     () =>
       adapters.filter(
-        (a) => a.id === "codex" || a.id === "codex-openai" || a.id === "agy-acp",
+        (a) =>
+          a.id === "codex" ||
+          a.id === "codex-openai" ||
+          a.id === "agy-acp" ||
+          a.id === "claude-code",
       ),
     [adapters],
   );
   const legacyAdapters = useMemo(
     () =>
       adapters.filter(
-        (a) => a.id !== "codex" && a.id !== "codex-openai" && a.id !== "agy-acp",
+        (a) =>
+          a.id !== "codex" &&
+          a.id !== "codex-openai" &&
+          a.id !== "agy-acp" &&
+          a.id !== "claude-code",
       ),
     [adapters],
   );
@@ -1439,7 +1457,17 @@ export function RuntimeSettingsTab({
           )}
         </div>
 
-        {/* 1C. Alibaba Token Plan (compact single-row card) */}
+        {/* 1C. Claude Code (Anthropic / Custom API Endpoint) */}
+        <ClaudeCodeSettingsCard
+          status={claudeCodeStatus}
+          loading={claudeCodeLoading}
+          onRefresh={onRefreshClaudeCode}
+          onStatusChange={onClaudeCodeStatusChange}
+          onSaved={onSaved}
+          onToast={onToast}
+        />
+
+        {/* 1D. Alibaba Token Plan (compact single-row card) */}
         <div className="rounded-xl bg-agy-surface/70 border border-white/[0.08] px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <ProviderLogo src={alibabaLogo} className="w-4 h-4 shrink-0" />
@@ -1752,7 +1780,7 @@ export function RuntimeSettingsTab({
             {/* Active Pure Hub Adapters */}
             <div className="space-y-2">
               <div className="text-[11px] font-medium text-zinc-300">Hub Adapters</div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
                 {pureHubAdapters.map((a) => (
                   <div
                     key={a.id}

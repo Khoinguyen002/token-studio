@@ -1,5 +1,6 @@
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
+import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import alibabaLogo from "@lobehub/icons-static-svg/icons/alibabacloud-color.svg";
 import type {
   AcpConfigSelectOption,
@@ -12,6 +13,8 @@ import type {
   AgyOrchestratorUpdateBody,
   AgySessionRuntimeState,
   AttachedContext,
+  ClaudeCodeModelOption,
+  ClaudeCodeStatus,
   CodexOpenAiAccountSummary,
   CodexOpenAiModelOption,
   CodexOpenAiStatus,
@@ -100,6 +103,9 @@ export interface ChatComposerProps {
   onRefreshCodexOpenAiStatus?: (force?: boolean) => void;
   codexOpenAiQuotaLoading?: boolean;
   onRefreshCodexOpenAiQuota?: (force?: boolean, accountId?: string) => void;
+  claudeCodeStatus?: ClaudeCodeStatus | null;
+  claudeCodeStatusLoading?: boolean;
+  onRefreshClaudeCodeStatus?: (force?: boolean) => void;
   nightDiscountActive: boolean;
   isRunning: boolean;
   isSubmitting: boolean;
@@ -149,6 +155,7 @@ export interface ChatComposerProps {
 function normalizeComposerAdapter(id: AdapterId): AdapterId {
   if (id === "agy-acp") return "agy-acp";
   if (id === "codex-openai") return "codex-openai";
+  if (id === "claude-code") return "claude-code";
   return "codex";
 }
 
@@ -337,6 +344,9 @@ export const ChatComposer = memo(function ChatComposer({
   onRefreshCodexOpenAiStatus,
   codexOpenAiQuotaLoading = false,
   onRefreshCodexOpenAiQuota,
+  claudeCodeStatus,
+  claudeCodeStatusLoading = false,
+  onRefreshClaudeCodeStatus,
   nightDiscountActive,
   isRunning,
   isSubmitting,
@@ -473,7 +483,8 @@ export const ChatComposer = memo(function ChatComposer({
 
   const isAgyAcp = adapterId === "agy-acp";
   const isCodexOpenAi = adapterId === "codex-openai";
-  const isTokenPlan = !isAgyAcp && !isCodexOpenAi;
+  const isClaudeCode = adapterId === "claude-code";
+  const isTokenPlan = !isAgyAcp && !isCodexOpenAi && !isClaudeCode;
   const engineSwitchBlocked = isRunning;
   const lastTurn =
     session.turns.length > 0 ? session.turns[session.turns.length - 1] : undefined;
@@ -544,6 +555,7 @@ export const ChatComposer = memo(function ChatComposer({
     activeCodexAccount && activeCodexAccount.models.length > 0
       ? activeCodexAccount.models
       : (codexOpenAiStatus?.models ?? []);
+  const claudeCodeModels: ClaudeCodeModelOption[] = claudeCodeStatus?.models ?? [];
   const useLiveAgyRuntime = Boolean(
     agyRuntime?.connected &&
       (!agyNodeStatus ||
@@ -601,12 +613,17 @@ export const ChatComposer = memo(function ChatComposer({
 
   const activeAgyModelMeta = agyModels.find((m) => m.id === model);
   const activeCodexOpenAiModelMeta = codexOpenAiModels.find((m) => m.id === model);
+  const activeClaudeCodeModelMeta = claudeCodeModels.find((m) => m.id === model);
   const activeModelThinkingLevels: Array<{ value: string; name: string; description?: string }> =
     isAgyAcp
       ? getModelThinkingLevels(activeAgyModelMeta)
       : isCodexOpenAi
         ? (activeCodexOpenAiModelMeta?.thinkingLevels ?? [])
-        : [];
+        : isClaudeCode
+          ? (activeClaudeCodeModelMeta?.supportsEffort === false
+              ? []
+              : (activeClaudeCodeModelMeta?.thinkingLevels ?? []))
+          : [];
   const rawThinkingValue = isAgyAcp
     ? (thinkingLevel ??
       (useLiveAgyRuntime && agyRuntime?.activeModel === model
@@ -619,13 +636,19 @@ export const ChatComposer = memo(function ChatComposer({
       ? (thinkingLevel ??
         activeCodexOpenAiModelMeta?.defaultThinkingLevel ??
         activeModelThinkingLevels[0]?.value)
-      : undefined;
+      : isClaudeCode
+        ? (thinkingLevel ??
+          activeClaudeCodeModelMeta?.defaultThinkingLevel ??
+          activeModelThinkingLevels[0]?.value)
+        : undefined;
   const activeThinkingValue =
     activeModelThinkingLevels.length > 0
       ? (activeModelThinkingLevels.find((t) => t.value === rawThinkingValue)?.value ??
          (isCodexOpenAi
            ? activeCodexOpenAiModelMeta?.defaultThinkingLevel
-           : activeAgyModelMeta?.defaultThinkingLevel) ??
+           : isClaudeCode
+             ? activeClaudeCodeModelMeta?.defaultThinkingLevel
+             : activeAgyModelMeta?.defaultThinkingLevel) ??
          activeModelThinkingLevels[0]?.value)
       : undefined;
   const activeThinkingLabel = activeThinkingValue
@@ -800,6 +823,42 @@ export const ChatComposer = memo(function ChatComposer({
     }
   };
 
+  const selectClaudeCodeModel = (
+    targetModel: ClaudeCodeModelOption,
+    chosenEffort?: string,
+  ) => {
+    const levels = targetModel.supportsEffort === false ? [] : (targetModel.thinkingLevels ?? []);
+    const nextThinking =
+      levels.length === 0
+        ? null
+        : (chosenEffort && levels.some((l) => l.value === chosenEffort)
+            ? chosenEffort
+            : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
+                ? thinkingLevel
+                : (targetModel.defaultThinkingLevel ??
+                   levels.find((l) => l.value === "medium")?.value ??
+                   levels[0]?.value))) ?? null;
+    const nextPerm =
+      permissionMode === "default" ||
+      permissionMode === "auto" ||
+      permissionMode === "dontAsk"
+        ? "acceptEdits"
+        : undefined;
+    setAdapterId("claude-code");
+    setAccountId(undefined);
+    setModel(targetModel.id);
+    setThinkingLevel(nextThinking ?? undefined);
+    if (nextPerm) setPermissionMode(nextPerm);
+    commitPrefsUpdate({
+      adapterId: "claude-code",
+      accountId: null,
+      model: targetModel.id,
+      thinkingLevel: nextThinking,
+      ...(nextPerm ? { permissionMode: nextPerm } : {}),
+    });
+    setOpenMenu(null);
+  };
+
   const selectedAdapter = adapters.find((a) => a.id === adapterId);
   const normalizedMode: PermissionMode =
     permissionMode === "dontAsk"
@@ -850,7 +909,9 @@ export const ChatComposer = memo(function ChatComposer({
       : (activeAgyModelMeta?.label ?? model)
     : isCodexOpenAi
       ? (activeCodexOpenAiModelMeta?.label ?? model)
-      : (activeModelMeta?.label ?? model);
+      : isClaudeCode
+        ? (activeClaudeCodeModelMeta?.label ?? model)
+        : (activeModelMeta?.label ?? model);
 
   useEffect(() => {
     if (selectedAdapter && !selectedAdapter.available && selectedAdapter.reason) {
@@ -882,6 +943,19 @@ export const ChatComposer = memo(function ChatComposer({
       );
       return;
     }
+    if (
+      isClaudeCode &&
+      claudeCodeStatus &&
+      (!claudeCodeStatus.installed || !claudeCodeStatus.configured)
+    ) {
+      onNotify(
+        !claudeCodeStatus.installed
+          ? "Claude Code CLI (`claude`) chưa được cài trên Hub server."
+          : "Claude Code chưa cấu hình Base URL hoặc Auth Token. Mở Settings → Global → Runtime để cài đặt.",
+        "error",
+      );
+      return;
+    }
     setOpenMenu(null);
     historyCursorRef.current = null;
     historyStashRef.current = "";
@@ -895,8 +969,8 @@ export const ChatComposer = memo(function ChatComposer({
           : undefined,
       model,
       thinkingLevel:
-        isAgyAcp || isCodexOpenAi
-          ? (activeThinkingValue ?? (isCodexOpenAi ? thinkingLevel : undefined) ?? null)
+        isAgyAcp || isCodexOpenAi || isClaudeCode
+          ? (activeThinkingValue ?? (isCodexOpenAi || isClaudeCode ? thinkingLevel : undefined) ?? null)
           : undefined,
       permissionMode: normalizedMode,
     });
@@ -1855,7 +1929,15 @@ export const ChatComposer = memo(function ChatComposer({
                     const opening = openMenu !== "model";
                     setOpenMenu(opening ? "model" : null);
                     if (opening) {
-                      setModelTab(isCodexOpenAi ? "codex-openai" : isAgyAcp ? "agy-acp" : "codex");
+                      setModelTab(
+                        isCodexOpenAi
+                          ? "codex-openai"
+                          : isAgyAcp
+                            ? "agy-acp"
+                            : isClaudeCode
+                              ? "claude-code"
+                              : "codex",
+                      );
                       if (
                         codexOpenAiStatus?.installed &&
                         codexOpenAiStatus?.authenticated &&
@@ -1884,11 +1966,19 @@ export const ChatComposer = memo(function ChatComposer({
                   )}
                 >
                   <ProviderLogo
-                    src={isCodexOpenAi ? chatGptLogo : isAgyAcp ? antigravityLogo : alibabaLogo}
+                    src={
+                      isCodexOpenAi
+                        ? chatGptLogo
+                        : isAgyAcp
+                          ? antigravityLogo
+                          : isClaudeCode
+                            ? claudeLogo
+                            : alibabaLogo
+                    }
                     className="size-4 shrink-0"
                   />
                   <span className="truncate">{activeModelLabel}</span>
-                  {(isAgyAcp || isCodexOpenAi) && activeThinkingLabel && (
+                  {(isAgyAcp || isCodexOpenAi || isClaudeCode) && activeThinkingLabel && (
                     <span className="text-[11px] font-normal text-coastal-300/90 shrink-0">
                       {activeThinkingLabel}
                     </span>
@@ -1913,10 +2003,11 @@ export const ChatComposer = memo(function ChatComposer({
                     className="fixed inset-x-0 bottom-0 z-50 flex h-[min(540px,85dvh)] flex-col overflow-hidden rounded-t-2xl border border-white/10 bg-agy-canvas p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-2xl sm:absolute sm:inset-x-auto sm:left-0 sm:bottom-full sm:mb-2 sm:h-[min(520px,calc(100dvh-7rem))] sm:w-[360px] sm:max-w-[calc(100vw-2rem)] sm:rounded-xl"
                   >
                     <div className="mb-2 flex items-center gap-1 shrink-0">
-                      <div className="grid min-w-0 flex-1 grid-cols-3 gap-1 rounded-lg bg-white/5 p-1">
+                      <div className="grid min-w-0 flex-1 grid-cols-4 gap-1 rounded-lg bg-white/5 p-1">
                         {([
                           ["codex-openai", "Codex", chatGptLogo],
                           ["agy-acp", "Antigravity", antigravityLogo],
+                          ["claude-code", "Claude", claudeLogo],
                           ["codex", "Token Plan", alibabaLogo],
                         ] as const).map(([id, label, logo]) => (
                           <button
@@ -2330,6 +2421,146 @@ export const ChatComposer = memo(function ChatComposer({
                               </div>
                             )}
                           </div>
+                        )}
+                        </>
+                      )}
+                      {modelTab === "claude-code" && (
+                        <>
+                        <div className="flex items-center justify-between gap-1.5 px-2 pt-1.5 pb-1">
+                          <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                            <img src={claudeLogo} alt="" className="size-3.5 shrink-0" />
+                            <span className="truncate">Claude Code</span>
+                            {claudeCodeStatus?.baseUrl && (
+                              <span className="px-1.5 py-px rounded bg-white/[0.06] border border-white/[0.08] text-[9px] font-mono normal-case text-zinc-300 truncate max-w-[140px]">
+                                {claudeCodeStatus.baseUrl.replace(/^https?:\/\//, "")}
+                              </span>
+                            )}
+                          </span>
+                          {onRefreshClaudeCodeStatus && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onRefreshClaudeCodeStatus(true);
+                              }}
+                              disabled={claudeCodeStatusLoading}
+                              title="Kiểm tra lại trạng thái & model Claude Code"
+                              className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
+                            >
+                              <RefreshCw
+                                className={cn("w-3 h-3", claudeCodeStatusLoading && "animate-spin")}
+                              />
+                            </button>
+                          )}
+                        </div>
+
+                        {claudeCodeStatus && (!claudeCodeStatus.installed || !claudeCodeStatus.configured) ? (
+                          <div className="mx-1.5 mb-1 px-2.5 py-2 rounded-lg bg-agy-surface border border-white/[0.06] text-[11px] text-zinc-400 leading-snug space-y-1.5">
+                            <div>
+                              {!claudeCodeStatus.installed
+                                ? "Cài `@anthropic-ai/claude-code` trên Hub host rồi cấu hình Base URL & Auth Token để dùng Claude Code."
+                                : "Nhập Base URL (vd: https://ai.gamikey.com) & Auth Token trong Settings để dùng Claude Code."}
+                            </div>
+                            <Button
+                              variant="coastal"
+                              size="sm"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                onOpenSettings("global", "runtime");
+                              }}
+                              className="w-full justify-center text-[11px] py-1"
+                            >
+                              Cấu hình Claude Code...
+                            </Button>
+                          </div>
+                        ) : (
+                          <>
+                            {isClaudeCode && !claudeCodeModels.some((m) => m.id === model) && model && (
+                              <Button
+                                align="between"
+                                variant="ghost"
+                                size="sm"
+                                fullWidth
+                                onClick={() => setOpenMenu(null)}
+                                className="gap-2 bg-white/[0.07] text-zinc-200"
+                              >
+                                <span className="truncate">{model}</span>
+                                <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                              </Button>
+                            )}
+                            {claudeCodeModels.map((m) => {
+                              const selected = isClaudeCode && m.id === model;
+                              const disabled = engineSwitchBlocked && !isClaudeCode;
+                              const levels = m.supportsEffort === false ? [] : (m.thinkingLevels ?? []);
+                              const rowEffortValue =
+                                levels.length > 0
+                                  ? selected
+                                    ? activeThinkingValue
+                                    : (levels.find(
+                                        (l) =>
+                                          l.value ===
+                                          (thinkingLevel &&
+                                          levels.some((x) => x.value === thinkingLevel)
+                                            ? thinkingLevel
+                                            : m.defaultThinkingLevel),
+                                      )?.value ??
+                                        levels.find((l) => l.value === "medium")?.value ??
+                                        levels[0]?.value)
+                                  : undefined;
+                              const rowEffortLabel = rowEffortValue
+                                ? (levels.find((l) => l.value === rowEffortValue)?.name ??
+                                    rowEffortValue)
+                                : null;
+                              return (
+                                <div
+                                  key={`claude-code:${m.id}`}
+                                  className={cn(
+                                    "group flex items-center justify-between gap-1 rounded-full h-[34px] md:h-[32px] transition-colors duration-150",
+                                    selected
+                                      ? "bg-white/[0.08] text-zinc-50 font-medium"
+                                      : "text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100",
+                                    disabled && "opacity-45",
+                                  )}
+                                >
+                                  <button
+                                    type="button"
+                                    disabled={disabled}
+                                    title={
+                                      disabled
+                                        ? "Đang chạy turn — chờ hoàn tất để chuyển sang Claude Code"
+                                        : (m.description || m.id)
+                                    }
+                                    onClick={() => selectClaudeCodeModel(m)}
+                                    className="flex-1 min-w-0 h-full inline-flex items-center pl-[12px] pr-1 text-left text-[12px] font-medium truncate outline-none rounded-l-full focus-visible:ring-2 focus-visible:ring-agy-accent/40 disabled:pointer-events-none"
+                                  >
+                                    <span className="truncate">{m.label}</span>
+                                  </button>
+                                  <div className="flex items-center gap-1 pr-2 shrink-0">
+                                    {levels.length > 1 && rowEffortValue ? (
+                                      <InlineEffortSelect
+                                        value={rowEffortValue}
+                                        options={levels}
+                                        selected={selected}
+                                        disabled={disabled}
+                                        ariaLabel={`Effort cho ${m.label}`}
+                                        onChange={(val) => selectClaudeCodeModel(m, val)}
+                                      />
+                                    ) : rowEffortLabel ? (
+                                      <span
+                                        className={cn(
+                                          "text-[10.5px] px-1",
+                                          selected ? "text-coastal-300" : "text-zinc-500",
+                                        )}
+                                      >
+                                        {rowEffortLabel}
+                                      </span>
+                                    ) : null}
+                                    {selected && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </>
                         )}
                         </>
                       )}

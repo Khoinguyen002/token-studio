@@ -1,6 +1,9 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
-  TOKEN_PLAN_ENDPOINTS,
+  normalizeClaudeBaseUrl,
   type AdapterStatus,
   type AgentEngine,
   type RunTurnInput,
@@ -16,11 +19,27 @@ import {
   RingBuffer,
 } from "./process-utils.js";
 
+const MAX_CLAUDE_IMAGE_BYTES = 10 * 1024 * 1024;
+const RASTER_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+export interface ClaudeCodeAdapterOptions {
+  getConfigDir?: () => string;
+  binaryPathOverride?: string;
+}
+
+interface ClaudeUsagePayload {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+}
+
 interface ClaudeStreamPayload {
   type?: string;
   subtype?: string;
   session_id?: string;
   is_error?: boolean;
+  is_api_error_message?: boolean;
   result?: string;
   event?: {
     type?: string;
@@ -37,6 +56,7 @@ interface ClaudeStreamPayload {
     };
   };
   message?: {
+    usage?: ClaudeUsagePayload;
     content?: Array<{
       type?: string;
       text?: string;
@@ -49,23 +69,148 @@ interface ClaudeStreamPayload {
       is_error?: boolean;
     }>;
   };
-  usage?: {
-    input_tokens?: number;
-    output_tokens?: number;
-    cache_read_input_tokens?: number;
+  usage?: ClaudeUsagePayload;
+  modelUsage?: Record<
+    string,
+    {
+      contextWindow?: number;
+      inputTokens?: number;
+      outputTokens?: number;
+      cacheReadInputTokens?: number;
+      cacheCreationInputTokens?: number;
+      costUSD?: number;
+    }
+  >;
+}
+
+/**
+ * Converts Claude Code MCP tool names (`mcp__<server>__<tool>`) into Hub's
+ * canonical `<server>:<tool>` convention used by Codex and Antigravity traces.
+ */
+export function normalizeClaudeToolName(rawName: string): string {
+  const m = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/.exec(rawName);
+  if (m) {
+    return `${m[1]}:${m[2]}`;
+  }
+  return rawName;
+}
+
+function buildClaudeMcpServersConfig(
+  input: RunTurnInput,
+): Record<string, { type: "http"; url: string; headers: Record<string, string> }> {
+  const servers: Record<
+    string,
+    { type: "http"; url: string; headers: Record<string, string> }
+  > = {};
+
+  if (input.nodeMcp) {
+    servers.studio_node = {
+      type: "http",
+      url: input.nodeMcp.url,
+      headers: { Authorization: `Bearer ${input.nodeMcp.bearerToken}` },
+    };
+  }
+  if (input.taskMcp) {
+    servers.studio_tasks = {
+      type: "http",
+      url: input.taskMcp.url,
+      headers: { Authorization: `Bearer ${input.taskMcp.bearerToken}` },
+    };
+  }
+  if (input.conversationsMcp) {
+    servers.studio_conversations = {
+      type: "http",
+      url: input.conversationsMcp.url,
+      headers: { Authorization: `Bearer ${input.conversationsMcp.bearerToken}` },
+    };
+  }
+  if (input.subagentMcp) {
+    servers.studio_subagent = {
+      type: "http",
+      url: input.subagentMcp.url,
+      headers: { Authorization: `Bearer ${input.subagentMcp.bearerToken}` },
+    };
+  }
+  if (input.extMcp && input.extMcp.servers.length > 0) {
+    for (const srv of input.extMcp.servers) {
+      if (
+        srv.name === "studio_tasks" ||
+        srv.name === "studio_node" ||
+        srv.name === "studio_conversations" ||
+        srv.name === "studio_subagent"
+      ) {
+        continue;
+      }
+      servers[srv.name] = {
+        type: "http",
+        url: srv.url,
+        headers: { Authorization: `Bearer ${input.extMcp.bearerToken}` },
+      };
+    }
+  }
+
+  return servers;
+}
+
+type ClaudeUserImageBlock = {
+  type: "image";
+  source: {
+    type: "base64";
+    media_type: string;
+    data: string;
   };
+};
+
+function readClaudeImageAttachments(input: RunTurnInput): ClaudeUserImageBlock[] {
+  if (!input.attachedContext || input.attachedContext.length === 0) return [];
+  const blocks: ClaudeUserImageBlock[] = [];
+  for (const ctx of input.attachedContext) {
+    if (ctx.kind !== "upload" || !ctx.mimeType || ctx.selection) continue;
+    const mime = ctx.mimeType.toLowerCase();
+    if (!RASTER_IMAGE_MIMES.has(mime)) continue;
+    try {
+      const st = fs.statSync(ctx.path);
+      if (!st.isFile() || st.size <= 0 || st.size > MAX_CLAUDE_IMAGE_BYTES) continue;
+      const b64 = fs.readFileSync(ctx.path).toString("base64");
+      blocks.push({
+        type: "image",
+        source: {
+          type: "base64",
+          media_type: mime,
+          data: b64,
+        },
+      });
+    } catch {
+      // Ignore unreadable uploads cleanly
+    }
+  }
+  return blocks;
 }
 
 export class ClaudeCodeAdapter implements AgentEngine {
   readonly id = "claude-code" as const;
-  readonly label = "Claude Code (Alibaba Anthropic Endpoint)";
+  readonly label = "Claude Code";
   readonly description =
-    "Official Claude Code CLI routed to Alibaba Token Plan (/apps/anthropic).";
+    "Official Claude Code CLI with configurable Anthropic-compatible Base URL, Auth Token, isolated CLAUDE_CONFIG_DIR, and Hub MCP servers.";
   readonly protocol = "stream-json (NDJSON stdio)";
   readonly supportsResume = true;
 
+  private readonly options: ClaudeCodeAdapterOptions;
+
+  constructor(options: ClaudeCodeAdapterOptions = {}) {
+    this.options = options;
+  }
+
+  private resolveBinaryPath(): string | undefined {
+    const override = this.options.binaryPathOverride?.trim();
+    if (override) {
+      return findBinary(override);
+    }
+    return findBinary("claude");
+  }
+
   async checkAvailability(): Promise<AdapterStatus> {
-    const binaryPath = findBinary("claude");
+    const binaryPath = this.resolveBinaryPath();
     if (!binaryPath) {
       return {
         id: this.id,
@@ -75,7 +220,7 @@ export class ClaudeCodeAdapter implements AgentEngine {
         supportsResume: this.supportsResume,
         available: false,
         reason: "Binary `claude` not found in PATH or ~/.local/bin",
-        installHint: "npm install -g @anthropic-ai/claude-code",
+        installHint: "npm install -g --prefix ~/.local @anthropic-ai/claude-code",
       };
     }
 
@@ -97,28 +242,52 @@ export class ClaudeCodeAdapter implements AgentEngine {
     emit: (event: StudioEvent) => void,
     signal: AbortSignal,
   ): Promise<RunTurnResult> {
-    const binaryPath = findBinary("claude");
+    const binaryPath = this.resolveBinaryPath();
     if (!binaryPath) {
-      throw new Error("Claude Code CLI (`claude`) is not installed.");
-    }
-    if (!input.apiKey) {
       throw new Error(
-        "Missing Alibaba Token Plan API Key (sk-sp-...). Configure it in Settings or TOKEN_PLAN_API_KEY.",
+        "Claude Code CLI (`claude`) is not installed. Install `@anthropic-ai/claude-code` on the Hub host first.",
       );
     }
 
+    const normalizedDirectBase = normalizeClaudeBaseUrl(input.claudeCodeConfig?.baseUrl ?? "");
+    const directToken = input.claudeCodeConfig?.authToken?.trim() ?? "";
+    if (!input.proxyConfig && (!normalizedDirectBase || !directToken)) {
+      throw new Error(
+        "Claude Code provider is not configured (missing Base URL or Auth Token). Configure it in Settings → Runtime.",
+      );
+    }
+
+    const imageBlocks = readClaudeImageAttachments(input);
     const promptText = formatPromptWithContext(input.prompt, input.attachedContext, {
+      nativeImages: imageBlocks.length > 0,
       remoteNode: Boolean(input.nodeMcp),
     });
 
-    const claudePermissionMode =
-      input.permissionMode === "default" || input.permissionMode === "auto"
+    const mcpServers = buildClaudeMcpServersConfig(input);
+    let tempMcpPath: string | null = null;
+    if (Object.keys(mcpServers).length > 0 || input.nodeMcp) {
+      tempMcpPath = path.join(
+        os.tmpdir(),
+        `studio-claude-mcp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`,
+      );
+      fs.writeFileSync(tempMcpPath, JSON.stringify({ mcpServers }), { mode: 0o600 });
+    }
+
+    const isRemoteHub = Boolean(input.nodeMcp);
+    // Remote node sessions strip local VPS tools (`--tools ""`) and enforce
+    // `plan` / `acceptEdits` / `bypassPermissions` server-side inside Hub MCPs.
+    // CLI-side `bypassPermissions` ensures read-only Hub MCP tools (e.g. `node_read`)
+    // execute smoothly even in Read-Only chat mode.
+    const claudePermissionMode = isRemoteHub
+      ? "bypassPermissions"
+      : input.permissionMode === "default" ||
+          input.permissionMode === "auto" ||
+          input.permissionMode === "dontAsk"
         ? "acceptEdits"
         : input.permissionMode;
 
-    const args = [
+    const args: string[] = [
       "-p",
-      promptText,
       "--output-format",
       "stream-json",
       "--verbose",
@@ -131,208 +300,330 @@ export class ClaudeCodeAdapter implements AgentEngine {
       input.model,
     ];
 
+    if (isRemoteHub) {
+      args.push("--tools", "");
+    }
+    if (tempMcpPath) {
+      args.push(`--mcp-config=${tempMcpPath}`, "--strict-mcp-config");
+    }
+    if (input.thinkingLevel?.trim()) {
+      args.push("--effort", input.thinkingLevel.trim());
+    }
     if (input.systemPrompt && input.systemPrompt.trim().length > 0) {
       args.push("--append-system-prompt", input.systemPrompt.trim());
     }
-
     if (input.externalSessionId) {
       args.push("--resume", input.externalSessionId);
     }
 
+    const useStreamJsonStdin = imageBlocks.length > 0;
+    if (useStreamJsonStdin) {
+      args.push("--input-format", "stream-json");
+    } else {
+      args.push("--", promptText);
+    }
+
+    const configDir =
+      input.claudeCodeConfig?.configDir?.trim() ||
+      this.options.getConfigDir?.() ||
+      path.join(os.homedir(), ".config", "token-studio", "claude-home");
+    try {
+      fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    } catch {
+      // ignore if directory exists with strict permissions
+    }
+
     const childEnv: NodeJS.ProcessEnv = { ...process.env };
-    // Avoid nesting conflicts or credential leakage from outer Claude / Cloud sessions
+    // Avoid nesting conflicts or credential leakage from host Claude installations
     delete childEnv.CLAUDECODE;
     delete childEnv.CLAUDE_CODE_ENTRYPOINT;
     delete childEnv.ANTHROPIC_API_KEY;
+    delete childEnv.ANTHROPIC_AUTH_TOKEN;
+    delete childEnv.ANTHROPIC_BASE_URL;
+    delete childEnv.ANTHROPIC_MODEL;
+    delete childEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL;
+    delete childEnv.ANTHROPIC_DEFAULT_SONNET_MODEL;
+    delete childEnv.ANTHROPIC_DEFAULT_OPUS_MODEL;
     delete childEnv.ANTHROPIC_CUSTOM_HEADERS;
     delete childEnv.CLAUDE_CODE_OAUTH_TOKEN;
     delete childEnv.CLAUDE_CODE_USE_BEDROCK;
     delete childEnv.CLAUDE_CODE_USE_VERTEX;
     delete childEnv.CLAUDE_CODE_USE_FOUNDRY;
 
+    childEnv.CLAUDE_CONFIG_DIR = configDir;
+    childEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
+
     if (input.proxyConfig) {
-      childEnv.ANTHROPIC_AUTH_TOKEN = input.proxyConfig.ephemeralToken;
       childEnv.ANTHROPIC_BASE_URL = input.proxyConfig.anthropicBaseUrl;
-      childEnv.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
+      childEnv.ANTHROPIC_AUTH_TOKEN = input.proxyConfig.ephemeralToken;
+      delete childEnv.HTTP_PROXY;
+      delete childEnv.HTTPS_PROXY;
+      delete childEnv.ALL_PROXY;
+      delete childEnv.http_proxy;
+      delete childEnv.https_proxy;
+      delete childEnv.all_proxy;
+      childEnv.NO_PROXY = "127.0.0.1,localhost,::1";
+      childEnv.no_proxy = "127.0.0.1,localhost,::1";
     } else {
-      childEnv.ANTHROPIC_AUTH_TOKEN = input.apiKey;
-      childEnv.ANTHROPIC_BASE_URL = TOKEN_PLAN_ENDPOINTS.anthropicBaseUrl;
+      childEnv.ANTHROPIC_BASE_URL = normalizedDirectBase;
+      if (input.claudeCodeConfig?.authHeaderMode === "x-api-key") {
+        childEnv.ANTHROPIC_API_KEY = directToken;
+      } else {
+        childEnv.ANTHROPIC_AUTH_TOKEN = directToken;
+      }
     }
-    childEnv.ANTHROPIC_MODEL = input.model;
-    childEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL = "qwen3.6-flash";
-    childEnv.ANTHROPIC_DEFAULT_SONNET_MODEL = "qwen3.8-flash";
-    childEnv.ANTHROPIC_DEFAULT_OPUS_MODEL = "qwen4-max-preview";
 
-    const child = spawn(binaryPath, args, {
-      cwd: input.workspaceRoot,
-      env: childEnv,
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-
-    const stderrRing = new RingBuffer();
-    const lineBuffer = new LineBuffer();
-    let externalSessionId = input.externalSessionId;
-    let sawPartialText = false;
-    let sawPartialThinking = false;
-    const emittedToolCalls = new Set<string>();
-    let aborted = false;
-
-    const onAbort = () => {
-      aborted = true;
-      killProcessTree(child);
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-
-    const handleLine = (line: string) => {
-      let data: ClaudeStreamPayload;
+    const cleanupTempMcp = () => {
+      if (!tempMcpPath) return;
       try {
-        data = JSON.parse(line) as ClaudeStreamPayload;
+        fs.rmSync(tempMcpPath, { force: true });
       } catch {
-        return;
+        // ignore cleanup failure
+      }
+      tempMcpPath = null;
+    };
+
+    try {
+      const child = spawn(binaryPath, args, {
+        cwd: input.workspaceRoot,
+        env: childEnv,
+        detached: true,
+        stdio: [useStreamJsonStdin ? "pipe" : "ignore", "pipe", "pipe"],
+      });
+
+      if (useStreamJsonStdin && child.stdin) {
+        const userPayload = JSON.stringify({
+          type: "user",
+          message: {
+            role: "user",
+            content: [{ type: "text", text: promptText }, ...imageBlocks],
+          },
+        });
+        child.stdin.on("error", () => {
+          // ignore EPIPE if child exits early
+        });
+        child.stdin.write(`${userPayload}\n`);
+        child.stdin.end();
       }
 
-      if (data.session_id) {
-        externalSessionId = data.session_id;
-        input.onExternalSessionId?.(data.session_id);
-      }
+      const stderrRing = new RingBuffer();
+      const lineBuffer = new LineBuffer();
+      let externalSessionId = input.externalSessionId;
+      let sawPartialText = false;
+      let sawPartialThinking = false;
+      const emittedToolCalls = new Set<string>();
+      const toolNamesById = new Map<string, string>();
+      let lastAssistantContextUsed: number | undefined;
+      let lastResultError: string | undefined;
+      let aborted = false;
 
-      if (data.type === "stream_event" && data.event) {
-        const ev = data.event;
-        if (ev.type === "content_block_delta" && ev.delta) {
-          if (ev.delta.type === "thinking_delta" && ev.delta.thinking) {
-            sawPartialThinking = true;
-            emit({
-              type: "thinking_delta",
-              sessionId: input.sessionId,
-              turnId: input.turnId,
-              delta: ev.delta.thinking,
-            });
-          } else if (ev.delta.type === "text_delta" && ev.delta.text) {
-            sawPartialText = true;
-            emit({
-              type: "text_delta",
-              sessionId: input.sessionId,
-              turnId: input.turnId,
-              delta: ev.delta.text,
-            });
-          }
+      const onAbort = () => {
+        aborted = true;
+        killProcessTree(child);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+
+      const handleLine = (line: string) => {
+        let data: ClaudeStreamPayload;
+        try {
+          data = JSON.parse(line) as ClaudeStreamPayload;
+        } catch {
+          return;
         }
-        return;
-      }
 
-      if (data.type === "assistant" && Array.isArray(data.message?.content)) {
-        for (const block of data.message.content) {
-          if (block.type === "thinking" && block.thinking && !sawPartialThinking) {
-            emit({
-              type: "thinking_delta",
-              sessionId: input.sessionId,
-              turnId: input.turnId,
-              delta: block.thinking,
-            });
-          } else if (block.type === "text" && block.text && !sawPartialText) {
-            emit({
-              type: "text_delta",
-              sessionId: input.sessionId,
-              turnId: input.turnId,
-              delta: block.text,
-            });
-          } else if (block.type === "tool_use" && block.id && block.name) {
-            if (!emittedToolCalls.has(block.id)) {
-              emittedToolCalls.add(block.id);
+        if (data.session_id) {
+          externalSessionId = data.session_id;
+          input.onExternalSessionId?.(data.session_id);
+        }
+
+        if (data.type === "stream_event" && data.event) {
+          const ev = data.event;
+          if (ev.type === "content_block_delta" && ev.delta) {
+            if (ev.delta.type === "thinking_delta" && ev.delta.thinking) {
+              sawPartialThinking = true;
               emit({
-                type: "tool_call",
+                type: "thinking_delta",
                 sessionId: input.sessionId,
                 turnId: input.turnId,
-                toolCallId: block.id,
-                toolName: block.name,
-                input: block.input ?? {},
+                delta: ev.delta.thinking,
+              });
+            } else if (ev.delta.type === "text_delta" && ev.delta.text) {
+              sawPartialText = true;
+              emit({
+                type: "text_delta",
+                sessionId: input.sessionId,
+                turnId: input.turnId,
+                delta: ev.delta.text,
               });
             }
           }
+          return;
         }
-        // Reset partial flags for the next assistant message in multi-step tool loop
-        sawPartialText = false;
-        sawPartialThinking = false;
-        return;
-      }
 
-      if (data.type === "user" && Array.isArray(data.message?.content)) {
-        for (const block of data.message.content) {
-          if (block.type === "tool_result" && block.tool_use_id) {
-            const outputText =
-              typeof block.content === "string"
-                ? block.content
-                : JSON.stringify(block.content ?? "", null, 2);
+        if (data.type === "assistant" && Array.isArray(data.message?.content)) {
+          if (data.is_api_error_message) {
+            const errText = data.message.content
+              .map((b) => (typeof b.text === "string" ? b.text : ""))
+              .filter(Boolean)
+              .join("\n")
+              .trim();
+            if (errText) lastResultError = errText;
+            sawPartialText = false;
+            sawPartialThinking = false;
+            return;
+          }
+
+          const stepUsage = data.message.usage;
+          if (stepUsage) {
+            const stepCtx =
+              (stepUsage.input_tokens ?? 0) +
+              (stepUsage.cache_read_input_tokens ?? 0) +
+              (stepUsage.cache_creation_input_tokens ?? 0);
+            if (stepCtx > 0) {
+              lastAssistantContextUsed = stepCtx;
+            }
+          }
+
+          for (const block of data.message.content) {
+            if (block.type === "thinking" && block.thinking && !sawPartialThinking) {
+              emit({
+                type: "thinking_delta",
+                sessionId: input.sessionId,
+                turnId: input.turnId,
+                delta: block.thinking,
+              });
+            } else if (block.type === "text" && block.text && !sawPartialText) {
+              emit({
+                type: "text_delta",
+                sessionId: input.sessionId,
+                turnId: input.turnId,
+                delta: block.text,
+              });
+            } else if (block.type === "tool_use" && block.id && block.name) {
+              const canonicalName = normalizeClaudeToolName(block.name);
+              toolNamesById.set(block.id, canonicalName);
+              if (!emittedToolCalls.has(block.id)) {
+                emittedToolCalls.add(block.id);
+                emit({
+                  type: "tool_call",
+                  sessionId: input.sessionId,
+                  turnId: input.turnId,
+                  toolCallId: block.id,
+                  toolName: canonicalName,
+                  input: block.input ?? {},
+                });
+              }
+            }
+          }
+          // Reset partial flags for the next assistant message in multi-step tool loop
+          sawPartialText = false;
+          sawPartialThinking = false;
+          return;
+        }
+
+        if (data.type === "user" && Array.isArray(data.message?.content)) {
+          for (const block of data.message.content) {
+            if (block.type === "tool_result" && block.tool_use_id) {
+              const outputText =
+                typeof block.content === "string"
+                  ? block.content
+                  : JSON.stringify(block.content ?? "", null, 2);
+              emit({
+                type: "tool_result",
+                sessionId: input.sessionId,
+                turnId: input.turnId,
+                toolCallId: block.tool_use_id,
+                toolName: toolNamesById.get(block.tool_use_id),
+                output: outputText.slice(0, 12000),
+                isError: Boolean(block.is_error),
+              });
+            }
+          }
+          return;
+        }
+
+        if (data.type === "result") {
+          if (data.usage) {
+            const uncached = data.usage.input_tokens;
+            const cacheRead = data.usage.cache_read_input_tokens;
+            const cacheWrite = data.usage.cache_creation_input_tokens;
+            const totalInput =
+              uncached !== undefined || cacheRead !== undefined || cacheWrite !== undefined
+                ? (uncached ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
+                : undefined;
+
+            const modelEntry =
+              data.modelUsage?.[input.model] ??
+              (data.modelUsage ? Object.values(data.modelUsage)[0] : undefined);
+            const contextWindowTokens =
+              typeof modelEntry?.contextWindow === "number" && modelEntry.contextWindow > 0
+                ? modelEntry.contextWindow
+                : undefined;
+
             emit({
-              type: "tool_result",
+              type: "usage",
               sessionId: input.sessionId,
               turnId: input.turnId,
-              toolCallId: block.tool_use_id,
-              output: outputText.slice(0, 12000),
-              isError: Boolean(block.is_error),
+              usage: {
+                inputTokens: totalInput,
+                outputTokens: data.usage.output_tokens,
+                cachedTokens: cacheRead,
+                cacheWriteTokens: cacheWrite,
+                ...(lastAssistantContextUsed !== undefined
+                  ? { contextUsedTokens: lastAssistantContextUsed }
+                  : {}),
+                ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+              },
+            });
+          }
+          if (data.is_error && data.result) {
+            lastResultError = data.result;
+            emit({
+              type: "error",
+              sessionId: input.sessionId,
+              turnId: input.turnId,
+              code: "CLAUDE_RESULT_ERROR",
+              message: data.result,
             });
           }
         }
-        return;
-      }
+      };
 
-      if (data.type === "result") {
-        if (data.usage) {
-          emit({
-            type: "usage",
-            sessionId: input.sessionId,
-            turnId: input.turnId,
-            usage: {
-              inputTokens: data.usage.input_tokens,
-              outputTokens: data.usage.output_tokens,
-              cachedTokens: data.usage.cache_read_input_tokens,
-              totalCostNote: "Billed in Alibaba Token Plan Credits (check Console Usage Analysis)",
-            },
-          });
-        }
-        if (data.is_error && data.result) {
-          emit({
-            type: "error",
-            sessionId: input.sessionId,
-            turnId: input.turnId,
-            code: "CLAUDE_RESULT_ERROR",
-            message: data.result,
-          });
-        }
-      }
-    };
+      child.stdout?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk: string) => lineBuffer.push(chunk, handleLine));
 
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => lineBuffer.push(chunk, handleLine));
+      child.stderr?.setEncoding("utf8");
+      child.stderr?.on("data", (chunk: string) => stderrRing.push(chunk));
 
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => stderrRing.push(chunk));
+      return await new Promise<RunTurnResult>((resolve, reject) => {
+        child.on("error", (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        });
 
-    return await new Promise<RunTurnResult>((resolve, reject) => {
-      child.on("error", (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
+        child.on("close", (code) => {
+          signal.removeEventListener("abort", onAbort);
+          lineBuffer.flush(handleLine);
+          if (aborted) {
+            resolve({ externalSessionId, aborted: true });
+            return;
+          }
+          if (code !== 0) {
+            const stderrText = stderrRing.toString();
+            reject(
+              new Error(
+                lastResultError ||
+                  stderrText ||
+                  `Claude Code exited with code ${String(code)}. Check Base URL & Auth Token.`,
+              ),
+            );
+            return;
+          }
+          resolve({ externalSessionId, aborted: false });
+        });
       });
-
-      child.on("close", (code) => {
-        signal.removeEventListener("abort", onAbort);
-        lineBuffer.flush(handleLine);
-        if (aborted) {
-          resolve({ externalSessionId, aborted: true });
-          return;
-        }
-        if (code !== 0) {
-          const stderrText = stderrRing.toString();
-          reject(
-            new Error(
-              stderrText || `Claude Code exited with code ${String(code)}. Check API key & region.`,
-            ),
-          );
-          return;
-        }
-        resolve({ externalSessionId, aborted: false });
-      });
-    });
+    } finally {
+      cleanupTempMcp();
+    }
   }
 }

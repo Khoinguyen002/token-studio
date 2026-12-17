@@ -290,6 +290,9 @@ export function getModelContextWindow(modelId: string): number {
   const known = KNOWN_MODEL_MAP.get(modelId);
   if (known?.contextWindow) return known.contextWindow;
   const trimmed = modelId.trim();
+  if (/^claude-/i.test(trimmed)) {
+    return /\[1m\]|[-_.]1m(?:$|\b)/i.test(trimmed) ? 1_000_000 : 200_000;
+  }
   if (/^(qwen4|qwen3\.8|deepseek-v4\.1|glm-5\.(?:[3-9]|\d{2,})|glm-[6-9])/i.test(trimmed)) {
     return 1_000_000;
   }

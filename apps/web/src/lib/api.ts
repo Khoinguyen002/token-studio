@@ -11,6 +11,9 @@ import type {
   AgySessionRuntimeState,
   AttachedContext,
   BackgroundTaskSummary,
+  ClaudeCodeFetchModelsResult,
+  ClaudeCodeStatus,
+  ClaudeCodeTestResult,
   CompactSessionResult,
   CreateWakeRelayResult,
   DiscoveredRule,
@@ -61,8 +64,10 @@ import type {
   CodexOpenAiQuota,
   CodexOpenAiStatus,
   SystemLogEntry,
+  TestClaudeCodeBody,
   TokenPlanModel,
   TurnTraceResponse,
+  UpdateClaudeCodeConfigBody,
   WakeRelaySummary,
   WakeupPausedState,
 } from "@studio/protocol";
@@ -173,6 +178,7 @@ export interface ConcurrencySnapshot extends ConcurrencyBucketStats {
     codex: ConcurrencyBucketStats;
     "codex-openai": ConcurrencyBucketStats;
     "agy-acp": ConcurrencyBucketStats;
+    "claude-code"?: ConcurrencyBucketStats;
   };
 }
 
@@ -184,6 +190,7 @@ export interface HealthResponse {
   defaultAdapter?: AdapterId;
   defaultModel?: string;
   defaultThinkingLevel?: string | null;
+  claudeCodeConfigured?: boolean;
   nodeOverrides?: Record<string, NodeConfigOverride>;
   inlineCodeColor?: "coastal" | "amber" | "zinc" | "accent" | "custom";
   inlineCodeCustomColor?: string;
@@ -219,6 +226,7 @@ export interface SettingsResponse {
   defaultAdapter?: AdapterId;
   defaultModel: string;
   defaultThinkingLevel?: string | null;
+  claudeCodeConfigured?: boolean;
   systemPrompt: string;
   maxConcurrentAgents: number;
   providerConcurrencyLimits?: ResolvedProviderConcurrencyLimits;
@@ -1262,6 +1270,27 @@ export const api = {
     requestJson<{ status: CodexOpenAiStatus }>("/api/codex-openai/logout", {
       method: "POST",
       body: JSON.stringify(accountId ? { accountId } : {}),
+    }),
+
+  // Claude Code (Anthropic / Custom API Endpoint)
+  getClaudeCodeStatus: (refresh = false) =>
+    requestJson<{ status: ClaudeCodeStatus }>(
+      `/api/claude-code/status${refresh ? "?refresh=1" : ""}`,
+    ),
+  updateClaudeCodeConfig: (body: UpdateClaudeCodeConfigBody) =>
+    requestJson<{ status: ClaudeCodeStatus }>("/api/claude-code/config", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  testClaudeCodeConnection: (body: TestClaudeCodeBody = {}) =>
+    requestJson<ClaudeCodeTestResult>("/api/claude-code/test", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  fetchClaudeCodeModels: (body: TestClaudeCodeBody = {}) =>
+    requestJson<ClaudeCodeFetchModelsResult>("/api/claude-code/models/fetch", {
+      method: "POST",
+      body: JSON.stringify(body),
     }),
 
   // Smart Home (Hunonic Door)

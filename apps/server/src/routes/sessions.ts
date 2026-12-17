@@ -57,7 +57,13 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
   });
 
   const adapterFamilyOf = (id: string) =>
-    id === "agy-acp" ? "agy-acp" : id === "codex-openai" ? "codex-openai" : "token-plan";
+    id === "agy-acp"
+      ? "agy-acp"
+      : id === "codex-openai"
+        ? "codex-openai"
+        : id === "claude-code"
+          ? "claude-code"
+          : "token-plan";
 
   const resolveNewSessionDefaults = (opts: {
     project?: ProjectRecord | null;
@@ -106,7 +112,8 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       null;
 
     const sameFamily = adapterFamilyOf(adapterId) === adapterFamilyOf(configured.adapterId);
-    const supportsThinking = adapterId === "agy-acp" || adapterId === "codex-openai";
+    const supportsThinking =
+      adapterId === "agy-acp" || adapterId === "codex-openai" || adapterId === "claude-code";
 
     let model: string;
     if (opts.model) {
@@ -119,6 +126,8 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       model =
         deps.agyManager?.getCachedDefaultModel(opts.nodeId, accountId) ??
         "gemini-2.5-pro";
+    } else if (adapterId === "claude-code") {
+      model = deps.claudeCodeService?.getDefaultModel() ?? "claude-sonnet-4-6";
     } else {
       model =
         !config.defaultAdapter || adapterFamilyOf(config.defaultAdapter) === "token-plan"
@@ -432,7 +441,13 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         }
       }
       const familyOf = (id: string) =>
-        id === "agy-acp" ? "agy-acp" : id === "codex-openai" ? "codex-openai" : "token-plan";
+        id === "agy-acp"
+          ? "agy-acp"
+          : id === "codex-openai"
+            ? "codex-openai"
+            : id === "claude-code"
+              ? "claude-code"
+              : "token-plan";
       const nextAdapterId = d.adapterId ?? current.adapterId;
       const switchingFamily =
         d.adapterId !== undefined && familyOf(current.adapterId) !== familyOf(d.adapterId);

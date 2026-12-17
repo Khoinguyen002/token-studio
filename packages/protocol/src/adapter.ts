@@ -1,3 +1,4 @@
+import type { ClaudeCodeAuthHeaderMode } from "./claude-code.js";
 import type { AdapterId, PermissionMode, StudioEvent } from "./events.js";
 import type { McpServerRuntimeConfig } from "./extensions.js";
 
@@ -81,6 +82,13 @@ export interface RunTurnInput {
   accountId?: string;
   /** Optional explicit CODEX_HOME directory for multi-account official Codex turns. */
   codexHome?: string;
+  /** Optional explicit Claude Code API endpoint / token / isolated config dir. */
+  claudeCodeConfig?: {
+    baseUrl: string;
+    authToken: string;
+    authHeaderMode: ClaudeCodeAuthHeaderMode;
+    configDir: string;
+  };
   apiKey: string;
   permissionMode: PermissionMode;
   systemPrompt?: string;

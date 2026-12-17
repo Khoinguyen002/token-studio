@@ -87,13 +87,42 @@ const sampleCatalog = buildProviderModelsCatalog({
     supportsListSessions: false,
     fetchedAt: Date.now(),
   },
+  claudeCodeStatus: {
+    installed: true,
+    configured: true,
+    baseUrl: "https://ai.gamikey.com",
+    baseUrlSource: "config",
+    authTokenConfigured: true,
+    authTokenMasked: "sk-gami…1234",
+    authTokenSource: "config",
+    authMode: "auto",
+    resolvedAuthHeader: "bearer",
+    defaultModel: "claude-sonnet-4-6",
+    models: [
+      {
+        id: "claude-sonnet-4-6",
+        label: "Claude Sonnet 4.6",
+        contextWindow: 200_000,
+        supportsEffort: true,
+        defaultThinkingLevel: "medium",
+        thinkingLevels: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+          { value: "max", name: "Max" },
+        ],
+      },
+    ],
+  },
 });
 
-test("buildProviderModelsCatalog aggregates models from all 3 providers", () => {
+test("buildProviderModelsCatalog aggregates models from all 4 providers", () => {
   assert.equal(sampleCatalog.codexOpenAi.length, 1);
   assert.equal(sampleCatalog.codexOpenAi[0].id, "gpt-5.4");
   assert.equal(sampleCatalog.agy.length, 1);
   assert.equal(sampleCatalog.agy[0].id, "gemini-4-neon");
+  assert.equal(sampleCatalog.claudeCode.length, 1);
+  assert.equal(sampleCatalog.claudeCode[0].id, "claude-sonnet-4-6");
   assert.equal(sampleCatalog.tokenPlan.length, 2);
 });
 
@@ -185,4 +214,27 @@ test("formatDefaultModelSummary & normalizePermissionModeForAdapter produce expe
   assert.equal(normalizePermissionModeForAdapter("codex-openai", "default"), "acceptEdits");
   assert.equal(normalizePermissionModeForAdapter("agy-acp", "auto"), "auto");
   assert.equal(normalizePermissionModeForAdapter("agy-acp", "dontAsk"), "acceptEdits");
+  assert.equal(normalizePermissionModeForAdapter("claude-code", "default"), "acceptEdits");
+  assert.equal(normalizePermissionModeForAdapter("claude-code", "bypassPermissions"), "bypassPermissions");
+
+  const claudeSummary = formatDefaultModelSummary(
+    { adapterId: "claude-code", model: "claude-sonnet-4-6", thinkingLevel: "high" },
+    sampleCatalog,
+  );
+  assert.equal(claudeSummary.fullText, "Claude Code · Claude Sonnet 4.6 · High");
+
+  const claudeResolved = resolveEffectiveDefaultSelection({
+    global: {
+      defaultAdapter: "claude-code",
+      defaultModel: "claude-sonnet-4-6",
+      defaultThinkingLevel: "high",
+    },
+    catalog: sampleCatalog,
+  });
+  assert.deepEqual(claudeResolved, {
+    adapterId: "claude-code",
+    model: "claude-sonnet-4-6",
+    thinkingLevel: "high",
+    source: "global",
+  });
 });

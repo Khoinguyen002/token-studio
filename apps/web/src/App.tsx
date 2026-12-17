@@ -5,6 +5,7 @@ import {
   type AgyNodeStatus,
   type AgyOrchestratorConfig,
   type AgyOrchestratorUpdateBody,
+  type ClaudeCodeStatus,
   type CodexOpenAiStatus,
   type FleetHubInfo,
   type ProjectRecord,
@@ -1138,6 +1139,25 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     [persistCodexOpenAiStatus],
   );
 
+  const [claudeCodeStatus, setClaudeCodeStatus] = useState<ClaudeCodeStatus | null>(null);
+  const [claudeCodeStatusLoading, setClaudeCodeStatusLoading] = useState(false);
+
+  const refreshClaudeCodeStatus = useCallback(async (force = false) => {
+    setClaudeCodeStatusLoading(true);
+    try {
+      const res = await api.getClaudeCodeStatus(force);
+      setClaudeCodeStatus(res.status);
+    } catch {
+      // ignore transient probe errors; explicit refresh in Settings shows feedback
+    } finally {
+      setClaudeCodeStatusLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshClaudeCodeStatus(false);
+  }, [refreshClaudeCodeStatus]);
+
   const lastCodexLoginNotifRef = useRef<string | null>(null);
   const codexLoginStatus = codexOpenAiStatus?.login.status ?? "idle";
   const codexLoginId = codexOpenAiStatus?.login.loginId ?? "";
@@ -1331,8 +1351,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         tokenPlanModels: models,
         codexOpenAiStatus,
         agyStatus: activeAgyNodeStatus,
+        claudeCodeStatus,
       }),
-    [models, codexOpenAiStatus, activeAgyNodeStatus],
+    [models, codexOpenAiStatus, activeAgyNodeStatus, claudeCodeStatus],
   );
 
   const resolveSessionModelLabel = useCallback(
@@ -1710,6 +1731,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         onRefreshCodexOpenAiStatus={(force) => void refreshCodexOpenAiStatus(force ?? true)}
         codexOpenAiQuotaLoading={codexOpenAiQuotaLoading}
         onRefreshCodexOpenAiQuota={(force) => void refreshCodexOpenAiQuota(force ?? false)}
+        claudeCodeStatus={claudeCodeStatus}
+        claudeCodeStatusLoading={claudeCodeStatusLoading}
+        onRefreshClaudeCodeStatus={(force) => void refreshClaudeCodeStatus(force ?? true)}
         nightDiscountActive={nightDiscountActive}
         runningMap={studio.runningMap}
         draft={activeDraft}
@@ -2094,6 +2118,10 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
               void refreshAgyQuota(true);
             }}
             onAgyOrchestratorChanged={applyAgyOrchestratorToCache}
+            claudeCodeStatus={claudeCodeStatus}
+            claudeCodeStatusLoading={claudeCodeStatusLoading}
+            onRefreshClaudeCodeStatus={(force) => void refreshClaudeCodeStatus(force ?? true)}
+            onClaudeCodeStatusChange={(next) => setClaudeCodeStatus(next)}
             nightDiscountActive={nightDiscountActive}
             onRefreshModels={() => refreshMeta(true)}
             onClose={() => setSettingsOpen(false)}

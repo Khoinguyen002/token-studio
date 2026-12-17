@@ -8,6 +8,7 @@ import {
   normalizeReasoningEffortForModel,
   TOKEN_PLAN_ENDPOINTS,
   type AdapterId,
+  type ClaudeCodeAuthHeaderMode,
   type LlmCapturedToolCall,
   type LlmProvider,
   type LlmRequestStatus,
@@ -60,6 +61,8 @@ interface EphemeralTokenEntry {
   traceId: string;
   adapterId: AdapterId;
   realApiKey: string;
+  upstreamBaseUrl?: string;
+  authHeaderMode?: ClaudeCodeAuthHeaderMode;
   turnAbortSignal: AbortSignal;
   onLiveEvent?: (event: LlmProxyLiveEvent) => void;
   graceTimer?: NodeJS.Timeout;
@@ -469,7 +472,10 @@ function isInferenceEndpoint(method: string, provider: LlmProvider, subpath: str
 
 function joinUpstreamUrl(base: string, subpath: string, search: string): string {
   const cleanBase = base.replace(/\/+$/, "");
-  const cleanSub = subpath.replace(/^\/+/, "");
+  let cleanSub = subpath.replace(/^\/+/, "");
+  if (cleanBase.toLowerCase().endsWith("/v1") && cleanSub.toLowerCase().startsWith("v1/")) {
+    cleanSub = cleanSub.slice(3);
+  }
   return `${cleanBase}/${cleanSub}${search}`;
 }
 
@@ -718,6 +724,8 @@ export class LlmProxyManager {
     traceId: string;
     adapterId: AdapterId;
     realApiKey: string;
+    upstreamBaseUrl?: string;
+    authHeaderMode?: ClaudeCodeAuthHeaderMode;
     turnAbortSignal: AbortSignal;
     onLiveEvent?: (event: LlmProxyLiveEvent) => void;
   }): ProxyConfig {
@@ -729,6 +737,8 @@ export class LlmProxyManager {
       traceId: params.traceId,
       adapterId: params.adapterId,
       realApiKey: params.realApiKey,
+      ...(params.upstreamBaseUrl ? { upstreamBaseUrl: params.upstreamBaseUrl } : {}),
+      ...(params.authHeaderMode ? { authHeaderMode: params.authHeaderMode } : {}),
       turnAbortSignal: params.turnAbortSignal,
       onLiveEvent: params.onLiveEvent,
     });
@@ -800,7 +810,7 @@ export class LlmProxyManager {
 
     if (pathname.startsWith("/llm-proxy/anthropic/")) {
       provider = "anthropic";
-      upstreamBase = this.anthropicUpstreamBase;
+      upstreamBase = entry.upstreamBaseUrl || this.anthropicUpstreamBase;
       subpath = pathname.slice("/llm-proxy/anthropic/".length);
     } else if (pathname.startsWith("/llm-proxy/openai/v1/")) {
       provider = "openai";
@@ -840,7 +850,11 @@ export class LlmProxyManager {
       outgoingHeaders[lower] = value;
     });
     outgoingHeaders["accept-encoding"] = "identity";
-    outgoingHeaders["authorization"] = `Bearer ${entry.realApiKey}`;
+    if (entry.authHeaderMode === "x-api-key") {
+      outgoingHeaders["x-api-key"] = entry.realApiKey;
+    } else {
+      outgoingHeaders["authorization"] = `Bearer ${entry.realApiKey}`;
+    }
     if (rawBody.length > 0) {
       outgoingHeaders["content-length"] = String(rawBody.length);
     }
@@ -929,7 +943,7 @@ export class LlmProxyManager {
         requestedModel,
         streaming,
         startedAt,
-        nightDiscountActive: isNightDiscountActive(),
+        nightDiscountActive: entry.adapterId === "codex" ? isNightDiscountActive() : false,
         requestHeaders: redactValue(redactedCapturedHeaders, this.redactContext),
         params,
         systemPrompt,

@@ -14,6 +14,7 @@ import {
   type TurnTrigger,
 } from "@studio/protocol";
 import type { AgyAcpRuntimeManager } from "../agy/runtime-manager.js";
+import type { ClaudeCodeService } from "../claude-code/service.js";
 import type { CodexOpenAiService } from "../codex-openai/service.js";
 import type { StudioRuntimeConfig } from "../config.js";
 import type { StudioRepository, SubagentSessionRow } from "../db/repository.js";
@@ -37,7 +38,7 @@ export interface SubagentModelOption {
 }
 
 export interface SubagentProviderCatalog {
-  adapterId: "agy-acp" | "codex-openai" | "codex";
+  adapterId: "agy-acp" | "codex-openai" | "claude-code" | "codex";
   label: string;
   available: boolean;
   defaultModel?: string;
@@ -97,7 +98,9 @@ export interface SubagentSessionHost {
   broadcast(event: StudioEvent): void;
 }
 
-function normalizeProviderAlias(raw?: string): "agy-acp" | "codex-openai" | "codex" | undefined {
+function normalizeProviderAlias(
+  raw?: string,
+): "agy-acp" | "codex-openai" | "claude-code" | "codex" | undefined {
   if (!raw) return undefined;
   const s = raw.trim().toLowerCase();
   if (!s) return undefined;
@@ -112,6 +115,15 @@ function normalizeProviderAlias(raw?: string): "agy-acp" | "codex-openai" | "cod
     s === "codex-official"
   ) {
     return "codex-openai";
+  }
+  if (
+    s === "claude-code" ||
+    s === "claude_code" ||
+    s === "claude" ||
+    s === "anthropic" ||
+    s === "gamikey"
+  ) {
+    return "claude-code";
   }
   if (s === "codex" || s === "token-plan" || s === "token_plan" || s === "alibaba") {
     return "codex";
@@ -157,6 +169,7 @@ export class SubagentManager {
   private readonly registry: AdapterRegistry;
   private readonly agyManager?: AgyAcpRuntimeManager;
   private readonly codexOpenAiService?: CodexOpenAiService;
+  private readonly claudeCodeService?: ClaudeCodeService;
   private readonly taskManager?: BackgroundTaskManager;
   private readonly scheduleManager?: ScheduleManager;
   private readonly modelCatalog: ModelCatalogService;
@@ -178,6 +191,7 @@ export class SubagentManager {
     registry: AdapterRegistry;
     agyManager?: AgyAcpRuntimeManager;
     codexOpenAiService?: CodexOpenAiService;
+    claudeCodeService?: ClaudeCodeService;
     taskManager?: BackgroundTaskManager;
     scheduleManager?: ScheduleManager;
     modelCatalog: ModelCatalogService;
@@ -194,6 +208,7 @@ export class SubagentManager {
     this.registry = opts.registry;
     this.agyManager = opts.agyManager;
     this.codexOpenAiService = opts.codexOpenAiService;
+    this.claudeCodeService = opts.claudeCodeService;
     this.taskManager = opts.taskManager;
     this.scheduleManager = opts.scheduleManager;
     this.modelCatalog = opts.modelCatalog;
@@ -299,6 +314,13 @@ export class SubagentManager {
       );
     }
 
+    if (this.claudeCodeService?.isConfigured()) {
+      const models = this.claudeCodeService.getModels();
+      parts.push(
+        `claude-code (default: ${this.claudeCodeService.getDefaultModel()}, ${models.length} configured)`,
+      );
+    }
+
     const apiKey = this.sessionHost.getRuntimeDefaultsSafe()?.apiKey ?? this.config.tokenPlanApiKey;
     if (apiKey?.trim()) {
       const defCodex =
@@ -318,7 +340,7 @@ export class SubagentManager {
     const filterProvider = opts?.provider ? normalizeProviderAlias(opts.provider) : undefined;
     if (opts?.provider && !filterProvider) {
       throw new Error(
-        `Unknown provider "${opts.provider}". Valid providers: agy-acp, codex-openai, codex.`,
+        `Unknown provider "${opts.provider}". Valid providers: agy-acp, codex-openai, claude-code, codex.`,
       );
     }
 
@@ -415,6 +437,25 @@ export class SubagentManager {
       });
     }
 
+    if (!filterProvider || filterProvider === "claude-code") {
+      const configured = Boolean(this.claudeCodeService?.isConfigured());
+      const models = this.claudeCodeService?.getModels() ?? [];
+      out.push({
+        adapterId: "claude-code",
+        label: "Claude Code",
+        available: configured,
+        defaultModel: this.claudeCodeService?.getDefaultModel() ?? models[0]?.id,
+        models: models.map((m) => ({
+          id: m.id,
+          label: m.label,
+          thinkingLevels:
+            m.supportsEffort === false ? [] : (m.thinkingLevels ?? []).map((t) => t.value),
+          ...(m.defaultThinkingLevel ? { defaultThinkingLevel: m.defaultThinkingLevel } : {}),
+          ...(m.description ? { description: m.description } : {}),
+        })),
+      });
+    }
+
     if (!filterProvider || filterProvider === "codex") {
       const apiKey =
         this.sessionHost.getRuntimeDefaultsSafe()?.apiKey ?? this.config.tokenPlanApiKey ?? "";
@@ -465,12 +506,12 @@ export class SubagentManager {
     thinkingLevel: string | null;
     accountId: string | null;
   }> {
-    let requestedAdapter: "agy-acp" | "codex-openai" | "codex" | undefined;
+    let requestedAdapter: "agy-acp" | "codex-openai" | "claude-code" | "codex" | undefined;
     if (req.adapterId?.trim()) {
       requestedAdapter = normalizeProviderAlias(req.adapterId);
       if (!requestedAdapter) {
         throw new Error(
-          `Unsupported adapterId "${req.adapterId}". Valid providers: agy-acp, codex-openai, codex.`,
+          `Unsupported adapterId "${req.adapterId}". Valid providers: agy-acp, codex-openai, claude-code, codex.`,
         );
       }
     }
@@ -481,7 +522,9 @@ export class SubagentManager {
 
     if (!requestedAdapter && !requestedModel) {
       const inheritedThinking =
-        parentSession.adapterId === "agy-acp" || parentSession.adapterId === "codex-openai"
+        parentSession.adapterId === "agy-acp" ||
+        parentSession.adapterId === "codex-openai" ||
+        parentSession.adapterId === "claude-code"
           ? (requestedThinking ?? parentSession.thinkingLevel ?? null)
           : null;
       return {
@@ -562,7 +605,9 @@ export class SubagentManager {
     }
 
     const supportsThinking =
-      chosenProvider.adapterId === "agy-acp" || chosenProvider.adapterId === "codex-openai";
+      chosenProvider.adapterId === "agy-acp" ||
+      chosenProvider.adapterId === "codex-openai" ||
+      chosenProvider.adapterId === "claude-code";
     let resolvedThinking: string | null = null;
     if (supportsThinking && requestedThinking) {
       if (chosenModel.thinkingLevels.length > 0) {
@@ -708,13 +753,23 @@ export class SubagentManager {
 
       const defaults = this.sessionHost.getRuntimeDefaultsSafe();
       if (
+        resolvedSpec.adapterId === "claude-code" &&
+        !this.claudeCodeService?.isConfigured()
+      ) {
+        this.repo.deleteSession(subId);
+        throw new Error(
+          "Claude Code is not configured (missing Base URL or Auth Token). Configure it in Settings → Runtime first.",
+        );
+      }
+      if (
         resolvedSpec.adapterId !== "agy-acp" &&
         resolvedSpec.adapterId !== "codex-openai" &&
+        resolvedSpec.adapterId !== "claude-code" &&
         !defaults?.apiKey
       ) {
         this.repo.deleteSession(subId);
         throw new Error(
-          "Missing Alibaba Token Plan API Key for Codex Token Plan subagent. Configure it in Settings or choose agy-acp / codex-openai.",
+          "Missing Alibaba Token Plan API Key for Codex Token Plan subagent. Configure it in Settings or choose another provider.",
         );
       }
 
@@ -811,8 +866,17 @@ export class SubagentManager {
         : sub.permissionMode;
 
     if (
+      sub.adapterId === "claude-code" &&
+      !this.claudeCodeService?.isConfigured()
+    ) {
+      throw new Error(
+        "Claude Code is not configured (missing Base URL or Auth Token). Configure it in Settings → Runtime first.",
+      );
+    }
+    if (
       sub.adapterId !== "agy-acp" &&
       sub.adapterId !== "codex-openai" &&
+      sub.adapterId !== "claude-code" &&
       !defaults?.apiKey
     ) {
       throw new Error(

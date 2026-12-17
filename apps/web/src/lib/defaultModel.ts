@@ -2,13 +2,14 @@ import type {
   AdapterId,
   AgyNodeModelOption,
   AgyNodeStatus,
+  ClaudeCodeStatus,
   CodexOpenAiModelOption,
   CodexOpenAiStatus,
   PermissionMode,
   TokenPlanModel,
 } from "@studio/protocol";
 
-export type ComposerAdapterId = "codex" | "codex-openai" | "agy-acp";
+export type ComposerAdapterId = "codex" | "codex-openai" | "agy-acp" | "claude-code";
 
 export interface DefaultModelSelection {
   adapterId: ComposerAdapterId;
@@ -40,18 +41,21 @@ export interface UnifiedModelOption {
 export interface ProviderModelsCatalog {
   codexOpenAi: UnifiedModelOption[];
   agy: UnifiedModelOption[];
+  claudeCode: UnifiedModelOption[];
   tokenPlan: UnifiedModelOption[];
 }
 
 export function normalizeDefaultAdapter(id?: AdapterId | string | null): ComposerAdapterId {
   if (id === "agy-acp") return "agy-acp";
   if (id === "codex-openai") return "codex-openai";
+  if (id === "claude-code") return "claude-code";
   return "codex";
 }
 
 export function providerDisplayName(adapterId: ComposerAdapterId): string {
   if (adapterId === "codex-openai") return "Codex";
   if (adapterId === "agy-acp") return "Antigravity";
+  if (adapterId === "claude-code") return "Claude Code";
   return "Token Plan";
 }
 
@@ -125,6 +129,7 @@ export function buildProviderModelsCatalog(params: {
   tokenPlanModels: TokenPlanModel[];
   codexOpenAiStatus?: CodexOpenAiStatus | null;
   agyStatus?: AgyNodeStatus | null;
+  claudeCodeStatus?: ClaudeCodeStatus | null;
 }): ProviderModelsCatalog {
   const codexOpenAi: UnifiedModelOption[] = collectCodexOpenAiModels(
     params.codexOpenAiStatus,
@@ -144,6 +149,14 @@ export function buildProviderModelsCatalog(params: {
     defaultThinkingLevel: m.defaultThinkingLevel,
   }));
 
+  const claudeCode: UnifiedModelOption[] = (params.claudeCodeStatus?.models ?? []).map((m) => ({
+    adapterId: "claude-code",
+    id: m.id,
+    label: m.label,
+    thinkingLevels: m.supportsEffort === false ? [] : (m.thinkingLevels ?? []),
+    defaultThinkingLevel: m.defaultThinkingLevel,
+  }));
+
   const tokenPlan: UnifiedModelOption[] = params.tokenPlanModels.map((m) => ({
     adapterId: "codex",
     id: m.id,
@@ -152,7 +165,7 @@ export function buildProviderModelsCatalog(params: {
     thinkingLevels: [],
   }));
 
-  return { codexOpenAi, agy, tokenPlan };
+  return { codexOpenAi, agy, claudeCode, tokenPlan };
 }
 
 export function findUnifiedModel(
@@ -165,7 +178,9 @@ export function findUnifiedModel(
       ? catalog.codexOpenAi
       : adapterId === "agy-acp"
         ? catalog.agy
-        : catalog.tokenPlan;
+        : adapterId === "claude-code"
+          ? catalog.claudeCode
+          : catalog.tokenPlan;
   return list.find((m) => m.id === modelId);
 }
 
@@ -227,7 +242,11 @@ export function resolveEffectiveDefaultSelection(params: {
   const model = rawModel?.trim() || params.fallbackModel || "glm-5.3";
   let thinkingLevel: string | null = null;
 
-  if (adapterId === "agy-acp" || adapterId === "codex-openai") {
+  if (
+    adapterId === "agy-acp" ||
+    adapterId === "codex-openai" ||
+    adapterId === "claude-code"
+  ) {
     const meta = params.catalog ? findUnifiedModel(params.catalog, adapterId, model) : undefined;
     thinkingLevel = meta
       ? resolveThinkingForUnifiedModel(meta, rawThinking)

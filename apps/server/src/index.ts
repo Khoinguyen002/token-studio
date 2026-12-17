@@ -9,9 +9,11 @@ import { AgentSessionManager } from "./agent/sessions.js";
 import { AgyAcpRuntimeManager } from "./agy/runtime-manager.js";
 import { CloudflareAccessVerifier } from "./auth/cf-access.js";
 import { CodexOpenAiService } from "./codex-openai/service.js";
+import { ClaudeCodeService } from "./claude-code/service.js";
 import {
   CONVERSATIONS_ROOT,
   initRuntimeConfig,
+  STUDIO_CLAUDE_HOME_DIR,
   STUDIO_CONFIG_DIR,
   loadStoredConfig,
   STUDIO_DB_PATH,
@@ -38,6 +40,7 @@ import { NodeMcpServer } from "./nodes/mcp-server.js";
 import { SfClient } from "./nodes/sf-client.js";
 import { registerApiAuthMiddleware } from "./routes/auth-middleware.js";
 import { registerAgyRoutes } from "./routes/agy.js";
+import { registerClaudeCodeRoutes } from "./routes/claude-code.js";
 import { registerCodexOpenAiRoutes } from "./routes/codex-openai.js";
 import type { ServerDeps } from "./routes/deps.js";
 import { registerLogRoutes } from "./routes/logs.js";
@@ -137,6 +140,9 @@ const registry = new AdapterRegistry({
     getEgressProxy,
     getSessionAttachmentsDir: ensureAttachmentsDir,
   },
+  claudeCode: {
+    getConfigDir: () => STUDIO_CLAUDE_HOME_DIR,
+  },
 });
 
 // Observability core: Redactor + SQLite LogStore (logs.db + async .json.gz blobs) + LoggerBus + LLM Wire Proxy
@@ -154,6 +160,12 @@ const redactContext: RedactContext = {
       out.push({
         value: config.tokenPlanApiKey,
         mask: maskSecretValue(config.tokenPlanApiKey),
+      });
+    }
+    if (config.claudeCode.authToken) {
+      out.push({
+        value: config.claudeCode.authToken,
+        mask: maskSecretValue(config.claudeCode.authToken),
       });
     }
     if (config.authToken) {
@@ -359,6 +371,12 @@ const codexOpenAiService = new CodexOpenAiService({
 });
 codexOpenAiRef = codexOpenAiService;
 
+const claudeCodeService = new ClaudeCodeService({
+  config,
+  claudeHomeDir: STUDIO_CLAUDE_HOME_DIR,
+  loggerBus,
+});
+
 const conversationsMcpServer = new ConversationsMcpServer({
   portProvider: getListeningPort,
   repo,
@@ -392,6 +410,7 @@ const subagentManager = new SubagentManager({
   registry,
   agyManager,
   codexOpenAiService,
+  claudeCodeService,
   taskManager,
   scheduleManager,
   modelCatalog,
@@ -419,6 +438,7 @@ sessionManager.setTaskServices({
   sfClient,
   agyManager,
   codexOpenAiService,
+  claudeCodeService,
 });
 
 const allowedHostSet = new Set(config.allowedHosts);
@@ -457,6 +477,7 @@ const deps: ServerDeps = {
   sfClient,
   agyManager,
   codexOpenAiService,
+  claudeCodeService,
   infisicalSecrets,
   registry,
   logStore,
@@ -487,6 +508,7 @@ registerApiAuthMiddleware(app, deps);
 registerMetaRoutes(app, deps);
 registerAgyRoutes(app, deps);
 registerCodexOpenAiRoutes(app, deps);
+registerClaudeCodeRoutes(app, deps);
 registerProjectRoutes(app, deps);
 registerSessionRoutes(app, deps);
 registerTaskRoutes(app, deps);

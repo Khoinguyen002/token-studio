@@ -1,0 +1,197 @@
+import { z } from "zod";
+
+export const ClaudeCodeAuthModeSchema = z.enum(["auto", "auth-token", "api-key"]);
+export type ClaudeCodeAuthMode = z.infer<typeof ClaudeCodeAuthModeSchema>;
+
+export const ClaudeCodeAuthHeaderModeSchema = z.enum(["bearer", "x-api-key"]);
+export type ClaudeCodeAuthHeaderMode = z.infer<typeof ClaudeCodeAuthHeaderModeSchema>;
+
+export const ClaudeCodeThinkingOptionSchema = z.object({
+  value: z.string().min(1),
+  name: z.string().min(1),
+  description: z.string().optional(),
+});
+export type ClaudeCodeThinkingOption = z.infer<typeof ClaudeCodeThinkingOptionSchema>;
+
+export const DEFAULT_CLAUDE_EFFORT_LEVELS: ClaudeCodeThinkingOption[] = [
+  { value: "low", name: "Low", description: "Fast responses with minimal reasoning" },
+  { value: "medium", name: "Medium", description: "Balanced speed and depth" },
+  { value: "high", name: "High", description: "Deep reasoning for coding & architecture" },
+  { value: "max", name: "Max", description: "Maximum effort budget" },
+];
+
+export const HAIKU_CLAUDE_EFFORT_LEVELS: ClaudeCodeThinkingOption[] = [
+  { value: "low", name: "Low" },
+  { value: "medium", name: "Medium" },
+  { value: "high", name: "High" },
+];
+
+export const ClaudeCodeModelOptionSchema = z.object({
+  id: z.string().trim().min(1).max(200),
+  label: z.string().trim().min(1).max(200),
+  description: z.string().max(500).optional(),
+  contextWindow: z.number().int().min(1_000).max(10_000_000).optional(),
+  supportsEffort: z.boolean().default(true),
+  thinkingLevels: z.array(ClaudeCodeThinkingOptionSchema).optional(),
+  defaultThinkingLevel: z.string().trim().min(1).max(60).optional(),
+});
+export type ClaudeCodeModelOption = z.infer<typeof ClaudeCodeModelOptionSchema>;
+
+export const DEFAULT_CLAUDE_CODE_MODELS: ClaudeCodeModelOption[] = [
+  {
+    id: "claude-sonnet-4-6",
+    label: "Claude Sonnet 4.6",
+    description: "Fast balanced coding & agentic execution",
+    contextWindow: 200_000,
+    supportsEffort: true,
+    thinkingLevels: DEFAULT_CLAUDE_EFFORT_LEVELS,
+    defaultThinkingLevel: "medium",
+  },
+  {
+    id: "claude-opus-4-6",
+    label: "Claude Opus 4.6",
+    description: "Flagship deep reasoning & complex refactors",
+    contextWindow: 200_000,
+    supportsEffort: true,
+    thinkingLevels: DEFAULT_CLAUDE_EFFORT_LEVELS,
+    defaultThinkingLevel: "high",
+  },
+  {
+    id: "claude-haiku-4-5-20251001",
+    label: "Claude Haiku 4.5",
+    description: "Ultra-fast lightweight assistant",
+    contextWindow: 200_000,
+    supportsEffort: true,
+    thinkingLevels: HAIKU_CLAUDE_EFFORT_LEVELS,
+    defaultThinkingLevel: "medium",
+  },
+];
+
+export const ClaudeCodeStatusSchema = z.object({
+  installed: z.boolean(),
+  binaryPath: z.string().optional(),
+  version: z.string().optional(),
+  configured: z.boolean(),
+  baseUrl: z.string(),
+  baseUrlSource: z.enum(["config", "env", "none"]),
+  authTokenConfigured: z.boolean(),
+  authTokenMasked: z.string().nullable(),
+  authTokenSource: z.enum(["config", "env", "none"]),
+  authMode: ClaudeCodeAuthModeSchema,
+  resolvedAuthHeader: ClaudeCodeAuthHeaderModeSchema,
+  defaultModel: z.string(),
+  models: z.array(ClaudeCodeModelOptionSchema),
+  error: z.string().optional(),
+});
+export type ClaudeCodeStatus = z.infer<typeof ClaudeCodeStatusSchema>;
+
+export const UpdateClaudeCodeConfigBodySchema = z.object({
+  baseUrl: z.string().trim().max(500).optional(),
+  authToken: z.string().trim().max(2000).optional(),
+  clearAuthToken: z.boolean().optional(),
+  authMode: ClaudeCodeAuthModeSchema.optional(),
+  defaultModel: z.string().trim().min(1).max(200).optional(),
+  models: z.array(ClaudeCodeModelOptionSchema).max(200).optional(),
+});
+export type UpdateClaudeCodeConfigBody = z.infer<typeof UpdateClaudeCodeConfigBodySchema>;
+
+export const TestClaudeCodeBodySchema = z.object({
+  baseUrl: z.string().trim().max(500).optional(),
+  authToken: z.string().trim().max(2000).optional(),
+  authMode: ClaudeCodeAuthModeSchema.optional(),
+  model: z.string().trim().min(1).max(200).optional(),
+});
+export type TestClaudeCodeBody = z.infer<typeof TestClaudeCodeBodySchema>;
+
+export interface ClaudeCodeTestResult {
+  ok: boolean;
+  latencyMs: number;
+  httpStatus?: number;
+  resolvedAuthHeader: ClaudeCodeAuthHeaderMode;
+  discoveredModelsCount?: number;
+  message?: string;
+  error?: string;
+}
+
+export interface ClaudeCodeFetchModelsResult {
+  ok: boolean;
+  models: ClaudeCodeModelOption[];
+  latencyMs: number;
+  httpStatus?: number;
+  error?: string;
+}
+
+/**
+ * Normalizes a Claude / Anthropic-compatible base URL:
+ * strips trailing slashes and a trailing `/v1` suffix because the Claude Code CLI
+ * appends `/v1/messages` automatically (e.g. `https://ai.gamikey.com/v1/` -> `https://ai.gamikey.com`).
+ */
+export function normalizeClaudeBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return trimmed
+    .replace(/\/+$/, "")
+    .replace(/\/v1$/i, "")
+    .replace(/\/+$/, "");
+}
+
+/**
+ * Resolves the upstream authentication header mode based on `authMode` and hostname.
+ * Official Anthropic endpoints use `x-api-key`, whereas third-party gateways (such as Gamikey)
+ * expect `Authorization: Bearer <token>` via `ANTHROPIC_AUTH_TOKEN`.
+ */
+export function resolveClaudeAuthHeaderMode(
+  baseUrl: string,
+  authMode: ClaudeCodeAuthMode = "auto",
+): ClaudeCodeAuthHeaderMode {
+  if (authMode === "auth-token") return "bearer";
+  if (authMode === "api-key") return "x-api-key";
+  const normalized = baseUrl.trim();
+  if (!normalized) return "bearer";
+  try {
+    const parsed = new URL(normalized);
+    const host = parsed.hostname.toLowerCase();
+    if (host === "api.anthropic.com" || host.endsWith(".anthropic.com")) {
+      return "x-api-key";
+    }
+  } catch {
+    // Fallback to bearer for malformed/partial URLs
+  }
+  return "bearer";
+}
+
+function formatClaudeModelLabel(id: string): string {
+  const known = DEFAULT_CLAUDE_CODE_MODELS.find((m) => m.id === id);
+  if (known) return known.label;
+  // Turn e.g. "claude-sonnet-4-6" or "claude-opus-4-5-20251101" into a clean label
+  const stripped = id.replace(/-\d{8}$/, "");
+  const m = /^claude-([a-z]+)-(\d+)(?:-(\d+))?(?:-(.+))?$/i.exec(stripped);
+  if (m) {
+    const family = m[1]!.charAt(0).toUpperCase() + m[1]!.slice(1).toLowerCase();
+    const ver = m[3] ? `${m[2]}.${m[3]}` : m[2];
+    const extra = m[4] ? ` (${m[4]})` : "";
+    return `Claude ${family} ${ver}${extra}`;
+  }
+  return id;
+}
+
+export function inferClaudeModelMeta(
+  id: string,
+  displayName?: string,
+): ClaudeCodeModelOption {
+  const trimmed = id.trim();
+  const known = DEFAULT_CLAUDE_CODE_MODELS.find((m) => m.id === trimmed);
+  const label = (displayName?.trim() || known?.label || formatClaudeModelLabel(trimmed)) || trimmed;
+  const isHaiku = /haiku/i.test(trimmed);
+  const isOpus = /opus/i.test(trimmed);
+  const has1m = /\[1m\]|(?:^|[-_.])1m(?:$|\b)/i.test(trimmed);
+  return {
+    id: trimmed,
+    label,
+    ...(known?.description ? { description: known.description } : {}),
+    contextWindow: has1m ? 1_000_000 : (known?.contextWindow ?? 200_000),
+    supportsEffort: known?.supportsEffort ?? true,
+    thinkingLevels: known?.thinkingLevels ?? (isHaiku ? HAIKU_CLAUDE_EFFORT_LEVELS : DEFAULT_CLAUDE_EFFORT_LEVELS),
+    defaultThinkingLevel: known?.defaultThinkingLevel ?? (isOpus ? "high" : "medium"),
+  };
+}

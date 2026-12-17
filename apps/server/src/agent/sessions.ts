@@ -79,6 +79,7 @@ export interface SessionTaskServices {
   sfClient?: import("../nodes/sf-client.js").SfClient;
   agyManager?: import("../agy/runtime-manager.js").AgyAcpRuntimeManager;
   codexOpenAiService?: import("../codex-openai/service.js").CodexOpenAiService;
+  claudeCodeService?: import("../claude-code/service.js").ClaudeCodeService;
 }
 
 function isCodexHubAdapter(id: AdapterId): boolean {
@@ -86,12 +87,13 @@ function isCodexHubAdapter(id: AdapterId): boolean {
 }
 
 function requiresTokenPlanKey(id: AdapterId): boolean {
-  return id !== "agy-acp" && id !== "codex-openai";
+  return id !== "agy-acp" && id !== "codex-openai" && id !== "claude-code";
 }
 
-function engineFamily(id: AdapterId): "agy-acp" | "codex-openai" | "token-plan" {
+function engineFamily(id: AdapterId): "agy-acp" | "codex-openai" | "claude-code" | "token-plan" {
   if (id === "agy-acp") return "agy-acp";
   if (id === "codex-openai") return "codex-openai";
+  if (id === "claude-code") return "claude-code";
   return "token-plan";
 }
 
@@ -460,6 +462,7 @@ export class AgentSessionManager {
   private readonly compactingSessions = new Set<string>();
   private readonly titlingSessions = new Set<string>();
   private readonly codexTitleQueues = new Map<string, Promise<void>>();
+  private readonly claudeTitleQueues = new Map<string, Promise<void>>();
   private readonly deletingSessions = new Set<string>();
   private readonly subscribers = new Set<(event: StudioEvent) => void>();
   private readonly registry: AdapterRegistry;
@@ -1056,6 +1059,9 @@ export class AgentSessionManager {
     const peek = this.repo.listQueuedMessages(sessionId)[0];
     if (!peek) return;
     if (requiresTokenPlanKey(peek.adapterId) && !defaults?.apiKey) return;
+    if (peek.adapterId === "claude-code" && !this.taskServices?.claudeCodeService?.isConfigured()) {
+      return;
+    }
     const next = this.repo.popNextQueuedMessage(sessionId);
     if (!next) return;
     this.broadcastQueueUpdated(sessionId);
@@ -1159,6 +1165,12 @@ export class AgentSessionManager {
     const defaults = this.getRuntimeDefaults?.();
     if (requiresTokenPlanKey(msg.adapterId) && !defaults?.apiKey) {
       throw new SessionQueueError("Missing Alibaba Token Plan API Key. Configure it in Settings first.", 400);
+    }
+    if (msg.adapterId === "claude-code" && !this.taskServices?.claudeCodeService?.isConfigured()) {
+      throw new SessionQueueError(
+        "Claude Code chưa được cấu hình Base URL hoặc Auth Token. Mở Settings → Runtime để cài đặt.",
+        400,
+      );
     }
 
     const activeRt = this.activeTurns.get(sessionId);
@@ -1603,13 +1615,30 @@ export class AgentSessionManager {
       return;
     }
 
-    if (session.nodeId && !isCodexHubAdapter(params.adapterId) && params.adapterId !== "agy-acp") {
+    if (
+      session.nodeId &&
+      !isCodexHubAdapter(params.adapterId) &&
+      params.adapterId !== "agy-acp" &&
+      params.adapterId !== "claude-code"
+    ) {
       this.broadcast({
         type: "error",
         sessionId: params.sessionId,
         turnId: "unsupported-adapter",
         code: "NODE_ADAPTER_UNSUPPORTED",
-        message: `Remote node workspaces support Codex, Codex Official, or Antigravity ACP (selected: ${params.adapterId}).`,
+        message: `Remote node workspaces support Codex, Codex Official, Claude Code, or Antigravity ACP (selected: ${params.adapterId}).`,
+      });
+      return;
+    }
+
+    if (params.adapterId === "claude-code" && !this.taskServices?.claudeCodeService?.isConfigured()) {
+      this.broadcast({
+        type: "error",
+        sessionId: params.sessionId,
+        turnId: "claude-unconfigured",
+        code: "CLAUDE_CODE_NOT_CONFIGURED",
+        message:
+          "Claude Code chưa được cấu hình Base URL hoặc Auth Token. Mở Settings → Runtime để cài đặt.",
       });
       return;
     }
@@ -1652,7 +1681,10 @@ export class AgentSessionManager {
       return;
     }
 
-    const supportsThinking = params.adapterId === "agy-acp" || params.adapterId === "codex-openai";
+    const supportsThinking =
+      params.adapterId === "agy-acp" ||
+      params.adapterId === "codex-openai" ||
+      params.adapterId === "claude-code";
     const sameSessionFamily = engineFamily(session.adapterId) === engineFamily(params.adapterId);
     const resolvedThinkingLevel = !supportsThinking
       ? undefined
@@ -1885,6 +1917,7 @@ export class AgentSessionManager {
         session.title.startsWith("Session ") ||
         (truncatedPrompt.length > 0 && session.title === truncatedPrompt));
     let codexTitlePlaceholder: string | undefined;
+    let claudeTitlePlaceholder: string | undefined;
     if (trigger === "user" && storedTurn.seq === 1 && titleIsAuto && session.sessionType !== "sub") {
       const autoTitle = truncatedPrompt || session.title;
       this.repo.updateSession(session.id, { title: autoTitle, lastMessageAt: startedAt });
@@ -1895,7 +1928,7 @@ export class AgentSessionManager {
         updatedAt: startedAt,
         lastMessageAt: startedAt,
       });
-      // For agy-acp, rely on native provider titles. For codex-openai, generate a
+      // For agy-acp, rely on native provider titles. For codex-openai / claude-code, generate a
       // title in parallel once the first turn attachments are ready.
       if (requiresTokenPlanKey(params.adapterId) && Boolean(params.apiKey?.trim())) {
         this.maybeGenerateTitle({
@@ -1908,6 +1941,11 @@ export class AgentSessionManager {
         });
       } else if (params.adapterId === "codex-openai" && this.taskServices?.codexOpenAiService) {
         codexTitlePlaceholder = autoTitle;
+      } else if (
+        params.adapterId === "claude-code" &&
+        this.taskServices?.claudeCodeService?.isConfigured()
+      ) {
+        claudeTitlePlaceholder = autoTitle;
       }
     } else {
       this.broadcast({
@@ -2210,7 +2248,9 @@ export class AgentSessionManager {
           ? "Codex"
           : params.adapterId === "agy-acp"
             ? "Antigravity"
-            : "Alibaba Token Plan";
+            : params.adapterId === "claude-code"
+              ? "Claude Code"
+              : "Alibaba Token Plan";
       emitSequenced({
         type: "status",
         sessionId: session.id,
@@ -2356,6 +2396,10 @@ export class AgentSessionManager {
     let extMcp: import("@studio/protocol").ExtMcpTurnConfig | undefined;
     let conversationsMcp: import("@studio/protocol").ConversationsMcpConfig | undefined;
     let subagentMcp: import("@studio/protocol").SubagentMcpConfig | undefined;
+    const claudeCreds =
+      params.adapterId === "claude-code"
+        ? (this.taskServices?.claudeCodeService?.getTurnCredentials() ?? undefined)
+        : undefined;
     const proxyConfig =
       requiresTokenPlanKey(params.adapterId) && this.obs && params.apiKey
         ? this.obs.proxy.issueTurnProxyConfig({
@@ -2367,7 +2411,18 @@ export class AgentSessionManager {
             turnAbortSignal: abortController.signal,
             onLiveEvent: handleProxyLiveEvent,
           })
-        : undefined;
+        : params.adapterId === "claude-code" && this.obs && claudeCreds
+          ? this.obs.proxy.issueTurnProxyConfig({
+              sessionId: session.id,
+              turnId,
+              traceId,
+              adapterId: params.adapterId,
+              realApiKey: claudeCreds.authToken,
+              upstreamBaseUrl: claudeCreds.baseUrl,
+              authHeaderMode: claudeCreds.authHeaderMode,
+              turnAbortSignal: abortController.signal,
+            })
+          : undefined;
 
     try {
       if (shouldClosePreviousAgy) {
@@ -2436,7 +2491,8 @@ export class AgentSessionManager {
           nextExternalSessionId = result.externalSessionId;
         }
       } else {
-      const useHubMcp = isCodexHubAdapter(params.adapterId) || isHubAgyAcp;
+      const useHubMcp =
+        isCodexHubAdapter(params.adapterId) || isHubAgyAcp || params.adapterId === "claude-code";
       release = this.registry.concurrency
         ? await this.registry.concurrency.acquire(params.adapterId, abortController.signal)
         : await this.registry.semaphore.acquire(abortController.signal);
@@ -2510,7 +2566,7 @@ export class AgentSessionManager {
               params.model,
               resolvedAccountId,
             ) ?? true;
-        } else if (params.adapterId === "agy-acp") {
+        } else if (params.adapterId === "agy-acp" || params.adapterId === "claude-code") {
           modelSupportsVision = true;
         } else {
           const catalogModel = TOKEN_PLAN_MODELS.find((m) => m.id === params.model);
@@ -2759,6 +2815,20 @@ export class AgentSessionManager {
           workDir: session.workDir,
         });
       }
+      if (
+        claudeTitlePlaceholder &&
+        !abortController.signal.aborted &&
+        !this.shuttingDown &&
+        !this.deletingSessions.has(session.id)
+      ) {
+        this.maybeGenerateClaudeTitle({
+          sessionId: session.id,
+          placeholderTitle: claudeTitlePlaceholder,
+          prompt: params.prompt,
+          attachedContext: turnAttachedContext,
+          sessionModel: params.model,
+        });
+      }
 
       if (isHubAgyAcp) {
         const agyManager = this.taskServices?.agyManager;
@@ -2874,6 +2944,7 @@ export class AgentSessionManager {
           thinkingLevel: resolvedThinkingLevel,
           accountId: resolvedAccountId,
           codexHome: codexAccountHome,
+          claudeCodeConfig: claudeCreds,
           apiKey: params.apiKey,
           permissionMode: params.permissionMode,
           systemPrompt: effectiveSystemPrompt || undefined,
@@ -3043,7 +3114,7 @@ export class AgentSessionManager {
                 requestedModel: params.model,
                 streaming: true,
                 startedAt,
-                nightDiscountActive: isNightDiscountActive(),
+                nightDiscountActive: params.adapterId === "codex" ? isNightDiscountActive() : false,
                 messages: [{ role: "user", content: params.prompt }],
               });
               this.obs.store.finishLlmRequest(fallbackId, {
@@ -3423,6 +3494,65 @@ export class AgentSessionManager {
     this.codexTitleQueues.set(key, job);
   }
 
+  private maybeGenerateClaudeTitle(params: {
+    sessionId: string;
+    placeholderTitle: string;
+    prompt: string;
+    attachedContext?: AttachedContext[];
+    sessionModel: string;
+  }): void {
+    const service = this.taskServices?.claudeCodeService;
+    const { sessionId, placeholderTitle, prompt, attachedContext, sessionModel } = params;
+    if (!service || !service.isConfigured() || this.titlingSessions.has(sessionId)) return;
+    if (!prompt.trim() && !(attachedContext && attachedContext.length > 0)) return;
+
+    this.titlingSessions.add(sessionId);
+    const startedAt = Date.now();
+    const key = "claude-code";
+    const previous = this.claudeTitleQueues.get(key) ?? Promise.resolve();
+    const job = previous.then(async () => {
+      try {
+        if (this.shuttingDown || this.deletingSessions.has(sessionId)) return;
+        const pending = this.repo.getSession(sessionId);
+        if (!pending || pending.archived || pending.titleLocked || pending.title !== placeholderTitle) return;
+        const { title, model } = await service.generateSessionTitle({
+          prompt,
+          attachedContext,
+          sessionModel,
+        });
+        if (this.shuttingDown || this.deletingSessions.has(sessionId)) return;
+        const current = this.repo.getSession(sessionId);
+        if (!current || current.archived || current.titleLocked || current.title !== placeholderTitle) return;
+        const now = Date.now();
+        this.repo.updateSession(sessionId, { title });
+        this.broadcast({
+          type: "session_updated",
+          sessionId,
+          title,
+          updatedAt: now,
+          lastMessageAt: current.lastMessageAt,
+        });
+        this.obs?.bus.info(
+          "agent",
+          "session.title_generated",
+          `Auto-title via claude-code/${model} (${now - startedAt}ms): ${title}`,
+          { sessionId, durationMs: now - startedAt, data: { model, titleChars: title.length, adapterId: "claude-code" } },
+        );
+      } catch (err) {
+        this.obs?.bus.warn(
+          "agent",
+          "session.title_gen_failed",
+          `Claude auto-title failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300),
+          { sessionId },
+        );
+      } finally {
+        this.titlingSessions.delete(sessionId);
+        if (this.claudeTitleQueues.get(key) === job) this.claudeTitleQueues.delete(key);
+      }
+    });
+    this.claudeTitleQueues.set(key, job);
+  }
+
   async compactSession(params: {
     sessionId: string;
     apiKey: string;
@@ -3455,6 +3585,12 @@ export class AgentSessionManager {
     if (session.adapterId === "codex-openai") {
       throw new SessionCompactionError(
         "Phiên Codex Official (ChatGPT) dùng context compaction native của Codex App Server (không dùng summary handover của Token Studio).",
+        400,
+      );
+    }
+    if (session.adapterId === "claude-code") {
+      throw new SessionCompactionError(
+        "Phiên Claude Code CLI quản lý context compaction native theo thread `--resume` (không dùng summary handover của Token Studio).",
         400,
       );
     }

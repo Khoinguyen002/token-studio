@@ -1,5 +1,6 @@
 import alibabaLogo from "@lobehub/icons-static-svg/icons/alibabacloud-color.svg";
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
+import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import { ChevronDown, Loader2, RefreshCw } from "lucide-react";
 import { cn } from "../lib/cn";
@@ -24,7 +25,7 @@ function decodeOptionValue(raw: string): { adapterId: ComposerAdapterId; modelId
   const head = raw.slice(0, idx);
   const modelId = raw.slice(idx + COMPOSITE_SEP.length);
   const adapterId: ComposerAdapterId =
-    head === "codex-openai" || head === "agy-acp" ? head : "codex";
+    head === "codex-openai" || head === "agy-acp" || head === "claude-code" ? head : "codex";
   return { adapterId, modelId };
 }
 
@@ -47,7 +48,12 @@ export function DefaultProviderLogo({
       />
     );
   }
-  const src = adapterId === "agy-acp" ? antigravityLogo : alibabaLogo;
+  const src =
+    adapterId === "agy-acp"
+      ? antigravityLogo
+      : adapterId === "claude-code"
+        ? claudeLogo
+        : alibabaLogo;
   return <img src={src} alt="" className={className} />;
 }
 
@@ -75,7 +81,9 @@ export function DefaultModelPicker({
   const compositeValue = encodeOptionValue(value.adapterId, value.model);
   const thinkingLevels = selectedMeta?.thinkingLevels ?? [];
   const supportsThinking =
-    (value.adapterId === "agy-acp" || value.adapterId === "codex-openai") &&
+    (value.adapterId === "agy-acp" ||
+      value.adapterId === "codex-openai" ||
+      value.adapterId === "claude-code") &&
     (thinkingLevels.length > 0 || Boolean(value.thinkingLevel));
   const resolvedThinking = supportsThinking
     ? (selectedMeta
@@ -170,6 +178,20 @@ export function DefaultModelPicker({
               </optgroup>
             )}
 
+            {catalog.claudeCode.length > 0 && (
+              <optgroup label="Claude Code" className="bg-agy-surface text-zinc-300">
+                {catalog.claudeCode.map((m) => (
+                  <option
+                    key={encodeOptionValue("claude-code", m.id)}
+                    value={encodeOptionValue("claude-code", m.id)}
+                    className="bg-agy-surface text-zinc-100"
+                  >
+                    {m.label}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+
             {catalog.tokenPlan.length > 0 && (
               <optgroup label="Alibaba Token Plan" className="bg-agy-surface text-zinc-300">
                 {catalog.tokenPlan.map((m) => (
@@ -209,7 +231,11 @@ export function DefaultModelPicker({
         <div className="space-y-1">
           <div className="flex items-center justify-between gap-2">
             <label className="text-[11px] font-medium text-zinc-400">
-              {value.adapterId === "agy-acp" ? "Thinking Level" : "Reasoning Effort"}
+              {value.adapterId === "agy-acp"
+                ? "Thinking Level"
+                : value.adapterId === "claude-code"
+                  ? "Effort"
+                  : "Reasoning Effort"}
             </label>
             {selectedMeta?.defaultThinkingLevel && (
               <span className="text-[10px] font-mono text-zinc-500">
@@ -221,7 +247,7 @@ export function DefaultModelPicker({
           </div>
           <div className="relative">
             <select
-              aria-label={`${ariaLabelPrefix} ${value.adapterId === "agy-acp" ? "thinking level" : "reasoning effort"}`}
+              aria-label={`${ariaLabelPrefix} ${value.adapterId === "agy-acp" ? "thinking level" : value.adapterId === "claude-code" ? "effort" : "reasoning effort"}`}
               value={resolvedThinking}
               onChange={(e) =>
                 onChange({

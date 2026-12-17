@@ -99,7 +99,7 @@ export class ConcurrencySemaphore {
   }
 }
 
-export type ConcurrencyProviderBucket = "codex" | "codex-openai" | "agy-acp";
+export type ConcurrencyProviderBucket = "codex" | "codex-openai" | "agy-acp" | "claude-code";
 
 export interface ProviderConcurrencyStats extends SemaphoreStats {
   byProvider: Record<ConcurrencyProviderBucket, SemaphoreStats>;
@@ -108,6 +108,7 @@ export interface ProviderConcurrencyStats extends SemaphoreStats {
 export function resolveConcurrencyProviderBucket(adapterId: string): ConcurrencyProviderBucket {
   if (adapterId === "codex-openai") return "codex-openai";
   if (adapterId === "agy-acp") return "agy-acp";
+  if (adapterId === "claude-code") return "claude-code";
   return "codex";
 }
 
@@ -121,6 +122,7 @@ export class ProviderConcurrencyPool {
       codex: new ConcurrencySemaphore(limits.codex),
       "codex-openai": new ConcurrencySemaphore(limits["codex-openai"]),
       "agy-acp": new ConcurrencySemaphore(limits["agy-acp"]),
+      "claude-code": new ConcurrencySemaphore(limits["claude-code"]),
     };
     const emit = () => {
       if (this.suppressNotify) return;
@@ -129,6 +131,7 @@ export class ProviderConcurrencyPool {
     this.pools.codex.setOnChange(emit);
     this.pools["codex-openai"].setOnChange(emit);
     this.pools["agy-acp"].setOnChange(emit);
+    this.pools["claude-code"].setOnChange(emit);
   }
 
   setOnChange(listener: ((stats: ProviderConcurrencyStats) => void) | undefined): void {
@@ -151,6 +154,9 @@ export class ProviderConcurrencyPool {
         this.pools["codex-openai"].setMax(limits["codex-openai"]);
       }
       if (typeof limits["agy-acp"] === "number") this.pools["agy-acp"].setMax(limits["agy-acp"]);
+      if (typeof limits["claude-code"] === "number") {
+        this.pools["claude-code"].setMax(limits["claude-code"]);
+      }
     } finally {
       this.suppressNotify = false;
     }
@@ -165,14 +171,16 @@ export class ProviderConcurrencyPool {
     const codex = this.pools.codex.stats();
     const codexOpenAi = this.pools["codex-openai"].stats();
     const agyAcp = this.pools["agy-acp"].stats();
+    const claudeCode = this.pools["claude-code"].stats();
     return {
-      active: codex.active + codexOpenAi.active + agyAcp.active,
-      queued: codex.queued + codexOpenAi.queued + agyAcp.queued,
-      max: codex.max + codexOpenAi.max + agyAcp.max,
+      active: codex.active + codexOpenAi.active + agyAcp.active + claudeCode.active,
+      queued: codex.queued + codexOpenAi.queued + agyAcp.queued + claudeCode.queued,
+      max: codex.max + codexOpenAi.max + agyAcp.max + claudeCode.max,
       byProvider: {
         codex,
         "codex-openai": codexOpenAi,
         "agy-acp": agyAcp,
+        "claude-code": claudeCode,
       },
     };
   }

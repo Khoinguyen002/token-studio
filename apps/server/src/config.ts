@@ -4,8 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import {
   AdapterIdSchema,
+  DEFAULT_CLAUDE_CODE_MODELS,
   DEFAULT_PROVIDER_CONCURRENCY_LIMITS,
+  normalizeClaudeBaseUrl,
   type AdapterId,
+  type ClaudeCodeAuthMode,
+  type ClaudeCodeModelOption,
   type InlineCodeColor,
   type McpPrefOverride,
   type McpServerConfig,
@@ -16,6 +20,14 @@ import {
   type RulePreference,
   type SkillPreference,
 } from "@studio/protocol";
+
+export interface StoredClaudeCodeConfig {
+  baseUrl?: string;
+  authToken?: string;
+  authMode?: ClaudeCodeAuthMode;
+  defaultModel?: string;
+  models?: ClaudeCodeModelOption[];
+}
 
 export interface StoredConfig {
   tokenPlanApiKey?: string;
@@ -42,6 +54,7 @@ export interface StoredConfig {
   mcpTestCache?: Record<string, McpTestCacheEntry>;
   egressProxyUrl?: string;
   egressProxyRequired?: boolean;
+  claudeCode?: StoredClaudeCodeConfig;
 }
 
 export type StudioAuthMode = "token" | "cf-access";
@@ -87,12 +100,20 @@ export interface StudioRuntimeConfig {
   egressProxyUrl: string;
   egressProxySource: ApiKeySource;
   egressProxyRequired: boolean;
+  claudeCode: {
+    baseUrl: string;
+    baseUrlSource: ApiKeySource;
+    authToken: string;
+    authTokenSource: ApiKeySource;
+    authMode: ClaudeCodeAuthMode;
+    defaultModel: string;
+    models: ClaudeCodeModelOption[];
+  };
   sfHub: StudioSfHubConfig;
 }
 
 export const STUDIO_CONFIG_DIR =
   process.env.STUDIO_CONFIG_DIR?.trim() || path.join(os.homedir(), ".config", "token-studio");
-const CONFIG_FILE = path.join(STUDIO_CONFIG_DIR, "config.json");
 const RUNTIME_TOKEN_FILE = path.join(STUDIO_CONFIG_DIR, "runtime.token");
 export const CONVERSATIONS_ROOT = path.join(STUDIO_CONFIG_DIR, "conversations");
 export const ATTACHMENTS_ROOT = path.join(STUDIO_CONFIG_DIR, "attachments");
@@ -103,14 +124,26 @@ export const STUDIO_DB_PATH =
 export const STUDIO_LOGS_DIR =
   process.env.STUDIO_LOGS_DIR?.trim() || path.join(STUDIO_CONFIG_DIR, "logs");
 export const STUDIO_LOGS_DB_PATH = path.join(STUDIO_LOGS_DIR, "logs.db");
+export const STUDIO_CLAUDE_HOME_DIR = path.join(STUDIO_CONFIG_DIR, "claude-home");
+
+function resolveActiveConfigDir(): string {
+  return process.env.STUDIO_CONFIG_DIR?.trim() || STUDIO_CONFIG_DIR;
+}
+
+function resolveConfigFilePath(): string {
+  return path.join(resolveActiveConfigDir(), "config.json");
+}
 
 function ensureConfigDir(): void {
-  fs.mkdirSync(STUDIO_CONFIG_DIR, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(CONVERSATIONS_ROOT, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(ATTACHMENTS_ROOT, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(ARCHIVES_ROOT, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(TASKS_ROOT, { recursive: true, mode: 0o700 });
-  fs.mkdirSync(STUDIO_LOGS_DIR, { recursive: true, mode: 0o700 });
+  const activeDir = resolveActiveConfigDir();
+  fs.mkdirSync(activeDir, { recursive: true, mode: 0o700 });
+  if (activeDir === STUDIO_CONFIG_DIR) {
+    fs.mkdirSync(CONVERSATIONS_ROOT, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(ATTACHMENTS_ROOT, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(ARCHIVES_ROOT, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(TASKS_ROOT, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(STUDIO_LOGS_DIR, { recursive: true, mode: 0o700 });
+  }
 }
 
 let storedConfigCache: StoredConfig | null = null;
@@ -124,11 +157,12 @@ export function loadStoredConfig(): StoredConfig {
     return storedConfigCache;
   }
   try {
-    if (!fs.existsSync(CONFIG_FILE)) {
+    const configFile = resolveConfigFilePath();
+    if (!fs.existsSync(configFile)) {
       storedConfigCache = {};
       return storedConfigCache;
     }
-    const raw = fs.readFileSync(CONFIG_FILE, "utf8");
+    const raw = fs.readFileSync(configFile, "utf8");
     const parsed = JSON.parse(raw) as StoredConfig;
     storedConfigCache = parsed && typeof parsed === "object" ? parsed : {};
     return storedConfigCache;
@@ -139,14 +173,15 @@ export function loadStoredConfig(): StoredConfig {
 
 export function saveStoredConfig(update: StoredConfig): StoredConfig {
   ensureConfigDir();
+  const configFile = resolveConfigFilePath();
   const current = loadStoredConfig();
   const merged: StoredConfig = { ...current, ...update };
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(merged, null, 2), {
+  fs.writeFileSync(configFile, JSON.stringify(merged, null, 2), {
     encoding: "utf8",
     mode: 0o600,
   });
   try {
-    fs.chmodSync(CONFIG_FILE, 0o600);
+    fs.chmodSync(configFile, 0o600);
   } catch {
     // ignore on platforms without POSIX chmod
   }
@@ -307,7 +342,37 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
       stored.providerConcurrencyLimits?.["agy-acp"] ?? process.env.MAX_CONCURRENT_AGY,
       DEFAULT_PROVIDER_CONCURRENCY_LIMITS["agy-acp"],
     ),
+    "claude-code": clampConcurrency(
+      stored.providerConcurrencyLimits?.["claude-code"] ?? process.env.MAX_CONCURRENT_CLAUDE_CODE,
+      DEFAULT_PROVIDER_CONCURRENCY_LIMITS["claude-code"],
+    ),
   };
+
+  const storedClaudeBase = normalizeClaudeBaseUrl(stored.claudeCode?.baseUrl ?? "");
+  const envClaudeBase = normalizeClaudeBaseUrl(process.env.STUDIO_CLAUDE_BASE_URL ?? "");
+  const claudeBaseUrl = storedClaudeBase || envClaudeBase;
+  const claudeBaseUrlSource: ApiKeySource = storedClaudeBase
+    ? "config"
+    : envClaudeBase
+      ? "env"
+      : "none";
+
+  const storedClaudeToken = stored.claudeCode?.authToken?.trim() || "";
+  const envClaudeToken = process.env.STUDIO_CLAUDE_AUTH_TOKEN?.trim() || "";
+  const claudeAuthToken = storedClaudeToken || envClaudeToken;
+  const claudeAuthTokenSource: ApiKeySource = storedClaudeToken
+    ? "config"
+    : envClaudeToken
+      ? "env"
+      : "none";
+
+  const claudeAuthMode: ClaudeCodeAuthMode = stored.claudeCode?.authMode ?? "auto";
+  const claudeModels: ClaudeCodeModelOption[] =
+    Array.isArray(stored.claudeCode?.models) && stored.claudeCode.models.length > 0
+      ? stored.claudeCode.models.map((m) => ({ ...m }))
+      : DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
+  const claudeDefaultModel =
+    stored.claudeCode?.defaultModel?.trim() || claudeModels[0]?.id || "claude-sonnet-4-6";
 
   return {
     port,
@@ -341,6 +406,15 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     egressProxyUrl,
     egressProxySource,
     egressProxyRequired,
+    claudeCode: {
+      baseUrl: claudeBaseUrl,
+      baseUrlSource: claudeBaseUrlSource,
+      authToken: claudeAuthToken,
+      authTokenSource: claudeAuthTokenSource,
+      authMode: claudeAuthMode,
+      defaultModel: claudeDefaultModel,
+      models: claudeModels,
+    },
     sfHub: {
       url: envSfUrl || fallbackSfUrl || "http://127.0.0.1:8090",
       token: envSfToken || fallbackSfToken,
@@ -382,6 +456,24 @@ export function refreshRuntimeSecretsFromEnv(config: StudioRuntimeConfig): void 
       : envEgressRequiredRaw === "false" || envEgressRequiredRaw === "0"
         ? false
         : Boolean(stored.egressProxyRequired);
+
+  const storedClaudeBase = normalizeClaudeBaseUrl(stored.claudeCode?.baseUrl ?? "");
+  const envClaudeBase = normalizeClaudeBaseUrl(process.env.STUDIO_CLAUDE_BASE_URL ?? "");
+  config.claudeCode.baseUrl = storedClaudeBase || envClaudeBase;
+  config.claudeCode.baseUrlSource = storedClaudeBase
+    ? "config"
+    : envClaudeBase
+      ? "env"
+      : "none";
+
+  const storedClaudeToken = stored.claudeCode?.authToken?.trim() || "";
+  const envClaudeToken = process.env.STUDIO_CLAUDE_AUTH_TOKEN?.trim() || "";
+  config.claudeCode.authToken = storedClaudeToken || envClaudeToken;
+  config.claudeCode.authTokenSource = storedClaudeToken
+    ? "config"
+    : envClaudeToken
+      ? "env"
+      : "none";
 
   const envSfUrl = process.env.SF_HUB_URL?.trim().replace(/\/+$/, "");
   const envSfToken = process.env.SF_HUB_TOKEN?.trim();

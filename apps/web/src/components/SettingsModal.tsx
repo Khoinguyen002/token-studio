@@ -3,6 +3,7 @@ import {
   type AdapterStatus,
   type AgyNodeStatus,
   type AgyOrchestratorConfig,
+  type ClaudeCodeStatus,
   type CodexOpenAiStatus,
   type ConcurrencyProviderKey,
   type DiscoveredRule,
@@ -99,6 +100,10 @@ interface SettingsModalProps {
   onRefreshAgyStatus?: (force?: boolean) => void;
   onAgyHubChanged?: () => void;
   onAgyOrchestratorChanged?: (orchestrator: AgyOrchestratorConfig, status?: AgyNodeStatus) => void;
+  claudeCodeStatus?: ClaudeCodeStatus | null;
+  claudeCodeStatusLoading?: boolean;
+  onRefreshClaudeCodeStatus?: (force?: boolean) => void;
+  onClaudeCodeStatusChange?: (status: ClaudeCodeStatus) => void;
   nightDiscountActive: boolean;
   onRefreshModels?: () => Promise<void>;
   onExtensionsChanged?: () => void;
@@ -232,6 +237,10 @@ export function SettingsModal({
   onRefreshAgyStatus,
   onAgyHubChanged,
   onAgyOrchestratorChanged,
+  claudeCodeStatus = null,
+  claudeCodeStatusLoading = false,
+  onRefreshClaudeCodeStatus,
+  onClaudeCodeStatusChange,
   nightDiscountActive,
   onRefreshModels,
   onExtensionsChanged,
@@ -398,8 +407,9 @@ export function SettingsModal({
         tokenPlanModels: models,
         codexOpenAiStatus,
         agyStatus,
+        claudeCodeStatus,
       }),
-    [models, codexOpenAiStatus, agyStatus],
+    [models, codexOpenAiStatus, agyStatus, claudeCodeStatus],
   );
 
   const loadGlobalExtensions = useCallback(async (refresh = false) => {
@@ -552,6 +562,9 @@ export function SettingsModal({
           "agy-acp":
             s.providerConcurrencyLimits?.["agy-acp"] ??
             DEFAULT_PROVIDER_CONCURRENCY_LIMITS["agy-acp"],
+          "claude-code":
+            s.providerConcurrencyLimits?.["claude-code"] ??
+            DEFAULT_PROVIDER_CONCURRENCY_LIMITS["claude-code"],
         });
         setNodeOverrides(s.nodeOverrides ?? {});
         setInlineCodeColor(s.inlineCodeColor ?? "amber");
@@ -830,6 +843,10 @@ export function SettingsModal({
         "agy-acp": clampLimit(
           providerLimits["agy-acp"],
           DEFAULT_PROVIDER_CONCURRENCY_LIMITS["agy-acp"],
+        ),
+        "claude-code": clampLimit(
+          providerLimits["claude-code"],
+          DEFAULT_PROVIDER_CONCURRENCY_LIMITS["claude-code"],
         ),
       };
       setProviderLimits(sanitizedLimits);
@@ -1217,7 +1234,7 @@ export function SettingsModal({
                       Độc lập từng provider — không chặn chéo nhau
                     </span>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                     {(
                       [
                         {
@@ -1229,6 +1246,11 @@ export function SettingsModal({
                           key: "codex-openai" as ConcurrencyProviderKey,
                           label: "Codex",
                           hint: "Mặc định 4 · ChatGPT / OpenAI",
+                        },
+                        {
+                          key: "claude-code" as ConcurrencyProviderKey,
+                          label: "Claude Code",
+                          hint: "Mặc định 4 · Anthropic / API",
                         },
                         {
                           key: "codex" as ConcurrencyProviderKey,
@@ -1317,6 +1339,10 @@ export function SettingsModal({
                 onCodexOpenAiStatusChange={onCodexOpenAiStatusChange}
                 onAgyHubChanged={onAgyHubChanged}
                 onAgyOrchestratorChanged={onAgyOrchestratorChanged}
+                claudeCodeStatus={claudeCodeStatus}
+                claudeCodeLoading={claudeCodeStatusLoading}
+                onRefreshClaudeCode={onRefreshClaudeCodeStatus}
+                onClaudeCodeStatusChange={onClaudeCodeStatusChange}
                 onSaved={onSaved}
                 onToast={onToast}
               />

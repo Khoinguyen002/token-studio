@@ -77,6 +77,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultAdapter: config.defaultAdapter,
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
+      claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       nodeOverrides: config.nodeOverrides,
       inlineCodeColor: config.inlineCodeColor,
       inlineCodeCustomColor: config.inlineCodeCustomColor,
@@ -117,6 +118,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultAdapter: config.defaultAdapter,
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
+      claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       systemPrompt: config.systemPrompt,
       maxConcurrentAgents: config.maxConcurrentAgents,
       providerConcurrencyLimits: config.providerConcurrencyLimits,
@@ -237,6 +239,9 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
         ...(d.providerConcurrencyLimits?.["agy-acp"] !== undefined
           ? { "agy-acp": d.providerConcurrencyLimits["agy-acp"] }
           : {}),
+        ...(d.providerConcurrencyLimits?.["claude-code"] !== undefined
+          ? { "claude-code": d.providerConcurrencyLimits["claude-code"] }
+          : {}),
       };
       config.providerConcurrencyLimits = nextLimits;
       config.maxConcurrentAgents = nextLimits.codex;
@@ -320,6 +325,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultAdapter: config.defaultAdapter,
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
+      claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       systemPrompt: config.systemPrompt,
       maxConcurrentAgents: config.maxConcurrentAgents,
       providerConcurrencyLimits: config.providerConcurrencyLimits,
