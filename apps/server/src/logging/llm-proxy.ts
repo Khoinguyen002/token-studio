@@ -542,6 +542,104 @@ export function isReasoningEffortBadRequest(httpStatus: number, errorBody: strin
   return httpStatus === 400 && /reasoning[._]effort/i.test(errorBody);
 }
 
+export function isOfficialAnthropicHost(hostname: string): boolean {
+  return hostname.trim().toLowerCase() === "api.anthropic.com";
+}
+
+function toAnthropicContentBlocks(
+  content: unknown,
+  wrapSystemReminder: boolean,
+): Array<Record<string, unknown>> {
+  if (typeof content === "string") {
+    if (!wrapSystemReminder) {
+      return [{ type: "text", text: content }];
+    }
+    return content.length > 0
+      ? [{ type: "text", text: `<system-reminder>\n${content}\n</system-reminder>` }]
+      : [];
+  }
+  if (Array.isArray(content)) {
+    const out: Array<Record<string, unknown>> = [];
+    for (const blk of content) {
+      if (!isPlainRecord(blk)) continue;
+      if (!wrapSystemReminder) {
+        out.push({ ...blk });
+      } else if (blk.type === "text" && typeof blk.text === "string") {
+        out.push({
+          ...blk,
+          type: "text",
+          text: `<system-reminder>\n${blk.text}\n</system-reminder>`,
+        });
+      } else {
+        out.push({ ...blk });
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
+/**
+ * Folds mid-conversation `role: "system"` messages injected by newer Claude Code
+ * CLIs into adjacent `role: "user"` `<system-reminder>` blocks when forwarding
+ * to non-official Anthropic gateways, preventing gateways from hoisting dynamic
+ * per-step text into top-level `system[]` and breaking prompt caching.
+ */
+export function normalizeAnthropicGatewayRequest(
+  body: Record<string, unknown>,
+): { body: Record<string, unknown>; mutated: boolean } {
+  if (!Array.isArray(body.messages)) {
+    return { body, mutated: false };
+  }
+  const hasMidSystem = body.messages.some((m) => isPlainRecord(m) && m.role === "system");
+  if (!hasMidSystem) {
+    return { body, mutated: false };
+  }
+
+  const nextMessages: unknown[] = [];
+  let lastWasSyntheticSystemUser = false;
+
+  for (const rawMsg of body.messages) {
+    if (isPlainRecord(rawMsg) && rawMsg.role === "system") {
+      const sysBlocks = toAnthropicContentBlocks(rawMsg.content, true);
+      if (sysBlocks.length === 0) continue;
+      const prev = nextMessages[nextMessages.length - 1];
+      if (isPlainRecord(prev) && prev.role === "user") {
+        const prevBlocks = toAnthropicContentBlocks(prev.content, false);
+        nextMessages[nextMessages.length - 1] = {
+          ...prev,
+          role: "user",
+          content: [...prevBlocks, ...sysBlocks],
+        };
+      } else {
+        nextMessages.push({
+          role: "user",
+          content: sysBlocks,
+        });
+        lastWasSyntheticSystemUser = true;
+      }
+    } else if (lastWasSyntheticSystemUser && isPlainRecord(rawMsg) && rawMsg.role === "user") {
+      const synth = nextMessages[nextMessages.length - 1] as Record<string, unknown>;
+      const synthBlocks = toAnthropicContentBlocks(synth.content, false);
+      const userBlocks = toAnthropicContentBlocks(rawMsg.content, false);
+      nextMessages[nextMessages.length - 1] = {
+        ...rawMsg,
+        role: "user",
+        content: [...userBlocks, ...synthBlocks],
+      };
+      lastWasSyntheticSystemUser = false;
+    } else {
+      nextMessages.push(rawMsg);
+      lastWasSyntheticSystemUser = false;
+    }
+  }
+
+  return {
+    body: { ...body, messages: nextMessages },
+    mutated: true,
+  };
+}
+
 function decodeUpstreamStream(res: http.IncomingMessage): Readable {
   const contentEncoding = String(res.headers["content-encoding"] ?? "").toLowerCase();
   if (contentEncoding.includes("gzip")) {
@@ -876,6 +974,20 @@ export class LlmProxyManager {
 
     if (inference && provider === "openai" && parsedReqJson) {
       const normalized = normalizeOpenAiReasoningRequest(parsedReqJson);
+      if (normalized.mutated) {
+        parsedReqJson = normalized.body;
+        rawBody = Buffer.from(JSON.stringify(parsedReqJson), "utf8");
+        outgoingHeaders["content-length"] = String(rawBody.length);
+      }
+    }
+
+    if (
+      inference &&
+      provider === "anthropic" &&
+      parsedReqJson &&
+      !isOfficialAnthropicHost(upstreamUrl.hostname)
+    ) {
+      const normalized = normalizeAnthropicGatewayRequest(parsedReqJson);
       if (normalized.mutated) {
         parsedReqJson = normalized.body;
         rawBody = Buffer.from(JSON.stringify(parsedReqJson), "utf8");

@@ -25,7 +25,7 @@ import { invalidateStoredConfigCache } from "../../dist/config.js";
 import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
 import { StudioRepository } from "../../dist/db/repository.js";
 import { LoggerBus } from "../../dist/logging/bus.js";
-import { LlmProxyManager } from "../../dist/logging/llm-proxy.js";
+import { LlmProxyManager, normalizeAnthropicGatewayRequest } from "../../dist/logging/llm-proxy.js";
 import { maskSecretValue, redactString } from "../../dist/logging/redact.js";
 import { LogStore } from "../../dist/logging/store.js";
 import { registerClaudeCodeRoutes } from "../../dist/routes/claude-code.js";
@@ -268,6 +268,7 @@ test("LlmProxyManager routes dynamic claude-code upstreamBaseUrl & authHeaderMod
         url: req.url,
         authorization: req.headers.authorization,
         xApiKey: req.headers["x-api-key"],
+        body: raw ? JSON.parse(raw) : null,
       });
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       res.write(
@@ -394,6 +395,50 @@ test("LlmProxyManager routes dynamic claude-code upstreamBaseUrl & authHeaderMod
     assert.equal(captured[1].url, "/v1/messages");
     assert.equal(captured[1].xApiKey, "sk-ant-secret-xyz");
     assert.equal(captured[1].authorization, undefined);
+
+    // Case 3: Non-official Anthropic gateway folds mid-conversation role="system" into user <system-reminder>
+    const ac3 = new AbortController();
+    const cfg3 = proxyManager.issueTurnProxyConfig({
+      sessionId: "sess-c3",
+      turnId: "turn-c3",
+      traceId: "trace-c3",
+      adapterId: "claude-code",
+      realApiKey: "sk-gamikey-secret-abc",
+      upstreamBaseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+      authHeaderMode: "bearer",
+      turnAbortSignal: ac3.signal,
+    });
+
+    const res3 = await fetch(`${cfg3.anthropicBaseUrl}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${cfg3.ephemeralToken}`,
+      },
+      body: JSON.stringify({
+        model: "claude-haiku-5-5",
+        stream: true,
+        messages: [
+          { role: "user", content: "Hi" },
+          {
+            role: "system",
+            content: [{ type: "text", text: "# Env", cache_control: { type: "ephemeral" } }],
+            output_config: { effort: "high" },
+          },
+        ],
+      }),
+    });
+    assert.equal(res3.status, 200);
+    await res3.text();
+    proxyManager.releaseTurnProxyConfig(cfg3.ephemeralToken);
+
+    assert.equal(captured[2].body.messages.length, 1);
+    assert.equal(captured[2].body.messages[0].role, "user");
+    assert.equal(captured[2].body.messages[0].output_config, undefined);
+    assert.deepEqual(captured[2].body.messages[0].content, [
+      { type: "text", text: "Hi" },
+      { type: "text", text: "<system-reminder>\n# Env\n</system-reminder>", cache_control: { type: "ephemeral" } },
+    ]);
   } finally {
     proxyManager.disposeAll();
     await new Promise((resolve) => proxyServer.close(resolve));
@@ -401,6 +446,94 @@ test("LlmProxyManager routes dynamic claude-code upstreamBaseUrl & authHeaderMod
     store.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("normalizeAnthropicGatewayRequest folds mid-conversation system messages while keeping cache prefixes byte-identical", () => {
+  // 1) No-op when messages contain no role="system"
+  const cleanPayload = {
+    model: "claude-haiku-5-5",
+    messages: [
+      { role: "user", content: "Hello" },
+      { role: "assistant", content: [{ type: "text", text: "Hi" }] },
+    ],
+  };
+  const noop = normalizeAnthropicGatewayRequest(cleanPayload);
+  assert.equal(noop.mutated, false);
+  assert.equal(noop.body, cleanPayload);
+
+  // 2) Step 1 vs Step 2 prefix invariance (trailing <total_tokens> + # Env)
+  const step1 = normalizeAnthropicGatewayRequest({
+    model: "claude-haiku-5-5",
+    messages: [
+      { role: "user", content: "Hi" },
+      {
+        role: "system",
+        content: [{ type: "text", text: "# Env", cache_control: { type: "ephemeral" } }],
+        output_config: { effort: "high" },
+      },
+    ],
+  });
+  const step2 = normalizeAnthropicGatewayRequest({
+    model: "claude-haiku-5-5",
+    messages: [
+      { role: "user", content: "Hi" },
+      { role: "system", content: "# Env", output_config: { effort: "high" } },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "n", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+      {
+        role: "system",
+        content: [
+          {
+            type: "text",
+            text: "<total_tokens>15000000 tokens left</total_tokens>",
+            cache_control: { type: "ephemeral" },
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(step1.mutated, true);
+  assert.equal(step2.mutated, true);
+  assert.equal(
+    step1.body.messages.some((m) => m.role === "system"),
+    false,
+  );
+  assert.equal(
+    step2.body.messages.some((m) => m.role === "system"),
+    false,
+  );
+  assert.equal(step1.body.messages[0].output_config, undefined);
+
+  const stripCacheControl = (msg) => ({
+    ...msg,
+    content: msg.content.map(({ cache_control: _cc, ...rest }) => rest),
+  });
+  assert.deepEqual(stripCacheControl(step1.body.messages[0]), stripCacheControl(step2.body.messages[0]));
+  assert.deepEqual(step2.body.messages[2].content, [
+    { type: "tool_result", tool_use_id: "t1", content: "ok" },
+    {
+      type: "text",
+      text: "<system-reminder>\n<total_tokens>15000000 tokens left</total_tokens>\n</system-reminder>",
+      cache_control: { type: "ephemeral" },
+    },
+  ]);
+
+  // 3) Standalone role="system" at index 0 merges before following user message with tool_result first
+  const leadingSys = normalizeAnthropicGatewayRequest({
+    model: "claude-haiku-5-5",
+    messages: [
+      { role: "system", content: "Notice A" },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: "done" }] },
+    ],
+  });
+  assert.equal(leadingSys.mutated, true);
+  assert.equal(leadingSys.body.messages.length, 1);
+  assert.equal(leadingSys.body.messages[0].role, "user");
+  assert.deepEqual(leadingSys.body.messages[0].content, [
+    { type: "tool_result", tool_use_id: "t2", content: "done" },
+    { type: "text", text: "<system-reminder>\nNotice A\n</system-reminder>" },
+  ]);
 });
 
 test("ClaudeCodeAdapter enforces Pure Hub flags, isolated config dir, MCP cleanup, and parses stream-json events", async () => {
