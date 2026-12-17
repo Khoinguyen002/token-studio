@@ -274,7 +274,7 @@ export class ClaudeCodeAdapter implements AgentEngine {
     }
 
     const isRemoteHub = Boolean(input.nodeMcp);
-    // Remote node sessions strip local VPS tools (`--tools ""`) and enforce
+    // Remote node sessions strip local FS/shell tools (`--tools "WebSearch,WebFetch"`) and enforce
     // `plan` / `acceptEdits` / `bypassPermissions` server-side inside Hub MCPs.
     // CLI-side `bypassPermissions` ensures read-only Hub MCP tools (e.g. `node_read`)
     // execute smoothly even in Read-Only chat mode.
@@ -301,7 +301,7 @@ export class ClaudeCodeAdapter implements AgentEngine {
     ];
 
     if (isRemoteHub) {
-      args.push("--tools", "");
+      args.push("--tools", "WebSearch,WebFetch");
     }
     if (tempMcpPath) {
       args.push(`--mcp-config=${tempMcpPath}`, "--strict-mcp-config");

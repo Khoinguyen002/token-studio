@@ -514,7 +514,7 @@ for (const l of lines) process.stdout.write(JSON.stringify(l) + "\\n");
     const cap = JSON.parse(fs.readFileSync(capturedLog, "utf8"));
     // Pure Hub flags & env checks
     assert.ok(cap.args.includes("--tools"));
-    assert.equal(cap.args[cap.args.indexOf("--tools") + 1], "");
+    assert.equal(cap.args[cap.args.indexOf("--tools") + 1], "WebSearch,WebFetch");
     assert.ok(cap.args.includes("--strict-mcp-config"));
     assert.ok(cap.args.includes("--effort"));
     assert.equal(cap.args[cap.args.indexOf("--effort") + 1], "high");
