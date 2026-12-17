@@ -299,7 +299,12 @@ export class BackgroundTaskManager {
       }
     }
 
-    if (handle.patternRegex && !handle.patternMatched) {
+    if (
+      handle.patternRegex &&
+      !handle.patternMatched &&
+      !handle.killedIntentionally &&
+      !this.shuttingDown
+    ) {
       handle.lineRemainder += chunk.toString("utf8");
       if (handle.lineRemainder.length > 16384) {
         handle.lineRemainder = handle.lineRemainder.slice(-16384);

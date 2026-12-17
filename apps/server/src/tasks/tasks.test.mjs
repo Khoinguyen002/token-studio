@@ -19,6 +19,7 @@ import { ScheduleManager } from "../../dist/tasks/schedule-manager.js";
 import { BackgroundTaskManager, validateSafeWakePattern } from "../../dist/tasks/task-manager.js";
 import { WakeupDispatcher } from "../../dist/tasks/wakeup-dispatcher.js";
 import { AgentSessionManager } from "../../dist/agent/sessions.js";
+import { registerTaskRoutes } from "../../dist/routes/tasks.js";
 import { ConcurrencySemaphore } from "@studio/adapters";
 
 function createTestEnv() {
@@ -962,5 +963,547 @@ test("TaskMcpServer aligns and clamps waitMsBeforeAsync between 500 and 15000", 
     srv.closeAllConnections?.();
     await new Promise((resolve) => srv.close(() => resolve()));
     env.cleanup();
+  }
+});
+
+async function createTaskWakeupHarness({ coalesceMs = 80, sfClient = undefined } = {}) {
+  const env = createTestEnv();
+  const state = {
+    busy: false,
+    paused: false,
+    hasQueue: false,
+    clearQueuePausedCalls: 0,
+    wakeupTurns: [],
+    broadcasts: [],
+    patternMatchedEvents: [],
+    finishedEvents: [],
+  };
+
+  const sm = new ScheduleManager({
+    repo: env.repo,
+    callbacks: {
+      onJobFired: (job) => wd.enqueueScheduleFired(job),
+    },
+  });
+
+  let wd;
+  const tm = new BackgroundTaskManager({
+    repo: env.repo,
+    tasksRoot: env.tasksRoot,
+    allowLocalExecution: true,
+    sfClient,
+    callbacks: {
+      onTaskFinished: (task, tail) => {
+        state.finishedEvents.push({ task, tail });
+        wd.enqueueTaskFinished(task, tail);
+      },
+      onPatternMatched: (task, snippet, tail) => {
+        state.patternMatchedEvents.push({ task, snippet, tail });
+        wd.enqueueTaskPatternMatched(task, snippet, tail);
+      },
+    },
+  });
+
+  wd = new WakeupDispatcher({
+    repo: env.repo,
+    scheduleManager: sm,
+    coalesceMs,
+    maxAutoWakeups: 5,
+    host: {
+      isSessionBusy: () => state.busy,
+      isQueuePaused: () => state.paused,
+      clearQueuePaused: () => {
+        state.clearQueuePausedCalls += 1;
+        state.paused = false;
+      },
+      hasQueuedMessages: () => state.hasQueue,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "sk-sp-test-key" }),
+      runWakeupTurn: async (p) => {
+        state.wakeupTurns.push(p);
+        wd.onTurnFinished(p.sessionId);
+      },
+      broadcast: (ev) => state.broadcasts.push(ev),
+    },
+  });
+
+  const mcpServer = new TaskMcpServer({
+    portProvider: () => port,
+    taskManager: tm,
+    scheduleManager: sm,
+    wakeupDispatcher: wd,
+  });
+
+  const app = new Hono();
+  app.all("/internal/mcp", (c) => mcpServer.handleRequest(c));
+  registerTaskRoutes(app, /** @type {any} */ ({
+    repo: env.repo,
+    taskManager: tm,
+    scheduleManager: sm,
+    wakeupDispatcher: wd,
+  }));
+
+  const srv = http.createServer(getRequestListener(app.fetch));
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const port = srv.address().port;
+
+  const tok = mcpServer.registerTurnToken({
+    sessionId: env.session.id,
+    turnId: "t-harness-1",
+    workDir: env.workDir,
+    permissionMode: "acceptEdits",
+  });
+
+  const callMcp = async (name, args, bearer = tok.bearerToken) => {
+    const res = await fetch(`http://127.0.0.1:${port}/internal/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    });
+    assert.equal(res.status, 200);
+    const rpc = await res.json();
+    const text = rpc.result?.content?.[0]?.text ?? "";
+    return {
+      isError: Boolean(rpc.result?.isError),
+      text,
+      data: rpc.result?.isError ? null : JSON.parse(text),
+    };
+  };
+
+  return {
+    env,
+    sm,
+    tm,
+    wd,
+    mcpServer,
+    port,
+    tok,
+    state,
+    callMcp,
+    async cleanup() {
+      mcpServer.disposeAll();
+      wd.disposeAll();
+      sm.shutdownAll();
+      await tm.shutdownAll(1000);
+      srv.closeAllConnections?.();
+      await new Promise((resolve) => srv.close(() => resolve()));
+      env.cleanup();
+    },
+  };
+}
+
+test("Background task wakeup dedup: MCP EOF status consumes stale finish wakeup vs positive control", async () => {
+  const h = await createTaskWakeupHarness();
+  try {
+    // 1. Regression incident: task finishes while turn is busy, agent reads EOF status in same turn -> NO wakeup turn
+    h.state.busy = true;
+    const started = await h.callMcp("run_background_command", {
+      command: "sleep 0.7; echo DONE_TASK_WAKEUP",
+      summary: "Borderline command",
+      waitMsBeforeAsync: 500,
+    });
+    assert.equal(started.isError, false);
+    assert.equal(started.data.backgrounded, true);
+    const taskId = started.data.taskId;
+
+    await waitUntil(() => h.tm.getTask(taskId)?.status === "completed");
+    const statusRes = await h.callMcp("manage_task", {
+      action: "status",
+      taskId,
+      fromOffset: 0,
+    });
+    assert.equal(statusRes.isError, false);
+    assert.equal(statusRes.data.task.status, "completed");
+    assert.equal(statusRes.data.nextOffset, statusRes.data.logBytes);
+
+    h.state.busy = false;
+    h.wd.onTurnFinished(h.env.session.id);
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    assert.equal(h.state.wakeupTurns.length, 0);
+    assert.equal(h.wd.notifyUserTurn(h.env.session.id), null);
+
+    // 2. Positive control: without reading status, finishing wakes the session once
+    h.state.busy = true;
+    const control = await h.callMcp("run_background_command", {
+      command: "sleep 0.7; echo POS_CTRL_OK",
+      summary: "Uninspected command",
+      waitMsBeforeAsync: 500,
+    });
+    assert.equal(control.data.backgrounded, true);
+    const ctrlId = control.data.taskId;
+
+    await waitUntil(() => h.tm.getTask(ctrlId)?.status === "completed");
+    h.state.busy = false;
+    h.wd.onTurnFinished(h.env.session.id);
+    await waitUntil(() => h.state.wakeupTurns.length === 1);
+    assert.match(h.state.wakeupTurns[0].prompt, new RegExp(ctrlId));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("Background task wakeup dedup: partial read keeps notification while EOF incremental and default tail consume", async () => {
+  const h = await createTaskWakeupHarness();
+  const payloadCmd = `sleep 0.7; ${JSON.stringify(process.execPath)} -e 'process.stdout.write("A".repeat(12000))'`;
+  try {
+    // 1. Partial incremental read (nextOffset < logBytes) keeps wakeup pending
+    h.state.busy = true;
+    const rPartial = await h.callMcp("run_background_command", {
+      command: payloadCmd,
+      summary: "Large partial task",
+      waitMsBeforeAsync: 500,
+    });
+    const idPartial = rPartial.data.taskId;
+    await waitUntil(() => h.tm.getTask(idPartial)?.status === "completed");
+
+    const chunk1 = await h.callMcp("manage_task", {
+      action: "status",
+      taskId: idPartial,
+      fromOffset: 0,
+      tailBytes: 1024,
+    });
+    assert.equal(chunk1.data.nextOffset, 1024);
+    assert.ok(chunk1.data.nextOffset < chunk1.data.logBytes);
+
+    h.state.busy = false;
+    h.wd.onTurnFinished(h.env.session.id);
+    await waitUntil(() => h.state.wakeupTurns.length === 1);
+    assert.match(h.state.wakeupTurns[0].prompt, new RegExp(idPartial));
+
+    // 2. Multi-chunk incremental read consumes only once EOF is reached
+    h.state.busy = true;
+    const rIncr = await h.callMcp("run_background_command", {
+      command: payloadCmd,
+      summary: "Large incremental task",
+      waitMsBeforeAsync: 500,
+    });
+    const idIncr = rIncr.data.taskId;
+    await waitUntil(() => h.tm.getTask(idIncr)?.status === "completed");
+
+    const part1 = await h.callMcp("manage_task", {
+      action: "status",
+      taskId: idIncr,
+      fromOffset: 0,
+      tailBytes: 6000,
+    });
+    assert.ok(part1.data.nextOffset < part1.data.logBytes);
+
+    const part2 = await h.callMcp("manage_task", {
+      action: "status",
+      taskId: idIncr,
+      fromOffset: part1.data.nextOffset,
+      tailBytes: 8000,
+    });
+    assert.equal(part2.data.nextOffset, part2.data.logBytes);
+    assert.equal(h.wd.notifyUserTurn(h.env.session.id), null);
+
+    // 3. Default tail read (>8 KiB log with omitted fromOffset) reads to EOF and consumes
+    const rTail = await h.callMcp("run_background_command", {
+      command: payloadCmd,
+      summary: "Large default tail task",
+      waitMsBeforeAsync: 500,
+    });
+    const idTail = rTail.data.taskId;
+    await waitUntil(() => h.tm.getTask(idTail)?.status === "completed");
+
+    const tailRes = await h.callMcp("manage_task", {
+      action: "status",
+      taskId: idTail,
+    });
+    assert.equal(tailRes.data.nextOffset, tailRes.data.logBytes);
+    assert.equal(h.wd.notifyUserTurn(h.env.session.id), null);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("WakeupDispatcher.consumeTaskNotifications isolates sessions/items, syncs paused count, preserves manual Stop, and keeps timer rules", async () => {
+  const env = createTestEnv();
+  const sess2 = env.repo.createSession({
+    kind: "conversation",
+    projectId: null,
+    workDir: env.workDir,
+    isScratch: false,
+    title: "Session 2",
+    adapterId: "codex",
+    model: "qwen4-max-preview",
+    permissionMode: "acceptEdits",
+  });
+  let paused = true;
+  let clearQueuePausedCalls = 0;
+  const wakeupTurns = [];
+  const broadcasts = [];
+
+  const sm = new ScheduleManager({ repo: env.repo });
+  const wd = new WakeupDispatcher({
+    repo: env.repo,
+    scheduleManager: sm,
+    coalesceMs: 50,
+    host: {
+      isSessionBusy: () => false,
+      isQueuePaused: () => paused,
+      clearQueuePaused: () => {
+        clearQueuePausedCalls += 1;
+        paused = false;
+      },
+      hasQueuedMessages: () => false,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "sk-sp-test-key" }),
+      runWakeupTurn: async (p) => {
+        wakeupTurns.push(p);
+        wd.onTurnFinished(p.sessionId);
+      },
+      broadcast: (ev) => broadcasts.push(ev),
+    },
+  });
+
+  const makeTaskSummary = (sessionId, id) => ({
+    id,
+    sessionId,
+    kind: "command",
+    summary: id,
+    command: `echo ${id}`,
+    cwd: env.workDir,
+    tty: false,
+    status: "completed",
+    exitCode: 0,
+    wakeOnExit: true,
+    patternMatched: false,
+    logBytes: 10,
+    startedAt: Date.now() - 100,
+    finishedAt: Date.now(),
+  });
+
+  try {
+    const sid = env.session.id;
+    const sid2 = sess2.id;
+
+    // 1. Timer cancelOn fires during enqueueTaskFinished; timers created AFTER completion stay active
+    const tAny = sm.createSchedule({ sessionId: sid, durationSeconds: 20, prompt: "any", cancelOn: "any" });
+    const tMatch = sm.createSchedule({ sessionId: sid, durationSeconds: 20, prompt: "match", cancelOn: "task_A" });
+
+    wd.enqueueTaskPatternMatched(makeTaskSummary(sid, "task_A"), "READY", "READY");
+    wd.enqueueTaskFinished(makeTaskSummary(sid, "task_A"), "done A");
+    const tAfter = sm.createSchedule({ sessionId: sid, durationSeconds: 20, prompt: "after", cancelOn: "task_other" });
+
+    assert.equal(env.repo.getScheduledJob(tAny.id).status, "cancelled");
+    assert.equal(env.repo.getScheduledJob(tMatch.id).status, "cancelled");
+    assert.equal(env.repo.getScheduledJob(tAfter.id).status, "active");
+
+    wd.enqueueTaskFinished(makeTaskSummary(sid, "task_B"), "done B");
+    wd.enqueueScheduleFired({
+      id: "sched_keep",
+      sessionId: sid,
+      kind: "timer",
+      status: "active",
+      prompt: "keep schedule",
+      firedCount: 1,
+      isDaemon: false,
+      createdAt: Date.now(),
+    });
+    env.repo.createSession({
+      id: "sub_keep",
+      kind: "conversation",
+      projectId: null,
+      workDir: env.workDir,
+      isScratch: false,
+      title: "Sub",
+      adapterId: "codex",
+      model: "qwen4-max-preview",
+      permissionMode: "acceptEdits",
+      sessionType: "sub",
+      parentSessionId: sid,
+      subagentRole: "Reviewer",
+    });
+    wd.enqueueSubagentFinished({
+      parentSessionId: sid,
+      subagentId: "sub_keep",
+      role: "Reviewer",
+      title: "Sub",
+      adapterId: "codex",
+      model: "qwen4-max-preview",
+      turnSeq: 1,
+      status: "completed",
+      text: "done sub",
+      durationMs: 500,
+    });
+
+    await waitUntil(() => wd.getPausedState(sid)?.pendingCount === 5);
+
+    // Wrong session or wrong task ID must not alter anything
+    assert.equal(wd.consumeTaskNotifications(sid2, "task_A"), 0);
+    assert.equal(wd.consumeTaskNotifications(sid, "task_missing"), 0);
+    assert.equal(wd.getPausedState(sid)?.pendingCount, 5);
+
+    // Consume only task_A pattern
+    assert.equal(wd.consumeTaskNotifications(sid, "task_A", { finished: false, pattern: true }), 1);
+    assert.equal(wd.getPausedState(sid)?.pendingCount, 4);
+    assert.equal(broadcasts[broadcasts.length - 1].pendingCount, 4);
+
+    // Consume task_A finished; task_B, sched_keep, sub_keep remain intact
+    assert.equal(wd.consumeTaskNotifications(sid, "task_A"), 1);
+    assert.equal(wd.getPausedState(sid)?.pendingCount, 3);
+    assert.equal(env.repo.getScheduledJob(tAfter.id).status, "active");
+
+    // Verify subagent consume decrements too and remaining task_B + sched_keep survive
+    assert.equal(wd.consumeSubagentNotifications(sid, "sub_keep", { upToTurnSeq: 1 }), 1);
+    assert.equal(wd.getPausedState(sid)?.pendingCount, 2);
+    const merged = wd.notifyUserTurn(sid);
+    assert.ok(merged);
+    assert.match(merged, /task_B/);
+    assert.match(merged, /sched_keep/);
+    assert.doesNotMatch(merged, /task_A/);
+    assert.doesNotMatch(merged, /sub_keep/);
+
+    // 2. Paused session pruned 2 -> 1 -> 0 emits wakeup_paused updates, clears paused state, and preserves manual Stop
+    wd.enqueueTaskFinished(makeTaskSummary(sid2, "task_C"), "done C");
+    wd.enqueueTaskFinished(makeTaskSummary(sid2, "task_D"), "done D");
+    await waitUntil(() => wd.getPausedState(sid2)?.pendingCount === 2);
+
+    assert.equal(wd.consumeTaskNotifications(sid2, "task_C"), 1);
+    assert.equal(wd.getPausedState(sid2)?.pendingCount, 1);
+    assert.equal(broadcasts[broadcasts.length - 1].sessionId, sid2);
+    assert.equal(broadcasts[broadcasts.length - 1].pendingCount, 1);
+
+    assert.equal(wd.consumeTaskNotifications(sid2, "task_D"), 1);
+    assert.equal(wd.getPausedState(sid2), null);
+    assert.deepEqual(broadcasts[broadcasts.length - 1], {
+      type: "wakeup_paused",
+      sessionId: sid2,
+      reason: "",
+      pendingCount: 0,
+    });
+    assert.equal(clearQueuePausedCalls, 0);
+
+    // Flush timer must have been cleared (unpausing does not flush empty queue)
+    paused = false;
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    assert.equal(wakeupTurns.length, 0);
+  } finally {
+    wd.disposeAll();
+    sm.shutdownAll();
+    env.cleanup();
+  }
+});
+
+test("Late pattern after kill guard, MCP/HTTP kill consume, and negative paths preserve pending wakeups", async () => {
+  let capturedStreamCbs = null;
+  const fakeSfClient = {
+    async openExecStream(_nodeId, opts) {
+      capturedStreamCbs = opts;
+      return {
+        closed: false,
+        writeStdin() {},
+        closeStdin() {},
+        cancel() {
+          // Deliberately stay open briefly to simulate late output arriving after killTask() sets killedIntentionally
+        },
+      };
+    },
+  };
+
+  const h = await createTaskWakeupHarness({ sfClient: fakeSfClient });
+  try {
+    const sid = h.env.session.id;
+
+    // 1. Late pattern emission after killTask() must NOT trigger onPatternMatched
+    const remote = await h.tm.startCommand({
+      sessionId: sid,
+      nodeId: "n-1",
+      command: "serve",
+      cwd: "",
+      summary: "Remote daemon",
+      waitMsBeforeAsync: 500,
+      wakeOnPattern: "READY",
+    });
+    assert.equal(remote.backgrounded, true);
+
+    const killPromise = h.tm.killTask(remote.task.id, sid);
+    capturedStreamCbs.onStdout(Buffer.from("READY\n"));
+    capturedStreamCbs.onExit(137);
+    await killPromise;
+
+    assert.equal(h.state.patternMatchedEvents.length, 0);
+    assert.equal(h.state.finishedEvents.length, 0);
+    assert.equal(h.wd.notifyUserTurn(sid), null);
+
+    // 2. MCP kill consumes pending task_pattern notification
+    h.state.busy = true;
+    const mcpPatternTask = await h.callMcp("run_background_command", {
+      command: "sleep 0.7; echo MCP_READY; sleep 30",
+      summary: "MCP daemon",
+      waitMsBeforeAsync: 500,
+      wakeOnPattern: "MCP_READY",
+    });
+    const mcpId = mcpPatternTask.data.taskId;
+    await waitUntil(() => h.tm.getTask(mcpId)?.patternMatched === true);
+
+    const mcpKill = await h.callMcp("manage_task", { action: "kill", taskId: mcpId });
+    assert.equal(mcpKill.isError, false);
+    assert.equal(h.wd.notifyUserTurn(sid), null);
+
+    // 3. HTTP POST /api/tasks/:taskId/kill consumes pending task_pattern notification
+    const httpPatternTask = await h.callMcp("run_background_command", {
+      command: "sleep 0.7; echo HTTP_READY; sleep 30",
+      summary: "HTTP daemon",
+      waitMsBeforeAsync: 500,
+      wakeOnPattern: "HTTP_READY",
+    });
+    const httpId = httpPatternTask.data.taskId;
+    await waitUntil(() => h.tm.getTask(httpId)?.patternMatched === true);
+
+    const httpKillRes = await fetch(`http://127.0.0.1:${h.port}/api/tasks/${httpId}/kill`, {
+      method: "POST",
+    });
+    assert.equal(httpKillRes.status, 200);
+    assert.equal(h.wd.notifyUserTurn(sid), null);
+
+    // 4. Negative paths must NOT consume: list, HTTP log poll, permission-denied kill (plan), send_input
+    const planTok = h.mcpServer.registerTurnToken({
+      sessionId: sid,
+      turnId: "t-plan",
+      workDir: h.env.workDir,
+      permissionMode: "plan",
+    });
+
+    const negFinish = await h.callMcp("run_background_command", {
+      command: "sleep 0.7; echo NEG_DONE",
+      summary: "Neg finished",
+      waitMsBeforeAsync: 500,
+    });
+    const negFinishId = negFinish.data.taskId;
+    await waitUntil(() => h.tm.getTask(negFinishId)?.status === "completed");
+
+    const listRes = await h.callMcp("manage_task", { action: "list" });
+    assert.equal(listRes.isError, false);
+
+    const httpLogRes = await fetch(`http://127.0.0.1:${h.port}/api/tasks/${negFinishId}/log`);
+    assert.equal(httpLogRes.status, 200);
+
+    const planKillRes = await h.callMcp("manage_task", { action: "kill", taskId: negFinishId }, planTok.bearerToken);
+    assert.equal(planKillRes.isError, true);
+    assert.match(planKillRes.text, /Permission denied/);
+
+    const negPattern = await h.callMcp("run_background_command", {
+      command: "sleep 0.7; echo INPUT_READY; sleep 30",
+      summary: "Neg input pattern",
+      waitMsBeforeAsync: 500,
+      wakeOnPattern: "INPUT_READY",
+    });
+    const negPatternId = negPattern.data.taskId;
+    await waitUntil(() => h.tm.getTask(negPatternId)?.patternMatched === true);
+
+    const sendRes = await h.callMcp("manage_task", {
+      action: "send_input",
+      taskId: negPatternId,
+      input: "ping\n",
+    });
+    assert.equal(sendRes.isError, false);
+
+    // Both pending notifications must still be intact before merging via notifyUserTurn
+    const remainingWakeup = h.wd.notifyUserTurn(sid);
+    assert.ok(remainingWakeup);
+    assert.match(remainingWakeup, new RegExp(negFinishId));
+    assert.match(remainingWakeup, new RegExp(negPatternId));
+  } finally {
+    await h.cleanup();
   }
 });

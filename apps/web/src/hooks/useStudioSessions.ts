@@ -960,7 +960,10 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         if (event.type === "wakeup_paused") {
           setWakeupPausedBySession((prev) => ({
             ...prev,
-            [event.sessionId]: { reason: event.reason, pendingCount: event.pendingCount },
+            [event.sessionId]:
+              event.pendingCount > 0
+                ? { reason: event.reason, pendingCount: event.pendingCount }
+                : null,
           }));
           return;
         }

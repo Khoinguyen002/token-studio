@@ -59,6 +59,7 @@ export function registerTaskRoutes(app: Hono, deps: ServerDeps): void {
     const taskId = c.req.param("taskId");
     try {
       const task = await taskManager.killTask(taskId);
+      wakeupDispatcher.consumeTaskNotifications(task.sessionId, task.id);
       return c.json({ ok: true, task });
     } catch (err) {
       if (err instanceof BackgroundTaskError && err.code === "TASK_NOT_FOUND") {

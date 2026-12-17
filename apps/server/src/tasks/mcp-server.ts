@@ -11,6 +11,7 @@ import { PathSecurityError } from "../workspace/fs.js";
 import { isInsideRoot } from "../workspace/security.js";
 import type { ScheduleManager } from "./schedule-manager.js";
 import type { BackgroundTaskManager } from "./task-manager.js";
+import type { WakeupDispatcher } from "./wakeup-dispatcher.js";
 import type { TurnToolGate } from "../agent/turn-tool-gate.js";
 
 const MCP_TOKEN_GRACE_MS = 5_000;
@@ -144,6 +145,7 @@ export class TaskMcpServer {
   private readonly portProvider: () => number;
   private readonly taskManager: BackgroundTaskManager;
   private readonly scheduleManager: ScheduleManager;
+  private readonly wakeupDispatcher?: WakeupDispatcher;
   private readonly repo?: StudioRepository;
   private readonly redactContext?: RedactContext;
   private readonly tokens = new Map<string, TaskMcpTurnContext>();
@@ -152,12 +154,14 @@ export class TaskMcpServer {
     portProvider: () => number;
     taskManager: BackgroundTaskManager;
     scheduleManager: ScheduleManager;
+    wakeupDispatcher?: WakeupDispatcher;
     repo?: StudioRepository;
     redactContext?: RedactContext;
   }) {
     this.portProvider = opts.portProvider;
     this.taskManager = opts.taskManager;
     this.scheduleManager = opts.scheduleManager;
+    this.wakeupDispatcher = opts.wakeupDispatcher;
     this.repo = opts.repo;
     this.redactContext = opts.redactContext;
   }
@@ -510,6 +514,11 @@ export class TaskMcpServer {
             fromOffset,
             tailBytes,
           });
+          // Reaching EOF on a terminal task (incremental EOF or default tail) acknowledges
+          // completion so onTurnFinished will not fire a redundant wakeup turn.
+          if (log.task.status !== "running" && log.nextOffset >= log.logBytes) {
+            this.wakeupDispatcher?.consumeTaskNotifications(ctx.sessionId, taskId);
+          }
           return mcpToolOk(log);
         }
 
@@ -531,6 +540,7 @@ export class TaskMcpServer {
             return mcpToolOk({ ok: true, schedule: cancelled });
           }
           const killed = await this.taskManager.killTask(taskId, ctx.sessionId);
+          this.wakeupDispatcher?.consumeTaskNotifications(ctx.sessionId, taskId);
           return mcpToolOk({ ok: true, task: killed });
         }
 

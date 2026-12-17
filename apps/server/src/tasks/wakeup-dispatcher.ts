@@ -354,28 +354,7 @@ export class WakeupDispatcher {
       return false;
     };
 
-    let removed = 0;
-    const active = this.pendingBySession.get(parentSessionId);
-    if (active && active.length > 0) {
-      const kept = active.filter((it) => {
-        if (shouldDrop(it)) {
-          removed += 1;
-          return false;
-        }
-        return true;
-      });
-      if (kept.length === 0) {
-        this.pendingBySession.delete(parentSessionId);
-        const t = this.flushTimers.get(parentSessionId);
-        if (t) {
-          clearTimeout(t);
-          this.flushTimers.delete(parentSessionId);
-        }
-        this.pausedBySession.delete(parentSessionId);
-      } else if (kept.length !== active.length) {
-        this.pendingBySession.set(parentSessionId, kept);
-      }
-    }
+    let removed = this.prunePendingItems(parentSessionId, shouldDrop);
 
     const passive = this.passiveSubagentMessages.get(parentSessionId);
     if (passive && passive.length > 0) {
@@ -393,6 +372,70 @@ export class WakeupDispatcher {
       }
     }
 
+    return removed;
+  }
+
+  /**
+   * Prunes pending background-task wakeup items (`task_finished` / `task_pattern`)
+   * once the agent or user has observed completion or killed the task.
+   */
+  consumeTaskNotifications(
+    sessionId: string,
+    taskId: string,
+    opts?: { finished?: boolean; pattern?: boolean },
+  ): number {
+    const includeFinished = opts?.finished ?? true;
+    const includePattern = opts?.pattern ?? true;
+    if (!includeFinished && !includePattern) return 0;
+
+    return this.prunePendingItems(
+      sessionId,
+      (item) =>
+        (item.kind === "task_finished" && includeFinished && item.task.id === taskId) ||
+        (item.kind === "task_pattern" && includePattern && item.task.id === taskId),
+    );
+  }
+
+  private prunePendingItems(
+    sessionId: string,
+    shouldDrop: (item: PendingWakeupItem) => boolean,
+  ): number {
+    const active = this.pendingBySession.get(sessionId);
+    if (!active || active.length === 0) return 0;
+
+    let removed = 0;
+    const kept = active.filter((it) => {
+      if (shouldDrop(it)) {
+        removed += 1;
+        return false;
+      }
+      return true;
+    });
+    if (removed === 0) return 0;
+
+    const prevPaused = this.pausedBySession.get(sessionId);
+    if (kept.length === 0) {
+      this.pendingBySession.delete(sessionId);
+      const t = this.flushTimers.get(sessionId);
+      if (t) {
+        clearTimeout(t);
+        this.flushTimers.delete(sessionId);
+      }
+      if (prevPaused) {
+        this.pausedBySession.delete(sessionId);
+        this.host.broadcast({
+          type: "wakeup_paused",
+          sessionId,
+          reason: "",
+          pendingCount: 0,
+        });
+      }
+    } else {
+      this.pendingBySession.set(sessionId, kept);
+      if (prevPaused) {
+        this.setPaused(sessionId, prevPaused.reason, kept.length);
+      }
+    }
     return removed;
   }
 

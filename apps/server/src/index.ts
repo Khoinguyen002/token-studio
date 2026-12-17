@@ -342,6 +342,7 @@ const taskMcpServer = new TaskMcpServer({
   portProvider: getListeningPort,
   taskManager,
   scheduleManager,
+  wakeupDispatcher,
   repo,
   redactContext,
 });
