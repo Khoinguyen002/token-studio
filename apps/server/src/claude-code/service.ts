@@ -25,6 +25,7 @@ import {
 import {
   buildCodexTitlePrompt,
   SessionTitleError,
+  sanitizeSessionTitle,
   TITLE_SYSTEM_INSTRUCTION,
   validateGeneratedTitle,
 } from "../agent/title.js";
@@ -45,6 +46,10 @@ const QUOTA_TIMEOUT_MS = 5_000;
 const PRICING_TIMEOUT_MS = 8_000;
 const TEST_MESSAGE_TIMEOUT_MS = 20_000;
 const TITLE_TIMEOUT_MS = 15_000;
+// Haiku-class models can spend a small budget on hidden reasoning and emit no text at all,
+// so 64 was too tight (empty label). 512 matches the codex title path.
+const TITLE_MAX_TOKENS = 512;
+const TITLE_LIGHTWEIGHT_RE = /haiku|fast|lite|flash/i;
 const GAMIKEY_PRICING_URL = "https://gamikey.com/ai-api/bang-gia";
 
 const IMAGE_EXT_MIMES: Record<string, string> = {
@@ -54,6 +59,44 @@ const IMAGE_EXT_MIMES: Record<string, string> = {
   ".webp": "image/webp",
   ".gif": "image/gif",
 };
+
+type TitleMessageResult = { rawText: string; stopReason: string | null; blockTypes: string[] };
+
+function titleVersionKey(id: string): number[] {
+  return (id.match(/\d+/g) ?? []).map(Number);
+}
+
+function compareVersionKeys(a: number[], b: number[]): number {
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const diff = (a[i] ?? -1) - (b[i] ?? -1);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+// Keep the session model if it is already a lightweight Claude model; otherwise use the
+// newest lightweight Claude model from config (not the first match in list order, which
+// used to be claude-haiku-4-5-20251001).
+export function pickTitleModel(input: {
+  models: Array<{ id: string }>;
+  sessionModel: string;
+  fallback: string;
+}): string {
+  const sessionModel = input.sessionModel.trim();
+  const isLightweightClaude = (id: string) => /^claude-/i.test(id) && TITLE_LIGHTWEIGHT_RE.test(id);
+  if (sessionModel && isLightweightClaude(sessionModel)) return sessionModel;
+  const newest = input.models
+    .map((m) => m.id.trim())
+    .filter(isLightweightClaude)
+    .sort((a, b) => compareVersionKeys(titleVersionKey(b), titleVersionKey(a)))[0];
+  return newest || sessionModel || input.fallback;
+}
+
+function emptyTitleError(res: TitleMessageResult, model: string): SessionTitleError {
+  return new SessionTitleError(
+    `Title model returned an empty label (model=${model}, stop_reason=${res.stopReason ?? "none"}, blocks=${res.blockTypes.join(",") || "none"}).`,
+  );
+}
 
 export interface ClaudeCodeServiceOptions {
   config: StudioRuntimeConfig;
@@ -1353,9 +1396,11 @@ export class ClaudeCodeService {
       throw new SessionTitleError("No prompt text or readable attachments to title.");
     }
 
-    const models = this.getModels();
-    const haiku = models.find((m) => /haiku|fast|lite|flash/i.test(m.id));
-    const model = haiku?.id || params.sessionModel || this.getDefaultModel();
+    const model = pickTitleModel({
+      models: this.getModels(),
+      sessionModel: params.sessionModel,
+      fallback: this.getDefaultModel(),
+    });
 
     const content: Array<Record<string, unknown>> = [{ type: "text", text: prepared.text }];
     for (const imgPath of prepared.imagePaths) {
@@ -1372,24 +1417,58 @@ export class ClaudeCodeService {
       }
     }
 
-    const timeoutSignal = AbortSignal.timeout(TITLE_TIMEOUT_MS);
-    const signal = params.signal ? AbortSignal.any([params.signal, timeoutSignal]) : timeoutSignal;
+    const first = await this.postTitleMessage({ creds, model, content, signal: params.signal });
+    if (sanitizeSessionTitle(first.rawText)) {
+      return { title: validateGeneratedTitle(first.rawText), model };
+    }
 
-    const res = await this.fetchImpl(`${creds.baseUrl}/v1/messages`, {
-      method: "POST",
-      headers: {
-        ...buildAuthHeaders(creds.authToken, creds.authHeaderMode),
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: 64,
-        temperature: 0.3,
-        system: TITLE_SYSTEM_INSTRUCTION,
-        messages: [{ role: "user", content }],
-      }),
-      signal,
-    });
+    // Empty label with max_tokens stop: retry once on the session model if it differs.
+    if (first.stopReason === "max_tokens" && params.sessionModel && params.sessionModel !== model) {
+      const retry = await this.postTitleMessage({
+        creds,
+        model: params.sessionModel,
+        content,
+        signal: params.signal,
+      });
+      if (sanitizeSessionTitle(retry.rawText)) {
+        return { title: validateGeneratedTitle(retry.rawText), model: params.sessionModel };
+      }
+      throw emptyTitleError(retry, params.sessionModel);
+    }
+    throw emptyTitleError(first, model);
+  }
+
+  private async postTitleMessage(input: {
+    creds: { baseUrl: string; authToken: string; authHeaderMode: ClaudeCodeAuthHeaderMode };
+    model: string;
+    content: Array<Record<string, unknown>>;
+    signal?: AbortSignal;
+  }): Promise<TitleMessageResult> {
+    const timeoutSignal = AbortSignal.timeout(TITLE_TIMEOUT_MS);
+    const signal = input.signal ? AbortSignal.any([input.signal, timeoutSignal]) : timeoutSignal;
+    const send = (thinkingOff: boolean) =>
+      this.fetchImpl(`${input.creds.baseUrl}/v1/messages`, {
+        method: "POST",
+        headers: {
+          ...buildAuthHeaders(input.creds.authToken, input.creds.authHeaderMode),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          model: input.model,
+          max_tokens: TITLE_MAX_TOKENS,
+          temperature: 0.3,
+          system: TITLE_SYSTEM_INSTRUCTION,
+          messages: [{ role: "user", content: input.content }],
+          ...(thinkingOff ? { thinking: { type: "disabled" } } : {}),
+        }),
+        signal,
+      });
+
+    let res = await send(true);
+    if (res.status === 400) {
+      // Gateway may reject the thinking param; retry once without it.
+      res = await send(false);
+    }
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => "");
@@ -1398,15 +1477,16 @@ export class ClaudeCodeService {
 
     const payload = (await res.json()) as {
       content?: Array<{ type?: string; text?: string }>;
+      stop_reason?: string | null;
     };
-    const rawText = Array.isArray(payload.content)
-      ? payload.content
-          .filter((b) => b?.type === "text" && typeof b.text === "string")
-          .map((b) => b.text)
-          .join("")
-      : "";
-
-    const title = validateGeneratedTitle(rawText);
-    return { title, model };
+    const blocks = Array.isArray(payload.content) ? payload.content : [];
+    return {
+      rawText: blocks
+        .filter((b) => b?.type === "text" && typeof b.text === "string")
+        .map((b) => b.text)
+        .join(""),
+      stopReason: payload.stop_reason ?? null,
+      blockTypes: blocks.map((b) => b?.type ?? "unknown"),
+    };
   }
 }
