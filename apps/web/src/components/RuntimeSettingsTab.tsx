@@ -160,18 +160,18 @@ function QuotaMeter({
     disabled || pct === null
       ? "bg-zinc-600"
       : pct >= 50
-        ? "bg-emerald-400"
+        ? "bg-gradient-to-r from-emerald-500 to-emerald-300"
         : pct >= 15
-          ? "bg-amber-400"
-          : "bg-rose-400";
-  const pctTone =
+          ? "bg-gradient-to-r from-amber-500 to-amber-300"
+          : "bg-gradient-to-r from-rose-500 to-rose-300";
+  const badgeTone =
     disabled || pct === null
-      ? "text-zinc-500"
+      ? "border-white/[0.08] bg-white/[0.04] text-zinc-500"
       : pct >= 50
-        ? "text-emerald-300"
+        ? "border-emerald-400/20 bg-emerald-500/10 text-emerald-300"
         : pct >= 15
-          ? "text-amber-300"
-          : "text-rose-300";
+          ? "border-amber-400/20 bg-amber-500/10 text-amber-300"
+          : "border-rose-400/20 bg-rose-500/10 text-rose-300";
 
   const valueText = disabled
     ? "Disabled"
@@ -180,17 +180,35 @@ function QuotaMeter({
       : "—";
 
   return (
-    <div className="space-y-1 min-w-0">
-      <div className="flex items-center justify-between gap-2 text-[11px] leading-tight">
-        <span className="text-zinc-300 truncate" title={label}>
+    <div className="space-y-1.5 min-w-0">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] font-medium text-zinc-200 truncate" title={label}>
           {label}
         </span>
         <span className="flex items-center gap-1.5 shrink-0 font-mono tabular-nums text-[10.5px]">
-          {resetText && !disabled && <span className="text-zinc-500">{resetText}</span>}
-          <span className={cn("font-medium", pctTone)}>{valueText}</span>
+          {resetText && !disabled && (
+            <span className="text-zinc-500" title={`Reset sau ${resetText}`}>
+              {resetText}
+            </span>
+          )}
+          <span
+            className={cn(
+              "inline-flex items-center justify-center min-w-[46px] px-1.5 py-0.5 rounded-md border text-[10px] font-semibold",
+              badgeTone,
+            )}
+          >
+            {valueText}
+          </span>
         </span>
       </div>
-      <div className="h-1 w-full rounded-full bg-white/[0.07] overflow-hidden">
+      <div
+        className="h-1.5 w-full rounded-full bg-white/[0.06] overflow-hidden ring-1 ring-inset ring-white/[0.03]"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={disabled ? 0 : (pct ?? 0)}
+        aria-label={label}
+      >
         <div
           className={cn("h-full rounded-full transition-all duration-300", barTone)}
           style={{ width: `${barWidth}%` }}
@@ -1198,11 +1216,14 @@ export function RuntimeSettingsTab({
             </div>
           )}
 
-          {/* Account rows with flat inline quota meters */}
+          {/* Account rows with grouped quota cards */}
           {agyAccountRows.length > 0 && (
-            <div className="border-t border-white/[0.06] divide-y divide-white/[0.06]">
+            <div className="border-t border-white/[0.06] p-3 space-y-2.5">
               {agyAccountRows.map((row) => (
-                <div key={row.key} className="px-3.5 py-2.5 space-y-2">
+                <div
+                  key={row.key}
+                  className="rounded-xl bg-agy-code/50 border border-white/[0.07] p-3 space-y-3"
+                >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <span
@@ -1250,13 +1271,19 @@ export function RuntimeSettingsTab({
                   </div>
 
                   {row.quota?.available && row.quota.groups.length > 0 ? (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-2.5 pl-3.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       {row.quota.groups.map((g) => (
-                        <div key={`${row.key}:${g.name}`} className="space-y-1.5 min-w-0">
-                          <div className="text-[10.5px] font-medium text-zinc-400 truncate">
+                        <div
+                          key={`${row.key}:${g.name}`}
+                          className="rounded-lg bg-white/[0.025] border border-white/[0.06] px-3 py-2.5 space-y-2.5 min-w-0"
+                        >
+                          <div
+                            className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 truncate"
+                            title={g.name}
+                          >
                             {g.name}
                           </div>
-                          <div className="space-y-1.5">
+                          <div className="space-y-2.5">
                             {g.buckets.map((b) => {
                               const rem =
                                 typeof b.remainingFraction === "number" &&
@@ -1278,7 +1305,7 @@ export function RuntimeSettingsTab({
                       ))}
                     </div>
                   ) : (
-                    <div className="pl-3.5 text-[11px] text-zinc-500">
+                    <div className="rounded-lg bg-white/[0.02] border border-dashed border-white/[0.08] px-3 py-2 text-[11px] text-zinc-500">
                       {row.quota?.error || "Chưa có dữ liệu quota — bấm Làm mới ở góc phải."}
                     </div>
                   )}
@@ -1507,11 +1534,14 @@ export function RuntimeSettingsTab({
             </div>
           )}
 
-          {/* Account rows with flat inline quota meters */}
+          {/* Account rows with grouped quota cards */}
           {codexAccountRows.length > 0 && (
-            <div className="border-t border-white/[0.06] divide-y divide-white/[0.06]">
+            <div className="border-t border-white/[0.06] p-3 space-y-2.5">
               {codexAccountRows.map((row) => (
-                <div key={row.key} className="px-3.5 py-2.5 space-y-2">
+                <div
+                  key={row.key}
+                  className="rounded-xl bg-agy-code/50 border border-white/[0.07] p-3 space-y-3"
+                >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <span
@@ -1559,24 +1589,28 @@ export function RuntimeSettingsTab({
                   </div>
 
                   {row.quota?.available && row.quota.buckets.length > 0 ? (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-2 pl-3.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       {row.quota.buckets.map((bucket) =>
                         bucket.windows.map((w) => (
-                          <QuotaMeter
+                          <div
                             key={`${row.key}:${bucket.limitId}:${w.id}`}
-                            label={
-                              row.quota!.buckets.length > 1
-                                ? `${bucket.limitName} · ${w.label}`
-                                : w.label
-                            }
-                            remainingPercent={w.remainingPercent}
-                            resetText={formatResetFromMs(w.resetsAt)}
-                          />
+                            className="rounded-lg bg-white/[0.025] border border-white/[0.06] px-3 py-2.5 min-w-0"
+                          >
+                            <QuotaMeter
+                              label={
+                                row.quota!.buckets.length > 1
+                                  ? `${bucket.limitName} · ${w.label}`
+                                  : w.label
+                              }
+                              remainingPercent={w.remainingPercent}
+                              resetText={formatResetFromMs(w.resetsAt)}
+                            />
+                          </div>
                         )),
                       )}
                     </div>
                   ) : (
-                    <div className="pl-3.5 text-[11px] text-zinc-500">
+                    <div className="rounded-lg bg-white/[0.02] border border-dashed border-white/[0.08] px-3 py-2 text-[11px] text-zinc-500">
                       {row.quota?.error || "Chưa có dữ liệu quota — bấm Làm mới ở góc phải."}
                     </div>
                   )}
