@@ -98,6 +98,13 @@ function OpenAiCompatQuotaBanner({
   const expLabel = formatOpenAiCompatQuotaExpiry(quota?.expiresAt);
   const accountSummary =
     quota?.available && quota ? formatOpenAiCompatQuotaAccountSummary(quota) : null;
+  const keyClampedByAccount =
+    Boolean(quota?.available) &&
+    typeof quota?.spentUsd === "number" &&
+    typeof quota?.remainingUsd === "number" &&
+    typeof quota?.keyRemainingUsd === "number" &&
+    Number.isFinite(quota.keyRemainingUsd) &&
+    Math.abs(quota.keyRemainingUsd - quota.remainingUsd) > 0.005;
   const hasUsageWindows =
     typeof quota?.usageDaily === "number" ||
     typeof quota?.usageWeekly === "number" ||
@@ -174,7 +181,11 @@ function OpenAiCompatQuotaBanner({
               {formatOpenAiCompatQuotaHeadline(quota)}
               {typeof quota.remainingUsd === "number" && typeof quota.spentUsd === "number" && (
                 <span className="text-[10.5px] text-zinc-400 font-normal ml-1.5">
-                  (đã dùng {formatOpenAiCompatQuotaAmount(quota.spentUsd, quota)})
+                  (đã dùng {formatOpenAiCompatQuotaAmount(quota.spentUsd, quota)}
+                  {keyClampedByAccount
+                    ? ` · key còn ${formatOpenAiCompatQuotaAmount(quota.keyRemainingUsd, quota)}`
+                    : ""}
+                  )
                 </span>
               )}
             </span>

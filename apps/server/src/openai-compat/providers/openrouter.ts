@@ -402,7 +402,7 @@ export const openrouterAdapter: OpenAiCompatGatewayAdapter = {
     const isFreeTier = Boolean(keyData?.is_free_tier);
 
     const totalCredits = creditsData ? finiteNumberOrNull(creditsData.total_credits) : null;
-    const totalUsage = creditsData ? (finiteNumberOrNull(creditsData.total_usage) ?? 0) : null;
+    const totalUsage = creditsData ? finiteNumberOrNull(creditsData.total_usage) : null;
     const accountRemaining =
       totalCredits !== null && totalUsage !== null
         ? Math.max(0, roundPrice(totalCredits - totalUsage))
@@ -438,6 +438,7 @@ export const openrouterAdapter: OpenAiCompatGatewayAdapter = {
         limitUsd: keyLimit,
         spentUsd: keyUsage ?? 0,
         remainingUsd: effectiveRem,
+        keyRemainingUsd: rawKeyRem,
         remainingPercent,
         status: effectiveRem <= 0 ? "exhausted" : "active",
         ...usageBreakdown,
@@ -446,8 +447,8 @@ export const openrouterAdapter: OpenAiCompatGatewayAdapter = {
       };
     }
 
-    if (totalCredits !== null) {
-      const spentUsd = totalUsage ?? 0;
+    if (totalCredits !== null && totalUsage !== null) {
+      const spentUsd = totalUsage;
       const remainingUsd = Math.max(0, roundPrice(totalCredits - spentUsd));
       const remainingPercent = computeRemainingPercent(totalCredits, remainingUsd);
       return {

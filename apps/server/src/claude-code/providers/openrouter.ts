@@ -262,7 +262,7 @@ export const openrouterAdapter: ClaudeGatewayAdapter = {
 
     // Optional account-credit cap check: if account credits exist and are even smaller than key remaining
     const totalCredits = creditsData ? finiteNumberOrNull(creditsData.total_credits) : null;
-    const totalUsage = creditsData ? (finiteNumberOrNull(creditsData.total_usage) ?? 0) : null;
+    const totalUsage = creditsData ? finiteNumberOrNull(creditsData.total_usage) : null;
     const accountRemaining =
       totalCredits !== null && totalUsage !== null
         ? Math.max(0, roundPrice(totalCredits - totalUsage))
@@ -291,6 +291,7 @@ export const openrouterAdapter: ClaudeGatewayAdapter = {
         limitUsd: keyLimit,
         spentUsd: keyUsage ?? 0,
         remainingUsd: effectiveRem,
+        keyRemainingUsd: rawKeyRem,
         remainingPercent,
         status: effectiveRem <= 0 ? "exhausted" : "active",
         ...accountFields,
@@ -299,8 +300,8 @@ export const openrouterAdapter: ClaudeGatewayAdapter = {
     }
 
     // Priority 2: Unlimited/un-capped key (`limit === null`) -> show account credits if readable.
-    if (totalCredits !== null) {
-      const spentUsd = totalUsage ?? 0;
+    if (totalCredits !== null && totalUsage !== null) {
+      const spentUsd = totalUsage;
       const remainingUsd = Math.max(0, roundPrice(totalCredits - spentUsd));
       const remainingPercent = computeRemainingPercent(totalCredits, remainingUsd);
       return {

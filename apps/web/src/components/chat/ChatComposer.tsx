@@ -3482,6 +3482,11 @@ export const ChatComposer = memo(function ChatComposer({
                                   const hasRemAndSpent =
                                     typeof q.remainingUsd === "number" &&
                                     typeof q.spentUsd === "number";
+                                  const keyClampedByAccount =
+                                    hasRemAndSpent &&
+                                    typeof q.keyRemainingUsd === "number" &&
+                                    Number.isFinite(q.keyRemainingUsd) &&
+                                    Math.abs(q.keyRemainingUsd - (q.remainingUsd ?? 0)) > 0.005;
                                   return (
                                     <div className="px-1 space-y-1.5">
                                       <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono tabular-nums">
@@ -3489,7 +3494,11 @@ export const ChatComposer = memo(function ChatComposer({
                                           {formatClaudeQuotaHeadline(q)}
                                           {hasRemAndSpent && (
                                             <span className="text-[10px] text-zinc-500 ml-1">
-                                              (đã dùng {formatClaudeQuotaAmount(q.spentUsd, q)})
+                                              (đã dùng {formatClaudeQuotaAmount(q.spentUsd, q)}
+                                              {keyClampedByAccount
+                                                ? ` · key còn ${formatClaudeQuotaAmount(q.keyRemainingUsd, q)}`
+                                                : ""}
+                                              )
                                             </span>
                                           )}
                                         </span>
@@ -3731,6 +3740,11 @@ export const ChatComposer = memo(function ChatComposer({
                                   const hasRemAndSpent =
                                     typeof q.remainingUsd === "number" &&
                                     typeof q.spentUsd === "number";
+                                  const keyClampedByAccount =
+                                    hasRemAndSpent &&
+                                    typeof q.keyRemainingUsd === "number" &&
+                                    Number.isFinite(q.keyRemainingUsd) &&
+                                    Math.abs(q.keyRemainingUsd - (q.remainingUsd ?? 0)) > 0.005;
                                   return (
                                     <div className="px-1 space-y-1.5">
                                       <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono tabular-nums">
@@ -3739,7 +3753,11 @@ export const ChatComposer = memo(function ChatComposer({
                                           {hasRemAndSpent && (
                                             <span className="text-[10px] text-zinc-500 ml-1">
                                               (đã dùng{" "}
-                                              {formatOpenAiCompatQuotaAmount(q.spentUsd, q)})
+                                              {formatOpenAiCompatQuotaAmount(q.spentUsd, q)}
+                                              {keyClampedByAccount
+                                                ? ` · key còn ${formatOpenAiCompatQuotaAmount(q.keyRemainingUsd, q)}`
+                                                : ""}
+                                              )
                                             </span>
                                           )}
                                         </span>

@@ -230,6 +230,7 @@ test("openrouterAdapter normalizes baseUrl, injects headers, validates via /key,
   assert.equal(q1.source, "openrouter-key");
   assert.equal(q1.limitUsd, 20);
   assert.equal(q1.remainingUsd, 10);
+  assert.equal(q1.keyRemainingUsd, 15);
   assert.equal(q1.remainingPercent, 50);
   assert.equal(q1.status, "active");
   assert.equal(q1.accountCreditsUsd, 100);
@@ -250,7 +251,59 @@ test("openrouterAdapter normalizes baseUrl, injects headers, validates via /key,
   assert.equal(qZero.available, true);
   assert.equal(qZero.limitUsd, 0);
   assert.equal(qZero.remainingUsd, 0);
+  assert.equal(qZero.keyRemainingUsd, 0);
   assert.equal(qZero.status, "exhausted");
+
+  // (a3) Missing total_usage must not be treated as 0 spent
+  const qMissingUsage = await openrouter.fetchBalance({
+    baseUrl: "https://openrouter.ai/api/v1",
+    apiKey: "sk-or-test",
+    extraHeaders: {},
+    fetchImpl: makeMockFetch(
+      { data: { label: "Cap Key", limit: 20, limit_remaining: 15, usage: 5, usage_daily: 1 } },
+      200,
+      { data: { total_credits: 100 } },
+    ),
+  });
+  assert.equal(qMissingUsage.available, true);
+  assert.equal(qMissingUsage.remainingUsd, 15);
+  assert.equal(qMissingUsage.keyRemainingUsd, 15);
+  assert.equal(qMissingUsage.accountCreditsUsd, 100);
+  assert.equal(qMissingUsage.accountUsageUsd, undefined);
+  assert.equal(qMissingUsage.accountRemainingUsd, undefined);
+
+  // (a4) Capped key + /credits 403 -> key-only balance
+  const qCredits403 = await openrouter.fetchBalance({
+    baseUrl: "https://openrouter.ai/api/v1",
+    apiKey: "sk-or-test",
+    extraHeaders: {},
+    fetchImpl: makeMockFetch(
+      { data: { label: "Cap Key", limit: 20, limit_remaining: 15, usage: 5 } },
+      403,
+      { error: { message: "Management key required" } },
+    ),
+  });
+  assert.equal(qCredits403.available, true);
+  assert.equal(qCredits403.remainingUsd, 15);
+  assert.equal(qCredits403.keyRemainingUsd, 15);
+  assert.equal(qCredits403.accountCreditsUsd, undefined);
+
+  // (a5) Empty account clamps effective remaining to 0 while raw key remaining stays visible
+  const qAccountEmpty = await openrouter.fetchBalance({
+    baseUrl: "https://openrouter.ai/api/v1",
+    apiKey: "sk-or-test",
+    extraHeaders: {},
+    fetchImpl: makeMockFetch(
+      { data: { label: "Cap Key", limit: 20, limit_remaining: 15, usage: 5 } },
+      200,
+      { data: { total_credits: 100, total_usage: 100 } },
+    ),
+  });
+  assert.equal(qAccountEmpty.available, true);
+  assert.equal(qAccountEmpty.remainingUsd, 0);
+  assert.equal(qAccountEmpty.keyRemainingUsd, 15);
+  assert.equal(qAccountEmpty.accountRemainingUsd, 0);
+  assert.equal(qAccountEmpty.status, "exhausted");
 
   // (b) Key limit === null -> falls back to /credits
   const q2 = await openrouter.fetchBalance({

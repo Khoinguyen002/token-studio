@@ -169,6 +169,11 @@ function QuotaBanner({ quota, compact = false }: { quota: ClaudeCodeQuota; compa
     Number.isFinite(quota.spentUsd) &&
     typeof quota.remainingUsd === "number" &&
     Number.isFinite(quota.remainingUsd);
+  const keyClampedByAccount =
+    showSpentSuffix &&
+    typeof quota.keyRemainingUsd === "number" &&
+    Number.isFinite(quota.keyRemainingUsd) &&
+    Math.abs(quota.keyRemainingUsd - (quota.remainingUsd ?? 0)) > 0.005;
 
   return (
     <div
@@ -185,7 +190,11 @@ function QuotaBanner({ quota, compact = false }: { quota: ClaudeCodeQuota; compa
           </span>
           {showSpentSuffix && (
             <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
-              (đã dùng {formatClaudeQuotaAmount(quota.spentUsd, quota)})
+              (đã dùng {formatClaudeQuotaAmount(quota.spentUsd, quota)}
+              {keyClampedByAccount
+                ? ` · key còn ${formatClaudeQuotaAmount(quota.keyRemainingUsd, quota)}`
+                : ""}
+              )
             </span>
           )}
         </div>
