@@ -48,6 +48,7 @@ import { ModalShell } from "./ModalShell";
 import { TerminalDrawer } from "./TerminalDrawer";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
+import { SlidingTabList } from "./ui/SlidingTabIndicator";
 
 interface NodesModalProps {
   open: boolean;
@@ -281,7 +282,13 @@ function ConnectDevicePanel({
 
       <div className="p-4 space-y-3 overflow-y-auto min-h-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-0.5 p-0.5 rounded-full bg-agy-surface border border-white/[0.06]">
+          <SlidingTabList
+            role="tablist"
+            aria-label="Install OS"
+            activeKey={osTab}
+            indicatorClassName="rounded-full bg-agy-elevated"
+            className="flex items-center gap-0.5 p-0.5 rounded-full bg-agy-surface border border-white/[0.06]"
+          >
             {(
               [
                 ["unix", "Linux / macOS"],
@@ -293,18 +300,20 @@ function ConnectDevicePanel({
                 key={k}
                 variant="bare"
                 size="auto"
+                role="tab"
+                aria-selected={osTab === k}
                 onClick={() => setOsTab(k)}
                 className={cn(
                   "px-2.5 py-1 text-[11px]",
                   osTab === k
-                    ? "bg-agy-elevated text-zinc-100"
+                    ? "text-zinc-100"
                     : "text-zinc-400 hover:text-zinc-200",
                 )}
               >
                 {lbl}
               </Button>
             ))}
-          </div>
+          </SlidingTabList>
           <div className="flex items-center gap-2">
             {joinInfo && (
               <span
@@ -1223,15 +1232,23 @@ export function NodesModal({
         </div>
 
         <div className="flex items-center gap-2 w-full sm:w-auto sm:contents">
-          <div className="flex flex-1 sm:flex-none items-center gap-0.5 p-0.5 rounded-full bg-agy-sidebar border border-white/[0.06]">
+          <SlidingTabList
+            role="tablist"
+            aria-label="Nodes sections"
+            activeKey={topTab}
+            indicatorClassName="rounded-full bg-agy-elevated"
+            className="flex flex-1 sm:flex-none items-center gap-0.5 p-0.5 rounded-full bg-agy-sidebar border border-white/[0.06]"
+          >
             <Button
               variant="bare"
               size="auto"
+              role="tab"
+              aria-selected={topTab === "machines"}
               onClick={() => setTopTab("machines")}
               className={cn(
                 "px-3 py-1 text-xs gap-1.5",
                 topTab === "machines"
-                  ? "bg-agy-elevated text-zinc-100"
+                  ? "text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200",
               )}
             >
@@ -1241,11 +1258,13 @@ export function NodesModal({
             <Button
               variant="bare"
               size="auto"
+              role="tab"
+              aria-selected={topTab === "relays"}
               onClick={() => setTopTab("relays")}
               className={cn(
                 "px-3 py-1 text-xs gap-1.5",
                 topTab === "relays"
-                  ? "bg-agy-elevated text-zinc-100"
+                  ? "text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200",
               )}
             >
@@ -1255,7 +1274,7 @@ export function NodesModal({
                 {onlineRelaysCount}/{wakeRelays.length}
               </span>
             </Button>
-          </div>
+          </SlidingTabList>
 
           <Button
             size="sm"

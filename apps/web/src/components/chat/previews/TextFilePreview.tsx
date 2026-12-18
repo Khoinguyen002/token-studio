@@ -4,6 +4,7 @@ import { cn } from "../../../lib/cn";
 import { isMarkdownFile } from "../../../lib/media";
 import { MarkdownView } from "../../MarkdownView";
 import { Button } from "../../ui/Button";
+import { SlidingTabList } from "../../ui/SlidingTabIndicator";
 
 const MAX_DISPLAY_CHARS = 512 * 1024;
 
@@ -81,9 +82,10 @@ export default function TextFilePreview({
         </span>
         <div className="flex items-center gap-2 shrink-0">
           {isMarkdown && (
-            <div
+            <SlidingTabList
               role="tablist"
               aria-label="Chế độ xem Markdown"
+              activeKey={viewMode}
               className="inline-flex items-center gap-0.5 p-0.5 rounded-full bg-black/25 border border-white/[0.06]"
             >
               <Button
@@ -96,7 +98,7 @@ export default function TextFilePreview({
                 className={cn(
                   "h-6 px-2.5 text-[11px] gap-1",
                   viewMode === "preview"
-                    ? "bg-agy-elevated text-zinc-100 shadow-xs"
+                    ? "text-zinc-100"
                     : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]",
                 )}
               >
@@ -113,14 +115,14 @@ export default function TextFilePreview({
                 className={cn(
                   "h-6 px-2.5 text-[11px] gap-1",
                   viewMode === "raw"
-                    ? "bg-agy-elevated text-zinc-100 shadow-xs"
+                    ? "text-zinc-100"
                     : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]",
                 )}
               >
                 <Code2 className="w-3 h-3" />
                 <span>Raw</span>
               </Button>
-            </div>
+            </SlidingTabList>
           )}
           <Button
             size="sm"

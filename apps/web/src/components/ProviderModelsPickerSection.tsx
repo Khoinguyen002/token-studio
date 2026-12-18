@@ -475,6 +475,7 @@ export function ProviderModelsPickerSection({
               role="tablist"
               centerKey={activeProvider}
               fadeFrom="from-agy-surface"
+              indicatorClassName="rounded-md bg-white/[0.10]"
               className="gap-1 p-1"
             >
               {PROVIDER_TABS.map((t) => {
@@ -497,7 +498,7 @@ export function ProviderModelsPickerSection({
                     className={cn(
                       "shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] font-medium transition-colors",
                       isSelected
-                        ? "bg-white/[0.10] text-zinc-100"
+                        ? "text-zinc-100"
                         : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]",
                     )}
                   >

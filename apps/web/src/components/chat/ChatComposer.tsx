@@ -2075,7 +2075,7 @@ export const ChatComposer = memo(function ChatComposer({
                             onClick={() => {
                               setModelTab(id);
                             }}
-                            className="shrink-0 whitespace-nowrap inline-flex items-center justify-center gap-1.5 rounded-full min-h-9 sm:min-h-0 px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition-colors hover:text-zinc-200 hover:bg-white/[0.03] aria-selected:bg-agy-elevated aria-selected:text-zinc-100 aria-selected:shadow-xs"
+                            className="shrink-0 whitespace-nowrap inline-flex items-center justify-center gap-1.5 rounded-full min-h-9 sm:min-h-0 px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition-colors duration-200 hover:text-zinc-200 hover:bg-white/[0.03] aria-selected:text-zinc-100 aria-selected:hover:bg-transparent"
                           >
                             <ProviderLogo src={logo} className="size-4 shrink-0" />
                             <span>{label}</span>

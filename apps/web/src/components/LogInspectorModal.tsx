@@ -28,6 +28,7 @@ import { api, buildWsUrl } from "../lib/api";
 import { ModalShell } from "./ModalShell";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
+import { SlidingTabList } from "./ui/SlidingTabIndicator";
 
 export interface LogInspectorTarget {
   tab?: "llm" | "events" | "trace";
@@ -610,7 +611,17 @@ export function LogInspectorModal({
           )}
 
           <div className="flex items-center justify-between gap-2 sm:gap-3 flex-1 min-w-0 overflow-x-auto scrollbar-none">
-            <div role="tablist" aria-label="Log inspector views" className="flex items-center gap-1 bg-agy-surface p-0.5 rounded-full border border-white/[0.08] shrink-0">
+            <SlidingTabList
+              role="tablist"
+              aria-label="Log inspector views"
+              activeKey={tab}
+              indicatorClassName={
+                tab === "trace"
+                  ? "rounded-full bg-amber-500/20 transition-colors duration-200"
+                  : "rounded-full bg-agy-elevated transition-colors duration-200"
+              }
+              className="flex items-center gap-1 bg-agy-surface p-0.5 rounded-full border border-white/[0.08] shrink-0"
+            >
               <Button
                 variant="bare"
                 size="auto"
@@ -618,7 +629,7 @@ export function LogInspectorModal({
                 aria-selected={tab === "llm"}
                 onClick={() => setTab("llm")}
                 className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs ${
-                  tab === "llm" ? "bg-agy-elevated text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
+                  tab === "llm" ? "text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
                 }`}
               >
                 LLM Requests ({llmList.length})
@@ -630,7 +641,7 @@ export function LogInspectorModal({
                 aria-selected={tab === "events"}
                 onClick={() => setTab("events")}
                 className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs ${
-                  tab === "events" ? "bg-agy-elevated text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
+                  tab === "events" ? "text-zinc-100" : "text-zinc-400 hover:text-zinc-200"
                 }`}
               >
                 System Events
@@ -643,13 +654,13 @@ export function LogInspectorModal({
                   aria-selected={tab === "trace"}
                   onClick={() => setTab("trace")}
                   className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs ${
-                    tab === "trace" ? "bg-amber-500/20 text-amber-200" : "text-zinc-400 hover:text-zinc-200"
+                    tab === "trace" ? "text-amber-200" : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
                   Turn Trace
                 </Button>
               )}
-            </div>
+            </SlidingTabList>
 
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               {stats && (
@@ -873,36 +884,44 @@ export function LogInspectorModal({
                       >
                         ← Back
                       </Button>
-                      {(["summary", "input", "output", "raw"] as DetailSubTab[]).map((st) => {
-                        const toolsN = selectedDetail.tools?.length ?? 0;
-                        const msgsN = selectedDetail.messages?.length ?? 0;
-                        const outCallsN = selectedDetail.response?.toolCalls?.length ?? 0;
-                        const label =
-                          st === "input"
-                            ? `Input (${toolsN} tools · ${msgsN} msgs)`
-                            : st === "output"
-                              ? `Output${outCallsN > 0 ? ` (${outCallsN} calls)` : ""}`
-                              : st === "raw"
-                                ? "Raw JSON"
-                                : "Summary";
-                        return (
-                          <Button
-                            key={st}
-                            variant="bare"
-                            size="auto"
-                            role="tab"
-                            aria-selected={detailSubTab === st}
-                            onClick={() => setDetailSubTab(st)}
-                            className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs shrink-0 ${
-                              detailSubTab === st
-                                ? "bg-agy-elevated text-zinc-100"
-                                : "text-zinc-400 hover:text-zinc-200"
-                            }`}
-                          >
-                            {label}
-                          </Button>
-                        );
-                      })}
+                      <SlidingTabList
+                        role="tablist"
+                        aria-label="Request detail views"
+                        activeKey={detailSubTab}
+                        indicatorClassName="rounded-full bg-agy-elevated"
+                        className="inline-flex items-center gap-1.5 shrink-0"
+                      >
+                        {(["summary", "input", "output", "raw"] as DetailSubTab[]).map((st) => {
+                          const toolsN = selectedDetail.tools?.length ?? 0;
+                          const msgsN = selectedDetail.messages?.length ?? 0;
+                          const outCallsN = selectedDetail.response?.toolCalls?.length ?? 0;
+                          const label =
+                            st === "input"
+                              ? `Input (${toolsN} tools · ${msgsN} msgs)`
+                              : st === "output"
+                                ? `Output${outCallsN > 0 ? ` (${outCallsN} calls)` : ""}`
+                                : st === "raw"
+                                  ? "Raw JSON"
+                                  : "Summary";
+                          return (
+                            <Button
+                              key={st}
+                              variant="bare"
+                              size="auto"
+                              role="tab"
+                              aria-selected={detailSubTab === st}
+                              onClick={() => setDetailSubTab(st)}
+                              className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs shrink-0 ${
+                                detailSubTab === st
+                                  ? "text-zinc-100"
+                                  : "text-zinc-400 hover:text-zinc-200"
+                              }`}
+                            >
+                              {label}
+                            </Button>
+                          );
+                        })}
+                      </SlidingTabList>
                     </div>
                     <Button size="sm" variant="secondary" onClick={handleCopyCurl} className="gap-1">
                       {copiedCurl ? (

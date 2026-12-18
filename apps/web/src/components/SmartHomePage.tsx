@@ -42,6 +42,7 @@ import {
   type ToastVariant,
 } from "./ToastViewport";
 import { Button } from "./ui/Button";
+import { SlidingTabList } from "./ui/SlidingTabIndicator";
 
 const LAST_NODE_STORAGE_KEY = "token_studio_last_node";
 const CONFIRM_2TAP_STORAGE_KEY = "token_studio_hunonic_confirm2tap";
@@ -1026,20 +1027,28 @@ export function SmartHomePage() {
         className="shrink-0 bg-agy-sidebar/90 border-b border-white/[0.06]"
       >
         <div className="max-w-2xl mx-auto px-3.5 md:px-5 py-2">
-          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-agy-code border border-white/[0.08]">
+          <SlidingTabList
+            role="tablist"
+            aria-label="Phân khu Smart Home"
+            activeKey={activeTab}
+            indicatorClassName="rounded-lg bg-agy-elevated border border-agy-accent/35 shadow-sm"
+            className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-agy-code border border-white/[0.08]"
+          >
             <button
               type="button"
+              role="tab"
+              aria-selected={activeTab === "controls"}
               onClick={() => selectTab("controls")}
               className={cn(
-                "h-9 px-3 rounded-lg border text-xs font-medium flex items-center justify-center gap-2 transition-all",
+                "h-9 px-3 rounded-lg text-xs font-medium flex items-center justify-center gap-2 transition-colors duration-200",
                 activeTab === "controls"
-                  ? "bg-agy-elevated text-zinc-100 border-agy-accent/35 shadow-sm"
-                  : "border-transparent text-zinc-400 hover:text-zinc-200",
+                  ? "text-zinc-100"
+                  : "text-zinc-400 hover:text-zinc-200",
               )}
             >
               <DoorOpen
                 className={cn(
-                  "w-4 h-4 shrink-0",
+                  "w-4 h-4 shrink-0 transition-colors duration-200",
                   activeTab === "controls" ? "text-agy-accent" : "text-zinc-500",
                 )}
               />
@@ -1073,17 +1082,19 @@ export function SmartHomePage() {
 
             <button
               type="button"
+              role="tab"
+              aria-selected={activeTab === "camera"}
               onClick={() => selectTab("camera")}
               className={cn(
-                "h-9 px-3 rounded-lg border text-xs font-medium flex items-center justify-center gap-2 transition-all",
+                "h-9 px-3 rounded-lg text-xs font-medium flex items-center justify-center gap-2 transition-colors duration-200",
                 activeTab === "camera"
-                  ? "bg-agy-elevated text-zinc-100 border-agy-accent/35 shadow-sm"
-                  : "border-transparent text-zinc-400 hover:text-zinc-200",
+                  ? "text-zinc-100"
+                  : "text-zinc-400 hover:text-zinc-200",
               )}
             >
               <Video
                 className={cn(
-                  "w-4 h-4 shrink-0",
+                  "w-4 h-4 shrink-0 transition-colors duration-200",
                   activeTab === "camera" ? "text-agy-accent" : "text-zinc-500",
                 )}
               />
@@ -1095,7 +1106,7 @@ export function SmartHomePage() {
                 </span>
               )}
             </button>
-          </div>
+          </SlidingTabList>
         </div>
       </nav>
 

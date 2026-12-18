@@ -8,6 +8,11 @@ import {
   type ReactNode,
 } from "react";
 import { cn } from "../../lib/cn";
+import {
+  SlidingTabIndicator,
+  TAB_INDICATOR_CONTAINER_CLASS,
+  type TabIndicatorMode,
+} from "./SlidingTabIndicator";
 
 interface TabRailProps {
   ariaLabel: string;
@@ -15,6 +20,9 @@ interface TabRailProps {
   centerKey: string | null | undefined;
   role?: string;
   className?: string;
+  /** Kiểu active indicator trượt mượt ("pill" mặc định, "underline", hoặc "none"). */
+  indicator?: TabIndicatorMode;
+  indicatorClassName?: string;
   /** Gradient mờ hai mép để báo còn tab bị khuất. */
   showEdgeFade?: boolean;
   fadeFrom?: string;
@@ -31,6 +39,8 @@ export function TabRail({
   centerKey,
   role,
   className,
+  indicator = "pill",
+  indicatorClassName,
   showEdgeFade = true,
   fadeFrom = "from-agy-sidebar",
   children,
@@ -128,15 +138,24 @@ export function TabRail({
           "flex items-center flex-nowrap overflow-x-auto touch-pan-x overscroll-x-contain",
           "cursor-grab select-none active:cursor-grabbing",
           "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+          indicator !== "none" && TAB_INDICATOR_CONTAINER_CLASS,
           className,
         )}
       >
+        {indicator !== "none" && (
+          <SlidingTabIndicator
+            containerRef={railRef}
+            activeKey={centerKey}
+            mode={indicator}
+            className={indicatorClassName}
+          />
+        )}
         {children}
       </div>
       {showEdgeFade && edges.left && (
         <div
           className={cn(
-            "pointer-events-none absolute inset-y-0 left-0 w-8 bg-gradient-to-r to-transparent",
+            "pointer-events-none absolute inset-y-0 left-0 z-10 w-8 bg-gradient-to-r to-transparent",
             fadeFrom,
           )}
         />
@@ -144,7 +163,7 @@ export function TabRail({
       {showEdgeFade && edges.right && (
         <div
           className={cn(
-            "pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l to-transparent",
+            "pointer-events-none absolute inset-y-0 right-0 z-10 w-8 bg-gradient-to-l to-transparent",
             fadeFrom,
           )}
         />

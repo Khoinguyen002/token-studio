@@ -259,6 +259,7 @@ export function CodeWorkspace({
           role="tablist"
           ariaLabel="Open files"
           centerKey={activePath}
+          indicator="underline"
           className="min-w-0 gap-0"
         >
           {tabs.map((tab) => {
@@ -274,7 +275,7 @@ export function CodeWorkspace({
                 onClick={() => onSelectTab(tab.path)}
                 className={`group h-11 sm:h-9 px-3 flex items-center gap-2 border-r border-white/[0.06] text-xs font-mono cursor-pointer select-none shrink-0 transition-colors ${
                   active
-                    ? "bg-agy-canvas text-zinc-100 border-b-2 border-b-amber-400"
+                    ? "bg-agy-canvas text-zinc-100"
                     : "bg-agy-sidebar text-zinc-400 hover:bg-white/[0.03] hover:text-zinc-200"
                 }`}
               >

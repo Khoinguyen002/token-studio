@@ -35,7 +35,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type SettingsResponse } from "../lib/api";
 import {
   buildProviderModelsCatalog,
@@ -55,6 +55,8 @@ import { NotificationsSettingsTab } from "./NotificationsSettingsTab";
 import { RuntimeSettingsTab } from "./RuntimeSettingsTab";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
+import { SlidingTabList } from "./ui/SlidingTabIndicator";
+import { TabRail } from "./ui/TabRail";
 
 const LogInspectorModal = lazyWithRetry(() =>
   import("./LogInspectorModal").then((m) => ({ default: m.LogInspectorModal })),
@@ -154,9 +156,10 @@ function DomainSubTabs({
   ];
 
   return (
-    <div
+    <SlidingTabList
       role="tablist"
       aria-label="Domain sections"
+      activeKey={value}
       className="inline-flex max-w-full items-center gap-0.5 p-1 rounded-full bg-agy-sidebar border border-white/[0.06] overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
     >
       {items.map((item) => {
@@ -172,11 +175,11 @@ function DomainSubTabs({
             onClick={() => onChange(item.id)}
             className={`min-h-8 sm:min-h-0 px-2.5 py-1 shrink-0 text-xs gap-1.5 ${
               active
-                ? "bg-agy-elevated text-zinc-100 shadow-xs"
+                ? "text-zinc-100"
                 : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.03]"
             }`}
           >
-            <Icon className={`w-3.5 h-3.5 ${active ? "text-amber-400" : "text-zinc-500"}`} />
+            <Icon className={`w-3.5 h-3.5 transition-colors duration-200 ${active ? "text-amber-400" : "text-zinc-500"}`} />
             <span>{item.label}</span>
             {item.badge && (
               <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
@@ -186,7 +189,7 @@ function DomainSubTabs({
           </Button>
         );
       })}
-    </div>
+    </SlidingTabList>
   );
 }
 
@@ -230,11 +233,29 @@ export function SettingsModal({
   onSaved,
   onToast,
 }: SettingsModalProps) {
+  const [prevOpen, setPrevOpen] = useState(open);
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
-  const [globalSubTab, setGlobalSubTab] = useState<SettingsDomainSubTab>("general");
-  const [nodeSubTab, setNodeSubTab] = useState<SettingsDomainSubTab>("general");
-  const [projectSubTab, setProjectSubTab] = useState<SettingsDomainSubTab>("general");
+  const [globalSubTab, setGlobalSubTab] = useState<SettingsDomainSubTab>(
+    initialTab === "global" ? initialSubTab : "general",
+  );
+  const [nodeSubTab, setNodeSubTab] = useState<SettingsDomainSubTab>(
+    initialTab === "nodes" && initialSubTab === "mcp" ? "mcp" : "general",
+  );
+  const [projectSubTab, setProjectSubTab] = useState<SettingsDomainSubTab>(
+    initialTab === "projects" && initialSubTab !== "runtime" ? initialSubTab : "general",
+  );
+  if (open && !prevOpen) {
+    setPrevOpen(true);
+    setActiveTab(initialTab);
+    setGlobalSubTab(initialTab === "global" ? initialSubTab : "general");
+    setNodeSubTab(initialTab === "nodes" && initialSubTab === "mcp" ? "mcp" : "general");
+    setProjectSubTab(
+      initialTab === "projects" && initialSubTab !== "runtime" ? initialSubTab : "general",
+    );
+  } else if (!open && prevOpen) {
+    setPrevOpen(false);
+  }
   const [globalSkills, setGlobalSkills] = useState<DiscoveredSkill[]>([]);
   const [globalSkillsDir, setGlobalSkillsDir] = useState("~/.agents/skills");
   const [globalRules, setGlobalRules] = useState<DiscoveredRule[]>([]);
@@ -271,66 +292,6 @@ export function SettingsModal({
   const [loadingProjectExtensions, setLoadingProjectExtensions] = useState(false);
   const loadedProjectExtensionsIdRef = useRef<string | null>(null);
   const projectExtensionsReqSeqRef = useRef(0);
-
-  // Tabs rail behaves like a slider: drag with mouse, swipe on touch, wheel scroll.
-  const railRef = useRef<HTMLDivElement>(null);
-  const railDragRef = useRef({ down: false, moved: false, startX: 0, startLeft: 0 });
-  const railCenteredRef = useRef(false);
-  const [railEdges, setRailEdges] = useState({ left: false, right: false });
-  const syncRailEdges = useCallback(() => {
-    const el = railRef.current;
-    if (!el) return;
-    const max = el.scrollWidth - el.clientWidth;
-    setRailEdges({ left: el.scrollLeft > 4, right: max > 4 && el.scrollLeft < max - 4 });
-  }, []);
-  useEffect(() => {
-    const el = railRef.current;
-    if (!el || !open) return;
-    const ro = new ResizeObserver(syncRailEdges);
-    ro.observe(el);
-    syncRailEdges();
-    return () => ro.disconnect();
-  }, [open, syncRailEdges]);
-  useEffect(() => {
-    if (!open) {
-      railCenteredRef.current = false;
-      return;
-    }
-    const rail = railRef.current;
-    if (!rail) return;
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    // First centring happens while the sheet is still animating in -> jump.
-    // Later tab switches glide so the rail tracks the selection.
-    const behavior: ScrollBehavior = !railCenteredRef.current || reduced ? "auto" : "smooth";
-    railCenteredRef.current = true;
-    rail
-      .querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
-      ?.scrollIntoView({ behavior, inline: "center", block: "nearest" });
-    syncRailEdges();
-  }, [open, activeTab, syncRailEdges]);
-  const onRailPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (e.pointerType === "touch" || e.button !== 0) return;
-    const el = railRef.current;
-    if (!el) return;
-    railDragRef.current = { down: true, moved: false, startX: e.clientX, startLeft: el.scrollLeft };
-  };
-  const onRailPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const s = railDragRef.current;
-    const el = railRef.current;
-    if (!s.down || !el) return;
-    const dx = e.clientX - s.startX;
-    if (!s.moved && Math.abs(dx) < 5) return;
-    if (!s.moved) {
-      s.moved = true;
-      el.setPointerCapture?.(e.pointerId);
-    }
-    el.scrollLeft = s.startLeft - dx;
-  };
-  const endRailDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const el = railRef.current;
-    railDragRef.current.down = false;
-    if (el?.hasPointerCapture?.(e.pointerId)) el.releasePointerCapture(e.pointerId);
-  };
 
   // Global draft state
   const [defaultSelection, setDefaultSelection] = useState<DefaultModelSelection>({
@@ -484,12 +445,6 @@ export function SettingsModal({
       loadedNodeExtensionsIdRef.current = null;
       return;
     }
-    setActiveTab(initialTab);
-    setGlobalSubTab(initialTab === "global" ? initialSubTab : "general");
-    setNodeSubTab(initialTab === "nodes" && initialSubTab === "mcp" ? "mcp" : "general");
-    setProjectSubTab(
-      initialTab === "projects" && initialSubTab !== "runtime" ? initialSubTab : "general",
-    );
     void loadGlobalExtensionsRef.current(false);
     if (!codexStatusRef.current) {
       onRefreshCodexRef.current?.(false);
@@ -866,32 +821,13 @@ export function SettingsModal({
           </Button>
         </div>
 
-        <div className="relative min-w-0">
-          <div
-            ref={railRef}
+        <div className="min-w-0 overflow-hidden rounded-full bg-agy-sidebar border border-white/[0.06]">
+          <TabRail
             role="tablist"
-            aria-label="Settings sections"
-            onScroll={syncRailEdges}
-            onWheel={(e) => {
-              // Mouse wheel scrolls the rail horizontally instead of doing nothing.
-              const el = e.currentTarget;
-              if (el.scrollWidth <= el.clientWidth) return;
-              if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
-              el.scrollLeft += e.deltaY;
-            }}
-            onPointerDown={onRailPointerDown}
-            onPointerMove={onRailPointerMove}
-            onPointerUp={endRailDrag}
-            onPointerCancel={endRailDrag}
-            onPointerLeave={endRailDrag}
-            onClickCapture={(e) => {
-              // Swallow the click that ends a drag so tabs don't fire by accident.
-              if (!railDragRef.current.moved) return;
-              railDragRef.current.moved = false;
-              e.preventDefault();
-              e.stopPropagation();
-            }}
-            className="flex items-center gap-0.5 sm:gap-1 p-1 rounded-full bg-agy-sidebar border border-white/[0.06] flex-nowrap overflow-x-auto touch-pan-x overscroll-x-contain cursor-grab select-none [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            ariaLabel="Settings sections"
+            centerKey={activeTab}
+            fadeFrom="from-agy-sidebar"
+            className="gap-0.5 sm:gap-1 p-1"
           >
           {tabs.map((t) => {
             const Icon = t.icon;
@@ -906,11 +842,11 @@ export function SettingsModal({
                 onClick={() => setActiveTab(t.id)}
                 className={`min-h-10 sm:min-h-0 px-2.5 sm:px-2 py-2 sm:py-1.5 shrink-0 text-xs gap-1.5 ${
                   active
-                    ? "bg-agy-elevated text-zinc-100 shadow-xs"
+                    ? "text-zinc-100"
                     : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.03]"
                 }`}
               >
-                <Icon className={`w-3.5 h-3.5 ${active ? "text-amber-400" : "text-zinc-500"}`} />
+                <Icon className={`w-3.5 h-3.5 transition-colors duration-200 ${active ? "text-amber-400" : "text-zinc-500"}`} />
                 <span>{t.label}</span>
                 {t.badge && (
                   <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
@@ -920,13 +856,7 @@ export function SettingsModal({
               </Button>
             );
           })}
-          </div>
-          {railEdges.left && (
-            <div className="pointer-events-none absolute inset-y-0 left-0 w-10 rounded-l-full bg-gradient-to-r from-agy-sidebar via-agy-sidebar/85 to-transparent" />
-          )}
-          {railEdges.right && (
-            <div className="pointer-events-none absolute inset-y-0 right-0 w-10 rounded-r-full bg-gradient-to-l from-agy-sidebar via-agy-sidebar/85 to-transparent" />
-          )}
+          </TabRail>
         </div>
       </div>
 

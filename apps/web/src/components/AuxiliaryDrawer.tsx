@@ -595,7 +595,7 @@ export function AuxiliaryDrawer({
               onClick={() => setActiveTab("editor")}
               className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
                 activeTab === "editor"
-                  ? "bg-agy-elevated text-zinc-100 shadow-xs"
+                  ? "text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
@@ -611,7 +611,7 @@ export function AuxiliaryDrawer({
               onClick={() => setActiveTab("terminal")}
               className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
                 activeTab === "terminal"
-                  ? "bg-agy-elevated text-zinc-100 shadow-xs"
+                  ? "text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
@@ -627,7 +627,7 @@ export function AuxiliaryDrawer({
               onClick={() => setActiveTab("subagents")}
               className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
                 activeTab === "subagents"
-                  ? "bg-agy-elevated text-zinc-100 shadow-xs"
+                  ? "text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
@@ -655,7 +655,7 @@ export function AuxiliaryDrawer({
               onClick={() => setActiveTab("git")}
               className={`min-h-9 sm:min-h-0 px-2.5 py-1.5 sm:py-1 shrink-0 text-xs gap-1.5 ${
                 activeTab === "git"
-                  ? "bg-agy-elevated text-zinc-100 shadow-xs"
+                  ? "text-zinc-100"
                   : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.05]"
               }`}
             >
