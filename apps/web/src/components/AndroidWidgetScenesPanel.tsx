@@ -96,32 +96,32 @@ const COLOR_OPTIONS: Array<{ id: SceneColor; label: string; btnClass: string; sw
   {
     id: "primary",
     label: "Vàng cát",
-    btnClass: "bg-agy-accent/15 text-agy-accent border-agy-accent/40",
+    btnClass: "bg-agy-accent text-zinc-950",
     swatchClass: "bg-agy-accent",
   },
   {
     id: "stop",
     label: "Đỏ hồng",
-    btnClass: "bg-rose-500/15 text-rose-300 border-rose-400/40",
-    swatchClass: "bg-rose-400",
+    btnClass: "bg-rose-500 text-white",
+    swatchClass: "bg-rose-500",
   },
   {
     id: "emerald",
     label: "Xanh lá",
-    btnClass: "bg-emerald-500/15 text-emerald-300 border-emerald-400/40",
+    btnClass: "bg-emerald-400 text-zinc-950",
     swatchClass: "bg-emerald-400",
   },
   {
     id: "amber",
     label: "Hổ phách",
-    btnClass: "bg-amber-500/15 text-amber-300 border-amber-400/40",
+    btnClass: "bg-amber-400 text-zinc-950",
     swatchClass: "bg-amber-400",
   },
   {
     id: "neutral",
     label: "Trung tính",
-    btnClass: "bg-agy-code text-zinc-200 border-white/[0.14]",
-    swatchClass: "bg-zinc-400",
+    btnClass: "bg-zinc-700 text-zinc-100",
+    swatchClass: "bg-zinc-500",
   },
 ];
 
@@ -903,8 +903,8 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
           widgetBg === "transparent"
             ? "bg-transparent border-dashed border-white/[0.14]"
             : widgetBg === "glass"
-              ? "bg-agy-surface/65 border-white/[0.15]"
-              : "bg-agy-canvas border-white/[0.08]",
+              ? "bg-agy-sidebar/80 border-white/[0.08]"
+              : "bg-agy-surface border-white/[0.08]",
         )}
       >
         <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] text-zinc-400">
@@ -957,12 +957,12 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
                 <div
                   key={s.id}
                   className={cn(
-                    "min-h-[54px] px-1.5 py-1.5 rounded-2xl border flex flex-col items-center justify-center gap-1 text-[11px] font-medium text-center",
+                    "min-h-[54px] px-1.5 py-1.5 rounded-full flex flex-col items-center justify-center gap-1 text-[11px] font-medium text-center",
                     style.btnClass,
                   )}
                 >
                   <SceneGlyph iconKey={iconKey} className="w-4 h-4 shrink-0" />
-                  <span className="leading-tight line-clamp-2 text-zinc-100">{s.name}</span>
+                  <span className="leading-tight line-clamp-2">{s.name}</span>
                 </div>
               );
             })}
@@ -1010,13 +1010,15 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
                     type="button"
                     onClick={() => setDraft({ ...draft, color: c.id })}
                     className={cn(
-                      "px-2.5 py-1.5 rounded-lg border text-[11px] inline-flex items-center gap-1.5 transition-colors",
+                      "px-2.5 py-1.5 rounded-lg text-[11px] inline-flex items-center gap-1.5 transition-colors",
                       draft.color === c.id
-                        ? c.btnClass
-                        : "bg-agy-canvas border-white/[0.08] text-zinc-400 hover:text-zinc-200",
+                        ? cn(c.btnClass, "font-semibold")
+                        : "bg-agy-canvas border border-white/[0.08] text-zinc-400 hover:text-zinc-200",
                     )}
                   >
-                    <span className={cn("w-2 h-2 rounded-full", c.swatchClass)} />
+                    {draft.color !== c.id && (
+                      <span className={cn("w-2 h-2 rounded-full", c.swatchClass)} />
+                    )}
                     <span>{c.label}</span>
                   </button>
                 ))}

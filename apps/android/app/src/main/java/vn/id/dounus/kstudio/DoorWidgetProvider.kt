@@ -368,18 +368,22 @@ class DoorWidgetProvider : AppWidgetProvider() {
 
         private val COLOR_TEXT_PRIMARY = Color.parseColor("#f4f4f6")
         private val COLOR_TEXT_MUTED = Color.parseColor("#a1a1aa")
-        private val COLOR_TEXT_ACCENT = Color.parseColor("#cabca5")
-        private val COLOR_TEXT_NEUTRAL = Color.parseColor("#e4e4e7")
-        private val COLOR_TEXT_EMERALD = Color.parseColor("#86efac")
         private val COLOR_TEXT_AMBER = Color.parseColor("#fbbf24")
         private val COLOR_TEXT_ROSE = Color.parseColor("#fda4af")
         private val COLOR_TEXT_DARK = Color.parseColor("#09090b")
+        private val COLOR_TEXT_WHITE = Color.parseColor("#ffffff")
 
-        private val COLOR_ICON_ACCENT = Color.parseColor("#e5d8c3")
-        private val COLOR_ICON_EMERALD = Color.parseColor("#6ee7b7")
-        private val COLOR_ICON_AMBER = Color.parseColor("#fcd34d")
-        private val COLOR_ICON_ROSE = Color.parseColor("#fda4af")
+        // Solid buttons (same pill style as base Button): icon + label contrast on opaque fill.
+        private val COLOR_ICON_ACCENT = Color.parseColor("#09090b")
+        private val COLOR_ICON_EMERALD = Color.parseColor("#09090b")
+        private val COLOR_ICON_AMBER = Color.parseColor("#09090b")
+        private val COLOR_ICON_ROSE = Color.parseColor("#ffffff")
         private val COLOR_ICON_NEUTRAL = Color.parseColor("#e4e4e7")
+
+        // Solid badge pill foregrounds, per AGENTS.md §8 badging rule.
+        private val PILL_TEXT_LIGHT = Color.parseColor("#09090b")
+        private val PILL_TEXT_DARK = Color.parseColor("#ffffff")
+        private val PILL_TEXT_NEUTRAL = Color.parseColor("#f4f4f6")
 
         private val ioExecutor = Executors.newSingleThreadExecutor()
         private val mainHandler = Handler(Looper.getMainLooper())
@@ -530,36 +534,31 @@ class DoorWidgetProvider : AppWidgetProvider() {
 
             val runningScene = ScenePipelineService.runningSceneName
             val runningDetail = ScenePipelineService.runningDetail
-            val (statusLabel, statusColor, dotDrawable) = computeStatusUi(state)
+            val (statusLabel, statusPillBg, statusTextColor) = computeStatusUi(state)
 
             if (!expanded && confirm != null) {
                 val secLeft = ((confirm.expiresAt - System.currentTimeMillis() + 999L) / 1000L).coerceIn(1L, 5L)
                 views.setTextViewText(R.id.widget_title, "Chạm lại ${confirm.label}")
                 views.setTextColor(R.id.widget_title, COLOR_TEXT_AMBER)
                 views.setTextViewText(R.id.widget_status, "Xác nhận · ${secLeft}s")
-                views.setTextColor(R.id.widget_status, COLOR_TEXT_AMBER)
-                views.setImageViewResource(R.id.widget_dot, R.drawable.widget_dot_amber)
+                applyStatusPill(views, R.drawable.widget_pill_amber, PILL_TEXT_LIGHT)
             } else if (!expanded && state.errorMessage != null) {
                 views.setTextViewText(R.id.widget_title, state.errorMessage)
                 views.setTextColor(R.id.widget_title, COLOR_TEXT_ROSE)
                 views.setTextViewText(R.id.widget_status, "Lỗi")
-                views.setTextColor(R.id.widget_status, COLOR_TEXT_ROSE)
-                views.setImageViewResource(R.id.widget_dot, R.drawable.widget_dot_rose)
+                applyStatusPill(views, R.drawable.widget_pill_rose, PILL_TEXT_DARK)
             } else {
                 views.setTextViewText(R.id.widget_title, state.deviceName.ifBlank { "Cửa cuốn" })
                 views.setTextColor(R.id.widget_title, COLOR_TEXT_PRIMARY)
                 if (runningScene != null) {
                     views.setTextViewText(R.id.widget_status, "$runningScene · Hủy")
-                    views.setTextColor(R.id.widget_status, COLOR_TEXT_AMBER)
-                    views.setImageViewResource(R.id.widget_dot, R.drawable.widget_dot_amber)
+                    applyStatusPill(views, R.drawable.widget_pill_amber, PILL_TEXT_LIGHT)
                 } else if (state.busyMessage != null) {
                     views.setTextViewText(R.id.widget_status, state.busyMessage)
-                    views.setTextColor(R.id.widget_status, COLOR_TEXT_ACCENT)
-                    views.setImageViewResource(R.id.widget_dot, R.drawable.widget_dot_amber)
+                    applyStatusPill(views, R.drawable.widget_pill_amber, PILL_TEXT_LIGHT)
                 } else {
                     views.setTextViewText(R.id.widget_status, statusLabel)
-                    views.setTextColor(R.id.widget_status, statusColor)
-                    views.setImageViewResource(R.id.widget_dot, dotDrawable)
+                    applyStatusPill(views, statusPillBg, statusTextColor)
                 }
             }
 
@@ -627,7 +626,7 @@ class DoorWidgetProvider : AppWidgetProvider() {
                         val scene = widgetScenes[i]
                         views.setViewVisibility(viewId, View.VISIBLE)
                         val armed = confirm?.actionKey == "scene:${scene.id}"
-                        val (bgRes, iconTint) = resolveSceneButtonStyle(scene.color)
+                        val (bgRes, iconTint, labelColor) = resolveSceneButtonStyle(scene.color)
                         val iconRes = resolveSceneIconRes(scene.resolvedIconKey())
                         val pi = scenePendingIntent(
                             context = context,
@@ -643,6 +642,7 @@ class DoorWidgetProvider : AppWidgetProvider() {
                             labelId = labelIds[i],
                             iconRes = iconRes,
                             iconTint = iconTint,
+                            labelColor = labelColor,
                             labelText = scene.name,
                             normalBg = bgRes,
                             armed = armed,
@@ -704,13 +704,13 @@ class DoorWidgetProvider : AppWidgetProvider() {
             )
         }
 
-        private fun resolveSceneButtonStyle(color: String): Pair<Int, Int> =
+        private fun resolveSceneButtonStyle(color: String): Triple<Int, Int, Int> =
             when (color) {
-                "primary" -> R.drawable.widget_btn_primary to COLOR_ICON_ACCENT
-                "stop" -> R.drawable.widget_btn_stop to COLOR_ICON_ROSE
-                "emerald" -> R.drawable.widget_btn_emerald to COLOR_ICON_EMERALD
-                "amber" -> R.drawable.widget_btn_amber to COLOR_ICON_AMBER
-                else -> R.drawable.widget_btn_neutral to COLOR_ICON_NEUTRAL
+                "primary" -> Triple(R.drawable.widget_btn_primary, COLOR_ICON_ACCENT, COLOR_TEXT_DARK)
+                "stop" -> Triple(R.drawable.widget_btn_stop, COLOR_ICON_ROSE, COLOR_TEXT_WHITE)
+                "emerald" -> Triple(R.drawable.widget_btn_emerald, COLOR_ICON_EMERALD, COLOR_TEXT_DARK)
+                "amber" -> Triple(R.drawable.widget_btn_amber, COLOR_ICON_AMBER, COLOR_TEXT_DARK)
+                else -> Triple(R.drawable.widget_btn_neutral, COLOR_ICON_NEUTRAL, COLOR_TEXT_PRIMARY)
             }
 
         private fun resolveSceneIconRes(iconKey: String): Int =
@@ -762,10 +762,12 @@ class DoorWidgetProvider : AppWidgetProvider() {
                 views.setViewVisibility(R.id.widget_lock_badge, View.VISIBLE)
                 if (state.locked) {
                     views.setTextViewText(R.id.widget_lock_badge, "Đã khóa")
-                    views.setTextColor(R.id.widget_lock_badge, COLOR_TEXT_ROSE)
+                    views.setInt(R.id.widget_lock_badge, "setBackgroundResource", R.drawable.widget_pill_rose)
+                    views.setTextColor(R.id.widget_lock_badge, PILL_TEXT_DARK)
                 } else {
                     views.setTextViewText(R.id.widget_lock_badge, "Mở khóa")
-                    views.setTextColor(R.id.widget_lock_badge, COLOR_TEXT_EMERALD)
+                    views.setInt(R.id.widget_lock_badge, "setBackgroundResource", R.drawable.widget_pill_emerald)
+                    views.setTextColor(R.id.widget_lock_badge, PILL_TEXT_LIGHT)
                 }
             }
         }
@@ -777,6 +779,7 @@ class DoorWidgetProvider : AppWidgetProvider() {
             labelId: Int,
             iconRes: Int,
             iconTint: Int,
+            labelColor: Int,
             labelText: String,
             normalBg: Int,
             armed: Boolean,
@@ -793,24 +796,31 @@ class DoorWidgetProvider : AppWidgetProvider() {
                 views.setImageViewResource(iconId, iconRes)
                 views.setInt(iconId, "setColorFilter", iconTint)
                 views.setTextViewText(labelId, labelText)
-                views.setTextColor(labelId, COLOR_TEXT_PRIMARY)
+                views.setTextColor(labelId, labelColor)
             }
             views.setOnClickPendingIntent(containerId, pi)
+        }
+
+        private fun applyStatusPill(views: RemoteViews, pillBgRes: Int, textColor: Int) {
+            views.setInt(R.id.widget_status_pill, "setBackgroundResource", pillBgRes)
+            views.setTextColor(R.id.widget_status, textColor)
+            val dotColor = Color.argb(204, Color.red(textColor), Color.green(textColor), Color.blue(textColor))
+            views.setInt(R.id.widget_dot, "setColorFilter", dotColor)
         }
 
         private fun computeStatusUi(state: DoorWidgetData): Triple<String, Int, Int> {
             val posSuffix = state.position?.let { " $it%" } ?: ""
             return when {
-                state.authRequired -> Triple("Cần đăng nhập", COLOR_TEXT_AMBER, R.drawable.widget_dot_amber)
-                !state.configured -> Triple("Chưa liên kết", COLOR_TEXT_MUTED, R.drawable.widget_dot_zinc)
-                !state.connected || !state.online -> Triple("Mất kết nối", COLOR_TEXT_ROSE, R.drawable.widget_dot_zinc)
-                state.blocked -> Triple("Đã khóa quyền", COLOR_TEXT_ROSE, R.drawable.widget_dot_rose)
-                state.motion == "opening" -> Triple("Đang mở$posSuffix", COLOR_TEXT_AMBER, R.drawable.widget_dot_amber)
-                state.motion == "closing" -> Triple("Đang đóng$posSuffix", COLOR_TEXT_ACCENT, R.drawable.widget_dot_amber)
-                state.position == 0 -> Triple("Đóng 0%", COLOR_TEXT_EMERALD, R.drawable.widget_dot_emerald)
-                state.position == 100 -> Triple("Mở 100%", COLOR_TEXT_AMBER, R.drawable.widget_dot_amber)
-                state.position != null -> Triple("Mở ${state.position}%", COLOR_TEXT_ACCENT, R.drawable.widget_dot_amber)
-                else -> Triple("Sẵn sàng", COLOR_TEXT_MUTED, R.drawable.widget_dot_emerald)
+                state.authRequired -> Triple("Cần đăng nhập", R.drawable.widget_pill_amber, PILL_TEXT_LIGHT)
+                !state.configured -> Triple("Chưa liên kết", R.drawable.widget_pill_zinc, PILL_TEXT_NEUTRAL)
+                !state.connected || !state.online -> Triple("Mất kết nối", R.drawable.widget_pill_rose, PILL_TEXT_DARK)
+                state.blocked -> Triple("Đã khóa quyền", R.drawable.widget_pill_rose, PILL_TEXT_DARK)
+                state.motion == "opening" -> Triple("Đang mở$posSuffix", R.drawable.widget_pill_amber, PILL_TEXT_LIGHT)
+                state.motion == "closing" -> Triple("Đang đóng$posSuffix", R.drawable.widget_pill_coastal, PILL_TEXT_DARK)
+                state.position == 0 -> Triple("Đóng 0%", R.drawable.widget_pill_emerald, PILL_TEXT_LIGHT)
+                state.position == 100 -> Triple("Mở 100%", R.drawable.widget_pill_amber, PILL_TEXT_LIGHT)
+                state.position != null -> Triple("Mở ${state.position}%", R.drawable.widget_pill_coastal, PILL_TEXT_DARK)
+                else -> Triple("Sẵn sàng", R.drawable.widget_pill_emerald, PILL_TEXT_LIGHT)
             }
         }
 

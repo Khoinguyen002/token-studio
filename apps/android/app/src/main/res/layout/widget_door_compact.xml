@@ -40,9 +40,6 @@
                 android:ellipsize="end"
                 android:fontFamily="sans-serif-medium"
                 android:maxLines="1"
-                android:shadowColor="#CC000000"
-                android:shadowDy="1"
-                android:shadowRadius="3"
                 android:text="Cửa cuốn"
                 android:textColor="#f4f4f6"
                 android:textSize="12.5sp" />
@@ -52,7 +49,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="6dp"
-                android:background="@drawable/widget_pill_bg"
+                android:background="@drawable/widget_pill_emerald"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
                 android:paddingStart="8dp"
@@ -65,7 +62,7 @@
                     android:layout_width="7dp"
                     android:layout_height="7dp"
                     android:contentDescription="@null"
-                    android:src="@drawable/widget_dot_emerald" />
+                    android:src="@drawable/widget_dot_mono" />
 
                 <TextView
                     android:id="@+id/widget_status"
@@ -76,7 +73,7 @@
                     android:fontFamily="sans-serif-medium"
                     android:maxLines="1"
                     android:text="Sẵn sàng"
-                    android:textColor="#a1a1aa"
+                    android:textColor="#09090b"
                     android:textSize="10.5sp" />
             </LinearLayout>
 
@@ -126,7 +123,7 @@
                     android:layout_height="18dp"
                     android:contentDescription="@null"
                     android:src="@drawable/ic_scene_open"
-                    android:tint="#e5d8c3" />
+                    android:tint="#09090b" />
 
                 <TextView
                     android:id="@+id/slot_0_label"
@@ -139,7 +136,7 @@
                     android:lineSpacingMultiplier="0.92"
                     android:maxLines="2"
                     android:text="Mở"
-                    android:textColor="#f4f4f6"
+                    android:textColor="#09090b"
                     android:textSize="10.5sp" />
             </LinearLayout>
 
@@ -160,7 +157,7 @@
                     android:layout_height="18dp"
                     android:contentDescription="@null"
                     android:src="@drawable/ic_scene_stop"
-                    android:tint="#fda4af" />
+                    android:tint="#ffffff" />
 
                 <TextView
                     android:id="@+id/slot_1_label"
@@ -173,7 +170,7 @@
                     android:lineSpacingMultiplier="0.92"
                     android:maxLines="2"
                     android:text="Dừng"
-                    android:textColor="#f4f4f6"
+                    android:textColor="#ffffff"
                     android:textSize="10.5sp" />
             </LinearLayout>
 
