@@ -14,6 +14,7 @@ import type {
   ClaudeCodeFetchModelsResult,
   ClaudeCodeQuota,
   ClaudeCodeStatus,
+  ClaudeCodeSyncModelsResult,
   ClaudeCodeTestResult,
   CompactSessionResult,
   CreateClaudeCodeProfileBody,
@@ -1340,6 +1341,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  syncClaudeCodeProfileModels: (profileId: string) =>
+    requestJson<ClaudeCodeSyncModelsResult>(
+      `/api/claude-code/profiles/${encodeURIComponent(profileId)}/sync-models`,
+      { method: "POST" },
+    ),
   getClaudeCodeQuota: (
     refresh = false,
     opts?: { profileId?: string | null; all?: boolean },

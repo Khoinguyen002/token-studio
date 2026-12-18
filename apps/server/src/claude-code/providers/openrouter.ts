@@ -1,4 +1,5 @@
 import {
+  inferClaudeModelMeta,
   normalizeClaudeBaseUrl,
   type ClaudeCodeFetchModelsResult,
   type ClaudeCodeModelOption,
@@ -85,10 +86,19 @@ export const openrouterAdapter: ClaudeGatewayAdapter = {
       "x-title": "K Studio",
     });
   },
+  getStarterModels() {
+    return [
+      inferClaudeModelMeta("anthropic/claude-sonnet-4", "Claude Sonnet 4"),
+      inferClaudeModelMeta("anthropic/claude-opus-4", "Claude Opus 4"),
+      inferClaudeModelMeta("anthropic/claude-haiku-4.5", "Claude Haiku 4.5"),
+    ];
+  },
   async fetchModels(ctx: ClaudeGatewayContext): Promise<ClaudeCodeFetchModelsResult> {
     const startedAt = Date.now();
     const endpoint = `${ctx.baseUrl}/v1/models`;
-    const headers = buildAuthHeaders(ctx.authToken, ctx.authHeaderMode, ctx.extraHeaders);
+    const headers = buildAuthHeaders(ctx.authToken, ctx.authHeaderMode, ctx.extraHeaders, {
+      includeAnthropicVersion: false,
+    });
 
     try {
       const res = await fetchNoRedirect(ctx.fetchImpl, endpoint, {
@@ -187,7 +197,9 @@ export const openrouterAdapter: ClaudeGatewayAdapter = {
     }
   },
   async fetchBalance(ctx: ClaudeGatewayContext): Promise<ClaudeCodeQuota> {
-    const headers = buildAuthHeaders(ctx.authToken, ctx.authHeaderMode, ctx.extraHeaders);
+    const headers = buildAuthHeaders(ctx.authToken, ctx.authHeaderMode, ctx.extraHeaders, {
+      includeAnthropicVersion: false,
+    });
 
     const [keyResult, creditsResult] = await Promise.allSettled([
       fetchNoRedirect(ctx.fetchImpl, `${ctx.baseUrl}/v1/key`, {

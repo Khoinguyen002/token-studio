@@ -9,6 +9,7 @@ import {
   type ClaudeCodeProfileSummary,
   type ClaudeCodeQuota,
   type ClaudeCodeStatus,
+  type ClaudeCodeSyncModelsResult,
   type ClaudeCodeTestResult,
   type ClaudeProviderId,
   type ClaudeProviderPreset,
@@ -23,7 +24,6 @@ import {
   Pencil,
   Plus,
   RefreshCw,
-  RotateCcw,
   Save,
   Search,
   Sparkles,
@@ -77,19 +77,32 @@ const QUOTA_STATUS_BADGES: Record<string, { cls: string; label: string }> = {
   },
 };
 
-function starterModelsForPreset(presetId: ClaudeProviderId): ClaudeCodeModelOption[] {
-  if (presetId === "openrouter") {
-    return [
-      inferClaudeModelMeta("anthropic/claude-sonnet-4", "Claude Sonnet 4"),
-      inferClaudeModelMeta("anthropic/claude-opus-4", "Claude Opus 4"),
-      inferClaudeModelMeta("anthropic/claude-haiku-4.5", "Claude Haiku 4.5"),
-    ];
-  }
-  return DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
+function formatSyncPricingNote(res: {
+  pricingSource?: string | null;
+  pricingSourceLabel?: string | null;
+  pricedModelsCount?: number;
+}): string {
+  if (typeof res.pricedModelsCount !== "number" || res.pricedModelsCount <= 0) return "";
+  const sourceDesc = res.pricingSourceLabel
+    ? ` từ ${res.pricingSourceLabel}`
+    : res.pricingSource === "web"
+      ? " từ web gateway"
+      : res.pricingSource === "api"
+        ? " từ API"
+        : "";
+  return ` (${res.pricedModelsCount} model có giá${sourceDesc})`;
 }
 
-function defaultModelForPreset(presetId: ClaudeProviderId): string {
-  return presetId === "openrouter" ? "anthropic/claude-sonnet-4" : "claude-sonnet-4-6";
+function formatSyncDeltaSummary(stats: {
+  addedCount: number;
+  updatedCount: number;
+  removedCount: number;
+}): string {
+  const parts: string[] = [];
+  if (stats.addedCount > 0) parts.push(`+${stats.addedCount}`);
+  if (stats.updatedCount > 0) parts.push(`cập nhật ${stats.updatedCount}`);
+  if (stats.removedCount > 0) parts.push(`xoá ${stats.removedCount} cũ`);
+  return parts.join(", ");
 }
 
 function formatHostBadge(baseUrl: string): string {
@@ -283,17 +296,18 @@ function ClaudeProfileEditor({
     mode === "edit" && profile ? profile.authMode : initialPreset.defaultAuthMode,
   );
   const [models, setModels] = useState<ClaudeCodeModelOption[]>(() => {
-    if (mode === "edit" && profile) {
-      return profile.models.length > 0 ? profile.models : DEFAULT_CLAUDE_CODE_MODELS;
+    if (mode === "edit" && profile && profile.models.length > 0) {
+      return profile.models;
     }
-    return starterModelsForPreset(initialPreset.id);
+    return DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
   });
   const [defaultModel, setDefaultModel] = useState<string>(() => {
     if (mode === "edit" && profile) {
       return profile.defaultModel || profile.models[0]?.id || "claude-sonnet-4-6";
     }
-    return defaultModelForPreset(initialPreset.id);
+    return DEFAULT_CLAUDE_CODE_MODELS[0]?.id ?? "claude-sonnet-4-6";
   });
+  const [modelsCustomized, setModelsCustomized] = useState(false);
   const [dirty, setDirty] = useState(false);
 
   const [newModelId, setNewModelId] = useState("");
@@ -360,9 +374,9 @@ function ClaudeProfileEditor({
       if (!labelManuallyEdited) {
         setLabel(preset.id === "custom" ? "Custom Proxy" : preset.label);
       }
-      const nextStarter = starterModelsForPreset(preset.id);
-      setModels(nextStarter);
-      setDefaultModel(defaultModelForPreset(preset.id));
+      setModelsCustomized(false);
+      setModels(DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m })));
+      setDefaultModel(DEFAULT_CLAUDE_CODE_MODELS[0]?.id ?? "claude-sonnet-4-6");
     }
   };
 
@@ -412,6 +426,7 @@ function ClaudeProfileEditor({
     setModels((prev) => [...prev, nextModel]);
     setNewModelId("");
     setNewModelLabel("");
+    setModelsCustomized(true);
     setDirty(true);
   };
 
@@ -425,6 +440,7 @@ function ClaudeProfileEditor({
     if (defaultModel === id && remaining[0]) {
       setDefaultModel(remaining[0].id);
     }
+    setModelsCustomized(true);
     setDirty(true);
   };
 
@@ -448,6 +464,7 @@ function ClaudeProfileEditor({
         };
       }),
     );
+    setModelsCustomized(true);
     setDirty(true);
   };
 
@@ -491,6 +508,38 @@ function ClaudeProfileEditor({
 
     setBusy("fetch");
     try {
+      const isSavedProfileUnchanged = Boolean(
+        mode === "edit" &&
+          profile &&
+          profile.configured &&
+          !dirty &&
+          !authTokenInput.trim() &&
+          !isOriginChanged &&
+          authMode === profile.authMode &&
+          providerId === profile.providerId &&
+          label.trim() === profile.label,
+      );
+
+      if (isSavedProfileUnchanged && profile) {
+        const synced: ClaudeCodeSyncModelsResult = await api.syncClaudeCodeProfileModels(profile.id);
+        const savedProfile = synced.status.profiles.find((p) => p.id === profile.id) ?? null;
+        if (savedProfile) {
+          setModels(savedProfile.models);
+          setDefaultModel(savedProfile.defaultModel);
+        }
+        setDirty(false);
+        setModelsCustomized(false);
+        onStatusChange?.(synced.status);
+        await onSaved?.();
+        const deltaSummary = formatSyncDeltaSummary(synced);
+        const pricedNote = formatSyncPricingNote(synced);
+        onToast(
+          `Đã đồng bộ ${synced.fetchedCount} model (${deltaSummary || "đã khớp mới nhất"}${pricedNote}).`,
+          "success",
+        );
+        return;
+      }
+
       const res = await api.fetchClaudeCodeModels({
         ...(mode === "edit" && profile ? { profileId: profile.id } : {}),
         providerId,
@@ -544,71 +593,18 @@ function ClaudeProfileEditor({
           nextModels[0]?.id ??
           defaultModel);
 
-      const deltaParts: string[] = [];
-      if (addedCount > 0) deltaParts.push(`+${addedCount}`);
-      if (updatedCount > 0) deltaParts.push(`cập nhật ${updatedCount}`);
-      if (removedCount > 0) deltaParts.push(`xoá ${removedCount} cũ`);
-      const deltaSummary = deltaParts.join(", ");
-
-      const pricedSourceDesc = res.pricingSourceLabel
-        ? ` từ ${res.pricingSourceLabel}`
-        : res.pricingSource === "web"
-          ? " từ web gateway"
-          : res.pricingSource === "api"
-            ? " từ API"
-            : "";
-      const pricedNote =
-        typeof res.pricedModelsCount === "number" && res.pricedModelsCount > 0
-          ? ` (${res.pricedModelsCount} model có giá${pricedSourceDesc})`
-          : "";
-
-      const isSavedProfileUnchanged = Boolean(
-        mode === "edit" &&
-          profile &&
-          profile.configured &&
-          !authTokenInput.trim() &&
-          !isOriginChanged &&
-          authMode === profile.authMode &&
-          providerId === profile.providerId &&
-          label.trim() === profile.label,
+      const deltaSummary = formatSyncDeltaSummary({ addedCount, updatedCount, removedCount });
+      const pricedNote = formatSyncPricingNote(res);
+      setModels(nextModels);
+      setDefaultModel(nextDefaultModel);
+      setModelsCustomized(true);
+      setDirty(true);
+      onToast(
+        `Đã tải ${nextModels.length} model từ API (${deltaSummary || "mới"}${pricedNote}) — bấm Lưu Profile để áp dụng.`,
+        "success",
       );
-      const hasModelChanges =
-        addedCount > 0 ||
-        updatedCount > 0 ||
-        removedCount > 0 ||
-        nextDefaultModel !== defaultModel;
-
-      if (isSavedProfileUnchanged && profile) {
-        if (hasModelChanges) {
-          const saved = await api.updateClaudeCodeProfile(profile.id, {
-            models: nextModels,
-            defaultModel: nextDefaultModel,
-          });
-          const savedProfile =
-            saved.status.profiles.find((p) => p.id === profile.id) ?? null;
-          setModels(savedProfile?.models ?? nextModels);
-          setDefaultModel(savedProfile?.defaultModel ?? nextDefaultModel);
-          setDirty(false);
-          onStatusChange?.(saved.status);
-          await onSaved?.();
-          onToast(
-            `Đã đồng bộ & lưu ${(savedProfile?.models ?? nextModels).length} model (${deltaSummary || "cập nhật"}${pricedNote}).`,
-            "success",
-          );
-        } else {
-          onToast(`Đã khớp ${res.models.length} model trên endpoint${pricedNote}.`, "success");
-        }
-      } else {
-        setModels(nextModels);
-        setDefaultModel(nextDefaultModel);
-        setDirty(true);
-        onToast(
-          `Đã tải ${nextModels.length} model từ API (${deltaSummary || "mới"}${pricedNote}) — bấm Lưu để áp dụng.`,
-          "success",
-        );
-      }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Lỗi khi fetch /v1/models", "error");
+      onToast(err instanceof Error ? err.message : "Lỗi khi đồng bộ /v1/models", "error");
     } finally {
       setBusy(null);
     }
@@ -631,6 +627,7 @@ function ClaudeProfileEditor({
     try {
       if (mode === "create") {
         const beforeIds = existingIds;
+        const sendManualModels = providerId === "custom" || modelsCustomized;
         const res = await api.createClaudeCodeProfile({
           ...(customId.trim() ? { id: customId.trim() } : {}),
           label: trimmedLabel,
@@ -638,8 +635,7 @@ function ClaudeProfileEditor({
           baseUrl: trimmedBaseUrl,
           authToken: authTokenInput.trim(),
           authMode,
-          defaultModel: defaultModel || undefined,
-          models,
+          ...(sendManualModels ? { defaultModel: defaultModel || undefined, models } : {}),
           ...(setAsDefault ? { setAsDefault: true } : {}),
         });
         const createdProfile =
@@ -650,6 +646,35 @@ function ClaudeProfileEditor({
           res.status.profiles[res.status.profiles.length - 1];
         setAuthTokenInput("");
         setDirty(false);
+        setModelsCustomized(false);
+
+        if (createdProfile?.configured && createdProfile.capabilities?.modelsApi) {
+          try {
+            const synced = await api.syncClaudeCodeProfileModels(createdProfile.id);
+            onStatusChange?.(synced.status);
+            await onSaved?.();
+            onCreatedProfile?.(createdProfile.id);
+            onRefreshQuota?.(true, createdProfile.id);
+            const pricedNote = formatSyncPricingNote(synced);
+            onToast(
+              `Đã tạo profile "${trimmedLabel}" và đồng bộ ${synced.fetchedCount} model${pricedNote}.`,
+              "success",
+            );
+            return;
+          } catch (syncErr) {
+            onStatusChange?.(res.status);
+            await onSaved?.();
+            onCreatedProfile?.(createdProfile.id);
+            onRefreshQuota?.(true, createdProfile.id);
+            const errMsg = syncErr instanceof Error ? syncErr.message : String(syncErr);
+            onToast(
+              `Đã tạo profile "${trimmedLabel}" (chưa đồng bộ được model: ${errMsg}).`,
+              "warning",
+            );
+            return;
+          }
+        }
+
         onStatusChange?.(res.status);
         await onSaved?.();
         if (createdProfile) {
@@ -672,6 +697,7 @@ function ClaudeProfileEditor({
         const updatedProfile = res.status.profiles.find((p) => p.id === profile.id);
         setAuthTokenInput("");
         setDirty(false);
+        setModelsCustomized(false);
         if (updatedProfile) {
           setProviderId(updatedProfile.providerId);
           setLabel(updatedProfile.label);
@@ -860,9 +886,7 @@ function ClaudeProfileEditor({
                   Base URL
                 </label>
                 <span className="text-[10px] text-zinc-500">
-                  {providerId === "openrouter"
-                    ? "OpenRouter tự chuẩn hoá thành /api"
-                    : "Không cần /v1 (tự chuẩn hoá)"}
+                  Tự chuẩn hoá endpoint theo platform
                 </span>
               </div>
               <input
@@ -1029,20 +1053,22 @@ function ClaudeProfileEditor({
             <span>Kiểm tra kết nối</span>
           </Button>
 
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={busy !== null || activePreset?.capabilities.modelsApi === false}
-            onClick={() => void handleFetchModels()}
-            className="gap-1.5"
-          >
-            {busy === "fetch" ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <RefreshCw className="w-3.5 h-3.5" />
-            )}
-            <span>Lấy model từ API</span>
-          </Button>
+          {mode === "edit" && (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={busy !== null || activePreset?.capabilities.modelsApi === false}
+              onClick={() => void handleFetchModels()}
+              className="gap-1.5"
+            >
+              {busy === "fetch" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>Đồng bộ model từ API</span>
+            </Button>
+          )}
         </div>
 
         <Button
@@ -1085,7 +1111,8 @@ function ClaudeProfileEditor({
         <QuotaBanner quota={profile.quota} />
       )}
 
-      {/* Collapsible Model List */}
+      {/* Collapsible Model List (Edit mode or Custom Proxy) */}
+      {(mode === "edit" || providerId === "custom") && (
       <div className="pt-2 border-t border-white/[0.06] space-y-2.5">
         <button
           type="button"
@@ -1101,7 +1128,7 @@ function ClaudeProfileEditor({
               )}
             />
             <span className="text-[11px] font-medium text-zinc-300 truncate">
-              Danh sách Model của Profile ({models.length})
+              Model mặc định & thêm thủ công ({models.length})
             </span>
           </div>
           <span className="text-[10.5px] font-mono text-zinc-400 truncate max-w-[48%]">
@@ -1111,24 +1138,23 @@ function ClaudeProfileEditor({
 
         {modelsExpanded && (
           <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[10.5px] text-zinc-500">
                 {modelFilter.trim()
-                  ? `Hiển thị ${filteredModels.length}/${models.length} model`
-                  : "Chọn model mặc định, bật/tắt Effort hoặc thêm model riêng."}
+                  ? `Hiển thị ${filteredModels.length}/${models.length} model · Ẩn/hiện ở Runtime → Model hiển thị.`
+                  : "Ẩn/hiện và sắp xếp model trong Chat ở tab Runtime → Model hiển thị."}
               </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setModels(starterModelsForPreset(providerId));
-                  setDefaultModel(defaultModelForPreset(providerId));
-                  setDirty(true);
-                }}
-                className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400 hover:text-zinc-200 transition-colors shrink-0"
-              >
-                <RotateCcw className="w-3 h-3" />
-                <span>Khôi phục mặc định</span>
-              </button>
+              {mode === "edit" && activePreset?.capabilities.modelsApi !== false && (
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handleFetchModels()}
+                  className="inline-flex items-center gap-1 text-[10.5px] text-coastal-300 hover:text-coastal-200 transition-colors shrink-0 disabled:opacity-50"
+                >
+                  <RefreshCw className={cn("w-3 h-3", busy === "fetch" && "animate-spin")} />
+                  <span>Đồng bộ lại từ API</span>
+                </button>
+              )}
             </div>
 
         {models.length > 8 && (
@@ -1195,6 +1221,7 @@ function ClaudeProfileEditor({
                       type="button"
                       onClick={() => {
                         setDefaultModel(m.id);
+                        setModelsCustomized(true);
                         setDirty(true);
                       }}
                       title={isDefault ? "Model mặc định của Profile" : "Đặt làm mặc định"}
@@ -1242,11 +1269,7 @@ function ClaudeProfileEditor({
                 handleAddCustomModel();
               }
             }}
-            placeholder={
-              providerId === "openrouter"
-                ? "Model ID (vd: anthropic/claude-sonnet-4)"
-                : "Model ID (vd: claude-opus-4-6)"
-            }
+            placeholder="Model ID (vd: anthropic/claude-sonnet-4 hoặc claude-opus-4-6)"
             className="sm:col-span-5 bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-[11px] font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
           />
           <input
@@ -1289,6 +1312,7 @@ function ClaudeProfileEditor({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }
@@ -1372,6 +1396,31 @@ export function ClaudeCodeSettingsCard({
     } catch (err) {
       onToast(
         err instanceof Error ? err.message : "Không đổi được profile mặc định.",
+        "error",
+      );
+    } finally {
+      setRowBusyId(null);
+    }
+  };
+
+  const handleRefreshProfileRow = async (profile: ClaudeCodeProfileSummary) => {
+    if (!profile.configured) return;
+    setRowBusyId(profile.id);
+    onRefreshQuota?.(true, profile.id);
+    try {
+      if (profile.capabilities?.modelsApi !== false) {
+        const synced = await api.syncClaudeCodeProfileModels(profile.id);
+        onStatusChange?.(synced.status);
+        await onSaved?.();
+        const pricedNote = formatSyncPricingNote(synced);
+        onToast(
+          `Đã đồng bộ ${synced.fetchedCount} model cho "${profile.label}"${pricedNote}.`,
+          "success",
+        );
+      }
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : `Không đồng bộ được model cho "${profile.label}".`,
         "error",
       );
     } finally {
@@ -1535,16 +1584,25 @@ export function ClaudeCodeSettingsCard({
                             Đặt mặc định
                           </Button>
                         )}
-                        {p.configured && onRefreshQuota && (
+                        {p.configured && (onRefreshQuota || p.capabilities?.modelsApi !== false) && (
                           <Button
                             variant="subtle"
                             size="icon-2xs"
                             disabled={quotaLoading || rowBusyId !== null}
-                            onClick={() => onRefreshQuota(true, p.id)}
-                            title={`Làm mới số dư (${p.label})`}
-                            aria-label={`Làm mới số dư ${p.label}`}
+                            onClick={() => void handleRefreshProfileRow(p)}
+                            title={
+                              p.capabilities?.modelsApi !== false
+                                ? `Làm mới số dư & đồng bộ model (${p.label})`
+                                : `Làm mới số dư (${p.label})`
+                            }
+                            aria-label={`Làm mới ${p.label}`}
                           >
-                            <RefreshCw className={cn("w-3 h-3", quotaLoading && "animate-spin")} />
+                            <RefreshCw
+                              className={cn(
+                                "w-3 h-3",
+                                (isBusyRow || quotaLoading) && "animate-spin",
+                              )}
+                            />
                           </Button>
                         )}
                         <Button

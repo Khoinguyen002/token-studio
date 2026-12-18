@@ -117,6 +117,13 @@ test("openrouterAdapter normalizes baseUrl, injects attribution headers, filters
   assert.equal(seenCalls[0].init.redirect, "error");
   assert.equal(seenCalls[0].init.headers["http-referer"], "https://token-studio.local");
   assert.equal(seenCalls[0].init.headers["x-title"], "K Studio");
+  assert.equal(seenCalls[0].init.headers["anthropic-version"], undefined);
+
+  const starters = openrouter.getStarterModels?.() ?? [];
+  assert.deepEqual(
+    starters.map((m) => m.id),
+    ["anthropic/claude-sonnet-4", "anthropic/claude-opus-4", "anthropic/claude-haiku-4.5"],
+  );
 
   // Image-only filtered out; anthropic/claude-* sorted first
   assert.deepEqual(
@@ -146,8 +153,10 @@ test("openrouterAdapter normalizes baseUrl, injects attribution headers, filters
 
 test("openrouterAdapter fetchBalance handles capped keys (incl. limit=0), credits fallback, and 403 unlimited keys", async () => {
   const openrouter = getClaudeGatewayAdapterById("openrouter");
+  const balanceHeaders = [];
 
-  const makeMockFetch = (keyBody, creditsStatus, creditsBody) => async (url) => {
+  const makeMockFetch = (keyBody, creditsStatus, creditsBody) => async (url, init) => {
+    balanceHeaders.push(init?.headers ?? {});
     if (String(url).endsWith("/v1/key")) {
       return new Response(JSON.stringify(keyBody), {
         status: 200,
@@ -180,6 +189,8 @@ test("openrouterAdapter fetchBalance handles capped keys (incl. limit=0), credit
   assert.equal(q1.spentUsd, 2.5);
   assert.equal(q1.remainingUsd, 5);
   assert.equal(q1.remainingPercent, 50);
+  assert.ok(balanceHeaders.length >= 2);
+  assert.ok(balanceHeaders.every((h) => h["anthropic-version"] === undefined));
 
   // (a2) Capped key with explicit limit === 0 -> exhausted (NOT treated as unlimited)
   const qZero = await openrouter.fetchBalance({

@@ -132,12 +132,13 @@ export function buildAuthHeaders(
   authToken: string,
   authHeaderMode: ClaudeCodeAuthHeaderMode,
   extraHeaders?: Record<string, string>,
+  opts?: { includeAnthropicVersion?: boolean },
 ): Record<string, string> {
   const safeExtra = sanitizeExtraHeaders(extraHeaders);
   const headers: Record<string, string> = {
     ...safeExtra,
     accept: "application/json",
-    "anthropic-version": "2023-06-01",
+    ...(opts?.includeAnthropicVersion !== false ? { "anthropic-version": "2023-06-01" } : {}),
   };
   if (authHeaderMode === "x-api-key") {
     headers["x-api-key"] = authToken;

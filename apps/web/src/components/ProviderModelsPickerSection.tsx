@@ -441,6 +441,24 @@ export function ProviderModelsPickerSection({
       if (activeProvider === "codex") {
         await onRefreshModels?.();
       } else if (activeProvider === "claude-code") {
+        if (
+          activeClaudeProfile &&
+          activeClaudeProfile.configured &&
+          activeClaudeProfile.capabilities?.modelsApi !== false
+        ) {
+          const synced = await api.syncClaudeCodeProfileModels(activeClaudeProfile.id);
+          onClaudeCodeStatusChange?.(synced.status);
+          await onSaved();
+          const pricedNote =
+            typeof synced.pricedModelsCount === "number" && synced.pricedModelsCount > 0
+              ? ` (${synced.pricedModelsCount} model có giá${synced.pricingSourceLabel ? ` từ ${synced.pricingSourceLabel}` : ""})`
+              : "";
+          onToast(
+            `Đã đồng bộ ${synced.fetchedCount} model cho ${activeClaudeProfile.label}${pricedNote}.`,
+            "success",
+          );
+          return;
+        }
         await Promise.resolve(onRefreshClaudeCode?.(true));
       } else if (activeProvider === "agy-acp") {
         await Promise.resolve(onRefreshAgyStatus?.(true));

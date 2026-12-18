@@ -16,6 +16,7 @@ import {
   type ClaudeCodeProfileSummary,
   type ClaudeCodeQuota,
   type ClaudeCodeStatus,
+  type ClaudeCodeSyncModelsResult,
   type ClaudeCodeTestResult,
   type ClaudeProviderId,
   type CreateClaudeCodeProfileBody,
@@ -1087,10 +1088,13 @@ export class ClaudeCodeService {
       // Create & verify isolated CLAUDE_CONFIG_DIR fail-closed before saving
       this.resolveProfileConfigDir(profileId, { create: true });
 
+      const starterModels = adapter.getStarterModels?.();
       const rawModels =
         input.models && input.models.length > 0
           ? normalizeClaudeModelList(input.models)
-          : DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
+          : starterModels && starterModels.length > 0
+            ? starterModels.map((m) => ({ ...m }))
+            : DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
       const pricingAdapter =
         adapter.loadPricing || !this.pricingPageUrlOverride
           ? adapter
@@ -1447,6 +1451,130 @@ export class ClaudeCodeService {
       models: [],
       latencyMs: Date.now() - startedAt,
       error: `Provider "${creds.adapter.label}" chưa hỗ trợ fetch models.`,
+    };
+  }
+
+  async syncProfileModels(profileId: string): Promise<ClaudeCodeSyncModelsResult> {
+    const id = assertValidProfileId(profileId);
+    if (!this.findProfile(id)) {
+      throw new ClaudeCodeServiceError(`Không tìm thấy Claude Code profile "${id}".`, 404);
+    }
+
+    const startRevision = this.getProfileRevision(id);
+    const creds = this.resolveEffectiveCredentials(id);
+    if (!creds.configured) {
+      throw new ClaudeCodeServiceError(
+        `Profile "${creds.profileLabel}" chưa cấu hình Base URL hoặc Auth Token.`,
+        400,
+      );
+    }
+    if (!creds.adapter.capabilities.modelsApi || !creds.adapter.fetchModels) {
+      throw new ClaudeCodeServiceError(
+        `Provider "${creds.adapter.label}" không hỗ trợ đồng bộ danh sách model từ API.`,
+        400,
+      );
+    }
+
+    const fetchResult = await this.fetchModels({ profileId: id });
+    if (!fetchResult.ok) {
+      throw new ClaudeCodeServiceError(
+        fetchResult.error || "Không lấy được danh sách model từ API.",
+        400,
+      );
+    }
+
+    const stats = await this.runSerializedMutation(async () => {
+      const profile = this.findProfile(id);
+      if (!profile) {
+        throw new ClaudeCodeServiceError(`Không tìm thấy Claude Code profile "${id}".`, 404);
+      }
+      if (this.getProfileRevision(id) !== startRevision) {
+        throw new ClaudeCodeServiceError(
+          "Profile đã thay đổi trong lúc đồng bộ model — vui lòng thử lại.",
+          409,
+        );
+      }
+
+      const existingModels = Array.isArray(profile.models) ? profile.models : [];
+      const prevByLowerId = new Map<string, ClaudeCodeModelOption>();
+      for (const existing of existingModels) {
+        prevByLowerId.set(existing.id.toLowerCase(), existing);
+      }
+      const fetchedLowerIds = new Set(fetchResult.models.map((m) => m.id.toLowerCase()));
+
+      let addedCount = 0;
+      let updatedCount = 0;
+      const nextModels: ClaudeCodeModelOption[] = fetchResult.models.map((fetched) => {
+        const existing = prevByLowerId.get(fetched.id.toLowerCase());
+        if (!existing) {
+          addedCount += 1;
+          return { ...fetched };
+        }
+        const next: ClaudeCodeModelOption = { ...fetched };
+        if (existing.supportsEffort === false) {
+          next.supportsEffort = false;
+          next.thinkingLevels = [];
+          delete next.defaultThinkingLevel;
+        } else if (
+          existing.defaultThinkingLevel &&
+          next.thinkingLevels?.some((l) => l.value === existing.defaultThinkingLevel)
+        ) {
+          next.defaultThinkingLevel = existing.defaultThinkingLevel;
+        }
+        if (JSON.stringify(next) !== JSON.stringify(existing)) {
+          updatedCount += 1;
+        }
+        return next;
+      });
+
+      const removedCount = existingModels.filter(
+        (m) => !fetchedLowerIds.has(m.id.toLowerCase()),
+      ).length;
+      const prevDefault = profile.defaultModel?.trim();
+      const nextDefaultModel =
+        prevDefault && nextModels.some((m) => m.id === prevDefault)
+          ? prevDefault
+          : (nextModels.find((m) => /claude-sonnet/i.test(m.id))?.id ??
+            nextModels[0]?.id ??
+            prevDefault ??
+            "claude-sonnet-4-6");
+
+      profile.models = nextModels;
+      profile.defaultModel = nextDefaultModel;
+      profile.updatedAt = Date.now();
+      this.bumpProfileRevision(id);
+      this.persistProfilesToDisk();
+
+      this.loggerBus?.info(
+        "agent",
+        "claude_code.models_synced",
+        `Synced ${nextModels.length} Claude Code models for ${id} (+${addedCount}/~${updatedCount}/-${removedCount})`,
+      );
+
+      return {
+        fetchedCount: nextModels.length,
+        addedCount,
+        updatedCount,
+        removedCount,
+      };
+    });
+
+    const status = await this.getStatus({ profileId: id });
+    return {
+      status,
+      fetchedCount: stats.fetchedCount,
+      addedCount: stats.addedCount,
+      updatedCount: stats.updatedCount,
+      removedCount: stats.removedCount,
+      ...(fetchResult.pricingSource !== undefined
+        ? { pricingSource: fetchResult.pricingSource }
+        : {}),
+      ...(fetchResult.pricingSourceLabel !== undefined
+        ? { pricingSourceLabel: fetchResult.pricingSourceLabel }
+        : {}),
+      ...(fetchResult.pricedModelsCount !== undefined
+        ? { pricedModelsCount: fetchResult.pricedModelsCount }
+        : {}),
     };
   }
 

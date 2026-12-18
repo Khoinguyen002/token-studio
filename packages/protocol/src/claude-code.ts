@@ -324,6 +324,17 @@ export interface ClaudeCodeFetchModelsResult {
   error?: string;
 }
 
+export interface ClaudeCodeSyncModelsResult {
+  status: ClaudeCodeStatus;
+  fetchedCount: number;
+  addedCount: number;
+  updatedCount: number;
+  removedCount: number;
+  pricingSource?: string | null;
+  pricingSourceLabel?: string | null;
+  pricedModelsCount?: number;
+}
+
 /**
  * Normalizes a Claude / Anthropic-compatible base URL:
  * strips trailing slashes and a trailing `/v1` suffix because the Claude Code CLI

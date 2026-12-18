@@ -150,6 +150,13 @@ test("Multi-profile CRUD, routes, isolated config dirs, origin-change guard, 409
                   architecture: { output_modalities: ["text"] },
                   pricing: { prompt: "0.000003", completion: "0.000015" },
                 },
+                {
+                  id: "deepseek/deepseek-r1",
+                  name: "DeepSeek R1",
+                  context_length: 163_840,
+                  architecture: { output_modalities: ["text"] },
+                  pricing: { prompt: "0.00000055", completion: "0.00000219" },
+                },
               ]
             : [{ id: "claude-sonnet-4-6", name: "Stali Sonnet 4.6", context_length: 200_000 }],
         }),
@@ -280,6 +287,104 @@ test("Multi-profile CRUD, routes, isolated config dirs, origin-change guard, 409
     assert.equal(orQuota?.source, "openrouter-key");
     assert.equal(orQuota?.remainingUsd, 20);
 
+    // Creating OpenRouter without explicit models seeds adapter's getStarterModels()
+    const starterCreateRes = await app.request("/api/claude-code/profiles", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "or-starter",
+        label: "OR Starter",
+        providerId: "openrouter",
+        baseUrl: `http://127.0.0.1:${orPort}`,
+        authToken: "sk-or-starter-token-1234",
+      }),
+    });
+    assert.equal(starterCreateRes.status, 201);
+    const starterCreateJson = await starterCreateRes.json();
+    const orStarterProf = starterCreateJson.status.profiles.find((p) => p.id === "or-starter");
+    assert.deepEqual(
+      orStarterProf?.models.map((m) => m.id),
+      ["anthropic/claude-sonnet-4", "anthropic/claude-opus-4", "anthropic/claude-haiku-4.5"],
+    );
+    assert.equal(
+      (await app.request("/api/claude-code/profiles/or-starter", { method: "DELETE" })).status,
+      200,
+    );
+
+    // Unified sync-models persists fetched catalog, preserves supportsEffort:false & enabledModels
+    const prepSyncRes = await app.request("/api/claude-code/profiles/openrouter", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        models: [
+          {
+            id: "anthropic/claude-sonnet-4",
+            label: "OR Sonnet 4",
+            supportsEffort: false,
+            thinkingLevels: [],
+          },
+        ],
+        enabledModels: ["anthropic/claude-sonnet-4", "deepseek/deepseek-r1"],
+      }),
+    });
+    assert.equal(prepSyncRes.status, 200);
+
+    const syncOrRes = await app.request("/api/claude-code/profiles/openrouter/sync-models", {
+      method: "POST",
+    });
+    assert.equal(syncOrRes.status, 200);
+    const syncOrJson = await syncOrRes.json();
+    assert.equal(syncOrJson.fetchedCount, 2);
+    assert.equal(syncOrJson.addedCount, 1);
+    assert.equal(syncOrJson.pricingSource, "api");
+    const syncedOrProf = syncOrJson.status.profiles.find((p) => p.id === "openrouter");
+    assert.deepEqual(syncedOrProf?.enabledModels, [
+      "anthropic/claude-sonnet-4",
+      "deepseek/deepseek-r1",
+    ]);
+    const syncedSonnet = syncedOrProf?.models.find((m) => m.id === "anthropic/claude-sonnet-4");
+    assert.equal(syncedSonnet?.supportsEffort, false);
+    assert.equal(syncedSonnet?.pricing?.inputPerMillion, 3);
+
+    // Verify persistence across status reload
+    const reloadedStatus = await svc.getStatus({ profileId: "openrouter" });
+    assert.equal(
+      reloadedStatus.profiles.find((p) => p.id === "openrouter")?.models.length,
+      2,
+    );
+
+    // sync-models rejects unknown profile (404) and provider with modelsApi:false (400)
+    assert.equal(
+      (await app.request("/api/claude-code/profiles/missing-id/sync-models", { method: "POST" }))
+        .status,
+      404,
+    );
+    const createAnthRes = await app.request("/api/claude-code/profiles", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "anthropic-official",
+        label: "Anthropic Official",
+        providerId: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        authToken: "sk-ant-test-1234",
+      }),
+    });
+    assert.equal(createAnthRes.status, 201);
+    assert.equal(
+      (
+        await app.request("/api/claude-code/profiles/anthropic-official/sync-models", {
+          method: "POST",
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (await app.request("/api/claude-code/profiles/anthropic-official", { method: "DELETE" }))
+        .status,
+      200,
+    );
+
     // Set default profile
     const setDefRes = await app.request("/api/claude-code/profiles/default", {
       method: "POST",
@@ -317,6 +422,9 @@ test("Multi-profile CRUD, routes, isolated config dirs, origin-change guard, 409
     });
     assert.equal(lockDelRes.status, 409);
     lockedProfileId = null;
+
+    assert.deepEqual(invalidated, ["or-starter", "anthropic-official"]);
+    invalidated.length = 0;
 
     // Origin change WITH new token to an unknown host resets providerId to "custom" and invalidates sessions!
     const validOriginSwitch = await app.request("/api/claude-code/profiles/stali", {

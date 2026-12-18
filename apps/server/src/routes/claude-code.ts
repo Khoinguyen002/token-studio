@@ -173,6 +173,26 @@ export function registerClaudeCodeRoutes(app: Hono, deps: ServerDeps): void {
     return c.json(result, result.ok ? 200 : 400);
   });
 
+  app.post("/api/claude-code/profiles/:id/sync-models", async (c) => {
+    const svc = deps.claudeCodeService;
+    if (!svc) {
+      return c.json({ error: "Claude Code service is not initialized." }, 503);
+    }
+    const profileId = c.req.param("id")?.trim() ?? "";
+    if (!profileId) {
+      return c.json({ error: "profileId is required." }, 400);
+    }
+    try {
+      const result = await svc.syncProfileModels(profileId);
+      return c.json(result);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        mapServiceErrorStatus(err),
+      );
+    }
+  });
+
   app.get("/api/claude-code/quota", async (c) => {
     const svc = deps.claudeCodeService;
     if (!svc) {

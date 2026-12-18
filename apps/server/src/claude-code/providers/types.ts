@@ -43,6 +43,7 @@ export interface ClaudeGatewayAdapter {
   matchesHost(hostname: string): boolean;
   normalizeBaseUrl?(raw: string): string;
   getExtraHeaders?(ctx?: { baseUrl?: string }): Record<string, string>;
+  getStarterModels?(): ClaudeCodeModelOption[];
   fetchModels?(ctx: ClaudeGatewayContext): Promise<ClaudeCodeFetchModelsResult>;
   loadPricing?(ctx: ClaudeLoadPricingContext): Promise<Map<string, ClaudePricingEntry>>;
   fetchBalance?(ctx: ClaudeGatewayContext): Promise<ClaudeCodeQuota>;
