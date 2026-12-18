@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { TOKEN_PLAN_ENDPOINTS, type AttachedContext } from "@studio/protocol";
+import { fetchNoRedirect } from "../claude-code/providers/shared.js";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const TITLE_MAX_CHARS = 80;
@@ -271,14 +272,14 @@ async function callTitleModel(
 
   // "thinking low" via OpenAI-style reasoning_effort. If the gateway rejects the
   // param (400), retry once without it so title generation degrades gracefully.
-  let res = await fetch(endpoint, {
+  let res = await fetchNoRedirect(fetch, endpoint, {
     method: "POST",
     headers,
     body: JSON.stringify({ ...baseBody, reasoning_effort: "low" }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (res.status === 400) {
-    res = await fetch(endpoint, {
+    res = await fetchNoRedirect(fetch, endpoint, {
       method: "POST",
       headers,
       body: JSON.stringify(baseBody),
@@ -313,17 +314,28 @@ export async function requestSessionTitle(params: {
   model: string;
   prompt: string;
   attachedContext?: AttachedContext[];
+  baseUrl?: string;
+  extraHeaders?: Record<string, string>;
 }): Promise<string> {
   const content = buildTitleContent(params.prompt, params.attachedContext);
   if (content.length === 0) {
     throw new SessionTitleError("No prompt text or readable attachments to title.");
   }
 
-  const endpoint = `${TOKEN_PLAN_ENDPOINTS.openaiBaseUrl.replace(/\/+$/, "")}/chat/completions`;
-  const headers = {
-    Authorization: `Bearer ${params.apiKey.trim()}`,
-    "Content-Type": "application/json",
-  };
+  const rawBase = params.baseUrl?.trim() || TOKEN_PLAN_ENDPOINTS.openaiBaseUrl;
+  const endpoint = `${rawBase.replace(/\/+$/, "")}/chat/completions`;
+  const headers: Record<string, string> = {};
+  if (params.extraHeaders) {
+    for (const [k, v] of Object.entries(params.extraHeaders)) {
+      const lower = k.trim().toLowerCase();
+      if (!lower || lower === "authorization" || lower === "content-type" || /[\r\n\0]/.test(v)) {
+        continue;
+      }
+      headers[lower] = v;
+    }
+  }
+  headers.Authorization = `Bearer ${params.apiKey.trim()}`;
+  headers["Content-Type"] = "application/json";
   const messages: TitleMessage[] = [
     { role: "system", content: TITLE_SYSTEM_INSTRUCTION },
     { role: "user", content },

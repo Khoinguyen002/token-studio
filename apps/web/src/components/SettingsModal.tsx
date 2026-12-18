@@ -10,6 +10,7 @@ import {
   type DiscoveredSkill,
   type McpScope,
   type NodeConfigOverride,
+  type OpenAiCompatStatus,
   type ProjectRecord,
   type PublicMcpSecretEntry,
   type PublicMcpServerConfig,
@@ -110,6 +111,12 @@ interface SettingsModalProps {
   claudeCodeQuotaLoading?: boolean;
   onRefreshClaudeCodeQuota?: (force?: boolean, profileId?: string) => void;
   onClaudeCodeStatusChange?: (status: ClaudeCodeStatus) => void;
+  openAiCompatStatus?: OpenAiCompatStatus | null;
+  openAiCompatStatusLoading?: boolean;
+  onRefreshOpenAiCompatStatus?: (force?: boolean) => void;
+  openAiCompatQuotaLoading?: boolean;
+  onRefreshOpenAiCompatQuota?: (force?: boolean, profileId?: string) => void;
+  onOpenAiCompatStatusChange?: (status: OpenAiCompatStatus) => void;
   nightDiscountActive: boolean;
   onRefreshModels?: () => Promise<void>;
   onExtensionsChanged?: () => void;
@@ -246,6 +253,12 @@ export function SettingsModal({
   claudeCodeQuotaLoading = false,
   onRefreshClaudeCodeQuota,
   onClaudeCodeStatusChange,
+  openAiCompatStatus = null,
+  openAiCompatStatusLoading = false,
+  onRefreshOpenAiCompatStatus,
+  openAiCompatQuotaLoading = false,
+  onRefreshOpenAiCompatQuota,
+  onOpenAiCompatStatusChange,
   nightDiscountActive,
   onRefreshModels,
   onExtensionsChanged,
@@ -370,8 +383,9 @@ export function SettingsModal({
         codexOpenAiStatus,
         agyStatus,
         claudeCodeStatus,
+        openAiCompatStatus,
       }),
-    [models, codexOpenAiStatus, agyStatus, claudeCodeStatus],
+    [models, codexOpenAiStatus, agyStatus, claudeCodeStatus, openAiCompatStatus],
   );
 
   const loadGlobalExtensions = useCallback(async (refresh = false) => {
@@ -504,7 +518,7 @@ export function SettingsModal({
         setDefaultSelection({
           adapterId: normAdapter,
           model: s.defaultModel || "glm-5.3",
-          thinkingLevel: normAdapter === "codex" ? null : (s.defaultThinkingLevel ?? null),
+          thinkingLevel: s.defaultThinkingLevel ?? null,
         });
         setSystemPrompt(s.systemPrompt ?? "");
         setProviderLimits({
@@ -597,8 +611,7 @@ export function SettingsModal({
         ? {
             adapterId: projAdapter,
             model: selectedProject.defaultModel!,
-            thinkingLevel:
-              projAdapter === "codex" ? null : (selectedProject.defaultThinkingLevel ?? null),
+            thinkingLevel: selectedProject.defaultThinkingLevel ?? null,
           }
         : {
             adapterId: projInheritedSelection.adapterId,
@@ -626,8 +639,7 @@ export function SettingsModal({
         ? {
             adapterId: nodeAdapter,
             model: selectedNodeOv!.defaultModel!,
-            thinkingLevel:
-              nodeAdapter === "codex" ? null : (selectedNodeOv?.defaultThinkingLevel ?? null),
+            thinkingLevel: selectedNodeOv?.defaultThinkingLevel ?? null,
           }
         : defaultSelection,
     );
@@ -668,6 +680,7 @@ export function SettingsModal({
         Promise.resolve(onRefreshCodexOpenAiStatus?.(true)),
         Promise.resolve(onRefreshAgyStatus?.(true)),
         Promise.resolve(onRefreshClaudeCodeStatus?.(true)),
+        Promise.resolve(onRefreshOpenAiCompatStatus?.(true)),
       ]);
       onToast("Đã đồng bộ danh sách model từ tất cả providers.", "success");
     } catch (err) {
@@ -680,17 +693,14 @@ export function SettingsModal({
   const handleSaveGlobal = async () => {
     setSaving(true);
     try {
-      const savedThinking =
-        defaultSelection.adapterId === "codex"
-          ? null
-          : resolveThinkingForUnifiedModel(
-              findUnifiedModel(
-                providerModelsCatalog,
-                defaultSelection.adapterId,
-                defaultSelection.model,
-              ),
-              defaultSelection.thinkingLevel,
-            );
+      const savedThinking = resolveThinkingForUnifiedModel(
+        findUnifiedModel(
+          providerModelsCatalog,
+          defaultSelection.adapterId,
+          defaultSelection.model,
+        ),
+        defaultSelection.thinkingLevel,
+      );
       const clampLimit = (v: number, fallback: number) =>
         Number.isFinite(v) ? Math.max(1, Math.min(16, Math.round(v))) : fallback;
       const sanitizedLimits: ResolvedProviderConcurrencyLimits = {
@@ -732,17 +742,16 @@ export function SettingsModal({
     if (!selectedProject) return;
     setSaving(true);
     try {
-      const savedProjThinking =
-        projInheritModel || projModelSelection.adapterId === "codex"
-          ? null
-          : resolveThinkingForUnifiedModel(
-              findUnifiedModel(
-                providerModelsCatalog,
-                projModelSelection.adapterId,
-                projModelSelection.model,
-              ),
-              projModelSelection.thinkingLevel,
-            );
+      const savedProjThinking = projInheritModel
+        ? null
+        : resolveThinkingForUnifiedModel(
+            findUnifiedModel(
+              providerModelsCatalog,
+              projModelSelection.adapterId,
+              projModelSelection.model,
+            ),
+            projModelSelection.thinkingLevel,
+          );
       await api.updateProject(selectedProject.id, {
         defaultAdapter: projInheritModel ? null : projModelSelection.adapterId,
         defaultModel: projInheritModel ? null : projModelSelection.model,
@@ -763,17 +772,16 @@ export function SettingsModal({
     if (!selectedNode) return;
     setSaving(true);
     try {
-      const savedNodeThinking =
-        nodeInheritModel || nodeModelSelection.adapterId === "codex"
-          ? null
-          : resolveThinkingForUnifiedModel(
-              findUnifiedModel(
-                providerModelsCatalog,
-                nodeModelSelection.adapterId,
-                nodeModelSelection.model,
-              ),
-              nodeModelSelection.thinkingLevel,
-            );
+      const savedNodeThinking = nodeInheritModel
+        ? null
+        : resolveThinkingForUnifiedModel(
+            findUnifiedModel(
+              providerModelsCatalog,
+              nodeModelSelection.adapterId,
+              nodeModelSelection.model,
+            ),
+            nodeModelSelection.thinkingLevel,
+          );
       const next: Record<string, NodeConfigOverride> = {
         ...nodeOverrides,
         [selectedNode.id]: {
@@ -805,7 +813,11 @@ export function SettingsModal({
     [projInheritedSelection, providerModelsCatalog],
   );
   const providersLoading = Boolean(
-    refreshingModels || codexOpenAiStatusLoading || agyStatusLoading || claudeCodeStatusLoading,
+    refreshingModels ||
+      codexOpenAiStatusLoading ||
+      agyStatusLoading ||
+      claudeCodeStatusLoading ||
+      openAiCompatStatusLoading,
   );
 
   const tabs: Array<{ id: SettingsTab; label: string; icon: typeof Globe; badge?: string }> = [
@@ -1076,13 +1088,13 @@ export function SettingsModal({
                         },
                         {
                           key: "claude-code" as ConcurrencyProviderKey,
-                          label: "Claude Code",
-                          hint: "Mặc định 4 · Anthropic / API",
+                          label: "Anthropic Compat",
+                          hint: "Mặc định 4 · Claude Code CLI · Đa profile",
                         },
                         {
                           key: "codex" as ConcurrencyProviderKey,
-                          label: "Token Plan",
-                          hint: "Lite 1–2 · Essential 2–3 · Pro 6–8",
+                          label: "OpenAI Compat",
+                          hint: "Mặc định 2 · Codex CLI · Đa profile",
                         },
                       ] as const
                     ).map((item) => (
@@ -1147,7 +1159,7 @@ export function SettingsModal({
                     className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-xl px-3.5 py-2.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
                   />
                   <p className="text-[11px] text-zinc-500 leading-relaxed">
-                    Tự động nạp vào <code className="font-mono text-zinc-300">developer_instructions</code> (Codex) hoặc <code className="font-mono text-zinc-300">--append-system-prompt</code> (Claude Code) cho tất cả cuộc hội thoại và các Project chưa ghi đè riêng.
+                    Tự động nạp vào <code className="font-mono text-zinc-300">developer_instructions</code> (Codex / OpenAI Compat) hoặc <code className="font-mono text-zinc-300">--append-system-prompt</code> (Anthropic Compat) cho tất cả cuộc hội thoại và các Project chưa ghi đè riêng.
                   </p>
                 </div>
               </div>
@@ -1180,6 +1192,12 @@ export function SettingsModal({
                 claudeCodeQuotaLoading={claudeCodeQuotaLoading}
                 onRefreshClaudeCodeQuota={onRefreshClaudeCodeQuota}
                 onClaudeCodeStatusChange={onClaudeCodeStatusChange}
+                openAiCompatStatus={openAiCompatStatus}
+                openAiCompatLoading={openAiCompatStatusLoading}
+                onRefreshOpenAiCompat={onRefreshOpenAiCompatStatus}
+                openAiCompatQuotaLoading={openAiCompatQuotaLoading}
+                onRefreshOpenAiCompatQuota={onRefreshOpenAiCompatQuota}
+                onOpenAiCompatStatusChange={onOpenAiCompatStatusChange}
                 onSaved={onSaved}
                 onToast={onToast}
               />

@@ -110,7 +110,9 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           ? deps.agyManager?.getDefaultHubAccountId()
           : adapterId === "claude-code"
             ? deps.claudeCodeService?.getDefaultProfileId()
-            : undefined) ??
+            : adapterId === "codex"
+              ? deps.openAiCompatService?.getDefaultProfileId()
+              : undefined) ??
       null;
 
     if (
@@ -119,12 +121,23 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       deps.claudeCodeService &&
       !deps.claudeCodeService.hasProfile(opts.accountId)
     ) {
-      throw new Error(`Claude Code profile "${opts.accountId}" does not exist.`);
+      throw new Error(`Anthropic Compat profile "${opts.accountId}" does not exist.`);
+    }
+    if (
+      adapterId === "codex" &&
+      opts.accountId &&
+      deps.openAiCompatService &&
+      !deps.openAiCompatService.hasProfile(opts.accountId)
+    ) {
+      throw new Error(`OpenAI Compat profile "${opts.accountId}" does not exist.`);
     }
 
     const sameFamily = adapterFamilyOf(adapterId) === adapterFamilyOf(configured.adapterId);
     const supportsThinking =
-      adapterId === "agy-acp" || adapterId === "codex-openai" || adapterId === "claude-code";
+      adapterId === "agy-acp" ||
+      adapterId === "codex-openai" ||
+      adapterId === "claude-code" ||
+      adapterId === "codex";
 
     const claudeProfileModels =
       adapterId === "claude-code"
@@ -135,6 +148,15 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       (accountId === deps.claudeCodeService?.getDefaultProfileId() ||
         claudeProfileModels.some((m) => m.id === configured.model));
 
+    const openAiCompatProfileModels =
+      adapterId === "codex" && deps.openAiCompatService
+        ? deps.openAiCompatService.getModels(accountId ?? undefined)
+        : [];
+    const canReuseConfiguredOpenAiCompatModel =
+      sameFamily &&
+      (accountId === deps.openAiCompatService?.getDefaultProfileId() ||
+        openAiCompatProfileModels.some((m) => m.id === configured.model));
+
     let model: string;
     if (opts.model) {
       model = opts.model;
@@ -142,6 +164,10 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       model = canReuseConfiguredClaudeModel
         ? configured.model
         : (deps.claudeCodeService?.getDefaultModel(accountId ?? undefined) ?? "claude-sonnet-4-6");
+    } else if (adapterId === "codex" && deps.openAiCompatService) {
+      model = canReuseConfiguredOpenAiCompatModel
+        ? configured.model
+        : deps.openAiCompatService.getDefaultModel(accountId ?? undefined);
     } else if (sameFamily) {
       model = configured.model;
     } else if (adapterId === "codex-openai") {
@@ -161,8 +187,14 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       adapterId === "claude-code"
         ? claudeProfileModels.find((m) => m.id === model)
         : undefined;
+    const openAiCompatModelMeta =
+      adapterId === "codex" && deps.openAiCompatService
+        ? openAiCompatProfileModels.find((m) => m.id === model)
+        : undefined;
     const modelSupportsThinking =
-      supportsThinking && !(adapterId === "claude-code" && claudeModelMeta?.supportsEffort === false);
+      supportsThinking &&
+      !(adapterId === "claude-code" && claudeModelMeta?.supportsEffort === false) &&
+      !(adapterId === "codex" && openAiCompatModelMeta?.supportsReasoningEffort === false);
     const thinkingLevel = modelSupportsThinking
       ? (opts.thinkingLevel ??
           (sameFamily && model === configured.model ? configured.thinkingLevel : null))
@@ -504,7 +536,16 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         deps.claudeCodeService &&
         !deps.claudeCodeService.hasProfile(d.accountId)
       ) {
-        return c.json({ error: `Claude Code profile "${d.accountId}" does not exist.` }, 400);
+        return c.json({ error: `Anthropic Compat profile "${d.accountId}" does not exist.` }, 400);
+      }
+      if (
+        nextAdapterId === "codex" &&
+        d.accountId !== undefined &&
+        d.accountId !== null &&
+        deps.openAiCompatService &&
+        !deps.openAiCompatService.hasProfile(d.accountId)
+      ) {
+        return c.json({ error: `OpenAI Compat profile "${d.accountId}" does not exist.` }, 400);
       }
       const switchingFamily =
         d.adapterId !== undefined && familyOf(current.adapterId) !== familyOf(d.adapterId);
@@ -518,8 +559,16 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         nextAdapterId === "claude-code" &&
         d.accountId !== undefined &&
         (d.accountId ?? undefined) !== current.accountId;
+      const switchingOpenAiCompatAccount =
+        !switchingFamily &&
+        nextAdapterId === "codex" &&
+        d.accountId !== undefined &&
+        (d.accountId ?? undefined) !== current.accountId;
       if (
-        (switchingFamily || switchingCodexAccount || switchingClaudeAccount) &&
+        (switchingFamily ||
+          switchingCodexAccount ||
+          switchingClaudeAccount ||
+          switchingOpenAiCompatAccount) &&
         (sessionManager.isSessionActive(sessionId) ||
           sessionManager.isSessionCompacting?.(sessionId))
       ) {
@@ -528,8 +577,10 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
             error: switchingCodexAccount
               ? "Cannot switch Codex account while a turn or compaction is running."
               : switchingClaudeAccount
-                ? "Cannot switch Claude Code profile while a turn or compaction is running."
-                : "Cannot switch AI provider while a turn or compaction is running.",
+                ? "Cannot switch Anthropic Compat profile while a turn or compaction is running."
+                : switchingOpenAiCompatAccount
+                  ? "Cannot switch OpenAI Compat profile while a turn or compaction is running."
+                  : "Cannot switch AI provider while a turn or compaction is running.",
           },
           409,
         );
@@ -542,23 +593,30 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         (effectivePerm === "default" || effectivePerm === "auto" || effectivePerm === "dontAsk")
           ? "acceptEdits"
           : d.permissionMode;
-      const nextClaudeModelId = d.model ?? current.model;
-      const nextClaudeAccountId =
+      const nextTargetModelId = d.model ?? current.model;
+      const nextTargetAccountId =
         d.accountId !== undefined ? (d.accountId ?? undefined) : current.accountId;
       const nextClaudeModelMeta =
         nextAdapterId === "claude-code"
           ? deps.claudeCodeService
-              ?.getModels(nextClaudeAccountId)
-              .find((m) => m.id === nextClaudeModelId)
+              ?.getModels(nextTargetAccountId)
+              .find((m) => m.id === nextTargetModelId)
+          : undefined;
+      const nextOpenAiCompatModelMeta =
+        nextAdapterId === "codex"
+          ? deps.openAiCompatService
+              ?.getModels(nextTargetAccountId)
+              .find((m) => m.id === nextTargetModelId)
           : undefined;
       const clearEffortForModel =
-        nextAdapterId === "claude-code" && nextClaudeModelMeta?.supportsEffort === false;
+        (nextAdapterId === "claude-code" && nextClaudeModelMeta?.supportsEffort === false) ||
+        (nextAdapterId === "codex" && nextOpenAiCompatModelMeta?.supportsReasoningEffort === false);
       const normalizedThinkingLevel =
         d.thinkingLevel !== undefined
           ? clearEffortForModel
             ? null
             : d.thinkingLevel
-          : switchingFamily || switchingClaudeAccount || clearEffortForModel
+          : switchingFamily || switchingClaudeAccount || switchingOpenAiCompatAccount || clearEffortForModel
             ? null
             : undefined;
 
@@ -721,8 +779,12 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       // empty JSON body is fine
     }
 
+    const session = repo.getSession(sessionId);
     let availableModels: string[] | undefined;
-    if (config.tokenPlanApiKey) {
+    if (
+      config.tokenPlanApiKey &&
+      !(session?.adapterId === "codex" && deps.openAiCompatService)
+    ) {
       try {
         const catalog = await modelCatalog.getModels(config.tokenPlanApiKey);
         availableModels = catalog.models.map((m) => m.id);

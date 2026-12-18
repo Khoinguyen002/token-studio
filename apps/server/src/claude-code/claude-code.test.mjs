@@ -803,7 +803,7 @@ test("SubagentManager lists and resolves claude-code provider and aliases", asyn
 
   try {
     const hint = subMgr.getCachedProviderHintLine();
-    assert.match(hint, /claude-code \(default: claude-sonnet-4-6/);
+    assert.match(hint, /claude-code \(Anthropic Compat, default: claude-sonnet-4-6/);
 
     const list = await subMgr.listValidModels({ provider: "gamikey" });
     assert.equal(list.length, 1);

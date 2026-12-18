@@ -18,6 +18,7 @@ import type {
   ClaudeCodeTestResult,
   CompactSessionResult,
   CreateClaudeCodeProfileBody,
+  CreateOpenAiCompatProfileBody,
   CreateWakeRelayResult,
   DiscoveredRule,
   DiscoveredSkill,
@@ -44,6 +45,13 @@ import type {
   NodeUnlockKeyringResult,
   NodeUpdateResult,
   NodeWolConfig,
+  OpenAiCompatFetchModelsBody,
+  OpenAiCompatFetchModelsResult,
+  OpenAiCompatQuota,
+  OpenAiCompatStatus,
+  OpenAiCompatSyncModelsResult,
+  OpenAiCompatTestBody,
+  OpenAiCompatTestResult,
   PermissionMode,
   ProjectRecord,
   ProviderConcurrencyLimits,
@@ -64,6 +72,7 @@ import type {
   SessionSummary,
   SessionTurnsPage,
   SetDefaultClaudeCodeProfileBody,
+  SetDefaultOpenAiCompatProfileBody,
   SlashCommandItem,
   SubagentSummary,
   CodexOpenAiLoginState,
@@ -75,6 +84,7 @@ import type {
   TurnTraceResponse,
   UpdateClaudeCodeConfigBody,
   UpdateClaudeCodeProfileBody,
+  UpdateOpenAiCompatProfileBody,
   WakeRelaySummary,
   WakeupPausedState,
 } from "@studio/protocol";
@@ -234,6 +244,7 @@ export interface SettingsResponse {
   defaultModel: string;
   defaultThinkingLevel?: string | null;
   claudeCodeConfigured?: boolean;
+  openAiCompatConfigured?: boolean;
   systemPrompt: string;
   maxConcurrentAgents: number;
   providerConcurrencyLimits?: ResolvedProviderConcurrencyLimits;
@@ -1357,6 +1368,74 @@ export const api = {
     const q = qs.toString();
     return requestJson<{ quota: ClaudeCodeQuota; quotas?: Record<string, ClaudeCodeQuota> }>(
       `/api/claude-code/quota${q ? `?${q}` : ""}`,
+    );
+  },
+
+  // OpenAI Compat (Codex CLI / OpenAI Responses API Gateway Profiles)
+  getOpenAiCompatStatus: (refresh = false, profileId?: string | null) => {
+    const qs = new URLSearchParams();
+    if (refresh) qs.set("refresh", "1");
+    if (profileId) qs.set("profileId", profileId);
+    const q = qs.toString();
+    return requestJson<{ status: OpenAiCompatStatus }>(
+      `/api/openai-compat/status${q ? `?${q}` : ""}`,
+    );
+  },
+  createOpenAiCompatProfile: (body: CreateOpenAiCompatProfileBody) =>
+    requestJson<{ status: OpenAiCompatStatus }>("/api/openai-compat/profiles", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateOpenAiCompatProfile: (profileId: string, body: UpdateOpenAiCompatProfileBody) =>
+    requestJson<{ status: OpenAiCompatStatus }>(
+      `/api/openai-compat/profiles/${encodeURIComponent(profileId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(body),
+      },
+    ),
+  deleteOpenAiCompatProfile: (profileId: string) =>
+    requestJson<{ status: OpenAiCompatStatus }>(
+      `/api/openai-compat/profiles/${encodeURIComponent(profileId)}`,
+      { method: "DELETE" },
+    ),
+  setDefaultOpenAiCompatProfile: (body: SetDefaultOpenAiCompatProfileBody) =>
+    requestJson<{ status: OpenAiCompatStatus }>("/api/openai-compat/profiles/default", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  testOpenAiCompat: (body: OpenAiCompatTestBody = {}) =>
+    requestJson<OpenAiCompatTestResult>("/api/openai-compat/test", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  fetchOpenAiCompatModels: (body: OpenAiCompatFetchModelsBody = {}) =>
+    requestJson<OpenAiCompatFetchModelsResult>("/api/openai-compat/models/fetch", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  syncOpenAiCompatProfileModels: (profileId: string) =>
+    requestJson<OpenAiCompatSyncModelsResult>(
+      `/api/openai-compat/profiles/${encodeURIComponent(profileId)}/sync-models`,
+      { method: "POST" },
+    ),
+  getOpenAiCompatQuota: (
+    refresh = false,
+    opts?: { profileId?: string | null },
+  ) => {
+    const qs = new URLSearchParams();
+    if (refresh) qs.set("refresh", "1");
+    if (opts?.profileId) qs.set("profileId", opts.profileId);
+    const q = qs.toString();
+    return requestJson<{ quota: OpenAiCompatQuota }>(
+      `/api/openai-compat/quota${q ? `?${q}` : ""}`,
+    );
+  },
+  getAllOpenAiCompatQuotas: (refresh = false) => {
+    const qs = new URLSearchParams({ all: "1" });
+    if (refresh) qs.set("refresh", "1");
+    return requestJson<{ quota: OpenAiCompatQuota; quotas?: Record<string, OpenAiCompatQuota> }>(
+      `/api/openai-compat/quota?${qs.toString()}`,
     );
   },
 

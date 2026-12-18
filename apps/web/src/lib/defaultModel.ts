@@ -7,6 +7,9 @@ import type {
   ClaudeCodeStatus,
   CodexOpenAiModelOption,
   CodexOpenAiStatus,
+  OpenAiCompatModelOption,
+  OpenAiCompatProfileSummary,
+  OpenAiCompatStatus,
   PermissionMode,
   TokenPlanModel,
 } from "@studio/protocol";
@@ -57,8 +60,8 @@ export function normalizeDefaultAdapter(id?: AdapterId | string | null): Compose
 export function providerDisplayName(adapterId: ComposerAdapterId): string {
   if (adapterId === "codex-openai") return "Codex";
   if (adapterId === "agy-acp") return "Antigravity";
-  if (adapterId === "claude-code") return "Claude Code";
-  return "Token Plan";
+  if (adapterId === "claude-code") return "Anthropic Compat";
+  return "OpenAI Compat";
 }
 
 export function normalizePermissionModeForAdapter(
@@ -113,6 +116,55 @@ export function resolveClaudeProfileModels(
   const profile = resolveClaudeProfile(status, profileId);
   if (profile) return profile.models ?? [];
   return status.models ?? [];
+}
+
+export function resolveOpenAiCompatProfile(
+  status?: OpenAiCompatStatus | null,
+  profileId?: string | null,
+): OpenAiCompatProfileSummary | null {
+  if (!status) return null;
+  const profiles = status.profiles ?? [];
+  if (profiles.length === 0) return null;
+  const targetId = profileId ?? status.defaultProfileId ?? status.profileId;
+  return (
+    profiles.find((p) => p.id === targetId) ??
+    profiles.find((p) => p.isDefault) ??
+    profiles[0] ??
+    null
+  );
+}
+
+export function resolveOpenAiCompatProfileModels(
+  status?: OpenAiCompatStatus | null,
+  profileId?: string | null,
+): OpenAiCompatModelOption[] {
+  if (!status) return [];
+  const profile = resolveOpenAiCompatProfile(status, profileId);
+  if (profile) return profile.models ?? [];
+  return status.models ?? [];
+}
+
+export function collectOpenAiCompatModels(
+  status?: OpenAiCompatStatus | null,
+): OpenAiCompatModelOption[] {
+  if (!status) return [];
+  const byId = new Map<string, OpenAiCompatModelOption>();
+  const profiles = status.profiles ?? [];
+  const defaultProfile =
+    profiles.find((p) => p.id === (status.defaultProfileId ?? status.profileId)) ??
+    profiles.find((p) => p.isDefault) ??
+    profiles[0];
+  const lists = [
+    defaultProfile?.models ?? [],
+    status.models ?? [],
+    ...profiles.map((p) => p.models ?? []),
+  ];
+  for (const list of lists) {
+    for (const m of list) {
+      if (!byId.has(m.id)) byId.set(m.id, m);
+    }
+  }
+  return [...byId.values()];
 }
 
 export function collectClaudeCodeModels(
@@ -198,6 +250,7 @@ export function buildProviderModelsCatalog(params: {
   codexOpenAiStatus?: CodexOpenAiStatus | null;
   agyStatus?: AgyNodeStatus | null;
   claudeCodeStatus?: ClaudeCodeStatus | null;
+  openAiCompatStatus?: OpenAiCompatStatus | null;
 }): ProviderModelsCatalog {
   const codexOpenAi: UnifiedModelOption[] = collectCodexOpenAiModels(
     params.codexOpenAiStatus,
@@ -227,13 +280,25 @@ export function buildProviderModelsCatalog(params: {
     defaultThinkingLevel: m.defaultThinkingLevel,
   }));
 
-  const tokenPlan: UnifiedModelOption[] = params.tokenPlanModels.map((m) => ({
-    adapterId: "codex",
-    id: m.id,
-    label: m.label,
-    suffix: m.tier,
-    thinkingLevels: [],
-  }));
+  const compatModels = collectOpenAiCompatModels(params.openAiCompatStatus);
+  const tokenPlan: UnifiedModelOption[] =
+    compatModels.length > 0
+      ? compatModels.map((m) => ({
+          adapterId: "codex",
+          id: m.id,
+          label: m.label,
+          suffix: m.tier,
+          thinkingLevels:
+            m.supportsReasoningEffort === false ? [] : (m.thinkingLevels ?? []),
+          defaultThinkingLevel: m.defaultThinkingLevel,
+        }))
+      : params.tokenPlanModels.map((m) => ({
+          adapterId: "codex",
+          id: m.id,
+          label: m.label,
+          suffix: m.tier,
+          thinkingLevels: [],
+        }));
 
   return { codexOpenAi, agy, claudeCode, tokenPlan };
 }
@@ -315,7 +380,8 @@ export function resolveEffectiveDefaultSelection(params: {
   if (
     adapterId === "agy-acp" ||
     adapterId === "codex-openai" ||
-    adapterId === "claude-code"
+    adapterId === "claude-code" ||
+    adapterId === "codex"
   ) {
     const meta = params.catalog ? findUnifiedModel(params.catalog, adapterId, model) : undefined;
     thinkingLevel = meta
@@ -339,14 +405,12 @@ export function formatDefaultModelSummary(
   const meta = findUnifiedModel(catalog, selection.adapterId, selection.model);
   const modelLabel = meta?.label ?? selection.model;
   let thinkingLabel: string | null = null;
-  if (selection.adapterId !== "codex") {
-    const effThinking = meta
-      ? resolveThinkingForUnifiedModel(meta, selection.thinkingLevel)
-      : selection.thinkingLevel;
-    if (effThinking) {
-      thinkingLabel =
-        meta?.thinkingLevels.find((l) => l.value === effThinking)?.name ?? effThinking;
-    }
+  const effThinking = meta
+    ? resolveThinkingForUnifiedModel(meta, selection.thinkingLevel)
+    : selection.thinkingLevel;
+  if (effThinking) {
+    thinkingLabel =
+      meta?.thinkingLevels.find((l) => l.value === effThinking)?.name ?? effThinking;
   }
   const parts = [providerLabel, modelLabel, ...(thinkingLabel ? [thinkingLabel] : [])];
   return {

@@ -93,6 +93,7 @@ interface EphemeralTokenEntry {
   upstreamBaseUrl?: string;
   authHeaderMode?: ClaudeCodeAuthHeaderMode;
   extraHeaders?: Record<string, string>;
+  nightDiscountEnabled?: boolean;
   turnAbortSignal: AbortSignal;
   onLiveEvent?: (event: LlmProxyLiveEvent) => void;
   graceTimer?: NodeJS.Timeout;
@@ -888,6 +889,7 @@ export class LlmProxyManager {
     upstreamBaseUrl?: string;
     authHeaderMode?: ClaudeCodeAuthHeaderMode;
     extraHeaders?: Record<string, string>;
+    nightDiscountEnabled?: boolean;
     turnAbortSignal: AbortSignal;
     onLiveEvent?: (event: LlmProxyLiveEvent) => void;
   }): ProxyConfig {
@@ -903,6 +905,9 @@ export class LlmProxyManager {
       ...(params.upstreamBaseUrl ? { upstreamBaseUrl: params.upstreamBaseUrl } : {}),
       ...(params.authHeaderMode ? { authHeaderMode: params.authHeaderMode } : {}),
       ...(safeExtraHeaders ? { extraHeaders: safeExtraHeaders } : {}),
+      ...(params.nightDiscountEnabled !== undefined
+        ? { nightDiscountEnabled: params.nightDiscountEnabled }
+        : {}),
       turnAbortSignal: params.turnAbortSignal,
       onLiveEvent: params.onLiveEvent,
     });
@@ -978,7 +983,7 @@ export class LlmProxyManager {
       subpath = pathname.slice("/llm-proxy/anthropic/".length);
     } else if (pathname.startsWith("/llm-proxy/openai/v1/")) {
       provider = "openai";
-      upstreamBase = this.openaiUpstreamBase;
+      upstreamBase = entry.upstreamBaseUrl || this.openaiUpstreamBase;
       subpath = pathname.slice("/llm-proxy/openai/v1/".length);
     } else {
       return c.json({ error: "Unsupported proxy provider prefix" }, 404);
@@ -1137,7 +1142,10 @@ export class LlmProxyManager {
         requestedModel,
         streaming,
         startedAt,
-        nightDiscountActive: entry.adapterId === "codex" ? isNightDiscountActive() : false,
+        nightDiscountActive:
+          entry.adapterId === "codex" && entry.nightDiscountEnabled !== false
+            ? isNightDiscountActive()
+            : false,
         requestHeaders: redactValue(redactedCapturedHeaders, this.redactContext),
         params,
         systemPrompt,

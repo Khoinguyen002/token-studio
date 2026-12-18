@@ -4,11 +4,14 @@ import {
   applyEnabledModelOrder,
   buildProviderModelsCatalog,
   collectClaudeCodeModels,
+  collectOpenAiCompatModels,
   formatDefaultModelSummary,
   normalizePermissionModeForAdapter,
   resolveClaudeProfile,
   resolveClaudeProfileModels,
   resolveEffectiveDefaultSelection,
+  resolveOpenAiCompatProfile,
+  resolveOpenAiCompatProfileModels,
   resolveThinkingForUnifiedModel,
 } from "./defaultModel.ts";
 
@@ -212,7 +215,7 @@ test("formatDefaultModelSummary & normalizePermissionModeForAdapter produce expe
     { adapterId: "codex", model: "deepseek-v4.1-flash", thinkingLevel: null },
     sampleCatalog,
   );
-  assert.equal(tokenPlanSummary.fullText, "Token Plan · DeepSeek V4.1 Flash");
+  assert.equal(tokenPlanSummary.fullText, "OpenAI Compat · DeepSeek V4.1 Flash");
 
   assert.equal(normalizePermissionModeForAdapter("codex", "auto"), "acceptEdits");
   assert.equal(normalizePermissionModeForAdapter("codex-openai", "default"), "acceptEdits");
@@ -225,7 +228,7 @@ test("formatDefaultModelSummary & normalizePermissionModeForAdapter produce expe
     { adapterId: "claude-code", model: "claude-sonnet-4-6", thinkingLevel: "high" },
     sampleCatalog,
   );
-  assert.equal(claudeSummary.fullText, "Claude Code · Claude Sonnet 4.6 · High");
+  assert.equal(claudeSummary.fullText, "Anthropic Compat · Claude Sonnet 4.6 · High");
 
   const claudeResolved = resolveEffectiveDefaultSelection({
     global: {
@@ -367,3 +370,138 @@ test("collectClaudeCodeModels, resolveClaudeProfile, and resolveClaudeProfileMod
   assert.deepEqual(ds?.thinkingLevels, []);
 });
 
+test("collectOpenAiCompatModels, resolveOpenAiCompatProfile, and resolveOpenAiCompatProfileModels handle multi-profile OpenAI Compat catalogs", () => {
+  const multiStatus = {
+    installed: true,
+    configured: true,
+    providerId: "openrouter",
+    profileId: "openrouter",
+    defaultProfileId: "openrouter",
+    baseUrl: "https://openrouter.ai/api/v1",
+    baseUrlSource: "config",
+    apiKeyConfigured: true,
+    apiKeyMasked: "sk-or…9999",
+    apiKeySource: "config",
+    defaultModel: "openai/gpt-5.4",
+    models: [],
+    profiles: [
+      {
+        id: "default",
+        label: "Alibaba Token Plan",
+        providerId: "alibaba",
+        providerLabel: "Alibaba Token Plan",
+        baseUrl: "https://coding-intl.dashscope.aliyuncs.com/v1",
+        apiKeyConfigured: true,
+        apiKeyMasked: "sk-sp…1111",
+        apiKeySource: "config",
+        configured: true,
+        isDefault: false,
+        defaultModel: "deepseek-v4.1-flash",
+        models: [
+          {
+            id: "deepseek-v4.1-flash",
+            label: "DeepSeek V4.1 Flash",
+            supportsReasoningEffort: true,
+            thinkingLevels: [
+              { value: "low", name: "Low" },
+              { value: "high", name: "High" },
+            ],
+            defaultThinkingLevel: "high",
+          },
+          {
+            id: "qwen-non-reasoning",
+            label: "Qwen Non-Reasoning",
+            supportsReasoningEffort: false,
+            thinkingLevels: [{ value: "low", name: "Low" }],
+          },
+        ],
+        capabilities: {
+          modelsApi: true,
+          inlinePricing: false,
+          balanceQuota: false,
+          nightDiscount: true,
+          webSearch: true,
+          customHeaders: false,
+        },
+      },
+      {
+        id: "openrouter",
+        label: "OpenRouter",
+        providerId: "openrouter",
+        providerLabel: "OpenRouter",
+        baseUrl: "https://openrouter.ai/api/v1",
+        apiKeyConfigured: true,
+        apiKeyMasked: "sk-or…9999",
+        apiKeySource: "config",
+        configured: true,
+        isDefault: true,
+        defaultModel: "openai/gpt-5.4",
+        models: [
+          {
+            id: "openai/gpt-5.4",
+            label: "GPT-5.4",
+            supportsReasoningEffort: true,
+            thinkingLevels: [
+              { value: "low", name: "Low" },
+              { value: "medium", name: "Medium" },
+              { value: "high", name: "High" },
+            ],
+            defaultThinkingLevel: "medium",
+          },
+          {
+            id: "deepseek-v4.1-flash",
+            label: "OR DeepSeek V4.1 Flash",
+            supportsReasoningEffort: false,
+          },
+        ],
+        capabilities: {
+          modelsApi: true,
+          inlinePricing: true,
+          balanceQuota: true,
+          nightDiscount: false,
+          webSearch: false,
+          customHeaders: true,
+        },
+      },
+    ],
+  };
+
+  assert.equal(resolveOpenAiCompatProfile(multiStatus)?.id, "openrouter");
+  assert.equal(resolveOpenAiCompatProfile(multiStatus, "default")?.id, "default");
+  assert.deepEqual(
+    resolveOpenAiCompatProfileModels(multiStatus, "default").map((m) => m.id),
+    ["deepseek-v4.1-flash", "qwen-non-reasoning"],
+  );
+  assert.deepEqual(
+    resolveOpenAiCompatProfileModels(multiStatus, "openrouter").map((m) => m.id),
+    ["openai/gpt-5.4", "deepseek-v4.1-flash"],
+  );
+
+  // Default profile models come first, followed by union from non-default profiles without overriding default entry
+  const collected = collectOpenAiCompatModels(multiStatus);
+  assert.deepEqual(
+    collected.map((m) => m.id),
+    ["openai/gpt-5.4", "deepseek-v4.1-flash", "qwen-non-reasoning"],
+  );
+  assert.equal(collected.find((m) => m.id === "deepseek-v4.1-flash")?.label, "OR DeepSeek V4.1 Flash");
+
+  const cat = buildProviderModelsCatalog({
+    tokenPlanModels: [],
+    openAiCompatStatus: multiStatus,
+  });
+  const gpt = cat.tokenPlan.find((m) => m.id === "openai/gpt-5.4");
+  assert.equal(gpt?.adapterId, "codex");
+  assert.deepEqual(
+    gpt?.thinkingLevels.map((t) => t.value),
+    ["low", "medium", "high"],
+  );
+  assert.equal(gpt?.defaultThinkingLevel, "medium");
+
+  const nonReasoning = cat.tokenPlan.find((m) => m.id === "qwen-non-reasoning");
+  assert.deepEqual(nonReasoning?.thinkingLevels, []);
+
+  // Resolve thinking respects supportsReasoningEffort=true vs empty thinkingLevels
+  assert.equal(resolveThinkingForUnifiedModel(gpt, "high"), "high");
+  assert.equal(resolveThinkingForUnifiedModel(gpt, "xhigh"), "medium");
+  assert.equal(resolveThinkingForUnifiedModel(nonReasoning, "high"), null);
+});

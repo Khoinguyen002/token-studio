@@ -303,8 +303,8 @@ export function StudioSidebar({
     const entries: Array<{ label: string; active: number; queued: number; max: number }> = [
       { label: "Antigravity", ...bp["agy-acp"] },
       { label: "Codex", ...bp["codex-openai"] },
-      ...(bp["claude-code"] ? [{ label: "Claude", ...bp["claude-code"] }] : []),
-      { label: "Token Plan", ...bp.codex },
+      ...(bp["claude-code"] ? [{ label: "Anthropic Compat", ...bp["claude-code"] }] : []),
+      { label: "OpenAI Compat", ...bp.codex },
     ];
     const saturated = entries.filter((e) => e.active >= e.max || e.queued > 0);
     if (saturated.length === 0 && concurrency.queued === 0) {

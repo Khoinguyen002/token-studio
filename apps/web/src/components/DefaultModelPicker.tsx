@@ -1,4 +1,3 @@
-import alibabaLogo from "@lobehub/icons-static-svg/icons/alibabacloud-color.svg";
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
@@ -36,11 +35,15 @@ export function DefaultProviderLogo({
   adapterId: ComposerAdapterId;
   className?: string;
 }) {
-  if (adapterId === "codex-openai") {
+  if (adapterId === "codex-openai" || adapterId === "codex") {
     return (
       <span
         aria-hidden="true"
-        className={cn("inline-block bg-current text-zinc-200", className)}
+        className={cn(
+          "inline-block bg-current",
+          adapterId === "codex" ? "text-emerald-300" : "text-zinc-200",
+          className,
+        )}
         style={{
           mask: `url("${chatGptLogo}") center / contain no-repeat`,
           WebkitMask: `url("${chatGptLogo}") center / contain no-repeat`,
@@ -48,12 +51,7 @@ export function DefaultProviderLogo({
       />
     );
   }
-  const src =
-    adapterId === "agy-acp"
-      ? antigravityLogo
-      : adapterId === "claude-code"
-        ? claudeLogo
-        : alibabaLogo;
+  const src = adapterId === "agy-acp" ? antigravityLogo : claudeLogo;
   return <img src={src} alt="" className={className} />;
 }
 
@@ -83,7 +81,8 @@ export function DefaultModelPicker({
   const supportsThinking =
     (value.adapterId === "agy-acp" ||
       value.adapterId === "codex-openai" ||
-      value.adapterId === "claude-code") &&
+      value.adapterId === "claude-code" ||
+      value.adapterId === "codex") &&
     (thinkingLevels.length > 0 || Boolean(value.thinkingLevel));
   const resolvedThinking = supportsThinking
     ? (selectedMeta
@@ -109,13 +108,10 @@ export function DefaultModelPicker({
   const handleModelChange = (raw: string) => {
     const { adapterId, modelId } = decodeOptionValue(raw);
     const meta = findUnifiedModel(catalog, adapterId, modelId);
-    const nextThinking =
-      adapterId === "codex"
-        ? null
-        : resolveThinkingForUnifiedModel(
-            meta,
-            adapterId === value.adapterId ? value.thinkingLevel : null,
-          );
+    const nextThinking = resolveThinkingForUnifiedModel(
+      meta,
+      adapterId === value.adapterId ? value.thinkingLevel : null,
+    );
     onChange({
       adapterId,
       model: modelId,
@@ -179,7 +175,7 @@ export function DefaultModelPicker({
             )}
 
             {catalog.claudeCode.length > 0 && (
-              <optgroup label="Claude Code" className="bg-agy-surface text-zinc-300">
+              <optgroup label="Anthropic Compat" className="bg-agy-surface text-zinc-300">
                 {catalog.claudeCode.map((m) => (
                   <option
                     key={encodeOptionValue("claude-code", m.id)}
@@ -193,7 +189,7 @@ export function DefaultModelPicker({
             )}
 
             {catalog.tokenPlan.length > 0 && (
-              <optgroup label="Alibaba Token Plan" className="bg-agy-surface text-zinc-300">
+              <optgroup label="OpenAI Compat" className="bg-agy-surface text-zinc-300">
                 {catalog.tokenPlan.map((m) => (
                   <option
                     key={encodeOptionValue("codex", m.id)}

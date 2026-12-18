@@ -1,8 +1,7 @@
-import { describeClaudePricing } from "@studio/protocol";
+import { describeClaudePricing, describeOpenAiCompatPricing } from "@studio/protocol";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
-import alibabaLogo from "@lobehub/icons-static-svg/icons/alibabacloud-color.svg";
 import type {
   AcpConfigSelectOption,
   AdapterId,
@@ -21,6 +20,10 @@ import type {
   CodexOpenAiAccountSummary,
   CodexOpenAiModelOption,
   CodexOpenAiStatus,
+  OpenAiCompatModelOption,
+  OpenAiCompatProfileSummary,
+  OpenAiCompatQuota,
+  OpenAiCompatStatus,
   PermissionMode,
   ProjectRecord,
   QueuedMessage,
@@ -70,9 +73,18 @@ import {
   getClaudeProviderSolidBadgeStyle,
 } from "../../lib/claudeCodeUi";
 import {
+  formatOpenAiCompatContextShort,
+  formatOpenAiCompatQuotaAmount,
+  formatOpenAiCompatQuotaExpiry,
+  formatOpenAiCompatQuotaHeadline,
+  getOpenAiCompatProviderSolidBadgeStyle,
+} from "../../lib/openaiCompatUi";
+import {
   applyEnabledModelOrder,
   resolveClaudeProfile,
   resolveClaudeProfileModels,
+  resolveOpenAiCompatProfile,
+  resolveOpenAiCompatProfileModels,
 } from "../../lib/defaultModel";
 import { buildApiAssetUrl } from "../../lib/api";
 import { guardClickAfterDismiss } from "../../lib/click-guard";
@@ -129,6 +141,11 @@ export interface ChatComposerProps {
   onRefreshClaudeCodeStatus?: (force?: boolean) => void;
   claudeCodeQuotaLoading?: boolean;
   onRefreshClaudeCodeQuota?: (force?: boolean, profileId?: string) => void;
+  openAiCompatStatus?: OpenAiCompatStatus | null;
+  openAiCompatStatusLoading?: boolean;
+  onRefreshOpenAiCompatStatus?: (force?: boolean) => void;
+  openAiCompatQuotaLoading?: boolean;
+  onRefreshOpenAiCompatQuota?: (force?: boolean, profileId?: string) => void;
   nightDiscountActive: boolean;
   isRunning: boolean;
   isSubmitting: boolean;
@@ -295,7 +312,10 @@ function ProviderLogo({ src, className }: { src: string; className: string }) {
       <span
         aria-hidden="true"
         className={cn("inline-block bg-current", className)}
-        style={{ mask: `url("${src}") center / contain no-repeat` }}
+        style={{
+          mask: `url("${src}") center / contain no-repeat`,
+          WebkitMask: `url("${src}") center / contain no-repeat`,
+        }}
       />
     );
   }
@@ -378,6 +398,11 @@ export const ChatComposer = memo(function ChatComposer({
   onRefreshClaudeCodeStatus,
   claudeCodeQuotaLoading = false,
   onRefreshClaudeCodeQuota,
+  openAiCompatStatus,
+  openAiCompatStatusLoading = false,
+  onRefreshOpenAiCompatStatus,
+  openAiCompatQuotaLoading = false,
+  onRefreshOpenAiCompatQuota,
   nightDiscountActive,
   isRunning,
   isSubmitting,
@@ -418,11 +443,13 @@ export const ChatComposer = memo(function ChatComposer({
   const [modelTab, setModelTab] = useState<AdapterId>("codex");
   const [orchestratorConfigOpen, setOrchestratorConfigOpen] = useState(false);
   const [claudeSearch, setClaudeSearch] = useState("");
+  const [openAiCompatSearch, setOpenAiCompatSearch] = useState("");
 
   useEffect(() => {
     if (openMenu !== "model") {
       setOrchestratorConfigOpen(false);
       setClaudeSearch("");
+      setOpenAiCompatSearch("");
     }
   }, [openMenu]);
 
@@ -523,6 +550,7 @@ export const ChatComposer = memo(function ChatComposer({
   const isCodexOpenAi = adapterId === "codex-openai";
   const isClaudeCode = adapterId === "claude-code";
   const isTokenPlan = !isAgyAcp && !isCodexOpenAi && !isClaudeCode;
+  const isOpenAiCompat = isTokenPlan;
   const engineSwitchBlocked = isRunning;
   const lastTurn =
     session.turns.length > 0 ? session.turns[session.turns.length - 1] : undefined;
@@ -633,6 +661,64 @@ export const ChatComposer = memo(function ChatComposer({
       (m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q),
     );
   }, [visibleClaudeCodeModels, claudeSearch]);
+
+  const openAiCompatProfiles: OpenAiCompatProfileSummary[] = openAiCompatStatus?.profiles ?? [];
+  const activeOpenAiCompatProfileId =
+    (isOpenAiCompat && accountId && openAiCompatProfiles.some((p) => p.id === accountId)
+      ? accountId
+      : undefined) ??
+    openAiCompatStatus?.defaultProfileId ??
+    openAiCompatStatus?.profileId ??
+    openAiCompatProfiles[0]?.id;
+  const activeOpenAiCompatProfile = resolveOpenAiCompatProfile(
+    openAiCompatStatus,
+    activeOpenAiCompatProfileId,
+  );
+  const displayedOpenAiCompatQuota: OpenAiCompatQuota | null =
+    activeOpenAiCompatProfile?.quota ??
+    (openAiCompatProfiles.length <= 1 ||
+    activeOpenAiCompatProfileId === openAiCompatStatus?.profileId
+      ? (openAiCompatStatus?.quota ?? null)
+      : null);
+
+  const openAiCompatModels: OpenAiCompatModelOption[] = useMemo(() => {
+    if (activeOpenAiCompatProfile) {
+      return resolveOpenAiCompatProfileModels(openAiCompatStatus, activeOpenAiCompatProfile.id);
+    }
+    if (openAiCompatStatus?.models && openAiCompatStatus.models.length > 0) {
+      return openAiCompatStatus.models;
+    }
+    return models.map((m) => ({
+      id: m.id,
+      label: m.label,
+      vendor: m.vendor,
+      tier: m.tier,
+      description: m.notes,
+      contextWindow: m.contextWindow,
+      supportsVision: m.capabilities.includes("vision"),
+      supportsReasoningEffort: m.capabilities.includes("reasoning"),
+      nightDiscountPercent: m.nightDiscountPercent,
+      source: m.source,
+    }));
+  }, [activeOpenAiCompatProfile, openAiCompatStatus, models]);
+
+  const openAiCompatProfileEnabledIds = activeOpenAiCompatProfile
+    ? activeOpenAiCompatProfile.enabledModels
+    : enabledModelsByProvider?.codex;
+  const visibleOpenAiCompatModels = useMemo(
+    () => applyEnabledModelOrder(openAiCompatModels, openAiCompatProfileEnabledIds),
+    [openAiCompatModels, openAiCompatProfileEnabledIds],
+  );
+  const filteredVisibleOpenAiCompatModels = useMemo(() => {
+    const q = openAiCompatSearch.trim().toLowerCase();
+    if (!q) return visibleOpenAiCompatModels;
+    return visibleOpenAiCompatModels.filter(
+      (m) =>
+        m.id.toLowerCase().includes(q) ||
+        m.label.toLowerCase().includes(q) ||
+        (m.vendor ?? "").toLowerCase().includes(q),
+    );
+  }, [visibleOpenAiCompatModels, openAiCompatSearch]);
   const useLiveAgyRuntime = Boolean(
     agyRuntime?.connected &&
       (!agyNodeStatus ||
@@ -696,6 +782,7 @@ export const ChatComposer = memo(function ChatComposer({
   const activeAgyModelMeta = agyModels.find((m) => m.id === model);
   const activeCodexOpenAiModelMeta = codexOpenAiModels.find((m) => m.id === model);
   const activeClaudeCodeModelMeta = claudeCodeModels.find((m) => m.id === model);
+  const activeOpenAiCompatModelMeta = openAiCompatModels.find((m) => m.id === model);
   const activeModelThinkingLevels: Array<{ value: string; name: string; description?: string }> =
     isAgyAcp
       ? getModelThinkingLevels(activeAgyModelMeta)
@@ -705,7 +792,11 @@ export const ChatComposer = memo(function ChatComposer({
           ? (activeClaudeCodeModelMeta?.supportsEffort === false
               ? []
               : (activeClaudeCodeModelMeta?.thinkingLevels ?? []))
-          : [];
+          : isOpenAiCompat
+            ? (activeOpenAiCompatModelMeta?.supportsReasoningEffort === false
+                ? []
+                : (activeOpenAiCompatModelMeta?.thinkingLevels ?? []))
+            : [];
   const rawThinkingValue = isAgyAcp
     ? (thinkingLevel ??
       (useLiveAgyRuntime && agyRuntime?.activeModel === model
@@ -722,7 +813,11 @@ export const ChatComposer = memo(function ChatComposer({
         ? (thinkingLevel ??
           activeClaudeCodeModelMeta?.defaultThinkingLevel ??
           activeModelThinkingLevels[0]?.value)
-        : undefined;
+        : isOpenAiCompat
+          ? (thinkingLevel ??
+            activeOpenAiCompatModelMeta?.defaultThinkingLevel ??
+            activeModelThinkingLevels[0]?.value)
+          : undefined;
   const activeThinkingValue =
     activeModelThinkingLevels.length > 0
       ? (activeModelThinkingLevels.find((t) => t.value === rawThinkingValue)?.value ??
@@ -730,7 +825,9 @@ export const ChatComposer = memo(function ChatComposer({
            ? activeCodexOpenAiModelMeta?.defaultThinkingLevel
            : isClaudeCode
              ? activeClaudeCodeModelMeta?.defaultThinkingLevel
-             : activeAgyModelMeta?.defaultThinkingLevel) ??
+             : isOpenAiCompat
+               ? activeOpenAiCompatModelMeta?.defaultThinkingLevel
+               : activeAgyModelMeta?.defaultThinkingLevel) ??
          activeModelThinkingLevels[0]?.value)
       : undefined;
   const activeThinkingLabel = activeThinkingValue
@@ -988,6 +1085,87 @@ export const ChatComposer = memo(function ChatComposer({
     }
   };
 
+  const selectOpenAiCompatModel = (
+    targetModel: OpenAiCompatModelOption,
+    chosenEffort?: string,
+    overrideProfileId?: string,
+  ) => {
+    const nextAccountId = overrideProfileId ?? activeOpenAiCompatProfileId ?? null;
+    const levels =
+      targetModel.supportsReasoningEffort === false ? [] : (targetModel.thinkingLevels ?? []);
+    const nextThinking =
+      levels.length === 0
+        ? null
+        : (chosenEffort && levels.some((l) => l.value === chosenEffort)
+            ? chosenEffort
+            : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
+                ? thinkingLevel
+                : (targetModel.defaultThinkingLevel ??
+                   levels.find((l) => l.value === "medium")?.value ??
+                   levels[0]?.value))) ?? null;
+    const nextPerm =
+      permissionMode === "default" ||
+      permissionMode === "auto" ||
+      permissionMode === "dontAsk"
+        ? "acceptEdits"
+        : undefined;
+    setAdapterId("codex");
+    setAccountId(nextAccountId ?? undefined);
+    setModel(targetModel.id);
+    setThinkingLevel(nextThinking ?? undefined);
+    if (nextPerm) setPermissionMode(nextPerm);
+    commitPrefsUpdate({
+      adapterId: "codex",
+      accountId: nextAccountId,
+      model: targetModel.id,
+      thinkingLevel: nextThinking,
+      ...(nextPerm ? { permissionMode: nextPerm } : {}),
+    });
+    setOpenMenu(null);
+  };
+
+  const switchOpenAiCompatProfile = (profile: OpenAiCompatProfileSummary) => {
+    const profModels = profile.models ?? [];
+    const keptModel =
+      isOpenAiCompat && profModels.some((m) => m.id === model)
+        ? profModels.find((m) => m.id === model)
+        : (profModels.find((m) => m.id === profile.defaultModel) ??
+           applyEnabledModelOrder(profModels, profile.enabledModels)[0] ??
+           profModels[0]);
+    const nextModelId = keptModel?.id ?? profile.defaultModel ?? model;
+    const levels =
+      keptModel?.supportsReasoningEffort === false ? [] : (keptModel?.thinkingLevels ?? []);
+    const nextThinking =
+      levels.length === 0
+        ? null
+        : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
+            ? thinkingLevel
+            : (keptModel?.defaultThinkingLevel ??
+               levels.find((l) => l.value === "medium")?.value ??
+               levels[0]?.value)) ?? null;
+    const nextPerm =
+      permissionMode === "default" ||
+      permissionMode === "auto" ||
+      permissionMode === "dontAsk"
+        ? "acceptEdits"
+        : undefined;
+    setAdapterId("codex");
+    setAccountId(profile.id);
+    if (nextModelId) setModel(nextModelId);
+    setThinkingLevel(nextThinking ?? undefined);
+    if (nextPerm) setPermissionMode(nextPerm);
+    commitPrefsUpdate({
+      adapterId: "codex",
+      accountId: profile.id,
+      ...(nextModelId ? { model: nextModelId } : {}),
+      thinkingLevel: nextThinking,
+      ...(nextPerm ? { permissionMode: nextPerm } : {}),
+    });
+    if (profile.configured && (!profile.quota || (!profile.quota.available && !profile.quota.unsupported))) {
+      onRefreshOpenAiCompatQuota?.(false, profile.id);
+    }
+  };
+
   const selectedAdapter = adapters.find((a) => a.id === adapterId);
   const normalizedMode: PermissionMode =
     permissionMode === "dontAsk"
@@ -1040,7 +1218,7 @@ export const ChatComposer = memo(function ChatComposer({
       ? (activeCodexOpenAiModelMeta?.label ?? model)
       : isClaudeCode
         ? (activeClaudeCodeModelMeta?.label ?? model)
-        : (activeModelMeta?.label ?? model);
+        : (activeOpenAiCompatModelMeta?.label ?? activeModelMeta?.label ?? model);
 
   useEffect(() => {
     if (selectedAdapter && !selectedAdapter.available && selectedAdapter.reason) {
@@ -1084,8 +1262,26 @@ export const ChatComposer = memo(function ChatComposer({
         !claudeCodeStatus.installed
           ? "Claude Code CLI (`claude`) chưa được cài trên Hub server."
           : activeClaudeProfile
-            ? `Profile Claude Code "${activeClaudeProfile.label}" chưa cấu hình Base URL hoặc Auth Token. Mở Settings → Global → Runtime để cài đặt.`
-            : "Claude Code chưa cấu hình Base URL hoặc Auth Token. Mở Settings → Global → Runtime để cài đặt.",
+            ? `Profile Anthropic Compat "${activeClaudeProfile.label}" chưa cấu hình Base URL hoặc Auth Token. Mở Settings → Global → Runtime để cài đặt.`
+            : "Anthropic Compat chưa cấu hình Base URL hoặc Auth Token. Mở Settings → Global → Runtime để cài đặt.",
+        "error",
+      );
+      return;
+    }
+    const activeOpenAiCompatReady = activeOpenAiCompatProfile
+      ? activeOpenAiCompatProfile.configured
+      : Boolean(openAiCompatStatus?.configured);
+    if (
+      isOpenAiCompat &&
+      openAiCompatStatus &&
+      (!openAiCompatStatus.installed || !activeOpenAiCompatReady)
+    ) {
+      onNotify(
+        !openAiCompatStatus.installed
+          ? "Codex CLI (`codex`) chưa được cài trên Hub server."
+          : activeOpenAiCompatProfile
+            ? `Profile OpenAI Compat "${activeOpenAiCompatProfile.label}" chưa cấu hình Base URL hoặc API Key. Mở Settings → Global → Runtime để cài đặt.`
+            : "OpenAI Compat chưa cấu hình Base URL hoặc API Key. Mở Settings → Global → Runtime để cài đặt.",
         "error",
       );
       return;
@@ -1102,12 +1298,16 @@ export const ChatComposer = memo(function ChatComposer({
           ? activeCodexAccountId
           : isClaudeCode
             ? activeClaudeProfileId
-            : undefined,
+            : isOpenAiCompat
+              ? activeOpenAiCompatProfileId
+              : undefined,
       model,
       thinkingLevel:
-        isAgyAcp || isCodexOpenAi || isClaudeCode
+        isAgyAcp || isCodexOpenAi || isClaudeCode || isOpenAiCompat
           ? (activeThinkingValue ??
-            (isCodexOpenAi || (isClaudeCode && activeClaudeCodeModelMeta?.supportsEffort !== false)
+            (isCodexOpenAi ||
+            (isClaudeCode && activeClaudeCodeModelMeta?.supportsEffort !== false) ||
+            (isOpenAiCompat && activeOpenAiCompatModelMeta?.supportsReasoningEffort !== false)
               ? thinkingLevel
               : undefined) ??
             null)
@@ -2112,6 +2312,17 @@ export const ChatComposer = memo(function ChatComposer({
                       ) {
                         onRefreshClaudeCodeQuota?.(false, activeClaudeProfileId);
                       }
+                      if (
+                        openAiCompatStatus?.installed &&
+                        (activeOpenAiCompatProfile?.configured || openAiCompatStatus.configured) &&
+                        !openAiCompatQuotaLoading &&
+                        (!displayedOpenAiCompatQuota ||
+                          (!displayedOpenAiCompatQuota.available &&
+                            !displayedOpenAiCompatQuota.unsupported) ||
+                          Date.now() - displayedOpenAiCompatQuota.fetchedAt >= 5 * 60_000)
+                      ) {
+                        onRefreshOpenAiCompatQuota?.(false, activeOpenAiCompatProfileId);
+                      }
                     }
                   }}
                   className={cn(
@@ -2119,15 +2330,26 @@ export const ChatComposer = memo(function ChatComposer({
                     openMenu === "model" && "text-zinc-100 ring-2 ring-agy-accent/40",
                   )}
                 >
-                  {isClaudeCode && activeClaudeProfile && (
+                  {((isClaudeCode && activeClaudeProfile) ||
+                    (isOpenAiCompat && activeOpenAiCompatProfile)) && (
                     <span
                       className={cn(
                         "pointer-events-none absolute -top-2 right-2 z-10 px-1.5 py-[1px] rounded-full text-[9px] leading-[12px] font-semibold shadow-sm ring-1 ring-black/40 max-w-[92px] truncate",
-                        getClaudeProviderSolidBadgeStyle(activeClaudeProfile.providerId),
+                        isClaudeCode && activeClaudeProfile
+                          ? getClaudeProviderSolidBadgeStyle(activeClaudeProfile.providerId)
+                          : getOpenAiCompatProviderSolidBadgeStyle(
+                              activeOpenAiCompatProfile!.providerId,
+                            ),
                       )}
-                      title={`${activeClaudeProfile.label} (${activeClaudeProfile.providerLabel})`}
+                      title={
+                        isClaudeCode && activeClaudeProfile
+                          ? `${activeClaudeProfile.label} (${activeClaudeProfile.providerLabel})`
+                          : `${activeOpenAiCompatProfile!.label} (${activeOpenAiCompatProfile!.providerLabel})`
+                      }
                     >
-                      {activeClaudeProfile.label}
+                      {isClaudeCode && activeClaudeProfile
+                        ? activeClaudeProfile.label
+                        : activeOpenAiCompatProfile!.label}
                     </span>
                   )}
                   <ProviderLogo
@@ -2138,21 +2360,31 @@ export const ChatComposer = memo(function ChatComposer({
                           ? antigravityLogo
                           : isClaudeCode
                             ? claudeLogo
-                            : alibabaLogo
+                            : chatGptLogo
                     }
-                    className="size-4 shrink-0"
+                    className={cn("size-4 shrink-0", isOpenAiCompat && "text-emerald-300")}
                   />
                   <span className="truncate">{activeModelLabel}</span>
-                  {(isAgyAcp || isCodexOpenAi || isClaudeCode) && activeThinkingLabel && (
-                    <span className="text-[11px] font-normal text-coastal-300/90 shrink-0">
-                      {activeThinkingLabel}
-                    </span>
-                  )}
-                  {isTokenPlan && nightDiscountActive && activeModelMeta?.nightDiscountPercent && (
-                    <span className="text-[10px] font-mono text-amber-300/90 shrink-0">
-                      -{activeModelMeta.nightDiscountPercent}%
-                    </span>
-                  )}
+                  {(isAgyAcp || isCodexOpenAi || isClaudeCode || isOpenAiCompat) &&
+                    activeThinkingLabel && (
+                      <span className="text-[11px] font-normal text-coastal-300/90 shrink-0">
+                        {activeThinkingLabel}
+                      </span>
+                    )}
+                  {isOpenAiCompat &&
+                    nightDiscountActive &&
+                    (activeOpenAiCompatProfile
+                      ? activeOpenAiCompatProfile.capabilities.nightDiscount
+                      : true) &&
+                    (activeOpenAiCompatModelMeta?.nightDiscountPercent ??
+                      activeModelMeta?.nightDiscountPercent) && (
+                      <span className="text-[10px] font-mono text-amber-300/90 shrink-0">
+                        -
+                        {activeOpenAiCompatModelMeta?.nightDiscountPercent ??
+                          activeModelMeta?.nightDiscountPercent}
+                        %
+                      </span>
+                    )}
                   <ChevronDown
                     className={cn(
                       "w-3 h-3 text-zinc-500 shrink-0 transition-transform duration-150",
@@ -2191,11 +2423,11 @@ export const ChatComposer = memo(function ChatComposer({
                         className="gap-0.5 sm:gap-1 p-1"
                       >
                         {([
-                          ["codex-openai", "Codex", chatGptLogo],
-                          ["agy-acp", "Antigravity", antigravityLogo],
-                          ["claude-code", "Claude", claudeLogo],
-                          ["codex", "Token Plan", alibabaLogo],
-                        ] as const).map(([id, label, logo]) => (
+                          ["codex-openai", "Codex", chatGptLogo, ""],
+                          ["agy-acp", "Antigravity", antigravityLogo, ""],
+                          ["claude-code", "Anthropic Compat", claudeLogo, ""],
+                          ["codex", "OpenAI Compat", chatGptLogo, "text-emerald-300"],
+                        ] as const).map(([id, label, logo, logoClass]) => (
                           <button
                             key={id}
                             type="button"
@@ -2206,7 +2438,7 @@ export const ChatComposer = memo(function ChatComposer({
                             }}
                             className="shrink-0 whitespace-nowrap inline-flex items-center justify-center gap-1.5 rounded-full min-h-9 sm:min-h-0 px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition-colors duration-200 hover:text-zinc-200 hover:bg-white/[0.03] aria-selected:text-zinc-100 aria-selected:hover:bg-transparent"
                           >
-                            <ProviderLogo src={logo} className="size-4 shrink-0" />
+                            <ProviderLogo src={logo} className={cn("size-4 shrink-0", logoClass)} />
                             <span>{label}</span>
                           </button>
                         ))}
@@ -2230,11 +2462,17 @@ export const ChatComposer = memo(function ChatComposer({
                         (modelTab === "claude-code" &&
                           threadOwnerAdapter === "claude-code" &&
                           activeClaudeProfileId &&
-                          (threadOwnerAccount ?? "default") !== activeClaudeProfileId)) && (
+                          (threadOwnerAccount ?? "default") !== activeClaudeProfileId) ||
+                        (modelTab === "codex" &&
+                          threadOwnerAdapter === "codex" &&
+                          activeOpenAiCompatProfileId &&
+                          (threadOwnerAccount ?? "default") !== activeOpenAiCompatProfileId)) && (
                         <div className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-agy-secondary-surface/55 border border-agy-secondary/25 text-[10.5px] text-coastal-200/95 leading-snug shrink-0">
                           {modelTab === "claude-code"
-                            ? "Đổi profile Claude Code sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."
-                            : "Đổi tài khoản Codex sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."}
+                            ? "Đổi profile Anthropic Compat sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."
+                            : modelTab === "codex"
+                              ? "Đổi profile OpenAI Compat sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."
+                              : "Đổi tài khoản Codex sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."}
                         </div>
                       )
                     )}
@@ -2641,7 +2879,7 @@ export const ChatComposer = memo(function ChatComposer({
                         <div className="flex items-center justify-between gap-1.5 px-2 pt-1 pb-1 shrink-0">
                           <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
                             <img src={claudeLogo} alt="" className="size-3.5 shrink-0" />
-                            <span className="truncate">Claude Code</span>
+                            <span className="truncate">Anthropic Compat</span>
                             {activeClaudeProfile && (
                               <span
                                 className={cn(
@@ -2666,7 +2904,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 onRefreshClaudeCodeStatus(true);
                               }}
                               disabled={claudeCodeStatusLoading}
-                              title="Kiểm tra lại trạng thái & model Claude Code"
+                              title="Kiểm tra lại trạng thái & model Anthropic Compat"
                               className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
                             >
                               <RefreshCw
@@ -2683,8 +2921,8 @@ export const ChatComposer = memo(function ChatComposer({
                           <div className="mx-1.5 mb-1 px-2.5 py-2 rounded-lg bg-agy-surface border border-white/[0.06] text-[11px] text-zinc-400 leading-snug space-y-1.5">
                             <div>
                               {!claudeCodeStatus.installed
-                                ? "Cài `@anthropic-ai/claude-code` trên Hub host rồi cấu hình Base URL & Auth Token để dùng Claude Code."
-                                : "Thêm profile OpenRouter / Stali / Gamikey / Anthropic trong Settings để dùng Claude Code."}
+                                ? "Cài `@anthropic-ai/claude-code` trên Hub host rồi cấu hình Base URL & Auth Token để dùng Anthropic Compat."
+                                : "Thêm profile OpenRouter / Stali / Gamikey / Anthropic trong Settings để dùng Anthropic Compat."}
                             </div>
                             <Button
                               variant="coastal"
@@ -2695,7 +2933,7 @@ export const ChatComposer = memo(function ChatComposer({
                               }}
                               className="w-full justify-center text-[11px] py-1"
                             >
-                              Cấu hình Claude Code...
+                              Cấu hình Anthropic Compat...
                             </Button>
                           </div>
                           </div>
@@ -2780,7 +3018,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 const ctxShort = formatClaudeContextShort(m.contextWindow);
                                 const pricingDesc = describeClaudePricing(m.pricing);
                                 const titleText = disabled
-                                  ? "Đang chạy turn — chờ hoàn tất để chuyển sang Claude Code"
+                                  ? "Đang chạy turn — chờ hoàn tất để chuyển sang Anthropic Compat"
                                   : [
                                       m.description || m.id,
                                       `Context ${ctxShort}`,
@@ -2847,82 +3085,228 @@ export const ChatComposer = memo(function ChatComposer({
                       )}
                       {modelTab === "codex" && (
                         <>
-                        <div className="flex items-center gap-1.5 px-2 pt-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400 shrink-0">
-                          <img src={alibabaLogo} alt="" className="size-3.5 shrink-0" />
-                          Alibaba Cloud Token Plan
+                        <div className="flex items-center justify-between gap-1.5 px-2 pt-1 pb-1 shrink-0">
+                          <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                            <ProviderLogo src={chatGptLogo} className="size-3.5 shrink-0 text-emerald-300" />
+                            <span className="truncate">OpenAI Compat</span>
+                            {activeOpenAiCompatProfile && (
+                              <span
+                                className={cn(
+                                  "px-1.5 py-px rounded-full text-[9px] font-semibold normal-case shrink-0",
+                                  getOpenAiCompatProviderSolidBadgeStyle(
+                                    activeOpenAiCompatProfile.providerId,
+                                  ),
+                                )}
+                              >
+                                {activeOpenAiCompatProfile.providerLabel}
+                              </span>
+                            )}
+                            {(activeOpenAiCompatProfile?.baseUrl ?? openAiCompatStatus?.baseUrl) && (
+                              <span className="px-1.5 py-px rounded bg-white/[0.06] border border-white/[0.08] text-[9px] font-mono normal-case text-zinc-300 truncate max-w-[120px]">
+                                {(activeOpenAiCompatProfile?.baseUrl ??
+                                  openAiCompatStatus?.baseUrl ??
+                                  "").replace(/^https?:\/\//, "")}
+                              </span>
+                            )}
+                          </span>
+                          {onRefreshOpenAiCompatStatus && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onRefreshOpenAiCompatStatus(true);
+                              }}
+                              disabled={openAiCompatStatusLoading}
+                              title="Kiểm tra lại trạng thái & model OpenAI Compat"
+                              className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
+                            >
+                              <RefreshCw
+                                className={cn("w-3 h-3", openAiCompatStatusLoading && "animate-spin")}
+                              />
+                            </button>
+                          )}
                         </div>
 
-                        <div className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
-                        {isTokenPlan && !models.some((m) => m.id === model) && model && (
-                          <Button
-                            align="between"
-                            variant="ghost"
-                            size="sm"
-                            fullWidth
-                            onClick={() => setOpenMenu(null)}
-                            className="gap-2 bg-white/[0.07] text-zinc-200"
-                          >
-                            <span className="truncate">{model} (hidden)</span>
-                            <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                          </Button>
-                        )}
-                        {models.map((m) => {
-                          const selected = isTokenPlan && m.id === model;
-                          const disabled = engineSwitchBlocked && !isTokenPlan;
-                          return (
+                        {openAiCompatStatus &&
+                        (!openAiCompatStatus.installed ||
+                          (openAiCompatProfiles.length === 0 && !openAiCompatStatus.configured)) ? (
+                          <div className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
+                          <div className="mx-1.5 mb-1 px-2.5 py-2 rounded-lg bg-agy-surface border border-white/[0.06] text-[11px] text-zinc-400 leading-snug space-y-1.5">
+                            <div>
+                              {!openAiCompatStatus.installed
+                                ? "Cài Codex CLI (`@openai/codex`) trên Hub server để dùng OpenAI Compat."
+                                : "Thêm profile Alibaba Token Plan / OpenRouter / OpenAI / Custom trong Settings để dùng OpenAI Compat."}
+                            </div>
                             <Button
-                              align="between"
-                              key={m.id}
-                              variant="ghost"
+                              variant="coastal"
                               size="sm"
-                              fullWidth
-                              disabled={disabled}
-                              title={
-                                disabled
-                                  ? "Đang chạy turn — chờ hoàn tất để chuyển sang Token Plan (Codex)"
-                                  : undefined
-                              }
                               onClick={() => {
-                                const nextPerm =
-                                  permissionMode === "default" ||
-                                  permissionMode === "auto" ||
-                                  permissionMode === "dontAsk"
-                                    ? "acceptEdits"
-                                    : undefined;
-                                setAdapterId("codex");
-                                setAccountId(undefined);
-                                setModel(m.id);
-                                setThinkingLevel(undefined);
-                                if (nextPerm) setPermissionMode(nextPerm);
-                                commitPrefsUpdate({
-                                  adapterId: "codex",
-                                  accountId: null,
-                                  model: m.id,
-                                  thinkingLevel: null,
-                                  ...(nextPerm ? { permissionMode: nextPerm } : {}),
-                                });
                                 setOpenMenu(null);
+                                onOpenSettings("global", "providers", "codex");
                               }}
-                              className={cn(
-                                "gap-2",
-                                selected
-                                  ? "bg-white/[0.08] text-zinc-50 font-medium"
-                                  : "text-zinc-300 hover:text-zinc-100",
-                              )}
+                              className="w-full justify-center text-[11px] py-1"
                             >
-                              <span className="truncate">{m.label}</span>
-                              <span className="flex items-center gap-1.5 shrink-0">
-                                {nightDiscountActive && m.nightDiscountPercent && (
-                                  <span className="text-[10px] font-mono px-1.5 py-px rounded bg-amber-500/15 text-amber-300">
-                                    -{m.nightDiscountPercent}%
-                                  </span>
-                                )}
-                                {selected && <Check className="w-3.5 h-3.5 text-amber-400" />}
-                              </span>
+                              Cấu hình OpenAI Compat...
                             </Button>
-                          );
-                        })}
-                        </div>
+                          </div>
+                          </div>
+                        ) : (
+                          <>
+                            {activeOpenAiCompatProfile && !activeOpenAiCompatProfile.configured && (
+                              <div className="mx-1.5 mb-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-400/25 text-[10.5px] text-amber-200 flex items-center justify-between gap-2 shrink-0">
+                                <span className="truncate">
+                                  Profile &ldquo;{activeOpenAiCompatProfile.label}&rdquo; chưa có API Key.
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMenu(null);
+                                    onOpenSettings("global", "providers", "codex");
+                                  }}
+                                  className="underline underline-offset-2 shrink-0 hover:text-amber-100"
+                                >
+                                  Cấu hình
+                                </button>
+                              </div>
+                            )}
+                            {visibleOpenAiCompatModels.length > 12 && (
+                              <div className="px-1.5 pb-1.5 shrink-0">
+                                <div className="relative flex items-center">
+                                  <Search className="w-3 h-3 text-zinc-500 absolute left-2.5 pointer-events-none" />
+                                  <input
+                                    type="text"
+                                    value={openAiCompatSearch}
+                                    onChange={(e) => setOpenAiCompatSearch(e.target.value)}
+                                    onClick={(e) => e.stopPropagation()}
+                                    placeholder={`Tìm trong ${visibleOpenAiCompatModels.length} model...`}
+                                    className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-7 pr-2.5 py-1 text-base sm:text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400/40"
+                                  />
+                                </div>
+                              </div>
+                            )}
+                            <div className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
+                            {isOpenAiCompat &&
+                              !visibleOpenAiCompatModels.some((m) => m.id === model) &&
+                              model && (
+                                <Button
+                                  align="between"
+                                  variant="ghost"
+                                  size="sm"
+                                  fullWidth
+                                  onClick={() => setOpenMenu(null)}
+                                  className="gap-2 bg-white/[0.07] text-zinc-200"
+                                >
+                                  <span className="truncate">{model}</span>
+                                  <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                </Button>
+                              )}
+                            {filteredVisibleOpenAiCompatModels.length === 0 ? (
+                              <div className="px-2 py-4 text-center text-[11px] text-zinc-500">
+                                {openAiCompatSearch.trim()
+                                  ? "Không có model khớp tìm kiếm."
+                                  : "Profile này chưa có model nào."}
+                              </div>
+                            ) : (
+                              filteredVisibleOpenAiCompatModels.map((m) => {
+                                const selected = isOpenAiCompat && m.id === model;
+                                const disabled = engineSwitchBlocked && !isOpenAiCompat;
+                                const levels =
+                                  m.supportsReasoningEffort === false ? [] : (m.thinkingLevels ?? []);
+                                const rowEffortValue =
+                                  levels.length > 0
+                                    ? selected
+                                      ? activeThinkingValue
+                                      : (levels.find(
+                                          (l) =>
+                                            l.value ===
+                                            (thinkingLevel &&
+                                            levels.some((x) => x.value === thinkingLevel)
+                                              ? thinkingLevel
+                                              : m.defaultThinkingLevel),
+                                        )?.value ??
+                                          levels.find((l) => l.value === "medium")?.value ??
+                                          levels[0]?.value)
+                                    : undefined;
+                                const rowEffortLabel = rowEffortValue
+                                  ? (levels.find((l) => l.value === rowEffortValue)?.name ??
+                                      rowEffortValue)
+                                  : null;
+                                const ctxShort = formatOpenAiCompatContextShort(m.contextWindow);
+                                const pricingDesc = describeOpenAiCompatPricing(m.pricing);
+                                const showNight =
+                                  Boolean(nightDiscountActive) &&
+                                  Boolean(m.nightDiscountPercent) &&
+                                  (!activeOpenAiCompatProfile ||
+                                    activeOpenAiCompatProfile.capabilities.nightDiscount);
+                                const titleText = disabled
+                                  ? "Đang chạy turn — chờ hoàn tất để chuyển sang OpenAI Compat"
+                                  : [
+                                      m.description || m.id,
+                                      ctxShort ? `Context ${ctxShort}` : null,
+                                      pricingDesc?.full ?? null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · ");
+                                const shortPrice = pricingDesc?.short ?? null;
+                                return (
+                                  <div
+                                    key={`openai-compat:${m.id}`}
+                                    className={cn(
+                                      "group flex items-center justify-between gap-1 rounded-full h-[34px] md:h-[32px] transition-colors duration-150",
+                                      selected
+                                        ? "bg-white/[0.08] text-zinc-50 font-medium"
+                                        : "text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100",
+                                      disabled && "opacity-45",
+                                    )}
+                                  >
+                                    <button
+                                      type="button"
+                                      disabled={disabled}
+                                      title={titleText}
+                                      onClick={() => selectOpenAiCompatModel(m)}
+                                      className="flex-1 min-w-0 h-full inline-flex items-center pl-[12px] pr-1 text-left text-[12px] font-medium truncate outline-none rounded-l-full focus-visible:ring-2 focus-visible:ring-agy-accent/40 disabled:pointer-events-none"
+                                    >
+                                      <span className="truncate">{m.label}</span>
+                                    </button>
+                                    <div className="flex items-center gap-1 pr-2 shrink-0">
+                                      {shortPrice && (
+                                        <span className="text-[10px] font-mono text-zinc-500 tabular-nums">
+                                          {shortPrice}
+                                        </span>
+                                      )}
+                                      {showNight && (
+                                        <span className="text-[10px] font-mono px-1.5 py-px rounded bg-amber-500/15 text-amber-300">
+                                          -{m.nightDiscountPercent}%
+                                        </span>
+                                      )}
+                                      {levels.length > 1 && rowEffortValue ? (
+                                        <InlineEffortSelect
+                                          value={rowEffortValue}
+                                          options={levels}
+                                          selected={selected}
+                                          disabled={disabled}
+                                          ariaLabel={`Reasoning effort cho ${m.label}`}
+                                          onChange={(val) => selectOpenAiCompatModel(m, val)}
+                                        />
+                                      ) : rowEffortLabel ? (
+                                        <span
+                                          className={cn(
+                                            "text-[10.5px] px-1",
+                                            selected ? "text-coastal-300" : "text-zinc-500",
+                                          )}
+                                        >
+                                          {rowEffortLabel}
+                                        </span>
+                                      ) : null}
+                                      {selected && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                                    </div>
+                                  </div>
+                                );
+                              })
+                            )}
+                            </div>
+                          </>
+                        )}
                         </>
                       )}
                     </div>
@@ -2941,7 +3325,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   setOpenMenu(null);
                                   onOpenSettings("global", "providers", "claude-code");
                                 }}
-                                title="Thêm hoặc quản lý Claude Code profile"
+                                title="Thêm hoặc quản lý Anthropic Compat profile"
                                 className="inline-flex items-center gap-0.5 text-[10px] text-coastal-300 hover:text-coastal-200"
                               >
                                 <Plus className="w-3 h-3" />
@@ -3148,6 +3532,251 @@ export const ChatComposer = memo(function ChatComposer({
                                         onRefreshClaudeCodeQuota(true, activeClaudeProfileId);
                                       }}
                                       className="text-amber-200 hover:text-amber-100 shrink-0"
+                                    >
+                                      Tải
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+                    {modelTab === "codex" && (
+                      <>
+                        {openAiCompatProfiles.length > 0 && (
+                          <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[28%] shrink-0 flex-col gap-1 overflow-hidden">
+                            <div className="flex items-center justify-between gap-1.5 px-1 shrink-0">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                                Profiles ({openAiCompatProfiles.length})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenMenu(null);
+                                  onOpenSettings("global", "providers", "codex");
+                                }}
+                                title="Thêm hoặc quản lý OpenAI Compat profile"
+                                className="inline-flex items-center gap-0.5 text-[10px] text-emerald-300 hover:text-emerald-200"
+                              >
+                                <Plus className="w-3 h-3" />
+                                <span>Thêm</span>
+                              </button>
+                            </div>
+                            <div className="min-h-0 overflow-y-auto overscroll-contain space-y-0.5">
+                              {openAiCompatProfiles.map((p) => {
+                                const isSel = p.id === activeOpenAiCompatProfileId;
+                                const disabled =
+                                  engineSwitchBlocked && (!isOpenAiCompat || !isSel);
+                                const syncedAt =
+                                  p.quota?.available && typeof p.quota.fetchedAt === "number"
+                                    ? p.quota.fetchedAt
+                                    : p.fetchedAt;
+                                const syncAgo = formatRelativeAgo(syncedAt, pickerNowMs);
+                                return (
+                                  <button
+                                    key={p.id}
+                                    type="button"
+                                    disabled={disabled}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      switchOpenAiCompatProfile(p);
+                                    }}
+                                    title={`${p.label} (${p.providerLabel} · ${p.baseUrl})`}
+                                    className={cn(
+                                      "w-full flex items-center justify-between gap-1.5 px-1.5 py-1 rounded-lg text-left text-[11px] transition-colors disabled:opacity-40",
+                                      isSel
+                                        ? "bg-white/[0.09] text-zinc-50 font-medium"
+                                        : "text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100",
+                                    )}
+                                  >
+                                    <span className="flex items-center gap-1.5 min-w-0">
+                                      <span
+                                        className={cn(
+                                          "w-1.5 h-1.5 rounded-full shrink-0",
+                                          p.configured ? "bg-emerald-400" : "bg-zinc-600",
+                                        )}
+                                      />
+                                      <span className="truncate">{p.label}</span>
+                                      <span
+                                        className={cn(
+                                          "text-[9px] leading-[13px] px-1.5 py-px rounded-full font-semibold shrink-0",
+                                          getOpenAiCompatProviderSolidBadgeStyle(p.providerId),
+                                        )}
+                                      >
+                                        {p.providerLabel}
+                                      </span>
+                                    </span>
+                                    <span className="flex items-center gap-1.5 shrink-0">
+                                      <span
+                                        className="text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
+                                        title={
+                                          syncedAt
+                                            ? `Sync lúc ${new Date(syncedAt).toLocaleString("vi-VN")}`
+                                            : "Chưa sync"
+                                        }
+                                      >
+                                        {syncAgo ?? "—"}
+                                      </span>
+                                      {isSel && <Check className="w-3 h-3 text-amber-300 shrink-0" />}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {activeOpenAiCompatProfile?.configured && (
+                          <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[30%] shrink-0 flex-col gap-1.5 overflow-hidden">
+                            <div className="flex items-center justify-between gap-1.5 px-1 shrink-0">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                                  Số dư / Quota · {activeOpenAiCompatProfile.providerLabel}
+                                </span>
+                                {displayedOpenAiCompatQuota?.planName && (
+                                  <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9.5px] font-medium text-amber-200 truncate">
+                                    {displayedOpenAiCompatQuota.planName}
+                                  </span>
+                                )}
+                                {nightDiscountActive &&
+                                  activeOpenAiCompatProfile.capabilities.nightDiscount && (
+                                    <span className="px-1.5 py-px rounded-full bg-amber-500/15 border border-amber-400/30 text-[9px] font-medium text-amber-200 shrink-0">
+                                      Night Discount
+                                    </span>
+                                  )}
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {displayedOpenAiCompatQuota?.available &&
+                                  typeof displayedOpenAiCompatQuota.fetchedAt === "number" && (
+                                    <span
+                                      className="text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
+                                      title={`Sync quota lúc ${new Date(displayedOpenAiCompatQuota.fetchedAt).toLocaleString("vi-VN")}`}
+                                    >
+                                      {formatRelativeAgo(
+                                        displayedOpenAiCompatQuota.fetchedAt,
+                                        pickerNowMs,
+                                      )}
+                                    </span>
+                                  )}
+                                {onRefreshOpenAiCompatQuota && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onRefreshOpenAiCompatQuota(true, activeOpenAiCompatProfileId);
+                                    }}
+                                    disabled={openAiCompatQuotaLoading}
+                                    title={`Làm mới số dư (${activeOpenAiCompatProfile.label})`}
+                                    className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50 shrink-0"
+                                  >
+                                    <RefreshCw
+                                      className={cn(
+                                        "w-3 h-3",
+                                        openAiCompatQuotaLoading && "animate-spin",
+                                      )}
+                                    />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="min-h-0 overflow-y-auto overscroll-contain">
+                              {openAiCompatQuotaLoading && !displayedOpenAiCompatQuota ? (
+                                <div className="px-1 py-1 text-[10.5px] text-zinc-500 flex items-center gap-1.5">
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                  <span>Đang tải số dư...</span>
+                                </div>
+                              ) : displayedOpenAiCompatQuota?.unsupported ? (
+                                <div className="px-1 py-1 text-[10.5px] text-zinc-500">
+                                  {displayedOpenAiCompatQuota.label ||
+                                    `Gateway ${activeOpenAiCompatProfile.providerLabel} không hỗ trợ API kiểm tra số dư.`}
+                                </div>
+                              ) : displayedOpenAiCompatQuota?.available ? (
+                                (() => {
+                                  const q = displayedOpenAiCompatQuota;
+                                  const pct =
+                                    typeof q.remainingPercent === "number" &&
+                                    Number.isFinite(q.remainingPercent)
+                                      ? Math.max(0, Math.min(100, Math.round(q.remainingPercent)))
+                                      : null;
+                                  const barTone =
+                                    pct === null
+                                      ? "bg-zinc-600"
+                                      : pct >= 50
+                                        ? "bg-emerald-400"
+                                        : pct >= 15
+                                          ? "bg-amber-400"
+                                          : "bg-rose-400";
+                                  const pctTone =
+                                    pct === null
+                                      ? "text-zinc-400"
+                                      : pct >= 50
+                                        ? "text-emerald-300"
+                                        : pct >= 15
+                                          ? "text-amber-300"
+                                          : "text-rose-300";
+                                  const expLabel = formatOpenAiCompatQuotaExpiry(q.expiresAt);
+                                  const hasRemAndSpent =
+                                    typeof q.remainingUsd === "number" &&
+                                    typeof q.spentUsd === "number";
+                                  return (
+                                    <div className="px-1 space-y-1.5">
+                                      <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono tabular-nums">
+                                        <span className="text-zinc-200 truncate">
+                                          {formatOpenAiCompatQuotaHeadline(q)}
+                                          {hasRemAndSpent && (
+                                            <span className="text-[10px] text-zinc-500 ml-1">
+                                              (đã dùng{" "}
+                                              {formatOpenAiCompatQuotaAmount(q.spentUsd, q)})
+                                            </span>
+                                          )}
+                                        </span>
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                          {q.status && q.status !== "active" && (
+                                            <span className="text-[9.5px] text-rose-300 uppercase">
+                                              {q.status}
+                                            </span>
+                                          )}
+                                          {pct !== null && <span className={pctTone}>{pct}%</span>}
+                                        </div>
+                                      </div>
+                                      {pct !== null && (
+                                        <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                                          <div
+                                            className={cn("h-full rounded-full transition-all", barTone)}
+                                            style={{ width: `${pct}%` }}
+                                          />
+                                        </div>
+                                      )}
+                                      {expLabel && (
+                                        <div className="text-[10px] font-mono text-zinc-500">
+                                          {expLabel}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()
+                              ) : (
+                                <div className="px-1 py-1 text-[10.5px] text-zinc-500 flex items-center justify-between gap-2">
+                                  <span className="truncate">
+                                    {displayedOpenAiCompatQuota?.error
+                                      ? displayedOpenAiCompatQuota.error
+                                      : "Chưa có dữ liệu số dư"}
+                                  </span>
+                                  {onRefreshOpenAiCompatQuota && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onRefreshOpenAiCompatQuota(
+                                          true,
+                                          activeOpenAiCompatProfileId,
+                                        );
+                                      }}
+                                      className="text-emerald-300 hover:text-emerald-200 shrink-0"
                                     >
                                       Tải
                                     </button>

@@ -35,6 +35,7 @@ import {
 import { requestSessionTitle } from "./title.js";
 import { TurnToolGate } from "./turn-tool-gate.js";
 import { extractArtifactsFromStoredTurns, mergeAgyArtifacts } from "../agy/helpers.js";
+import { fetchNoRedirect } from "../claude-code/providers/shared.js";
 import { loadStoredConfig } from "../config.js";
 import type { StudioRepository } from "../db/repository.js";
 import { resolveTurnExtensions, type SkillProjectTarget } from "../extensions/manager.js";
@@ -80,6 +81,7 @@ export interface SessionTaskServices {
   agyManager?: import("../agy/runtime-manager.js").AgyAcpRuntimeManager;
   codexOpenAiService?: import("../codex-openai/service.js").CodexOpenAiService;
   claudeCodeService?: import("../claude-code/service.js").ClaudeCodeService;
+  openAiCompatService?: import("../openai-compat/service.js").OpenAiCompatService;
 }
 
 function isCodexHubAdapter(id: AdapterId): boolean {
@@ -468,6 +470,8 @@ export class AgentSessionManager {
   private readonly titlingSessions = new Set<string>();
   private readonly codexTitleQueues = new Map<string, Promise<void>>();
   private readonly claudeTitleQueues = new Map<string, Promise<void>>();
+  private readonly openAiCompatTitleQueues = new Map<string, Promise<void>>();
+  private readonly queueDrainTimers = new Map<string, NodeJS.Timeout>();
   private readonly deletingSessions = new Set<string>();
   private readonly subscribers = new Set<(event: StudioEvent) => void>();
   private readonly registry: AdapterRegistry;
@@ -986,6 +990,10 @@ export class AgentSessionManager {
       });
     }
     this.queuePaused.add(sessionId);
+    this.obs?.bus.info("agent", "turn.abort_requested", `Abort requested for turn ${rt.turnId}`, {
+      sessionId,
+      turnId: rt.turnId,
+    });
     rt.mcpAbortController.abort();
     rt.abortController.abort();
     return true;
@@ -1042,10 +1050,24 @@ export class AgentSessionManager {
   }
 
   private scheduleQueueDrain(sessionId: string): void {
+    if (this.shuttingDown || this.deletingSessions.has(sessionId)) return;
+    const prev = this.queueDrainTimers.get(sessionId);
+    if (prev) clearTimeout(prev);
     const timer = setTimeout(() => {
-      void this.maybeDrainQueue(sessionId);
+      this.queueDrainTimers.delete(sessionId);
+      if (this.shuttingDown || this.deletingSessions.has(sessionId)) return;
+      void this.maybeDrainQueue(sessionId).catch((err) => {
+        if (this.shuttingDown || this.deletingSessions.has(sessionId)) return;
+        this.obs?.bus.warn(
+          "agent",
+          "queue.drain_error",
+          `Queue drain failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300),
+          { sessionId },
+        );
+      });
     }, 0);
     timer.unref();
+    this.queueDrainTimers.set(sessionId, timer);
   }
 
   hasActiveTurnForClaudeProfile(profileId: string): boolean {
@@ -1055,6 +1077,15 @@ export class AgentSessionManager {
       }
     }
     return this.claudeTitleQueues.has(`claude-code:${profileId}`);
+  }
+
+  hasActiveTurnForOpenAiCompatProfile(profileId: string): boolean {
+    for (const rt of this.activeTurns.values()) {
+      if (rt.adapterId === "codex" && (rt.accountId ?? "default") === profileId) {
+        return true;
+      }
+    }
+    return this.openAiCompatTitleQueues.has(`codex:${profileId}`);
   }
 
   private async maybeDrainQueue(sessionId: string): Promise<void> {
@@ -1072,7 +1103,13 @@ export class AgentSessionManager {
     const defaults = this.getRuntimeDefaults?.();
     const peek = this.repo.listQueuedMessages(sessionId)[0];
     if (!peek) return;
-    if (requiresTokenPlanKey(peek.adapterId) && !defaults?.apiKey) return;
+    if (peek.adapterId === "codex" && this.taskServices?.openAiCompatService) {
+      if (!peek.accountId && !this.taskServices.openAiCompatService.isConfigured()) {
+        return;
+      }
+    } else if (requiresTokenPlanKey(peek.adapterId) && !defaults?.apiKey) {
+      return;
+    }
     if (
       peek.adapterId === "claude-code" &&
       !peek.accountId &&
@@ -1202,7 +1239,22 @@ export class AgentSessionManager {
       throw new SessionQueueError("Session đang compact context — chờ xong rồi gửi ngay.", 409);
     }
     const defaults = this.getRuntimeDefaults?.();
-    if (requiresTokenPlanKey(msg.adapterId) && !defaults?.apiKey) {
+    if (msg.adapterId === "codex" && this.taskServices?.openAiCompatService) {
+      const openAiSvc = this.taskServices.openAiCompatService;
+      if (msg.accountId) {
+        if (!openAiSvc.hasProfile(msg.accountId) || !openAiSvc.isConfigured(msg.accountId)) {
+          throw new SessionQueueError(
+            `OpenAI Compat profile "${msg.accountId}" không tồn tại hoặc chưa cấu hình Base URL / API Key.`,
+            400,
+          );
+        }
+      } else if (!openAiSvc.isConfigured()) {
+        throw new SessionQueueError(
+          "OpenAI Compat chưa được cấu hình Base URL hoặc API Key. Mở Settings → Providers để cài đặt.",
+          400,
+        );
+      }
+    } else if (requiresTokenPlanKey(msg.adapterId) && !defaults?.apiKey) {
       throw new SessionQueueError("Missing Alibaba Token Plan API Key. Configure it in Settings first.", 400);
     }
     if (msg.adapterId === "claude-code") {
@@ -1548,6 +1600,8 @@ export class AgentSessionManager {
 
   async abortAllAndShutdown(timeoutMs = 3000): Promise<void> {
     this.shuttingDown = true;
+    for (const t of this.queueDrainTimers.values()) clearTimeout(t);
+    this.queueDrainTimers.clear();
     const ids = [...this.activeTurns.keys()];
     await Promise.all(ids.map((id) => this.abortAndWait(id, timeoutMs)));
     for (const sid of [...this.autonomousTurns.keys()]) {
@@ -1738,7 +1792,54 @@ export class AgentSessionManager {
           turnId: "claude-unconfigured",
           code: "CLAUDE_CODE_NOT_CONFIGURED",
           message:
-            "Claude Code chưa được cấu hình Base URL hoặc Auth Token. Mở Settings → Runtime để cài đặt.",
+            "Anthropic Compat chưa được cấu hình Base URL hoặc Auth Token. Mở Settings → Providers để cài đặt.",
+        });
+        return;
+      }
+    }
+
+    // Validate OpenAI Compat profile & credentials BEFORE starting turn / settling handover
+    const requestedOpenAiCompatAccountPre =
+      params.adapterId === "codex"
+        ? params.accountId === null || params.accountId === ""
+          ? undefined
+          : params.accountId !== undefined
+            ? params.accountId
+            : sameSessionFamilyPre
+              ? session.accountId
+              : undefined
+        : undefined;
+    if (params.adapterId === "codex" && this.taskServices?.openAiCompatService) {
+      const openAiSvc = this.taskServices.openAiCompatService;
+      if (requestedOpenAiCompatAccountPre) {
+        if (!openAiSvc.hasProfile(requestedOpenAiCompatAccountPre)) {
+          this.broadcast({
+            type: "error",
+            sessionId: params.sessionId,
+            turnId: "openai-compat-profile-missing",
+            code: "OPENAI_COMPAT_PROFILE_NOT_FOUND",
+            message: `OpenAI Compat profile "${requestedOpenAiCompatAccountPre}" không còn tồn tại. Vui lòng chọn profile khác.`,
+          });
+          return;
+        }
+        if (!openAiSvc.isConfigured(requestedOpenAiCompatAccountPre)) {
+          this.broadcast({
+            type: "error",
+            sessionId: params.sessionId,
+            turnId: "openai-compat-unconfigured",
+            code: "OPENAI_COMPAT_NOT_CONFIGURED",
+            message: `OpenAI Compat profile "${requestedOpenAiCompatAccountPre}" chưa cấu hình Base URL hoặc API Key.`,
+          });
+          return;
+        }
+      } else if (!openAiSvc.isConfigured()) {
+        this.broadcast({
+          type: "error",
+          sessionId: params.sessionId,
+          turnId: "openai-compat-unconfigured",
+          code: "OPENAI_COMPAT_NOT_CONFIGURED",
+          message:
+            "OpenAI Compat chưa được cấu hình Base URL hoặc API Key. Mở Settings → Providers để cài đặt.",
         });
         return;
       }
@@ -1773,7 +1874,8 @@ export class AgentSessionManager {
     const supportsThinking =
       params.adapterId === "agy-acp" ||
       params.adapterId === "codex-openai" ||
-      params.adapterId === "claude-code";
+      params.adapterId === "claude-code" ||
+      params.adapterId === "codex";
     const sameSessionFamily = engineFamily(session.adapterId) === engineFamily(params.adapterId);
     const requestedAccountId =
       params.accountId === null || params.accountId === ""
@@ -1789,7 +1891,9 @@ export class AgentSessionManager {
         ? this.taskServices?.codexOpenAiService?.resolveAccountId(requestedAccountId)
         : params.adapterId === "claude-code"
           ? this.taskServices?.claudeCodeService?.resolveProfileId(requestedAccountId)
-          : undefined;
+          : params.adapterId === "codex"
+            ? this.taskServices?.openAiCompatService?.resolveProfileId(requestedAccountId)
+            : undefined;
 
     let resolvedThinkingLevel = !supportsThinking
       ? undefined
@@ -1805,6 +1909,13 @@ export class AgentSessionManager {
         ?.getModels(resolvedAccountId)
         .find((m) => m.id === params.model);
       if (targetMeta?.supportsEffort === false) {
+        resolvedThinkingLevel = undefined;
+      }
+    } else if (params.adapterId === "codex" && resolvedThinkingLevel) {
+      const targetMeta = this.taskServices?.openAiCompatService
+        ?.getModels(resolvedAccountId)
+        .find((m) => m.id === params.model);
+      if (targetMeta?.supportsReasoningEffort === false) {
         resolvedThinkingLevel = undefined;
       }
     }
@@ -1833,7 +1944,9 @@ export class AgentSessionManager {
       (lastPriorTurn && engineFamily(ownerAdapterId) === engineFamily(lastPriorTurn.adapterId)
         ? lastPriorTurn.accountId
         : undefined) ??
-      (engineFamily(ownerAdapterId) === "claude-code" && externalSessionId
+      ((engineFamily(ownerAdapterId) === "claude-code" ||
+        engineFamily(ownerAdapterId) === "token-plan") &&
+      externalSessionId
         ? "default"
         : engineFamily(ownerAdapterId) === engineFamily(session.adapterId)
           ? session.accountId
@@ -1852,7 +1965,9 @@ export class AgentSessionManager {
     const shouldProactiveHandover =
       isCrossProviderSwitch ||
       (isCrossAccountSwitch &&
-        (params.adapterId === "codex-openai" || params.adapterId === "claude-code"));
+        (params.adapterId === "codex-openai" ||
+          params.adapterId === "claude-code" ||
+          params.adapterId === "codex"));
 
     const shouldClosePreviousAgy =
       shouldProactiveHandover &&
@@ -1956,7 +2071,9 @@ export class AgentSessionManager {
     } else if (
       externalSessionId &&
       (engineFamily(ownerAdapterId) !== engineFamily(params.adapterId) ||
-        ((params.adapterId === "codex-openai" || params.adapterId === "claude-code") &&
+        ((params.adapterId === "codex-openai" ||
+          params.adapterId === "claude-code" ||
+          params.adapterId === "codex") &&
           ownerAccountId &&
           resolvedAccountId &&
           ownerAccountId !== resolvedAccountId))
@@ -2025,6 +2142,7 @@ export class AgentSessionManager {
         (truncatedPrompt.length > 0 && session.title === truncatedPrompt));
     let codexTitlePlaceholder: string | undefined;
     let claudeTitlePlaceholder: string | undefined;
+    let openAiCompatTitlePlaceholder: string | undefined;
     if (trigger === "user" && storedTurn.seq === 1 && titleIsAuto && session.sessionType !== "sub") {
       const autoTitle = truncatedPrompt || session.title;
       this.repo.updateSession(session.id, { title: autoTitle, lastMessageAt: startedAt });
@@ -2035,9 +2153,18 @@ export class AgentSessionManager {
         updatedAt: startedAt,
         lastMessageAt: startedAt,
       });
-      // For agy-acp, rely on native provider titles. For codex-openai / claude-code, generate a
-      // title in parallel once the first turn attachments are ready.
-      if (requiresTokenPlanKey(params.adapterId) && Boolean(params.apiKey?.trim())) {
+      // For agy-acp, rely on native provider titles. For codex-openai / claude-code / codex compat,
+      // generate a title in parallel once the first turn attachments are ready.
+      if (
+        params.adapterId === "codex" &&
+        this.taskServices?.openAiCompatService?.isConfigured(resolvedAccountId)
+      ) {
+        openAiCompatTitlePlaceholder = autoTitle;
+      } else if (
+        requiresTokenPlanKey(params.adapterId) &&
+        !(params.adapterId === "codex" && this.taskServices?.openAiCompatService) &&
+        Boolean(params.apiKey?.trim())
+      ) {
         this.maybeGenerateTitle({
           sessionId: session.id,
           placeholderTitle: autoTitle,
@@ -2461,6 +2588,17 @@ export class AgentSessionManager {
       : undefined;
 
     const adapterEmit = (event: StudioEvent) => {
+      if (
+        abortController.signal.aborted &&
+        (event.type === "thinking_delta" ||
+          event.type === "text_delta" ||
+          event.type === "tool_call" ||
+          event.type === "tool_result" ||
+          event.type === "permission_request" ||
+          event.type === "elicitation_request")
+      ) {
+        return;
+      }
       if (enableCodexLiveBridge) {
         if (event.type === "tool_call" && event.toolName.startsWith("Subagent:")) {
           activeSubagentToolCalls += 1;
@@ -2509,14 +2647,26 @@ export class AgentSessionManager {
       params.adapterId === "claude-code"
         ? (this.taskServices?.claudeCodeService?.getTurnCredentials(resolvedAccountId) ?? undefined)
         : undefined;
+    const openAiCompatCreds =
+      params.adapterId === "codex"
+        ? (this.taskServices?.openAiCompatService?.getTurnCredentials(resolvedAccountId) ?? undefined)
+        : undefined;
+    const effectiveTokenPlanKey = openAiCompatCreds?.apiKey ?? params.apiKey;
     const proxyConfig =
-      requiresTokenPlanKey(params.adapterId) && this.obs && params.apiKey
+      requiresTokenPlanKey(params.adapterId) && this.obs && effectiveTokenPlanKey
         ? this.obs.proxy.issueTurnProxyConfig({
             sessionId: session.id,
             turnId,
             traceId,
             adapterId: params.adapterId,
-            realApiKey: params.apiKey,
+            realApiKey: effectiveTokenPlanKey,
+            ...(openAiCompatCreds
+              ? {
+                  upstreamBaseUrl: openAiCompatCreds.baseUrl,
+                  extraHeaders: openAiCompatCreds.extraHeaders,
+                  nightDiscountEnabled: openAiCompatCreds.providerId === "alibaba",
+                }
+              : {}),
             turnAbortSignal: abortController.signal,
             onLiveEvent: handleProxyLiveEvent,
           })
@@ -2537,7 +2687,12 @@ export class AgentSessionManager {
     try {
       if (params.adapterId === "claude-code" && !claudeCreds) {
         throw new Error(
-          `Claude Code profile "${resolvedAccountId ?? "default"}" chưa được cấu hình hoặc vừa bị xóa.`,
+          `Anthropic Compat profile "${resolvedAccountId ?? "default"}" chưa được cấu hình hoặc vừa bị xóa.`,
+        );
+      }
+      if (params.adapterId === "codex" && this.taskServices?.openAiCompatService && !openAiCompatCreds) {
+        throw new Error(
+          `OpenAI Compat profile "${resolvedAccountId ?? "default"}" chưa được cấu hình hoặc vừa bị xóa.`,
         );
       }
       if (shouldClosePreviousAgy) {
@@ -2572,38 +2727,42 @@ export class AgentSessionManager {
             "\n",
           );
         }
-        const result = await agyManager.runTurn({
-          sessionId: session.id,
-          turnId,
-          nodeId: session.nodeId!,
-          projectPath: nodeProjectPath,
-          prompt: thinPrompt,
-          model: params.model,
-          thinkingLevel: resolvedThinkingLevel,
-          permissionMode: params.permissionMode,
-          externalSessionId,
-          attachedContext: params.attachedContext,
-          onExternalSessionId: (extId) => {
-            if (!extId || extId === nextExternalSessionId) return;
-            nextExternalSessionId = extId;
-            if (!this.deletingSessions.has(session.id)) {
-              try {
-                this.repo.updateSession(session.id, {
-                  externalSessionId: extId,
-                  externalSessionAdapterId: params.adapterId,
-                  externalSessionAccountId: resolvedAccountId ?? null,
-                });
-              } catch {
-                // ignore if session removed concurrently
+        if (abortController.signal.aborted) {
+          aborted = true;
+        } else {
+          const result = await agyManager.runTurn({
+            sessionId: session.id,
+            turnId,
+            nodeId: session.nodeId!,
+            projectPath: nodeProjectPath,
+            prompt: thinPrompt,
+            model: params.model,
+            thinkingLevel: resolvedThinkingLevel,
+            permissionMode: params.permissionMode,
+            externalSessionId,
+            attachedContext: params.attachedContext,
+            onExternalSessionId: (extId) => {
+              if (!extId || extId === nextExternalSessionId) return;
+              nextExternalSessionId = extId;
+              if (!this.deletingSessions.has(session.id)) {
+                try {
+                  this.repo.updateSession(session.id, {
+                    externalSessionId: extId,
+                    externalSessionAdapterId: params.adapterId,
+                    externalSessionAccountId: resolvedAccountId ?? null,
+                  });
+                } catch {
+                  // ignore if session removed concurrently
+                }
               }
-            }
-          },
-          emit: adapterEmit,
-          signal: abortController.signal,
-        });
-        aborted = Boolean(result.aborted) || abortController.signal.aborted;
-        if (result.externalSessionId) {
-          nextExternalSessionId = result.externalSessionId;
+            },
+            emit: adapterEmit,
+            signal: abortController.signal,
+          });
+          aborted = Boolean(result.aborted) || abortController.signal.aborted;
+          if (result.externalSessionId) {
+            nextExternalSessionId = result.externalSessionId;
+          }
         }
       } else {
       const useHubMcp =
@@ -2945,8 +3104,25 @@ export class AgentSessionManager {
           sessionModel: params.model,
         });
       }
+      if (
+        openAiCompatTitlePlaceholder &&
+        !abortController.signal.aborted &&
+        !this.shuttingDown &&
+        !this.deletingSessions.has(session.id)
+      ) {
+        this.maybeGenerateOpenAiCompatTitle({
+          sessionId: session.id,
+          placeholderTitle: openAiCompatTitlePlaceholder,
+          prompt: params.prompt,
+          attachedContext: turnAttachedContext,
+          accountId: resolvedAccountId,
+          sessionModel: params.model,
+        });
+      }
 
-      if (isHubAgyAcp) {
+      if (abortController.signal.aborted) {
+        aborted = true;
+      } else if (isHubAgyAcp) {
         const agyManager = this.taskServices?.agyManager;
         if (!agyManager) {
           throw new Error("Antigravity ACP runtime manager is not initialized.");
@@ -3061,7 +3237,8 @@ export class AgentSessionManager {
           accountId: resolvedAccountId,
           codexHome: codexAccountHome,
           claudeCodeConfig: claudeCreds,
-          apiKey: params.apiKey,
+          openaiCompatConfig: openAiCompatCreds,
+          apiKey: effectiveTokenPlanKey,
           permissionMode: params.permissionMode,
           systemPrompt: effectiveSystemPrompt || undefined,
           externalSessionId: adapter.supportsResume ? externalSessionId : undefined,
@@ -3230,7 +3407,11 @@ export class AgentSessionManager {
                 requestedModel: params.model,
                 streaming: true,
                 startedAt,
-                nightDiscountActive: params.adapterId === "codex" ? isNightDiscountActive() : false,
+                nightDiscountActive:
+                  params.adapterId === "codex" &&
+                  (!openAiCompatCreds || openAiCompatCreds.providerId === "alibaba")
+                    ? isNightDiscountActive()
+                    : false,
                 messages: [{ role: "user", content: params.prompt }],
               });
               this.obs.store.finishLlmRequest(fallbackId, {
@@ -3671,6 +3852,67 @@ export class AgentSessionManager {
     this.claudeTitleQueues.set(key, job);
   }
 
+  private maybeGenerateOpenAiCompatTitle(params: {
+    sessionId: string;
+    placeholderTitle: string;
+    prompt: string;
+    attachedContext?: AttachedContext[];
+    accountId?: string;
+    sessionModel: string;
+  }): void {
+    const service = this.taskServices?.openAiCompatService;
+    const { sessionId, placeholderTitle, prompt, attachedContext, accountId, sessionModel } = params;
+    if (!service || !service.isConfigured(accountId) || this.titlingSessions.has(sessionId)) return;
+    if (!prompt.trim() && !(attachedContext && attachedContext.length > 0)) return;
+
+    this.titlingSessions.add(sessionId);
+    const startedAt = Date.now();
+    const key = `codex:${accountId ?? "default"}`;
+    const previous = this.openAiCompatTitleQueues.get(key) ?? Promise.resolve();
+    const job = previous.then(async () => {
+      try {
+        if (this.shuttingDown || this.deletingSessions.has(sessionId)) return;
+        const pending = this.repo.getSession(sessionId);
+        if (!pending || pending.archived || pending.titleLocked || pending.title !== placeholderTitle) return;
+        const { title, model } = await service.generateSessionTitle({
+          prompt,
+          attachedContext,
+          profileId: accountId,
+          sessionModel,
+        });
+        if (this.shuttingDown || this.deletingSessions.has(sessionId)) return;
+        const current = this.repo.getSession(sessionId);
+        if (!current || current.archived || current.titleLocked || current.title !== placeholderTitle) return;
+        const now = Date.now();
+        this.repo.updateSession(sessionId, { title });
+        this.broadcast({
+          type: "session_updated",
+          sessionId,
+          title,
+          updatedAt: now,
+          lastMessageAt: current.lastMessageAt,
+        });
+        this.obs?.bus.info(
+          "agent",
+          "session.title_generated",
+          `Auto-title via codex/${model} (${now - startedAt}ms): ${title}`,
+          { sessionId, durationMs: now - startedAt, data: { model, titleChars: title.length, adapterId: "codex" } },
+        );
+      } catch (err) {
+        this.obs?.bus.warn(
+          "agent",
+          "session.title_gen_failed",
+          `OpenAI Compat auto-title failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300),
+          { sessionId },
+        );
+      } finally {
+        this.titlingSessions.delete(sessionId);
+        if (this.openAiCompatTitleQueues.get(key) === job) this.openAiCompatTitleQueues.delete(key);
+      }
+    });
+    this.openAiCompatTitleQueues.set(key, job);
+  }
+
   async compactSession(params: {
     sessionId: string;
     apiKey: string;
@@ -3712,9 +3954,32 @@ export class AgentSessionManager {
         400,
       );
     }
-    if (!params.apiKey.trim()) {
+    const openAiSvc =
+      session.adapterId === "codex" ? this.taskServices?.openAiCompatService : undefined;
+    let compactCreds:
+      | ReturnType<NonNullable<SessionTaskServices["openAiCompatService"]>["getTurnCredentials"]>
+      | undefined;
+    let compactApiKey = params.apiKey.trim();
+    let compactBase: string = TOKEN_PLAN_ENDPOINTS.openaiBaseUrl;
+    if (openAiSvc) {
+      if (session.accountId && !openAiSvc.hasProfile(session.accountId)) {
+        throw new SessionCompactionError(
+          `OpenAI Compat profile "${session.accountId}" không còn tồn tại. Vui lòng chọn profile khác trước khi compact.`,
+          400,
+        );
+      }
+      compactCreds = openAiSvc.getTurnCredentials(session.accountId ?? undefined) ?? undefined;
+      if (!compactCreds || !compactCreds.apiKey?.trim() || !compactCreds.baseUrl?.trim()) {
+        throw new SessionCompactionError(
+          "OpenAI Compat profile chưa được cấu hình Base URL hoặc API Key. Mở Settings → Providers để cài đặt.",
+          400,
+        );
+      }
+      compactApiKey = compactCreds.apiKey.trim();
+      compactBase = compactCreds.baseUrl.trim();
+    } else if (!compactApiKey) {
       throw new SessionCompactionError(
-        "Missing Alibaba Token Plan API Key. Configure it in Settings first.",
+        "Missing OpenAI Compat / Token Plan API Key. Configure it in Settings first.",
         400,
       );
     }
@@ -3739,9 +4004,15 @@ export class AgentSessionManager {
         this.taskServices?.agyManager?.forgetSession(params.sessionId);
       }
 
+      const compactAvailableModels = openAiSvc
+        ? compactCreds && compactCreds.models.length > 0
+          ? compactCreds.models.map((m) => m.id)
+          : [session.model]
+        : params.availableModels;
+
       const compactModel = pickCompactModel(
         params.preferredModel,
-        params.availableModels,
+        compactAvailableModels,
         session.model,
       );
 
@@ -3765,7 +4036,7 @@ export class AgentSessionManager {
       });
 
       const transcript = buildCompactInputTranscript(session);
-      const endpoint = `${TOKEN_PLAN_ENDPOINTS.openaiBaseUrl.replace(/\/+$/, "")}/chat/completions`;
+      const endpoint = `${compactBase.replace(/\/+$/, "")}/chat/completions`;
 
       const systemInstruction = [
         "You are a precise technical context compactor for a coding/agent workspace.",
@@ -3778,23 +4049,41 @@ export class AgentSessionManager {
         "4. Trạng thái hiện tại & việc còn dở / bước tiếp theo",
       ].join("\n");
 
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${params.apiKey.trim()}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: compactModel,
-          temperature: 0.2,
-          max_tokens: 4000,
-          messages: [
-            { role: "system", content: systemInstruction },
-            { role: "user", content: transcript },
-          ],
-        }),
-        signal: AbortSignal.timeout(90_000),
-      });
+      const compactHeaders: Record<string, string> = {};
+      if (compactCreds?.extraHeaders) {
+        for (const [k, v] of Object.entries(compactCreds.extraHeaders)) {
+          const lower = k.trim().toLowerCase();
+          if (!lower || lower === "authorization" || lower === "content-type" || /[\r\n\0]/.test(v)) {
+            continue;
+          }
+          compactHeaders[lower] = v;
+        }
+      }
+      compactHeaders.Authorization = `Bearer ${compactApiKey}`;
+      compactHeaders["Content-Type"] = "application/json";
+
+      let res: Response;
+      try {
+        res = await fetchNoRedirect(fetch, endpoint, {
+          method: "POST",
+          headers: compactHeaders,
+          body: JSON.stringify({
+            model: compactModel,
+            temperature: 0.2,
+            max_tokens: 4000,
+            messages: [
+              { role: "system", content: systemInstruction },
+              { role: "user", content: transcript },
+            ],
+          }),
+          signal: AbortSignal.timeout(90_000),
+        });
+      } catch (err) {
+        throw new SessionCompactionError(
+          `Compaction request failed: ${err instanceof Error ? err.message : String(err)}`,
+          502,
+        );
+      }
 
       if (!res.ok) {
         const errBody = await res.text().catch(() => "");

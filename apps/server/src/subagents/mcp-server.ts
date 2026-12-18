@@ -186,7 +186,7 @@ export class SubagentMcpServer {
             type: "string",
             enum: ["agy-acp", "codex-openai", "claude-code", "codex"],
             description:
-              "Optional filter to inspect only one provider (also supports aliases like openrouter, stali, gamikey, anthropic).",
+              "Optional filter to inspect only one provider (supports Anthropic Compat aliases like openrouter, stali, gamikey, anthropic, and OpenAI Compat aliases like alibaba, dashscope, openrouter-openai, openai-api).",
           },
           refresh: {
             type: "boolean",
@@ -268,11 +268,13 @@ export class SubagentMcpServer {
             },
             thinkingLevel: {
               type: "string",
-              description: "Optional thinking/effort level for agy-acp, codex-openai, or claude-code models.",
+              description:
+                "Optional thinking/effort level for agy-acp, codex-openai, claude-code (Anthropic Compat), or codex (OpenAI Compat) models.",
             },
             accountId: {
               type: "string",
-              description: "Optional account/profile ID for multi-account providers (e.g. agy-acp, codex-openai, claude-code profiles).",
+              description:
+                "Optional account/profile ID for multi-account/profile providers (agy-acp, codex-openai, claude-code, or codex OpenAI Compat profiles).",
             },
             permissionMode: {
               type: "string",

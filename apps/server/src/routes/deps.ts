@@ -22,6 +22,7 @@ import type { AgyAcpRuntimeManager } from "../agy/runtime-manager.js";
 import type { AndroidReleaseService } from "../android/release-service.js";
 import type { CodexOpenAiService } from "../codex-openai/service.js";
 import type { ClaudeCodeService } from "../claude-code/service.js";
+import type { OpenAiCompatService } from "../openai-compat/service.js";
 import type { ExtMcpProxy } from "../extensions/mcp-proxy.js";
 import type { CameraGatewayService } from "../cameras/service.js";
 import type { HunonicService } from "../hunonic/service.js";
@@ -47,6 +48,7 @@ export interface ServerDeps {
   agyManager: AgyAcpRuntimeManager;
   codexOpenAiService: CodexOpenAiService;
   claudeCodeService?: ClaudeCodeService;
+  openAiCompatService?: OpenAiCompatService;
   infisicalSecrets?: InfisicalSecretManager;
   registry: AdapterRegistry;
   logStore: LogStore;

@@ -81,6 +81,8 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
+      openAiCompatConfigured:
+        deps.openAiCompatService?.isConfigured() ?? Boolean(config.tokenPlanApiKey),
       nodeOverrides: config.nodeOverrides,
       inlineCodeColor: config.inlineCodeColor,
       inlineCodeCustomColor: config.inlineCodeCustomColor,
@@ -123,6 +125,8 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
+      openAiCompatConfigured:
+        deps.openAiCompatService?.isConfigured() ?? Boolean(config.tokenPlanApiKey),
       systemPrompt: config.systemPrompt,
       maxConcurrentAgents: config.maxConcurrentAgents,
       providerConcurrencyLimits: config.providerConcurrencyLimits,
@@ -213,10 +217,6 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
     if (d.defaultAdapter !== undefined) {
       config.defaultAdapter = d.defaultAdapter;
       toSave.defaultAdapter = d.defaultAdapter;
-      if (d.defaultAdapter === "codex" && d.defaultThinkingLevel === undefined) {
-        config.defaultThinkingLevel = null;
-        toSave.defaultThinkingLevel = null;
-      }
     }
     if (d.defaultModel !== undefined) {
       config.defaultModel = d.defaultModel;
@@ -367,6 +367,8 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
+      openAiCompatConfigured:
+        deps.openAiCompatService?.isConfigured() ?? Boolean(config.tokenPlanApiKey),
       systemPrompt: config.systemPrompt,
       maxConcurrentAgents: config.maxConcurrentAgents,
       providerConcurrencyLimits: config.providerConcurrencyLimits,

@@ -1093,7 +1093,9 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
                   normalizeDefaultAdapter(s.externalSessionAdapterId);
               const switchedCodexAccount =
                 !switchedProvider &&
-                (s.adapterId === "codex-openai" || s.adapterId === "claude-code") &&
+                (s.adapterId === "codex-openai" ||
+                  s.adapterId === "claude-code" ||
+                  s.adapterId === "codex") &&
                 s.externalSessionAccountId &&
                 s.accountId &&
                 s.externalSessionAccountId !== s.accountId;
@@ -1307,7 +1309,8 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
               !switchedProvider &&
                 finishedTurn &&
                 (finishedTurn.adapterId === "codex-openai" ||
-                  finishedTurn.adapterId === "claude-code") &&
+                  finishedTurn.adapterId === "claude-code" ||
+                  finishedTurn.adapterId === "codex") &&
                 prevOwnerAccount &&
                 finishedTurn.accountId &&
                 finishedTurn.accountId !== prevOwnerAccount,

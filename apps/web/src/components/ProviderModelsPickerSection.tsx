@@ -1,5 +1,4 @@
-import { describeClaudePricing } from "@studio/protocol";
-import alibabaLogo from "@lobehub/icons-static-svg/icons/alibabacloud-color.svg";
+import { describeClaudePricing, describeOpenAiCompatPricing } from "@studio/protocol";
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
@@ -10,6 +9,8 @@ import type {
   ClaudeCodeStatus,
   CodexOpenAiStatus,
   ConcurrencyProviderKey,
+  OpenAiCompatModelOption,
+  OpenAiCompatStatus,
   ProviderEnabledModels,
   TokenPlanModel,
 } from "@studio/protocol";
@@ -33,12 +34,17 @@ import {
   formatClaudeContextShort,
   getClaudeProviderBadgeStyle,
 } from "../lib/claudeCodeUi";
+import {
+  formatOpenAiCompatContextShort,
+  getOpenAiCompatProviderBadgeStyle,
+} from "../lib/openaiCompatUi";
 import { cn } from "../lib/cn";
 import {
   applyEnabledModelOrder,
   collectAgyModels,
   collectClaudeCodeModels,
   collectCodexOpenAiModels,
+  collectOpenAiCompatModels,
 } from "../lib/defaultModel";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
@@ -54,6 +60,10 @@ export interface ProviderModelsPickerSectionProps {
   claudeCodeLoading?: boolean;
   onRefreshClaudeCode?: (force?: boolean) => void;
   onClaudeCodeStatusChange?: (status: ClaudeCodeStatus) => void;
+  openAiCompatStatus?: OpenAiCompatStatus | null;
+  openAiCompatLoading?: boolean;
+  onRefreshOpenAiCompat?: (force?: boolean) => void;
+  onOpenAiCompatStatusChange?: (status: OpenAiCompatStatus) => void;
   agyStatus?: AgyNodeStatus | null;
   agyStatusLoading?: boolean;
   onRefreshAgyStatus?: (force?: boolean) => void;
@@ -88,19 +98,21 @@ const PROVIDER_TABS: Array<{
   key: ConcurrencyProviderKey;
   label: string;
   logo: string;
+  logoClassName?: string;
 }> = [
-  { key: "claude-code", label: "Claude Code", logo: claudeLogo },
+  { key: "claude-code", label: "Anthropic Compat", logo: claudeLogo },
   { key: "agy-acp", label: "Antigravity", logo: antigravityLogo },
   { key: "codex-openai", label: "Codex", logo: chatGptLogo },
-  { key: "codex", label: "Token Plan", logo: alibabaLogo },
+  { key: "codex", label: "OpenAI Compat", logo: chatGptLogo, logoClassName: "text-emerald-300" },
 ];
 
 function ProviderLogo({ src, className }: { src: string; className?: string }) {
   if (src === chatGptLogo) {
+    const hasCustomTextColor = Boolean(className && /\btext-/.test(className));
     return (
       <span
         aria-hidden="true"
-        className={cn("inline-block bg-current text-zinc-100", className)}
+        className={cn("inline-block bg-current", !hasCustomTextColor && "text-zinc-100", className)}
         style={{
           mask: `url("${src}") center / contain no-repeat`,
           WebkitMask: `url("${src}") center / contain no-repeat`,
@@ -118,6 +130,18 @@ function toClaudePickerItems(list: ClaudeCodeModelOption[]): PickerModelItem[] {
     searchText: `${m.label} ${m.id}`.toLowerCase(),
     contextShort: formatClaudeContextShort(m.contextWindow),
     pricingShort: formatCompactPricing(m.pricing),
+  }));
+}
+
+function toOpenAiCompatPickerItems(list: OpenAiCompatModelOption[]): PickerModelItem[] {
+  return list.map((m) => ({
+    id: m.id,
+    label: m.label,
+    searchText: `${m.label} ${m.id} ${m.vendor ?? ""}`.toLowerCase(),
+    contextShort: formatOpenAiCompatContextShort(m.contextWindow),
+    pricingShort: describeOpenAiCompatPricing(m.pricing)?.full ?? undefined,
+    tier: m.tier,
+    nightDiscountPercent: m.nightDiscountPercent,
   }));
 }
 
@@ -149,6 +173,10 @@ export function ProviderModelsPickerSection({
   claudeCodeLoading = false,
   onRefreshClaudeCode,
   onClaudeCodeStatusChange,
+  openAiCompatStatus = null,
+  openAiCompatLoading = false,
+  onRefreshOpenAiCompat,
+  onOpenAiCompatStatusChange,
   agyStatus = null,
   agyStatusLoading = false,
   onRefreshAgyStatus,
@@ -176,6 +204,21 @@ export function ProviderModelsPickerSection({
     Record<string, string[]>
   >({});
   const [claudeDirtyByProfile, setClaudeDirtyByProfile] = useState<Record<string, boolean>>({});
+  const openAiCompatProfiles = openAiCompatStatus?.profiles ?? [];
+  const hasOpenAiCompatProfiles = openAiCompatProfiles.length > 0;
+  const [selectedOpenAiCompatProfileId, setSelectedOpenAiCompatProfileId] = useState<string | null>(
+    () =>
+      openAiCompatStatus?.defaultProfileId ??
+      openAiCompatStatus?.profileId ??
+      openAiCompatStatus?.profiles?.[0]?.id ??
+      null,
+  );
+  const [openAiCompatDraftIdsByProfile, setOpenAiCompatDraftIdsByProfile] = useState<
+    Record<string, string[]>
+  >({});
+  const [openAiCompatDirtyByProfile, setOpenAiCompatDirtyByProfile] = useState<
+    Record<string, boolean>
+  >({});
   const [leftSearch, setLeftSearch] = useState("");
   const [saving, setSaving] = useState(false);
   const [syncingProvider, setSyncingProvider] = useState<ConcurrencyProviderKey | null>(null);
@@ -213,6 +256,34 @@ export function ProviderModelsPickerSection({
     [claudeProfiles, selectedClaudeProfileId],
   );
 
+  useEffect(() => {
+    if (openAiCompatProfiles.length === 0) {
+      if (selectedOpenAiCompatProfileId !== null) setSelectedOpenAiCompatProfileId(null);
+      return;
+    }
+    if (!openAiCompatProfiles.some((p) => p.id === selectedOpenAiCompatProfileId)) {
+      setSelectedOpenAiCompatProfileId(
+        openAiCompatStatus?.defaultProfileId ??
+          openAiCompatStatus?.profileId ??
+          openAiCompatProfiles[0]!.id,
+      );
+    }
+  }, [
+    openAiCompatProfiles,
+    selectedOpenAiCompatProfileId,
+    openAiCompatStatus?.defaultProfileId,
+    openAiCompatStatus?.profileId,
+  ]);
+
+  const activeOpenAiCompatProfile = useMemo(
+    () =>
+      openAiCompatProfiles.find((p) => p.id === selectedOpenAiCompatProfileId) ??
+      openAiCompatProfiles.find((p) => p.isDefault) ??
+      openAiCompatProfiles[0] ??
+      null,
+    [openAiCompatProfiles, selectedOpenAiCompatProfileId],
+  );
+
   const claudeItemsByProfileId = useMemo<Record<string, PickerModelItem[]>>(() => {
     const out: Record<string, PickerModelItem[]> = {};
     for (const p of claudeProfiles) {
@@ -220,6 +291,14 @@ export function ProviderModelsPickerSection({
     }
     return out;
   }, [claudeProfiles]);
+
+  const openAiCompatItemsByProfileId = useMemo<Record<string, PickerModelItem[]>>(() => {
+    const out: Record<string, PickerModelItem[]> = {};
+    for (const p of openAiCompatProfiles) {
+      out[p.id] = toOpenAiCompatPickerItems(p.models ?? []);
+    }
+    return out;
+  }, [openAiCompatProfiles]);
 
   const allItemsByProvider = useMemo<Record<ConcurrencyProviderKey, PickerModelItem[]>>(() => {
     const claudeItems: PickerModelItem[] = activeClaudeProfile
@@ -240,13 +319,18 @@ export function ProviderModelsPickerSection({
       }),
     );
 
-    const tokenPlanItems: PickerModelItem[] = models.map((m) => ({
-      id: m.id,
-      label: m.label,
-      searchText: `${m.label} ${m.id} ${m.vendor}`.toLowerCase(),
-      tier: m.tier,
-      nightDiscountPercent: m.nightDiscountPercent,
-    }));
+    const compatCollected = collectOpenAiCompatModels(openAiCompatStatus);
+    const tokenPlanItems: PickerModelItem[] = activeOpenAiCompatProfile
+      ? (openAiCompatItemsByProfileId[activeOpenAiCompatProfile.id] ?? [])
+      : compatCollected.length > 0
+        ? toOpenAiCompatPickerItems(compatCollected)
+        : models.map((m) => ({
+            id: m.id,
+            label: m.label,
+            searchText: `${m.label} ${m.id} ${m.vendor}`.toLowerCase(),
+            tier: m.tier,
+            nightDiscountPercent: m.nightDiscountPercent,
+          }));
 
     return {
       "claude-code": claudeItems,
@@ -254,15 +338,26 @@ export function ProviderModelsPickerSection({
       "codex-openai": codexOpenAiItems,
       codex: tokenPlanItems,
     };
-  }, [activeClaudeProfile, claudeItemsByProfileId, claudeCodeStatus, agyStatus, codexOpenAiStatus, models]);
+  }, [
+    activeClaudeProfile,
+    claudeItemsByProfileId,
+    claudeCodeStatus,
+    activeOpenAiCompatProfile,
+    openAiCompatItemsByProfileId,
+    openAiCompatStatus,
+    agyStatus,
+    codexOpenAiStatus,
+    models,
+  ]);
 
-  // Keep untouched providers & Claude profiles synced with server settings & live catalogs
+  // Keep untouched providers & Claude/OpenAI Compat profiles synced with server settings & live catalogs
   useEffect(() => {
     setDraftIdsByProvider((prev) => {
       let changed = false;
       const next = { ...prev };
       for (const { key } of PROVIDER_TABS) {
         if (key === "claude-code" && hasClaudeProfiles) continue;
+        if (key === "codex" && hasOpenAiCompatProfiles) continue;
         if (dirtyByProvider[key]) continue;
         const allItems = allItemsByProvider[key];
         const savedIds =
@@ -283,7 +378,7 @@ export function ProviderModelsPickerSection({
       }
       return changed ? next : prev;
     });
-  }, [settings, allItemsByProvider, dirtyByProvider, hasClaudeProfiles]);
+  }, [settings, allItemsByProvider, dirtyByProvider, hasClaudeProfiles, hasOpenAiCompatProfiles]);
 
   useEffect(() => {
     if (!hasClaudeProfiles) return;
@@ -326,14 +421,64 @@ export function ProviderModelsPickerSection({
     });
   }, [hasClaudeProfiles, claudeProfiles, claudeItemsByProfileId, claudeDirtyByProfile]);
 
+  useEffect(() => {
+    if (!hasOpenAiCompatProfiles) return;
+    const validProfileIds = new Set(openAiCompatProfiles.map((p) => p.id));
+    setOpenAiCompatDirtyByProfile((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const [id, val] of Object.entries(prev)) {
+        if (validProfileIds.has(id)) next[id] = val;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setOpenAiCompatDraftIdsByProfile((prev) => {
+      let changed = false;
+      const next: Record<string, string[]> = {};
+      for (const [id, list] of Object.entries(prev)) {
+        if (validProfileIds.has(id)) next[id] = list;
+        else changed = true;
+      }
+      for (const p of openAiCompatProfiles) {
+        if (openAiCompatDirtyByProfile[p.id]) continue;
+        const items = openAiCompatItemsByProfileId[p.id] ?? [];
+        const validSet = new Set(items.map((m) => m.id));
+        const resolvedIds =
+          p.enabledModels == null
+            ? items.map((m) => m.id)
+            : Array.from(new Set(p.enabledModels.filter((id) => validSet.has(id))));
+        const prevIds = next[p.id] ?? [];
+        if (
+          !(p.id in next) ||
+          prevIds.length !== resolvedIds.length ||
+          prevIds.some((id, i) => id !== resolvedIds[i])
+        ) {
+          next[p.id] = resolvedIds;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [
+    hasOpenAiCompatProfiles,
+    openAiCompatProfiles,
+    openAiCompatItemsByProfileId,
+    openAiCompatDirtyByProfile,
+  ]);
+
   const activeItems =
     activeProvider === "claude-code" && activeClaudeProfile
       ? (claudeItemsByProfileId[activeClaudeProfile.id] ?? [])
-      : allItemsByProvider[activeProvider];
+      : activeProvider === "codex" && activeOpenAiCompatProfile
+        ? (openAiCompatItemsByProfileId[activeOpenAiCompatProfile.id] ?? [])
+        : allItemsByProvider[activeProvider];
   const activeDraftIds =
     activeProvider === "claude-code" && activeClaudeProfile
       ? (claudeDraftIdsByProfile[activeClaudeProfile.id] ?? [])
-      : draftIdsByProvider[activeProvider];
+      : activeProvider === "codex" && activeOpenAiCompatProfile
+        ? (openAiCompatDraftIdsByProfile[activeOpenAiCompatProfile.id] ?? [])
+        : draftIdsByProvider[activeProvider];
 
   const activeById = useMemo(
     () => new Map(activeItems.map((m) => [m.id, m])),
@@ -362,12 +507,20 @@ export function ProviderModelsPickerSection({
     ? claudeProfiles.some((p) => Boolean(claudeDirtyByProfile[p.id]))
     : dirtyByProvider["claude-code"];
 
+  const isOpenAiCompatTabDirty = hasOpenAiCompatProfiles
+    ? openAiCompatProfiles.some((p) => Boolean(openAiCompatDirtyByProfile[p.id]))
+    : dirtyByProvider.codex;
+
   const dirtyCount = useMemo(
     () =>
       PROVIDER_TABS.filter((t) =>
-        t.key === "claude-code" ? isClaudeTabDirty : dirtyByProvider[t.key],
+        t.key === "claude-code"
+          ? isClaudeTabDirty
+          : t.key === "codex"
+            ? isOpenAiCompatTabDirty
+            : dirtyByProvider[t.key],
       ).length,
-    [dirtyByProvider, isClaudeTabDirty],
+    [dirtyByProvider, isClaudeTabDirty, isOpenAiCompatTabDirty],
   );
   const isAnyDirty = dirtyCount > 0;
 
@@ -379,6 +532,17 @@ export function ProviderModelsPickerSection({
         [targetProfileId]: updater(prev[targetProfileId] ?? []),
       }));
       setClaudeDirtyByProfile((prev) =>
+        prev[targetProfileId] ? prev : { ...prev, [targetProfileId]: true },
+      );
+      return;
+    }
+    if (activeProvider === "codex" && activeOpenAiCompatProfile) {
+      const targetProfileId = activeOpenAiCompatProfile.id;
+      setOpenAiCompatDraftIdsByProfile((prev) => ({
+        ...prev,
+        [targetProfileId]: updater(prev[targetProfileId] ?? []),
+      }));
+      setOpenAiCompatDirtyByProfile((prev) =>
         prev[targetProfileId] ? prev : { ...prev, [targetProfileId]: true },
       );
       return;
@@ -439,6 +603,25 @@ export function ProviderModelsPickerSection({
     setSyncingProvider(activeProvider);
     try {
       if (activeProvider === "codex") {
+        if (
+          activeOpenAiCompatProfile &&
+          activeOpenAiCompatProfile.configured &&
+          activeOpenAiCompatProfile.capabilities?.modelsApi !== false
+        ) {
+          const synced = await api.syncOpenAiCompatProfileModels(activeOpenAiCompatProfile.id);
+          onOpenAiCompatStatusChange?.(synced.status);
+          await onSaved();
+          const pricedNote =
+            typeof synced.pricedModelsCount === "number" && synced.pricedModelsCount > 0
+              ? ` (${synced.pricedModelsCount} model có giá${synced.pricingSourceLabel ? ` từ ${synced.pricingSourceLabel}` : ""})`
+              : "";
+          onToast(
+            `Đã đồng bộ ${synced.fetchedCount} model cho ${activeOpenAiCompatProfile.label}${pricedNote}.`,
+            "success",
+          );
+          return;
+        }
+        await Promise.resolve(onRefreshOpenAiCompat?.(true));
         await onRefreshModels?.();
       } else if (activeProvider === "claude-code") {
         if (
@@ -503,11 +686,38 @@ export function ProviderModelsPickerSection({
       }
     }
 
+    const openAiCompatUpdates: Array<{ profileId: string; enabledModels: string[] | null }> = [];
+    if (hasOpenAiCompatProfiles) {
+      for (const p of openAiCompatProfiles) {
+        if (!openAiCompatDirtyByProfile[p.id]) continue;
+        const catalog = openAiCompatItemsByProfileId[p.id] ?? [];
+        const validIds = new Set(catalog.map((m) => m.id));
+        const chosen = (openAiCompatDraftIdsByProfile[p.id] ?? []).filter((id) => validIds.has(id));
+        if (catalog.length > 0 && chosen.length === 0) {
+          setActiveProvider("codex");
+          setSelectedOpenAiCompatProfileId(p.id);
+          onToast(
+            `Chọn ít nhất 1 model cho ${p.label} hoặc bấm All trước khi lưu.`,
+            "warning",
+          );
+          return;
+        }
+        const isDefaultAllOrder =
+          chosen.length === catalog.length &&
+          catalog.every((m, idx) => chosen[idx] === m.id);
+        openAiCompatUpdates.push({
+          profileId: p.id,
+          enabledModels: isDefaultAllOrder ? null : chosen,
+        });
+      }
+    }
+
     const patch: ProviderEnabledModels = {};
     const savedKeys: ConcurrencyProviderKey[] = [];
 
     for (const { key, label } of PROVIDER_TABS) {
       if (key === "claude-code" && hasClaudeProfiles) continue;
+      if (key === "codex" && hasOpenAiCompatProfiles) continue;
       if (!dirtyByProvider[key]) continue;
       const catalog = allItemsByProvider[key];
       const validIds = new Set(catalog.map((m) => m.id));
@@ -527,7 +737,7 @@ export function ProviderModelsPickerSection({
       savedKeys.push(key);
     }
 
-    if (claudeUpdates.length === 0 && savedKeys.length === 0) return;
+    if (claudeUpdates.length === 0 && openAiCompatUpdates.length === 0 && savedKeys.length === 0) return;
 
     setSaving(true);
     try {
@@ -542,6 +752,20 @@ export function ProviderModelsPickerSection({
         }
         if (latestStatus) {
           onClaudeCodeStatusChange?.(latestStatus);
+        }
+      }
+
+      if (openAiCompatUpdates.length > 0) {
+        let latestStatus: OpenAiCompatStatus | null = null;
+        for (const item of openAiCompatUpdates) {
+          const res = await api.updateOpenAiCompatProfile(item.profileId, {
+            enabledModels: item.enabledModels,
+          });
+          latestStatus = res.status;
+          setOpenAiCompatDirtyByProfile((prev) => ({ ...prev, [item.profileId]: false }));
+        }
+        if (latestStatus) {
+          onOpenAiCompatStatusChange?.(latestStatus);
         }
       }
 
@@ -580,6 +804,7 @@ export function ProviderModelsPickerSection({
   const activeSyncLoading =
     syncingProvider === activeProvider ||
     (activeProvider === "claude-code" && claudeCodeLoading) ||
+    (activeProvider === "codex" && openAiCompatLoading) ||
     (activeProvider === "agy-acp" && agyStatusLoading) ||
     (activeProvider === "codex-openai" && codexOpenAiStatusLoading);
 
@@ -644,19 +869,28 @@ export function ProviderModelsPickerSection({
               {PROVIDER_TABS.map((t) => {
                 const isSelected = activeProvider === t.key;
                 const isClaudeMulti = t.key === "claude-code" && hasClaudeProfiles;
+                const isOpenAiCompatMulti = t.key === "codex" && hasOpenAiCompatProfiles;
                 const tabItems =
                   isClaudeMulti && activeClaudeProfile
                     ? (claudeItemsByProfileId[activeClaudeProfile.id] ?? [])
-                    : allItemsByProvider[t.key];
+                    : isOpenAiCompatMulti && activeOpenAiCompatProfile
+                      ? (openAiCompatItemsByProfileId[activeOpenAiCompatProfile.id] ?? [])
+                      : allItemsByProvider[t.key];
                 const total = tabItems.length;
                 const validSet = new Set(tabItems.map((m) => m.id));
                 const tabDraftIds =
                   isClaudeMulti && activeClaudeProfile
                     ? (claudeDraftIdsByProfile[activeClaudeProfile.id] ?? [])
-                    : draftIdsByProvider[t.key];
+                    : isOpenAiCompatMulti && activeOpenAiCompatProfile
+                      ? (openAiCompatDraftIdsByProfile[activeOpenAiCompatProfile.id] ?? [])
+                      : draftIdsByProvider[t.key];
                 const chosenCount = tabDraftIds.filter((id) => validSet.has(id)).length;
                 const isTabDirty =
-                  t.key === "claude-code" ? isClaudeTabDirty : dirtyByProvider[t.key];
+                  t.key === "claude-code"
+                    ? isClaudeTabDirty
+                    : t.key === "codex"
+                      ? isOpenAiCompatTabDirty
+                      : dirtyByProvider[t.key];
                 return (
                   <button
                     key={t.key}
@@ -674,7 +908,7 @@ export function ProviderModelsPickerSection({
                         : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]",
                     )}
                   >
-                    <ProviderLogo src={t.logo} className="w-3.5 h-3.5 shrink-0" />
+                    <ProviderLogo src={t.logo} className={cn("w-3.5 h-3.5 shrink-0", t.logoClassName)} />
                     <span>{t.label}</span>
                     <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
                       {chosenCount}/{total}
@@ -740,6 +974,54 @@ export function ProviderModelsPickerSection({
           </div>
         )}
 
+        {/* Per-profile pills for OpenAI Compat */}
+        {activeProvider === "codex" && hasOpenAiCompatProfiles && (
+          <div className="flex flex-wrap items-center gap-1.5 pb-1 border-b border-white/[0.05]">
+            <span className="text-[10.5px] font-medium text-zinc-400 mr-1">Profile:</span>
+            {openAiCompatProfiles.map((p) => {
+              const active = p.id === activeOpenAiCompatProfile?.id;
+              const items = openAiCompatItemsByProfileId[p.id] ?? [];
+              const validSet = new Set(items.map((m) => m.id));
+              const chosen = (openAiCompatDraftIdsByProfile[p.id] ?? []).filter((id) =>
+                validSet.has(id),
+              ).length;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedOpenAiCompatProfileId(p.id);
+                    setLeftSearch("");
+                  }}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors",
+                    active
+                      ? getOpenAiCompatProviderBadgeStyle(p.providerId)
+                      : "bg-agy-code/60 border-white/[0.08] text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "w-1.5 h-1.5 rounded-full shrink-0",
+                      p.configured ? "bg-emerald-400" : "bg-zinc-600",
+                    )}
+                  />
+                  <span>{p.label}</span>
+                  <span className="text-[10px] font-mono opacity-80">
+                    {chosen}/{items.length}
+                  </span>
+                  {openAiCompatDirtyByProfile[p.id] && (
+                    <span
+                      title="Profile có thay đổi chưa lưu"
+                      className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {/* Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="space-y-0.5 min-w-0">
@@ -747,7 +1029,9 @@ export function ProviderModelsPickerSection({
               <span>
                 Visible Models ({selectedModels.length}/{activeItems.length})
               </span>
-              {activeProvider === "codex" && (
+              {activeProvider === "codex" &&
+                (!activeOpenAiCompatProfile ||
+                  activeOpenAiCompatProfile.capabilities.nightDiscount) && (
                 <span
                   className={cn(
                     "text-[10px] font-mono px-2 py-0.5 rounded-full border",

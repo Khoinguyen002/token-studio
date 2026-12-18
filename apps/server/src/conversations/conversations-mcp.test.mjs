@@ -35,7 +35,7 @@ test("DB schema v20 indexes turns in turns_fts and removes them on cascade delet
   const repo = new StudioRepository(db);
   try {
     const version = db.prepare("PRAGMA user_version").get();
-    assert.equal(Number(version.user_version), 21);
+    assert.equal(Number(version.user_version), 22);
 
     const parent = repo.createSession({
       kind: "conversation",
@@ -339,7 +339,7 @@ test("DB v19 -> v20 migration backfills turns_fts and recoverInterruptedTurns sy
     // Re-open -> migrates v19 -> v20 and backfills turns_fts
     db = openStudioDatabase(dbPath);
     const ver = db.prepare("PRAGMA user_version").get();
-    assert.equal(Number(ver.user_version), 21);
+    assert.equal(Number(ver.user_version), 22);
     const repo2 = new StudioRepository(db);
     const backfillHits = repo2.searchTurnsFts({ query: "legacy_backfill_response" });
     assert.equal(backfillHits.length, 1);

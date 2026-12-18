@@ -14,6 +14,7 @@ import {
   type ClaudeCodeStatus,
   type CodexOpenAiStatus,
   type FileNode,
+  type OpenAiCompatStatus,
   type PermissionMode,
   type ProjectRecord,
   type QueuedMessage,
@@ -83,8 +84,14 @@ import {
 } from "../lib/media";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 import { cn } from "../lib/cn";
-import { collectClaudeCodeModels, resolveClaudeProfileModels } from "../lib/defaultModel";
-import { normalizeDefaultAdapter, providerDisplayName } from "../lib/defaultModel";
+import {
+  collectClaudeCodeModels,
+  collectOpenAiCompatModels,
+  normalizeDefaultAdapter,
+  providerDisplayName,
+  resolveClaudeProfileModels,
+  resolveOpenAiCompatProfileModels,
+} from "../lib/defaultModel";
 import {
   AgyArtifactModal,
   AgyElicitationStrip,
@@ -155,6 +162,11 @@ interface ChatCanvasProps {
   onRefreshClaudeCodeStatus?: (force?: boolean) => void;
   claudeCodeQuotaLoading?: boolean;
   onRefreshClaudeCodeQuota?: (force?: boolean, profileId?: string) => void;
+  openAiCompatStatus?: OpenAiCompatStatus | null;
+  openAiCompatStatusLoading?: boolean;
+  onRefreshOpenAiCompatStatus?: (force?: boolean) => void;
+  openAiCompatQuotaLoading?: boolean;
+  onRefreshOpenAiCompatQuota?: (force?: boolean, profileId?: string) => void;
   nightDiscountActive: boolean;
   runningMap: Record<string, ActiveSessionRuntimeSummary>;
   draft: string;
@@ -331,6 +343,11 @@ export function ChatCanvas({
   onRefreshClaudeCodeStatus,
   claudeCodeQuotaLoading = false,
   onRefreshClaudeCodeQuota,
+  openAiCompatStatus = null,
+  openAiCompatStatusLoading = false,
+  onRefreshOpenAiCompatStatus,
+  openAiCompatQuotaLoading = false,
+  onRefreshOpenAiCompatQuota,
   nightDiscountActive,
   runningMap,
   draft,
@@ -1216,7 +1233,7 @@ export function ChatCanvas({
           <div className="space-y-2">
             <h1 className="text-xl font-semibold tracking-tight text-zinc-100">K Studio</h1>
             <p className="text-[13px] text-zinc-400 leading-relaxed">
-              Không gian làm việc đa phiên song song cho Alibaba Cloud Token Plan — lịch sử bền vững trong SQLite, tách biệt workspace theo từng project.
+              Không gian làm việc đa phiên song song cho nhiều AI engine — lịch sử bền vững trong SQLite, tách biệt workspace theo từng project.
             </p>
           </div>
           <div className="flex items-center justify-center gap-2.5 pt-1">
@@ -1255,13 +1272,20 @@ export function ChatCanvas({
   const externalOwnerAdapter = session.externalSessionAdapterId ?? lastTurn?.adapterId;
   const externalOwnerAccount = session.externalSessionAccountId ?? lastTurn?.accountId;
   const effectiveExternalOwnerAccount =
-    externalOwnerAccount ?? (session.adapterId === "claude-code" ? "default" : undefined);
+    externalOwnerAccount ??
+    (session.adapterId === "claude-code" || session.adapterId === "codex" ? "default" : undefined);
   const effectiveSelectedAccount =
     session.adapterId === "claude-code"
       ? (session.accountId ?? claudeCodeStatus?.defaultProfileId ?? claudeCodeStatus?.profileId)
-      : session.accountId;
+      : session.adapterId === "codex"
+        ? (session.accountId ??
+          openAiCompatStatus?.defaultProfileId ??
+          openAiCompatStatus?.profileId)
+        : session.accountId;
   const isAccountScopedProvider =
-    session.adapterId === "codex-openai" || session.adapterId === "claude-code";
+    session.adapterId === "codex-openai" ||
+    session.adapterId === "claude-code" ||
+    session.adapterId === "codex";
   const hasMatchingExternalSession = Boolean(
     session.externalSessionId &&
       (!externalOwnerAdapter || normalizeDefaultAdapter(externalOwnerAdapter) === sessionFamily) &&
@@ -1295,7 +1319,13 @@ export function ChatCanvas({
         )?.contextWindow ??
         collectClaudeCodeModels(claudeCodeStatus).find((m) => m.id === session.model)
           ?.contextWindow)
-      : undefined) ??
+      : session.adapterId === "codex"
+        ? (resolveOpenAiCompatProfileModels(openAiCompatStatus, session.accountId).find(
+            (m) => m.id === session.model,
+          )?.contextWindow ??
+          collectOpenAiCompatModels(openAiCompatStatus).find((m) => m.id === session.model)
+            ?.contextWindow)
+        : undefined) ??
     models.find((m) => m.id === session.model)?.contextWindow ??
     getModelContextWindow(session.model);
 
@@ -1389,7 +1419,12 @@ export function ChatCanvas({
               (m) => m.id === session.model,
             )?.label ??
             collectClaudeCodeModels(claudeCodeStatus).find((m) => m.id === session.model)?.label)
-          : models.find((m) => m.id === session.model)?.label) ?? session.model;
+          : (resolveOpenAiCompatProfileModels(openAiCompatStatus, session.accountId).find(
+              (m) => m.id === session.model,
+            )?.label ??
+            collectOpenAiCompatModels(openAiCompatStatus).find((m) => m.id === session.model)
+              ?.label ??
+            models.find((m) => m.id === session.model)?.label)) ?? session.model;
   // Branch chỉ hiện khi đã load xong session đang xem (lúc chuyển session thì ẩn).
   const headerBranch = isSwitching ? null : (gitBranch ?? projectRecord?.gitBranch ?? null);
   const headerModeId = session.permissionMode === "dontAsk" ? "acceptEdits" : session.permissionMode;
@@ -2705,6 +2740,11 @@ export function ChatCanvas({
         onRefreshClaudeCodeStatus={onRefreshClaudeCodeStatus}
         claudeCodeQuotaLoading={claudeCodeQuotaLoading}
         onRefreshClaudeCodeQuota={onRefreshClaudeCodeQuota}
+        openAiCompatStatus={openAiCompatStatus}
+        openAiCompatStatusLoading={openAiCompatStatusLoading}
+        onRefreshOpenAiCompatStatus={onRefreshOpenAiCompatStatus}
+        openAiCompatQuotaLoading={openAiCompatQuotaLoading}
+        onRefreshOpenAiCompatQuota={onRefreshOpenAiCompatQuota}
         nightDiscountActive={nightDiscountActive}
         isRunning={isRunning}
         isSubmitting={isSubmitting}

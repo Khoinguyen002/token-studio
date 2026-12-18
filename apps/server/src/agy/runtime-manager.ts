@@ -120,6 +120,7 @@ const QUOTA_ERROR_CACHE_TTL_MS = 15_000;
 const SESSION_IDLE_TTL_MS = 3 * 60_000;
 const IDLE_SWEEP_INTERVAL_MS = 30_000;
 const INIT_TIMEOUT_MS = 25_000;
+const DEFAULT_ABORT_FORCE_CLOSE_MS = 1_500;
 const AUTONOMOUS_SETTLE_IDLE_MS = 3_500;
 const SUBAGENT_TRANSCRIPT_POLL_MS = 1_000;
 const SUBAGENT_FAST_SYNC_MS = 350;
@@ -235,6 +236,8 @@ export interface AgyRuntimeManagerOptions {
     contentBase64: string;
     signal?: AbortSignal;
   }) => Promise<{ ok: boolean; absPath?: string; error?: string }>;
+  /** Delay before force-closing an ACP child that ignores `session/cancel` after abort. */
+  abortForceCloseMs?: number;
   callbacks?: AgyRuntimeManagerCallbacks;
 }
 
@@ -302,6 +305,7 @@ export class AgyAcpRuntimeManager {
   private readonly customExecQuotaCheck?: AgyRuntimeManagerOptions["execQuotaCheck"];
   private readonly customIsNodeOnline?: AgyRuntimeManagerOptions["isNodeOnline"];
   private readonly customStageAttachmentFile?: AgyRuntimeManagerOptions["stageAttachmentFile"];
+  private readonly abortForceCloseMs: number;
   private callbacks: AgyRuntimeManagerCallbacks;
 
   private readonly slots = new Map<string, AgySessionSlot>();
@@ -364,6 +368,10 @@ export class AgyAcpRuntimeManager {
     this.customExecQuotaCheck = opts.execQuotaCheck;
     this.customIsNodeOnline = opts.isNodeOnline;
     this.customStageAttachmentFile = opts.stageAttachmentFile;
+    this.abortForceCloseMs =
+      typeof opts.abortForceCloseMs === "number" && Number.isFinite(opts.abortForceCloseMs)
+        ? Math.max(50, Math.round(opts.abortForceCloseMs))
+        : DEFAULT_ABORT_FORCE_CLOSE_MS;
     this.callbacks = opts.callbacks ?? {};
 
     this.loadPersistentCache();
@@ -1810,7 +1818,11 @@ export class AgyAcpRuntimeManager {
     skipPermissions: boolean;
     externalSessionId?: string;
     onExternalSessionId?: (id: string) => void;
+    signal?: AbortSignal;
   }): Promise<AgySessionSlot> {
+    if (params.signal?.aborted) {
+      throw new Error("Antigravity turn aborted before startup.");
+    }
     const existing = this.slots.get(params.sessionId);
     const resolvedAccountId = this.hubMode
       ? this.profileStore.resolveAccountId(params.accountId)
@@ -1870,6 +1882,15 @@ export class AgyAcpRuntimeManager {
       skipPermissions: params.skipPermissions,
       ...(this.hubMode ? { hubCwd: absCwd, accountId: resolvedAccountId } : {}),
     });
+
+    const onStartupAbort = () => {
+      conn.close();
+    };
+    if (params.signal?.aborted) {
+      conn.close();
+      throw new Error("Antigravity turn aborted during startup.");
+    }
+    params.signal?.addEventListener("abort", onStartupAbort, { once: true });
 
     const mcpServers = this.hubMode
       ? buildAgyMcpServers({
@@ -2038,6 +2059,9 @@ export class AgyAcpRuntimeManager {
       return slot;
     } catch (err) {
       conn.close();
+      if (params.signal?.aborted) {
+        throw err;
+      }
       if (isAuthRequiredError(err)) {
         this.discoveredEmail.delete(cacheKey);
         this.probeCache.delete(cacheKey);
@@ -2051,16 +2075,26 @@ export class AgyAcpRuntimeManager {
         );
       }
       throw err;
+    } finally {
+      params.signal?.removeEventListener("abort", onStartupAbort);
     }
   }
 
   private async applySessionConfigOptions(
     slot: AgySessionSlot,
     desired: { model?: string; thinkingLevel?: string; permissionMode: PermissionMode },
+    signal?: AbortSignal,
   ): Promise<void> {
+    if (signal?.aborted) return;
     if (!slot.externalSessionId || slot.configOptions.length === 0) return;
 
+    const onConfigAbort = () => {
+      slot.conn.close();
+    };
+    signal?.addEventListener("abort", onConfigAbort, { once: true });
+
     const trySet = async (opt: AcpConfigOption | undefined, value: string | undefined) => {
+      if (signal?.aborted) return;
       if (!opt || !value) return;
       if (opt.currentValue === value) return;
       if (opt.options && opt.options.length > 0 && !opt.options.some((o) => o.value === value)) {
@@ -2083,6 +2117,7 @@ export class AgyAcpRuntimeManager {
           opt.currentValue = value;
         }
       } catch (err) {
+        if (signal?.aborted) return;
         this.loggerBus?.warn(
           "agent",
           "agy.config_option_failed",
@@ -2092,21 +2127,25 @@ export class AgyAcpRuntimeManager {
       }
     };
 
-    const modelOpt = findConfigOption(slot.configOptions, "model", ["model"]);
-    await trySet(modelOpt, desired.model);
+    try {
+      const modelOpt = findConfigOption(slot.configOptions, "model", ["model"]);
+      await trySet(modelOpt, desired.model);
 
-    // Re-lookup after model change because available thought levels can depend on model
-    const thoughtOpt = findConfigOption(slot.configOptions, "thought_level", [
-      "thought_level",
-      "thinking_level",
-      "reasoning",
-      "effort",
-    ]);
-    await trySet(thoughtOpt, desired.thinkingLevel);
+      // Re-lookup after model change because available thought levels can depend on model
+      const thoughtOpt = findConfigOption(slot.configOptions, "thought_level", [
+        "thought_level",
+        "thinking_level",
+        "reasoning",
+        "effort",
+      ]);
+      await trySet(thoughtOpt, desired.thinkingLevel);
 
-    const modeOpt = findConfigOption(slot.configOptions, "mode", ["mode", "permission_mode"]);
-    const targetMode = pickAcpModeValue(desired.permissionMode, modeOpt);
-    await trySet(modeOpt, targetMode);
+      const modeOpt = findConfigOption(slot.configOptions, "mode", ["mode", "permission_mode"]);
+      const targetMode = pickAcpModeValue(desired.permissionMode, modeOpt);
+      await trySet(modeOpt, targetMode);
+    } finally {
+      signal?.removeEventListener("abort", onConfigAbort);
+    }
   }
 
   private async stageTurnUploadsToNode(
@@ -2282,22 +2321,42 @@ export class AgyAcpRuntimeManager {
   }
 
   async runTurn(params: AgyRunTurnParams): Promise<RunTurnResult> {
-    const slot = await this.ensureSessionSlot({
-      sessionId: params.sessionId,
-      nodeId: params.nodeId,
-      projectPath: params.projectPath,
-      accountId: params.accountId,
-      workDir: params.workDir,
-      systemPrompt: params.systemPrompt,
-      nodeMcp: params.nodeMcp,
-      taskMcp: params.taskMcp,
-      conversationsMcp: params.conversationsMcp,
-      subagentMcp: params.subagentMcp,
-      extMcp: params.extMcp,
-      skipPermissions: params.permissionMode === "bypassPermissions",
-      externalSessionId: params.externalSessionId,
-      onExternalSessionId: params.onExternalSessionId,
-    });
+    if (params.signal.aborted) {
+      return { externalSessionId: params.externalSessionId, aborted: true };
+    }
+
+    let slot: AgySessionSlot;
+    try {
+      slot = await this.ensureSessionSlot({
+        sessionId: params.sessionId,
+        nodeId: params.nodeId,
+        projectPath: params.projectPath,
+        accountId: params.accountId,
+        workDir: params.workDir,
+        systemPrompt: params.systemPrompt,
+        nodeMcp: params.nodeMcp,
+        taskMcp: params.taskMcp,
+        conversationsMcp: params.conversationsMcp,
+        subagentMcp: params.subagentMcp,
+        extMcp: params.extMcp,
+        skipPermissions: params.permissionMode === "bypassPermissions",
+        externalSessionId: params.externalSessionId,
+        onExternalSessionId: params.onExternalSessionId,
+        signal: params.signal,
+      });
+    } catch (err) {
+      if (params.signal.aborted) {
+        return { externalSessionId: params.externalSessionId, aborted: true };
+      }
+      throw err;
+    }
+
+    if (params.signal.aborted) {
+      if (slot.hubMode) {
+        await this.closeSession(params.sessionId);
+      }
+      return { externalSessionId: slot.externalSessionId, aborted: true };
+    }
 
     if (slot.activeTurn) {
       throw new Error("Antigravity ACP session already has an active turn.");
@@ -2308,11 +2367,23 @@ export class AgyAcpRuntimeManager {
       this.settleAutonomousWakeup(slot, false);
     }
 
-    await this.applySessionConfigOptions(slot, {
-      model: params.model,
-      thinkingLevel: params.thinkingLevel,
-      permissionMode: params.permissionMode,
-    });
+    await this.applySessionConfigOptions(
+      slot,
+      {
+        model: params.model,
+        thinkingLevel: params.thinkingLevel,
+        permissionMode: params.permissionMode,
+      },
+      params.signal,
+    );
+
+    if (params.signal.aborted) {
+      if (slot.hubMode) {
+        await this.closeSession(params.sessionId);
+      }
+      return { externalSessionId: slot.externalSessionId, aborted: true };
+    }
+
     this.emitRuntimeState(slot);
 
     slot.activeTurn = {
@@ -2326,6 +2397,9 @@ export class AgyAcpRuntimeManager {
     this.markAccountUsed(slot.accountId);
     this.initSubagentTranscriptState(slot);
 
+    let forceCloseTimer: NodeJS.Timeout | null = null;
+    let promptSettled = false;
+
     const onAbort = () => {
       if (slot.activeTurn) {
         slot.activeTurn.aborted = true;
@@ -2336,19 +2410,46 @@ export class AgyAcpRuntimeManager {
         });
       }
       this.cancelAllPendingInteractions(slot);
+      if (!promptSettled && !forceCloseTimer) {
+        forceCloseTimer = setTimeout(() => {
+          forceCloseTimer = null;
+          if (!promptSettled && !slot.conn.isClosed) {
+            this.loggerBus?.warn(
+              "agent",
+              "agy.abort_force_close",
+              `Antigravity ACP did not settle within ${this.abortForceCloseMs}ms after session/cancel — force closing process`,
+              { sessionId: params.sessionId, turnId: params.turnId },
+            );
+            slot.conn.close();
+          }
+        }, this.abortForceCloseMs);
+      }
     };
     params.signal.addEventListener("abort", onAbort, { once: true });
+    if (params.signal.aborted) {
+      onAbort();
+    }
 
     let turnQuotaOrAuthError: "auth" | "quota" | null = null;
     let turnAborted = false;
     let turnErrored = false;
     try {
+      if (params.signal.aborted) {
+        if (slot.activeTurn) slot.activeTurn.aborted = true;
+        turnAborted = true;
+        return { externalSessionId: slot.externalSessionId, aborted: true };
+      }
       const stagedAttachments = await this.stageTurnUploadsToNode(
         slot,
         params.sessionId,
         params.attachedContext,
         params.signal,
       );
+      if (params.signal.aborted) {
+        if (slot.activeTurn) slot.activeTurn.aborted = true;
+        turnAborted = true;
+        return { externalSessionId: slot.externalSessionId, aborted: true };
+      }
       const promptBlocks = buildThinClientPromptBlocks(
         params.prompt,
         params.attachedContext,
@@ -2397,7 +2498,7 @@ export class AgyAcpRuntimeManager {
       } else if (isQuotaExhaustedError(err)) {
         turnQuotaOrAuthError = "quota";
       }
-      if (slot.activeTurn?.aborted) {
+      if (slot.activeTurn?.aborted || params.signal.aborted) {
         turnAborted = true;
         return {
           externalSessionId: slot.externalSessionId,
@@ -2407,6 +2508,11 @@ export class AgyAcpRuntimeManager {
       turnErrored = true;
       throw err;
     } finally {
+      promptSettled = true;
+      if (forceCloseTimer) {
+        clearTimeout(forceCloseTimer);
+        forceCloseTimer = null;
+      }
       params.signal.removeEventListener("abort", onAbort);
       const hitWarning = Boolean(slot.activeTurn?.hitQuotaOrAuthWarning);
       slot.activeTurn = null;
@@ -2441,7 +2547,11 @@ export class AgyAcpRuntimeManager {
         // Close Hub slot after turn completes so per-turn MCP bearer tokens can be cleanly revoked
         // and the next turn resumes via `session/resume` with fresh MCP credentials.
         await this.closeSession(params.sessionId);
-      } else if (slot.recycleWhenIdle && !this.slotHasActiveWork(slot)) {
+      } else if (
+        turnAborted ||
+        slot.conn.isClosed ||
+        (slot.recycleWhenIdle && !this.slotHasActiveWork(slot))
+      ) {
         await this.closeSession(params.sessionId);
       }
 
@@ -2514,6 +2624,10 @@ export class AgyAcpRuntimeManager {
       const requestId = `acp-perm-${String(rpcId)}-${Date.now()}`;
       const options = normalizePermissionOptions(params.options);
       const toolCall = (params.toolCall ?? {}) as Record<string, unknown>;
+      if (slot.activeTurn?.aborted) {
+        slot.conn.replyResult(rpcId, { outcome: { outcome: "cancelled" } });
+        return;
+      }
       const { toolName, summary } = formatAcpPermissionSummary(toolCall);
 
       if (slot.hubMode) {
@@ -2633,6 +2747,10 @@ export class AgyAcpRuntimeManager {
     }
 
     if (method === "elicitation/create") {
+      if (slot.activeTurn?.aborted) {
+        slot.conn.replyResult(rpcId, { action: "cancel" });
+        return;
+      }
       const requestId = `acp-elicit-${String(rpcId)}-${Date.now()}`;
       const message =
         typeof params.message === "string" && params.message.trim()
@@ -2764,6 +2882,10 @@ export class AgyAcpRuntimeManager {
       if (title) {
         this.callbacks.onSessionTitleUpdated?.(slot.sessionId, title);
       }
+      return;
+    }
+
+    if (slot.activeTurn?.aborted) {
       return;
     }
 

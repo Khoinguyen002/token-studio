@@ -1,4 +1,5 @@
 import type { ClaudeCodeAuthHeaderMode, ClaudeProviderId } from "./claude-code.js";
+import type { OpenAiCompatProviderId } from "./openai-compat.js";
 import type { AdapterId, PermissionMode, StudioEvent } from "./events.js";
 import type { McpServerRuntimeConfig } from "./extensions.js";
 
@@ -72,6 +73,25 @@ export interface ExtMcpTurnConfig {
   servers: ExtMcpServerEndpoint[];
 }
 
+export interface OpenAiCompatTurnConfig {
+  profileId?: string;
+  providerId?: OpenAiCompatProviderId;
+  baseUrl: string;
+  apiKey: string;
+  configDir: string;
+  extraHeaders?: Record<string, string>;
+  webSearch?: boolean;
+  models?: Array<{
+    id: string;
+    label?: string;
+    contextWindow?: number;
+    supportsVision?: boolean;
+    supportsReasoningEffort?: boolean;
+    thinkingLevels?: Array<{ value: string; name?: string; description?: string }>;
+    defaultThinkingLevel?: string;
+  }>;
+}
+
 export interface RunTurnInput {
   sessionId: string;
   turnId: string;
@@ -93,6 +113,8 @@ export interface RunTurnInput {
     extraHeaders?: Record<string, string>;
     webSearch?: boolean;
   };
+  /** Optional explicit OpenAI-compatible API endpoint / key / isolated CODEX_HOME. */
+  openaiCompatConfig?: OpenAiCompatTurnConfig;
   apiKey: string;
   permissionMode: PermissionMode;
   systemPrompt?: string;

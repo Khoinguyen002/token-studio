@@ -2017,6 +2017,8 @@ test("AgentSessionManager + AgyAcpRuntimeManager: artifacts survive slot recycle
   let db2;
   let agy1;
   let agy2;
+  let mgr1;
+  let mgr2;
   try {
     // Boot #1: create artifacts during Turn 1, then recycle slot
     db1 = openStudioDatabase(dbPath);
@@ -2033,7 +2035,7 @@ test("AgentSessionManager + AgyAcpRuntimeManager: artifacts survive slot recycle
       resolveNodeAbsCwd: async () => "/Users/admin/project",
       execVersionCheck: async () => ({ installed: true, version: "1.5.21", binaryPath: "/usr/local/bin/agy" }),
     });
-    const mgr1 = new AgentSessionManager(registry1, repo1, undefined, undefined, () => ({ apiKey: "" }));
+    mgr1 = new AgentSessionManager(registry1, repo1, undefined, undefined, () => ({ apiKey: "" }));
     mgr1.setTaskServices({ agyManager: agy1 });
 
     const session = repo1.createSession({
@@ -2073,6 +2075,7 @@ test("AgentSessionManager + AgyAcpRuntimeManager: artifacts survive slot recycle
       afterRecycleRt?.artifacts.map((a) => a.name).sort(),
       ["report_v1.md", "report_v2.md"],
     );
+    await mgr1.abortAllAndShutdown();
     await agy1.shutdownAll();
     closeStudioDatabase(db1);
     db1 = null;
@@ -2093,7 +2096,7 @@ test("AgentSessionManager + AgyAcpRuntimeManager: artifacts survive slot recycle
       resolveNodeAbsCwd: async () => "/Users/admin/project",
       execVersionCheck: async () => ({ installed: true, version: "1.5.21", binaryPath: "/usr/local/bin/agy" }),
     });
-    const mgr2 = new AgentSessionManager(registry2, repo2, undefined, undefined, () => ({ apiKey: "" }));
+    mgr2 = new AgentSessionManager(registry2, repo2, undefined, undefined, () => ({ apiKey: "" }));
     mgr2.subscribe((ev) => {
       if (ev.type === "agy_runtime_updated" && ev.sessionId === session.id) {
         runtimeEvents.push(ev.runtime);
@@ -2126,6 +2129,8 @@ test("AgentSessionManager + AgyAcpRuntimeManager: artifacts survive slot recycle
       );
     }
   } finally {
+    await mgr1?.abortAllAndShutdown();
+    await mgr2?.abortAllAndShutdown();
     await agy1?.shutdownAll();
     await agy2?.shutdownAll();
     if (db1) closeStudioDatabase(db1);
@@ -2400,3 +2405,238 @@ test("AgyAcpRuntimeManager.runTurn stages binary uploads onto POSIX/Windows node
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("abort regression: force-closes unresponsive session/cancel and drops post-abort notifications/permissions", async () => {
+  const permReplies = [];
+  const { spawner, spawns } = createMockAcpHarness(async (msg, srv) => {
+    if (msg.method === "initialize") {
+      srv.sendResponse(msg.id, { protocolVersion: 1, agentCapabilities: {} });
+    } else if (msg.method === "session/new") {
+      srv.sendResponse(msg.id, { sessionId: "acp-abort-1", configOptions: [] });
+    } else if (msg.method === "session/prompt") {
+      srv.sendNotification("session/update", {
+        sessionId: "acp-abort-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "working..." },
+        },
+      });
+      // Intentionally ignore session/prompt completion until force-close
+    } else if (msg.method === "session/cancel") {
+      // Simulate unresponsive agy-acp that continues emitting updates/requests after cancel
+      srv.sendNotification("session/update", {
+        sessionId: "acp-abort-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "SHOULD_NOT_EMIT" },
+        },
+      });
+      srv.sendNotification("session/update", {
+        sessionId: "acp-abort-1",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-late",
+          title: "Late tool",
+          rawInput: {},
+        },
+      });
+      srv.sendRequest("perm-late-1", "session/request_permission", {
+        sessionId: "acp-abort-1",
+        toolCall: { toolCallId: "tc-late", title: "Read", rawInput: {} },
+        options: [
+          { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ],
+      });
+    } else if (msg.id === "perm-late-1" && msg.result) {
+      permReplies.push(msg.result);
+    }
+  });
+
+  const mgr = new AgyAcpRuntimeManager({
+    spawner,
+    abortForceCloseMs: 120,
+    isNodeOnline: async () => ({ online: true, platform: "linux" }),
+    resolveNodeAbsCwd: async () => "/home/dev/project",
+  });
+
+  try {
+    const events = [];
+    const ac = new AbortController();
+    const turnPromise = mgr.runTurn({
+      sessionId: "studio-abort-1",
+      turnId: "t-abort-1",
+      nodeId: "node-a",
+      projectPath: "",
+      prompt: "start",
+      model: "gemini-4-neon",
+      permissionMode: "bypassPermissions",
+      emit: (ev) => events.push(ev),
+      signal: ac.signal,
+    });
+
+    await waitUntil(() =>
+      events.some((e) => e.type === "text_delta" && e.delta === "working..."),
+    );
+
+    ac.abort();
+    const res = await turnPromise;
+    assert.equal(res.aborted, true);
+    assert.equal(spawns.length, 1);
+    assert.equal(
+      spawns[0].received.some((m) => m.method === "session/cancel"),
+      true,
+    );
+    assert.equal(spawns[0].closed, true);
+
+    const emittedText = events
+      .filter((e) => e.type === "text_delta")
+      .map((e) => e.delta)
+      .join("");
+    assert.equal(emittedText, "working...");
+    assert.equal(events.some((e) => e.type === "tool_call"), false);
+    assert.equal(events.some((e) => e.type === "permission_request"), false);
+    assert.deepEqual(permReplies, [{ outcome: { outcome: "cancelled" } }]);
+  } finally {
+    await mgr.shutdownAll();
+  }
+});
+
+test("abort regression: aborts cleanly during startup initialize and skips pre-aborted runTurn", async () => {
+  const { spawner, spawns } = createMockAcpHarness(() => {
+    // Stall initialize forever
+  });
+
+  const mgr = new AgyAcpRuntimeManager({
+    spawner,
+    abortForceCloseMs: 120,
+    isNodeOnline: async () => ({ online: true, platform: "linux" }),
+    resolveNodeAbsCwd: async () => "/home/dev/project",
+  });
+
+  try {
+    // 1) Pre-aborted signal never spawns ACP
+    const preAc = new AbortController();
+    preAc.abort();
+    const preRes = await mgr.runTurn({
+      sessionId: "studio-abort-pre",
+      turnId: "t-pre",
+      nodeId: "node-a",
+      projectPath: "",
+      prompt: "never",
+      model: "gemini-4-neon",
+      permissionMode: "default",
+      emit: () => {},
+      signal: preAc.signal,
+    });
+    assert.equal(preRes.aborted, true);
+    assert.equal(spawns.length, 0);
+
+    // 2) Abort while initialize is pending closes connection and never calls session/prompt
+    const ac = new AbortController();
+    const turnPromise = mgr.runTurn({
+      sessionId: "studio-abort-init",
+      turnId: "t-init",
+      nodeId: "node-a",
+      projectPath: "",
+      prompt: "init stall",
+      model: "gemini-4-neon",
+      permissionMode: "default",
+      emit: () => {},
+      signal: ac.signal,
+    });
+
+    await waitUntil(() =>
+      spawns.some((s) => s.received.some((m) => m.method === "initialize")),
+    );
+    ac.abort();
+    const res = await turnPromise;
+    assert.equal(res.aborted, true);
+    assert.equal(spawns[0].closed, true);
+    assert.equal(
+      spawns[0].received.some((m) => m.method === "session/prompt"),
+      false,
+    );
+  } finally {
+    await mgr.shutdownAll();
+  }
+});
+
+test("abort regression: closes non-Hub slot on turnAborted so late post-cancel notifications cannot emit autonomous events", async () => {
+  let promptMsgId;
+  let lateTimer;
+  const { spawner, spawns } = createMockAcpHarness(async (msg, srv) => {
+    if (msg.method === "initialize") {
+      srv.sendResponse(msg.id, { protocolVersion: 1, agentCapabilities: {} });
+    } else if (msg.method === "session/new") {
+      srv.sendResponse(msg.id, { sessionId: "acp-abort-auto-1", configOptions: [] });
+    } else if (msg.method === "session/prompt") {
+      promptMsgId = msg.id;
+      srv.sendNotification("session/update", {
+        sessionId: "acp-abort-auto-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "partial..." },
+        },
+      });
+    } else if (msg.method === "session/cancel") {
+      if (promptMsgId !== undefined) {
+        srv.sendResponse(promptMsgId, { stopReason: "cancelled" });
+      }
+      lateTimer = setTimeout(() => {
+        srv.sendNotification("session/update", {
+          sessionId: "acp-abort-auto-1",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "LATE_AUTONOMOUS_LEAK" },
+          },
+        });
+      }, 20);
+    }
+  });
+
+  const autonomousEvents = [];
+  const mgr = new AgyAcpRuntimeManager({
+    spawner,
+    abortForceCloseMs: 500,
+    isNodeOnline: async () => ({ online: true, platform: "linux" }),
+    resolveNodeAbsCwd: async () => "/home/dev/project",
+    callbacks: {
+      onAutonomousEvent: (sid, ev) => autonomousEvents.push({ sid, ev }),
+    },
+  });
+
+  try {
+    const events = [];
+    const ac = new AbortController();
+    const turnPromise = mgr.runTurn({
+      sessionId: "studio-abort-auto",
+      turnId: "t-abort-auto",
+      nodeId: "node-a",
+      projectPath: "",
+      prompt: "start",
+      model: "gemini-4-neon",
+      permissionMode: "bypassPermissions",
+      emit: (ev) => events.push(ev),
+      signal: ac.signal,
+    });
+
+    await waitUntil(() =>
+      events.some((e) => e.type === "text_delta" && e.delta === "partial..."),
+    );
+
+    ac.abort();
+    const res = await turnPromise;
+    assert.equal(res.aborted, true);
+    assert.equal(spawns.length, 1);
+    assert.equal(spawns[0].closed, true);
+    assert.equal(mgr.getRuntimeState("studio-abort-auto"), null);
+
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(autonomousEvents, []);
+  } finally {
+    if (lateTimer) clearTimeout(lateTimer);
+    await mgr.shutdownAll();
+  }
+});
+

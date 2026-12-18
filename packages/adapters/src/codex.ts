@@ -95,42 +95,112 @@ function stripBenignCodexStderr(raw: string): string {
     .trim();
 }
 
-function ensureCodexHomeConfig(activeModel?: string): string {
-  const codexHome = getIsolatedCodexHome();
-  fs.mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+function ensureDirectorySafe(targetDir: string): string {
+  const resolved = path.resolve(targetDir);
+  try {
+    const st = fs.lstatSync(resolved);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing symlink CODEX_HOME: ${resolved}`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`CODEX_HOME exists and is not a directory: ${resolved}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
+    } else {
+      throw err;
+    }
+  }
+  return resolved;
+}
 
-  const catalogModels = [...TOKEN_PLAN_MODELS];
-  if (activeModel && !catalogModels.some((m) => m.id === activeModel)) {
-    catalogModels.push({
-      id: activeModel,
-      label: activeModel,
-      vendor: "Other",
-      tier: "flagship",
-      capabilities: ["text", "reasoning", "vision"],
-      contextWindow: getModelContextWindow(activeModel),
+function escapeTomlString(raw: string): string {
+  return raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function ensureCodexHomeConfig(opts: {
+  configDir: string;
+  baseUrl: string;
+  activeModel?: string;
+  models?: RunTurnInput["openaiCompatConfig"] extends infer T
+    ? T extends { models?: infer M }
+      ? M
+      : never
+    : never;
+  webSearch?: boolean;
+  extraHeaders?: Record<string, string>;
+}): string {
+  const codexHome = ensureDirectorySafe(opts.configDir);
+
+  type CatalogSourceModel = {
+    id: string;
+    label: string;
+    contextWindow?: number;
+    supportsVision: boolean;
+    thinkingLevels?: Array<{ effort: string; description: string }>;
+    defaultThinkingLevel?: string;
+  };
+
+  const sourceModels: CatalogSourceModel[] =
+    opts.models && opts.models.length > 0
+      ? opts.models.map((m) => ({
+          id: m.id,
+          label: m.label || m.id,
+          contextWindow: m.contextWindow,
+          supportsVision: m.supportsVision !== false,
+          thinkingLevels:
+            m.thinkingLevels && m.thinkingLevels.length > 0
+              ? m.thinkingLevels.map((lvl) => ({
+                  effort: lvl.value,
+                  description: lvl.description || lvl.name || lvl.value,
+                }))
+              : undefined,
+          defaultThinkingLevel: m.defaultThinkingLevel,
+        }))
+      : TOKEN_PLAN_MODELS.map((m) => ({
+          id: m.id,
+          label: m.label,
+          contextWindow: m.contextWindow,
+          supportsVision: m.capabilities.includes("vision"),
+        }));
+
+  if (opts.activeModel && !sourceModels.some((m) => m.id === opts.activeModel)) {
+    sourceModels.push({
+      id: opts.activeModel,
+      label: opts.activeModel,
+      contextWindow: getModelContextWindow(opts.activeModel),
+      supportsVision: true,
     });
   }
 
   const catalogPath = path.join(codexHome, "model-catalog.local.json");
   const catalog = {
-    models: catalogModels.map((m, idx) => {
+    models: sourceModels.map((m, idx) => {
       const contextWindow = m.contextWindow ?? getModelContextWindow(m.id);
-      const reasoningCfg = getCodexReasoningConfig(m.id);
-      // 90% usable for every model: keep 10% headroom for output + overhead.
-      // (Was 25% for >=500k windows, which nerfed 1M models to 250k and
-      // triggered auto-compaction far below their real context window.)
+      const fallbackReasoning = getCodexReasoningConfig(m.id);
+      const supportedLevels =
+        m.thinkingLevels && m.thinkingLevels.length > 0
+          ? m.thinkingLevels
+          : fallbackReasoning.supportedLevels.map((lvl) => ({ ...lvl }));
+      const defaultLevel =
+        m.defaultThinkingLevel && supportedLevels.some((l) => l.effort === m.defaultThinkingLevel)
+          ? m.defaultThinkingLevel
+          : supportedLevels.some((l) => l.effort === fallbackReasoning.defaultLevel)
+            ? fallbackReasoning.defaultLevel
+            : supportedLevels[0]!.effort;
       const effectivePercent = 90;
       return {
         slug: m.id,
         display_name: m.id,
-        description: `Alibaba Token Plan model: ${m.label}`,
-        default_reasoning_level: reasoningCfg.defaultLevel,
-        supported_reasoning_levels: reasoningCfg.supportedLevels.map((lvl) => ({ ...lvl })),
+        description: `OpenAI Compat model: ${m.label}`,
+        default_reasoning_level: defaultLevel,
+        supported_reasoning_levels: supportedLevels,
         context_window: contextWindow,
         effective_context_window_percent: effectivePercent,
         supports_parallel_tool_calls: true,
         supports_image_detail_original: false,
-        input_modalities: m.capabilities.includes("vision") ? ["text", "image"] : ["text"],
+        input_modalities: m.supportsVision ? ["text", "image"] : ["text"],
         shell_type: "default",
         visibility: "list",
         supported_in_api: true,
@@ -147,18 +217,34 @@ function ensureCodexHomeConfig(activeModel?: string): string {
   fs.writeFileSync(catalogPath, JSON.stringify(catalog, null, 2), { encoding: "utf8", mode: 0o600 });
 
   const configPath = path.join(codexHome, "config.toml");
-  const escapedCatalog = catalogPath.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-  const configToml = [
-    `model_provider = "Token_Plan"`,
-    `model = "qwen3.8-flash"`,
-    `web_search = "live"`,
-    `model_catalog_json = "${escapedCatalog}"`,
-    ``,
+  const escapedCatalog = escapeTomlString(catalogPath);
+  const escapedBaseUrl = escapeTomlString(opts.baseUrl);
+  const defaultModel = opts.activeModel || sourceModels[0]?.id || "qwen3.8-flash";
+  const webSearchSetting = opts.webSearch === false ? "disabled" : "live";
+
+  const providerLines = [
     `[model_providers.Token_Plan]`,
     `name = "Token_Plan"`,
-    `base_url = "${TOKEN_PLAN_ENDPOINTS.openaiBaseUrl}"`,
+    `base_url = "${escapedBaseUrl}"`,
     `env_key = "TOKEN_STUDIO_CODEX_KEY"`,
     `wire_api = "responses"`,
+  ];
+  if (opts.extraHeaders && Object.keys(opts.extraHeaders).length > 0) {
+    const headerEntries = Object.entries(opts.extraHeaders)
+      .filter(([k, v]) => /^[a-z0-9-]+$/i.test(k) && !/[\r\n\0]/.test(v))
+      .map(([k, v]) => `"${escapeTomlString(k)}" = "${escapeTomlString(v)}"`);
+    if (headerEntries.length > 0) {
+      providerLines.push(`http_headers = { ${headerEntries.join(", ")} }`);
+    }
+  }
+
+  const configToml = [
+    `model_provider = "Token_Plan"`,
+    `model = "${escapeTomlString(defaultModel)}"`,
+    `web_search = "${webSearchSetting}"`,
+    `model_catalog_json = "${escapedCatalog}"`,
+    ``,
+    ...providerLines,
     ``,
     `[agents]`,
     `max_threads = 2`,
@@ -192,9 +278,9 @@ export interface CodexAdapterOptions {
 
 export class CodexAdapter implements AgentEngine {
   readonly id = "codex" as const;
-  readonly label = "Codex CLI (Alibaba Responses API + OS Sandbox)";
+  readonly label = "Codex CLI (OpenAI Compat Responses API + OS Sandbox)";
   readonly description =
-    "OpenAI Codex CLI routed to Alibaba Token Plan Responses API with built-in Web Search, Code Interpreter, Subagents, and macOS Seatbelt sandbox.";
+    "OpenAI Codex CLI routed to OpenAI-compatible Responses API gateways (Alibaba Token Plan, OpenRouter, OpenAI, Custom) with OS Sandbox and MCP support.";
   readonly protocol = "codex exec --json (NDJSON stdio)";
   readonly supportsResume = true;
 
@@ -237,13 +323,18 @@ export class CodexAdapter implements AgentEngine {
     emit: (event: StudioEvent) => void,
     signal: AbortSignal,
   ): Promise<RunTurnResult> {
+    if (signal.aborted) {
+      return { externalSessionId: input.externalSessionId, aborted: true };
+    }
     const binaryPath = findBinary("codex");
     if (!binaryPath) {
       throw new Error("Codex CLI (`codex`) is not installed.");
     }
-    if (!input.apiKey) {
+    const compatCfg = input.openaiCompatConfig;
+    const directApiKey = compatCfg?.apiKey?.trim() || input.apiKey?.trim() || "";
+    if (!input.proxyConfig && !directApiKey) {
       throw new Error(
-        "Missing Alibaba Token Plan API Key (sk-sp-...). Configure it in Settings or TOKEN_PLAN_API_KEY.",
+        "Missing OpenAI Compat API Key. Configure a profile in Settings → Providers.",
       );
     }
 
@@ -255,16 +346,33 @@ export class CodexAdapter implements AgentEngine {
       });
     }
 
-    const codexHome = ensureCodexHomeConfig(input.model);
+    if (signal.aborted) {
+      return { externalSessionId: input.externalSessionId, aborted: true };
+    }
+
+    const baseUrl = input.proxyConfig
+      ? input.proxyConfig.openaiBaseUrl
+      : compatCfg?.baseUrl?.trim() || TOKEN_PLAN_ENDPOINTS.openaiBaseUrl;
+    const codexHome = ensureCodexHomeConfig({
+      configDir: compatCfg?.configDir?.trim() || getIsolatedCodexHome(),
+      baseUrl,
+      activeModel: input.model,
+      models: compatCfg?.models,
+      webSearch: compatCfg?.webSearch,
+      extraHeaders: input.proxyConfig ? undefined : compatCfg?.extraHeaders,
+    });
     // Attach image uploads natively via `codex exec -i <path>` so the model
     // actually sees the pixels instead of a text path placeholder it cannot
     // open (codex exec has no Read/file tool). Only for vision-capable models;
     // unknown models are assumed vision-capable, matching the catalog override
     // in ensureCodexHomeConfig.
+    const compatModel = compatCfg?.models?.find((m) => m.id === input.model);
     const catalogModel = TOKEN_PLAN_MODELS.find((m) => m.id === input.model);
-    const modelSupportsVision = catalogModel
-      ? catalogModel.capabilities.includes("vision")
-      : true;
+    const modelSupportsVision = compatModel
+      ? compatModel.supportsVision !== false
+      : catalogModel
+        ? catalogModel.capabilities.includes("vision")
+        : true;
     const imageAttachments = modelSupportsVision
       ? (input.attachedContext ?? []).filter(
           (ctx) => ctx.kind === "upload" && ctx.mimeType?.startsWith("image/"),
@@ -280,14 +388,15 @@ export class CodexAdapter implements AgentEngine {
       ? { sandbox: "read-only" as const, bypass: false }
       : mapSandboxMode(input.permissionMode);
 
-    const baseUrl = input.proxyConfig
-      ? input.proxyConfig.openaiBaseUrl
-      : TOKEN_PLAN_ENDPOINTS.openaiBaseUrl;
-    const escapedBaseUrl = baseUrl.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const escapedBaseUrl = escapeTomlString(baseUrl);
 
     const args: string[] = input.externalSessionId ? ["exec", "resume"] : ["exec"];
     args.push("--json", "--skip-git-repo-check", "-m", input.model);
     args.push("-c", `model_providers.Token_Plan.base_url="${escapedBaseUrl}"`);
+    const effort = input.thinkingLevel?.trim().toLowerCase();
+    if (effort && /^[a-z]+$/.test(effort)) {
+      args.push("-c", `model_reasoning_effort="${effort}"`);
+    }
     args.push("-c", `sandbox_mode="${sandbox}"`);
     args.push("-c", `approval_policy="never"`);
     if (input.extMcp && input.extMcp.servers.length > 0) {
@@ -371,16 +480,18 @@ export class CodexAdapter implements AgentEngine {
     }
 
     const childEnv: NodeJS.ProcessEnv = { ...process.env };
-    // Strictly isolate Codex to Token Studio's Alibaba config; never leak personal OpenAI keys
+    // Strictly isolate Codex to profile config; never leak Hub secrets or personal keys
+    for (const envKey of Object.keys(childEnv)) {
+      if (envKey.startsWith("STUDIO_")) {
+        delete childEnv[envKey];
+      }
+    }
+    delete childEnv.TOKEN_PLAN_API_KEY;
+    delete childEnv.ALIBABA_TOKEN_PLAN_API_KEY;
     delete childEnv.OPENAI_API_KEY;
     delete childEnv.OPENAI_BASE_URL;
     delete childEnv.ANTHROPIC_API_KEY;
     delete childEnv.ANTHROPIC_AUTH_TOKEN;
-    delete childEnv.STUDIO_TASK_MCP_TOKEN;
-    delete childEnv.STUDIO_CONV_MCP_TOKEN;
-    delete childEnv.STUDIO_SUBAGENT_MCP_TOKEN;
-    delete childEnv.STUDIO_NODE_MCP_TOKEN;
-    delete childEnv.STUDIO_EXT_MCP_TOKEN;
     if (input.taskMcp) {
       childEnv[input.taskMcp.envVarName] = input.taskMcp.bearerToken;
     }
@@ -400,9 +511,13 @@ export class CodexAdapter implements AgentEngine {
     childEnv.CODEX_HOME = codexHome;
     childEnv.TOKEN_STUDIO_CODEX_KEY = input.proxyConfig
       ? input.proxyConfig.ephemeralToken
-      : input.apiKey;
+      : directApiKey;
     for (const [k, v] of Object.entries(buildEgressProxyEnv(proxyCfg?.url))) {
       childEnv[k] = v;
+    }
+
+    if (signal.aborted) {
+      return { externalSessionId: input.externalSessionId, aborted: true };
     }
 
     const child = spawn(binaryPath, args, {
@@ -457,6 +572,9 @@ export class CodexAdapter implements AgentEngine {
       killProcessTree(child);
     };
     signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) {
+      onAbort();
+    }
 
     const handleLine = (line: string) => {
       let data: CodexEventPayload;
@@ -724,7 +842,10 @@ export class CodexAdapter implements AgentEngine {
             inputTokens: data.usage.input_tokens,
             outputTokens: data.usage.output_tokens,
             cachedTokens: data.usage.cached_input_tokens,
-            totalCostNote: "Billed in Alibaba Token Plan Credits (Responses API)",
+            totalCostNote:
+              !compatCfg || compatCfg.providerId === "alibaba"
+                ? "Billed in Alibaba Token Plan Credits (Responses API)"
+                : "OpenAI Compat Responses API",
           },
         });
         return;

@@ -9,6 +9,8 @@ import {
   type ClaudeCodeStatus,
   type CodexOpenAiStatus,
   type FleetHubInfo,
+  type OpenAiCompatQuota,
+  type OpenAiCompatStatus,
   type ProjectRecord,
   type RemoteNodeSummary,
   type ResolvedProviderEnabledModels,
@@ -1389,6 +1391,118 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     void refreshClaudeCodeStatus(false);
   }, [refreshClaudeCodeStatus]);
 
+  const [openAiCompatStatus, setOpenAiCompatStatus] = useState<OpenAiCompatStatus | null>(null);
+  const [openAiCompatStatusLoading, setOpenAiCompatStatusLoading] = useState(false);
+  const [openAiCompatQuotaLoading, setOpenAiCompatQuotaLoading] = useState(false);
+  const openAiCompatStatusRevRef = useRef(0);
+  const openAiCompatQuotaSeqRef = useRef(0);
+
+  const applyOpenAiCompatStatus = useCallback((next: OpenAiCompatStatus) => {
+    openAiCompatStatusRevRef.current += 1;
+    setOpenAiCompatStatus(next);
+  }, []);
+
+  const mergeOpenAiCompatQuota = useCallback(
+    (
+      prev: OpenAiCompatStatus | null,
+      quota: OpenAiCompatQuota,
+      quotas?: Record<string, OpenAiCompatQuota>,
+      targetProfileId?: string,
+    ): OpenAiCompatStatus | null => {
+      if (!prev) return prev;
+      const byProfile = new Map<string, OpenAiCompatQuota>();
+      for (const [id, q] of Object.entries(quotas ?? {})) {
+        if (q) byProfile.set(q.profileId || id, q);
+      }
+      if (targetProfileId) {
+        byProfile.set(targetProfileId, quota);
+      } else if (quota.profileId) {
+        byProfile.set(quota.profileId, quota);
+      }
+      const nextProfiles = prev.profiles?.map((profile) => {
+        const updated = byProfile.get(profile.id);
+        return updated ? { ...profile, quota: updated } : profile;
+      });
+      const primaryId = prev.profileId ?? prev.defaultProfileId;
+      const nextPrimaryQuota =
+        (primaryId ? byProfile.get(primaryId) : undefined) ??
+        (!targetProfileId || targetProfileId === primaryId ? quota : prev.quota);
+      return {
+        ...prev,
+        quota: nextPrimaryQuota,
+        ...(nextProfiles ? { profiles: nextProfiles } : {}),
+      };
+    },
+    [],
+  );
+
+  const refreshOpenAiCompatQuota = useCallback(
+    async (force = false, profileId?: string) => {
+      const startStatusRev = openAiCompatStatusRevRef.current;
+      const quotaSeq = ++openAiCompatQuotaSeqRef.current;
+      setOpenAiCompatQuotaLoading(true);
+      try {
+        if (profileId) {
+          const qRes = await api.getOpenAiCompatQuota(force, { profileId });
+          if (openAiCompatStatusRevRef.current !== startStatusRev) return;
+          setOpenAiCompatStatus((prev) =>
+            mergeOpenAiCompatQuota(prev, qRes.quota, undefined, profileId),
+          );
+        } else {
+          const qRes = await api.getAllOpenAiCompatQuotas(force);
+          if (openAiCompatStatusRevRef.current !== startStatusRev) return;
+          setOpenAiCompatStatus((prev) =>
+            mergeOpenAiCompatQuota(prev, qRes.quota, qRes.quotas, undefined),
+          );
+        }
+      } catch {
+        // ignore transient quota fetch errors
+      } finally {
+        if (openAiCompatQuotaSeqRef.current === quotaSeq) {
+          setOpenAiCompatQuotaLoading(false);
+        }
+      }
+    },
+    [mergeOpenAiCompatQuota],
+  );
+
+  const refreshOpenAiCompatStatus = useCallback(
+    async (force = false) => {
+      const startStatusRev = openAiCompatStatusRevRef.current;
+      setOpenAiCompatStatusLoading(true);
+      try {
+        const res = await api.getOpenAiCompatStatus(force);
+        if (openAiCompatStatusRevRef.current !== startStatusRev && !force) return;
+        applyOpenAiCompatStatus(res.status);
+        const appliedRev = openAiCompatStatusRevRef.current;
+        const hasConfigured =
+          res.status.configured || (res.status.profiles?.some((p) => p.configured) ?? false);
+        if (hasConfigured) {
+          void api
+            .getAllOpenAiCompatQuotas(force)
+            .then((qRes) => {
+              if (openAiCompatStatusRevRef.current !== appliedRev) return;
+              setOpenAiCompatStatus((prev) =>
+                mergeOpenAiCompatQuota(prev, qRes.quota, qRes.quotas),
+              );
+            })
+            .catch(() => {
+              // ignore transient quota fetch errors
+            });
+        }
+      } catch {
+        // ignore transient probe errors; explicit refresh in Settings shows feedback
+      } finally {
+        setOpenAiCompatStatusLoading(false);
+      }
+    },
+    [applyOpenAiCompatStatus, mergeOpenAiCompatQuota],
+  );
+
+  useEffect(() => {
+    void refreshOpenAiCompatStatus(false);
+  }, [refreshOpenAiCompatStatus]);
+
   const lastCodexLoginNotifRef = useRef<string | null>(null);
   const codexLoginStatus = codexOpenAiStatus?.login.status ?? "idle";
   const codexLoginId = codexOpenAiStatus?.login.loginId ?? "";
@@ -1589,8 +1703,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         codexOpenAiStatus,
         agyStatus: activeAgyNodeStatus,
         claudeCodeStatus,
+        openAiCompatStatus,
       }),
-    [models, codexOpenAiStatus, activeAgyNodeStatus, claudeCodeStatus],
+    [models, codexOpenAiStatus, activeAgyNodeStatus, claudeCodeStatus, openAiCompatStatus],
   );
 
   const resolveSessionModelLabel = useCallback(
@@ -1638,8 +1753,29 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       const matchedClaudeModel = matchedClaudeProfile?.models.find(
         (m) => m.id === resolved.model,
       );
+      const defaultOpenAiCompatProfileId =
+        openAiCompatStatus?.defaultProfileId ?? openAiCompatStatus?.profileId ?? null;
+      const matchedOpenAiCompatProfile =
+        resolved.adapterId === "codex"
+          ? (openAiCompatStatus?.profiles?.find(
+              (p) =>
+                p.id === defaultOpenAiCompatProfileId &&
+                p.models.some((m) => m.id === resolved.model),
+            ) ??
+            openAiCompatStatus?.profiles?.find((p) =>
+              p.models.some((m) => m.id === resolved.model),
+            ) ??
+            openAiCompatStatus?.profiles?.find((p) => p.id === defaultOpenAiCompatProfileId) ??
+            openAiCompatStatus?.profiles?.[0] ??
+            null)
+          : null;
+      const matchedOpenAiCompatModel = matchedOpenAiCompatProfile?.models.find(
+        (m) => m.id === resolved.model,
+      );
       const effectiveThinkingLevel =
-        resolved.adapterId === "claude-code" && matchedClaudeModel?.supportsEffort === false
+        (resolved.adapterId === "claude-code" && matchedClaudeModel?.supportsEffort === false) ||
+        (resolved.adapterId === "codex" &&
+          matchedOpenAiCompatModel?.supportsReasoningEffort === false)
           ? null
           : resolved.thinkingLevel;
       const accountId =
@@ -1649,7 +1785,9 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             ? (codexOpenAiStatus?.defaultAccountId ?? codexOpenAiStatus?.accountId ?? null)
             : resolved.adapterId === "claude-code"
               ? (matchedClaudeProfile?.id ?? defaultClaudeProfileId)
-              : null;
+              : resolved.adapterId === "codex"
+                ? (matchedOpenAiCompatProfile?.id ?? defaultOpenAiCompatProfileId)
+                : null;
       return {
         adapterId: resolved.adapterId,
         accountId,
@@ -1667,6 +1805,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       codexOpenAiStatus?.defaultAccountId,
       codexOpenAiStatus?.accountId,
       claudeCodeStatus,
+      openAiCompatStatus,
     ],
   );
 
@@ -2019,6 +2158,13 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         claudeCodeQuotaLoading={claudeCodeQuotaLoading}
         onRefreshClaudeCodeQuota={(force, profileId) =>
           void refreshClaudeCodeQuota(force ?? false, profileId)
+        }
+        openAiCompatStatus={openAiCompatStatus}
+        openAiCompatStatusLoading={openAiCompatStatusLoading}
+        onRefreshOpenAiCompatStatus={(force) => void refreshOpenAiCompatStatus(force ?? true)}
+        openAiCompatQuotaLoading={openAiCompatQuotaLoading}
+        onRefreshOpenAiCompatQuota={(force, profileId) =>
+          void refreshOpenAiCompatQuota(force ?? false, profileId)
         }
         nightDiscountActive={nightDiscountActive}
         runningMap={studio.runningMap}
@@ -2448,6 +2594,14 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
               void refreshClaudeCodeQuota(force ?? false, profileId)
             }
             onClaudeCodeStatusChange={applyClaudeCodeStatus}
+            openAiCompatStatus={openAiCompatStatus}
+            openAiCompatStatusLoading={openAiCompatStatusLoading}
+            onRefreshOpenAiCompatStatus={(force) => void refreshOpenAiCompatStatus(force ?? true)}
+            openAiCompatQuotaLoading={openAiCompatQuotaLoading}
+            onRefreshOpenAiCompatQuota={(force, profileId) =>
+              void refreshOpenAiCompatQuota(force ?? false, profileId)
+            }
+            onOpenAiCompatStatusChange={applyOpenAiCompatStatus}
             nightDiscountActive={nightDiscountActive}
             onRefreshModels={() => refreshMeta(true)}
             onClose={() => setSettingsOpen(false)}

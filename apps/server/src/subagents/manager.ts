@@ -17,6 +17,8 @@ import type { AgyAcpRuntimeManager } from "../agy/runtime-manager.js";
 import type { ClaudeCodeService } from "../claude-code/service.js";
 import { getClaudeProviderAliases } from "../claude-code/providers/index.js";
 import type { CodexOpenAiService } from "../codex-openai/service.js";
+import type { OpenAiCompatService } from "../openai-compat/service.js";
+import { getOpenAiCompatProviderAliases } from "../openai-compat/providers/index.js";
 import type { StudioRuntimeConfig } from "../config.js";
 import type { StudioRepository, SubagentSessionRow } from "../db/repository.js";
 import type { LoggerBus } from "../logging/bus.js";
@@ -125,11 +127,21 @@ function normalizeProviderAlias(
     s === "claude-code" ||
     s === "claude_code" ||
     s === "claude" ||
+    s === "anthropic-compat" ||
+    s === "anthropic_compat" ||
     getClaudeProviderAliases().has(s)
   ) {
     return "claude-code";
   }
-  if (s === "codex" || s === "token-plan" || s === "token_plan" || s === "alibaba") {
+  if (
+    s === "codex" ||
+    s === "token-plan" ||
+    s === "token_plan" ||
+    s === "alibaba" ||
+    s === "openai-compat" ||
+    s === "openai_compat" ||
+    getOpenAiCompatProviderAliases().has(s)
+  ) {
     return "codex";
   }
   return undefined;
@@ -174,6 +186,7 @@ export class SubagentManager {
   private readonly agyManager?: AgyAcpRuntimeManager;
   private readonly codexOpenAiService?: CodexOpenAiService;
   private readonly claudeCodeService?: ClaudeCodeService;
+  private readonly openAiCompatService?: OpenAiCompatService;
   private readonly taskManager?: BackgroundTaskManager;
   private readonly scheduleManager?: ScheduleManager;
   private readonly modelCatalog: ModelCatalogService;
@@ -198,6 +211,7 @@ export class SubagentManager {
     agyManager?: AgyAcpRuntimeManager;
     codexOpenAiService?: CodexOpenAiService;
     claudeCodeService?: ClaudeCodeService;
+    openAiCompatService?: OpenAiCompatService;
     taskManager?: BackgroundTaskManager;
     scheduleManager?: ScheduleManager;
     modelCatalog: ModelCatalogService;
@@ -217,6 +231,7 @@ export class SubagentManager {
     this.agyManager = opts.agyManager;
     this.codexOpenAiService = opts.codexOpenAiService;
     this.claudeCodeService = opts.claudeCodeService;
+    this.openAiCompatService = opts.openAiCompatService;
     this.taskManager = opts.taskManager;
     this.scheduleManager = opts.scheduleManager;
     this.modelCatalog = opts.modelCatalog;
@@ -325,15 +340,24 @@ export class SubagentManager {
     if (this.claudeCodeService?.isConfigured()) {
       const models = this.claudeCodeService.getModels();
       parts.push(
-        `claude-code (default: ${this.claudeCodeService.getDefaultModel()}, ${models.length} configured)`,
+        `claude-code (Anthropic Compat, default: ${this.claudeCodeService.getDefaultModel()}, ${models.length} configured)`,
       );
     }
 
-    const apiKey = this.sessionHost.getRuntimeDefaultsSafe()?.apiKey ?? this.config.tokenPlanApiKey;
-    if (apiKey?.trim()) {
-      const defCodex =
-        this.config.defaultAdapter === "codex" ? this.config.defaultModel : "qwen4-max-preview";
-      parts.push(`codex (Token Plan, default: ${defCodex})`);
+    if (this.openAiCompatService) {
+      if (this.openAiCompatService.isConfigured()) {
+        const models = this.openAiCompatService.getModels();
+        parts.push(
+          `codex (OpenAI Compat, default: ${this.openAiCompatService.getDefaultModel()}, ${models.length} configured)`,
+        );
+      }
+    } else {
+      const apiKey = this.sessionHost.getRuntimeDefaultsSafe()?.apiKey ?? this.config.tokenPlanApiKey;
+      if (apiKey?.trim()) {
+        const defCodex =
+          this.config.defaultAdapter === "codex" ? this.config.defaultModel : "qwen4-max-preview";
+        parts.push(`codex (OpenAI Compat, default: ${defCodex})`);
+      }
     }
 
     return parts.length > 0
@@ -533,7 +557,7 @@ export class SubagentManager {
           : (claudeFiltered[0]?.id ?? rawClaudeDefault);
       out.push({
         adapterId: "claude-code",
-        label: "Claude Code",
+        label: "Anthropic Compat",
         available: configured,
         defaultModel: claudeDefault,
         ...(mappedAccounts.length > 0 ? { accounts: mappedAccounts } : {}),
@@ -542,39 +566,107 @@ export class SubagentManager {
     }
 
     if (!filterProvider || filterProvider === "codex") {
-      const apiKey =
-        this.sessionHost.getRuntimeDefaultsSafe()?.apiKey ?? this.config.tokenPlanApiKey ?? "";
-      const hasKey = Boolean(apiKey.trim());
-      const catalog = hasKey
-        ? await this.modelCatalog.getModels(apiKey, { force: Boolean(opts?.refresh) })
-        : {
-            models: TOKEN_PLAN_MODELS.map((m) => ({ ...m })),
-          };
-      const codexEnabledIds =
-        this.config.enabledModelsByProvider?.codex !== undefined
-          ? this.config.enabledModelsByProvider.codex
-          : this.config.enabledModels;
-      const mappedCodex: SubagentModelOption[] = catalog.models.map((m) => ({
-        id: m.id,
-        label: m.label,
-        thinkingLevels: [],
-        ...(m.notes ? { description: m.notes } : {}),
-      }));
-      const filtered = applyEnabledFilter(mappedCodex, codexEnabledIds);
-      const enabledSet =
-        codexEnabledIds && codexEnabledIds.length > 0 ? new Set(codexEnabledIds) : null;
-      const defaultCodex =
-        this.config.defaultAdapter === "codex" &&
-        (!enabledSet || enabledSet.has(this.config.defaultModel))
-          ? this.config.defaultModel
-          : filtered.find((m) => m.id === "qwen4-max-preview")?.id ?? filtered[0]?.id;
-      out.push({
-        adapterId: "codex",
-        label: "Codex (Alibaba Token Plan)",
-        available: hasKey,
-        defaultModel: defaultCodex,
-        models: filtered,
-      });
+      if (this.openAiCompatService) {
+        const profiles = this.openAiCompatService.getProfiles();
+        const configured = this.openAiCompatService.isConfigured();
+        const defaultProf =
+          profiles.find((p) => p.isDefault && p.configured) ??
+          profiles.find((p) => p.configured) ??
+          profiles[0];
+        const orderedProfs = defaultProf
+          ? [defaultProf, ...profiles.filter((p) => p.id !== defaultProf.id)]
+          : profiles;
+        const mergedModels = new Map<string, SubagentModelOption>();
+        const mappedAccounts: NonNullable<SubagentProviderCatalog["accounts"]> = [];
+        const globalCodexEnabled =
+          this.config.enabledModelsByProvider?.codex !== undefined
+            ? this.config.enabledModelsByProvider.codex
+            : this.config.enabledModels;
+
+        for (const prof of orderedProfs) {
+          const mappedProfModels: SubagentModelOption[] = prof.models.map((m) => ({
+            id: m.id,
+            label: m.label,
+            thinkingLevels:
+              m.supportsReasoningEffort === false ? [] : (m.thinkingLevels ?? []).map((t) => t.value),
+            ...(m.defaultThinkingLevel ? { defaultThinkingLevel: m.defaultThinkingLevel } : {}),
+            ...(m.description ? { description: m.description } : {}),
+          }));
+          const fallbackGlobalEnabled =
+            prof.enabledModels === undefined && prof.id === "default"
+              ? globalCodexEnabled
+              : prof.enabledModels;
+          const profFiltered = applyEnabledFilter(mappedProfModels, fallbackGlobalEnabled);
+          if (prof.configured) {
+            for (const m of profFiltered) {
+              if (!mergedModels.has(m.id)) mergedModels.set(m.id, m);
+            }
+          }
+          mappedAccounts.push({
+            id: prof.id,
+            label: prof.label,
+            providerId: prof.providerId,
+            isDefault: prof.isDefault,
+            authenticated: prof.configured,
+            defaultModel: prof.defaultModel,
+            models: profFiltered,
+          });
+        }
+
+        const codexFiltered = [...mergedModels.values()];
+        const rawCodexDefault =
+          this.config.defaultAdapter === "codex" &&
+          (!defaultProf || defaultProf.models.some((m) => m.id === this.config.defaultModel))
+            ? this.config.defaultModel
+            : (this.openAiCompatService.getDefaultModel(defaultProf?.id) ??
+              defaultProf?.models[0]?.id);
+        const codexDefault =
+          rawCodexDefault && codexFiltered.some((m) => m.id === rawCodexDefault)
+            ? rawCodexDefault
+            : (codexFiltered[0]?.id ?? rawCodexDefault);
+        out.push({
+          adapterId: "codex",
+          label: "OpenAI Compat",
+          available: configured,
+          defaultModel: codexDefault,
+          ...(mappedAccounts.length > 0 ? { accounts: mappedAccounts } : {}),
+          models: codexFiltered,
+        });
+      } else {
+        const apiKey =
+          this.sessionHost.getRuntimeDefaultsSafe()?.apiKey ?? this.config.tokenPlanApiKey ?? "";
+        const hasKey = Boolean(apiKey.trim());
+        const catalog = hasKey
+          ? await this.modelCatalog.getModels(apiKey, { force: Boolean(opts?.refresh) })
+          : {
+              models: TOKEN_PLAN_MODELS.map((m) => ({ ...m })),
+            };
+        const codexEnabledIds =
+          this.config.enabledModelsByProvider?.codex !== undefined
+            ? this.config.enabledModelsByProvider.codex
+            : this.config.enabledModels;
+        const mappedCodex: SubagentModelOption[] = catalog.models.map((m) => ({
+          id: m.id,
+          label: m.label,
+          thinkingLevels: [],
+          ...(m.notes ? { description: m.notes } : {}),
+        }));
+        const filtered = applyEnabledFilter(mappedCodex, codexEnabledIds);
+        const enabledSet =
+          codexEnabledIds && codexEnabledIds.length > 0 ? new Set(codexEnabledIds) : null;
+        const defaultCodex =
+          this.config.defaultAdapter === "codex" &&
+          (!enabledSet || enabledSet.has(this.config.defaultModel))
+            ? this.config.defaultModel
+            : filtered.find((m) => m.id === "qwen4-max-preview")?.id ?? filtered[0]?.id;
+        out.push({
+          adapterId: "codex",
+          label: "OpenAI Compat",
+          available: hasKey,
+          defaultModel: defaultCodex,
+          models: filtered,
+        });
+      }
     }
 
     return out;
@@ -596,6 +688,9 @@ export class SubagentManager {
   }> {
     const rawAlias = req.adapterId?.trim().toLowerCase() || undefined;
     const claudeAliasProviderId = rawAlias ? getClaudeProviderAliases().get(rawAlias) : undefined;
+    const openAiAliasProviderId = rawAlias
+      ? getOpenAiCompatProviderAliases().get(rawAlias)
+      : undefined;
     let requestedAdapter: "agy-acp" | "codex-openai" | "claude-code" | "codex" | undefined;
     if (req.adapterId?.trim()) {
       requestedAdapter = normalizeProviderAlias(req.adapterId);
@@ -618,7 +713,8 @@ export class SubagentManager {
       const inheritedThinking =
         parentSession.adapterId === "agy-acp" ||
         parentSession.adapterId === "codex-openai" ||
-        parentSession.adapterId === "claude-code"
+        parentSession.adapterId === "claude-code" ||
+        parentSession.adapterId === "codex"
           ? (requestedThinking ?? parentSession.thinkingLevel ?? null)
           : null;
       return {
@@ -651,44 +747,49 @@ export class SubagentManager {
     let chosenModel: SubagentModelOption | undefined;
     let resolvedAccount: string | null = requestedAccount ?? null;
 
-    const findMatchingClaudeProfile = () => {
-      const claudeCat = catalogs.find((c) => c.adapterId === "claude-code");
-      if (!claudeCat) return undefined;
-      const accounts = claudeCat.accounts ?? [];
+    const findMatchingProfileAccount = (
+      targetAdapterId: "claude-code" | "codex",
+      aliasProviderId?: string,
+    ) => {
+      const cat = catalogs.find((c) => c.adapterId === targetAdapterId);
+      if (!cat) return undefined;
+      const accounts = cat.accounts ?? [];
       if (accounts.length === 0) return undefined;
+      const profileKindLabel =
+        targetAdapterId === "claude-code" ? "Anthropic Compat" : "OpenAI Compat";
 
       if (requestedAccount) {
         const match = accounts.find((a) => a.id === requestedAccount);
         if (!match || !match.authenticated) {
           throw new Error(
-            `Claude Code profile "${requestedAccount}" is not found or not configured.`,
+            `${profileKindLabel} profile "${requestedAccount}" is not found or not configured.`,
           );
         }
-        if (claudeAliasProviderId && match.providerId !== claudeAliasProviderId) {
+        if (aliasProviderId && match.providerId !== aliasProviderId) {
           throw new Error(
-            `Claude Code profile "${requestedAccount}" (${match.providerId}) conflicts with requested provider alias "${rawAlias}".`,
+            `${profileKindLabel} profile "${requestedAccount}" (${match.providerId}) conflicts with requested provider alias "${rawAlias}".`,
           );
         }
         return match;
       }
 
-      const pool = claudeAliasProviderId
-        ? accounts.filter((a) => a.authenticated && a.providerId === claudeAliasProviderId)
+      const pool = aliasProviderId
+        ? accounts.filter((a) => a.authenticated && a.providerId === aliasProviderId)
         : accounts.filter((a) => a.authenticated);
 
-      if (claudeAliasProviderId && pool.length === 0) {
+      if (aliasProviderId && pool.length === 0) {
         throw new Error(
-          `No configured Claude Code profile matches provider "${rawAlias}".`,
+          `No configured ${profileKindLabel} profile matches provider "${rawAlias}".`,
         );
       }
       if (requestedModel) {
         const needle = requestedModel.toLowerCase();
         const withModel = pool.filter((a) =>
-          (a.models ?? claudeCat.models).some((m) => m.id.toLowerCase() === needle),
+          (a.models ?? cat.models).some((m) => m.id.toLowerCase() === needle),
         );
         if (withModel.length > 0) {
           return (
-            (parentSession.adapterId === "claude-code" && parentSession.accountId
+            (parentSession.adapterId === targetAdapterId && parentSession.accountId
               ? withModel.find((a) => a.id === parentSession.accountId)
               : undefined) ??
             withModel.find((a) => a.isDefault) ??
@@ -697,7 +798,7 @@ export class SubagentManager {
         }
       }
       return (
-        (parentSession.adapterId === "claude-code" && parentSession.accountId
+        (parentSession.adapterId === targetAdapterId && parentSession.accountId
           ? pool.find((a) => a.id === parentSession.accountId)
           : undefined) ??
         pool.find((a) => a.isDefault) ??
@@ -713,8 +814,12 @@ export class SubagentManager {
           `Provider "${targetAdapter}" is not configured or authenticated. Available: ${formatCatalogHint(catalogs)}`,
         );
       }
-      if (chosenProvider.adapterId === "claude-code") {
-        const acc = findMatchingClaudeProfile();
+      if (chosenProvider.adapterId === "claude-code" || chosenProvider.adapterId === "codex") {
+        const aliasPid =
+          chosenProvider.adapterId === "claude-code"
+            ? claudeAliasProviderId
+            : openAiAliasProviderId;
+        const acc = findMatchingProfileAccount(chosenProvider.adapterId, aliasPid);
         if (acc) {
           resolvedAccount = acc.id;
           const accModels = acc.models ?? chosenProvider.models;
@@ -744,14 +849,16 @@ export class SubagentManager {
       }> = [];
       for (const p of catalogs) {
         if (!p.available) continue;
-        if (p.adapterId === "claude-code") {
-          const claudeHasRequestedAccount = Boolean(
+        if (p.adapterId === "claude-code" || (p.adapterId === "codex" && p.accounts && p.accounts.length > 0)) {
+          const hasRequestedAccount = Boolean(
             requestedAccount && p.accounts?.some((a) => a.id === requestedAccount),
           );
-          if (requestedAccount && !claudeHasRequestedAccount && requestedAdapter !== "claude-code") {
+          if (requestedAccount && !hasRequestedAccount && requestedAdapter !== p.adapterId) {
             continue;
           }
-          const acc = findMatchingClaudeProfile();
+          const aliasPid =
+            p.adapterId === "claude-code" ? claudeAliasProviderId : openAiAliasProviderId;
+          const acc = findMatchingProfileAccount(p.adapterId, aliasPid);
           if (acc) {
             const m = (acc.models ?? p.models).find((x) => x.id.toLowerCase() === needle);
             if (m) matches.push({ provider: p, model: m, accountId: acc.id });
@@ -802,7 +909,11 @@ export class SubagentManager {
     const supportsThinking =
       chosenProvider.adapterId === "agy-acp" ||
       chosenProvider.adapterId === "codex-openai" ||
-      chosenProvider.adapterId === "claude-code";
+      chosenProvider.adapterId === "claude-code" ||
+      chosenProvider.adapterId === "codex";
+    const strictProfileReasoning =
+      chosenProvider.adapterId === "claude-code" ||
+      (chosenProvider.adapterId === "codex" && Boolean(this.openAiCompatService));
     let resolvedThinking: string | null = null;
     if (supportsThinking && requestedThinking) {
       if (chosenModel.thinkingLevels.length > 0) {
@@ -815,7 +926,7 @@ export class SubagentManager {
           );
         }
         resolvedThinking = matchedEffort;
-      } else if (chosenProvider.adapterId === "claude-code") {
+      } else if (strictProfileReasoning) {
         throw new Error(
           `Model "${chosenModel.id}" does not support reasoning effort (thinkingLevel).`,
         );
@@ -824,7 +935,7 @@ export class SubagentManager {
       }
     } else if (
       supportsThinking &&
-      (chosenProvider.adapterId !== "claude-code" || chosenModel.thinkingLevels.length > 0) &&
+      (!strictProfileReasoning || chosenModel.thinkingLevels.length > 0) &&
       chosenProvider.adapterId === parentSession.adapterId &&
       chosenModel.id === parentSession.model &&
       resolvedAccount === (parentSession.accountId ?? resolvedAccount)
@@ -951,10 +1062,17 @@ export class SubagentManager {
       ) {
         this.repo.deleteSession(subId);
         throw new Error(
-          "Claude Code is not configured (missing Base URL or Auth Token). Configure it in Settings → Runtime first.",
+          "Anthropic Compat is not configured (missing Base URL or Auth Token). Configure it in Settings → Providers first.",
         );
       }
-      if (
+      if (resolvedSpec.adapterId === "codex" && this.openAiCompatService) {
+        if (!this.openAiCompatService.isConfigured(resolvedSpec.accountId ?? undefined)) {
+          this.repo.deleteSession(subId);
+          throw new Error(
+            "OpenAI Compat is not configured (missing Base URL or API Key). Configure it in Settings → Providers first.",
+          );
+        }
+      } else if (
         resolvedSpec.adapterId !== "agy-acp" &&
         resolvedSpec.adapterId !== "codex-openai" &&
         resolvedSpec.adapterId !== "claude-code" &&
@@ -1075,10 +1193,16 @@ export class SubagentManager {
       !this.claudeCodeService?.isConfigured(sub.accountId ?? undefined)
     ) {
       throw new Error(
-        "Claude Code is not configured (missing Base URL or Auth Token). Configure it in Settings → Runtime first.",
+        "Anthropic Compat is not configured (missing Base URL or Auth Token). Configure it in Settings → Providers first.",
       );
     }
-    if (
+    if (sub.adapterId === "codex" && this.openAiCompatService) {
+      if (!this.openAiCompatService.isConfigured(sub.accountId ?? undefined)) {
+        throw new Error(
+          "OpenAI Compat is not configured (missing Base URL or API Key). Configure it in Settings → Providers first.",
+        );
+      }
+    } else if (
       sub.adapterId !== "agy-acp" &&
       sub.adapterId !== "codex-openai" &&
       sub.adapterId !== "claude-code" &&

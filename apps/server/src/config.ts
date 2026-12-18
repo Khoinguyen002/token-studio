@@ -7,7 +7,10 @@ import {
   DEFAULT_CLAUDE_CODE_MODELS,
   DEFAULT_PROVIDER_CONCURRENCY_LIMITS,
   DEFAULT_PROVIDER_ENABLED_MODELS,
+  getDefaultAlibabaCompatModels,
   normalizeClaudeBaseUrl,
+  normalizeOpenAiCompatBaseUrl,
+  TOKEN_PLAN_ENDPOINTS,
   type AdapterId,
   type ClaudeCodeAuthMode,
   type ClaudeCodeModelOption,
@@ -17,6 +20,8 @@ import {
   type McpServerConfig,
   type McpTestCacheEntry,
   type NodeConfigOverride,
+  type OpenAiCompatModelOption,
+  type OpenAiCompatProviderId,
   type ProviderConcurrencyLimits,
   type ProviderEnabledModels,
   type ResolvedProviderConcurrencyLimits,
@@ -31,8 +36,32 @@ import {
   resolveClaudeGatewayAdapter,
   tryGetUrlOrigin,
 } from "./claude-code/providers/index.js";
+import {
+  getOpenAiCompatGatewayAdapterById,
+  resolveOpenAiCompatGatewayAdapter,
+  tryGetOpenAiCompatUrlOrigin,
+} from "./openai-compat/providers/index.js";
 
 export const SAFE_CLAUDE_PROFILE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+export const SAFE_OPENAI_COMPAT_PROFILE_ID_RE = SAFE_CLAUDE_PROFILE_ID_RE;
+
+export interface StoredOpenAiCompatProfile {
+  id: string;
+  label: string;
+  providerId?: OpenAiCompatProviderId;
+  baseUrl: string;
+  apiKey: string;
+  defaultModel?: string;
+  models?: OpenAiCompatModelOption[];
+  enabledModels?: string[] | null;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface StoredOpenAiCompatConfig {
+  defaultProfileId?: string;
+  profiles?: StoredOpenAiCompatProfile[];
+}
 
 export interface StoredClaudeCodeProfile {
   id: string;
@@ -86,6 +115,7 @@ export interface StoredConfig {
   egressProxyUrl?: string;
   egressProxyRequired?: boolean;
   claudeCode?: StoredClaudeCodeConfig;
+  openAiCompat?: StoredOpenAiCompatConfig;
 }
 
 export type StudioAuthMode = "token" | "cf-access";
@@ -146,6 +176,19 @@ export interface StudioRuntimeConfig {
     defaultModel: string;
     models: ClaudeCodeModelOption[];
   };
+  openAiCompat: {
+    hasExplicitProfiles?: boolean;
+    defaultProfileId?: string;
+    profiles?: StoredOpenAiCompatProfile[];
+    envBaseUrl?: string;
+    envApiKey?: string;
+    baseUrl: string;
+    baseUrlSource: ApiKeySource;
+    apiKey: string;
+    apiKeySource: ApiKeySource;
+    defaultModel: string;
+    models: OpenAiCompatModelOption[];
+  };
   sfHub: StudioSfHubConfig;
 }
 
@@ -162,6 +205,7 @@ export const STUDIO_LOGS_DIR =
   process.env.STUDIO_LOGS_DIR?.trim() || path.join(STUDIO_CONFIG_DIR, "logs");
 export const STUDIO_LOGS_DB_PATH = path.join(STUDIO_LOGS_DIR, "logs.db");
 export const STUDIO_CLAUDE_HOME_DIR = path.join(STUDIO_CONFIG_DIR, "claude-home");
+export const STUDIO_CODEX_HOME_DIR = path.join(STUDIO_CONFIG_DIR, "codex-home");
 
 function resolveActiveConfigDir(): string {
   return process.env.STUDIO_CONFIG_DIR?.trim() || STUDIO_CONFIG_DIR;
@@ -327,6 +371,86 @@ export function syncClaudeRuntimeMirror(claudeCode: StudioRuntimeConfig["claudeC
   claudeCode.authMode = mirror.authMode;
   claudeCode.defaultModel = mirror.defaultModel;
   claudeCode.models = mirror.models;
+}
+
+function resolveDefaultOpenAiCompatProfileEffective(
+  openAiCompat: StudioRuntimeConfig["openAiCompat"],
+): {
+  baseUrl: string;
+  baseUrlSource: ApiKeySource;
+  apiKey: string;
+  apiKeySource: ApiKeySource;
+  defaultModel: string;
+  models: OpenAiCompatModelOption[];
+} {
+  const profiles = openAiCompat.profiles ?? [];
+  const active =
+    (openAiCompat.defaultProfileId
+      ? profiles.find((p) => p.id === openAiCompat.defaultProfileId)
+      : undefined) ?? profiles[0];
+  const envBase = normalizeOpenAiCompatBaseUrl(
+    openAiCompat.envBaseUrl ?? TOKEN_PLAN_ENDPOINTS.openaiBaseUrl,
+  );
+  const envKey = (openAiCompat.envApiKey ?? "").trim();
+
+  if (!active) {
+    const models = getDefaultAlibabaCompatModels();
+    return {
+      baseUrl: "",
+      baseUrlSource: "none",
+      apiKey: "",
+      apiKeySource: "none",
+      defaultModel: models[0]?.id || "qwen4-max-preview",
+      models,
+    };
+  }
+
+  const storedBase = normalizeOpenAiCompatBaseUrl(active.baseUrl ?? "");
+  const baseUrl = storedBase || (active.id === "default" ? envBase : "");
+  const baseUrlSource: ApiKeySource = storedBase
+    ? "config"
+    : active.id === "default" && envBase
+      ? "env"
+      : "none";
+
+  const storedKey = (active.apiKey ?? "").trim();
+  const baseOrigin = tryGetOpenAiCompatUrlOrigin(baseUrl);
+  const envOrigin = tryGetOpenAiCompatUrlOrigin(envBase);
+  const allowEnvKey =
+    active.id === "default" &&
+    !storedKey &&
+    Boolean(envKey) &&
+    Boolean(baseOrigin) &&
+    baseOrigin === envOrigin;
+  const apiKey = storedKey || (allowEnvKey ? envKey : "");
+  const apiKeySource: ApiKeySource = storedKey ? "config" : allowEnvKey ? "env" : "none";
+
+  const models =
+    Array.isArray(active.models) && active.models.length > 0
+      ? active.models.map((m) => ({ ...m }))
+      : getDefaultAlibabaCompatModels();
+  const defaultModel = active.defaultModel?.trim() || models[0]?.id || "qwen4-max-preview";
+
+  return {
+    baseUrl,
+    baseUrlSource,
+    apiKey,
+    apiKeySource,
+    defaultModel,
+    models,
+  };
+}
+
+export function syncOpenAiCompatRuntimeMirror(
+  openAiCompat: StudioRuntimeConfig["openAiCompat"],
+): void {
+  const mirror = resolveDefaultOpenAiCompatProfileEffective(openAiCompat);
+  openAiCompat.baseUrl = mirror.baseUrl;
+  openAiCompat.baseUrlSource = mirror.baseUrlSource;
+  openAiCompat.apiKey = mirror.apiKey;
+  openAiCompat.apiKeySource = mirror.apiKeySource;
+  openAiCompat.defaultModel = mirror.defaultModel;
+  openAiCompat.models = mirror.models;
 }
 
 export function initRuntimeConfig(): StudioRuntimeConfig {
@@ -606,6 +730,100 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
   };
   syncClaudeRuntimeMirror(claudeCodeState);
 
+  const envOpenAiBase = normalizeOpenAiCompatBaseUrl(TOKEN_PLAN_ENDPOINTS.openaiBaseUrl);
+  const hasExplicitOpenAiProfiles = Array.isArray(stored.openAiCompat?.profiles);
+  const legacyOpenAiDefaultModel =
+    (!stored.defaultAdapter || stored.defaultAdapter === "codex") && stored.defaultModel?.trim()
+      ? stored.defaultModel.trim()
+      : "qwen4-max-preview";
+
+  let openAiCompatProfiles: StoredOpenAiCompatProfile[] = [];
+  if (hasExplicitOpenAiProfiles) {
+    const seenIds = new Set<string>();
+    for (const rawProf of stored.openAiCompat!.profiles!) {
+      if (!rawProf || typeof rawProf !== "object") continue;
+      const id = String(rawProf.id ?? "").trim();
+      if (!id || !SAFE_OPENAI_COMPAT_PROFILE_ID_RE.test(id) || seenIds.has(id)) continue;
+      seenIds.add(id);
+      const rawBase = normalizeOpenAiCompatBaseUrl(String(rawProf.baseUrl ?? ""));
+      const adapter = resolveOpenAiCompatGatewayAdapter(
+        rawBase || (id === "default" ? envOpenAiBase : ""),
+        rawProf.providerId,
+      );
+      const baseUrl = rawBase
+        ? (adapter.normalizeBaseUrl?.(rawBase) ?? rawBase)
+        : id === "default"
+          ? envOpenAiBase
+          : "";
+      const label =
+        typeof rawProf.label === "string" && rawProf.label.trim()
+          ? rawProf.label.trim().slice(0, 80)
+          : adapter.label || (id === "default" ? "Alibaba Token Plan" : id);
+      const models =
+        Array.isArray(rawProf.models) && rawProf.models.length > 0
+          ? rawProf.models.map((m) => ({ ...m }))
+          : adapter.id === "alibaba"
+            ? getDefaultAlibabaCompatModels()
+            : [];
+      const defaultModel =
+        rawProf.defaultModel?.trim() || models[0]?.id || "qwen4-max-preview";
+      const enabledModels = normalizeEnabledListPreserveEmpty(rawProf.enabledModels);
+      openAiCompatProfiles.push({
+        id,
+        label,
+        providerId: adapter.id,
+        baseUrl,
+        apiKey: typeof rawProf.apiKey === "string" ? rawProf.apiKey.trim() : "",
+        defaultModel,
+        models,
+        ...(enabledModels !== undefined ? { enabledModels } : {}),
+        ...(typeof rawProf.createdAt === "number" ? { createdAt: rawProf.createdAt } : {}),
+        ...(typeof rawProf.updatedAt === "number" ? { updatedAt: rawProf.updatedAt } : {}),
+      });
+    }
+  } else {
+    const hasLegacyOpenAi = Boolean(envApiKey || storedApiKey);
+    if (hasLegacyOpenAi) {
+      const models = getDefaultAlibabaCompatModels();
+      const seededDefaultModel = models.some((m) => m.id === legacyOpenAiDefaultModel)
+        ? legacyOpenAiDefaultModel
+        : (models[0]?.id ?? legacyOpenAiDefaultModel);
+      openAiCompatProfiles = [
+        {
+          id: "default",
+          label: "Alibaba Token Plan",
+          providerId: "alibaba",
+          baseUrl: envOpenAiBase,
+          apiKey: storedApiKey,
+          defaultModel: seededDefaultModel,
+          models,
+          enabledModels: enabledModelsByProvider.codex ?? null,
+        },
+      ];
+    }
+  }
+
+  const storedOpenAiDefaultId = stored.openAiCompat?.defaultProfileId?.trim();
+  const openAiDefaultProfileId =
+    storedOpenAiDefaultId && openAiCompatProfiles.some((p) => p.id === storedOpenAiDefaultId)
+      ? storedOpenAiDefaultId
+      : openAiCompatProfiles[0]?.id;
+
+  const openAiCompatState: StudioRuntimeConfig["openAiCompat"] = {
+    hasExplicitProfiles: hasExplicitOpenAiProfiles,
+    defaultProfileId: openAiDefaultProfileId,
+    profiles: openAiCompatProfiles,
+    envBaseUrl: envOpenAiBase,
+    envApiKey: envApiKey,
+    baseUrl: "",
+    baseUrlSource: "none",
+    apiKey: "",
+    apiKeySource: "none",
+    defaultModel: legacyOpenAiDefaultModel,
+    models: getDefaultAlibabaCompatModels(),
+  };
+  syncOpenAiCompatRuntimeMirror(openAiCompatState);
+
   return {
     port,
     authToken,
@@ -640,6 +858,7 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     egressProxySource,
     egressProxyRequired,
     claudeCode: claudeCodeState,
+    openAiCompat: openAiCompatState,
     sfHub: {
       url: envSfUrl || fallbackSfUrl || "http://127.0.0.1:8090",
       token: envSfToken || fallbackSfToken,
@@ -714,6 +933,33 @@ export function refreshRuntimeSecretsFromEnv(config: StudioRuntimeConfig): void 
     config.claudeCode.defaultProfileId = "default";
   }
   syncClaudeRuntimeMirror(config.claudeCode);
+
+  config.openAiCompat.envBaseUrl = normalizeOpenAiCompatBaseUrl(TOKEN_PLAN_ENDPOINTS.openaiBaseUrl);
+  config.openAiCompat.envApiKey = envApiKey;
+  if (
+    !config.openAiCompat.hasExplicitProfiles &&
+    (!config.openAiCompat.profiles || config.openAiCompat.profiles.length === 0) &&
+    (envApiKey || storedApiKey)
+  ) {
+    const models = getDefaultAlibabaCompatModels();
+    config.openAiCompat.profiles = [
+      {
+        id: "default",
+        label: "Alibaba Token Plan",
+        providerId: "alibaba",
+        baseUrl: config.openAiCompat.envBaseUrl,
+        apiKey: storedApiKey,
+        defaultModel:
+          config.defaultAdapter === "codex" && config.defaultModel?.trim()
+            ? config.defaultModel.trim()
+            : "qwen4-max-preview",
+        models,
+        enabledModels: config.enabledModelsByProvider.codex ?? null,
+      },
+    ];
+    config.openAiCompat.defaultProfileId = "default";
+  }
+  syncOpenAiCompatRuntimeMirror(config.openAiCompat);
 
   const envSfUrl = process.env.SF_HUB_URL?.trim().replace(/\/+$/, "");
   const envSfToken = process.env.SF_HUB_TOKEN?.trim();

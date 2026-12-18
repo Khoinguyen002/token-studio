@@ -714,7 +714,7 @@ function ClaudeProfileEditor({
         onToast(`Đã lưu profile "${trimmedLabel}".`, "success");
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Không lưu được profile Claude Code.", "error");
+      onToast(err instanceof Error ? err.message : "Không lưu được profile Anthropic Compat.", "error");
     } finally {
       setBusy(null);
     }
@@ -1392,7 +1392,7 @@ export function ClaudeCodeSettingsCard({
       const res = await api.setDefaultClaudeCodeProfile({ profileId: profile.id });
       onStatusChange?.(res.status);
       await onSaved?.();
-      onToast(`Đã đặt "${profile.label}" làm profile mặc định cho Claude Code.`, "success");
+      onToast(`Đã đặt "${profile.label}" làm profile mặc định cho Anthropic Compat.`, "success");
     } catch (err) {
       onToast(
         err instanceof Error ? err.message : "Không đổi được profile mặc định.",
@@ -1454,7 +1454,7 @@ export function ClaudeCodeSettingsCard({
           <img src={claudeLogo} alt="" className="w-4 h-4 shrink-0" />
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-xs font-semibold text-zinc-100">Claude Code</span>
+              <span className="text-xs font-semibold text-zinc-100">Anthropic Compat</span>
               <span
                 className={cn(
                   "inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full border shrink-0",

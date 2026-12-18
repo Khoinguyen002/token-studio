@@ -1,4 +1,3 @@
-import alibabaLogo from "@lobehub/icons-static-svg/icons/alibabacloud-color.svg";
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
@@ -13,6 +12,7 @@ import type {
   ClaudeCodeStatus,
   CodexOpenAiAccountSummary,
   CodexOpenAiStatus,
+  OpenAiCompatStatus,
   TokenPlanModel,
 } from "@studio/protocol";
 import {
@@ -29,7 +29,6 @@ import {
   Plus,
   RefreshCw,
   Save,
-  ShieldCheck,
   XCircle,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -38,6 +37,7 @@ import { mergeAgyAccountQuotas, mergeAgyQuota } from "../lib/agy-quota-merge";
 import { cn } from "../lib/cn";
 import { AgyOrchestratorConfigPanel } from "./AgyOrchestratorConfigPanel";
 import { ClaudeCodeSettingsCard } from "./ClaudeCodeSettingsCard";
+import { OpenAiCompatSettingsCard } from "./OpenAiCompatSettingsCard";
 import { ProviderModelsPickerSection } from "./ProviderModelsPickerSection";
 import type { RuntimeProviderTab } from "./SettingsModal";
 import type { NotifyFn } from "./ToastViewport";
@@ -69,6 +69,12 @@ export interface RuntimeSettingsTabProps {
   claudeCodeQuotaLoading?: boolean;
   onRefreshClaudeCodeQuota?: (force?: boolean, profileId?: string) => void;
   onClaudeCodeStatusChange?: (status: ClaudeCodeStatus) => void;
+  openAiCompatStatus?: OpenAiCompatStatus | null;
+  openAiCompatLoading?: boolean;
+  onRefreshOpenAiCompat?: (force?: boolean) => void;
+  openAiCompatQuotaLoading?: boolean;
+  onRefreshOpenAiCompatQuota?: (force?: boolean, profileId?: string) => void;
+  onOpenAiCompatStatusChange?: (status: OpenAiCompatStatus) => void;
   onSaved: () => Promise<void>;
   onToast: NotifyFn;
 }
@@ -77,10 +83,11 @@ type StatusTone = "emerald" | "amber" | "rose" | "neutral";
 
 function ProviderLogo({ src, className }: { src: string; className?: string }) {
   if (src === chatGptLogo) {
+    const hasCustomTextColor = Boolean(className && /\btext-/.test(className));
     return (
       <span
         aria-hidden="true"
-        className={cn("inline-block bg-current text-zinc-100", className)}
+        className={cn("inline-block bg-current", !hasCustomTextColor && "text-zinc-100", className)}
         style={{
           mask: `url("${src}") center / contain no-repeat`,
           WebkitMask: `url("${src}") center / contain no-repeat`,
@@ -248,6 +255,12 @@ export function RuntimeSettingsTab({
   claudeCodeQuotaLoading = false,
   onRefreshClaudeCodeQuota,
   onClaudeCodeStatusChange,
+  openAiCompatStatus = null,
+  openAiCompatLoading = false,
+  onRefreshOpenAiCompat,
+  openAiCompatQuotaLoading = false,
+  onRefreshOpenAiCompatQuota,
+  onOpenAiCompatStatusChange,
   onSaved,
   onToast,
 }: RuntimeSettingsTabProps) {
@@ -936,10 +949,13 @@ export function RuntimeSettingsTab({
 
   const claudeProfiles = claudeCodeStatus?.profiles ?? [];
   const configuredClaudeCount = claudeProfiles.filter((p) => p.configured).length;
+  const openAiCompatProfiles = openAiCompatStatus?.profiles ?? [];
+  const configuredOpenAiCompatCount = openAiCompatProfiles.filter((p) => p.configured).length;
   const providerTiles: Array<{
     id: RuntimeProviderTab;
     label: string;
     logo: string;
+    logoClassName?: string;
     ready: boolean;
     subtext: string;
   }> = [
@@ -969,7 +985,7 @@ export function RuntimeSettingsTab({
     },
     {
       id: "claude-code",
-      label: "Claude Code",
+      label: "Anthropic Compat",
       logo: claudeLogo,
       ready: configuredClaudeCount > 0,
       subtext:
@@ -981,10 +997,16 @@ export function RuntimeSettingsTab({
     },
     {
       id: "codex",
-      label: "Alibaba",
-      logo: alibabaLogo,
-      ready: Boolean(settings?.apiKeyConfigured),
-      subtext: alibabaSourceLabel,
+      label: "OpenAI Compat",
+      logo: chatGptLogo,
+      logoClassName: "text-emerald-300",
+      ready: configuredOpenAiCompatCount > 0 || Boolean(settings?.apiKeyConfigured),
+      subtext:
+        openAiCompatProfiles.length > 0
+          ? `${configuredOpenAiCompatCount}/${openAiCompatProfiles.length} profile`
+          : openAiCompatStatus?.installed === false
+            ? "CLI chưa cài"
+            : alibabaSourceLabel,
     },
   ];
 
@@ -1014,7 +1036,7 @@ export function RuntimeSettingsTab({
                       : "bg-agy-surface/40 border-white/[0.07] hover:bg-agy-surface/70 text-zinc-400 hover:text-zinc-200",
                   )}
                 >
-                  <ProviderLogo src={tile.logo} className="w-4 h-4 shrink-0" />
+                  <ProviderLogo src={tile.logo} className={cn("w-4 h-4 shrink-0", tile.logoClassName)} />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="text-xs font-semibold truncate">{tile.label}</span>
@@ -1588,35 +1610,19 @@ export function RuntimeSettingsTab({
             />
           )}
 
-          {/* 1D. Alibaba Token Plan (compact single-row card) */}
+          {/* 1D. OpenAI Compat (Codex CLI · Đa profile) */}
           {selectedProvider === "codex" && (
-            <div className="rounded-xl bg-agy-surface/70 border border-white/[0.08] px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <ProviderLogo src={alibabaLogo} className="w-4 h-4 shrink-0" />
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-xs font-semibold text-zinc-100">Alibaba Token Plan</span>
-                    {settings && (
-                      <StatusPill
-                        tone={settings.apiKeyConfigured ? "emerald" : "rose"}
-                        label={alibabaSourceLabel}
-                      />
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10.5px] text-zinc-500 mt-0.5">
-                    <span className="font-mono">env: TOKEN_PLAN_API_KEY</span>
-                    <span className="inline-flex items-center gap-1">
-                      <ShieldCheck className="w-3 h-3 text-zinc-400" />
-                      <span>
-                        {settings?.authMode === "cf-access"
-                          ? "Cloudflare Access"
-                          : "Local Studio Token"}
-                      </span>
-                    </span>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <OpenAiCompatSettingsCard
+              status={openAiCompatStatus ?? null}
+              loading={openAiCompatLoading}
+              quotaLoading={openAiCompatQuotaLoading}
+              nightDiscountActive={nightDiscountActive}
+              onRefreshStatus={onRefreshOpenAiCompat}
+              onRefreshQuota={onRefreshOpenAiCompatQuota}
+              onStatusChange={onOpenAiCompatStatusChange}
+              onSaved={onSaved}
+              onToast={onToast}
+            />
           )}
         </div>
       )}
@@ -1634,6 +1640,10 @@ export function RuntimeSettingsTab({
         claudeCodeLoading={claudeCodeLoading}
         onRefreshClaudeCode={onRefreshClaudeCode}
         onClaudeCodeStatusChange={onClaudeCodeStatusChange}
+        openAiCompatStatus={openAiCompatStatus}
+        openAiCompatLoading={openAiCompatLoading}
+        onRefreshOpenAiCompat={onRefreshOpenAiCompat}
+        onOpenAiCompatStatusChange={onOpenAiCompatStatusChange}
         agyStatus={agyHubStatus ?? agyStatus}
         agyStatusLoading={agyStatusLoading || agyHubBusy === "refresh"}
         onRefreshAgyStatus={(force) => {

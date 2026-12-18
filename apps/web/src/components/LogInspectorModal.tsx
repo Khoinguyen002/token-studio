@@ -783,7 +783,7 @@ export function LogInspectorModal({
                   <div>
                     {scopeCurrentSession && stats && stats.llmRequestsCount > 0
                       ? `Phiên hiện tại chưa có request nào (có ${stats.llmRequestsCount} request ở các phiên khác).`
-                      : "Chưa có LLM wire request nào. Gửi 1 prompt để bắt toàn bộ HTTP request/response tới Alibaba Token Plan."}
+                      : "Chưa có LLM wire request nào. Gửi 1 prompt để bắt toàn bộ HTTP request/response tới gateway."}
                   </div>
                   {scopeCurrentSession && stats && stats.llmRequestsCount > 0 && (
                     <Button

@@ -1,0 +1,197 @@
+import {
+  CreateOpenAiCompatProfileBodySchema,
+  OpenAiCompatFetchModelsBodySchema,
+  OpenAiCompatTestBodySchema,
+  SetDefaultOpenAiCompatProfileBodySchema,
+  UpdateOpenAiCompatProfileBodySchema,
+} from "@studio/protocol";
+import type { Context, Hono } from "hono";
+import { OpenAiCompatServiceError } from "../openai-compat/service.js";
+import type { ServerDeps } from "./deps.js";
+
+function mapServiceErrorStatus(err: unknown): 400 | 404 | 409 | 500 {
+  if (err instanceof OpenAiCompatServiceError) {
+    if (err.status === 404 || err.status === 409 || err.status === 500) {
+      return err.status;
+    }
+  }
+  return 400;
+}
+
+export function registerOpenAiCompatRoutes(app: Hono, deps: ServerDeps): void {
+  app.get("/api/openai-compat/status", async (c) => {
+    const svc = deps.openAiCompatService;
+    if (!svc) {
+      return c.json({ error: "OpenAI Compat service is not initialized." }, 503);
+    }
+    const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const profileId = c.req.query("profileId")?.trim() || undefined;
+    try {
+      const status = await svc.getStatus({ force, profileId });
+      return c.json({ status });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        mapServiceErrorStatus(err),
+      );
+    }
+  });
+
+  app.post("/api/openai-compat/profiles", async (c) => {
+    const svc = deps.openAiCompatService;
+    if (!svc) {
+      return c.json({ error: "OpenAI Compat service is not initialized." }, 503);
+    }
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = CreateOpenAiCompatProfileBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    try {
+      const status = await svc.createProfile(parsed.data);
+      return c.json({ status }, 201);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        mapServiceErrorStatus(err),
+      );
+    }
+  });
+
+  const handleUpdateProfile = async (c: Context) => {
+    const svc = deps.openAiCompatService;
+    if (!svc) {
+      return c.json({ error: "OpenAI Compat service is not initialized." }, 503);
+    }
+    const profileId = c.req.param("id")?.trim() ?? "";
+    if (!profileId) {
+      return c.json({ error: "profileId is required." }, 400);
+    }
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = UpdateOpenAiCompatProfileBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    try {
+      const status = await svc.updateProfile(profileId, parsed.data);
+      return c.json({ status });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        mapServiceErrorStatus(err),
+      );
+    }
+  };
+
+  app.patch("/api/openai-compat/profiles/:id", handleUpdateProfile);
+  app.put("/api/openai-compat/profiles/:id", handleUpdateProfile);
+
+  app.delete("/api/openai-compat/profiles/:id", async (c) => {
+    const svc = deps.openAiCompatService;
+    if (!svc) {
+      return c.json({ error: "OpenAI Compat service is not initialized." }, 503);
+    }
+    const profileId = c.req.param("id")?.trim() ?? "";
+    if (!profileId) {
+      return c.json({ error: "profileId is required." }, 400);
+    }
+    try {
+      const status = await svc.deleteProfile(profileId);
+      return c.json({ status });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        mapServiceErrorStatus(err),
+      );
+    }
+  });
+
+  app.post("/api/openai-compat/profiles/default", async (c) => {
+    const svc = deps.openAiCompatService;
+    if (!svc) {
+      return c.json({ error: "OpenAI Compat service is not initialized." }, 503);
+    }
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = SetDefaultOpenAiCompatProfileBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    try {
+      const status = await svc.setDefaultProfile(parsed.data.profileId);
+      return c.json({ status });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        mapServiceErrorStatus(err),
+      );
+    }
+  });
+
+  app.post("/api/openai-compat/profiles/:id/sync-models", async (c) => {
+    const svc = deps.openAiCompatService;
+    if (!svc) {
+      return c.json({ error: "OpenAI Compat service is not initialized." }, 503);
+    }
+    const profileId = c.req.param("id")?.trim() ?? "";
+    if (!profileId) {
+      return c.json({ error: "profileId is required." }, 400);
+    }
+    try {
+      const result = await svc.syncProfileModels(profileId);
+      return c.json(result);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        mapServiceErrorStatus(err),
+      );
+    }
+  });
+
+  app.post("/api/openai-compat/test", async (c) => {
+    const svc = deps.openAiCompatService;
+    if (!svc) {
+      return c.json({ error: "OpenAI Compat service is not initialized." }, 503);
+    }
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = OpenAiCompatTestBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    const result = await svc.testConnection(parsed.data);
+    return c.json(result, result.ok ? 200 : 400);
+  });
+
+  app.post("/api/openai-compat/models/fetch", async (c) => {
+    const svc = deps.openAiCompatService;
+    if (!svc) {
+      return c.json({ error: "OpenAI Compat service is not initialized." }, 503);
+    }
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = OpenAiCompatFetchModelsBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+    const result = await svc.fetchModels(parsed.data);
+    return c.json(result, result.ok ? 200 : 400);
+  });
+
+  app.get("/api/openai-compat/quota", async (c) => {
+    const svc = deps.openAiCompatService;
+    if (!svc) {
+      return c.json({ error: "OpenAI Compat service is not initialized." }, 503);
+    }
+    const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const all = c.req.query("all") === "1" || c.req.query("all") === "true";
+    const profileId = c.req.query("profileId")?.trim() || undefined;
+    if (all) {
+      const quotas = await svc.getAllQuotas({ force });
+      const defaultId = svc.getDefaultProfileId() ?? Object.keys(quotas)[0];
+      return c.json({
+        quota: defaultId ? quotas[defaultId] : await svc.getQuota({ force }),
+        quotas,
+      });
+    }
+    const quota = await svc.getQuota({ force, profileId });
+    return c.json({ quota });
+  });
+}

@@ -130,6 +130,10 @@ export class AcpAdapter implements AgentEngine {
       childEnv.ANTHROPIC_BASE_URL = TOKEN_PLAN_ENDPOINTS.anthropicBaseUrl;
     }
 
+    if (signal.aborted) {
+      return { externalSessionId: input.externalSessionId, aborted: true };
+    }
+
     const child = spawn(binaryPath, args, {
       cwd: input.workspaceRoot,
       env: childEnv,
@@ -177,6 +181,9 @@ export class AcpAdapter implements AgentEngine {
       killProcessTree(child, 1500);
     };
     signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) {
+      onAbort();
+    }
 
     const handleLine = (line: string) => {
       let msg: JsonRpcMessage;
@@ -308,6 +315,9 @@ export class AcpAdapter implements AgentEngine {
       });
       acpSessionId = String(sessionRes.sessionId ?? acpSessionId ?? input.sessionId);
 
+      if (aborted || signal.aborted) {
+        return { externalSessionId: undefined, aborted: true };
+      }
       const promptText = formatPromptWithContext(input.prompt, input.attachedContext, {
         remoteNode: Boolean(input.nodeMcp),
       });

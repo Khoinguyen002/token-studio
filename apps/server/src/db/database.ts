@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 21;
+const CURRENT_SCHEMA_VERSION = 22;
 
 const SELF_HISTORY_TOOL_RE =
   /(?:^|:)(?:conversation_(?:search|read_turn)|search_conversations|get_conversation|read_conversation_turn)$/i;
@@ -246,6 +246,19 @@ function backfillLegacyClaudeExternalAccountId(db: DatabaseSync): void {
       AND (
         external_session_adapter_id = 'claude-code'
         OR (external_session_adapter_id IS NULL AND adapter_id = 'claude-code')
+      );
+  `);
+}
+
+function backfillLegacyCodexExternalAccountId(db: DatabaseSync): void {
+  db.exec(`
+    UPDATE sessions
+    SET external_session_account_id = 'default'
+    WHERE external_session_id IS NOT NULL
+      AND external_session_account_id IS NULL
+      AND (
+        external_session_adapter_id = 'codex'
+        OR (external_session_adapter_id IS NULL AND adapter_id = 'codex')
       );
   `);
 }
@@ -732,6 +745,10 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
       if (currentVersion < 21) {
         ensureQueuedMessageContextColumns(db);
         backfillLegacyClaudeExternalAccountId(db);
+      }
+
+      if (currentVersion < 22) {
+        backfillLegacyCodexExternalAccountId(db);
       }
 
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);

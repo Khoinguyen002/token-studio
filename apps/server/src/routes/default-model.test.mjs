@@ -16,7 +16,7 @@ test("Project default_adapter & default_thinking_level persist in DB v18 and res
   const dbPath = path.join(tmpRoot, "studio.db");
   const db = openStudioDatabase(dbPath);
   const versionRow = db.prepare("PRAGMA user_version").get();
-  assert.equal(Number(versionRow.user_version), 21);
+  assert.equal(Number(versionRow.user_version), 22);
 
   const repo = new StudioRepository(db);
   const registry = new AdapterRegistry({

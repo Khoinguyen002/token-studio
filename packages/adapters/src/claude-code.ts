@@ -436,6 +436,9 @@ export class ClaudeCodeAdapter implements AgentEngine {
     };
 
     try {
+      if (signal.aborted) {
+        return { externalSessionId: input.externalSessionId, aborted: true };
+      }
       const child = spawn(binaryPath, args, {
         cwd: input.workspaceRoot,
         env: childEnv,
@@ -474,6 +477,9 @@ export class ClaudeCodeAdapter implements AgentEngine {
         killProcessTree(child);
       };
       signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) {
+        onAbort();
+      }
 
       const handleLine = (line: string) => {
         let data: ClaudeStreamPayload;

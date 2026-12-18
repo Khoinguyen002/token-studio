@@ -10,10 +10,12 @@ import { AgyAcpRuntimeManager } from "./agy/runtime-manager.js";
 import { CloudflareAccessVerifier } from "./auth/cf-access.js";
 import { CodexOpenAiService } from "./codex-openai/service.js";
 import { ClaudeCodeService } from "./claude-code/service.js";
+import { OpenAiCompatService } from "./openai-compat/service.js";
 import {
   CONVERSATIONS_ROOT,
   initRuntimeConfig,
   STUDIO_CLAUDE_HOME_DIR,
+  STUDIO_CODEX_HOME_DIR,
   STUDIO_CONFIG_DIR,
   loadStoredConfig,
   STUDIO_DB_PATH,
@@ -42,6 +44,7 @@ import { registerApiAuthMiddleware } from "./routes/auth-middleware.js";
 import { registerAgyRoutes } from "./routes/agy.js";
 import { registerClaudeCodeRoutes } from "./routes/claude-code.js";
 import { registerCodexOpenAiRoutes } from "./routes/codex-openai.js";
+import { registerOpenAiCompatRoutes } from "./routes/openai-compat.js";
 import type { ServerDeps } from "./routes/deps.js";
 import { registerLogRoutes } from "./routes/logs.js";
 import { registerMetaRoutes } from "./routes/meta.js";
@@ -174,6 +177,11 @@ const redactContext: RedactContext = {
     }
     addClaudeSecret(config.claudeCode.envAuthToken);
     addClaudeSecret(config.claudeCode.authToken);
+    for (const prof of config.openAiCompat?.profiles ?? []) {
+      addClaudeSecret(prof.apiKey);
+    }
+    addClaudeSecret(config.openAiCompat?.envApiKey);
+    addClaudeSecret(config.openAiCompat?.apiKey);
     if (config.authToken) {
       out.push({ value: config.authToken, mask: "[REDACTED_STUDIO_TOKEN]" });
     }
@@ -387,6 +395,14 @@ const claudeCodeService = new ClaudeCodeService({
   loggerBus,
 });
 
+const openAiCompatService = new OpenAiCompatService({
+  config,
+  codexHomeDir: STUDIO_CODEX_HOME_DIR,
+  profilesRoot: path.join(STUDIO_CONFIG_DIR, "codex-profiles"),
+  cacheFilePath: path.join(STUDIO_CONFIG_DIR, "openai-compat-cache.json"),
+  loggerBus,
+});
+
 const conversationsMcpServer = new ConversationsMcpServer({
   portProvider: getListeningPort,
   repo,
@@ -421,6 +437,7 @@ const subagentManager = new SubagentManager({
   agyManager,
   codexOpenAiService,
   claudeCodeService,
+  openAiCompatService,
   taskManager,
   scheduleManager,
   modelCatalog,
@@ -449,12 +466,20 @@ sessionManager.setTaskServices({
   agyManager,
   codexOpenAiService,
   claudeCodeService,
+  openAiCompatService,
 });
 
 claudeCodeService.setLifecycleHooks({
   hasActiveTurnForProfile: (profileId) => sessionManager.hasActiveTurnForClaudeProfile(profileId),
   onInvalidateProfileSessions: (profileId) =>
     repo.invalidateExternalSessionsForAccount("claude-code", profileId),
+});
+
+openAiCompatService.setLifecycleHooks({
+  hasActiveTurnForProfile: (profileId) =>
+    sessionManager.hasActiveTurnForOpenAiCompatProfile(profileId),
+  onInvalidateProfileSessions: (profileId) =>
+    repo.invalidateExternalSessionsForAccount("codex", profileId),
 });
 
 const allowedHostSet = new Set(config.allowedHosts);
@@ -494,6 +519,7 @@ const deps: ServerDeps = {
   agyManager,
   codexOpenAiService,
   claudeCodeService,
+  openAiCompatService,
   infisicalSecrets,
   registry,
   logStore,
@@ -525,6 +551,7 @@ registerMetaRoutes(app, deps);
 registerAgyRoutes(app, deps);
 registerCodexOpenAiRoutes(app, deps);
 registerClaudeCodeRoutes(app, deps);
+registerOpenAiCompatRoutes(app, deps);
 registerProjectRoutes(app, deps);
 registerSessionRoutes(app, deps);
 registerTaskRoutes(app, deps);
