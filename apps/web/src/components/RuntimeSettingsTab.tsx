@@ -164,14 +164,14 @@ function QuotaMeter({
         : pct >= 15
           ? "bg-gradient-to-r from-amber-500 to-amber-300"
           : "bg-gradient-to-r from-rose-500 to-rose-300";
-  const badgeTone =
+  const pctTone =
     disabled || pct === null
-      ? "border-white/[0.08] bg-white/[0.04] text-zinc-500"
+      ? "text-zinc-500"
       : pct >= 50
-        ? "border-emerald-400/20 bg-emerald-500/10 text-emerald-300"
+        ? "text-emerald-300"
         : pct >= 15
-          ? "border-amber-400/20 bg-amber-500/10 text-amber-300"
-          : "border-rose-400/20 bg-rose-500/10 text-rose-300";
+          ? "text-amber-300"
+          : "text-rose-300";
 
   const valueText = disabled
     ? "Disabled"
@@ -191,14 +191,7 @@ function QuotaMeter({
               {resetText}
             </span>
           )}
-          <span
-            className={cn(
-              "inline-flex items-center justify-center min-w-[46px] px-1.5 py-0.5 rounded-md border text-[10px] font-semibold",
-              badgeTone,
-            )}
-          >
-            {valueText}
-          </span>
+          <span className={cn("text-right font-semibold", pctTone)}>{valueText}</span>
         </span>
       </div>
       <div
