@@ -5,10 +5,13 @@ import { Readable } from "node:stream";
 import zlib from "node:zlib";
 import {
   isNightDiscountActive,
+  normalizeEffort,
   normalizeReasoningEffortForModel,
+  resolveEffortSpec,
   TOKEN_PLAN_ENDPOINTS,
   type AdapterId,
   type ClaudeCodeAuthHeaderMode,
+  type EffectiveEffortSpec,
   type LlmCapturedToolCall,
   type LlmProvider,
   type LlmRequestStatus,
@@ -96,6 +99,9 @@ interface EphemeralTokenEntry {
   authHeaderMode?: ClaudeCodeAuthHeaderMode;
   extraHeaders?: Record<string, string>;
   nightDiscountEnabled?: boolean;
+  selectedModelId?: string;
+  selectedModelEffortSpec?: EffectiveEffortSpec;
+  modelEffortSpecs?: Record<string, EffectiveEffortSpec>;
   turnAbortSignal: AbortSignal;
   onLiveEvent?: (event: LlmProxyLiveEvent) => void;
   graceTimer?: NodeJS.Timeout;
@@ -555,10 +561,87 @@ export function hasOpenAiReasoningEffort(body: Record<string, unknown>): boolean
   return false;
 }
 
+export function stripOpenAiReasoningEffortOnly(
+  body: Record<string, unknown>,
+): { body: Record<string, unknown>; stripped: boolean } {
+  let stripped = false;
+  const nextBody: Record<string, unknown> = { ...body };
+  if ("reasoning_effort" in nextBody) {
+    delete nextBody.reasoning_effort;
+    stripped = true;
+  }
+  if (isPlainRecord(nextBody.reasoning) && "effort" in nextBody.reasoning) {
+    const nextReasoning = { ...nextBody.reasoning };
+    delete nextReasoning.effort;
+    if (Object.keys(nextReasoning).length === 0) {
+      delete nextBody.reasoning;
+    } else {
+      nextBody.reasoning = nextReasoning;
+    }
+    stripped = true;
+  }
+  return { body: nextBody, stripped };
+}
+
 export function normalizeOpenAiReasoningRequest(
   body: Record<string, unknown>,
+  opts?: { providerId?: string; effortSpec?: EffectiveEffortSpec },
 ): { body: Record<string, unknown>; mutated: boolean } {
   const model = typeof body.model === "string" ? body.model.trim() : "";
+
+  if (opts?.effortSpec) {
+    if (!opts.effortSpec.supported) {
+      const stripped = stripOpenAiReasoningEffortOnly(body);
+      return { body: stripped.body, mutated: stripped.stripped };
+    }
+
+    let nextBody: Record<string, unknown> = body;
+    let mutated = false;
+
+    if (typeof body.reasoning_effort === "string") {
+      const normalized = normalizeEffort(body.reasoning_effort, opts.effortSpec, {
+        modelId: model || undefined,
+        engine: "codex",
+        providerId: opts.providerId,
+      });
+      if (normalized === undefined) {
+        nextBody = { ...nextBody };
+        delete nextBody.reasoning_effort;
+        mutated = true;
+      } else if (normalized !== body.reasoning_effort) {
+        nextBody = { ...nextBody, reasoning_effort: normalized };
+        mutated = true;
+      }
+    }
+
+    if (isPlainRecord(body.reasoning) && typeof body.reasoning.effort === "string") {
+      const normalized = normalizeEffort(body.reasoning.effort, opts.effortSpec, {
+        modelId: model || undefined,
+        engine: "codex",
+        providerId: opts.providerId,
+      });
+      if (normalized === undefined) {
+        const nextReasoning = { ...body.reasoning };
+        delete nextReasoning.effort;
+        nextBody = { ...(mutated ? nextBody : body) };
+        if (Object.keys(nextReasoning).length === 0) {
+          delete nextBody.reasoning;
+        } else {
+          nextBody.reasoning = nextReasoning;
+        }
+        mutated = true;
+      } else if (normalized !== body.reasoning.effort) {
+        nextBody = {
+          ...(mutated ? nextBody : body),
+          reasoning: { ...body.reasoning, effort: normalized },
+        };
+        mutated = true;
+      }
+    }
+
+    return { body: nextBody, mutated };
+  }
+
   if (!model) {
     return { body, mutated: false };
   }
@@ -606,6 +689,151 @@ export function stripOpenAiReasoningRequest(
 
 export function isReasoningEffortBadRequest(httpStatus: number, errorBody: string): boolean {
   return httpStatus === 400 && /reasoning[._]effort/i.test(errorBody);
+}
+
+export function hasAnthropicEffort(body: Record<string, unknown>): boolean {
+  return isPlainRecord(body.output_config) && typeof body.output_config.effort === "string";
+}
+
+export function stripAnthropicEffortRequest(
+  body: Record<string, unknown>,
+): { body: Record<string, unknown>; stripped: boolean } {
+  if (!isPlainRecord(body.output_config) || !("effort" in body.output_config)) {
+    return { body, stripped: false };
+  }
+  const nextOutputConfig = { ...body.output_config };
+  delete nextOutputConfig.effort;
+  const nextBody: Record<string, unknown> = { ...body };
+  if (Object.keys(nextOutputConfig).length === 0) {
+    delete nextBody.output_config;
+  } else {
+    nextBody.output_config = nextOutputConfig;
+  }
+  return { body: nextBody, stripped: true };
+}
+
+export function normalizeAnthropicEffortRequest(
+  body: Record<string, unknown>,
+  opts?: { providerId?: string; effortSpec?: EffectiveEffortSpec },
+): { body: Record<string, unknown>; mutated: boolean } {
+  if (!hasAnthropicEffort(body)) {
+    return { body, mutated: false };
+  }
+  const model = typeof body.model === "string" ? body.model.trim() : "";
+  const spec =
+    opts?.effortSpec ??
+    (model
+      ? resolveEffortSpec({
+          modelId: model,
+          engine: "claude-code",
+          providerId: opts?.providerId,
+        })
+      : undefined);
+  if (!spec) {
+    return { body, mutated: false };
+  }
+  if (!spec.supported) {
+    const stripped = stripAnthropicEffortRequest(body);
+    return { body: stripped.body, mutated: stripped.stripped };
+  }
+  const outputConfig = body.output_config as Record<string, unknown>;
+  const currentEffort = outputConfig.effort as string;
+  const normalized = normalizeEffort(currentEffort, spec, {
+    modelId: model || undefined,
+    engine: "claude-code",
+    providerId: opts?.providerId,
+  });
+  if (normalized === undefined) {
+    const stripped = stripAnthropicEffortRequest(body);
+    return { body: stripped.body, mutated: stripped.stripped };
+  }
+  if (normalized !== currentEffort) {
+    return {
+      body: {
+        ...body,
+        output_config: {
+          ...outputConfig,
+          effort: normalized,
+        },
+      },
+      mutated: true,
+    };
+  }
+  return { body, mutated: false };
+}
+
+export function isAnthropicEffortBadRequest(httpStatus: number, errorBody: string): boolean {
+  if (httpStatus !== 400) return false;
+  const trimmed = errorBody.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      param?: unknown;
+      error?: { param?: unknown };
+    };
+    const rawParam =
+      typeof parsed?.error?.param === "string"
+        ? parsed.error.param
+        : typeof parsed?.param === "string"
+          ? parsed.param
+          : "";
+    const param = rawParam.trim().toLowerCase();
+    if (param) {
+      if (param === "output_config.format" || param.startsWith("output_config.format.")) {
+        return false;
+      }
+      if (
+        param === "output_config.effort" ||
+        param === "reasoning.effort" ||
+        param === "reasoning_effort" ||
+        param === "effort"
+      ) {
+        return true;
+      }
+      return false;
+    }
+  } catch {
+    // Plain text error body — evaluate strict phrase match below
+  }
+
+  if (/output_config\.format/i.test(trimmed) && !/output_config\.effort/i.test(trimmed)) {
+    return false;
+  }
+  const mentionsEffortField =
+    /(?:output_config\.effort|reasoning[._]effort|["'`]effort["'`]|\beffort\s+(?:level|value|param(?:eter)?|field|mode))/i.test(
+      trimmed,
+    );
+  const indicatesRejection =
+    /(?:invalid|unsupported|unknown|unrecognized|unexpected|extra_forbidden|extra\s+inputs|enum|must\s+be|should\s+be|does\s+not\s+support|not\s+(?:supported|allowed|valid|recognized|permitted|enabled))/i.test(
+      trimmed,
+    );
+  return mentionsEffortField && indicatesRejection;
+}
+
+function resolveProxyEffortSpec(
+  entry: EphemeralTokenEntry,
+  modelId: string,
+  provider: LlmProvider,
+): EffectiveEffortSpec | undefined {
+  if (!modelId) return undefined;
+  if (entry.selectedModelId === modelId && entry.selectedModelEffortSpec !== undefined) {
+    return entry.selectedModelEffortSpec;
+  }
+  if (
+    entry.modelEffortSpecs &&
+    Object.hasOwn(entry.modelEffortSpecs, modelId) &&
+    entry.modelEffortSpecs[modelId] !== undefined
+  ) {
+    return entry.modelEffortSpecs[modelId];
+  }
+  if (entry.providerId) {
+    return resolveEffortSpec({
+      modelId,
+      engine: provider === "anthropic" ? "claude-code" : "codex",
+      providerId: entry.providerId,
+    });
+  }
+  return undefined;
 }
 
 export function isOfficialAnthropicHost(hostname: string): boolean {
@@ -894,6 +1122,9 @@ export class LlmProxyManager {
     authHeaderMode?: ClaudeCodeAuthHeaderMode;
     extraHeaders?: Record<string, string>;
     nightDiscountEnabled?: boolean;
+    selectedModelId?: string;
+    selectedModelEffortSpec?: EffectiveEffortSpec;
+    modelEffortSpecs?: Record<string, EffectiveEffortSpec>;
     turnAbortSignal: AbortSignal;
     onLiveEvent?: (event: LlmProxyLiveEvent) => void;
   }): ProxyConfig {
@@ -913,6 +1144,15 @@ export class LlmProxyManager {
       ...(safeExtraHeaders ? { extraHeaders: safeExtraHeaders } : {}),
       ...(params.nightDiscountEnabled !== undefined
         ? { nightDiscountEnabled: params.nightDiscountEnabled }
+        : {}),
+      ...(params.selectedModelId !== undefined
+        ? { selectedModelId: params.selectedModelId }
+        : {}),
+      ...(params.selectedModelEffortSpec !== undefined
+        ? { selectedModelEffortSpec: params.selectedModelEffortSpec }
+        : {}),
+      ...(params.modelEffortSpecs !== undefined
+        ? { modelEffortSpecs: params.modelEffortSpecs }
         : {}),
       turnAbortSignal: params.turnAbortSignal,
       onLiveEvent: params.onLiveEvent,
@@ -1067,8 +1307,15 @@ export class LlmProxyManager {
 
     let gatewayNormalized = false;
     let retriedWithoutReasoning = false;
+    const reqModelId = typeof parsedReqJson?.model === "string" ? parsedReqJson.model.trim() : "";
+    const effectiveSpec =
+      inference && parsedReqJson ? resolveProxyEffortSpec(entry, reqModelId, provider) : undefined;
+
     if (inference && provider === "openai" && parsedReqJson) {
-      const normalized = normalizeOpenAiReasoningRequest(parsedReqJson);
+      const normalized = normalizeOpenAiReasoningRequest(parsedReqJson, {
+        providerId: entry.providerId,
+        effortSpec: effectiveSpec,
+      });
       if (normalized.mutated) {
         gatewayNormalized = true;
         parsedReqJson = normalized.body;
@@ -1083,10 +1330,20 @@ export class LlmProxyManager {
       parsedReqJson &&
       !isOfficialAnthropicHost(upstreamUrl.hostname)
     ) {
-      const normalized = normalizeAnthropicGatewayRequest(parsedReqJson);
-      if (normalized.mutated) {
+      const gatewayNorm = normalizeAnthropicGatewayRequest(parsedReqJson);
+      if (gatewayNorm.mutated) {
         gatewayNormalized = true;
-        parsedReqJson = normalized.body;
+        parsedReqJson = gatewayNorm.body;
+      }
+      const effortNorm = normalizeAnthropicEffortRequest(parsedReqJson, {
+        providerId: entry.providerId,
+        effortSpec: effectiveSpec,
+      });
+      if (effortNorm.mutated) {
+        gatewayNormalized = true;
+        parsedReqJson = effortNorm.body;
+      }
+      if (gatewayNorm.mutated || effortNorm.mutated) {
         rawBody = Buffer.from(JSON.stringify(parsedReqJson), "utf8");
         outgoingHeaders["content-length"] = String(rawBody.length);
       }
@@ -1277,13 +1534,32 @@ export class LlmProxyManager {
       const firstStatus = opened.res.statusCode ?? 502;
       const firstContentType = String(opened.res.headers["content-type"] ?? "").toLowerCase();
 
+      const retryStrategy =
+        inference && parsedReqJson
+          ? provider === "openai" && hasOpenAiReasoningEffort(parsedReqJson)
+            ? {
+                isEffortError: isReasoningEffortBadRequest,
+                strip: stripOpenAiReasoningRequest,
+                formatWarn: (m?: string) =>
+                  `Upstream rejected reasoning_effort for ${m ?? "model"} (HTTP 400); retrying without reasoning parameters`,
+              }
+            : provider === "anthropic" &&
+                !isOfficialAnthropicHost(upstreamUrl.hostname) &&
+                hasAnthropicEffort(parsedReqJson)
+              ? {
+                  isEffortError: isAnthropicEffortBadRequest,
+                  strip: stripAnthropicEffortRequest,
+                  formatWarn: (m?: string) =>
+                    `Upstream rejected output_config.effort for ${m ?? "model"} (HTTP 400); retrying without effort parameter`,
+                }
+              : null
+          : null;
+
       if (
-        inference &&
-        provider === "openai" &&
+        retryStrategy &&
         parsedReqJson &&
         firstStatus === 400 &&
-        !firstContentType.includes("text/event-stream") &&
-        hasOpenAiReasoningEffort(parsedReqJson)
+        !firstContentType.includes("text/event-stream")
       ) {
         let errBuf: Buffer;
         try {
@@ -1298,15 +1574,15 @@ export class LlmProxyManager {
         }
 
         const errText = errBuf.toString("utf8");
-        if (isReasoningEffortBadRequest(firstStatus, errText) && !combinedSignal.aborted) {
-          const strippedResult = stripOpenAiReasoningRequest(parsedReqJson);
+        if (retryStrategy.isEffortError(firstStatus, errText) && !combinedSignal.aborted) {
+          const strippedResult = retryStrategy.strip(parsedReqJson);
           if (strippedResult.stripped) {
             const requestedModel =
               typeof parsedReqJson.model === "string" ? parsedReqJson.model : undefined;
             this.bus.warn(
               "llm",
               "llm.request.retry_without_reasoning",
-              `Upstream rejected reasoning_effort for ${requestedModel ?? "model"} (HTTP 400); retrying without reasoning parameters`,
+              retryStrategy.formatWarn(requestedModel),
               {
                 traceId: entry.traceId,
                 sessionId: entry.sessionId,

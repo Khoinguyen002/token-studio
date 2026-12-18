@@ -1,4 +1,10 @@
-import { describeClaudePricing, describeOpenAiCompatPricing } from "@studio/protocol";
+import {
+  describeClaudePricing,
+  describeOpenAiCompatPricing,
+  resolveEffortSpec,
+  toEffectiveEffortSpecFromModel,
+  toEffortOptions,
+} from "@studio/protocol";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
@@ -692,18 +698,27 @@ export const ChatComposer = memo(function ChatComposer({
     if (openAiCompatStatus?.models && openAiCompatStatus.models.length > 0) {
       return openAiCompatStatus.models;
     }
-    return models.map((m) => ({
-      id: m.id,
-      label: m.label,
-      vendor: m.vendor,
-      tier: m.tier,
-      description: m.notes,
-      contextWindow: m.contextWindow,
-      supportsVision: m.capabilities.includes("vision"),
-      supportsReasoningEffort: m.capabilities.includes("reasoning"),
-      nightDiscountPercent: m.nightDiscountPercent,
-      source: m.source,
-    }));
+    return models.map((m) => {
+      const spec = resolveEffortSpec({
+        modelId: m.id,
+        engine: "codex",
+        providerId: "alibaba",
+      });
+      return {
+        id: m.id,
+        label: m.label,
+        vendor: m.vendor,
+        tier: m.tier,
+        description: m.notes,
+        contextWindow: m.contextWindow,
+        supportsVision: m.capabilities.includes("vision"),
+        supportsReasoningEffort: spec.supported,
+        thinkingLevels: spec.supported ? toEffortOptions(spec.levels) : [],
+        ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+        nightDiscountPercent: m.nightDiscountPercent,
+        source: m.source,
+      };
+    });
   }, [activeOpenAiCompatProfile, openAiCompatStatus, models]);
 
   const openAiCompatProfileEnabledIds = activeOpenAiCompatProfile
@@ -787,19 +802,29 @@ export const ChatComposer = memo(function ChatComposer({
   const activeCodexOpenAiModelMeta = codexOpenAiModels.find((m) => m.id === model);
   const activeClaudeCodeModelMeta = claudeCodeModels.find((m) => m.id === model);
   const activeOpenAiCompatModelMeta = openAiCompatModels.find((m) => m.id === model);
+  const activeClaudeEffortSpec = activeClaudeCodeModelMeta
+    ? toEffectiveEffortSpecFromModel(activeClaudeCodeModelMeta, {
+        engine: "claude-code",
+        providerId: activeClaudeProfile?.providerId ?? claudeCodeStatus?.providerId,
+      })
+    : null;
+  const activeOpenAiCompatEffortSpec = activeOpenAiCompatModelMeta
+    ? toEffectiveEffortSpecFromModel(activeOpenAiCompatModelMeta, {
+        engine: "codex",
+        providerId: activeOpenAiCompatProfile?.providerId ?? openAiCompatStatus?.providerId,
+      })
+    : null;
   const activeModelThinkingLevels: Array<{ value: string; name: string; description?: string }> =
     isAgyAcp
       ? getModelThinkingLevels(activeAgyModelMeta)
       : isCodexOpenAi
         ? (activeCodexOpenAiModelMeta?.thinkingLevels ?? [])
         : isClaudeCode
-          ? (activeClaudeCodeModelMeta?.supportsEffort === false
-              ? []
-              : (activeClaudeCodeModelMeta?.thinkingLevels ?? []))
+          ? (activeClaudeEffortSpec?.supported ? toEffortOptions(activeClaudeEffortSpec.levels) : [])
           : isOpenAiCompat
-            ? (activeOpenAiCompatModelMeta?.supportsReasoningEffort === false
-                ? []
-                : (activeOpenAiCompatModelMeta?.thinkingLevels ?? []))
+            ? (activeOpenAiCompatEffortSpec?.supported
+                ? toEffortOptions(activeOpenAiCompatEffortSpec.levels)
+                : [])
             : [];
   const rawThinkingValue = isAgyAcp
     ? (thinkingLevel ??
@@ -815,11 +840,11 @@ export const ChatComposer = memo(function ChatComposer({
         activeModelThinkingLevels[0]?.value)
       : isClaudeCode
         ? (thinkingLevel ??
-          activeClaudeCodeModelMeta?.defaultThinkingLevel ??
+          activeClaudeEffortSpec?.defaultLevel ??
           activeModelThinkingLevels[0]?.value)
         : isOpenAiCompat
           ? (thinkingLevel ??
-            activeOpenAiCompatModelMeta?.defaultThinkingLevel ??
+            activeOpenAiCompatEffortSpec?.defaultLevel ??
             activeModelThinkingLevels[0]?.value)
           : undefined;
   const activeThinkingValue =
@@ -828,9 +853,9 @@ export const ChatComposer = memo(function ChatComposer({
          (isCodexOpenAi
            ? activeCodexOpenAiModelMeta?.defaultThinkingLevel
            : isClaudeCode
-             ? activeClaudeCodeModelMeta?.defaultThinkingLevel
+             ? activeClaudeEffortSpec?.defaultLevel
              : isOpenAiCompat
-               ? activeOpenAiCompatModelMeta?.defaultThinkingLevel
+               ? activeOpenAiCompatEffortSpec?.defaultLevel
                : activeAgyModelMeta?.defaultThinkingLevel) ??
          activeModelThinkingLevels[0]?.value)
       : undefined;
@@ -1016,7 +1041,14 @@ export const ChatComposer = memo(function ChatComposer({
     overrideProfileId?: string,
   ) => {
     const nextAccountId = overrideProfileId ?? activeClaudeProfileId ?? null;
-    const levels = targetModel.supportsEffort === false ? [] : (targetModel.thinkingLevels ?? []);
+    const targetProfile = overrideProfileId
+      ? resolveClaudeProfile(claudeCodeStatus, overrideProfileId)
+      : activeClaudeProfile;
+    const effortSpec = toEffectiveEffortSpecFromModel(targetModel, {
+      engine: "claude-code",
+      providerId: targetProfile?.providerId ?? claudeCodeStatus?.providerId,
+    });
+    const levels = effortSpec.supported ? toEffortOptions(effortSpec.levels) : [];
     const nextThinking =
       levels.length === 0
         ? null
@@ -1024,7 +1056,7 @@ export const ChatComposer = memo(function ChatComposer({
             ? chosenEffort
             : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
                 ? thinkingLevel
-                : (targetModel.defaultThinkingLevel ??
+                : (effortSpec.defaultLevel ??
                    levels.find((l) => l.value === "medium")?.value ??
                    levels[0]?.value))) ?? null;
     const nextPerm =
@@ -1057,13 +1089,19 @@ export const ChatComposer = memo(function ChatComposer({
            applyEnabledModelOrder(profModels, profile.enabledModels)[0] ??
            profModels[0]);
     const nextModelId = keptModel?.id ?? profile.defaultModel ?? model;
-    const levels = keptModel?.supportsEffort === false ? [] : (keptModel?.thinkingLevels ?? []);
+    const effortSpec = keptModel
+      ? toEffectiveEffortSpecFromModel(keptModel, {
+          engine: "claude-code",
+          providerId: profile.providerId,
+        })
+      : null;
+    const levels = effortSpec?.supported ? toEffortOptions(effortSpec.levels) : [];
     const nextThinking =
       levels.length === 0
         ? null
         : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
             ? thinkingLevel
-            : (keptModel?.defaultThinkingLevel ??
+            : (effortSpec?.defaultLevel ??
                levels.find((l) => l.value === "medium")?.value ??
                levels[0]?.value)) ?? null;
     const nextPerm =
@@ -1095,8 +1133,14 @@ export const ChatComposer = memo(function ChatComposer({
     overrideProfileId?: string,
   ) => {
     const nextAccountId = overrideProfileId ?? activeOpenAiCompatProfileId ?? null;
-    const levels =
-      targetModel.supportsReasoningEffort === false ? [] : (targetModel.thinkingLevels ?? []);
+    const targetProfile = overrideProfileId
+      ? resolveOpenAiCompatProfile(openAiCompatStatus, overrideProfileId)
+      : activeOpenAiCompatProfile;
+    const effortSpec = toEffectiveEffortSpecFromModel(targetModel, {
+      engine: "codex",
+      providerId: targetProfile?.providerId ?? openAiCompatStatus?.providerId,
+    });
+    const levels = effortSpec.supported ? toEffortOptions(effortSpec.levels) : [];
     const nextThinking =
       levels.length === 0
         ? null
@@ -1104,7 +1148,7 @@ export const ChatComposer = memo(function ChatComposer({
             ? chosenEffort
             : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
                 ? thinkingLevel
-                : (targetModel.defaultThinkingLevel ??
+                : (effortSpec.defaultLevel ??
                    levels.find((l) => l.value === "medium")?.value ??
                    levels[0]?.value))) ?? null;
     const nextPerm =
@@ -1137,14 +1181,19 @@ export const ChatComposer = memo(function ChatComposer({
            applyEnabledModelOrder(profModels, profile.enabledModels)[0] ??
            profModels[0]);
     const nextModelId = keptModel?.id ?? profile.defaultModel ?? model;
-    const levels =
-      keptModel?.supportsReasoningEffort === false ? [] : (keptModel?.thinkingLevels ?? []);
+    const effortSpec = keptModel
+      ? toEffectiveEffortSpecFromModel(keptModel, {
+          engine: "codex",
+          providerId: profile.providerId,
+        })
+      : null;
+    const levels = effortSpec?.supported ? toEffortOptions(effortSpec.levels) : [];
     const nextThinking =
       levels.length === 0
         ? null
         : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
             ? thinkingLevel
-            : (keptModel?.defaultThinkingLevel ??
+            : (effortSpec?.defaultLevel ??
                levels.find((l) => l.value === "medium")?.value ??
                levels[0]?.value)) ?? null;
     const nextPerm =
@@ -1310,8 +1359,8 @@ export const ChatComposer = memo(function ChatComposer({
         isAgyAcp || isCodexOpenAi || isClaudeCode || isOpenAiCompat
           ? (activeThinkingValue ??
             (isCodexOpenAi ||
-            (isClaudeCode && activeClaudeCodeModelMeta?.supportsEffort !== false) ||
-            (isOpenAiCompat && activeOpenAiCompatModelMeta?.supportsReasoningEffort !== false)
+            (isClaudeCode && activeClaudeEffortSpec?.supported) ||
+            (isOpenAiCompat && activeOpenAiCompatEffortSpec?.supported)
               ? thinkingLevel
               : undefined) ??
             null)
@@ -2999,7 +3048,12 @@ export const ChatComposer = memo(function ChatComposer({
                               filteredVisibleClaudeModels.map((m) => {
                                 const selected = isClaudeCode && m.id === model;
                                 const disabled = engineSwitchBlocked && !isClaudeCode;
-                                const levels = m.supportsEffort === false ? [] : (m.thinkingLevels ?? []);
+                                const rowSpec = toEffectiveEffortSpecFromModel(m, {
+                                  engine: "claude-code",
+                                  providerId:
+                                    activeClaudeProfile?.providerId ?? claudeCodeStatus?.providerId,
+                                });
+                                const levels = rowSpec.supported ? toEffortOptions(rowSpec.levels) : [];
                                 const rowEffortValue =
                                   levels.length > 0
                                     ? selected
@@ -3010,7 +3064,7 @@ export const ChatComposer = memo(function ChatComposer({
                                             (thinkingLevel &&
                                             levels.some((x) => x.value === thinkingLevel)
                                               ? thinkingLevel
-                                              : m.defaultThinkingLevel),
+                                              : rowSpec.defaultLevel),
                                         )?.value ??
                                           levels.find((l) => l.value === "medium")?.value ??
                                           levels[0]?.value)
@@ -3214,8 +3268,13 @@ export const ChatComposer = memo(function ChatComposer({
                               filteredVisibleOpenAiCompatModels.map((m) => {
                                 const selected = isOpenAiCompat && m.id === model;
                                 const disabled = engineSwitchBlocked && !isOpenAiCompat;
-                                const levels =
-                                  m.supportsReasoningEffort === false ? [] : (m.thinkingLevels ?? []);
+                                const rowSpec = toEffectiveEffortSpecFromModel(m, {
+                                  engine: "codex",
+                                  providerId:
+                                    activeOpenAiCompatProfile?.providerId ??
+                                    openAiCompatStatus?.providerId,
+                                });
+                                const levels = rowSpec.supported ? toEffortOptions(rowSpec.levels) : [];
                                 const rowEffortValue =
                                   levels.length > 0
                                     ? selected
@@ -3226,7 +3285,7 @@ export const ChatComposer = memo(function ChatComposer({
                                             (thinkingLevel &&
                                             levels.some((x) => x.value === thinkingLevel)
                                               ? thinkingLevel
-                                              : m.defaultThinkingLevel),
+                                              : rowSpec.defaultLevel),
                                         )?.value ??
                                           levels.find((l) => l.value === "medium")?.value ??
                                           levels[0]?.value)

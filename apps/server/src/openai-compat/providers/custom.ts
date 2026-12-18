@@ -28,11 +28,15 @@ export const customAdapter: OpenAiCompatGatewayAdapter = {
     return [];
   },
   async testConnection(ctx) {
-    const { testResult } = await probeStandardOpenAiModelsEndpoint(ctx);
+    const { testResult } = await probeStandardOpenAiModelsEndpoint(ctx, {
+      providerId: "custom",
+    });
     return testResult;
   },
   async fetchModels(ctx) {
-    const { fetchResult } = await probeStandardOpenAiModelsEndpoint(ctx);
+    const { fetchResult } = await probeStandardOpenAiModelsEndpoint(ctx, {
+      providerId: "custom",
+    });
     return fetchResult;
   },
   async fetchBalance(): Promise<OpenAiCompatQuota> {

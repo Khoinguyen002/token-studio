@@ -166,14 +166,21 @@ export const staliAdapter: OpenAiCompatGatewayAdapter = {
   },
   getStarterModels(): OpenAiCompatModelOption[] {
     return [
-      inferOpenAiCompatModelMeta("gpt-5.4", "GPT-5.4", { vendor: "OpenAI" }),
-      inferOpenAiCompatModelMeta("gpt-6.3-astra", "GPT 6.3 Astra", { vendor: "OpenAI" }),
-      inferOpenAiCompatModelMeta("claude-sonnet-5-5", "Claude Sonnet 5.5", { vendor: "Anthropic" }),
+      inferOpenAiCompatModelMeta("gpt-5.4", "GPT-5.4", { providerId: "stali", vendor: "OpenAI" }),
+      inferOpenAiCompatModelMeta("gpt-6.3-astra", "GPT 6.3 Astra", {
+        providerId: "stali",
+        vendor: "OpenAI",
+      }),
+      inferOpenAiCompatModelMeta("claude-sonnet-5-5", "Claude Sonnet 5.5", {
+        providerId: "stali",
+        vendor: "Anthropic",
+      }),
       inferOpenAiCompatModelMeta("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", {
+        providerId: "stali",
         vendor: "DeepSeek",
         tier: "fast",
       }),
-      inferOpenAiCompatModelMeta("glm-5.4", "GLM-5.4", { vendor: "Zhipu" }),
+      inferOpenAiCompatModelMeta("glm-5.4", "GLM-5.4", { providerId: "stali", vendor: "Zhipu" }),
     ];
   },
   async testConnection(ctx: OpenAiCompatGatewayContext): Promise<OpenAiCompatTestResult> {
@@ -323,6 +330,7 @@ export const staliAdapter: OpenAiCompatGatewayAdapter = {
 
         parsed.push(
           inferOpenAiCompatModelMeta(id, label, {
+            providerId: "stali",
             ...(vendor ? { vendor } : {}),
             tier: STALI_FAST_TIER_RE.test(id) ? "fast" : "flagship",
             ...(description ? { description } : {}),

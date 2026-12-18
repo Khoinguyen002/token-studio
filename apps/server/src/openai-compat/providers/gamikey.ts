@@ -112,11 +112,21 @@ export const gamikeyAdapter: OpenAiCompatGatewayAdapter = {
   },
   getStarterModels(): OpenAiCompatModelOption[] {
     return [
-      inferOpenAiCompatModelMeta("gpt-5.5", "GPT-5.5", { vendor: "OpenAI" }),
-      inferOpenAiCompatModelMeta("gpt-6.3-astra", "GPT-6.3 Astra", { vendor: "OpenAI" }),
-      inferOpenAiCompatModelMeta("claude-sonnet-5-5", "Claude Sonnet 5.5", { vendor: "Anthropic" }),
-      inferOpenAiCompatModelMeta("gemini-4-argon", "Gemini 4 Argon", { vendor: "Google" }),
+      inferOpenAiCompatModelMeta("gpt-5.5", "GPT-5.5", { providerId: "gamikey", vendor: "OpenAI" }),
+      inferOpenAiCompatModelMeta("gpt-6.3-astra", "GPT-6.3 Astra", {
+        providerId: "gamikey",
+        vendor: "OpenAI",
+      }),
+      inferOpenAiCompatModelMeta("claude-sonnet-5-5", "Claude Sonnet 5.5", {
+        providerId: "gamikey",
+        vendor: "Anthropic",
+      }),
+      inferOpenAiCompatModelMeta("gemini-4-argon", "Gemini 4 Argon", {
+        providerId: "gamikey",
+        vendor: "Google",
+      }),
       inferOpenAiCompatModelMeta("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", {
+        providerId: "gamikey",
         vendor: "DeepSeek",
         tier: "fast",
       }),
@@ -293,6 +303,7 @@ export const gamikeyAdapter: OpenAiCompatGatewayAdapter = {
 
         parsed.push(
           inferOpenAiCompatModelMeta(id, label, {
+            providerId: "gamikey",
             ...(vendor ? { vendor } : {}),
             tier: GAMIKEY_FAST_TIER_RE.test(id) ? "fast" : "flagship",
             ...(description ? { description } : {}),

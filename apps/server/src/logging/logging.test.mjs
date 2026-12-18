@@ -15,16 +15,23 @@ import {
   normalizeReasoningEffortForModel,
   TOKEN_PLAN_MODELS,
 } from "@studio/protocol";
+import { resolveEffortSpec as resolveCanonicalEffortSpec } from "@studio/protocol";
 import { Hono } from "hono";
 import { LoggerBus } from "../../dist/logging/bus.js";
 import {
   createAccumulator,
   finalizeToolCalls,
+  hasAnthropicEffort,
   hasOpenAiReasoningEffort,
+  isAnthropicEffortBadRequest,
+  isOfficialAnthropicHost,
   isReasoningEffortBadRequest,
   LlmProxyManager,
+  normalizeAnthropicEffortRequest,
   normalizeOpenAiReasoningRequest,
   parseSseDataEvent,
+  stripAnthropicEffortRequest,
+  stripOpenAiReasoningEffortOnly,
   stripOpenAiReasoningRequest,
 } from "../../dist/logging/llm-proxy.js";
 import { LogStore } from "../../dist/logging/store.js";
@@ -462,6 +469,7 @@ async function startProxyHarness(onUpstreamRequest) {
     store,
     bus,
     redactContext: { getExactSecrets: () => ["sk-real-secret"] },
+    anthropicUpstreamBase: `http://127.0.0.1:${upstreamPort}/apps/anthropic`,
     openaiUpstreamBase: `http://127.0.0.1:${upstreamPort}/v1`,
   });
 
@@ -822,5 +830,310 @@ test("LogStore migrates legacy llm_requests schema with compatible-platform colu
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Effort request normalizers, strips, and error matchers preserve non-effort parameters", () => {
+  // 1. stripOpenAiReasoningEffortOnly keeps reasoning.summary while removing effort
+  const aliAutoSpec = resolveCanonicalEffortSpec({
+    modelId: "auto",
+    engine: "codex",
+    providerId: "alibaba",
+  });
+  const oaiDisabled = normalizeOpenAiReasoningRequest(
+    {
+      model: "auto",
+      reasoning: { effort: "high", summary: "auto" },
+      reasoning_effort: "high",
+      input: "hi",
+    },
+    { providerId: "alibaba", effortSpec: aliAutoSpec },
+  );
+  assert.equal(oaiDisabled.mutated, true);
+  assert.deepEqual(oaiDisabled.body.reasoning, { summary: "auto" });
+  assert.equal("reasoning_effort" in oaiDisabled.body, false);
+
+  const summaryOnly = stripOpenAiReasoningEffortOnly({
+    model: "auto",
+    reasoning: { effort: "medium", summary: "concise" },
+  });
+  assert.equal(summaryOnly.stripped, true);
+  assert.deepEqual(summaryOnly.body.reasoning, { summary: "concise" });
+
+  // 2. Alibaba Qwen3.8 Flash on Anthropic maps high -> xhigh and preserves format + thinking
+  const aliQwen38 = resolveCanonicalEffortSpec({
+    modelId: "qwen3.8-flash",
+    engine: "claude-code",
+    providerId: "alibaba",
+  });
+  const antQwen38 = normalizeAnthropicEffortRequest(
+    {
+      model: "qwen3.8-flash",
+      thinking: { type: "adaptive", display: "updates" },
+      output_config: { effort: "high", format: { type: "json_schema" } },
+      messages: [{ role: "user", content: "hi" }],
+    },
+    { providerId: "alibaba", effortSpec: aliQwen38 },
+  );
+  assert.equal(antQwen38.mutated, true);
+  assert.deepEqual(antQwen38.body.output_config, {
+    effort: "xhigh",
+    format: { type: "json_schema" },
+  });
+  assert.deepEqual(antQwen38.body.thinking, { type: "adaptive", display: "updates" });
+
+  // 3. stripAnthropicEffortRequest keeps output_config.format and NEVER deletes thinking
+  const antAutoSpec = resolveCanonicalEffortSpec({
+    modelId: "auto",
+    engine: "claude-code",
+    providerId: "alibaba",
+  });
+  const antStripped = normalizeAnthropicEffortRequest(
+    {
+      model: "auto",
+      thinking: { type: "adaptive" },
+      output_config: { effort: "high", format: { type: "json_schema" } },
+      messages: [{ role: "user", content: "hi" }],
+    },
+    { providerId: "alibaba", effortSpec: antAutoSpec },
+  );
+  assert.equal(antStripped.mutated, true);
+  assert.deepEqual(antStripped.body.output_config, { format: { type: "json_schema" } });
+  assert.deepEqual(antStripped.body.thinking, { type: "adaptive" });
+  assert.equal(hasAnthropicEffort(antStripped.body), false);
+
+  const effortOnlyRemoved = stripAnthropicEffortRequest({
+    model: "auto",
+    thinking: { type: "adaptive" },
+    output_config: { effort: "high" },
+  });
+  assert.equal(effortOnlyRemoved.stripped, true);
+  assert.equal("output_config" in effortOnlyRemoved.body, false);
+  assert.deepEqual(effortOnlyRemoved.body.thinking, { type: "adaptive" });
+
+  // 4. isAnthropicEffortBadRequest precision checks + official Anthropic host detection
+  assert.equal(
+    isAnthropicEffortBadRequest(400, JSON.stringify({ error: { param: "output_config.effort", message: "unsupported effort" } })),
+    true,
+  );
+  assert.equal(
+    isAnthropicEffortBadRequest(400, "Model qwen-test does not support output_config.effort"),
+    true,
+  );
+  assert.equal(
+    isAnthropicEffortBadRequest(400, "output_config.effort: Extra inputs are not permitted"),
+    true,
+  );
+  assert.equal(
+    isAnthropicEffortBadRequest(400, "output_config.effort: Input should be 'low', 'medium' or 'high'"),
+    true,
+  );
+  assert.equal(
+    isAnthropicEffortBadRequest(400, JSON.stringify({ error: { param: "output_config.format.schema", message: "invalid output_config.effort hint" } })),
+    false,
+  );
+  assert.equal(
+    isAnthropicEffortBadRequest(400, JSON.stringify({ error: { param: "max_tokens", message: "invalid output_config.effort hint" } })),
+    false,
+  );
+  assert.equal(
+    isAnthropicEffortBadRequest(400, "Additional effort is required to parse your JSON"),
+    false,
+  );
+  assert.equal(
+    isAnthropicEffortBadRequest(400, "thinking.budget_tokens must be >= 1024"),
+    false,
+  );
+  assert.equal(isOfficialAnthropicHost("api.anthropic.com"), true);
+  assert.equal(isOfficialAnthropicHost(" API.ANTHROPIC.COM "), true);
+  assert.equal(isOfficialAnthropicHost("coding-intl.dashscope.aliyuncs.com"), false);
+  assert.equal(isOfficialAnthropicHost("127.0.0.1"), false);
+});
+
+test("LlmProxyManager Anthropic effort: strips disabled model, normalizes Qwen3.8, and retries once on effort 400", async () => {
+  let scenario = "ok-json";
+  const harness = await startProxyHarness((_req, res, count) => {
+    if (scenario === "retry-effort-400" && count === 1) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          type: "error",
+          error: {
+            type: "invalid_request_error",
+            param: "output_config.effort",
+            message: "Unsupported value for output_config.effort",
+          },
+        }),
+      );
+      return;
+    }
+    if (scenario === "format-400") {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          type: "error",
+          error: {
+            type: "invalid_request_error",
+            param: "output_config.format.schema",
+            message: "Invalid JSON schema in output_config.format",
+          },
+        }),
+      );
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: "msg_1",
+        type: "message",
+        role: "assistant",
+        model: "qwen3.8-flash",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "anthropic-ok" }],
+        usage: { input_tokens: 12, output_tokens: 4 },
+      }),
+    );
+  });
+
+  try {
+    // 1. Disabled model ("auto") on Alibaba strips output_config.effort proactively while preserving format & thinking
+    const ac1 = new AbortController();
+    const autoSpec = resolveCanonicalEffortSpec({
+      modelId: "auto",
+      engine: "claude-code",
+      providerId: "alibaba",
+    });
+    const cfgAuto = harness.proxyManager.issueTurnProxyConfig({
+      sessionId: "s-ant-1",
+      turnId: "t-ant-1",
+      traceId: "tr-ant-1",
+      adapterId: "claude-code",
+      providerId: "alibaba",
+      realApiKey: "sk-real-secret",
+      selectedModelId: "auto",
+      selectedModelEffortSpec: autoSpec,
+      turnAbortSignal: ac1.signal,
+    });
+    const resAuto = await fetch(`${cfgAuto.anthropicBaseUrl}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": cfgAuto.ephemeralToken,
+      },
+      body: JSON.stringify({
+        model: "auto",
+        max_tokens: 128,
+        thinking: { type: "adaptive", display: "updates" },
+        output_config: { effort: "high", format: { type: "json_schema" } },
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    assert.equal(resAuto.status, 200);
+    assert.equal(harness.upstreamRequests.length, 1);
+    assert.deepEqual(harness.upstreamRequests[0].body.output_config, { format: { type: "json_schema" } });
+    assert.deepEqual(harness.upstreamRequests[0].body.thinking, { type: "adaptive", display: "updates" });
+
+    // 2. Qwen3.8 Flash on Alibaba normalizes high -> xhigh before upstream
+    harness.upstreamRequests.length = 0;
+    const ac2 = new AbortController();
+    const q38Spec = resolveCanonicalEffortSpec({
+      modelId: "qwen3.8-flash",
+      engine: "claude-code",
+      providerId: "alibaba",
+    });
+    const cfgQ38 = harness.proxyManager.issueTurnProxyConfig({
+      sessionId: "s-ant-2",
+      turnId: "t-ant-2",
+      traceId: "tr-ant-2",
+      adapterId: "claude-code",
+      providerId: "alibaba",
+      realApiKey: "sk-real-secret",
+      selectedModelId: "qwen3.8-flash",
+      selectedModelEffortSpec: q38Spec,
+      turnAbortSignal: ac2.signal,
+    });
+    const resQ38 = await fetch(`${cfgQ38.anthropicBaseUrl}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": cfgQ38.ephemeralToken,
+      },
+      body: JSON.stringify({
+        model: "qwen3.8-flash",
+        max_tokens: 128,
+        thinking: { type: "adaptive" },
+        output_config: { effort: "high" },
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    assert.equal(resQ38.status, 200);
+    assert.equal(harness.upstreamRequests.length, 1);
+    assert.deepEqual(harness.upstreamRequests[0].body.output_config, { effort: "xhigh" });
+
+    // 3. Upstream 400 on output_config.effort retries once without effort while keeping format & thinking
+    scenario = "retry-effort-400";
+    harness.upstreamRequests.length = 0;
+    const ac3 = new AbortController();
+    const cfgRetry = harness.proxyManager.issueTurnProxyConfig({
+      sessionId: "s-ant-3",
+      turnId: "t-ant-3",
+      traceId: "tr-ant-3",
+      adapterId: "claude-code",
+      providerId: "custom",
+      realApiKey: "sk-real-secret",
+      selectedModelId: "custom-model",
+      turnAbortSignal: ac3.signal,
+    });
+    const resRetry = await fetch(`${cfgRetry.anthropicBaseUrl}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": cfgRetry.ephemeralToken,
+      },
+      body: JSON.stringify({
+        model: "custom-model",
+        max_tokens: 128,
+        thinking: { type: "adaptive" },
+        output_config: { effort: "high", format: { type: "json_schema" } },
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    assert.equal(resRetry.status, 200);
+    const jsonRetry = await resRetry.json();
+    assert.equal(jsonRetry.content[0].text, "anthropic-ok");
+    assert.equal(harness.upstreamRequests.length, 2);
+    assert.deepEqual(harness.upstreamRequests[0].body.output_config, {
+      effort: "high",
+      format: { type: "json_schema" },
+    });
+    assert.deepEqual(harness.upstreamRequests[1].body.output_config, {
+      format: { type: "json_schema" },
+    });
+    assert.deepEqual(harness.upstreamRequests[1].body.thinking, { type: "adaptive" });
+    const antRetryLogs = harness.store
+      .listSystemLogs({ limit: 20 })
+      .filter((l) => l.event === "llm.request.retry_without_reasoning");
+    assert.equal(antRetryLogs.length, 1);
+
+    // 4. Upstream 400 on output_config.format must NOT retry
+    scenario = "format-400";
+    harness.upstreamRequests.length = 0;
+    const resFormat400 = await fetch(`${cfgRetry.anthropicBaseUrl}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": cfgRetry.ephemeralToken,
+      },
+      body: JSON.stringify({
+        model: "custom-model",
+        max_tokens: 128,
+        output_config: { effort: "high", format: { type: "json_schema" } },
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    assert.equal(resFormat400.status, 400);
+    assert.equal(harness.upstreamRequests.length, 1);
+  } finally {
+    await harness.cleanup();
   }
 });

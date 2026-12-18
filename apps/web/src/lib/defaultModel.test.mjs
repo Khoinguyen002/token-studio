@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  normalizeEffort as normalizeCanonicalEffort,
+  resolveEffortSpec as resolveCanonicalEffortSpec,
+  toEffectiveEffortSpecFromModel,
+} from "@studio/protocol";
+import {
   applyEnabledModelOrder,
   buildProviderModelsCatalog,
   collectClaudeCodeModels,
@@ -17,6 +22,13 @@ import {
 
 const sampleCatalog = buildProviderModelsCatalog({
   tokenPlanModels: [
+    {
+      id: "auto",
+      label: "Auto (Platform Router)",
+      vendor: "Alibaba",
+      tier: "auto",
+      capabilities: ["text", "reasoning"],
+    },
     {
       id: "deepseek-v4.1-flash",
       label: "DeepSeek V4.1 Flash",
@@ -130,7 +142,7 @@ test("buildProviderModelsCatalog aggregates models from all 4 providers", () => 
   assert.equal(sampleCatalog.agy[0].id, "gemini-4-neon");
   assert.equal(sampleCatalog.claudeCode.length, 1);
   assert.equal(sampleCatalog.claudeCode[0].id, "claude-sonnet-4-6");
-  assert.equal(sampleCatalog.tokenPlan.length, 2);
+  assert.equal(sampleCatalog.tokenPlan.length, 3);
 });
 
 test("resolveEffectiveDefaultSelection enforces Project > Node > Global bundle inheritance", () => {
@@ -170,7 +182,7 @@ test("resolveEffectiveDefaultSelection enforces Project > Node > Global bundle i
     source: "node",
   });
 
-  // Project overrides to legacy Token Plan (no defaultAdapter stored) -> does NOT leak thinkingLevel or agy adapter
+  // Project overrides to legacy Token Plan (no defaultAdapter stored) -> does NOT leak agy xhigh; uses deepseek-v4.1-flash default ("high")
   const legacyProject = resolveEffectiveDefaultSelection({
     global: {
       defaultAdapter: "agy-acp",
@@ -192,6 +204,27 @@ test("resolveEffectiveDefaultSelection enforces Project > Node > Global bundle i
   assert.deepEqual(legacyProject, {
     adapterId: "codex",
     model: "deepseek-v4.1-flash",
+    thinkingLevel: "high",
+    source: "project",
+  });
+
+  // Token Plan `auto` router has effort disabled -> returns null even when global had xhigh
+  const autoProject = resolveEffectiveDefaultSelection({
+    global: {
+      defaultAdapter: "agy-acp",
+      defaultModel: "gemini-4-neon",
+      defaultThinkingLevel: "xhigh",
+    },
+    project: {
+      defaultAdapter: "codex",
+      defaultModel: "auto",
+      defaultThinkingLevel: null,
+    },
+    catalog: sampleCatalog,
+  });
+  assert.deepEqual(autoProject, {
+    adapterId: "codex",
+    model: "auto",
     thinkingLevel: null,
     source: "project",
   });
@@ -201,7 +234,10 @@ test("resolveThinkingForUnifiedModel falls back to model default when preferred 
   const neon = sampleCatalog.agy[0];
   assert.equal(resolveThinkingForUnifiedModel(neon, "xhigh"), "xhigh");
   assert.equal(resolveThinkingForUnifiedModel(neon, "medium"), "high");
-  assert.equal(resolveThinkingForUnifiedModel(sampleCatalog.tokenPlan[0], "high"), null);
+  const tpAuto = sampleCatalog.tokenPlan.find((m) => m.id === "auto");
+  const tpFlash = sampleCatalog.tokenPlan.find((m) => m.id === "deepseek-v4.1-flash");
+  assert.equal(resolveThinkingForUnifiedModel(tpAuto, "high"), null);
+  assert.equal(resolveThinkingForUnifiedModel(tpFlash, "xhigh"), "high");
 });
 
 test("formatDefaultModelSummary & normalizePermissionModeForAdapter produce expected labels and modes", () => {
@@ -212,10 +248,10 @@ test("formatDefaultModelSummary & normalizePermissionModeForAdapter produce expe
   assert.equal(summary.fullText, "Antigravity · Gemini 4 Neon · XHigh");
 
   const tokenPlanSummary = formatDefaultModelSummary(
-    { adapterId: "codex", model: "deepseek-v4.1-flash", thinkingLevel: null },
+    { adapterId: "codex", model: "auto", thinkingLevel: null },
     sampleCatalog,
   );
-  assert.equal(tokenPlanSummary.fullText, "OpenAI Compat · DeepSeek V4.1 Flash");
+  assert.equal(tokenPlanSummary.fullText, "OpenAI Compat · Auto (Platform Router)");
 
   assert.equal(normalizePermissionModeForAdapter("codex", "auto"), "acceptEdits");
   assert.equal(normalizePermissionModeForAdapter("codex-openai", "default"), "acceptEdits");
@@ -504,4 +540,87 @@ test("collectOpenAiCompatModels, resolveOpenAiCompatProfile, and resolveOpenAiCo
   assert.equal(resolveThinkingForUnifiedModel(gpt, "high"), "high");
   assert.equal(resolveThinkingForUnifiedModel(gpt, "xhigh"), "medium");
   assert.equal(resolveThinkingForUnifiedModel(nonReasoning, "high"), null);
+});
+
+test("Duplicate model ID across profiles preserves per-profile effort levels and clamps switch defaults", () => {
+  const aliGlmSpec = resolveCanonicalEffortSpec({
+    modelId: "glm-5.4",
+    engine: "codex",
+    providerId: "alibaba",
+  });
+  const staliGlmSpec = resolveCanonicalEffortSpec({
+    modelId: "glm-5.4",
+    engine: "codex",
+    providerId: "stali",
+  });
+  assert.deepEqual(aliGlmSpec.levels, ["low", "high", "max"]);
+  assert.deepEqual(staliGlmSpec.levels, ["low", "high"]);
+
+  const multiProfileStatus = {
+    configured: true,
+    apiKeySource: "config",
+    baseUrl: "https://coding-intl.dashscope.aliyuncs.com/v1",
+    defaultModel: "glm-5.4",
+    defaultProfileId: "alibaba",
+    models: [],
+    enabledModels: ["glm-5.4"],
+    profiles: [
+      {
+        id: "alibaba",
+        label: "Alibaba",
+        providerId: "alibaba",
+        baseUrl: "https://coding-intl.dashscope.aliyuncs.com/v1",
+        configured: true,
+        apiKeySource: "config",
+        defaultModel: "glm-5.4",
+        enabledModels: ["glm-5.4"],
+        models: [
+          {
+            id: "glm-5.4",
+            label: "GLM 5.4 (Alibaba)",
+            supportsReasoningEffort: true,
+            thinkingLevels: aliGlmSpec.levels.map((v) => ({ value: v, name: v })),
+            defaultThinkingLevel: aliGlmSpec.defaultLevel,
+          },
+        ],
+      },
+      {
+        id: "stali",
+        label: "Stali",
+        providerId: "stali",
+        baseUrl: "https://stali.example.com/v1",
+        configured: true,
+        apiKeySource: "config",
+        defaultModel: "glm-5.4",
+        enabledModels: ["glm-5.4"],
+        models: [
+          {
+            id: "glm-5.4",
+            label: "GLM 5.4 (Stali)",
+            supportsReasoningEffort: true,
+            thinkingLevels: staliGlmSpec.levels.map((v) => ({ value: v, name: v })),
+            defaultThinkingLevel: staliGlmSpec.defaultLevel,
+          },
+        ],
+      },
+    ],
+  };
+
+  const aliModels = resolveOpenAiCompatProfileModels(multiProfileStatus, "alibaba");
+  const staliModels = resolveOpenAiCompatProfileModels(multiProfileStatus, "stali");
+  assert.deepEqual(
+    aliModels[0].thinkingLevels.map((l) => l.value),
+    ["low", "high", "max"],
+  );
+  assert.deepEqual(
+    staliModels[0].thinkingLevels.map((l) => l.value),
+    ["low", "high"],
+  );
+
+  // Switching from Alibaba glm-5.4 ("max") to Stali glm-5.4 clamps "max" -> "high"
+  const staliEffective = toEffectiveEffortSpecFromModel(staliModels[0], {
+    engine: "codex",
+    providerId: "stali",
+  });
+  assert.equal(normalizeCanonicalEffort("max", staliEffective, { modelId: "glm-5.4", engine: "codex", providerId: "stali" }), "high");
 });

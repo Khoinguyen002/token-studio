@@ -1000,3 +1000,331 @@ test("DB v21 migration, legacy Claude handover ('default'), queue profile snapsh
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Claude effortOverride persistence lifecycle (PUT -> GET -> restart -> sync-models), null reset, legacy preserve, and origin switch", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-claude-effort-persist-"));
+  const prevConfigDir = process.env.STUDIO_CONFIG_DIR;
+  process.env.STUDIO_CONFIG_DIR = tmpRoot;
+  invalidateStoredConfigCache();
+
+  const upstream1 = http.createServer((req, res) => {
+    const urlPath = (req.url || "").split("?")[0];
+    if (urlPath === "/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "anthropic/claude-sonnet-4",
+              name: "OR Claude Sonnet 4",
+              context_length: 200_000,
+              supported_parameters: ["reasoning"],
+            },
+            {
+              id: "deepseek/deepseek-r1",
+              name: "DeepSeek R1",
+              context_length: 163_840,
+            },
+            {
+              id: "claude-opus-4-6",
+              name: "Opus 4.6",
+              context_length: 200_000,
+              supported_parameters: ["reasoning"],
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: {} }));
+  });
+  await new Promise((r) => upstream1.listen(0, "127.0.0.1", r));
+  const port1 = upstream1.address().port;
+
+  const upstream2 = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "glm-5.4" }] }));
+  });
+  await new Promise((r) => upstream2.listen(0, "127.0.0.1", r));
+  const port2 = upstream2.address().port;
+
+  const fakeBin = path.join(tmpRoot, "claude");
+  fs.writeFileSync(fakeBin, "#!/usr/bin/env sh\nexit 0\n", { mode: 0o755 });
+
+  const buildApp = () => {
+    invalidateStoredConfigCache();
+    const config = initRuntimeConfig();
+    const svc = new ClaudeCodeService({
+      config,
+      claudeHomeDir: path.join(tmpRoot, "claude-home"),
+      profilesRoot: path.join(tmpRoot, "claude-profiles"),
+      cacheFilePath: path.join(tmpRoot, "claude-code-cache.json"),
+      binaryPathOverride: fakeBin,
+    });
+    const app = new Hono();
+    registerClaudeCodeRoutes(app, { claudeCodeService: svc });
+    return { app, svc };
+  };
+
+  try {
+    let { app } = buildApp();
+
+    // 1. Create OpenRouter profile with newly-saved supportsEffort: false on Opus (must NOT mint effortOverride!)
+    const createRes = await app.request("/api/claude-code/profiles", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "or-effort",
+        label: "OpenRouter Effort",
+        providerId: "openrouter",
+        baseUrl: `http://127.0.0.1:${port1}`,
+        authToken: "sk-or-effort-test",
+        models: [
+          { id: "deepseek/deepseek-r1", label: "DeepSeek R1", supportsEffort: false },
+          { id: "anthropic/claude-sonnet-4", label: "Sonnet 4", supportsEffort: true },
+          { id: "claude-opus-4-6", label: "Opus 4.6", supportsEffort: false },
+        ],
+        defaultModel: "anthropic/claude-sonnet-4",
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdProf = (await createRes.json()).status.profiles.find((p) => p.id === "or-effort");
+    const createdOpus = createdProf.models.find((m) => m.id === "claude-opus-4-6");
+    assert.equal(createdOpus.supportsEffort, false);
+    assert.equal(createdOpus.effortOverride, undefined);
+
+    // 1b. Gateway capability flip true -> false saved via PUT without effortOverride must NOT mint override
+    const flipRes = await app.request("/api/claude-code/profiles/or-effort", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        models: [
+          { id: "deepseek/deepseek-r1", label: "DeepSeek R1", supportsEffort: false },
+          { id: "anthropic/claude-sonnet-4", label: "Sonnet 4", supportsEffort: false },
+          { id: "claude-opus-4-6", label: "Opus 4.6", supportsEffort: false },
+        ],
+      }),
+    });
+    assert.equal(flipRes.status, 200);
+    const flippedSonnet = (await flipRes.json()).status.profiles
+      .find((p) => p.id === "or-effort")
+      .models.find((m) => m.id === "anthropic/claude-sonnet-4");
+    assert.equal(flippedSonnet.supportsEffort, false);
+    assert.equal(flippedSonnet.effortOverride, undefined);
+
+    // 2. PUT explicit effortOverride: "enabled" / "disabled", keep Opus legacy disabled without override
+    const putRes = await app.request("/api/claude-code/profiles/or-effort", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        models: [
+          { id: "deepseek/deepseek-r1", label: "DeepSeek R1", supportsEffort: true, effortOverride: "enabled" },
+          { id: "anthropic/claude-sonnet-4", label: "Sonnet 4", supportsEffort: false, effortOverride: "disabled" },
+          { id: "claude-opus-4-6", label: "Opus 4.6", supportsEffort: false },
+        ],
+      }),
+    });
+    assert.equal(putRes.status, 200);
+
+    // GET before restart
+    const get1 = await (await app.request("/api/claude-code/status")).json();
+    const prof1 = get1.status.profiles.find((p) => p.id === "or-effort");
+    assert.equal(prof1.models.find((m) => m.id === "deepseek/deepseek-r1")?.effortOverride, "enabled");
+    assert.equal(prof1.models.find((m) => m.id === "deepseek/deepseek-r1")?.supportsEffort, true);
+    assert.equal(prof1.models.find((m) => m.id === "anthropic/claude-sonnet-4")?.effortOverride, "disabled");
+    assert.equal(prof1.models.find((m) => m.id === "anthropic/claude-sonnet-4")?.supportsEffort, false);
+    assert.equal(prof1.models.find((m) => m.id === "claude-opus-4-6")?.effortOverride, undefined);
+
+    // Restart #1 -> GET
+    ({ app } = buildApp());
+    const getRestart1 = await (await app.request("/api/claude-code/status")).json();
+    const profR1 = getRestart1.status.profiles.find((p) => p.id === "or-effort");
+    assert.equal(profR1.models.find((m) => m.id === "deepseek/deepseek-r1")?.effortOverride, "enabled");
+    assert.equal(profR1.models.find((m) => m.id === "anthropic/claude-sonnet-4")?.effortOverride, "disabled");
+
+    // sync-models -> GET -> Restart #2
+    const syncRes = await app.request("/api/claude-code/profiles/or-effort/sync-models", {
+      method: "POST",
+    });
+    assert.equal(syncRes.status, 200);
+    const getAfterSync = await (await app.request("/api/claude-code/status")).json();
+    const profSync = getAfterSync.status.profiles.find((p) => p.id === "or-effort");
+    assert.equal(profSync.models.find((m) => m.id === "deepseek/deepseek-r1")?.supportsEffort, true);
+    assert.equal(profSync.models.find((m) => m.id === "deepseek/deepseek-r1")?.effortOverride, "enabled");
+    assert.equal(profSync.models.find((m) => m.id === "anthropic/claude-sonnet-4")?.supportsEffort, false);
+    assert.equal(profSync.models.find((m) => m.id === "anthropic/claude-sonnet-4")?.effortOverride, "disabled");
+    // Legacy non-Alibaba supportsEffort: false (no effortOverride) stays disabled across sync-models
+    assert.equal(profSync.models.find((m) => m.id === "claude-opus-4-6")?.supportsEffort, false);
+    assert.equal(profSync.models.find((m) => m.id === "claude-opus-4-6")?.effortOverride, undefined);
+
+    ({ app } = buildApp());
+    const getRestart2 = await (await app.request("/api/claude-code/status")).json();
+    const profR2 = getRestart2.status.profiles.find((p) => p.id === "or-effort");
+    assert.equal(profR2.models.find((m) => m.id === "deepseek/deepseek-r1")?.effortOverride, "enabled");
+    assert.equal(profR2.models.find((m) => m.id === "anthropic/claude-sonnet-4")?.effortOverride, "disabled");
+
+    // 3. Reset via effortOverride: null -> persists across restart
+    const resetRes = await app.request("/api/claude-code/profiles/or-effort", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        models: [
+          { id: "deepseek/deepseek-r1", label: "DeepSeek R1", effortOverride: null },
+          { id: "anthropic/claude-sonnet-4", label: "Sonnet 4", effortOverride: null },
+          { id: "claude-opus-4-6", label: "Opus 4.6", effortOverride: null },
+        ],
+      }),
+    });
+    assert.equal(resetRes.status, 200);
+    ({ app } = buildApp());
+    const getReset = await (await app.request("/api/claude-code/status")).json();
+    const profReset = getReset.status.profiles.find((p) => p.id === "or-effort");
+    assert.equal(profReset.models.find((m) => m.id === "deepseek/deepseek-r1")?.supportsEffort, false);
+    assert.equal(profReset.models.find((m) => m.id === "deepseek/deepseek-r1")?.effortOverride, undefined);
+    assert.equal(profReset.models.find((m) => m.id === "anthropic/claude-sonnet-4")?.supportsEffort, true);
+    assert.equal(profReset.models.find((m) => m.id === "anthropic/claude-sonnet-4")?.effortOverride, undefined);
+    assert.equal(profReset.models.find((m) => m.id === "claude-opus-4-6")?.supportsEffort, true);
+
+    // 4. Origin switch without passing models recomputes effort cleanly for new provider
+    const createSwitchRes = await app.request("/api/claude-code/profiles", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "ali-switch",
+        label: "Alibaba Switch",
+        providerId: "alibaba",
+        baseUrl: "https://coding-intl.dashscope.aliyuncs.com/apps/anthropic",
+        authToken: "sk-sp-switch",
+        models: [
+          { id: "auto", label: "Auto" },
+          { id: "qwen3.8-flash", label: "Qwen3.8 Flash" },
+        ],
+      }),
+    });
+    assert.equal(createSwitchRes.status, 201);
+    const aliBefore = (await createSwitchRes.json()).status.profiles.find((p) => p.id === "ali-switch");
+    assert.equal(aliBefore.models.find((m) => m.id === "auto")?.supportsEffort, false);
+    assert.deepEqual(
+      aliBefore.models.find((m) => m.id === "qwen3.8-flash")?.thinkingLevels.map((l) => l.value),
+      ["low", "medium", "xhigh"],
+    );
+
+    const switchOriginRes = await app.request("/api/claude-code/profiles/ali-switch", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        providerId: "stali",
+        baseUrl: `http://127.0.0.1:${port2}`,
+        authToken: "sk-stali-switch",
+      }),
+    });
+    assert.equal(switchOriginRes.status, 200);
+    const aliAfter = (await switchOriginRes.json()).status.profiles.find((p) => p.id === "ali-switch");
+    assert.equal(aliAfter.models.find((m) => m.id === "auto")?.supportsEffort, true);
+    assert.deepEqual(
+      aliAfter.models.find((m) => m.id === "qwen3.8-flash")?.thinkingLevels.map((l) => l.value),
+      ["low", "medium", "high", "max"],
+    );
+  } finally {
+    await new Promise((r) => upstream1.close(r));
+    await new Promise((r) => upstream2.close(r));
+    invalidateStoredConfigCache();
+    if (prevConfigDir === undefined) delete process.env.STUDIO_CONFIG_DIR;
+    else process.env.STUDIO_CONFIG_DIR = prevConfigDir;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Legacy Alibaba Claude startup backfill upgrades effort metadata in memory while preserving env authToken fallback", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-claude-legacy-ali-"));
+  const prevConfigDir = process.env.STUDIO_CONFIG_DIR;
+  const prevEnvToken = process.env.STUDIO_CLAUDE_AUTH_TOKEN;
+  const prevEnvBase = process.env.STUDIO_CLAUDE_BASE_URL;
+  process.env.STUDIO_CONFIG_DIR = tmpRoot;
+  process.env.STUDIO_CLAUDE_AUTH_TOKEN = "sk-sp-legacy-env-token";
+  delete process.env.STUDIO_CLAUDE_BASE_URL;
+  invalidateStoredConfigCache();
+
+  const fakeBin = path.join(tmpRoot, "claude");
+  fs.writeFileSync(fakeBin, "#!/usr/bin/env sh\nexit 0\n", { mode: 0o755 });
+  const configPath = path.join(tmpRoot, "config.json");
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify(
+      {
+        claudeCode: {
+          baseUrl: "https://coding-intl.dashscope.aliyuncs.com/apps/anthropic",
+          authToken: "",
+          defaultModel: "qwen3.8-flash",
+          models: [
+            {
+              id: "auto",
+              label: "Auto",
+              supportsEffort: true,
+              effortOverride: "enabled",
+              thinkingLevels: [{ value: "high", name: "High" }],
+            },
+            { id: "qwen3.8-flash", label: "Qwen3.8 Flash", supportsEffort: false, thinkingLevels: [] },
+            { id: "glm-5.4", label: "GLM 5.4", supportsEffort: false, thinkingLevels: [] },
+          ],
+        },
+      },
+      null,
+      2,
+    ),
+    { mode: 0o600 },
+  );
+  const diskBefore = fs.readFileSync(configPath, "utf8");
+
+  try {
+    const cfg = initRuntimeConfig();
+    assert.equal(cfg.claudeCode.hasExplicitProfiles, false);
+
+    const svc = new ClaudeCodeService({
+      config: cfg,
+      claudeHomeDir: path.join(tmpRoot, "claude-home"),
+      profilesRoot: path.join(tmpRoot, "claude-profiles"),
+      binaryPathOverride: fakeBin,
+    });
+
+    // Must NOT persist on startup or break hasExplicitProfiles / env auth fallback
+    assert.equal(cfg.claudeCode.hasExplicitProfiles, false);
+    assert.equal(cfg.claudeCode.authTokenSource, "env");
+    assert.equal(fs.readFileSync(configPath, "utf8"), diskBefore);
+    const creds = svc.getTurnCredentials("default");
+    assert.equal(creds.providerId, "alibaba");
+    assert.equal(creds.authToken, "sk-sp-legacy-env-token");
+
+    const models = svc.getModels("default");
+    const auto = models.find((m) => m.id === "auto");
+    assert.equal(auto?.supportsEffort, false);
+    assert.deepEqual(auto?.thinkingLevels, []);
+    assert.equal(auto?.effortOverride, undefined);
+
+    const q38 = models.find((m) => m.id === "qwen3.8-flash");
+    assert.equal(q38?.supportsEffort, true);
+    assert.deepEqual(
+      q38?.thinkingLevels.map((l) => l.value),
+      ["low", "medium", "xhigh"],
+    );
+    assert.equal(q38?.defaultThinkingLevel, "medium");
+
+    const glm54 = models.find((m) => m.id === "glm-5.4");
+    assert.equal(glm54?.supportsEffort, true);
+    assert.deepEqual(
+      glm54?.thinkingLevels.map((l) => l.value),
+      ["low", "high", "max"],
+    );
+    assert.equal(glm54?.defaultThinkingLevel, "high");
+  } finally {
+    invalidateStoredConfigCache();
+    if (prevConfigDir === undefined) delete process.env.STUDIO_CONFIG_DIR;
+    else process.env.STUDIO_CONFIG_DIR = prevConfigDir;
+    if (prevEnvToken === undefined) delete process.env.STUDIO_CLAUDE_AUTH_TOKEN;
+    else process.env.STUDIO_CLAUDE_AUTH_TOKEN = prevEnvToken;
+    if (prevEnvBase === undefined) delete process.env.STUDIO_CLAUDE_BASE_URL;
+    else process.env.STUDIO_CLAUDE_BASE_URL = prevEnvBase;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

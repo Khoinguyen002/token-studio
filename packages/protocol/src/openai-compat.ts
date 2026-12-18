@@ -4,6 +4,7 @@ import {
   ClaudeCodeQuotaSchema,
   ClaudeCodeQuotaStatusSchema,
   ClaudeCodeThinkingOptionSchema,
+  EffortOverrideSchema,
   describeClaudePricing,
   formatClaudePriceAmount,
   type ClaudeCodeModelPricing,
@@ -11,7 +12,11 @@ import {
   type ClaudeCodeThinkingOption,
 } from "./claude-code.js";
 import {
-  getCodexReasoningConfig,
+  resolveEffortSpec,
+  toEffortOptions,
+  type EffortOverride,
+} from "./effort.js";
+import {
   getModelContextWindow,
   TOKEN_PLAN_ENDPOINTS,
   TOKEN_PLAN_MODELS,
@@ -81,11 +86,23 @@ export const OpenAiCompatModelOptionSchema = z.object({
   supportsReasoningEffort: z.boolean().default(true),
   thinkingLevels: z.array(OpenAiCompatThinkingOptionSchema).optional(),
   defaultThinkingLevel: z.string().trim().min(1).max(60).optional(),
+  effortOverride: EffortOverrideSchema.optional(),
   nightDiscountPercent: z.number().min(0).max(100).optional(),
   pricing: OpenAiCompatModelPricingSchema.optional(),
   source: z.enum(["live", "fallback"]).optional(),
 });
 export type OpenAiCompatModelOption = z.infer<typeof OpenAiCompatModelOptionSchema>;
+
+/**
+ * Mutation input schema preserves omitted `supportsReasoningEffort` (`undefined`) vs explicit boolean
+ * and accepts `effortOverride: null` to clear a manual override back to inherited policy.
+ */
+export const OpenAiCompatModelOptionInputSchema = OpenAiCompatModelOptionSchema.extend({
+  supportsVision: z.boolean().optional(),
+  supportsReasoningEffort: z.boolean().optional(),
+  effortOverride: EffortOverrideSchema.nullable().optional(),
+});
+export type OpenAiCompatModelOptionInput = z.infer<typeof OpenAiCompatModelOptionInputSchema>;
 
 export const OpenAiCompatQuotaStatusSchema = ClaudeCodeQuotaStatusSchema;
 export type OpenAiCompatQuotaStatus = z.infer<typeof OpenAiCompatQuotaStatusSchema>;
@@ -161,7 +178,7 @@ export const CreateOpenAiCompatProfileBodySchema = z.object({
   baseUrl: z.string().trim().max(500),
   apiKey: z.string().trim().min(1).max(2000),
   defaultModel: z.string().trim().min(1).max(200).optional(),
-  models: z.array(OpenAiCompatModelOptionSchema).max(2000).optional(),
+  models: z.array(OpenAiCompatModelOptionInputSchema).max(2000).optional(),
   enabledModels: z.array(z.string().min(1).max(200)).max(2000).nullable().optional(),
   makeDefault: z.boolean().optional(),
   setAsDefault: z.boolean().optional(),
@@ -175,7 +192,7 @@ export const UpdateOpenAiCompatProfileBodySchema = z.object({
   apiKey: z.string().trim().max(2000).optional(),
   clearApiKey: z.boolean().optional(),
   defaultModel: z.string().trim().min(1).max(200).optional(),
-  models: z.array(OpenAiCompatModelOptionSchema).max(2000).optional(),
+  models: z.array(OpenAiCompatModelOptionInputSchema).max(2000).optional(),
   enabledModels: z.array(z.string().min(1).max(200)).max(2000).nullable().optional(),
   makeDefault: z.boolean().optional(),
 });
@@ -242,16 +259,6 @@ export interface OpenAiCompatSyncModelsResult {
   error?: string;
 }
 
-const EFFORT_DISPLAY_NAMES: Record<string, string> = {
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  max: "Max",
-  xhigh: "Extra High",
-  minimal: "Minimal",
-  none: "None",
-};
-
 /**
  * Normalizes an OpenAI-compatible Responses API base URL.
  * Trims whitespace and trailing slashes, and strips accidental endpoint suffixes
@@ -267,24 +274,13 @@ export function normalizeOpenAiCompatBaseUrl(raw: string): string {
     .replace(/\/+$/, "");
 }
 
-function toCompatThinkingOptions(modelId: string): {
-  thinkingLevels: OpenAiCompatThinkingOption[];
-  defaultThinkingLevel: string;
-} {
-  const cfg = getCodexReasoningConfig(modelId);
-  return {
-    thinkingLevels: cfg.supportedLevels.map((lvl) => ({
-      value: lvl.effort,
-      name: EFFORT_DISPLAY_NAMES[lvl.effort] ?? lvl.effort,
-      description: lvl.description,
-    })),
-    defaultThinkingLevel: cfg.defaultLevel,
-  };
-}
-
 export function getDefaultAlibabaCompatModels(): OpenAiCompatModelOption[] {
   return TOKEN_PLAN_MODELS.map((m) => {
-    const reasoning = toCompatThinkingOptions(m.id);
+    const spec = resolveEffortSpec({
+      modelId: m.id,
+      engine: "codex",
+      providerId: "alibaba",
+    });
     return {
       id: m.id,
       label: m.label,
@@ -293,9 +289,9 @@ export function getDefaultAlibabaCompatModels(): OpenAiCompatModelOption[] {
       description: m.notes,
       contextWindow: m.contextWindow ?? getModelContextWindow(m.id),
       supportsVision: m.capabilities.includes("vision"),
-      supportsReasoningEffort: m.capabilities.includes("reasoning"),
-      thinkingLevels: reasoning.thinkingLevels,
-      defaultThinkingLevel: reasoning.defaultThinkingLevel,
+      supportsReasoningEffort: spec.supported,
+      thinkingLevels: spec.supported ? toEffortOptions(spec.levels) : [],
+      ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
       ...(m.nightDiscountPercent !== undefined
         ? { nightDiscountPercent: m.nightDiscountPercent }
         : {}),
@@ -308,6 +304,7 @@ export function inferOpenAiCompatModelMeta(
   id: string,
   displayName?: string,
   opts?: {
+    providerId?: OpenAiCompatProviderId;
     vendor?: string;
     tier?: TokenPlanModel["tier"];
     description?: string;
@@ -316,6 +313,7 @@ export function inferOpenAiCompatModelMeta(
     supportsReasoningEffort?: boolean;
     thinkingLevels?: OpenAiCompatThinkingOption[];
     defaultThinkingLevel?: string;
+    effortOverride?: EffortOverride;
     nightDiscountPercent?: number;
     pricing?: OpenAiCompatModelPricing;
     source?: "live" | "fallback";
@@ -323,13 +321,19 @@ export function inferOpenAiCompatModelMeta(
 ): OpenAiCompatModelOption {
   const trimmed = id.trim();
   const known = TOKEN_PLAN_MODELS.find((m) => m.id === trimmed);
-  const reasoning = toCompatThinkingOptions(trimmed);
-  const supportsReasoningEffort =
-    opts?.supportsReasoningEffort ??
-    (known ? known.capabilities.includes("reasoning") : true);
-  const thinkingLevels = supportsReasoningEffort
-    ? (opts?.thinkingLevels ?? reasoning.thinkingLevels)
-    : [];
+  const explicitLevels =
+    opts?.thinkingLevels && opts.thinkingLevels.length > 0
+      ? opts.thinkingLevels.map((l) => l.value)
+      : undefined;
+  const spec = resolveEffortSpec({
+    modelId: trimmed,
+    engine: "codex",
+    providerId: opts?.providerId,
+    gatewaySupportsEffort: opts?.supportsReasoningEffort,
+    explicitLevels,
+    preferredDefault: opts?.defaultThinkingLevel,
+    effortOverride: opts?.effortOverride,
+  });
   return {
     id: trimmed,
     label: displayName?.trim() || known?.label || trimmed,
@@ -340,17 +344,10 @@ export function inferOpenAiCompatModelMeta(
       : {}),
     contextWindow: opts?.contextWindow ?? known?.contextWindow ?? getModelContextWindow(trimmed),
     supportsVision: opts?.supportsVision ?? (known ? known.capabilities.includes("vision") : true),
-    supportsReasoningEffort,
-    ...(thinkingLevels.length > 0
-      ? {
-          thinkingLevels,
-          defaultThinkingLevel:
-            opts?.defaultThinkingLevel ??
-            (thinkingLevels.some((l) => l.value === reasoning.defaultThinkingLevel)
-              ? reasoning.defaultThinkingLevel
-              : thinkingLevels[0]!.value),
-        }
-      : { thinkingLevels: [] }),
+    supportsReasoningEffort: spec.supported,
+    thinkingLevels: spec.supported ? toEffortOptions(spec.levels) : [],
+    ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+    ...(opts?.effortOverride ? { effortOverride: opts.effortOverride } : {}),
     ...(opts?.nightDiscountPercent !== undefined
       ? { nightDiscountPercent: opts.nightDiscountPercent }
       : known?.nightDiscountPercent !== undefined

@@ -4,8 +4,13 @@ import path from "node:path";
 import { findBinary, getBinaryVersion } from "@studio/adapters";
 import {
   getDefaultAlibabaCompatModels,
+  isHardDisabledEffortModel,
   isNightDiscountActive,
+  mergeSyncedModelEffort,
   normalizeOpenAiCompatBaseUrl,
+  resolveEffortSpec,
+  toEffortOptions,
+  toEffectiveEffortSpecFromModel,
   type AttachedContext,
   type CreateOpenAiCompatProfileBody,
   type OpenAiCompatFetchModelsResult,
@@ -179,7 +184,49 @@ export class OpenAiCompatService {
     this.onInvalidateProfileSessions = options.onInvalidateProfileSessions;
 
     this.ensureProfilesInitialized();
+    this.backfillLegacyEffortMetadata();
     this.loadQuotaDiskCache();
+  }
+
+  /**
+   * Runtime-only backfill for persisted Alibaba OpenAI Compat profiles lacking `xhigh`/`max`
+   * levels or still enabling effort on `auto`. Never triggers `persistProfilesToDisk()` during init.
+   */
+  private backfillLegacyEffortMetadata(): void {
+    const oc = this.config.openAiCompat;
+    const profiles = Array.isArray(oc?.profiles) ? oc.profiles : [];
+    for (const p of profiles) {
+      if (!Array.isArray(p.models) || p.models.length === 0) continue;
+      const effectiveProvider = resolveOpenAiCompatGatewayAdapter(p.baseUrl, p.providerId).id;
+      if (effectiveProvider !== "alibaba") continue;
+
+      for (const m of p.models) {
+        if (isHardDisabledEffortModel(m.id, "alibaba")) {
+          m.supportsReasoningEffort = false;
+          m.thinkingLevels = [];
+          delete m.defaultThinkingLevel;
+          delete m.effortOverride;
+          continue;
+        }
+        if (m.effortOverride !== undefined) continue;
+        if (m.supportsReasoningEffort === false) {
+          continue;
+        }
+        const spec = resolveEffortSpec({
+          modelId: m.id,
+          engine: "codex",
+          providerId: "alibaba",
+          preferredDefault: m.defaultThinkingLevel,
+        });
+        m.supportsReasoningEffort = spec.supported;
+        m.thinkingLevels = spec.supported ? toEffortOptions(spec.levels) : [];
+        if (spec.supported) {
+          m.defaultThinkingLevel = spec.defaultLevel;
+        } else {
+          delete m.defaultThinkingLevel;
+        }
+      }
+    }
   }
 
   setLifecycleHooks(hooks: OpenAiCompatLifecycleHooks): void {
@@ -816,7 +863,7 @@ export class OpenAiCompatService {
       const starterModels = adapter.getStarterModels?.();
       const effectiveModels =
         input.models && input.models.length > 0
-          ? normalizeOpenAiCompatModelList(input.models)
+          ? normalizeOpenAiCompatModelList(input.models, { providerId: adapter.id })
           : starterModels && starterModels.length > 0
             ? starterModels.map((m) => ({ ...m }))
             : [];
@@ -962,16 +1009,26 @@ export class OpenAiCompatService {
       existing.providerId = nextCreds.providerId;
       existing.updatedAt = Date.now();
 
+      const existingByLowerId = new Map<string, OpenAiCompatModelOption>();
+      for (const m of existing.models ?? []) {
+        existingByLowerId.set(m.id.toLowerCase(), m);
+      }
+      const providerChanged = originChanged || prevCreds.providerId !== nextCreds.providerId;
+
       if (patch.models !== undefined) {
-        existing.models = normalizeOpenAiCompatModelList(patch.models);
+        existing.models = normalizeOpenAiCompatModelList(patch.models, {
+          providerId: nextCreds.providerId,
+          existingByLowerId,
+          originChanged: providerChanged,
+        });
       } else if (!Array.isArray(existing.models) || existing.models.length === 0) {
         const starter = nextCreds.adapter.getStarterModels?.();
         if (starter && starter.length > 0) {
           existing.models = starter.map((m) => ({ ...m }));
         }
-      } else if (originChanged) {
-        existing.models = existing.models.map((m) => {
-          if (!m.pricing || m.pricing.source === "manual") return m;
+      } else if (providerChanged) {
+        const sanitizedPricing = existing.models.map((m) => {
+          if (!originChanged || !m.pricing || m.pricing.source === "manual") return m;
           const implied =
             m.pricing.providerId ??
             (m.pricing.source === "gamikey-web"
@@ -985,6 +1042,19 @@ export class OpenAiCompatService {
             return copy;
           }
           return m;
+        });
+        const strippedForRecompute = sanitizedPricing.map(
+          ({
+            supportsReasoningEffort: _sre,
+            thinkingLevels: _tl,
+            defaultThinkingLevel: _dtl,
+            effortOverride: _eo,
+            ...rest
+          }) => rest,
+        );
+        existing.models = normalizeOpenAiCompatModelList(strippedForRecompute, {
+          providerId: nextCreds.providerId,
+          originChanged: true,
         });
       }
 
@@ -1281,16 +1351,27 @@ export class OpenAiCompatService {
           addedCount += 1;
           return { ...fetched };
         }
-        const next: OpenAiCompatModelOption = { ...fetched };
-        if (existing.supportsReasoningEffort === false) {
-          next.supportsReasoningEffort = false;
-          next.thinkingLevels = [];
+        const merged = mergeSyncedModelEffort({
+          engine: "codex",
+          providerId: creds.providerId,
+          existing,
+          fetched,
+          preserveLegacyDisable: true,
+        });
+        const next: OpenAiCompatModelOption = {
+          ...fetched,
+          supportsReasoningEffort: merged.supported,
+          thinkingLevels: merged.thinkingLevels,
+        };
+        if (merged.defaultThinkingLevel !== undefined) {
+          next.defaultThinkingLevel = merged.defaultThinkingLevel;
+        } else {
           delete next.defaultThinkingLevel;
-        } else if (
-          existing.defaultThinkingLevel &&
-          next.thinkingLevels?.some((l) => l.value === existing.defaultThinkingLevel)
-        ) {
-          next.defaultThinkingLevel = existing.defaultThinkingLevel;
+        }
+        if (merged.effortOverride !== undefined) {
+          next.effortOverride = merged.effortOverride;
+        } else {
+          delete next.effortOverride;
         }
         if (JSON.stringify(next) !== JSON.stringify(existing)) {
           updatedCount += 1;
@@ -1568,11 +1649,20 @@ export class OpenAiCompatService {
       throw new OpenAiCompatServiceError("OpenAI Compat is not configured.", 400);
     }
     const model = this.pickTitleModel(resolvedId, params.sessionModel);
+    const modelMeta = this.getModels(resolvedId).find((m) => m.id === model);
+    const effortSpec = modelMeta
+      ? toEffectiveEffortSpecFromModel(modelMeta, { engine: "codex", providerId: creds.providerId })
+      : resolveEffortSpec({
+          modelId: model,
+          engine: "codex",
+          providerId: creds.providerId,
+        });
     const title = await requestSessionTitle({
       baseUrl: creds.baseUrl,
       apiKey: creds.apiKey,
       extraHeaders: creds.extraHeaders,
       model,
+      effortSpec,
       prompt: params.prompt,
       attachedContext: params.attachedContext,
     });

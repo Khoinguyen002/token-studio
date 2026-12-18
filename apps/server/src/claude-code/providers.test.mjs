@@ -171,6 +171,49 @@ test("openrouterAdapter normalizes baseUrl, injects attribution headers, filters
   const ds = result.models[1];
   assert.equal(ds.supportsEffort, false);
   assert.deepEqual(ds.thinkingLevels, []);
+
+  // Explicit reasoning_efforts on OpenRouter is sanitized via resolveEffortSpec (CLI ceiling)
+  const explicitRes = await openrouter.fetchModels({
+    baseUrl: "https://openrouter.ai/api",
+    authToken: "sk-or-v1-test",
+    authHeaderMode: "bearer",
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: "openai/gpt-5-custom",
+              name: "GPT-5 Custom",
+              reasoning_efforts: ["none", "minimal", "low", "High"],
+            },
+            {
+              id: "vendor/minimal-only",
+              name: "Minimal Only",
+              reasoning_efforts: ["none", "minimal"],
+            },
+            {
+              id: "anthropic/claude-sonnet-empty-efforts",
+              name: "Claude Empty Efforts",
+              reasoning_efforts: [],
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+  });
+  assert.equal(explicitRes.ok, true);
+  const gptCustom = explicitRes.models.find((m) => m.id === "openai/gpt-5-custom");
+  assert.equal(gptCustom?.supportsEffort, true);
+  assert.deepEqual(
+    gptCustom?.thinkingLevels.map((l) => l.value),
+    ["low", "high"],
+  );
+  const minimalOnly = explicitRes.models.find((m) => m.id === "vendor/minimal-only");
+  assert.equal(minimalOnly?.supportsEffort, false);
+  assert.deepEqual(minimalOnly?.thinkingLevels, []);
+  const emptyEfforts = explicitRes.models.find((m) => m.id === "anthropic/claude-sonnet-empty-efforts");
+  assert.equal(emptyEfforts?.supportsEffort, false);
+  assert.deepEqual(emptyEfforts?.thinkingLevels, []);
 });
 
 test("openrouterAdapter fetchBalance handles capped keys (incl. limit=0), credits fallback, and 403 unlimited keys", async () => {
@@ -404,7 +447,19 @@ test("alibabaAdapter (Anthropic Compat) normalizes baseUrl, provides starter mod
   const starters = alibaba.getStarterModels?.() ?? [];
   assert.ok(starters.length > 0);
   assert.equal(starters[0]?.id, "qwen4-max-preview");
-  assert.ok(starters.every((m) => m.supportsEffort === false && (m.thinkingLevels?.length ?? 0) === 0));
+  const starterQ4 = starters.find((m) => m.id === "qwen4-max-preview");
+  assert.equal(starterQ4?.supportsEffort, true);
+  assert.deepEqual(starterQ4?.thinkingLevels?.map((l) => l.value), ["low", "high", "xhigh"]);
+  assert.equal(starterQ4?.defaultThinkingLevel, "high");
+  const starterDsFlash = starters.find((m) => m.id === "deepseek-v4.1-flash");
+  assert.equal(starterDsFlash?.supportsEffort, true);
+  assert.deepEqual(starterDsFlash?.thinkingLevels?.map((l) => l.value), ["low", "high", "max"]);
+  const starterQ38 = starters.find((m) => m.id === "qwen3.8-flash");
+  assert.equal(starterQ38?.supportsEffort, true);
+  assert.deepEqual(starterQ38?.thinkingLevels?.map((l) => l.value), ["low", "medium", "xhigh"]);
+  const starterAuto = starters.find((m) => m.id === "auto");
+  assert.equal(starterAuto?.supportsEffort, false);
+  assert.deepEqual(starterAuto?.thinkingLevels, []);
 
   // Primary /apps/anthropic/v1/models path
   const primaryCalls = [];
@@ -434,6 +489,12 @@ test("alibabaAdapter (Anthropic Compat) normalizes baseUrl, provides starter mod
   assert.equal(primaryRes?.models.some((m) => m.id === "wan-t2v-plus"), false);
   assert.equal(primaryRes?.models.some((m) => m.id === "qwen4-max-preview"), true);
   assert.equal(primaryRes?.models.some((m) => m.id === "deepseek-v4.1-flash"), true);
+  const fetchedQ4 = primaryRes?.models.find((m) => m.id === "qwen4-max-preview");
+  assert.equal(fetchedQ4?.supportsEffort, true);
+  assert.deepEqual(fetchedQ4?.thinkingLevels?.map((l) => l.value), ["low", "high", "xhigh"]);
+  const fetchedDs = primaryRes?.models.find((m) => m.id === "deepseek-v4.1-flash");
+  assert.equal(fetchedDs?.supportsEffort, true);
+  assert.deepEqual(fetchedDs?.thinkingLevels?.map((l) => l.value), ["low", "high", "max"]);
 
   // 404 fallback to same-origin OpenAI models path (maas -> /compatible-mode/v1/models, coding-intl -> /v1/models)
   const fallbackUrls = [];

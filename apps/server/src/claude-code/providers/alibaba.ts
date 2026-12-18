@@ -1,6 +1,8 @@
 import {
   mergeLiveTokenPlanModels,
   normalizeClaudeBaseUrl,
+  resolveEffortSpec,
+  toEffortOptions,
   TOKEN_PLAN_ENDPOINTS,
   TOKEN_PLAN_MODELS,
   type ClaudeCodeFetchModelsResult,
@@ -33,13 +35,19 @@ const ALIBABA_FAST_TITLE_PREFERENCE = [
 ];
 
 function toAlibabaClaudeModel(m: TokenPlanModel): ClaudeCodeModelOption {
+  const spec = resolveEffortSpec({
+    modelId: m.id,
+    engine: "claude-code",
+    providerId: "alibaba",
+  });
   return {
     id: m.id,
     label: m.label,
     ...(m.notes ? { description: m.notes } : {}),
     ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
-    supportsEffort: false,
-    thinkingLevels: [],
+    supportsEffort: spec.supported,
+    thinkingLevels: spec.supported ? toEffortOptions(spec.levels) : [],
+    ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
   };
 }
 

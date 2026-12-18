@@ -1,8 +1,12 @@
 import {
   inferOpenAiCompatModelMeta,
+  isHardDisabledEffortModel,
   normalizeOpenAiCompatBaseUrl,
+  type EffortOverride,
   type OpenAiCompatFetchModelsResult,
   type OpenAiCompatModelOption,
+  type OpenAiCompatModelOptionInput,
+  type OpenAiCompatProviderId,
   type OpenAiCompatTestResult,
 } from "@studio/protocol";
 import {
@@ -105,26 +109,75 @@ export function buildOpenAiAuthHeaders(
 }
 
 export function normalizeOpenAiCompatModelList(
-  rawModels: unknown[],
+  rawModels: ReadonlyArray<OpenAiCompatModelOptionInput | unknown>,
+  opts?: {
+    providerId?: OpenAiCompatProviderId;
+    existingByLowerId?: Map<string, OpenAiCompatModelOption>;
+    originChanged?: boolean;
+  },
 ): OpenAiCompatModelOption[] {
   const seen = new Set<string>();
   const out: OpenAiCompatModelOption[] = [];
   for (const item of rawModels) {
     if (!item || typeof item !== "object") continue;
-    const rec = item as Partial<OpenAiCompatModelOption>;
+    const rec = item as Partial<OpenAiCompatModelOptionInput>;
     const id = typeof rec.id === "string" ? rec.id.trim() : "";
     if (!id || seen.has(id)) continue;
     seen.add(id);
+
+    const existing = opts?.existingByLowerId?.get(id.toLowerCase());
+    const resetOverride = rec.effortOverride === null;
+
+    let effortOverride: EffortOverride | undefined;
+    if (resetOverride) {
+      effortOverride = undefined;
+    } else if (rec.effortOverride === "enabled" || rec.effortOverride === "disabled") {
+      effortOverride = rec.effortOverride;
+    } else if (
+      !opts?.originChanged &&
+      existing?.effortOverride &&
+      (rec.supportsReasoningEffort === undefined ||
+        rec.supportsReasoningEffort === existing.supportsReasoningEffort)
+    ) {
+      effortOverride = existing.effortOverride;
+    }
+
+    const legacyPreservedDisable =
+      !resetOverride &&
+      effortOverride === undefined &&
+      !opts?.originChanged &&
+      existing?.supportsReasoningEffort === false &&
+      rec.supportsReasoningEffort === undefined;
+
+    const effectiveSupportsReasoning = resetOverride
+      ? undefined
+      : legacyPreservedDisable
+        ? false
+        : rec.supportsReasoningEffort;
+
+    const explicitThinkingLevels =
+      !resetOverride &&
+      effortOverride !== "disabled" &&
+      rec.thinkingLevels &&
+      rec.thinkingLevels.length > 0
+        ? rec.thinkingLevels
+        : undefined;
+
+    const hardDisabled = isHardDisabledEffortModel(id, opts?.providerId);
+    const effectiveOverride = hardDisabled ? undefined : effortOverride;
+
     out.push(
       inferOpenAiCompatModelMeta(id, rec.label, {
+        providerId: opts?.providerId,
         vendor: rec.vendor,
         tier: rec.tier,
         description: rec.description,
         contextWindow: rec.contextWindow,
-        supportsVision: rec.supportsVision,
-        supportsReasoningEffort: rec.supportsReasoningEffort,
-        thinkingLevels: rec.thinkingLevels,
-        defaultThinkingLevel: rec.defaultThinkingLevel,
+        supportsVision: rec.supportsVision ?? existing?.supportsVision,
+        supportsReasoningEffort: effectiveSupportsReasoning,
+        thinkingLevels: explicitThinkingLevels,
+        defaultThinkingLevel: resetOverride ? undefined : rec.defaultThinkingLevel,
+        effortOverride: effectiveOverride,
         nightDiscountPercent: rec.nightDiscountPercent,
         pricing: rec.pricing,
         source: rec.source,
@@ -159,6 +212,7 @@ export function extractRawModelList(payload: unknown): Array<Record<string, unkn
 export async function probeStandardOpenAiModelsEndpoint(
   ctx: OpenAiCompatGatewayContext,
   opts?: {
+    providerId?: OpenAiCompatProviderId;
     filterItem?: (rec: Record<string, unknown>, id: string) => boolean;
     mapItem?: (rec: Record<string, unknown>, id: string) => OpenAiCompatModelOption;
   },
@@ -223,6 +277,7 @@ export async function probeStandardOpenAiModelsEndpoint(
               : undefined;
         models.push(
           inferOpenAiCompatModelMeta(id, displayName, {
+            ...(opts?.providerId ? { providerId: opts.providerId } : {}),
             ...(contextLen && contextLen >= 1_000 ? { contextWindow: contextLen } : {}),
             source: "live",
           }),

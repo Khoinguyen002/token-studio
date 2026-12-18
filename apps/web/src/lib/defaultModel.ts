@@ -1,17 +1,20 @@
-import type {
-  AdapterId,
-  AgyNodeModelOption,
-  AgyNodeStatus,
-  ClaudeCodeModelOption,
-  ClaudeCodeProfileSummary,
-  ClaudeCodeStatus,
-  CodexOpenAiModelOption,
-  CodexOpenAiStatus,
-  OpenAiCompatModelOption,
-  OpenAiCompatProfileSummary,
-  OpenAiCompatStatus,
-  PermissionMode,
-  TokenPlanModel,
+import {
+  resolveEffortSpec,
+  toEffectiveEffortSpecFromModel,
+  toEffortOptions,
+  type AdapterId,
+  type AgyNodeModelOption,
+  type AgyNodeStatus,
+  type ClaudeCodeModelOption,
+  type ClaudeCodeProfileSummary,
+  type ClaudeCodeStatus,
+  type CodexOpenAiModelOption,
+  type CodexOpenAiStatus,
+  type OpenAiCompatModelOption,
+  type OpenAiCompatProfileSummary,
+  type OpenAiCompatStatus,
+  type PermissionMode,
+  type TokenPlanModel,
 } from "@studio/protocol";
 
 export type ComposerAdapterId = "codex" | "codex-openai" | "agy-acp" | "claude-code";
@@ -270,35 +273,74 @@ export function buildProviderModelsCatalog(params: {
     defaultThinkingLevel: m.defaultThinkingLevel,
   }));
 
+  const claudeProfiles = params.claudeCodeStatus?.profiles ?? [];
+  const defaultClaudeProfile =
+    claudeProfiles.find(
+      (p) => p.id === (params.claudeCodeStatus?.defaultProfileId ?? params.claudeCodeStatus?.profileId),
+    ) ??
+    claudeProfiles.find((p) => p.isDefault) ??
+    claudeProfiles[0];
   const claudeCode: UnifiedModelOption[] = collectClaudeCodeModels(
     params.claudeCodeStatus,
-  ).map((m) => ({
-    adapterId: "claude-code",
-    id: m.id,
-    label: m.label,
-    thinkingLevels: m.supportsEffort === false ? [] : (m.thinkingLevels ?? []),
-    defaultThinkingLevel: m.defaultThinkingLevel,
-  }));
+  ).map((m) => {
+    const owner = defaultClaudeProfile?.models?.some((x) => x.id === m.id)
+      ? defaultClaudeProfile
+      : claudeProfiles.find((p) => p.models?.some((x) => x.id === m.id));
+    const spec = toEffectiveEffortSpecFromModel(m, {
+      engine: "claude-code",
+      providerId: owner?.providerId ?? params.claudeCodeStatus?.providerId,
+    });
+    return {
+      adapterId: "claude-code",
+      id: m.id,
+      label: m.label,
+      thinkingLevels: spec.supported ? toEffortOptions(spec.levels) : [],
+      ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+    };
+  });
 
+  const compatProfiles = params.openAiCompatStatus?.profiles ?? [];
+  const defaultCompatProfile =
+    compatProfiles.find(
+      (p) => p.id === (params.openAiCompatStatus?.defaultProfileId ?? params.openAiCompatStatus?.profileId),
+    ) ??
+    compatProfiles.find((p) => p.isDefault) ??
+    compatProfiles[0];
   const compatModels = collectOpenAiCompatModels(params.openAiCompatStatus);
   const tokenPlan: UnifiedModelOption[] =
     compatModels.length > 0
-      ? compatModels.map((m) => ({
-          adapterId: "codex",
-          id: m.id,
-          label: m.label,
-          suffix: m.tier,
-          thinkingLevels:
-            m.supportsReasoningEffort === false ? [] : (m.thinkingLevels ?? []),
-          defaultThinkingLevel: m.defaultThinkingLevel,
-        }))
-      : params.tokenPlanModels.map((m) => ({
-          adapterId: "codex",
-          id: m.id,
-          label: m.label,
-          suffix: m.tier,
-          thinkingLevels: [],
-        }));
+      ? compatModels.map((m) => {
+          const owner = defaultCompatProfile?.models?.some((x) => x.id === m.id)
+            ? defaultCompatProfile
+            : compatProfiles.find((p) => p.models?.some((x) => x.id === m.id));
+          const spec = toEffectiveEffortSpecFromModel(m, {
+            engine: "codex",
+            providerId: owner?.providerId ?? params.openAiCompatStatus?.providerId,
+          });
+          return {
+            adapterId: "codex",
+            id: m.id,
+            label: m.label,
+            suffix: m.tier,
+            thinkingLevels: spec.supported ? toEffortOptions(spec.levels) : [],
+            ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+          };
+        })
+      : params.tokenPlanModels.map((m) => {
+          const spec = resolveEffortSpec({
+            modelId: m.id,
+            engine: "codex",
+            providerId: "alibaba",
+          });
+          return {
+            adapterId: "codex",
+            id: m.id,
+            label: m.label,
+            suffix: m.tier,
+            thinkingLevels: spec.supported ? toEffortOptions(spec.levels) : [],
+            ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+          };
+        });
 
   return { codexOpenAi, agy, claudeCode, tokenPlan };
 }

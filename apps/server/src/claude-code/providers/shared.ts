@@ -1,16 +1,21 @@
 import {
-  DEFAULT_CLAUDE_EFFORT_LEVELS,
+  EFFORT_LEVEL_META,
   getModelContextWindow,
   inferClaudeModelMeta,
+  isHardDisabledEffortModel,
   normalizeClaudeBaseUrl,
+  resolveEffortSpec,
+  toEffortOptions,
   type ClaudeCodeAuthHeaderMode,
   type ClaudeCodeFetchModelsResult,
   type ClaudeCodeModelOption,
+  type ClaudeCodeModelOptionInput,
   type ClaudeCodeModelPricing,
   type ClaudeCodeQuota,
   type ClaudeCodeQuotaStatus,
   type ClaudeCodeThinkingOption,
   type ClaudeProviderId,
+  type EffortOverride,
 } from "@studio/protocol";
 import type { ClaudeGatewayContext, ClaudePricingEntry } from "./types.js";
 
@@ -41,16 +46,6 @@ const FORBIDDEN_EXTRA_HEADERS = new Set([
 
 const SAFE_HEADER_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const HEADER_CONTROL_RE = /[\r\n\0]/;
-
-const EFFORT_LABELS: Record<string, string> = {
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  max: "Max",
-  xhigh: "Extra High",
-  minimal: "Minimal",
-  none: "None",
-};
 
 const TITLE_LIGHTWEIGHT_RE = /haiku|fast|lite|flash/i;
 
@@ -383,10 +378,11 @@ export function parseReasoningEfforts(raw: unknown): ClaudeCodeThinkingOption[] 
     if (!value || seen.has(value)) continue;
     seen.add(value);
     const key = value.toLowerCase();
-    const name = EFFORT_LABELS[key] ?? value.charAt(0).toUpperCase() + value.slice(1);
+    const meta = (EFFORT_LEVEL_META as Record<string, { name: string } | undefined>)[key];
+    const name = meta?.name ?? value.charAt(0).toUpperCase() + value.slice(1);
     out.push({ value, name });
   }
-  return out.length > 0 ? out : undefined;
+  return out.length > 0 ? out : raw.length === 0 ? [] : undefined;
 }
 
 export function truncateDescription(raw: unknown): string | undefined {
@@ -407,11 +403,6 @@ export function parseModelsPayloadDetailed(
     sourceLabel?: string;
     providerId?: ClaudeProviderId;
     filterItem?: (rec: Record<string, unknown>) => boolean;
-    resolveEffort?: (
-      rec: Record<string, unknown>,
-      base: ClaudeCodeModelOption,
-      explicitEfforts: ClaudeCodeThinkingOption[] | undefined,
-    ) => Pick<ClaudeCodeModelOption, "supportsEffort" | "thinkingLevels" | "defaultThinkingLevel">;
   },
 ): ParsedApiModels {
   if (!payload || typeof payload !== "object") {
@@ -441,29 +432,26 @@ export function parseModelsPayloadDetailed(
         : typeof rec.name === "string" && rec.name.trim()
           ? rec.name.trim()
           : undefined;
-    const base = inferClaudeModelMeta(id, displayName);
+    const base = inferClaudeModelMeta(id, displayName, { providerId: opts?.providerId });
     const description = truncateDescription(rec.description) ?? base.description;
     const explicitCtx = extractPositiveContextWindow(rec);
     if (explicitCtx !== undefined) {
       explicitContextIds.add(id);
     }
     const efforts = parseReasoningEfforts(rec.reasoning_efforts);
-    const defaultThinkingLevelForEfforts =
-      efforts && efforts.length > 0
-        ? base.defaultThinkingLevel && efforts.some((l) => l.value === base.defaultThinkingLevel)
-          ? base.defaultThinkingLevel
-          : (efforts.find((l) => l.value === "medium")?.value ??
-            efforts.find((l) => l.value === "high")?.value ??
-            efforts[0]!.value)
-        : base.defaultThinkingLevel;
+    const defaultSpec = resolveEffortSpec({
+      modelId: id,
+      engine: "claude-code",
+      providerId: opts?.providerId,
+      explicitLevels: efforts?.map((e) => e.value),
+      preferredDefault: base.defaultThinkingLevel,
+    });
 
-    const effortMeta = opts?.resolveEffort
-      ? opts.resolveEffort(rec, base, efforts)
-      : {
-          supportsEffort: efforts ? true : base.supportsEffort,
-          thinkingLevels: efforts ?? base.thinkingLevels,
-          defaultThinkingLevel: defaultThinkingLevelForEfforts,
-        };
+    const effortMeta = {
+      supportsEffort: defaultSpec.supported,
+      thinkingLevels: defaultSpec.supported ? toEffortOptions(defaultSpec.levels) : [],
+      ...(defaultSpec.supported ? { defaultThinkingLevel: defaultSpec.defaultLevel } : {}),
+    };
 
     const pricing = extractInlineApiPricing(rec.pricing, {
       sourceLabel: opts?.sourceLabel,
@@ -486,7 +474,12 @@ export function parseModelsPayloadDetailed(
 }
 
 export function normalizeClaudeModelList(
-  rawModels: ClaudeCodeModelOption[],
+  rawModels: ClaudeCodeModelOptionInput[],
+  opts?: {
+    providerId?: ClaudeProviderId;
+    existingByLowerId?: Map<string, ClaudeCodeModelOption>;
+    originChanged?: boolean;
+  },
 ): ClaudeCodeModelOption[] {
   const seen = new Set<string>();
   const normalized: ClaudeCodeModelOption[] = [];
@@ -495,21 +488,57 @@ export function normalizeClaudeModelList(
     if (!id || seen.has(id)) continue;
     seen.add(id);
 
-    const inferred = inferClaudeModelMeta(id, item.label);
-    const supportsEffort = item.supportsEffort !== false;
-    const thinkingLevels = supportsEffort
-      ? item.thinkingLevels && item.thinkingLevels.length > 0
-        ? item.thinkingLevels
-        : (inferred.thinkingLevels ?? DEFAULT_CLAUDE_EFFORT_LEVELS)
-      : [];
-    const defaultThinkingLevel =
-      supportsEffort && thinkingLevels.length > 0
-        ? item.defaultThinkingLevel &&
-          thinkingLevels.some((l) => l.value === item.defaultThinkingLevel)
-          ? item.defaultThinkingLevel
-          : (thinkingLevels.find((l) => l.value === inferred.defaultThinkingLevel)?.value ??
-            thinkingLevels[0]?.value)
+    const existing = opts?.existingByLowerId?.get(id.toLowerCase());
+    const inferred = inferClaudeModelMeta(id, item.label, { providerId: opts?.providerId });
+    const resetOverride = item.effortOverride === null;
+
+    let effortOverride: EffortOverride | undefined;
+    if (resetOverride) {
+      effortOverride = undefined;
+    } else if (item.effortOverride === "enabled" || item.effortOverride === "disabled") {
+      effortOverride = item.effortOverride;
+    } else if (
+      !opts?.originChanged &&
+      existing?.effortOverride &&
+      (item.supportsEffort === undefined || item.supportsEffort === existing.supportsEffort)
+    ) {
+      effortOverride = existing.effortOverride;
+    }
+
+    const legacyPreservedDisable =
+      !resetOverride &&
+      effortOverride === undefined &&
+      !opts?.originChanged &&
+      existing?.supportsEffort === false &&
+      item.supportsEffort === undefined &&
+      opts?.providerId !== "alibaba";
+
+    const gatewaySupportsEffort = resetOverride
+      ? undefined
+      : legacyPreservedDisable
+        ? false
+        : item.supportsEffort;
+
+    const explicitLevels =
+      !resetOverride &&
+      item.thinkingLevels &&
+      item.thinkingLevels.length > 0 &&
+      effortOverride !== "disabled"
+        ? item.thinkingLevels.map((l) => l.value)
         : undefined;
+
+    const spec = resolveEffortSpec({
+      modelId: id,
+      engine: "claude-code",
+      providerId: opts?.providerId,
+      gatewaySupportsEffort,
+      explicitLevels,
+      preferredDefault: resetOverride ? undefined : item.defaultThinkingLevel,
+      effortOverride,
+    });
+
+    const hardDisabled = isHardDisabledEffortModel(id, opts?.providerId);
+    const effectiveOverride = hardDisabled ? undefined : effortOverride;
     const pricing = sanitizeClaudePricing(item.pricing);
     const description = truncateDescription(item.description);
 
@@ -518,9 +547,10 @@ export function normalizeClaudeModelList(
       label: item.label?.trim() || inferred.label,
       ...(description ? { description } : {}),
       contextWindow: item.contextWindow ?? getModelContextWindow(id),
-      supportsEffort,
-      thinkingLevels,
-      ...(defaultThinkingLevel ? { defaultThinkingLevel } : {}),
+      supportsEffort: spec.supported,
+      thinkingLevels: spec.supported ? toEffortOptions(spec.levels) : [],
+      ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+      ...(effectiveOverride ? { effortOverride: effectiveOverride } : {}),
       ...(pricing ? { pricing } : {}),
     });
   }

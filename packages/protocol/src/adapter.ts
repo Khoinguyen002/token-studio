@@ -1,4 +1,5 @@
 import type { ClaudeCodeAuthHeaderMode, ClaudeProviderId } from "./claude-code.js";
+import type { EffortOverride } from "./effort.js";
 import type { OpenAiCompatProviderId } from "./openai-compat.js";
 import type { AdapterId, PermissionMode, StudioEvent } from "./events.js";
 import type { McpServerRuntimeConfig } from "./extensions.js";
@@ -89,6 +90,7 @@ export interface OpenAiCompatTurnConfig {
     supportsReasoningEffort?: boolean;
     thinkingLevels?: Array<{ value: string; name?: string; description?: string }>;
     defaultThinkingLevel?: string;
+    effortOverride?: EffortOverride;
   }>;
 }
 

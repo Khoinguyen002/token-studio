@@ -1,6 +1,7 @@
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import {
   describeOpenAiCompatPricing,
+  mergeSyncedModelEffort,
   normalizeOpenAiCompatBaseUrl,
   type OpenAiCompatFetchModelsResult,
   type OpenAiCompatModelOption,
@@ -503,11 +504,50 @@ export function OpenAiCompatSettingsCard({
       if (fetchSeqRef.current !== seq) return;
       setFetchResult(res);
       if (res.ok) {
-        setFetchedModels(res.models);
-        if (!defaultModel && res.models[0]) {
-          setDefaultModel(res.models[0].id);
+        let nextModels = res.models;
+        if (
+          editorMode === "edit" &&
+          !originChanged &&
+          providerId === editingProfile?.providerId &&
+          editingProfile?.models?.length
+        ) {
+          const prevByLowerId = new Map<string, OpenAiCompatModelOption>();
+          for (const existing of editingProfile.models) {
+            prevByLowerId.set(existing.id.toLowerCase(), existing);
+          }
+          nextModels = res.models.map((fetched) => {
+            const existing = prevByLowerId.get(fetched.id.toLowerCase());
+            if (!existing) return fetched;
+            const merged = mergeSyncedModelEffort({
+              engine: "codex",
+              providerId,
+              existing,
+              fetched,
+              preserveLegacyDisable: true,
+            });
+            const next: OpenAiCompatModelOption = {
+              ...fetched,
+              supportsReasoningEffort: merged.supported,
+              thinkingLevels: merged.thinkingLevels,
+            };
+            if (merged.defaultThinkingLevel !== undefined) {
+              next.defaultThinkingLevel = merged.defaultThinkingLevel;
+            } else {
+              delete next.defaultThinkingLevel;
+            }
+            if (merged.effortOverride !== undefined) {
+              next.effortOverride = merged.effortOverride;
+            } else {
+              delete next.effortOverride;
+            }
+            return next;
+          });
         }
-        onToast(`Đã lấy ${res.models.length} model từ gateway.`, "success");
+        setFetchedModels(nextModels);
+        if (!defaultModel && nextModels[0]) {
+          setDefaultModel(nextModels[0].id);
+        }
+        onToast(`Đã lấy ${nextModels.length} model từ gateway.`, "success");
       } else {
         onToast(res.error || "Không lấy được danh sách model.", "error");
       }

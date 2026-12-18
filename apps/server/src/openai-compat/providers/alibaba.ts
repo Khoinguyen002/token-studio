@@ -22,12 +22,12 @@ import type { OpenAiCompatGatewayAdapter, OpenAiCompatGatewayContext } from "./t
 
 function toAlibabaCompatOption(m: ReturnType<typeof mergeLiveTokenPlanModels>["chatModels"][number]): OpenAiCompatModelOption {
   return inferOpenAiCompatModelMeta(m.id, m.label, {
+    providerId: "alibaba",
     vendor: m.vendor,
     tier: m.tier,
     description: m.notes,
     contextWindow: m.contextWindow,
     supportsVision: m.capabilities.includes("vision"),
-    supportsReasoningEffort: m.capabilities.includes("reasoning"),
     nightDiscountPercent: m.nightDiscountPercent,
     source: m.source ?? "live",
   });

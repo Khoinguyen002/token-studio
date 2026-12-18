@@ -1237,3 +1237,517 @@ test("Security regressions: no key mirror leak on boot, empty-baseUrl stored-key
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("OpenAI Compat effortOverride persistence (PUT -> GET -> restart -> sync-models -> null reset) and origin switch", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-oai-effort-persist-"));
+  const prevConfigDir = process.env.STUDIO_CONFIG_DIR;
+  process.env.STUDIO_CONFIG_DIR = tmpRoot;
+  invalidateStoredConfigCache();
+
+  const upstreamOr = http.createServer((req, res) => {
+    const urlPath = (req.url || "").split("?")[0];
+    if (urlPath === "/v1/models") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "openai/gpt-5.4",
+              name: "OR GPT-5.4",
+              context_length: 400_000,
+              supported_parameters: ["reasoning", "tools"],
+            },
+            {
+              id: "meta-llama/llama-3.3-70b-instruct",
+              name: "Llama 3.3 70B",
+              context_length: 131_072,
+              supported_parameters: ["tools"],
+            },
+            {
+              id: "openai/gpt-5-mini",
+              name: "OR GPT-5 Mini",
+              context_length: 200_000,
+              supported_parameters: ["reasoning"],
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => upstreamOr.listen(0, "127.0.0.1", r));
+  const orPort = upstreamOr.address().port;
+
+  const upstreamStali = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "glm-5.4" }] }));
+  });
+  await new Promise((r) => upstreamStali.listen(0, "127.0.0.1", r));
+  const staliPort = upstreamStali.address().port;
+
+  const buildApp = () => {
+    invalidateStoredConfigCache();
+    const config = initRuntimeConfig();
+    const svc = new OpenAiCompatService({
+      config,
+      codexHomeDir: path.join(tmpRoot, "codex-home"),
+      profilesRoot: path.join(tmpRoot, "codex-profiles"),
+      cacheFilePath: path.join(tmpRoot, "openai-compat-cache.json"),
+    });
+    const app = new Hono();
+    registerOpenAiCompatRoutes(app, { openAiCompatService: svc });
+    return { app, svc };
+  };
+
+  try {
+    let { app } = buildApp();
+
+    // 1. Create profile saving supportsReasoningEffort: false on openai/gpt-5-mini (must NOT mint effortOverride!)
+    const createRes = await app.request("/api/openai-compat/profiles", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "or-effort",
+        label: "OpenRouter Effort",
+        providerId: "openrouter",
+        baseUrl: `http://127.0.0.1:${orPort}/v1`,
+        apiKey: "sk-or-effort-test",
+        models: [
+          { id: "meta-llama/llama-3.3-70b-instruct", label: "Llama 3.3 70B", supportsReasoningEffort: false },
+          { id: "openai/gpt-5.4", label: "GPT-5.4", supportsReasoningEffort: true },
+          { id: "openai/gpt-5-mini", label: "GPT-5 Mini", supportsReasoningEffort: false },
+        ],
+        defaultModel: "openai/gpt-5.4",
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdProf = (await createRes.json()).status.profiles.find((p) => p.id === "or-effort");
+    assert.equal(createdProf.models.find((m) => m.id === "openai/gpt-5-mini")?.supportsReasoningEffort, false);
+    assert.equal(createdProf.models.find((m) => m.id === "openai/gpt-5-mini")?.effortOverride, undefined);
+
+    // 1b. Gateway capability flip true -> false saved via PUT without effortOverride must NOT mint override
+    const flipRes = await app.request("/api/openai-compat/profiles/or-effort", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        models: [
+          { id: "meta-llama/llama-3.3-70b-instruct", label: "Llama 3.3 70B", supportsReasoningEffort: false },
+          { id: "openai/gpt-5.4", label: "GPT-5.4", supportsReasoningEffort: false },
+          { id: "openai/gpt-5-mini", label: "GPT-5 Mini", supportsReasoningEffort: false },
+        ],
+      }),
+    });
+    assert.equal(flipRes.status, 200);
+    const flippedGpt = (await flipRes.json()).status.profiles
+      .find((p) => p.id === "or-effort")
+      .models.find((m) => m.id === "openai/gpt-5.4");
+    assert.equal(flippedGpt.supportsReasoningEffort, false);
+    assert.equal(flippedGpt.effortOverride, undefined);
+
+    // 2. PUT explicit effortOverride: "enabled" / "disabled"
+    const putRes = await app.request("/api/openai-compat/profiles/or-effort", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        models: [
+          {
+            id: "meta-llama/llama-3.3-70b-instruct",
+            label: "Llama 3.3 70B",
+            supportsReasoningEffort: true,
+            effortOverride: "enabled",
+          },
+          {
+            id: "openai/gpt-5.4",
+            label: "GPT-5.4",
+            supportsReasoningEffort: false,
+            effortOverride: "disabled",
+          },
+          {
+            id: "openai/gpt-5-mini",
+            label: "GPT-5 Mini",
+            supportsReasoningEffort: false,
+          },
+        ],
+      }),
+    });
+    assert.equal(putRes.status, 200);
+
+    // GET -> Restart #1 -> GET -> sync-models -> GET -> Restart #2
+    const get1 = await (await app.request("/api/openai-compat/status")).json();
+    const prof1 = get1.status.profiles.find((p) => p.id === "or-effort");
+    assert.equal(prof1.models.find((m) => m.id === "meta-llama/llama-3.3-70b-instruct")?.effortOverride, "enabled");
+    assert.equal(prof1.models.find((m) => m.id === "openai/gpt-5.4")?.effortOverride, "disabled");
+
+    ({ app } = buildApp());
+    const getR1 = await (await app.request("/api/openai-compat/status")).json();
+    const profR1 = getR1.status.profiles.find((p) => p.id === "or-effort");
+    assert.equal(profR1.models.find((m) => m.id === "meta-llama/llama-3.3-70b-instruct")?.effortOverride, "enabled");
+    assert.equal(profR1.models.find((m) => m.id === "openai/gpt-5.4")?.effortOverride, "disabled");
+
+    const syncRes = await app.request("/api/openai-compat/profiles/or-effort/sync-models", {
+      method: "POST",
+    });
+    assert.equal(syncRes.status, 200);
+    const getSync = await (await app.request("/api/openai-compat/status")).json();
+    const profSync = getSync.status.profiles.find((p) => p.id === "or-effort");
+    assert.equal(profSync.models.find((m) => m.id === "meta-llama/llama-3.3-70b-instruct")?.supportsReasoningEffort, true);
+    assert.equal(profSync.models.find((m) => m.id === "meta-llama/llama-3.3-70b-instruct")?.effortOverride, "enabled");
+    assert.equal(profSync.models.find((m) => m.id === "openai/gpt-5.4")?.supportsReasoningEffort, false);
+    assert.equal(profSync.models.find((m) => m.id === "openai/gpt-5.4")?.effortOverride, "disabled");
+    assert.equal(profSync.models.find((m) => m.id === "openai/gpt-5-mini")?.supportsReasoningEffort, false);
+    assert.equal(profSync.models.find((m) => m.id === "openai/gpt-5-mini")?.effortOverride, undefined);
+
+    ({ app } = buildApp());
+    const getR2 = await (await app.request("/api/openai-compat/status")).json();
+    const profR2 = getR2.status.profiles.find((p) => p.id === "or-effort");
+    assert.equal(profR2.models.find((m) => m.id === "meta-llama/llama-3.3-70b-instruct")?.effortOverride, "enabled");
+    assert.equal(profR2.models.find((m) => m.id === "openai/gpt-5.4")?.effortOverride, "disabled");
+
+    // 3. Reset with effortOverride: null -> persists across restart
+    const resetRes = await app.request("/api/openai-compat/profiles/or-effort", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        models: [
+          {
+            id: "meta-llama/llama-3.3-70b-instruct",
+            label: "Llama 3.3 70B",
+            supportsReasoningEffort: false,
+            effortOverride: null,
+          },
+          { id: "openai/gpt-5.4", label: "GPT-5.4", effortOverride: null },
+          { id: "openai/gpt-5-mini", label: "GPT-5 Mini", effortOverride: null },
+        ],
+      }),
+    });
+    assert.equal(resetRes.status, 200);
+    ({ app } = buildApp());
+    const getReset = await (await app.request("/api/openai-compat/status")).json();
+    const profReset = getReset.status.profiles.find((p) => p.id === "or-effort");
+    // effortOverride: null resets override and falls back to OpenRouter codex policy until gateway sync
+    assert.equal(profReset.models.find((m) => m.id === "meta-llama/llama-3.3-70b-instruct")?.supportsReasoningEffort, true);
+    assert.equal(profReset.models.find((m) => m.id === "meta-llama/llama-3.3-70b-instruct")?.effortOverride, undefined);
+    assert.equal(profReset.models.find((m) => m.id === "openai/gpt-5.4")?.supportsReasoningEffort, true);
+    assert.equal(profReset.models.find((m) => m.id === "openai/gpt-5.4")?.effortOverride, undefined);
+    assert.equal(profReset.models.find((m) => m.id === "openai/gpt-5-mini")?.supportsReasoningEffort, true);
+
+    // Subsequent sync-models re-applies gateway capability once override has been cleared
+    const resyncAfterReset = await app.request("/api/openai-compat/profiles/or-effort/sync-models", {
+      method: "POST",
+    });
+    assert.equal(resyncAfterReset.status, 200);
+    const profResynced = (await resyncAfterReset.json()).status.profiles.find((p) => p.id === "or-effort");
+    assert.equal(profResynced.models.find((m) => m.id === "meta-llama/llama-3.3-70b-instruct")?.supportsReasoningEffort, false);
+    assert.equal(profResynced.models.find((m) => m.id === "meta-llama/llama-3.3-70b-instruct")?.effortOverride, undefined);
+
+    // 4. Origin/provider change (alibaba -> stali without passing models) recomputes glm-5.4 to ["low", "high"]
+    const createAliRes = await app.request("/api/openai-compat/profiles", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "ali-switch",
+        label: "Alibaba Switch",
+        providerId: "alibaba",
+        baseUrl: "https://coding-intl.dashscope.aliyuncs.com/v1",
+        apiKey: "sk-sp-switch",
+        models: [
+          { id: "glm-5.4", label: "GLM 5.4" },
+          { id: "auto", label: "Auto" },
+        ],
+        defaultModel: "glm-5.4",
+      }),
+    });
+    assert.equal(createAliRes.status, 201);
+    const aliBefore = (await createAliRes.json()).status.profiles.find((p) => p.id === "ali-switch");
+    assert.deepEqual(
+      aliBefore.models.find((m) => m.id === "glm-5.4")?.thinkingLevels.map((l) => l.value),
+      ["low", "high", "max"],
+    );
+    assert.equal(aliBefore.models.find((m) => m.id === "auto")?.supportsReasoningEffort, false);
+
+    const switchRes = await app.request("/api/openai-compat/profiles/ali-switch", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        providerId: "stali",
+        baseUrl: `http://127.0.0.1:${staliPort}/v1`,
+        apiKey: "sk-stali-switch",
+      }),
+    });
+    assert.equal(switchRes.status, 200);
+    const aliAfter = (await switchRes.json()).status.profiles.find((p) => p.id === "ali-switch");
+    assert.deepEqual(
+      aliAfter.models.find((m) => m.id === "glm-5.4")?.thinkingLevels.map((l) => l.value),
+      ["low", "high"],
+    );
+  } finally {
+    await new Promise((r) => upstreamOr.close(r));
+    await new Promise((r) => upstreamStali.close(r));
+    invalidateStoredConfigCache();
+    if (prevConfigDir === undefined) delete process.env.STUDIO_CONFIG_DIR;
+    else process.env.STUDIO_CONFIG_DIR = prevConfigDir;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("Alibaba OpenAI Compat runtime-only backfill and SubagentManager fast-path effort coercion/rejection", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ts-oai-backfill-sub-"));
+  const workDir = fs.mkdtempSync(path.join(root, "work-"));
+  const prevConfigDir = process.env.STUDIO_CONFIG_DIR;
+  process.env.STUDIO_CONFIG_DIR = root;
+  invalidateStoredConfigCache();
+
+  const configPath = path.join(root, "config.json");
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify(
+      {
+        openAiCompat: {
+          defaultProfileId: "alibaba",
+          profiles: [
+            {
+              id: "alibaba",
+              label: "Alibaba Token Plan",
+              providerId: "alibaba",
+              baseUrl: "https://coding-intl.dashscope.aliyuncs.com/v1",
+              apiKey: "sk-sp-backfill-test",
+              defaultModel: "qwen4-max",
+              models: [
+                {
+                  id: "auto",
+                  label: "Auto",
+                  supportsReasoningEffort: true,
+                  effortOverride: "enabled",
+                  thinkingLevels: [{ value: "high", name: "High" }],
+                },
+                {
+                  id: "qwen4-max",
+                  label: "Qwen4 Max",
+                  supportsReasoningEffort: true,
+                  thinkingLevels: [
+                    { value: "low", name: "Low" },
+                    { value: "medium", name: "Medium" },
+                    { value: "high", name: "High" },
+                  ],
+                  defaultThinkingLevel: "medium",
+                },
+                {
+                  id: "qwen3.8-flash",
+                  label: "Qwen3.8 Flash",
+                  supportsReasoningEffort: false,
+                  thinkingLevels: [],
+                },
+              ],
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    ),
+    { mode: 0o600 },
+  );
+  const diskBefore = fs.readFileSync(configPath, "utf8");
+
+  let db;
+  let sessionManager;
+  let bgTasks;
+  let wakeupDispatcher;
+  const createdSubIds = [];
+  try {
+    const config = initRuntimeConfig();
+    const openAiCompatService = new OpenAiCompatService({
+      config,
+      codexHomeDir: path.join(root, "codex-home"),
+      profilesRoot: path.join(root, "codex-profiles"),
+      cacheFilePath: path.join(root, "openai-compat-cache.json"),
+    });
+
+    // Startup backfill must be runtime-only (no disk mutation)
+    assert.equal(fs.readFileSync(configPath, "utf8"), diskBefore);
+    const aliModels = openAiCompatService.getModels("alibaba");
+    const autoModel = aliModels.find((m) => m.id === "auto");
+    assert.equal(autoModel?.supportsReasoningEffort, false);
+    assert.deepEqual(autoModel?.thinkingLevels, []);
+    assert.equal(autoModel?.effortOverride, undefined);
+
+    const qwen4 = aliModels.find((m) => m.id === "qwen4-max");
+    assert.equal(qwen4?.supportsReasoningEffort, true);
+    assert.deepEqual(
+      qwen4?.thinkingLevels.map((l) => l.value),
+      ["low", "high", "xhigh"],
+    );
+    assert.equal(qwen4?.defaultThinkingLevel, "high");
+
+    const userDisabled = aliModels.find((m) => m.id === "qwen3.8-flash");
+    assert.equal(userDisabled?.supportsReasoningEffort, false);
+
+    // SubagentManager fast-path checks
+    db = openStudioDatabase(path.join(root, "studio.db"));
+    const repo = new StudioRepository(db);
+    const adapterCalls = [];
+    const fakeCodexAdapter = {
+      id: "codex",
+      displayName: "OpenAI Compat",
+      supportsResume: true,
+      isAvailable: async () => ({
+        id: "codex",
+        displayName: "OpenAI Compat",
+        available: true,
+        supportsResume: true,
+      }),
+      runTurn: async (opts, emit) => {
+        adapterCalls.push({
+          sessionId: opts.sessionId,
+          prompt: opts.prompt,
+          model: opts.model,
+          thinkingLevel: opts.thinkingLevel,
+        });
+        emit({ type: "text_delta", sessionId: opts.sessionId, turnId: opts.turnId, delta: "ok" });
+        return { externalSessionId: `ext-${adapterCalls.length}` };
+      },
+    };
+    const concurrency = new ProviderConcurrencyPool({ codex: 4 });
+    const registry = {
+      concurrency,
+      semaphore: concurrency.semaphoreFor("codex"),
+      get: (id) => {
+        if (id === "codex") return fakeCodexAdapter;
+        throw new Error(`Unknown adapter: ${id}`);
+      },
+      listIds: () => ["codex"],
+      listStatuses: async () => [await fakeCodexAdapter.isAvailable()],
+    };
+    sessionManager = new AgentSessionManager(registry, repo);
+    bgTasks = new BackgroundTaskManager({ repo, registry, broadcast: () => {} });
+    const scheduleManager = new ScheduleManager({ repo });
+    wakeupDispatcher = new WakeupDispatcher({ repo });
+    const taskMcpServer = new TaskMcpServer({
+      portProvider: () => 4100,
+      taskManager: bgTasks,
+      scheduleManager,
+      repo,
+    });
+    const modelCatalog = new ModelCatalogService();
+    const subagentManager = new SubagentManager({
+      repo,
+      sessionHost: {
+        isSessionActive: (id) => sessionManager.isSessionActive(id),
+        isSessionDeleting: (id) => sessionManager.isSessionDeleting(id),
+        getSessionWithLiveState: (id, opts) => sessionManager.getSessionWithLiveState(id, opts),
+        runTurn: (p, opts) => sessionManager.runTurn(p, opts),
+        abortTurn: (id) => sessionManager.abortTurn(id),
+        abortAndWait: (id, ms) => sessionManager.abortAndWait(id, ms),
+        pauseQueue: (id) => sessionManager.pauseQueue(id),
+        clearQueue: (id) => sessionManager.clearQueue(id),
+        enqueueMessage: (p) => sessionManager.enqueueMessage(p),
+        sendQueuedNow: (id, msgId, opts) => sessionManager.sendQueuedNow(id, msgId, opts),
+        getRuntimeDefaultsSafe: () => sessionManager.getRuntimeDefaultsSafe(),
+        broadcast: (ev) => sessionManager.broadcastEvent(ev),
+      },
+      wakeupDispatcher,
+      registry,
+      openAiCompatService,
+      taskManager: bgTasks,
+      scheduleManager,
+      modelCatalog,
+      config,
+    });
+    const subagentMcpServer = new SubagentMcpServer({
+      portProvider: () => 4100,
+      manager: subagentManager,
+    });
+    sessionManager.setTaskServices({
+      taskManager: bgTasks,
+      scheduleManager,
+      wakeupDispatcher,
+      mcpServer: taskMcpServer,
+      subagentMcpServer,
+      subagentManager,
+      openAiCompatService,
+    });
+
+    const autoParent = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Auto Parent",
+      adapterId: "codex",
+      accountId: "alibaba",
+      model: "auto",
+      thinkingLevel: "high",
+      permissionMode: "acceptEdits",
+    });
+    await assert.rejects(
+      () =>
+        subagentManager.spawnSubagent(
+          { sessionId: autoParent.id, turnId: "t-auto", permissionMode: "acceptEdits" },
+          { role: "Auto Explicit", prompt: "go", thinkingLevel: "high" },
+        ),
+      /does not support reasoning effort/i,
+    );
+    const s1 = await subagentManager.spawnSubagent(
+      { sessionId: autoParent.id, turnId: "t-auto", permissionMode: "acceptEdits" },
+      { role: "Auto Inherit", prompt: "auto-inherit-prompt" },
+    );
+    createdSubIds.push(s1.subagentId);
+    assert.equal(s1.thinkingLevel, null);
+    await waitUntil(() => adapterCalls.some((c) => c.prompt.includes("auto-inherit-prompt")));
+    await waitUntil(() => !sessionManager.isSessionActive(s1.subagentId));
+    assert.equal(adapterCalls.find((c) => c.prompt.includes("auto-inherit-prompt"))?.thinkingLevel, undefined);
+
+    const qwenParent = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Qwen4 Parent",
+      adapterId: "codex",
+      accountId: "alibaba",
+      model: "qwen4-max",
+      thinkingLevel: "medium",
+      permissionMode: "acceptEdits",
+    });
+    await assert.rejects(
+      () =>
+        subagentManager.spawnSubagent(
+          { sessionId: qwenParent.id, turnId: "t-qwen", permissionMode: "acceptEdits" },
+          { role: "Qwen4 Invalid", prompt: "go", thinkingLevel: "medium" },
+        ),
+      /Invalid thinkingLevel/i,
+    );
+    const s2 = await subagentManager.spawnSubagent(
+      { sessionId: qwenParent.id, turnId: "t-qwen", permissionMode: "acceptEdits" },
+      { role: "Qwen4 Coerce", prompt: "qwen4-coerce-prompt" },
+    );
+    createdSubIds.push(s2.subagentId);
+    assert.equal(s2.thinkingLevel, "high");
+    await waitUntil(() => adapterCalls.some((c) => c.prompt.includes("qwen4-coerce-prompt")));
+    await waitUntil(() => !sessionManager.isSessionActive(s2.subagentId));
+    assert.equal(adapterCalls.find((c) => c.prompt.includes("qwen4-coerce-prompt"))?.thinkingLevel, "high");
+
+    await waitUntil(
+      () =>
+        !sessionManager.isSessionActive(autoParent.id) &&
+        !sessionManager.isSessionActive(qwenParent.id),
+    );
+    await sessionManager.abortAllAndShutdown(2000);
+    bgTasks?.shutdownAll();
+    for (const id of createdSubIds) safeRemoveScratchDir(id);
+  } finally {
+    await Promise.allSettled(createdSubIds.map((id) => sessionManager?.abortAndWait(id, 2000)));
+    wakeupDispatcher?.disposeAll();
+    await sessionManager?.abortAllAndShutdown(2000);
+    bgTasks?.shutdownAll();
+    for (const id of createdSubIds) safeRemoveScratchDir(id);
+    if (db) closeStudioDatabase(db);
+    invalidateStoredConfigCache();
+    if (prevConfigDir === undefined) delete process.env.STUDIO_CONFIG_DIR;
+    else process.env.STUDIO_CONFIG_DIR = prevConfigDir;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -3,13 +3,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  getCodexReasoningConfig,
+  EFFORT_LEVEL_META,
   getModelContextWindow,
+  normalizeEffort,
+  resolveEffortSpec,
+  toEffectiveEffortSpecFromModel,
   TOKEN_PLAN_ENDPOINTS,
   TOKEN_PLAN_MODELS,
   type AdapterStatus,
   type AgentEngine,
+  type EffectiveEffortSpec,
   type McpServerRuntimeConfig,
+  type OpenAiCompatProviderId,
   type PermissionMode,
   type RunTurnInput,
   type RunTurnResult,
@@ -119,9 +124,10 @@ function escapeTomlString(raw: string): string {
   return raw.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
-function ensureCodexHomeConfig(opts: {
+export function ensureCodexHomeConfig(opts: {
   configDir: string;
   baseUrl: string;
+  providerId?: OpenAiCompatProviderId;
   activeModel?: string;
   models?: RunTurnInput["openaiCompatConfig"] extends infer T
     ? T extends { models?: infer M }
@@ -138,31 +144,44 @@ function ensureCodexHomeConfig(opts: {
     label: string;
     contextWindow?: number;
     supportsVision: boolean;
-    thinkingLevels?: Array<{ effort: string; description: string }>;
-    defaultThinkingLevel?: string;
+    effortSpec: EffectiveEffortSpec;
+    levelDescriptions?: Record<string, string>;
   };
+
+  const fallbackProviderId: OpenAiCompatProviderId = opts.providerId ?? "alibaba";
 
   const sourceModels: CatalogSourceModel[] =
     opts.models && opts.models.length > 0
-      ? opts.models.map((m) => ({
-          id: m.id,
-          label: m.label || m.id,
-          contextWindow: m.contextWindow,
-          supportsVision: m.supportsVision !== false,
-          thinkingLevels:
-            m.thinkingLevels && m.thinkingLevels.length > 0
-              ? m.thinkingLevels.map((lvl) => ({
-                  effort: lvl.value,
-                  description: lvl.description || lvl.name || lvl.value,
-                }))
-              : undefined,
-          defaultThinkingLevel: m.defaultThinkingLevel,
-        }))
+      ? opts.models.map((m) => {
+          const levelDescriptions: Record<string, string> = {};
+          for (const lvl of m.thinkingLevels ?? []) {
+            const key = lvl.value.trim().toLowerCase();
+            if (key) {
+              levelDescriptions[key] = lvl.description || lvl.name || lvl.value;
+            }
+          }
+          return {
+            id: m.id,
+            label: m.label || m.id,
+            contextWindow: m.contextWindow,
+            supportsVision: m.supportsVision !== false,
+            effortSpec: toEffectiveEffortSpecFromModel(m, {
+              engine: "codex",
+              providerId: fallbackProviderId,
+            }),
+            levelDescriptions,
+          };
+        })
       : TOKEN_PLAN_MODELS.map((m) => ({
           id: m.id,
           label: m.label,
           contextWindow: m.contextWindow,
           supportsVision: m.capabilities.includes("vision"),
+          effortSpec: resolveEffortSpec({
+            modelId: m.id,
+            engine: "codex",
+            providerId: fallbackProviderId,
+          }),
         }));
 
   if (opts.activeModel && !sourceModels.some((m) => m.id === opts.activeModel)) {
@@ -171,6 +190,11 @@ function ensureCodexHomeConfig(opts: {
       label: opts.activeModel,
       contextWindow: getModelContextWindow(opts.activeModel),
       supportsVision: true,
+      effortSpec: resolveEffortSpec({
+        modelId: opts.activeModel,
+        engine: "codex",
+        providerId: fallbackProviderId,
+      }),
     });
   }
 
@@ -178,23 +202,20 @@ function ensureCodexHomeConfig(opts: {
   const catalog = {
     models: sourceModels.map((m, idx) => {
       const contextWindow = m.contextWindow ?? getModelContextWindow(m.id);
-      const fallbackReasoning = getCodexReasoningConfig(m.id);
-      const supportedLevels =
-        m.thinkingLevels && m.thinkingLevels.length > 0
-          ? m.thinkingLevels
-          : fallbackReasoning.supportedLevels.map((lvl) => ({ ...lvl }));
-      const defaultLevel =
-        m.defaultThinkingLevel && supportedLevels.some((l) => l.effort === m.defaultThinkingLevel)
-          ? m.defaultThinkingLevel
-          : supportedLevels.some((l) => l.effort === fallbackReasoning.defaultLevel)
-            ? fallbackReasoning.defaultLevel
-            : supportedLevels[0]!.effort;
+      const supportedLevels = m.effortSpec.supported
+        ? m.effortSpec.levels.map((effort) => ({
+            effort,
+            description: m.levelDescriptions?.[effort] ?? EFFORT_LEVEL_META[effort].description,
+          }))
+        : [];
       const effectivePercent = 90;
       return {
         slug: m.id,
         display_name: m.id,
         description: `OpenAI Compat model: ${m.label}`,
-        default_reasoning_level: defaultLevel,
+        ...(m.effortSpec.supported
+          ? { default_reasoning_level: m.effortSpec.defaultLevel }
+          : {}),
         supported_reasoning_levels: supportedLevels,
         context_window: contextWindow,
         effective_context_window_percent: effectivePercent,
@@ -356,6 +377,7 @@ export class CodexAdapter implements AgentEngine {
     const codexHome = ensureCodexHomeConfig({
       configDir: compatCfg?.configDir?.trim() || getIsolatedCodexHome(),
       baseUrl,
+      providerId: compatCfg?.providerId,
       activeModel: input.model,
       models: compatCfg?.models,
       webSearch: compatCfg?.webSearch,
@@ -373,6 +395,17 @@ export class CodexAdapter implements AgentEngine {
       : catalogModel
         ? catalogModel.capabilities.includes("vision")
         : true;
+    const activeProviderId: OpenAiCompatProviderId = compatCfg?.providerId ?? "alibaba";
+    const activeEffortSpec = compatModel
+      ? toEffectiveEffortSpecFromModel(compatModel, {
+          engine: "codex",
+          providerId: activeProviderId,
+        })
+      : resolveEffortSpec({
+          modelId: input.model,
+          engine: "codex",
+          providerId: activeProviderId,
+        });
     const imageAttachments = modelSupportsVision
       ? (input.attachedContext ?? []).filter(
           (ctx) => ctx.kind === "upload" && ctx.mimeType?.startsWith("image/"),
@@ -393,7 +426,15 @@ export class CodexAdapter implements AgentEngine {
     const args: string[] = input.externalSessionId ? ["exec", "resume"] : ["exec"];
     args.push("--json", "--skip-git-repo-check", "-m", input.model);
     args.push("-c", `model_providers.Token_Plan.base_url="${escapedBaseUrl}"`);
-    const effort = input.thinkingLevel?.trim().toLowerCase();
+    const rawEffort = input.thinkingLevel?.trim().toLowerCase();
+    const effort =
+      activeEffortSpec.supported && rawEffort
+        ? normalizeEffort(rawEffort, activeEffortSpec, {
+            modelId: input.model,
+            engine: "codex",
+            providerId: activeProviderId,
+          })
+        : undefined;
     if (effort && /^[a-z]+$/.test(effort)) {
       args.push("-c", `model_reasoning_effort="${effort}"`);
     }

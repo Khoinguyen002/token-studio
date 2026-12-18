@@ -1,9 +1,12 @@
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import {
   DEFAULT_CLAUDE_CODE_MODELS,
-  DEFAULT_CLAUDE_EFFORT_LEVELS,
   describeClaudePricing,
   inferClaudeModelMeta,
+  isHardDisabledEffortModel,
+  mergeSyncedModelEffort,
+  resolveEffortSpec,
+  toEffortOptions,
   type ClaudeCodeAuthMode,
   type ClaudeCodeModelOption,
   type ClaudeCodeProfileSummary,
@@ -393,6 +396,30 @@ function ClaudeProfileEditor({
     );
   }, [models, modelFilter]);
 
+  const recomputeModelsForProvider = (
+    list: ClaudeCodeModelOption[],
+    nextProviderId: ClaudeProviderId,
+  ): ClaudeCodeModelOption[] =>
+    list.map((m) => {
+      const spec = resolveEffortSpec({
+        modelId: m.id,
+        engine: "claude-code",
+        providerId: nextProviderId,
+      });
+      const copy: ClaudeCodeModelOption = {
+        ...m,
+        supportsEffort: spec.supported,
+        thinkingLevels: spec.supported ? toEffortOptions(spec.levels) : [],
+      };
+      if (spec.supported) {
+        copy.defaultThinkingLevel = spec.defaultLevel;
+      } else {
+        delete copy.defaultThinkingLevel;
+      }
+      delete copy.effortOverride;
+      return copy;
+    });
+
   const applyPreset = (preset: ClaudeProviderPreset) => {
     const prevOrigin = tryGetClaudeBaseOrigin(baseUrl);
     const nextUrl = preset.defaultBaseUrl || (mode === "create" ? "" : baseUrl);
@@ -400,6 +427,7 @@ function ClaudeProfileEditor({
     if (prevOrigin && (!nextOrigin || prevOrigin !== nextOrigin)) {
       setAuthTokenInput("");
     }
+    const switchingProvider = preset.id !== providerId;
     setDirty(true);
     setTestResult(null);
     setProviderId(preset.id);
@@ -417,6 +445,9 @@ function ClaudeProfileEditor({
       setModelsCustomized(false);
       setModels(DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m })));
       setDefaultModel(DEFAULT_CLAUDE_CODE_MODELS[0]?.id ?? "claude-sonnet-4-6");
+    } else if (switchingProvider) {
+      setModelsCustomized(false);
+      setModels((prev) => recomputeModelsForProvider(prev, preset.id));
     }
   };
 
@@ -450,19 +481,23 @@ function ClaudeProfileEditor({
       onToast(`Model "${trimmedId}" đã có trong danh sách.`, "warning");
       return;
     }
-    const inferred = inferClaudeModelMeta(trimmedId, newModelLabel.trim() || undefined);
+    const overrideVal = newModelEffort ? "enabled" : "disabled";
+    const inferred = inferClaudeModelMeta(trimmedId, newModelLabel.trim() || undefined, {
+      providerId,
+      effortOverride: overrideVal,
+    });
     const contextWindow = newModelCtx === "1m" ? 1_000_000 : (inferred.contextWindow ?? 200_000);
+    const hardDisabled = isHardDisabledEffortModel(trimmedId, providerId);
     const nextModel: ClaudeCodeModelOption = {
       ...inferred,
       id: trimmedId,
       label: newModelLabel.trim() || inferred.label,
       contextWindow,
-      supportsEffort: newModelEffort,
-      thinkingLevels: newModelEffort ? (inferred.thinkingLevels ?? DEFAULT_CLAUDE_EFFORT_LEVELS) : [],
-      ...(newModelEffort && inferred.defaultThinkingLevel
-        ? { defaultThinkingLevel: inferred.defaultThinkingLevel }
-        : {}),
+      ...(hardDisabled ? {} : { effortOverride: overrideVal }),
     };
+    if (!nextModel.supportsEffort) {
+      delete nextModel.defaultThinkingLevel;
+    }
     setModels((prev) => [...prev, nextModel]);
     setNewModelId("");
     setNewModelLabel("");
@@ -488,19 +523,30 @@ function ClaudeProfileEditor({
     setModels((prev) =>
       prev.map((m) => {
         if (m.id !== id) return m;
+        if (isHardDisabledEffortModel(m.id, providerId)) {
+          return {
+            ...m,
+            supportsEffort: false,
+            thinkingLevels: [],
+            defaultThinkingLevel: undefined,
+            effortOverride: undefined,
+          };
+        }
         const nextEffort = m.supportsEffort === false;
-        const inferred = inferClaudeModelMeta(m.id, m.label);
+        const overrideVal = nextEffort ? "enabled" : "disabled";
+        const spec = resolveEffortSpec({
+          modelId: m.id,
+          engine: "claude-code",
+          providerId,
+          preferredDefault: m.defaultThinkingLevel,
+          effortOverride: overrideVal,
+        });
         return {
           ...m,
-          supportsEffort: nextEffort,
-          thinkingLevels: nextEffort
-            ? m.thinkingLevels && m.thinkingLevels.length > 0
-              ? m.thinkingLevels
-              : (inferred.thinkingLevels ?? DEFAULT_CLAUDE_EFFORT_LEVELS)
-            : [],
-          defaultThinkingLevel: nextEffort
-            ? (m.defaultThinkingLevel ?? inferred.defaultThinkingLevel ?? "medium")
-            : undefined,
+          supportsEffort: spec.supported,
+          thinkingLevels: spec.supported ? toEffortOptions(spec.levels) : [],
+          defaultThinkingLevel: spec.supported ? spec.defaultLevel : undefined,
+          effortOverride: overrideVal,
         };
       }),
     );
@@ -599,7 +645,7 @@ function ClaudeProfileEditor({
         prevByLowerId.set(existing.id.toLowerCase(), existing);
       }
       const fetchedIds = new Set(res.models.map((m) => m.id.toLowerCase()));
-      const sameOrigin = mode === "edit" && !isOriginChanged;
+      const sameOrigin = mode === "edit" && !isOriginChanged && providerId === profile?.providerId;
 
       let addedCount = 0;
       let updatedCount = 0;
@@ -611,15 +657,24 @@ function ClaudeProfileEditor({
         }
         const next: ClaudeCodeModelOption = { ...fetched };
         if (sameOrigin) {
-          if (existing.supportsEffort === false) {
-            next.supportsEffort = false;
-            next.thinkingLevels = [];
+          const merged = mergeSyncedModelEffort({
+            engine: "claude-code",
+            providerId,
+            existing,
+            fetched,
+            preserveLegacyDisable: providerId !== "alibaba",
+          });
+          next.supportsEffort = merged.supported;
+          next.thinkingLevels = merged.thinkingLevels;
+          if (merged.defaultThinkingLevel !== undefined) {
+            next.defaultThinkingLevel = merged.defaultThinkingLevel;
+          } else {
             delete next.defaultThinkingLevel;
-          } else if (
-            existing.defaultThinkingLevel &&
-            next.thinkingLevels?.some((l) => l.value === existing.defaultThinkingLevel)
-          ) {
-            next.defaultThinkingLevel = existing.defaultThinkingLevel;
+          }
+          if (merged.effortOverride !== undefined) {
+            next.effortOverride = merged.effortOverride;
+          } else {
+            delete next.effortOverride;
           }
         }
         if (JSON.stringify(next) !== JSON.stringify(existing)) {
@@ -727,6 +782,8 @@ function ClaudeProfileEditor({
         }
         onToast(`Đã tạo profile "${trimmedLabel}".`, "success");
       } else if (profile) {
+        const shouldSendModels =
+          modelsCustomized || (!isOriginChanged && providerId === profile.providerId);
         const res = await api.updateClaudeCodeProfile(profile.id, {
           label: trimmedLabel,
           providerId,
@@ -734,7 +791,7 @@ function ClaudeProfileEditor({
           ...(authTokenInput.trim() ? { authToken: authTokenInput.trim() } : {}),
           authMode,
           defaultModel: defaultModel || undefined,
-          models,
+          ...(shouldSendModels ? { models } : {}),
         });
         const updatedProfile = res.status.profiles.find((p) => p.id === profile.id);
         setAuthTokenInput("");
@@ -946,6 +1003,10 @@ function ClaudeProfileEditor({
                     (detected !== "custom" ||
                       (prevOrigin !== null && nextOrigin !== null && nextOrigin !== prevOrigin))
                   ) {
+                    if (detected !== providerId && mode === "edit") {
+                      setModelsCustomized(false);
+                      setModels((prev) => recomputeModelsForProvider(prev, detected));
+                    }
                     setProviderId(detected);
                   }
                   setDirty(true);
@@ -1250,10 +1311,16 @@ function ClaudeProfileEditor({
                   <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
+                      disabled={isHardDisabledEffortModel(m.id, providerId)}
                       onClick={() => handleToggleModelEffort(m.id)}
-                      title="Bật/tắt thanh chỉnh Effort (--effort)"
+                      title={
+                        isHardDisabledEffortModel(m.id, providerId)
+                          ? "Model router động không hỗ trợ Effort"
+                          : "Bật/tắt thanh chỉnh Effort (--effort)"
+                      }
                       className={cn(
                         "px-1.5 py-0.5 rounded text-[10px] font-mono border transition-colors",
+                        isHardDisabledEffortModel(m.id, providerId) && "opacity-50 cursor-not-allowed",
                         effortOn
                           ? "bg-coastal-900/80 border-coastal-400/25 text-coastal-200"
                           : "bg-white/[0.03] border-white/[0.08] text-zinc-500",

@@ -11,6 +11,7 @@ import {
   type ProjectRecord,
 } from "@studio/protocol";
 import type { Hono } from "hono";
+import { coerceThinkingLevelForSpec, resolveCompatModelEffort } from "../agent/effort.js";
 import {
   SessionCompactionError,
   SessionQueueError,
@@ -183,22 +184,25 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           : "glm-5.3";
     }
 
-    const claudeModelMeta =
-      adapterId === "claude-code"
-        ? claudeProfileModels.find((m) => m.id === model)
-        : undefined;
-    const openAiCompatModelMeta =
-      adapterId === "codex" && deps.openAiCompatService
-        ? openAiCompatProfileModels.find((m) => m.id === model)
-        : undefined;
-    const modelSupportsThinking =
-      supportsThinking &&
-      !(adapterId === "claude-code" && claudeModelMeta?.supportsEffort === false) &&
-      !(adapterId === "codex" && openAiCompatModelMeta?.supportsReasoningEffort === false);
-    const thinkingLevel = modelSupportsThinking
-      ? (opts.thinkingLevel ??
-          (sameFamily && model === configured.model ? configured.thinkingLevel : null))
-      : null;
+    const compatEffort = resolveCompatModelEffort({
+      adapterId,
+      modelId: model,
+      accountId,
+      claudeCodeService: deps.claudeCodeService,
+      openAiCompatService: deps.openAiCompatService,
+    });
+    const candidateThinking =
+      opts.thinkingLevel ??
+      (sameFamily && model === configured.model ? configured.thinkingLevel : null);
+    const thinkingLevel = !supportsThinking
+      ? null
+      : compatEffort
+        ? (coerceThinkingLevelForSpec(candidateThinking, compatEffort.spec, {
+            modelId: model,
+            engine: compatEffort.engine,
+            providerId: compatEffort.providerId,
+          }) ?? null)
+        : candidateThinking;
 
     return { adapterId, accountId, model, thinkingLevel };
   };
@@ -596,29 +600,48 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       const nextTargetModelId = d.model ?? current.model;
       const nextTargetAccountId =
         d.accountId !== undefined ? (d.accountId ?? undefined) : current.accountId;
-      const nextClaudeModelMeta =
-        nextAdapterId === "claude-code"
-          ? deps.claudeCodeService
-              ?.getModels(nextTargetAccountId)
-              .find((m) => m.id === nextTargetModelId)
-          : undefined;
-      const nextOpenAiCompatModelMeta =
-        nextAdapterId === "codex"
-          ? deps.openAiCompatService
-              ?.getModels(nextTargetAccountId)
-              .find((m) => m.id === nextTargetModelId)
-          : undefined;
-      const clearEffortForModel =
-        (nextAdapterId === "claude-code" && nextClaudeModelMeta?.supportsEffort === false) ||
-        (nextAdapterId === "codex" && nextOpenAiCompatModelMeta?.supportsReasoningEffort === false);
-      const normalizedThinkingLevel =
-        d.thinkingLevel !== undefined
-          ? clearEffortForModel
-            ? null
-            : d.thinkingLevel
-          : switchingFamily || switchingClaudeAccount || switchingOpenAiCompatAccount || clearEffortForModel
-            ? null
-            : undefined;
+      const nextCompatEffort = resolveCompatModelEffort({
+        adapterId: nextAdapterId,
+        modelId: nextTargetModelId,
+        accountId: nextTargetAccountId,
+        claudeCodeService: deps.claudeCodeService,
+        openAiCompatService: deps.openAiCompatService,
+      });
+      const clearEffortForModel = Boolean(nextCompatEffort && !nextCompatEffort.spec.supported);
+      let normalizedThinkingLevel: string | null | undefined;
+      if (d.thinkingLevel !== undefined) {
+        normalizedThinkingLevel = clearEffortForModel
+          ? null
+          : nextCompatEffort && d.thinkingLevel !== null
+            ? (coerceThinkingLevelForSpec(d.thinkingLevel, nextCompatEffort.spec, {
+                modelId: nextTargetModelId,
+                engine: nextCompatEffort.engine,
+                providerId: nextCompatEffort.providerId,
+              }) ?? null)
+            : d.thinkingLevel;
+      } else if (
+        switchingFamily ||
+        switchingClaudeAccount ||
+        switchingOpenAiCompatAccount ||
+        clearEffortForModel
+      ) {
+        normalizedThinkingLevel = null;
+      } else if (
+        d.model !== undefined &&
+        d.model !== current.model &&
+        nextCompatEffort &&
+        current.thinkingLevel
+      ) {
+        const coerced =
+          coerceThinkingLevelForSpec(current.thinkingLevel, nextCompatEffort.spec, {
+            modelId: nextTargetModelId,
+            engine: nextCompatEffort.engine,
+            providerId: nextCompatEffort.providerId,
+          }) ?? null;
+        if (coerced !== current.thinkingLevel) {
+          normalizedThinkingLevel = coerced;
+        }
+      }
 
       const nextWorkDir = ensureScratchDir(current.id);
       const nextIsScratch = true;

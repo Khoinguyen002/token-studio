@@ -1,5 +1,7 @@
 import {
   isNightDiscountActive,
+  normalizeEffort,
+  toEffectiveEffortSpecFromModel,
   type AdapterStatus,
   type AgyNodeQuota,
   type AgyNodeStatus,
@@ -1763,12 +1765,32 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       const matchedOpenAiCompatModel = matchedOpenAiCompatProfile?.models.find(
         (m) => m.id === resolved.model,
       );
-      const effectiveThinkingLevel =
-        (resolved.adapterId === "claude-code" && matchedClaudeModel?.supportsEffort === false) ||
-        (resolved.adapterId === "codex" &&
-          matchedOpenAiCompatModel?.supportsReasoningEffort === false)
+      const matchedCompatSpec =
+        resolved.adapterId === "claude-code" && matchedClaudeModel
+          ? toEffectiveEffortSpecFromModel(matchedClaudeModel, {
+              engine: "claude-code",
+              providerId: matchedClaudeProfile?.providerId,
+            })
+          : resolved.adapterId === "codex" && matchedOpenAiCompatModel
+            ? toEffectiveEffortSpecFromModel(matchedOpenAiCompatModel, {
+                engine: "codex",
+                providerId: matchedOpenAiCompatProfile?.providerId,
+              })
+            : null;
+      const effectiveThinkingLevel = matchedCompatSpec
+        ? !matchedCompatSpec.supported
           ? null
-          : resolved.thinkingLevel;
+          : resolved.thinkingLevel
+            ? (normalizeEffort(resolved.thinkingLevel, matchedCompatSpec, {
+                modelId: resolved.model,
+                engine: resolved.adapterId === "claude-code" ? "claude-code" : "codex",
+                providerId:
+                  resolved.adapterId === "claude-code"
+                    ? matchedClaudeProfile?.providerId
+                    : matchedOpenAiCompatProfile?.providerId,
+              }) ?? matchedCompatSpec.defaultLevel)
+            : null
+        : resolved.thinkingLevel;
       const accountId =
         resolved.adapterId === "agy-acp"
           ? (activeAgyNodeStatus?.defaultAccountId ?? activeAgyNodeStatus?.accountId ?? null)

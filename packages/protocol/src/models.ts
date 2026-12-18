@@ -1,3 +1,5 @@
+import { isGlmStrictModelId, type ReasoningEffortLevel } from "./effort.js";
+
 export const TOKEN_PLAN_ENDPOINTS = {
   region: "ap-southeast-1",
   openaiBaseUrl: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
@@ -212,7 +214,7 @@ function formatModelLabel(modelId: string): string {
     .join(" ");
 }
 
-export type CodexReasoningEffort = "low" | "medium" | "high";
+export type CodexReasoningEffort = ReasoningEffortLevel;
 
 export interface CodexReasoningLevelOption {
   effort: CodexReasoningEffort;
@@ -241,11 +243,12 @@ const GLM_STRICT_CODEX_REASONING_LEVELS: readonly CodexReasoningLevelOption[] = 
  * `low` | `high` | `max` for `reasoning_effort`.
  */
 export function isGlmStrictReasoningEffortModel(modelId: string): boolean {
-  return /(?:^|\/)glm-(?:5\.(?:[3-9]|\d{2,})|[6-9])(?:$|\b|[-._])/i.test(modelId.trim());
+  return isGlmStrictModelId(modelId);
 }
 
 /**
- * Returns the Codex CLI `model-catalog.local.json` reasoning configuration for `modelId`.
+ * @deprecated Prefer `resolveEffortSpec()` from `@studio/protocol` (`effort.ts`) which accounts for engine & provider policies.
+ * Returns the legacy Codex CLI `model-catalog.local.json` reasoning configuration for `modelId`.
  */
 export function getCodexReasoningConfig(modelId: string): CodexReasoningConfig {
   if (isGlmStrictReasoningEffortModel(modelId)) {
@@ -261,6 +264,7 @@ export function getCodexReasoningConfig(modelId: string): CodexReasoningConfig {
 }
 
 /**
+ * @deprecated Prefer `normalizeEffort()` from `@studio/protocol` (`effort.ts`) with an `EffectiveEffortSpec`.
  * Normalizes an OpenAI `reasoning.effort` / `reasoning_effort` value for models with stricter
  * upstream enums (such as GLM 5.3+/5.4). Leaves unsupported/unrecognized models untouched.
  */

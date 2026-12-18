@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { TOKEN_PLAN_ENDPOINTS, type AttachedContext } from "@studio/protocol";
+import {
+  pickLightestEffort,
+  TOKEN_PLAN_ENDPOINTS,
+  type AttachedContext,
+  type EffectiveEffortSpec,
+} from "@studio/protocol";
 import { fetchNoRedirect } from "../claude-code/providers/shared.js";
 
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -262,6 +267,7 @@ async function callTitleModel(
   headers: Record<string, string>,
   model: string,
   messages: TitleMessage[],
+  reasoningEffort?: string,
 ): Promise<string> {
   const baseBody = {
     model,
@@ -270,15 +276,18 @@ async function callTitleModel(
     messages,
   };
 
-  // "thinking low" via OpenAI-style reasoning_effort. If the gateway rejects the
-  // param (400), retry once without it so title generation degrades gracefully.
+  // "thinking low" (or lightest valid level) via OpenAI-style reasoning_effort.
+  // If the gateway rejects the param (400), retry once without it so title generation degrades gracefully.
+  const requestBody = reasoningEffort
+    ? { ...baseBody, reasoning_effort: reasoningEffort }
+    : baseBody;
   let res = await fetchNoRedirect(fetch, endpoint, {
     method: "POST",
     headers,
-    body: JSON.stringify({ ...baseBody, reasoning_effort: "low" }),
+    body: JSON.stringify(requestBody),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
-  if (res.status === 400) {
+  if (reasoningEffort && res.status === 400) {
     res = await fetchNoRedirect(fetch, endpoint, {
       method: "POST",
       headers,
@@ -312,6 +321,7 @@ async function callTitleModel(
 export async function requestSessionTitle(params: {
   apiKey: string;
   model: string;
+  effortSpec?: EffectiveEffortSpec;
   prompt: string;
   attachedContext?: AttachedContext[];
   baseUrl?: string;
@@ -341,7 +351,8 @@ export async function requestSessionTitle(params: {
     { role: "user", content },
   ];
 
-  let rawText = await callTitleModel(endpoint, headers, params.model, messages);
+  const reasoningEffort = params.effortSpec ? pickLightestEffort(params.effortSpec) : "low";
+  let rawText = await callTitleModel(endpoint, headers, params.model, messages, reasoningEffort);
   let title = sanitizeSessionTitle(rawText);
   if (!title) {
     throw new SessionTitleError("Title model returned an empty label.");
@@ -355,7 +366,13 @@ export async function requestSessionTitle(params: {
       { role: "system", content: TITLE_SYSTEM_INSTRUCTION },
       { role: "user", content: [...content, { type: "text", text: TITLE_RETRY_REMINDER }] },
     ];
-    rawText = await callTitleModel(endpoint, headers, params.model, retryMessages);
+    rawText = await callTitleModel(
+      endpoint,
+      headers,
+      params.model,
+      retryMessages,
+      reasoningEffort,
+    );
     title = sanitizeSessionTitle(rawText);
     if (!title) {
       throw new SessionTitleError("Title model returned an empty label.");

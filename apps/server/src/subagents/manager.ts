@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
 import { resolveConcurrencyProviderBucket, type AdapterRegistry } from "@studio/adapters";
 import {
+  resolveEffortSpec,
   TOKEN_PLAN_MODELS,
+  toEffectiveEffortSpecFromModel,
   type AdapterId,
   type PermissionMode,
   type QueuedMessage,
@@ -14,6 +16,7 @@ import {
   type TurnTrigger,
 } from "@studio/protocol";
 import type { AgyAcpRuntimeManager } from "../agy/runtime-manager.js";
+import { coerceThinkingLevelForSpec, resolveCompatModelEffort } from "../agent/effort.js";
 import type { ClaudeCodeService } from "../claude-code/service.js";
 import { getClaudeProviderAliases } from "../claude-code/providers/index.js";
 import type { CodexOpenAiService } from "../codex-openai/service.js";
@@ -518,14 +521,19 @@ export class SubagentManager {
       const mappedAccounts: NonNullable<SubagentProviderCatalog["accounts"]> = [];
 
       for (const prof of orderedProfs) {
-        const mappedProfModels: SubagentModelOption[] = prof.models.map((m) => ({
-          id: m.id,
-          label: m.label,
-          thinkingLevels:
-            m.supportsEffort === false ? [] : (m.thinkingLevels ?? []).map((t) => t.value),
-          ...(m.defaultThinkingLevel ? { defaultThinkingLevel: m.defaultThinkingLevel } : {}),
-          ...(m.description ? { description: m.description } : {}),
-        }));
+        const mappedProfModels: SubagentModelOption[] = prof.models.map((m) => {
+          const spec = toEffectiveEffortSpecFromModel(m, {
+            engine: "claude-code",
+            providerId: prof.providerId,
+          });
+          return {
+            id: m.id,
+            label: m.label,
+            thinkingLevels: spec.supported ? [...spec.levels] : [],
+            ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+            ...(m.description ? { description: m.description } : {}),
+          };
+        });
         const fallbackGlobalEnabled =
           prof.enabledModels === undefined && prof.id === "default"
             ? this.config.enabledModelsByProvider?.["claude-code"]
@@ -584,14 +592,19 @@ export class SubagentManager {
             : this.config.enabledModels;
 
         for (const prof of orderedProfs) {
-          const mappedProfModels: SubagentModelOption[] = prof.models.map((m) => ({
-            id: m.id,
-            label: m.label,
-            thinkingLevels:
-              m.supportsReasoningEffort === false ? [] : (m.thinkingLevels ?? []).map((t) => t.value),
-            ...(m.defaultThinkingLevel ? { defaultThinkingLevel: m.defaultThinkingLevel } : {}),
-            ...(m.description ? { description: m.description } : {}),
-          }));
+          const mappedProfModels: SubagentModelOption[] = prof.models.map((m) => {
+            const spec = toEffectiveEffortSpecFromModel(m, {
+              engine: "codex",
+              providerId: prof.providerId,
+            });
+            return {
+              id: m.id,
+              label: m.label,
+              thinkingLevels: spec.supported ? [...spec.levels] : [],
+              ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+              ...(m.description ? { description: m.description } : {}),
+            };
+          });
           const fallbackGlobalEnabled =
             prof.enabledModels === undefined && prof.id === "default"
               ? globalCodexEnabled
@@ -645,12 +658,20 @@ export class SubagentManager {
           this.config.enabledModelsByProvider?.codex !== undefined
             ? this.config.enabledModelsByProvider.codex
             : this.config.enabledModels;
-        const mappedCodex: SubagentModelOption[] = catalog.models.map((m) => ({
-          id: m.id,
-          label: m.label,
-          thinkingLevels: [],
-          ...(m.notes ? { description: m.notes } : {}),
-        }));
+        const mappedCodex: SubagentModelOption[] = catalog.models.map((m) => {
+          const spec = resolveEffortSpec({
+            modelId: m.id,
+            engine: "codex",
+            providerId: "alibaba",
+          });
+          return {
+            id: m.id,
+            label: m.label,
+            thinkingLevels: spec.supported ? [...spec.levels] : [],
+            ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+            ...(m.notes ? { description: m.notes } : {}),
+          };
+        });
         const filtered = applyEnabledFilter(mappedCodex, codexEnabledIds);
         const enabledSet =
           codexEnabledIds && codexEnabledIds.length > 0 ? new Set(codexEnabledIds) : null;
@@ -710,18 +731,54 @@ export class SubagentManager {
       !requestedModel &&
       (!requestedAccount || requestedAccount === parentSession.accountId)
     ) {
-      const inheritedThinking =
+      const resolvedAccount = requestedAccount ?? parentSession.accountId ?? null;
+      const supportsParentThinking =
         parentSession.adapterId === "agy-acp" ||
         parentSession.adapterId === "codex-openai" ||
         parentSession.adapterId === "claude-code" ||
-        parentSession.adapterId === "codex"
-          ? (requestedThinking ?? parentSession.thinkingLevel ?? null)
-          : null;
+        parentSession.adapterId === "codex";
+      let inheritedThinking: string | null = null;
+      if (supportsParentThinking) {
+        const compatEffort = resolveCompatModelEffort({
+          adapterId: parentSession.adapterId,
+          modelId: parentSession.model,
+          accountId: resolvedAccount,
+          claudeCodeService: this.claudeCodeService,
+          openAiCompatService: this.openAiCompatService,
+        });
+        if (compatEffort) {
+          if (requestedThinking) {
+            if (!compatEffort.spec.supported) {
+              throw new Error(
+                `Model "${parentSession.model}" does not support reasoning effort (thinkingLevel).`,
+              );
+            }
+            const matched = compatEffort.spec.levels.find(
+              (lvl) => lvl.toLowerCase() === requestedThinking.toLowerCase(),
+            );
+            if (!matched) {
+              throw new Error(
+                `Invalid thinkingLevel "${requestedThinking}" for model "${parentSession.model}". Valid thinkingLevels: [${compatEffort.spec.levels.join(", ")}]`,
+              );
+            }
+            inheritedThinking = matched;
+          } else {
+            inheritedThinking =
+              coerceThinkingLevelForSpec(parentSession.thinkingLevel, compatEffort.spec, {
+                modelId: parentSession.model,
+                engine: compatEffort.engine,
+                providerId: compatEffort.providerId,
+              }) ?? null;
+          }
+        } else {
+          inheritedThinking = requestedThinking ?? parentSession.thinkingLevel ?? null;
+        }
+      }
       return {
         adapterId: parentSession.adapterId,
         model: parentSession.model,
         thinkingLevel: inheritedThinking,
-        accountId: requestedAccount ?? parentSession.accountId ?? null,
+        accountId: resolvedAccount,
       };
     }
 
@@ -940,7 +997,37 @@ export class SubagentManager {
       chosenModel.id === parentSession.model &&
       resolvedAccount === (parentSession.accountId ?? resolvedAccount)
     ) {
-      resolvedThinking = parentSession.thinkingLevel ?? null;
+      const rawInherited = parentSession.thinkingLevel ?? null;
+      if (rawInherited && chosenModel.thinkingLevels.length > 0) {
+        const matched = chosenModel.thinkingLevels.find(
+          (lvl) => lvl.toLowerCase() === rawInherited.toLowerCase(),
+        );
+        if (matched) {
+          resolvedThinking = matched;
+        } else if (
+          chosenProvider.adapterId === "claude-code" ||
+          chosenProvider.adapterId === "codex"
+        ) {
+          const compatEffort = resolveCompatModelEffort({
+            adapterId: chosenProvider.adapterId,
+            modelId: chosenModel.id,
+            accountId: resolvedAccount,
+            claudeCodeService: this.claudeCodeService,
+            openAiCompatService: this.openAiCompatService,
+          });
+          resolvedThinking = compatEffort
+            ? (coerceThinkingLevelForSpec(rawInherited, compatEffort.spec, {
+                modelId: chosenModel.id,
+                engine: compatEffort.engine,
+                providerId: compatEffort.providerId,
+              }) ?? null)
+            : null;
+        } else {
+          resolvedThinking = null;
+        }
+      } else {
+        resolvedThinking = rawInherited;
+      }
     }
 
     return {

@@ -62,14 +62,20 @@ export const openaiAdapter: OpenAiCompatGatewayAdapter = {
   },
   getStarterModels(): OpenAiCompatModelOption[] {
     return [
-      inferOpenAiCompatModelMeta("gpt-5.4", "GPT-5.4", { vendor: "OpenAI" }),
+      inferOpenAiCompatModelMeta("gpt-5.4", "GPT-5.4", { providerId: "openai", vendor: "OpenAI" }),
       inferOpenAiCompatModelMeta("gpt-5.4-mini", "GPT-5.4 Mini", {
+        providerId: "openai",
         vendor: "OpenAI",
         tier: "fast",
       }),
-      inferOpenAiCompatModelMeta("o3", "o3", { vendor: "OpenAI" }),
-      inferOpenAiCompatModelMeta("o4-mini", "o4-mini", { vendor: "OpenAI", tier: "fast" }),
+      inferOpenAiCompatModelMeta("o3", "o3", { providerId: "openai", vendor: "OpenAI" }),
+      inferOpenAiCompatModelMeta("o4-mini", "o4-mini", {
+        providerId: "openai",
+        vendor: "OpenAI",
+        tier: "fast",
+      }),
       inferOpenAiCompatModelMeta("gpt-4.1", "GPT-4.1", {
+        providerId: "openai",
         vendor: "OpenAI",
         supportsReasoningEffort: false,
       }),
@@ -86,6 +92,7 @@ export const openaiAdapter: OpenAiCompatGatewayAdapter = {
       filterItem: (_rec, id) => !NON_RESPONSES_MODEL_RE.test(id),
       mapItem: (_rec, id) =>
         inferOpenAiCompatModelMeta(id, id, {
+          providerId: "openai",
           vendor: "OpenAI",
           tier: /(?:mini|nano|fast)/i.test(id) ? "fast" : "flagship",
           supportsReasoningEffort: REASONING_MODEL_RE.test(id),

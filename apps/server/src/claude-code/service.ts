@@ -5,8 +5,12 @@ import { findBinary, getBinaryVersion } from "@studio/adapters";
 import {
   DEFAULT_CLAUDE_CODE_MODELS,
   DEFAULT_CLAUDE_EFFORT_LEVELS,
+  mergeSyncedModelEffort,
   normalizeClaudeBaseUrl,
   resolveClaudeAuthHeaderMode,
+  isHardDisabledEffortModel,
+  resolveEffortSpec,
+  toEffortOptions,
   type AttachedContext,
   type ClaudeCodeAuthHeaderMode,
   type ClaudeCodeAuthMode,
@@ -300,7 +304,55 @@ export class ClaudeCodeService {
     this.onInvalidateProfileSessions = options.onInvalidateProfileSessions;
 
     this.ensureProfilesInitialized();
+    this.backfillLegacyEffortMetadata();
     this.loadQuotaDiskCache();
+  }
+
+  /**
+   * Runtime-only backfill for legacy Alibaba Claude profiles persisted with hardcoded
+   * `supportsEffort: false, thinkingLevels: []`. Mutates only in-memory model metadata
+   * so `hasExplicitProfiles` and legacy env-token credential fallbacks stay untouched.
+   */
+  private backfillLegacyEffortMetadata(): void {
+    const cc = this.config.claudeCode;
+    const profiles = Array.isArray(cc.profiles) ? cc.profiles : [];
+    if (profiles.length === 0) return;
+    const { envBase } = this.getEnvSnapshot();
+    const defId = cc.defaultProfileId ?? "default";
+    for (const p of profiles) {
+      if (!Array.isArray(p.models) || p.models.length === 0) continue;
+      const isDef = p.id === defId || profiles.length === 1;
+      const effBase = normalizeClaudeBaseUrl(p.baseUrl) || (isDef ? envBase : "");
+      const effectiveProvider = resolveClaudeGatewayAdapter(effBase, p.providerId).id;
+      if (effectiveProvider !== "alibaba") continue;
+
+      for (const m of p.models) {
+        if (isHardDisabledEffortModel(m.id, "alibaba")) {
+          m.supportsEffort = false;
+          m.thinkingLevels = [];
+          delete m.defaultThinkingLevel;
+          delete m.effortOverride;
+          continue;
+        }
+        if (m.effortOverride !== undefined) continue;
+        const matchesLegacyHardcoded =
+          m.supportsEffort === false && (!m.thinkingLevels || m.thinkingLevels.length === 0);
+        if (!matchesLegacyHardcoded) continue;
+        const spec = resolveEffortSpec({
+          modelId: m.id,
+          engine: "claude-code",
+          providerId: "alibaba",
+          preferredDefault: m.defaultThinkingLevel,
+        });
+        m.supportsEffort = spec.supported;
+        m.thinkingLevels = spec.supported ? toEffortOptions(spec.levels) : [];
+        if (spec.supported) {
+          m.defaultThinkingLevel = spec.defaultLevel;
+        } else {
+          delete m.defaultThinkingLevel;
+        }
+      }
+    }
   }
 
   setLifecycleHooks(hooks: ClaudeCodeLifecycleHooks): void {
@@ -1091,7 +1143,7 @@ export class ClaudeCodeService {
       const starterModels = adapter.getStarterModels?.();
       const rawModels =
         input.models && input.models.length > 0
-          ? normalizeClaudeModelList(input.models)
+          ? normalizeClaudeModelList(input.models, { providerId: adapter.id })
           : starterModels && starterModels.length > 0
             ? starterModels.map((m) => ({ ...m }))
             : DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
@@ -1268,11 +1320,36 @@ export class ClaudeCodeService {
           ? nextCreds.adapter
           : getClaudeGatewayAdapterById("gamikey");
 
+      const existingByLowerId = new Map<string, ClaudeCodeModelOption>();
+      for (const m of existing.models ?? []) {
+        existingByLowerId.set(m.id.toLowerCase(), m);
+      }
+      const providerChanged = originChanged || prevCreds.providerId !== nextCreds.providerId;
       let nextModels: ClaudeCodeModelOption[] =
         patch.models !== undefined
-          ? normalizeClaudeModelList(patch.models)
+          ? normalizeClaudeModelList(patch.models, {
+              providerId: nextCreds.providerId,
+              existingByLowerId,
+              originChanged: providerChanged,
+            })
           : Array.isArray(existing.models) && existing.models.length > 0
-            ? existing.models.map((m) => ({ ...m }))
+            ? providerChanged
+              ? normalizeClaudeModelList(
+                  existing.models.map(
+                    ({
+                      supportsEffort: _se,
+                      thinkingLevels: _tl,
+                      defaultThinkingLevel: _dtl,
+                      effortOverride: _eo,
+                      ...rest
+                    }) => rest,
+                  ),
+                  {
+                    providerId: nextCreds.providerId,
+                    originChanged: true,
+                  },
+                )
+              : existing.models.map((m) => ({ ...m }))
             : DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
       if (nextModels.length === 0) {
         nextModels = DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
@@ -1564,16 +1641,27 @@ export class ClaudeCodeService {
           addedCount += 1;
           return { ...fetched };
         }
-        const next: ClaudeCodeModelOption = { ...fetched };
-        if (existing.supportsEffort === false) {
-          next.supportsEffort = false;
-          next.thinkingLevels = [];
+        const merged = mergeSyncedModelEffort({
+          engine: "claude-code",
+          providerId: creds.providerId,
+          existing,
+          fetched,
+          preserveLegacyDisable: creds.providerId !== "alibaba",
+        });
+        const next: ClaudeCodeModelOption = {
+          ...fetched,
+          supportsEffort: merged.supported,
+          thinkingLevels: merged.thinkingLevels,
+        };
+        if (merged.defaultThinkingLevel !== undefined) {
+          next.defaultThinkingLevel = merged.defaultThinkingLevel;
+        } else {
           delete next.defaultThinkingLevel;
-        } else if (
-          existing.defaultThinkingLevel &&
-          next.thinkingLevels?.some((l) => l.value === existing.defaultThinkingLevel)
-        ) {
-          next.defaultThinkingLevel = existing.defaultThinkingLevel;
+        }
+        if (merged.effortOverride !== undefined) {
+          next.effortOverride = merged.effortOverride;
+        } else {
+          delete next.effortOverride;
         }
         if (JSON.stringify(next) !== JSON.stringify(existing)) {
           updatedCount += 1;

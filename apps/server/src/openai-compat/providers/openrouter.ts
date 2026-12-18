@@ -166,16 +166,25 @@ export const openrouterAdapter: OpenAiCompatGatewayAdapter = {
   },
   getStarterModels(): OpenAiCompatModelOption[] {
     return [
-      inferOpenAiCompatModelMeta("openai/gpt-5.4", "GPT-5.4", { vendor: "OpenAI" }),
+      inferOpenAiCompatModelMeta("openai/gpt-5.4", "GPT-5.4", {
+        providerId: "openrouter",
+        vendor: "OpenAI",
+      }),
       inferOpenAiCompatModelMeta("openai/gpt-5.4-mini", "GPT-5.4 Mini", {
+        providerId: "openrouter",
         vendor: "OpenAI",
         tier: "fast",
       }),
       inferOpenAiCompatModelMeta("anthropic/claude-sonnet-4.6", "Claude Sonnet 4.6", {
+        providerId: "openrouter",
         vendor: "Anthropic",
       }),
-      inferOpenAiCompatModelMeta("google/gemini-2.5-pro", "Gemini 2.5 Pro", { vendor: "Google" }),
+      inferOpenAiCompatModelMeta("google/gemini-2.5-pro", "Gemini 2.5 Pro", {
+        providerId: "openrouter",
+        vendor: "Google",
+      }),
       inferOpenAiCompatModelMeta("deepseek/deepseek-v3.2", "DeepSeek V3.2", {
+        providerId: "openrouter",
         vendor: "DeepSeek",
       }),
     ];
@@ -295,6 +304,7 @@ export const openrouterAdapter: OpenAiCompatGatewayAdapter = {
 
         parsed.push(
           inferOpenAiCompatModelMeta(id, label, {
+            providerId: "openrouter",
             vendor: vendorFromOpenRouterId(id),
             tier: isFast ? "fast" : "flagship",
             contextWindow,

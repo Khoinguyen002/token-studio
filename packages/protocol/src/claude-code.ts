@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  resolveEffortSpec,
+  toEffortOptions,
+  type EffortOverride,
+} from "./effort.js";
 
 export const ClaudeCodeAuthModeSchema = z.enum(["auto", "auth-token", "api-key"]);
 export type ClaudeCodeAuthMode = z.infer<typeof ClaudeCodeAuthModeSchema>;
@@ -128,6 +133,8 @@ export function describeClaudePricing(
   return { full: `${parts.join(" · ")} /1M${minNote}`, short };
 }
 
+export const EffortOverrideSchema = z.enum(["enabled", "disabled"]);
+
 export const ClaudeCodeModelOptionSchema = z.object({
   id: z.string().trim().min(1).max(200),
   label: z.string().trim().min(1).max(200),
@@ -136,9 +143,20 @@ export const ClaudeCodeModelOptionSchema = z.object({
   supportsEffort: z.boolean().default(true),
   thinkingLevels: z.array(ClaudeCodeThinkingOptionSchema).optional(),
   defaultThinkingLevel: z.string().trim().min(1).max(60).optional(),
+  effortOverride: EffortOverrideSchema.optional(),
   pricing: ClaudeCodeModelPricingSchema.optional(),
 });
 export type ClaudeCodeModelOption = z.infer<typeof ClaudeCodeModelOptionSchema>;
+
+/**
+ * Mutation input schema preserves omitted `supportsEffort` (`undefined`) vs explicit boolean
+ * and accepts `effortOverride: null` to clear a manual override back to inherited policy.
+ */
+export const ClaudeCodeModelOptionInputSchema = ClaudeCodeModelOptionSchema.extend({
+  supportsEffort: z.boolean().optional(),
+  effortOverride: EffortOverrideSchema.nullable().optional(),
+});
+export type ClaudeCodeModelOptionInput = z.infer<typeof ClaudeCodeModelOptionInputSchema>;
 
 export const ClaudeCodeQuotaStatusSchema = z.enum([
   "active",
@@ -268,7 +286,7 @@ export const UpdateClaudeCodeConfigBodySchema = z.object({
   clearAuthToken: z.boolean().optional(),
   authMode: ClaudeCodeAuthModeSchema.optional(),
   defaultModel: z.string().trim().min(1).max(200).optional(),
-  models: z.array(ClaudeCodeModelOptionSchema).max(2000).optional(),
+  models: z.array(ClaudeCodeModelOptionInputSchema).max(2000).optional(),
 });
 export type UpdateClaudeCodeConfigBody = z.infer<typeof UpdateClaudeCodeConfigBodySchema>;
 
@@ -280,7 +298,7 @@ export const CreateClaudeCodeProfileBodySchema = z.object({
   authToken: z.string().trim().min(1).max(2000),
   authMode: ClaudeCodeAuthModeSchema.optional(),
   defaultModel: z.string().trim().min(1).max(200).optional(),
-  models: z.array(ClaudeCodeModelOptionSchema).max(2000).optional(),
+  models: z.array(ClaudeCodeModelOptionInputSchema).max(2000).optional(),
   enabledModels: z.array(z.string().min(1).max(200)).max(2000).nullable().optional(),
   setAsDefault: z.boolean().optional(),
 });
@@ -294,7 +312,7 @@ export const UpdateClaudeCodeProfileBodySchema = z.object({
   clearAuthToken: z.boolean().optional(),
   authMode: ClaudeCodeAuthModeSchema.optional(),
   defaultModel: z.string().trim().min(1).max(200).optional(),
-  models: z.array(ClaudeCodeModelOptionSchema).max(2000).optional(),
+  models: z.array(ClaudeCodeModelOptionInputSchema).max(2000).optional(),
   enabledModels: z.array(z.string().min(1).max(200)).max(2000).nullable().optional(),
 });
 export type UpdateClaudeCodeProfileBody = z.infer<typeof UpdateClaudeCodeProfileBodySchema>;
@@ -403,20 +421,35 @@ function formatClaudeModelLabel(id: string): string {
 export function inferClaudeModelMeta(
   id: string,
   displayName?: string,
+  opts?: {
+    providerId?: ClaudeProviderId;
+    effortOverride?: EffortOverride;
+    gatewaySupportsEffort?: boolean;
+    explicitLevels?: readonly string[];
+    preferredDefault?: string;
+  },
 ): ClaudeCodeModelOption {
   const trimmed = id.trim();
   const known = DEFAULT_CLAUDE_CODE_MODELS.find((m) => m.id === trimmed);
   const label = (displayName?.trim() || known?.label || formatClaudeModelLabel(trimmed)) || trimmed;
-  const isHaiku = /haiku/i.test(trimmed);
-  const isOpus = /opus/i.test(trimmed);
   const has1m = /\[1m\]|(?:^|[-_.])1m(?:$|\b)/i.test(trimmed);
+  const spec = resolveEffortSpec({
+    modelId: trimmed,
+    engine: "claude-code",
+    providerId: opts?.providerId,
+    gatewaySupportsEffort: opts?.gatewaySupportsEffort ?? known?.supportsEffort,
+    explicitLevels: opts?.explicitLevels,
+    preferredDefault: opts?.preferredDefault ?? known?.defaultThinkingLevel,
+    effortOverride: opts?.effortOverride,
+  });
   return {
     id: trimmed,
     label,
     ...(known?.description ? { description: known.description } : {}),
     contextWindow: has1m ? 1_000_000 : (known?.contextWindow ?? 200_000),
-    supportsEffort: known?.supportsEffort ?? true,
-    thinkingLevels: known?.thinkingLevels ?? (isHaiku ? HAIKU_CLAUDE_EFFORT_LEVELS : DEFAULT_CLAUDE_EFFORT_LEVELS),
-    defaultThinkingLevel: known?.defaultThinkingLevel ?? (isOpus ? "high" : "medium"),
+    supportsEffort: spec.supported,
+    thinkingLevels: spec.supported ? toEffortOptions(spec.levels) : [],
+    ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+    ...(opts?.effortOverride ? { effortOverride: opts.effortOverride } : {}),
   };
 }

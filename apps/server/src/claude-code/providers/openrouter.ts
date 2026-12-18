@@ -1,5 +1,6 @@
 import {
   inferClaudeModelMeta,
+  isOpenRouterOfficialClaudeId,
   normalizeClaudeBaseUrl,
   type ClaudeCodeFetchModelsResult,
   type ClaudeCodeModelOption,
@@ -22,7 +23,6 @@ import {
 } from "./shared.js";
 import type { ClaudeGatewayAdapter, ClaudeGatewayContext } from "./types.js";
 
-const OPENROUTER_CLAUDE_ID_RE = /^(?:anthropic\/)?claude-/i;
 const OPENROUTER_HAIKU_RE = /^(?:anthropic\/)?claude[-_.\s\d]*haiku/i;
 const VERSION_RE = /(\d+)[._-](\d+)/;
 
@@ -88,9 +88,15 @@ export const openrouterAdapter: ClaudeGatewayAdapter = {
   },
   getStarterModels() {
     return [
-      inferClaudeModelMeta("anthropic/claude-sonnet-4", "Claude Sonnet 4"),
-      inferClaudeModelMeta("anthropic/claude-opus-4", "Claude Opus 4"),
-      inferClaudeModelMeta("anthropic/claude-haiku-4.5", "Claude Haiku 4.5"),
+      inferClaudeModelMeta("anthropic/claude-sonnet-4", "Claude Sonnet 4", {
+        providerId: "openrouter",
+      }),
+      inferClaudeModelMeta("anthropic/claude-opus-4", "Claude Opus 4", {
+        providerId: "openrouter",
+      }),
+      inferClaudeModelMeta("anthropic/claude-haiku-4.5", "Claude Haiku 4.5", {
+        providerId: "openrouter",
+      }),
     ];
   },
   async fetchModels(ctx: ClaudeGatewayContext): Promise<ClaudeCodeFetchModelsResult> {
@@ -132,34 +138,6 @@ export const openrouterAdapter: ClaudeGatewayAdapter = {
         sourceLabel: "OpenRouter",
         providerId: "openrouter",
         filterItem: isTextOutputModel,
-        // Conservative effort support: only enable CLI `--effort` for Claude models
-        // or explicit reasoning_efforts; never infer CLI effort directly from OpenRouter `reasoning`.
-        resolveEffort: (_rec, base, explicitEfforts) => {
-          if (explicitEfforts && explicitEfforts.length > 0) {
-            return {
-              supportsEffort: true,
-              thinkingLevels: explicitEfforts,
-              defaultThinkingLevel:
-                base.defaultThinkingLevel &&
-                explicitEfforts.some((l) => l.value === base.defaultThinkingLevel)
-                  ? base.defaultThinkingLevel
-                  : (explicitEfforts.find((l) => l.value === "medium")?.value ??
-                    explicitEfforts[0]!.value),
-            };
-          }
-          if (OPENROUTER_CLAUDE_ID_RE.test(base.id)) {
-            return {
-              supportsEffort: base.supportsEffort,
-              thinkingLevels: base.thinkingLevels,
-              defaultThinkingLevel: base.defaultThinkingLevel,
-            };
-          }
-          return {
-            supportsEffort: false,
-            thinkingLevels: [],
-            defaultThinkingLevel: undefined,
-          };
-        },
       });
 
       if (parsed.models.length === 0) {
@@ -175,7 +153,7 @@ export const openrouterAdapter: ClaudeGatewayAdapter = {
       const claudeFirst: ClaudeCodeModelOption[] = [];
       const others: ClaudeCodeModelOption[] = [];
       for (const m of parsed.models) {
-        if (OPENROUTER_CLAUDE_ID_RE.test(m.id)) claudeFirst.push(m);
+        if (isOpenRouterOfficialClaudeId(m.id)) claudeFirst.push(m);
         else others.push(m);
       }
       const models = [...claudeFirst, ...others];

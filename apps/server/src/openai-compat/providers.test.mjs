@@ -696,21 +696,37 @@ test("alibabaAdapter, openaiAdapter, customAdapter, and security validators work
   );
   const starter = alibaba.getStarterModels?.() ?? [];
   assert.ok(starter.length > 0);
+  const starterAuto = starter.find((m) => m.id === "auto");
+  assert.equal(starterAuto?.supportsReasoningEffort, false);
+  assert.deepEqual(starterAuto?.thinkingLevels, []);
+  assert.deepEqual(
+    starter.find((m) => m.id === "qwen4-max-preview")?.thinkingLevels?.map((l) => l.value),
+    ["low", "high", "xhigh"],
+  );
+  assert.deepEqual(
+    starter.find((m) => m.id === "deepseek-v4.1-flash")?.thinkingLevels?.map((l) => l.value),
+    ["low", "high", "max"],
+  );
   const aliFetch = await alibaba.fetchModels({
     baseUrl: "https://coding-intl.dashscope.aliyuncs.com/v1",
     apiKey: "sk-sp-test",
     extraHeaders: {},
     fetchImpl: async () =>
-      new Response(JSON.stringify({ data: [{ id: "deepseek-v4.1-flash" }, { id: "custom-qwen" }] }), {
-        status: 200,
-      }),
+      new Response(
+        JSON.stringify({ data: [{ id: "auto" }, { id: "deepseek-v4.1-flash" }, { id: "custom-qwen" }] }),
+        { status: 200 },
+      ),
   });
   assert.equal(aliFetch.ok, true);
   assert.equal(
     alibaba.normalizeBaseUrl?.("https://token-plan.ap-southeast-1.maas.aliyuncs.com"),
     "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
   );
-  assert.ok(aliFetch.models.some((m) => m.id === "deepseek-v4.1-flash"));
+  assert.equal(aliFetch.models.find((m) => m.id === "auto")?.supportsReasoningEffort, false);
+  assert.deepEqual(
+    aliFetch.models.find((m) => m.id === "deepseek-v4.1-flash")?.thinkingLevels?.map((l) => l.value),
+    ["low", "high", "max"],
+  );
   assert.ok(aliFetch.models.some((m) => m.id === "custom-qwen"));
 
   const aliQuota = await alibaba.fetchBalance({
@@ -780,6 +796,23 @@ test("alibabaAdapter, openaiAdapter, customAdapter, and security validators work
       })
     ).unsupported,
     true,
+  );
+  // Custom OpenAI Compat gateway passes providerId: "custom", so model "auto" is NOT hard-disabled
+  const customFetch = await custom.fetchModels({
+    baseUrl: "http://127.0.0.1:4000/v1",
+    apiKey: "sk-custom",
+    extraHeaders: {},
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ data: [{ id: "auto", name: "Custom Auto Router" }] }), {
+        status: 200,
+      }),
+  });
+  assert.equal(customFetch.ok, true);
+  const customAuto = customFetch.models.find((m) => m.id === "auto");
+  assert.equal(customAuto?.supportsReasoningEffort, true);
+  assert.deepEqual(
+    customAuto?.thinkingLevels.map((l) => l.value),
+    ["low", "medium", "high"],
   );
 
   // URL normalization & SSRF validation

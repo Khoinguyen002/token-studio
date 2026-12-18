@@ -83,7 +83,7 @@ export function DefaultModelPicker({
       value.adapterId === "codex-openai" ||
       value.adapterId === "claude-code" ||
       value.adapterId === "codex") &&
-    (thinkingLevels.length > 0 || Boolean(value.thinkingLevel));
+    (selectedMeta ? thinkingLevels.length > 0 : Boolean(value.thinkingLevel));
   const resolvedThinking = supportsThinking
     ? (selectedMeta
         ? resolveThinkingForUnifiedModel(selectedMeta, value.thinkingLevel)

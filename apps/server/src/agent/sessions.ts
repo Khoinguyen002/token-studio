@@ -9,6 +9,7 @@ import {
   getModelContextWindow,
   isNightDiscountActive,
   mergeUsageMetrics,
+  resolveEffortSpec,
   TOKEN_PLAN_ENDPOINTS,
   TOKEN_PLAN_MODELS,
   type ActiveSessionRuntimeSummary,
@@ -32,6 +33,7 @@ import {
   type TurnTrigger,
   type UsageMetrics,
 } from "@studio/protocol";
+import { coerceThinkingLevelForSpec, resolveCompatModelEffort } from "./effort.js";
 import { requestSessionTitle } from "./title.js";
 import { TurnToolGate } from "./turn-tool-gate.js";
 import { extractArtifactsFromStoredTurns, mergeAgyArtifacts } from "../agy/helpers.js";
@@ -1904,20 +1906,23 @@ export class AgentSessionManager {
           : sameSessionFamily
             ? session.thinkingLevel
             : undefined;
-    if (params.adapterId === "claude-code" && resolvedThinkingLevel) {
-      const targetMeta = this.taskServices?.claudeCodeService
-        ?.getModels(resolvedAccountId)
-        .find((m) => m.id === params.model);
-      if (targetMeta?.supportsEffort === false) {
-        resolvedThinkingLevel = undefined;
-      }
-    } else if (params.adapterId === "codex" && resolvedThinkingLevel) {
-      const targetMeta = this.taskServices?.openAiCompatService
-        ?.getModels(resolvedAccountId)
-        .find((m) => m.id === params.model);
-      if (targetMeta?.supportsReasoningEffort === false) {
-        resolvedThinkingLevel = undefined;
-      }
+    const compatEffort = resolveCompatModelEffort({
+      adapterId: params.adapterId,
+      modelId: params.model,
+      accountId: resolvedAccountId,
+      claudeCodeService: this.taskServices?.claudeCodeService,
+      openAiCompatService: this.taskServices?.openAiCompatService,
+    });
+    if (compatEffort) {
+      resolvedThinkingLevel = coerceThinkingLevelForSpec(
+        resolvedThinkingLevel,
+        compatEffort.spec,
+        {
+          modelId: params.model,
+          engine: compatEffort.engine,
+          providerId: compatEffort.providerId,
+        },
+      );
     }
 
     // Lazy cross-provider / cross-account handover: only reset native thread
@@ -2670,6 +2675,15 @@ export class AgentSessionManager {
                   extraHeaders: openAiCompatCreds.extraHeaders,
                   nightDiscountEnabled: openAiCompatCreds.providerId === "alibaba",
                 }
+              : compatEffort?.providerId
+                ? { providerId: compatEffort.providerId }
+                : {}),
+            ...(compatEffort
+              ? {
+                  selectedModelId: params.model,
+                  selectedModelEffortSpec: compatEffort.spec,
+                  modelEffortSpecs: compatEffort.modelEffortSpecs,
+                }
               : {}),
             turnAbortSignal: abortController.signal,
             onLiveEvent: handleProxyLiveEvent,
@@ -2687,6 +2701,13 @@ export class AgentSessionManager {
               authHeaderMode: claudeCreds.authHeaderMode,
               extraHeaders: claudeCreds.extraHeaders,
               nightDiscountEnabled: claudeCreds.providerId === "alibaba",
+              ...(compatEffort
+                ? {
+                    selectedModelId: params.model,
+                    selectedModelEffortSpec: compatEffort.spec,
+                    modelEffortSpecs: compatEffort.modelEffortSpecs,
+                  }
+                : {}),
               turnAbortSignal: abortController.signal,
             })
           : undefined;
@@ -3731,7 +3752,17 @@ export class AgentSessionManager {
           // catalog unavailable — fall back to default flash preference
         }
         const model = pickCompactModel(undefined, availableModels, sessionModel);
-        const title = await requestSessionTitle({ apiKey, model, prompt, attachedContext });
+        const title = await requestSessionTitle({
+          apiKey,
+          model,
+          effortSpec: resolveEffortSpec({
+            modelId: model,
+            engine: "codex",
+            providerId: "alibaba",
+          }),
+          prompt,
+          attachedContext,
+        });
         if (this.shuttingDown) return;
         const current = this.repo.getSession(sessionId);
         // Only replace our own placeholder: user may have renamed/deleted/archived meanwhile.
