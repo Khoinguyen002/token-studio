@@ -23,6 +23,16 @@ export function registerAgyRoutes(app: Hono, deps: ServerDeps): void {
     const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
     const all = c.req.query("all") === "1" || c.req.query("all") === "true";
     const accountId = c.req.query("accountId")?.trim() || undefined;
+    const cachedOnly =
+      !force && (c.req.query("cachedOnly") === "1" || c.req.query("cachedOnly") === "true");
+    if (cachedOnly) {
+      const quotas = agyManager.getCachedHubQuotas();
+      const targetId = accountId ?? agyManager.getDefaultHubAccountId() ?? Object.keys(quotas)[0];
+      return c.json({
+        quota: (targetId ? quotas[targetId] : undefined) ?? null,
+        quotas,
+      });
+    }
     if (all) {
       const quotas = await agyManager.getAllHubQuotas(force);
       const defaultId = agyManager.getDefaultHubAccountId() ?? Object.keys(quotas)[0];

@@ -1460,3 +1460,153 @@ test("StudioRepository.listRecentAgyAccountIds returns recent agy-acp session/tu
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("Hub AGY quota: getCachedHubQuotas is read-only/non-blocking, concurrent force refreshes coalesce before recycleNodeSlots, fetchedAt advances monotonically, and transient errors preserve cached quota", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-agy-quota-race-"));
+  const agyHome = path.join(tmpRoot, "agy-home");
+
+  try {
+    const store = new AccountProfileStore({
+      baseHome: agyHome,
+      profilesRoot: path.join(tmpRoot, "agy-profiles"),
+      registryPath: path.join(tmpRoot, "agy-accounts.json"),
+    });
+    store.upsertAccount({ id: "acc_default" }, { makeDefault: true });
+    store.upsertAccount({ id: "acc_uncached" });
+
+    let fakeNow = 1_700_000_000_000;
+    let quotaCalls = 0;
+    let nextRemaining = 0.9;
+    let failNext = "";
+    let releaseCheck;
+
+    const mgr = new AgyAcpRuntimeManager({
+      hubMode: true,
+      agyHome,
+      now: () => fakeNow,
+      execQuotaCheck: async (cacheKey) => {
+        quotaCalls += 1;
+        if (releaseCheck) {
+          await new Promise((resolve) => {
+            releaseCheck.waiters.push(resolve);
+          });
+        }
+        if (failNext === "throw") {
+          throw new Error("temporary upstream timeout");
+        }
+        if (failNext === "parse") {
+          return { exitCode: 1, output: "temporary upstream timeout" };
+        }
+        const accId = cacheKey.split(":")[1] ?? "default";
+        return {
+          exitCode: 0,
+          output: `${JSON.stringify({
+            status: "SUCCESS",
+            command: {
+              name: "usage",
+              data: {
+                groups: [
+                  {
+                    name: "Gemini Models",
+                    buckets: [
+                      {
+                        id: "g-5h",
+                        name: "5h",
+                        window: "5h",
+                        remaining_fraction: nextRemaining,
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          })}\n__STUDIO_EMAIL__=${accId}@example.com\n`,
+        };
+      },
+    });
+
+    try {
+      // 1. Seed acc_default, leave acc_uncached empty
+      const initial = await mgr.getHubQuota(false, "acc_default");
+      assert.equal(initial.available, true);
+      assert.equal(initial.fetchedAt, fakeNow);
+      assert.equal(quotaCalls, 1);
+
+      // Advance past both 5m and 1h TTLs: getCachedHubQuotas must still read RAM cache without spawning
+      fakeNow += 2 * 60 * 60_000;
+      const cachedBeforeForce = mgr.getCachedHubQuotas();
+      assert.deepEqual(Object.keys(cachedBeforeForce), ["acc_default"]);
+      assert.equal(cachedBeforeForce.acc_default?.fetchedAt, initial.fetchedAt);
+      assert.equal(cachedBeforeForce.acc_default?.groups[0]?.buckets[0]?.remainingFraction, 0.9);
+      assert.equal(quotaCalls, 1);
+
+      // 2. Concurrent force refreshes must coalesce BEFORE awaiting recycleNodeSlots
+      let recycleCalls = 0;
+      const origRecycle = mgr.recycleNodeSlots.bind(mgr);
+      mgr.recycleNodeSlots = async (...args) => {
+        recycleCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return origRecycle(...args);
+      };
+
+      nextRemaining = 0.75;
+      releaseCheck = { waiters: [] };
+      const p1 = mgr.getHubQuota(true, "acc_default");
+      const p2 = mgr.getHubQuota(true, "acc_default");
+
+      // Wait until execQuotaCheck is actively suspended mid-flight
+      while (releaseCheck.waiters.length === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+
+      // Mid-flight getCachedHubQuotas must resolve synchronously without triggering another check
+      const midFlightCache = mgr.getCachedHubQuotas();
+      assert.equal(midFlightCache.acc_default?.fetchedAt, initial.fetchedAt);
+      assert.equal(quotaCalls, 2);
+      assert.equal(recycleCalls, 1);
+
+      for (const resolve of releaseCheck.waiters) resolve();
+      releaseCheck = undefined;
+
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.equal(recycleCalls, 1);
+      assert.equal(quotaCalls, 2);
+      assert.equal(r1.fetchedAt, fakeNow);
+      assert.equal(r2.fetchedAt, r1.fetchedAt);
+      assert.equal(r1.groups[0]?.buckets[0]?.remainingFraction, 0.75);
+      assert.equal(r2.groups[0]?.buckets[0]?.remainingFraction, 0.75);
+
+      const postForceCache = mgr.getCachedHubQuotas();
+      assert.equal(postForceCache.acc_default?.fetchedAt, r1.fetchedAt);
+
+      // 3. Back-to-back force refresh at the exact same fakeNow must strictly advance fetchedAt
+      nextRemaining = 0.7;
+      const seq = await mgr.getHubQuota(true, "acc_default");
+      assert.equal(quotaCalls, 3);
+      assert.ok(seq.fetchedAt > r1.fetchedAt, `expected ${seq.fetchedAt} > ${r1.fetchedAt}`);
+      assert.equal(seq.groups[0]?.buckets[0]?.remainingFraction, 0.7);
+
+      // 4. Transient non-auth errors (both thrown and unparseable output) return available: false
+      //    to the direct caller while preserving the last-known-good cached available quota.
+      failNext = "throw";
+      const throwErrRes = await mgr.getHubQuota(true, "acc_default");
+      assert.equal(throwErrRes.available, false);
+      assert.match(throwErrRes.error ?? "", /temporary upstream timeout/);
+
+      failNext = "parse";
+      const parseErrRes = await mgr.getHubQuota(true, "acc_default");
+      assert.equal(parseErrRes.available, false);
+      assert.match(parseErrRes.error ?? "", /Could not parse JSON/);
+
+      const cacheAfterErr = mgr.getCachedHubQuotas();
+      assert.equal(cacheAfterErr.acc_default?.available, true);
+      assert.equal(cacheAfterErr.acc_default?.fetchedAt, seq.fetchedAt);
+      assert.equal(cacheAfterErr.acc_default?.groups[0]?.buckets[0]?.remainingFraction, 0.7);
+    } finally {
+      await mgr.shutdownAll();
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+

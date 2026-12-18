@@ -102,6 +102,7 @@ export interface ChatComposerProps {
   agyQuota?: AgyNodeQuota | null;
   agyQuotaLoading?: boolean;
   onRefreshAgyQuota?: (force?: boolean, accountId?: string) => void;
+  onSyncCachedAgyQuotas?: () => void;
   agyRuntime?: AgySessionRuntimeState | null;
   codexOpenAiStatus?: CodexOpenAiStatus | null;
   codexOpenAiStatusLoading?: boolean;
@@ -344,6 +345,7 @@ export const ChatComposer = memo(function ChatComposer({
   agyQuota,
   agyQuotaLoading = false,
   onRefreshAgyQuota,
+  onSyncCachedAgyQuotas,
   agyRuntime,
   codexOpenAiStatus,
   codexOpenAiStatusLoading = false,
@@ -1986,13 +1988,17 @@ export const ChatComposer = memo(function ChatComposer({
                       }
                       if (
                         agyNodeStatus?.installed &&
-                        agyNodeStatus?.authenticated &&
-                        !agyQuotaLoading &&
-                        (!displayedAgyQuota ||
-                          !displayedAgyQuota.available ||
-                          Date.now() - displayedAgyQuota.fetchedAt >= 5 * 60_000)
+                        agyNodeStatus?.authenticated
                       ) {
-                        onRefreshAgyQuota?.(false, activeAgyAccountId);
+                        onSyncCachedAgyQuotas?.();
+                        if (
+                          !agyQuotaLoading &&
+                          (!displayedAgyQuota ||
+                            !displayedAgyQuota.available ||
+                            Date.now() - displayedAgyQuota.fetchedAt >= 5 * 60_000)
+                        ) {
+                          onRefreshAgyQuota?.(false, activeAgyAccountId);
+                        }
                       }
                     }
                   }}

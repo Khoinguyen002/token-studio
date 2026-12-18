@@ -142,6 +142,7 @@ interface ChatCanvasProps {
   agyQuota?: AgyNodeQuota | null;
   agyQuotaLoading?: boolean;
   onRefreshAgyQuota?: (force?: boolean, accountId?: string) => void;
+  onSyncCachedAgyQuotas?: () => void;
   agyRuntime?: AgySessionRuntimeState | null;
   codexOpenAiStatus?: CodexOpenAiStatus | null;
   codexOpenAiStatusLoading?: boolean;
@@ -311,6 +312,7 @@ export function ChatCanvas({
   agyQuota,
   agyQuotaLoading = false,
   onRefreshAgyQuota,
+  onSyncCachedAgyQuotas,
   agyRuntime,
   codexOpenAiStatus,
   codexOpenAiStatusLoading = false,
@@ -2667,6 +2669,7 @@ export function ChatCanvas({
         agyQuota={agyQuota}
         agyQuotaLoading={agyQuotaLoading}
         onRefreshAgyQuota={onRefreshAgyQuota}
+        onSyncCachedAgyQuotas={onSyncCachedAgyQuotas}
         agyRuntime={agyRuntime}
         codexOpenAiStatus={codexOpenAiStatus}
         codexOpenAiStatusLoading={codexOpenAiStatusLoading}

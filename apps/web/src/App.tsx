@@ -43,6 +43,11 @@ import {
   isAgyOrchestratorModel,
 } from "./lib/agy-orchestrator";
 import {
+  mergeAgyAccountQuotas,
+  mergeAgyQuota,
+  mergeAgyStatusWithExistingQuotas,
+} from "./lib/agy-quota-merge";
+import {
   applyEnabledModelOrder,
   buildProviderModelsCatalog,
   collectAgyModels,
@@ -827,6 +832,8 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const agyQuotaByNodeRef = useRef(agyQuotaByNode);
   agyQuotaByNodeRef.current = agyQuotaByNode;
   const lastAgyStatusRefreshStartedAtRef = useRef<Record<string, number>>({});
+  const agyQuotaInFlightCountRef = useRef(0);
+  const agyCachedSyncInFlightRef = useRef<Promise<void> | null>(null);
 
   const refreshAgyNodeStatus = useCallback(
     async (force = false) => {
@@ -842,9 +849,10 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
                prev[nodeId]?.accountEmail ??
                agyQuotaByNodeRef.current[nodeId]?.accountEmail)
             : undefined;
-          const merged: AgyNodeStatus = fallbackEmail
+          const mergedRaw: AgyNodeStatus = fallbackEmail
             ? { ...res.status, accountEmail: fallbackEmail }
             : res.status;
+          const merged = mergeAgyStatusWithExistingQuotas(prev[nodeId], mergedRaw);
           const next = { ...prev, [nodeId]: merged };
           writeCachedNodeMap(
             AGY_STATUS_STORAGE_KEY,
@@ -895,6 +903,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       const isHubMode = Boolean(prevStatus?.hubMode);
       const prevQuotaEmail = agyQuotaByNodeRef.current[nodeId]?.accountEmail;
       const prevKnownEmail = prevQuotaEmail ?? prevStatus?.accountEmail;
+      agyQuotaInFlightCountRef.current += 1;
       setAgyQuotaLoading(true);
       try {
         const res = isHubMode
@@ -920,10 +929,14 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
 
         if (!accountId || accountId === latestStatus?.defaultAccountId || accountId === latestStatus?.accountId) {
           setAgyQuotaByNode((prev) => {
-            if (!force && !quotaToStore.available && prev[nodeId]?.available) {
+            const existing = prev[nodeId];
+            const merged = mergeAgyQuota(existing, quotaToStore, {
+              allowErrorOverwrite: force,
+            });
+            if (merged === (existing ?? null)) {
               return prev;
             }
-            const next = { ...prev, [nodeId]: quotaToStore };
+            const next = { ...prev, [nodeId]: merged };
             writeCachedNodeMap(AGY_QUOTA_STORAGE_KEY, next, (q) => q.available);
             return next;
           });
@@ -933,16 +946,17 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           setAgyStatusByNode((prev) => {
             const existing = prev[nodeId];
             if (!existing?.accounts?.length) return prev;
-            const nextAccounts = existing.accounts.map((acc) => {
-              const updatedQ = quotasMap?.[acc.id] ?? (accountId === acc.id ? primaryQuota : undefined);
-              if (!updatedQ) return acc;
-              return {
-                ...acc,
-                email: updatedQ.accountEmail ?? acc.email,
-                tier: updatedQ.tier ?? acc.tier,
-                quota: updatedQ,
-              };
-            });
+            const updatesMap: Record<string, AgyNodeQuota> = quotasMap
+              ? { ...quotasMap }
+              : accountId
+                ? { [accountId]: primaryQuota }
+                : {};
+            const { accounts: nextAccounts, changed } = mergeAgyAccountQuotas(
+              existing.accounts,
+              updatesMap,
+              { allowErrorOverwrite: force },
+            );
+            if (!changed) return prev;
             const next = {
               ...prev,
               [nodeId]: { ...existing, accounts: nextAccounts },
@@ -1000,11 +1014,81 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       } catch {
         // leave previous quota intact on transient error
       } finally {
-        setAgyQuotaLoading(false);
+        agyQuotaInFlightCountRef.current = Math.max(0, agyQuotaInFlightCountRef.current - 1);
+        if (agyQuotaInFlightCountRef.current === 0) {
+          setAgyQuotaLoading(false);
+        }
       }
     },
     [workspaceNodeId, refreshAgyNodeStatus],
   );
+
+  const syncCachedAgyQuotas = useCallback(() => {
+    const nodeId = workspaceNodeId;
+    if (!nodeId) return;
+    const status = agyStatusByNodeRef.current[nodeId];
+    if (!status?.hubMode || !status.installed || !status.authenticated) return;
+    if (agyCachedSyncInFlightRef.current) return;
+
+    const p = (async () => {
+      try {
+        const res = await api.getAgyHubCachedQuotas();
+        const quotasMap = res.quotas ?? {};
+        setAgyStatusByNode((prev) => {
+          const existing = prev[nodeId];
+          if (!existing?.accounts?.length) return prev;
+          const { accounts: nextAccounts, changed } = mergeAgyAccountQuotas(
+            existing.accounts,
+            quotasMap,
+            { allowErrorOverwrite: false },
+          );
+          if (!changed) return prev;
+          const next = {
+            ...prev,
+            [nodeId]: { ...existing, accounts: nextAccounts },
+          };
+          writeCachedNodeMap(
+            AGY_STATUS_STORAGE_KEY,
+            next,
+            (s) => s.installed && s.authenticated,
+          );
+          return next;
+        });
+
+        const latestStatus = agyStatusByNodeRef.current[nodeId];
+        const primaryId =
+          latestStatus?.defaultAccountId ?? latestStatus?.accountId ?? Object.keys(quotasMap)[0];
+        const primaryCached = (primaryId ? quotasMap[primaryId] : undefined) ?? res.quota ?? null;
+        if (primaryCached) {
+          const quotaToStore: AgyNodeQuota =
+            primaryCached.available && !primaryCached.tier && latestStatus?.tier
+              ? { ...primaryCached, tier: latestStatus.tier }
+              : primaryCached;
+          setAgyQuotaByNode((prev) => {
+            const existing = prev[nodeId];
+            const merged = mergeAgyQuota(existing, quotaToStore, {
+              allowErrorOverwrite: false,
+            });
+            if (merged === (existing ?? null)) {
+              return prev;
+            }
+            const next = { ...prev, [nodeId]: merged };
+            writeCachedNodeMap(AGY_QUOTA_STORAGE_KEY, next, (q) => q.available);
+            return next;
+          });
+        }
+      } catch {
+        // Silent cache-only sync never disrupts existing UI state
+      }
+    })();
+
+    agyCachedSyncInFlightRef.current = p;
+    void p.finally(() => {
+      if (agyCachedSyncInFlightRef.current === p) {
+        agyCachedSyncInFlightRef.current = null;
+      }
+    });
+  }, [workspaceNodeId]);
 
   const applyAgyOrchestratorToCache = useCallback(
     (orchestrator: AgyOrchestratorConfig, fallbackStatus?: AgyNodeStatus) => {
@@ -1039,6 +1123,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       // Cached status is fresh, but sync lightweight hub-wide orchestrator config in case it changed elsewhere
       // (or pre-dates the `orchestrator` field).
       if (cached.hubMode !== false) {
+        syncCachedAgyQuotas();
         void api
           .getAgyOrchestrator()
           .then((res) => applyAgyOrchestratorToCache(res.orchestrator))
@@ -1047,7 +1132,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       return;
     }
     void refreshAgyNodeStatus(false);
-  }, [workspaceNodeId, refreshAgyNodeStatus, applyAgyOrchestratorToCache]);
+  }, [workspaceNodeId, refreshAgyNodeStatus, applyAgyOrchestratorToCache, syncCachedAgyQuotas]);
 
   const activeAgyNodeStatus = agyStatusByNode[workspaceNodeId] ?? null;
   const activeAgyTargetAccountId = useMemo(() => {
@@ -1804,6 +1889,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         agyQuota={activeAgyQuota}
         agyQuotaLoading={agyQuotaLoading}
         onRefreshAgyQuota={(force, accountId) => void refreshAgyQuota(force, accountId)}
+        onSyncCachedAgyQuotas={syncCachedAgyQuotas}
         agyRuntime={
           activeSession && activeSession.id !== DRAFT_SESSION_ID
             ? (studio.agyRuntimeBySession[activeSession.id] ?? null)

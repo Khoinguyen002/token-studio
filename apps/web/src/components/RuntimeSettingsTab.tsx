@@ -33,6 +33,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type EgressProxyProbeResponse, type SettingsResponse } from "../lib/api";
+import { mergeAgyAccountQuotas, mergeAgyQuota } from "../lib/agy-quota-merge";
 import { cn } from "../lib/cn";
 import { AgyOrchestratorConfigPanel } from "./AgyOrchestratorConfigPanel";
 import { ClaudeCodeSettingsCard } from "./ClaudeCodeSettingsCard";
@@ -298,26 +299,16 @@ export function RuntimeSettingsTab({
 
   const applyAgyQuotaResponse = useCallback(
     (q: Awaited<ReturnType<typeof api.getAgyHubQuota>>) => {
-      setAgyHubQuota(q.quota);
+      setAgyHubQuota((prev) => mergeAgyQuota(prev, q.quota) ?? prev);
       if (q.quotas) {
-        setAgyHubStatus((prev) =>
-          prev?.accounts
-            ? {
-                ...prev,
-                accounts: prev.accounts.map((acc) => {
-                  const aq = q.quotas?.[acc.id];
-                  return aq
-                    ? {
-                        ...acc,
-                        email: aq.accountEmail ?? acc.email,
-                        tier: aq.tier ?? acc.tier,
-                        quota: aq,
-                      }
-                    : acc;
-                }),
-              }
-            : prev,
-        );
+        const quotasMap = q.quotas;
+        setAgyHubStatus((prev) => {
+          if (!prev?.accounts) return prev;
+          const { accounts, changed } = mergeAgyAccountQuotas(prev.accounts, quotasMap, {
+            allowErrorOverwrite: false,
+          });
+          return changed ? { ...prev, accounts } : prev;
+        });
       }
     },
     [],

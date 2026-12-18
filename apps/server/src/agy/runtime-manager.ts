@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1451,6 +1452,27 @@ export class AgyAcpRuntimeManager {
   }
 
   /**
+   * Synchronous read-only snapshot of available Hub quota entries currently in RAM cache.
+   * Never recycles ACP slots, spawns `agy`, or blocks on in-flight refreshes.
+   */
+  getCachedHubQuotas(): Record<string, AgyNodeQuota> {
+    if (!this.hubMode) {
+      const cached = this.quotaCache.get(HUB_CACHE_KEY)?.quota;
+      return cached?.available ? { default: cached } : {};
+    }
+    const accounts = this.profileStore.listAccounts();
+    const ids = accounts.length > 0 ? accounts.map((rec) => rec.id) : ["default"];
+    const out: Record<string, AgyNodeQuota> = {};
+    for (const id of ids) {
+      const cached = this.quotaCache.get(this.cacheKeyFor(HUB_CACHE_KEY, id))?.quota;
+      if (cached?.available) {
+        out[id] = { ...cached, nodeId: HUB_CACHE_KEY, accountId: id };
+      }
+    }
+    return out;
+  }
+
+  /**
    * Query per-group Antigravity quota buckets via `agy -p "/usage" --output-format json`.
    * In Hub mode, executes per account profile centrally on the Hub through the Egress Proxy.
    */
@@ -1479,17 +1501,21 @@ export class AgyAcpRuntimeManager {
           : cached.quota;
       }
     }
-    if (force) {
-      await this.recycleNodeSlots(key, "quota_refresh");
-    }
     const existing = this.quotaInFlight.get(key);
     if (existing) {
       const res = await existing;
       return this.hubMode ? { ...res, nodeId, accountId: resolvedHubAccountId } : res;
     }
 
-    const promise = this.runGetNodeQuota(key, force, resolvedHubAccountId).finally(() => {
-      this.quotaInFlight.delete(key);
+    const promise = (async () => {
+      if (force) {
+        await this.recycleNodeSlots(key, "quota_refresh");
+      }
+      return this.runGetNodeQuota(key, force, resolvedHubAccountId);
+    })().finally(() => {
+      if (this.quotaInFlight.get(key) === promise) {
+        this.quotaInFlight.delete(key);
+      }
     });
     this.quotaInFlight.set(key, promise);
     const res = await promise;
@@ -1530,7 +1556,10 @@ export class AgyAcpRuntimeManager {
         execOut = await this.customExecQuotaCheck(nodeId, binary);
       } else if (this.hubMode) {
         const { agyHome, env } = await this.prepareHubExecEnv(resolvedHubAccountId);
-        const tmpLog = path.join(os.tmpdir(), `agy-hub-usage-${process.pid}-${Date.now()}.log`);
+        const tmpLog = path.join(
+          os.tmpdir(),
+          `agy-hub-usage-${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}.log`,
+        );
         try {
           const { stdout, stderr } = await execFileAsync(
             binary,
@@ -1594,6 +1623,7 @@ export class AgyAcpRuntimeManager {
     } catch (err) {
       const quota: AgyNodeQuota = {
         nodeId,
+        ...(resolvedHubAccountId ? { accountId: resolvedHubAccountId } : {}),
         available: false,
         accountEmail: prevEmail,
         tier: this.probeCache.get(nodeId)?.status.tier,
@@ -1601,7 +1631,9 @@ export class AgyAcpRuntimeManager {
         fetchedAt,
         error: err instanceof Error ? err.message : String(err),
       };
-      this.quotaCache.set(nodeId, { expiresAt: fetchedAt + QUOTA_ERROR_CACHE_TTL_MS, quota });
+      if (!this.quotaCache.get(nodeId)?.quota.available) {
+        this.quotaCache.set(nodeId, { expiresAt: fetchedAt + QUOTA_ERROR_CACHE_TTL_MS, quota });
+      }
       return quota;
     }
 
@@ -1618,10 +1650,10 @@ export class AgyAcpRuntimeManager {
         if (!alreadyRecycled) {
           await this.recycleNodeSlots(nodeId, "quota_auth_error");
         }
-        this.persistCache();
       }
       const quota: AgyNodeQuota = {
         nodeId,
+        ...(resolvedHubAccountId ? { accountId: resolvedHubAccountId } : {}),
         available: false,
         accountEmail: authFailed ? undefined : (accountEmail ?? prevEmail),
         tier: authFailed ? undefined : this.probeCache.get(nodeId)?.status.tier,
@@ -1629,7 +1661,12 @@ export class AgyAcpRuntimeManager {
         fetchedAt,
         error: errText,
       };
-      this.quotaCache.set(nodeId, { expiresAt: fetchedAt + QUOTA_ERROR_CACHE_TTL_MS, quota });
+      if (authFailed || !this.quotaCache.get(nodeId)?.quota.available) {
+        this.quotaCache.set(nodeId, { expiresAt: fetchedAt + QUOTA_ERROR_CACHE_TTL_MS, quota });
+      }
+      if (authFailed) {
+        this.persistCache();
+      }
       return quota;
     }
 
@@ -1674,6 +1711,11 @@ export class AgyAcpRuntimeManager {
       }
     }
 
+    const prevCached = this.quotaCache.get(nodeId)?.quota;
+    const completedAt = Math.max(
+      this.now(),
+      prevCached?.available ? prevCached.fetchedAt + 1 : 0,
+    );
     const quota: AgyNodeQuota = {
       nodeId,
       ...(resolvedHubAccountId ? { accountId: resolvedHubAccountId } : {}),
@@ -1682,7 +1724,7 @@ export class AgyAcpRuntimeManager {
       tier: resolvedTier,
       description: parsed.description,
       groups: parsed.groups,
-      fetchedAt,
+      fetchedAt: completedAt,
     };
     if (this.hubMode && resolvedHubAccountId) {
       this.profileStore.upsertAccount({
@@ -1691,7 +1733,7 @@ export class AgyAcpRuntimeManager {
         ...(resolvedTier?.name ? { tier: resolvedTier.name } : {}),
       });
     }
-    this.quotaCache.set(nodeId, { expiresAt: fetchedAt + QUOTA_CACHE_TTL_MS, quota });
+    this.quotaCache.set(nodeId, { expiresAt: completedAt + QUOTA_CACHE_TTL_MS, quota });
     this.persistCache();
     return quota;
   }

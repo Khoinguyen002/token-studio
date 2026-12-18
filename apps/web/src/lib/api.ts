@@ -1142,6 +1142,10 @@ export const api = {
       `/api/agy/quota${suffix}`,
     );
   },
+  getAgyHubCachedQuotas: () =>
+    requestJson<{ quota: AgyNodeQuota | null; quotas: Record<string, AgyNodeQuota> }>(
+      "/api/agy/quota?all=1&cachedOnly=1",
+    ),
   startAgyHubLogin: (payload?: { addNew?: boolean; accountId?: string; label?: string }) =>
     requestJson<{ login: AgyHubLoginState }>("/api/agy/login/start", {
       method: "POST",
