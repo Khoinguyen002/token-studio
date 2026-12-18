@@ -67,6 +67,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../../hooks/useStudioSessions";
 import {
   formatClaudeContextShort,
+  formatClaudeQuotaAccountSummary,
   formatClaudeQuotaAmount,
   formatClaudeQuotaExpiry,
   formatClaudeQuotaHeadline,
@@ -75,6 +76,7 @@ import {
 } from "../../lib/claudeCodeUi";
 import {
   formatOpenAiCompatContextShort,
+  formatOpenAiCompatQuotaAccountSummary,
   formatOpenAiCompatQuotaAmount,
   formatOpenAiCompatQuotaExpiry,
   formatOpenAiCompatQuotaHeadline,
@@ -3479,6 +3481,7 @@ export const ChatComposer = memo(function ChatComposer({
                                           : "text-rose-300";
                                   const expLabel = formatClaudeQuotaExpiry(q.expiresAt);
                                   const resetText = formatClaudeQuotaReset(q);
+                                  const accountSummary = formatClaudeQuotaAccountSummary(q);
                                   const hasRemAndSpent =
                                     typeof q.remainingUsd === "number" &&
                                     typeof q.spentUsd === "number";
@@ -3504,17 +3507,18 @@ export const ChatComposer = memo(function ChatComposer({
                                           )}
                                         </div>
                                       </div>
-                                      {(hasRemAndSpent || resetText) && (
+                                      {(accountSummary || hasRemAndSpent || resetText) && (
                                         <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-zinc-500 tabular-nums">
                                           <span className="truncate">
-                                            {hasRemAndSpent && (
-                                              <>
-                                                đã dùng {formatClaudeQuotaAmount(q.spentUsd, q)}
-                                                {keyClampedByAccount
-                                                  ? ` · key còn ${formatClaudeQuotaAmount(q.keyRemainingUsd, q)}`
-                                                  : ""}
-                                              </>
-                                            )}
+                                            {accountSummary ??
+                                              (hasRemAndSpent ? (
+                                                <>
+                                                  đã dùng {formatClaudeQuotaAmount(q.spentUsd, q)}
+                                                  {keyClampedByAccount
+                                                    ? ` · key còn ${formatClaudeQuotaAmount(q.keyRemainingUsd, q)}`
+                                                    : ""}
+                                                </>
+                                              ) : null)}
                                           </span>
                                           {resetText && (
                                             <span className="shrink-0">{resetText}</span>
@@ -3740,6 +3744,7 @@ export const ChatComposer = memo(function ChatComposer({
                                           : "text-rose-300";
                                   const expLabel = formatOpenAiCompatQuotaExpiry(q.expiresAt);
                                   const resetText = formatOpenAiCompatQuotaReset(q);
+                                  const accountSummary = formatOpenAiCompatQuotaAccountSummary(q);
                                   const hasRemAndSpent =
                                     typeof q.remainingUsd === "number" &&
                                     typeof q.spentUsd === "number";
@@ -3763,18 +3768,19 @@ export const ChatComposer = memo(function ChatComposer({
                                           {pct !== null && <span className={pctTone}>{pct}%</span>}
                                         </div>
                                       </div>
-                                      {(hasRemAndSpent || resetText) && (
+                                      {(accountSummary || hasRemAndSpent || resetText) && (
                                         <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-zinc-500 tabular-nums">
                                           <span className="truncate">
-                                            {hasRemAndSpent && (
-                                              <>
-                                                đã dùng{" "}
-                                                {formatOpenAiCompatQuotaAmount(q.spentUsd, q)}
-                                                {keyClampedByAccount
-                                                  ? ` · key còn ${formatOpenAiCompatQuotaAmount(q.keyRemainingUsd, q)}`
-                                                  : ""}
-                                              </>
-                                            )}
+                                            {accountSummary ??
+                                              (hasRemAndSpent ? (
+                                                <>
+                                                  đã dùng{" "}
+                                                  {formatOpenAiCompatQuotaAmount(q.spentUsd, q)}
+                                                  {keyClampedByAccount
+                                                    ? ` · key còn ${formatOpenAiCompatQuotaAmount(q.keyRemainingUsd, q)}`
+                                                    : ""}
+                                                </>
+                                              ) : null)}
                                           </span>
                                           {resetText && (
                                             <span className="shrink-0">{resetText}</span>

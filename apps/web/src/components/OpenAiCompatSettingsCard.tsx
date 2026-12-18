@@ -34,6 +34,7 @@ import {
   detectClientOpenAiCompatProviderId,
   formatOpenAiCompatContextShort,
   formatOpenAiCompatQuotaAmount,
+  formatOpenAiCompatQuotaAccountSummary,
   formatOpenAiCompatQuotaExpiry,
   formatOpenAiCompatQuotaHeadline,
   formatOpenAiCompatQuotaReset,
@@ -97,6 +98,8 @@ function OpenAiCompatQuotaBanner({
           : "text-rose-300";
   const expLabel = formatOpenAiCompatQuotaExpiry(quota?.expiresAt);
   const resetText = quota?.available && quota ? formatOpenAiCompatQuotaReset(quota) : null;
+  const accountSummary =
+    quota?.available && quota ? formatOpenAiCompatQuotaAccountSummary(quota) : null;
   const keyClampedByAccount =
     Boolean(quota?.available) &&
     typeof quota?.spentUsd === "number" &&
@@ -186,17 +189,18 @@ function OpenAiCompatQuotaBanner({
               {pct !== null && <span className={pctTone}>{pct}%</span>}
             </div>
           </div>
-          {(typeof quota.remainingUsd === "number" || resetText) && (
+          {(accountSummary || typeof quota.remainingUsd === "number" || resetText) && (
             <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums">
               <span className="text-zinc-400 truncate">
-                {typeof quota.remainingUsd === "number" && typeof quota.spentUsd === "number" && (
-                  <>
-                    đã dùng {formatOpenAiCompatQuotaAmount(quota.spentUsd, quota)}
-                    {keyClampedByAccount
-                      ? ` · key còn ${formatOpenAiCompatQuotaAmount(quota.keyRemainingUsd, quota)}`
-                      : ""}
-                  </>
-                )}
+                {accountSummary ??
+                  (typeof quota.remainingUsd === "number" && typeof quota.spentUsd === "number" ? (
+                    <>
+                      đã dùng {formatOpenAiCompatQuotaAmount(quota.spentUsd, quota)}
+                      {keyClampedByAccount
+                        ? ` · key còn ${formatOpenAiCompatQuotaAmount(quota.keyRemainingUsd, quota)}`
+                        : ""}
+                    </>
+                  ) : null)}
               </span>
               {resetText && <span className="text-zinc-500 shrink-0">{resetText}</span>}
             </div>

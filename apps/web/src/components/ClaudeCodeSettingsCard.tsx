@@ -38,6 +38,7 @@ import {
   detectClientClaudeProviderId,
   FALLBACK_CLAUDE_PRESETS,
   formatClaudeContextShort,
+  formatClaudeQuotaAccountSummary,
   formatClaudeQuotaAmount,
   formatClaudeQuotaExpiry,
   formatClaudeQuotaHeadline,
@@ -162,6 +163,7 @@ function QuotaBanner({ quota, compact = false }: { quota: ClaudeCodeQuota; compa
           : "text-rose-300";
 
   const badge = quota.status ? QUOTA_STATUS_BADGES[quota.status] : undefined;
+  const accountSummary = formatClaudeQuotaAccountSummary(quota);
   const resetText = formatClaudeQuotaReset(quota);
   const expiryText = formatClaudeQuotaExpiry(quota.expiresAt);
   const showSpentSuffix =
@@ -208,17 +210,18 @@ function QuotaBanner({ quota, compact = false }: { quota: ClaudeCodeQuota; compa
         </div>
       </div>
 
-      {(showSpentSuffix || resetText) && (
+      {(accountSummary || showSpentSuffix || resetText) && (
         <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums">
           <span className="text-zinc-400 truncate">
-            {showSpentSuffix && (
-              <>
-                đã dùng {formatClaudeQuotaAmount(quota.spentUsd, quota)}
-                {keyClampedByAccount
-                  ? ` · key còn ${formatClaudeQuotaAmount(quota.keyRemainingUsd, quota)}`
-                  : ""}
-              </>
-            )}
+            {accountSummary ??
+              (showSpentSuffix ? (
+                <>
+                  đã dùng {formatClaudeQuotaAmount(quota.spentUsd, quota)}
+                  {keyClampedByAccount
+                    ? ` · key còn ${formatClaudeQuotaAmount(quota.keyRemainingUsd, quota)}`
+                    : ""}
+                </>
+              ) : null)}
           </span>
           {resetText && <span className="text-zinc-500 shrink-0">{resetText}</span>}
         </div>
