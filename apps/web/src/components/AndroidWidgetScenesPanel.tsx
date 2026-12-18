@@ -1662,11 +1662,13 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
                   <span className={cn("w-2.5 h-2.5 rounded-full shrink-0", style.swatchClass)} />
                   <span className="text-sm font-semibold text-zinc-100 truncate">{scene.name}</span>
                   {widgetSlot > 0 ? (
-                    <span className="text-[10px] font-mono text-emerald-300">
+                    <span className="px-1.5 py-0.5 rounded-full bg-emerald-400 text-zinc-950 text-[10px] font-mono font-medium">
                       Widget #{widgetSlot}
                     </span>
                   ) : (
-                    <span className="text-[10px] text-zinc-500">Chỉ chạy ngầm</span>
+                    <span className="px-1.5 py-0.5 rounded-full bg-zinc-700 text-zinc-100 text-[10px]">
+                      Chỉ chạy ngầm
+                    </span>
                   )}
                   <button
                     type="button"
@@ -1750,7 +1752,9 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
                 {scene.steps.map((st, sIdx) => (
                   <span key={sIdx} className="inline-flex items-center gap-1.5">
                     {sIdx > 0 && <span className="text-zinc-600">→</span>}
-                    <span className="text-zinc-300">{describeStepChip(st)}</span>
+                    <span className="px-2 py-0.5 rounded-full bg-zinc-700 text-zinc-100 text-[11px]">
+                      {describeStepChip(st)}
+                    </span>
                   </span>
                 ))}
               </div>

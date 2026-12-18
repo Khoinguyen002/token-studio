@@ -811,13 +811,17 @@ export function ProviderModelsPickerSection({
   const renderRowBadges = (m: PickerModelItem) => (
     <>
       {m.contextShort && (
-        <span className="text-[10px] font-mono text-zinc-500 shrink-0">{m.contextShort}</span>
+        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-zinc-700 text-zinc-100 shrink-0">
+          {m.contextShort}
+        </span>
       )}
       {m.tier && (
-        <span className="text-[10px] font-mono text-zinc-500 shrink-0">{m.tier}</span>
+        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-zinc-700 text-zinc-100 shrink-0">
+          {m.tier}
+        </span>
       )}
       {nightDiscountActive && m.nightDiscountPercent && (
-        <span className="text-[10px] font-mono text-amber-300 shrink-0">
+        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-amber-400 text-zinc-950 font-medium shrink-0">
           -{m.nightDiscountPercent}%
         </span>
       )}
@@ -832,7 +836,11 @@ export function ProviderModelsPickerSection({
           <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
             Models hiển thị trong Chat
           </div>
-          {isAnyDirty && <span className="text-[10px] font-medium text-amber-300">Chưa lưu</span>}
+          {isAnyDirty && (
+            <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-medium">
+              Chưa lưu
+            </span>
+          )}
         </div>
         <Button
           variant="primary"
@@ -902,7 +910,7 @@ export function ProviderModelsPickerSection({
                   >
                     <ProviderLogo src={t.logo} className={cn("w-3.5 h-3.5 shrink-0", t.logoClassName)} />
                     <span>{t.label}</span>
-                    <span className="text-[10px] font-mono text-zinc-500">
+                    <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
                       {chosenCount}/{total}
                     </span>
                     {isTabDirty && (
@@ -1026,16 +1034,13 @@ export function ProviderModelsPickerSection({
                   activeOpenAiCompatProfile.capabilities.nightDiscount) && (
                 <span
                   className={cn(
-                    "inline-flex items-center gap-1.5 text-[10px] font-mono",
-                    nightDiscountActive ? "text-amber-300" : "text-zinc-500",
+                    "inline-flex items-center gap-1.5 text-[10px] font-mono font-medium px-2 py-0.5 rounded-full",
+                    nightDiscountActive
+                      ? "bg-amber-400 text-zinc-950"
+                      : "bg-zinc-700 text-zinc-100",
                   )}
                 >
-                  <span
-                    className={cn(
-                      "w-1.5 h-1.5 rounded-full",
-                      nightDiscountActive ? "bg-amber-400" : "bg-zinc-600",
-                    )}
-                  />
+                  <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
                   {nightDiscountActive
                     ? "Night Discount Active (21:00–07:00 VN)"
                     : "Night Discount: 21:00–07:00 VN"}

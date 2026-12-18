@@ -41,7 +41,6 @@ import {
   formatClaudeQuotaExpiry,
   formatClaudeQuotaHeadline,
   getClaudeProviderSolidBadgeStyle,
-  getClaudeProviderTextStyle,
   tryGetClaudeBaseOrigin,
 } from "../lib/claudeCodeUi";
 import { cn } from "../lib/cn";
@@ -59,28 +58,21 @@ interface ClaudeCodeSettingsCardProps {
   onToast: NotifyFn;
 }
 
-const QUOTA_STATUS_BADGES: Record<
-  string,
-  { textCls: string; dotCls: string; label: string }
-> = {
+const QUOTA_STATUS_BADGES: Record<string, { cls: string; label: string }> = {
   active: {
-    textCls: "text-emerald-300",
-    dotCls: "bg-emerald-400",
+    cls: "bg-emerald-400 text-zinc-950",
     label: "Hoạt động",
   },
   paused: {
-    textCls: "text-amber-300",
-    dotCls: "bg-amber-400",
+    cls: "bg-amber-400 text-zinc-950",
     label: "Tạm khoá",
   },
   exhausted: {
-    textCls: "text-rose-300",
-    dotCls: "bg-rose-400",
+    cls: "bg-rose-500 text-white",
     label: "Hết hạn mức",
   },
   expired: {
-    textCls: "text-rose-300",
-    dotCls: "bg-rose-400",
+    cls: "bg-rose-500 text-white",
     label: "Hết hạn",
   },
 };
@@ -196,9 +188,13 @@ function QuotaBanner({ quota, compact = false }: { quota: ClaudeCodeQuota; compa
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
           {badge && (
-            <span className="inline-flex items-center gap-1.5 text-[10px] font-mono">
-              <span className={cn("w-1.5 h-1.5 rounded-full", badge.dotCls)} />
-              <span className={badge.textCls}>{badge.label}</span>
+            <span
+              className={cn(
+                "text-[10px] font-mono font-medium px-1.5 py-px rounded-full shrink-0",
+                badge.cls,
+              )}
+            >
+              {badge.label}
             </span>
           )}
           {pct !== null && (
@@ -780,8 +776,8 @@ function ClaudeProfileEditor({
           </span>
           <span
             className={cn(
-              "text-[10px] font-mono font-semibold",
-              getClaudeProviderTextStyle(providerId),
+              "px-1.5 py-px rounded-full text-[10px] font-mono font-semibold shrink-0",
+              getClaudeProviderSolidBadgeStyle(providerId),
             )}
           >
             {activePreset?.label ?? providerId}
@@ -789,7 +785,11 @@ function ClaudeProfileEditor({
           {mode === "edit" && profile && (
             <span className="text-[10px] font-mono text-zinc-500">id: {profile.id}</span>
           )}
-          {dirty && <span className="text-[10px] font-medium text-amber-300">Chưa lưu</span>}
+          {dirty && (
+            <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-medium">
+              Chưa lưu
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -999,7 +999,7 @@ function ClaudeProfileEditor({
           </label>
           <div className="flex items-center gap-2 text-[10.5px]">
             {mode === "edit" && profile?.authTokenConfigured && profile.authTokenMasked && (
-              <span className="font-mono text-emerald-300/90">
+              <span className="px-1.5 py-px rounded-full bg-emerald-400 text-zinc-950 font-mono text-[10.5px] font-medium">
                 {profile.authTokenSource === "env" ? "env: " : ""}
                 {profile.authTokenMasked}
               </span>
@@ -1208,7 +1208,9 @@ function ClaudeProfileEditor({
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="font-medium text-zinc-100 truncate">{m.label}</span>
-                      <span className="font-mono text-[10px] text-zinc-500">{m.id}</span>
+                      <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 font-mono text-[10px]">
+                        {m.id}
+                      </span>
                       <span className="font-mono text-[10px] text-zinc-500">
                         {formatClaudeContextShort(m.contextWindow)}
                       </span>
@@ -1381,20 +1383,12 @@ export function ClaudeCodeSettingsCard({
   const configuredCount = profiles.filter((p) => p.configured).length;
 
   const toneClass = !status
-    ? "text-zinc-400"
+    ? "bg-zinc-700 text-zinc-100"
     : !status.installed
-      ? "text-rose-300"
+      ? "bg-rose-500 text-white"
       : configuredCount > 0
-        ? "text-emerald-300"
-        : "text-zinc-400";
-
-  const dotClass = !status
-    ? "bg-zinc-500"
-    : !status.installed
-      ? "bg-rose-400"
-      : configuredCount > 0
-        ? "bg-emerald-400"
-        : "bg-zinc-500";
+        ? "bg-emerald-400 text-zinc-950"
+        : "bg-zinc-700 text-zinc-100";
 
   const statusText = !status
     ? "Đang kiểm tra"
@@ -1475,11 +1469,11 @@ export function ClaudeCodeSettingsCard({
               <span className="text-xs font-semibold text-zinc-100">Anthropic Compat</span>
               <span
                 className={cn(
-                  "inline-flex items-center gap-1.5 text-[11px] font-mono shrink-0",
+                  "inline-flex items-center gap-1.5 text-[11px] font-mono font-medium px-2 py-0.5 rounded-full shrink-0",
                   toneClass,
                 )}
               >
-                <span className={cn("w-1.5 h-1.5 rounded-full", dotClass)} />
+                <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
                 {statusText}
               </span>
               {status?.version && (
@@ -1572,19 +1566,21 @@ export function ClaudeCodeSettingsCard({
                         </span>
                         <span
                           className={cn(
-                            "text-[10px] font-mono font-semibold shrink-0",
-                            getClaudeProviderTextStyle(p.providerId),
+                            "px-1.5 py-px rounded-full text-[10px] font-mono font-semibold shrink-0",
+                            getClaudeProviderSolidBadgeStyle(p.providerId),
                           )}
                         >
                           {p.providerLabel}
                         </span>
                         {p.isDefault && (
-                          <span className="text-[10px] font-medium text-coastal-200 shrink-0">
+                          <span className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-medium shrink-0">
                             Mặc định
                           </span>
                         )}
                         {isEditing && (
-                          <span className="text-[10px] text-amber-300 shrink-0">Đang sửa</span>
+                          <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-medium shrink-0">
+                            Đang sửa
+                          </span>
                         )}
                       </button>
 

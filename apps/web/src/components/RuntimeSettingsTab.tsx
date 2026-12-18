@@ -107,21 +107,20 @@ function StatusPill({
   label: string;
   pulse?: boolean;
 }) {
-  const textStyle: Record<StatusTone, string> = {
-    emerald: "text-emerald-300",
-    amber: "text-amber-300",
-    rose: "text-rose-300",
-    neutral: "text-zinc-400",
-  };
-  const dotStyle: Record<StatusTone, string> = {
-    emerald: "bg-emerald-400",
-    amber: "bg-amber-400",
-    rose: "bg-rose-400",
-    neutral: "bg-zinc-500",
+  const pillStyle: Record<StatusTone, string> = {
+    emerald: "bg-emerald-400 text-zinc-950",
+    amber: "bg-amber-400 text-zinc-950",
+    rose: "bg-rose-500 text-white",
+    neutral: "bg-zinc-700 text-zinc-100",
   };
   return (
-    <span className={cn("inline-flex items-center gap-1.5 text-[11px] font-mono shrink-0", textStyle[tone])}>
-      <span className={cn("w-1.5 h-1.5 rounded-full", dotStyle[tone], pulse && "animate-pulse")} />
+    <span
+      className={cn(
+        "inline-flex items-center gap-1.5 text-[11px] font-mono font-medium px-2 py-0.5 rounded-full shrink-0",
+        pillStyle[tone],
+      )}
+    >
+      <span className={cn("w-1.5 h-1.5 rounded-full bg-current opacity-80", pulse && "animate-pulse")} />
       {label}
     </span>
   );
@@ -159,14 +158,14 @@ function QuotaMeter({
         : pct >= 15
           ? "bg-gradient-to-r from-amber-500 to-amber-300"
           : "bg-gradient-to-r from-rose-500 to-rose-300";
-  const pctTone =
+  const badgeTone =
     disabled || pct === null
-      ? "text-zinc-500"
+      ? "bg-zinc-700 text-zinc-100"
       : pct >= 50
-        ? "text-emerald-300"
+        ? "bg-emerald-400 text-zinc-950"
         : pct >= 15
-          ? "text-amber-300"
-          : "text-rose-300";
+          ? "bg-amber-400 text-zinc-950"
+          : "bg-rose-500 text-white";
 
   const valueText = disabled
     ? "Disabled"
@@ -186,7 +185,14 @@ function QuotaMeter({
               {resetText}
             </span>
           )}
-          <span className={cn("text-right font-semibold", pctTone)}>{valueText}</span>
+          <span
+            className={cn(
+              "inline-flex items-center justify-center min-w-[46px] px-1.5 py-0.5 rounded-full text-[10px] font-semibold",
+              badgeTone,
+            )}
+          >
+            {valueText}
+          </span>
         </span>
       </div>
       <div
@@ -1222,12 +1228,12 @@ export function RuntimeSettingsTab({
                       />
                       <span className="text-xs font-medium text-zinc-100 truncate">{row.label}</span>
                       {row.isDefault && (
-                        <span className="text-[10px] font-medium text-coastal-200 shrink-0">
+                        <span className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-medium shrink-0">
                           Mặc định
                         </span>
                       )}
                       {row.tierName && (
-                        <span className="text-[10px] font-medium text-amber-300 shrink-0">
+                        <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-medium shrink-0">
                           {row.tierName}
                         </span>
                       )}
@@ -1540,12 +1546,12 @@ export function RuntimeSettingsTab({
                       />
                       <span className="text-xs font-medium text-zinc-100 truncate">{row.label}</span>
                       {row.isDefault && (
-                        <span className="text-[10px] font-medium text-coastal-200 shrink-0">
+                        <span className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-medium shrink-0">
                           Mặc định
                         </span>
                       )}
                       {row.planType && (
-                        <span className="text-[10px] font-medium text-amber-300 shrink-0">
+                        <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-medium shrink-0">
                           {row.planType}
                         </span>
                       )}
@@ -1680,7 +1686,9 @@ export function RuntimeSettingsTab({
               <Globe className="w-4 h-4 text-coastal-300 shrink-0" />
               <span className="text-xs font-semibold text-zinc-100">VPN Gate (Egress Proxy)</span>
               {settings?.egressProxySource === "env" && (
-                <span className="text-[10px] font-mono text-amber-300">ENV</span>
+                <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium">
+                  ENV
+                </span>
               )}
               {settings?.egressProxyMaskedUrl && (
                 <span className="font-mono text-[10.5px] text-zinc-300 bg-agy-code px-2 py-0.5 rounded border border-white/[0.07] truncate max-w-60">
@@ -1823,7 +1831,7 @@ export function RuntimeSettingsTab({
               <KeyRound className="w-4 h-4 text-agy-accent shrink-0" />
               <span className="text-xs font-semibold text-zinc-100">Infisical Cloud</span>
               {settings?.infisical?.configured && settings.infisical.environment && (
-                <span className="text-[10px] font-mono text-amber-300">
+                <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium">
                   {settings.infisical.environment}
                   {settings.infisical.secretPath && settings.infisical.secretPath !== "/"
                     ? `:${settings.infisical.secretPath}`
@@ -1927,20 +1935,13 @@ export function RuntimeSettingsTab({
             {pureHubAdapters.length > 0 && (
               <span
                 className={cn(
-                  "inline-flex items-center gap-1.5 text-[10.5px] font-mono",
+                  "inline-flex items-center gap-1.5 text-[10.5px] font-mono font-medium px-1.5 py-px rounded-full",
                   activePureHubCount === pureHubAdapters.length
-                    ? "text-emerald-300"
-                    : "text-amber-300",
+                    ? "bg-emerald-400 text-zinc-950"
+                    : "bg-amber-400 text-zinc-950",
                 )}
               >
-                <span
-                  className={cn(
-                    "w-1.5 h-1.5 rounded-full",
-                    activePureHubCount === pureHubAdapters.length
-                      ? "bg-emerald-400"
-                      : "bg-amber-400",
-                  )}
-                />
+                <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
                 {activePureHubCount}/{pureHubAdapters.length} Hub active
               </span>
             )}

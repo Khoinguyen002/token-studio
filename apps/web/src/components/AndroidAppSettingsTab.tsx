@@ -80,22 +80,21 @@ export function AndroidAppSettingsTab({ onToast }: Props) {
                 v{info.versionName ?? "1.0.0"} · Build #{info.versionCode ?? "?"}
               </span>
               {info.buildType === "release" ? (
-                <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-emerald-300">
-                  <ShieldCheck className="w-3 h-3" />
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" /> Release (ký cố định)
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-400 text-zinc-950 text-[10.5px] font-medium">
+                  <ShieldCheck className="w-3 h-3" /> Release (ký cố định)
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-amber-300">
-                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400" /> Debug
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[10.5px] font-medium">
+                  <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" /> Debug
                 </span>
               )}
               {info.hasFirebase ? (
-                <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-emerald-300">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" /> FCM bật
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-400 text-zinc-950 text-[10.5px] font-medium">
+                  <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" /> FCM bật
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-amber-300">
-                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400" /> Chưa có FCM
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[10.5px] font-medium">
+                  <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" /> Chưa có FCM
                 </span>
               )}
             </div>

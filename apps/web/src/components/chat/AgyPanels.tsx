@@ -522,7 +522,7 @@ export function AgyNativeMenuSection({
         {wakeupActive && (
           <span
             title="Autonomous wakeup active"
-            className="inline-flex items-center gap-1 text-[10px] text-coastal-300 shrink-0"
+            className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-medium shrink-0"
           >
             <Loader2 className="w-2.5 h-2.5 animate-spin" />
             Wakeup
@@ -540,7 +540,9 @@ export function AgyNativeMenuSection({
             className="w-1.5 h-1.5 rounded-full bg-coastal-400 animate-pulse shrink-0"
           />
         )}
-        <span className="text-[10px] font-mono text-zinc-500 shrink-0">{totalCount}</span>
+        <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono shrink-0">
+          {totalCount}
+        </span>
       </button>
 
       <MenuCollapse open={open}>

@@ -367,7 +367,7 @@ export function SkillsSettingsTab({
                     /{alias}
                   </code>
                 ))}
-                <span className="inline-flex items-center gap-1 text-[10px] font-mono text-amber-300">
+                <span className="inline-flex items-center gap-1 text-[10px] font-mono font-medium px-1.5 py-px rounded-full bg-amber-400 text-zinc-950">
                   <Lock className="w-2.5 h-2.5" />
                   <span>Built-in · Read-only</span>
                 </span>
@@ -562,7 +562,9 @@ export function SkillsSettingsTab({
                           /{alias}
                         </code>
                       ))}
-                      <span className="text-[10px] font-mono text-amber-300">Built-in</span>
+                      <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium">
+                        Built-in
+                      </span>
                     </div>
                     {skill.description && (
                       <p className="text-[11.5px] text-zinc-400 leading-relaxed line-clamp-2">
@@ -1608,8 +1610,10 @@ export function McpSettingsTab({
                 {srv.transport}
               </span>
               <span
-                className={`inline-flex items-center gap-1 text-[10px] font-mono ${
-                  srv.runOn === "node" ? "text-amber-300" : "text-coastal-300"
+                className={`inline-flex items-center gap-1 text-[10px] font-mono font-medium px-1.5 py-px rounded-full ${
+                  srv.runOn === "node"
+                    ? "bg-amber-400 text-zinc-950"
+                    : "bg-coastal-500 text-white"
                 }`}
                 title={
                   srv.runOn === "node"
@@ -1617,31 +1621,29 @@ export function McpSettingsTab({
                     : "Chạy trên VPS Hub"
                 }
               >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    srv.runOn === "node" ? "bg-amber-400" : "bg-coastal-400"
-                  }`}
-                />
+                <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
                 {srv.runOn === "node" ? "Node" : "Hub"}
               </span>
               <span
-                className={`text-[10px] font-mono ${
+                className={`text-[10px] font-mono font-medium px-1.5 py-px rounded-full ${
                   isBuiltin || srv.source === "project-hub"
-                    ? "text-amber-300"
+                    ? "bg-amber-400 text-zinc-950"
                     : srv.source === "global"
-                      ? "text-zinc-400"
-                      : "text-coastal-300"
+                      ? "bg-zinc-700 text-zinc-100"
+                      : "bg-coastal-500 text-white"
                 }`}
               >
                 {formatSourceLabel(srv.source, srv.sourceFile)}
               </span>
               {srv.overridesScope && (
-                <span className="text-[10px] font-mono text-amber-300">
+                <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium">
                   Overrides {formatScopeName(srv.overridesScope)}
                 </span>
               )}
               {srv.hasPrefOverride && (
-                <span className="text-[10px] font-mono text-coastal-300">Pref overridden</span>
+                <span className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[10px] font-mono font-medium">
+                  Pref overridden
+                </span>
               )}
             </div>
             {srv.description ? (
@@ -1655,8 +1657,8 @@ export function McpSettingsTab({
 
           {isBuiltin ? (
             <div className="flex items-center gap-1.5 shrink-0">
-              <span className="inline-flex items-center gap-1 text-[10.5px] font-mono text-zinc-400">
-                <Lock className="w-3 h-3 text-amber-300" />
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-700 text-zinc-100 text-[10.5px] font-mono">
+                <Lock className="w-3 h-3" />
                 <span>Always on · View-only</span>
               </span>
             </div>
@@ -2360,7 +2362,9 @@ export function McpSettingsTab({
             <span className="text-xs font-medium text-zinc-200">
               {formatScopeName(scope)} Secrets (<code className="font-mono">${"{VAR}"}</code>)
             </span>
-            <span className="text-[10px] font-mono text-zinc-500">{secrets.length}</span>
+            <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
+              {secrets.length}
+            </span>
             {inheritedSecretKeys.length > 0 && (
               <span className="text-[10.5px] text-zinc-500 truncate">
                 + {inheritedSecretKeys.length} kế thừa

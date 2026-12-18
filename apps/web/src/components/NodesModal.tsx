@@ -318,13 +318,11 @@ function ConnectDevicePanel({
             {joinInfo && (
               <span
                 className={cn(
-                  "inline-flex items-center gap-1.5 text-[10.5px] font-mono",
-                  expired ? "text-rose-300" : "text-emerald-300",
+                  "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-mono font-medium",
+                  expired ? "bg-rose-500 text-white" : "bg-emerald-400 text-zinc-950",
                 )}
               >
-                <span
-                  className={cn("w-1.5 h-1.5 rounded-full", expired ? "bg-rose-400" : "bg-emerald-400")}
-                />
+                <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
                 {expired ? "token hết hạn" : `còn ${mm}:${String(ss).padStart(2, "0")}`}
               </span>
             )}
@@ -1210,7 +1208,7 @@ export function NodesModal({
           </div>
 
           {hub?.reachable && hub.version && (
-            <span className="hidden lg:inline-flex items-center gap-1.5 text-[10.5px] font-mono text-zinc-400">
+            <span className="hidden lg:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-zinc-700 text-zinc-100 text-[10.5px] font-mono">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
               sf hub {formatVersion(hub.version)}
             </span>
@@ -1423,16 +1421,13 @@ export function NodesModal({
                         <code className="text-[10.5px] font-mono text-zinc-400">{relay.id}</code>
                         <span
                           className={cn(
-                            "inline-flex items-center gap-1.5 text-[10px] font-mono",
-                            relay.online ? "text-emerald-300" : "text-zinc-400",
+                            "inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-full text-[10px] font-mono font-medium",
+                            relay.online
+                              ? "bg-emerald-400 text-zinc-950"
+                              : "bg-zinc-700 text-zinc-100",
                           )}
                         >
-                          <span
-                            className={cn(
-                              "w-1.5 h-1.5 rounded-full",
-                              relay.online ? "bg-emerald-400" : "bg-zinc-500",
-                            )}
-                          />
+                          <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
                           {relay.online ? "online" : "offline"}
                         </span>
                       </div>
@@ -1617,7 +1612,9 @@ export function NodesModal({
                         {node.name}
                       </span>
                       {node.isVps && (
-                        <span className="text-[9.5px] font-mono text-zinc-500 shrink-0">VPS</span>
+                        <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[9.5px] font-mono font-medium shrink-0">
+                          VPS
+                        </span>
                       )}
                       {node.online && node.keyringLocked === true && (
                         <span title="GNOME keyring locked">
@@ -1704,16 +1701,11 @@ export function NodesModal({
                           {selectedPowerMeta && (
                             <span
                               className={cn(
-                                "inline-flex items-center gap-1.5 text-[10.5px] font-mono shrink-0",
+                                "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-mono font-medium shrink-0",
                                 selectedPowerMeta.badgeClass,
                               )}
                             >
-                              <span
-                                className={cn(
-                                  "w-1.5 h-1.5 rounded-full",
-                                  selectedPowerMeta.dotClass,
-                                )}
-                              />
+                              <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
                               {selectedPowerMeta.label}
                             </span>
                           )}

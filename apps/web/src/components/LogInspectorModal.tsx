@@ -151,7 +151,7 @@ function describeMessageItem(raw: unknown): {
   if (!raw || typeof raw !== "object") {
     return {
       badge: "item",
-      badgeCls: "text-zinc-300",
+      badgeCls: "bg-zinc-700 text-zinc-100",
       isSystemLike: false,
       readable: String(raw ?? ""),
     };
@@ -163,7 +163,7 @@ function describeMessageItem(raw: unknown): {
   if (type === "function_call" || type === "custom_tool_call") {
     return {
       badge: `call: ${String(obj.name ?? "tool")}`,
-      badgeCls: "text-coastal-300",
+      badgeCls: "bg-coastal-500 text-white",
       isSystemLike: false,
       readable:
         typeof obj.arguments === "string"
@@ -176,7 +176,7 @@ function describeMessageItem(raw: unknown): {
   if (type === "function_call_output" || type === "custom_tool_call_output") {
     return {
       badge: `tool_output (${String(obj.call_id ?? "").slice(0, 12)})`,
-      badgeCls: "text-emerald-300",
+      badgeCls: "bg-emerald-400 text-zinc-950",
       isSystemLike: false,
       readable: extractReadableContent(obj.output),
     };
@@ -184,7 +184,7 @@ function describeMessageItem(raw: unknown): {
   if (role === "developer" || role === "system") {
     return {
       badge: role,
-      badgeCls: "text-amber-300",
+      badgeCls: "bg-amber-400 text-zinc-950",
       isSystemLike: true,
       readable: extractReadableContent(obj.content),
     };
@@ -192,7 +192,7 @@ function describeMessageItem(raw: unknown): {
   if (role === "user") {
     return {
       badge: "user",
-      badgeCls: "text-amber-300",
+      badgeCls: "bg-amber-400 text-zinc-950",
       isSystemLike: false,
       readable: extractReadableContent(obj.content),
     };
@@ -200,7 +200,7 @@ function describeMessageItem(raw: unknown): {
   if (role === "assistant") {
     return {
       badge: "assistant",
-      badgeCls: "text-coastal-200",
+      badgeCls: "bg-coastal-500 text-white",
       isSystemLike: false,
       readable: extractReadableContent(obj.content),
     };
@@ -208,14 +208,14 @@ function describeMessageItem(raw: unknown): {
   if (role === "tool") {
     return {
       badge: `tool (${String(obj.tool_call_id ?? "").slice(0, 12)})`,
-      badgeCls: "text-emerald-300",
+      badgeCls: "bg-emerald-400 text-zinc-950",
       isSystemLike: false,
       readable: extractReadableContent(obj.content),
     };
   }
   return {
     badge: type ?? role ?? "item",
-    badgeCls: "text-zinc-300",
+    badgeCls: "bg-zinc-700 text-zinc-100",
     isSystemLike: false,
     readable: JSON.stringify(obj, null, 2),
   };
@@ -328,7 +328,9 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
                           <ChevronRight className="w-3 h-3 text-zinc-500 shrink-0" />
                         )}
                         <span className="text-coastal-300 font-medium">{name}</span>
-                        <span className="text-[10px] text-zinc-400">{typeLabel}</span>
+                        <span className="px-1 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px]">
+                          {typeLabel}
+                        </span>
                         {desc && (
                           <span className="text-zinc-500 truncate font-sans text-[11px]">
                             — {desc.split("\n")[0]}
@@ -362,7 +364,7 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
             {chatMessages.map((m, idx) => (
               <div key={idx} className="rounded-lg border border-white/[0.08] bg-agy-surface/80 overflow-hidden">
                 <div className="px-3 py-1 border-b border-white/[0.06] flex items-center justify-between bg-agy-surface">
-                  <span className={`text-[10px] font-mono ${m.badgeCls}`}>
+                  <span className={`text-[10px] font-mono font-medium px-1.5 py-px rounded-full ${m.badgeCls}`}>
                     #{idx + 1} {m.badge}
                   </span>
                   <span className="text-[10px] font-mono text-zinc-500">
@@ -382,17 +384,17 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
 }
 
 function StatusBadge({ status, httpStatus }: { status: string; httpStatus?: number }) {
-  const tone =
+  const cls =
     status === "completed"
-      ? { text: "text-emerald-300", dot: "bg-emerald-400" }
+      ? "bg-emerald-400 text-zinc-950"
       : status === "error"
-        ? { text: "text-rose-300", dot: "bg-rose-400" }
-        : status === "aborted"
-          ? { text: "text-amber-300", dot: "bg-amber-400" }
-          : { text: "text-amber-300", dot: "bg-amber-400" };
+        ? "bg-rose-500 text-white"
+        : "bg-amber-400 text-zinc-950";
   return (
-    <span className={`inline-flex items-center gap-1.5 text-[10px] font-mono ${tone.text}`}>
-      <span className={`w-1.5 h-1.5 rounded-full ${tone.dot}`} />
+    <span
+      className={`inline-flex items-center gap-1.5 text-[10px] font-mono font-medium px-1.5 py-0.5 rounded-full ${cls}`}
+    >
+      <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
       {httpStatus ? `${httpStatus} ` : ""}
       {status}
     </span>
@@ -670,23 +672,15 @@ export function LogInspectorModal({
                   {stats.cacheHitRate !== null && (
                     <span
                       title={`Tổng cache: ${stats.totalCachedTokens.toLocaleString()} / ${stats.totalInputTokens.toLocaleString()} • Hôm nay: ${stats.todayCacheHitRate !== null ? `${stats.todayCacheHitRate}% (${stats.todayCachedTokens.toLocaleString()} / ${stats.todayInputTokens.toLocaleString()})` : "n/a"}`}
-                      className={`inline-flex items-center gap-1.5 ${
+                      className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-full font-medium ${
                         stats.cacheHitRate >= 70
-                          ? "text-emerald-300"
+                          ? "bg-emerald-400 text-zinc-950"
                           : stats.cacheHitRate >= 30
-                            ? "text-amber-300"
-                            : "text-rose-300"
+                            ? "bg-amber-400 text-zinc-950"
+                            : "bg-rose-500 text-white"
                       }`}
                     >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full ${
-                          stats.cacheHitRate >= 70
-                            ? "bg-emerald-400"
-                            : stats.cacheHitRate >= 30
-                              ? "bg-amber-400"
-                              : "bg-rose-400"
-                        }`}
-                      />
+                      <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
                       Cache {stats.cacheHitRate}%
                       {stats.todayCacheHitRate !== null ? ` (24h ${stats.todayCacheHitRate}%)` : ""}
                     </span>
@@ -694,7 +688,7 @@ export function LogInspectorModal({
                   {stats.coldMissCount > 0 && (
                     <span
                       title="Số request hoàn tất có >= 20k input tokens nhưng cache hit < 30%"
-                      className="text-rose-300"
+                      className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white"
                     >
                       {stats.coldMissCount} cold miss{stats.coldMissCount > 1 ? "es" : ""}
                     </span>
@@ -828,7 +822,7 @@ export function LogInspectorModal({
                         </span>
                         <div className="flex items-center gap-1 shrink-0">
                           {isColdMiss && (
-                            <span className="text-[9.5px] font-mono font-semibold text-rose-300">
+                            <span className="px-1.5 py-px rounded-full bg-rose-500 text-white text-[9.5px] font-mono font-semibold">
                               COLD MISS
                             </span>
                           )}
@@ -1234,7 +1228,7 @@ export function LogInspectorModal({
                         <span className={`text-[10px] uppercase w-11 shrink-0 ${lvlCls}`}>
                           {ev.level}
                         </span>
-                        <span className="text-[10px] font-mono text-zinc-500 shrink-0">
+                        <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono shrink-0">
                           {ev.subsystem}
                         </span>
                         <span className="text-[11px] text-amber-300/90 shrink-0">{ev.event}</span>

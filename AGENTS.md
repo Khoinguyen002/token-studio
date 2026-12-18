@@ -298,19 +298,18 @@ Chỉ dùng cho **trạng thái**, KHÔNG dùng làm màu brand, feature icon, h
 - Ngoại lệ duy nhất cho multi-hue: data-viz / observability cần phân biệt nhiều series (`GitGraph.tsx` lanes 2..7 & tag refs; `LogInspectorModal.tsx` correlation IDs).
 - **Typography & Controls**: `--font-sans`, `--font-mono`; nút bấm ưu tiên `<Button>` (`apps/web/src/components/ui/Button.tsx`, `rounded-full`, mobile touch targets lớn hơn desktop).
 
-### Badge / Trạng thái — KHÔNG dùng badge dạng hộp
+### Badge — style SOLID, cùng pill radius với base Button
 
-- **Cấm** dùng badge/pill dạng hộp (`border` + `bg-*` + `rounded-*`) cho nội dung **không tương tác**: trạng thái (`Hoạt động`, `Đang chạy`, `Lỗi`, `Online`...), nhãn (`Mặc định`, `Built-in`, `Release`...), thông số (`13%`, `context`, `tier`, `-20%`, version...).
-- **Trạng thái** → chấm tròn màu + text màu (không nền, không viền):
-  ```tsx
-  <span className="inline-flex items-center gap-1.5 text-[11px] text-emerald-300">
-    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-    Hoạt động
-  </span>
-  ```
-  Trạng thái live/running thêm `animate-pulse` trên dot; màu theo Semantic Status Colors.
-- **Nhãn / metadata / thông số** → text màu trơn (`font-mono` + `tabular-nums` cho số), phân tách bằng khoảng trắng hoặc `·`; không nền, không viền, không `rounded`.
-- **Ngoại lệ:**
-  - Phần tử **tương tác** (button, tab, segmented control, chip chọn được) vẫn được dùng nền/viền/bo tròn để thể hiện affordance.
-  - Inline code / key / command (`<code>`, `/skill`, MCP server) giữ style chip code.
-  - Counter gắn trực tiếp lên icon button (overlay số) có thể giữ badge nhỏ.
+- Badge được phép dùng cho trạng thái / nhãn / thông số không tương tác (`Hoạt động`, `Mặc định`, `13%`, `tier`, `-20%`, version, count...), **nhưng bắt buộc style solid**:
+  - **Nền đặc (opaque)** — không dùng `bg-*/10`, `bg-*/12`, `bg-*/15` hay nền trong suốt kiểu tint.
+  - **Không viền** (`border` / `ring` trang trí) — badge solid không cần border.
+  - **Radius `rounded-full`** — giống base `<Button>` (`apps/web/src/components/ui/Button.tsx`), không dùng `rounded`, `rounded-md`, `rounded-lg` cho badge.
+  - Text màu tương phản trên nền đặc (`text-zinc-950`/`text-white`/`text-zinc-100`), `font-medium` (hoặc `font-semibold`), kích thước gọn (`px-1.5 py-px text-[10px]` hoặc `px-2 py-0.5 text-[11px]`).
+- Bảng màu solid gợi ý (theo Semantic Status Colors):
+  - Success/running/online: `bg-emerald-400 text-zinc-950`
+  - Warning/attention: `bg-amber-400 text-zinc-950`
+  - Error/offline: `bg-rose-500 text-white`
+  - Info/secondary: `bg-coastal-500 text-white`
+  - Neutral/disabled: `bg-zinc-700 text-zinc-100`
+- Có thể giữ dot trạng thái bên trong badge solid; dot dùng `bg-current opacity-80` để tự tương phản (pulse nếu live/running).
+- **Ngoại lệ (không phải badge):** phần tử tương tác (button, tab, segmented control, chip chọn được) giữ affordance hiện có; inline code / key / command (`<code>`, `/skill`, MCP server) giữ style chip code.

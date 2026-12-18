@@ -406,7 +406,7 @@ export const TurnItem = memo(function TurnItem({
                   <span
                     key={`${c.path}-${idx}`}
                     title={c.path}
-                    className="inline-flex items-center gap-1.5 text-[11px] font-mono text-zinc-200"
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-zinc-700 text-zinc-100 text-[11px] font-mono"
                   >
                     <FileText className="w-3 h-3 text-amber-300 shrink-0" />
                     <span className="truncate max-w-44">{c.name ?? c.path}</span>

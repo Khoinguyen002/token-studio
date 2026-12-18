@@ -36,7 +36,7 @@ import {
   formatOpenAiCompatQuotaAmount,
   formatOpenAiCompatQuotaExpiry,
   formatOpenAiCompatQuotaHeadline,
-  getOpenAiCompatProviderTextStyle,
+  getOpenAiCompatProviderSolidBadgeStyle,
   tryGetOpenAiCompatBaseOrigin,
 } from "../lib/openaiCompatUi";
 import { formatRelativeAgo } from "./chat/formatters";
@@ -109,24 +109,24 @@ function OpenAiCompatQuotaBanner({
           </span>
           <span
             className={cn(
-              "text-[9.5px] font-semibold shrink-0",
-              getOpenAiCompatProviderTextStyle(profile.providerId),
+              "px-1.5 py-px rounded-full text-[9.5px] font-semibold shrink-0",
+              getOpenAiCompatProviderSolidBadgeStyle(profile.providerId),
             )}
           >
             {profile.providerLabel}
           </span>
           {quota?.planName && (
-            <span className="text-[9.5px] font-medium text-amber-300 truncate">
+            <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[9.5px] font-medium truncate">
               {quota.planName}
             </span>
           )}
           {quota?.isFreeTier && (
-            <span className="text-[9.5px] font-medium text-zinc-400 shrink-0">
+            <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[9.5px] font-medium shrink-0">
               Free tier
             </span>
           )}
           {showNightDiscount && (
-            <span className="inline-flex items-center gap-1 text-[9.5px] font-medium text-amber-300 shrink-0">
+            <span className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[9.5px] font-medium shrink-0">
               <Moon className="w-2.5 h-2.5" />
               <span>Night Discount đang bật</span>
             </span>
@@ -691,20 +691,19 @@ export function OpenAiCompatSettingsCard({
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-xs font-semibold text-zinc-100">OpenAI Compat</span>
               {status?.installed && status.version && (
-                <span className="text-[10px] font-mono text-zinc-500">{status.version}</span>
+                <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
+                  {status.version}
+                </span>
               )}
               <span
                 className={cn(
-                  "inline-flex items-center gap-1.5 text-[10px] font-medium",
-                  configuredCount > 0 ? "text-emerald-300" : "text-amber-300",
+                  "inline-flex items-center gap-1.5 text-[10px] font-medium px-1.5 py-px rounded-full",
+                  configuredCount > 0
+                    ? "bg-emerald-400 text-zinc-950"
+                    : "bg-amber-400 text-zinc-950",
                 )}
               >
-                <span
-                  className={cn(
-                    "w-1.5 h-1.5 rounded-full",
-                    configuredCount > 0 ? "bg-emerald-400" : "bg-amber-400",
-                  )}
-                />
+                <span className="w-1.5 h-1.5 rounded-full bg-current opacity-80" />
                 {configuredCount > 0
                   ? `${configuredCount}/${profiles.length} profile`
                   : status?.installed === false
@@ -712,7 +711,7 @@ export function OpenAiCompatSettingsCard({
                     : "Chưa cấu hình"}
               </span>
               {nightDiscountActive && (
-                <span className="inline-flex items-center gap-1 text-[10px] font-medium text-amber-300">
+                <span className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-medium">
                   <Moon className="w-2.5 h-2.5" />
                   <span>Night Discount</span>
                 </span>
@@ -803,15 +802,15 @@ export function OpenAiCompatSettingsCard({
                       </span>
                       <span
                         className={cn(
-                          "text-[9.5px] font-semibold shrink-0",
-                          getOpenAiCompatProviderTextStyle(p.providerId),
+                          "px-1.5 py-px rounded-full text-[9.5px] font-semibold shrink-0",
+                          getOpenAiCompatProviderSolidBadgeStyle(p.providerId),
                         )}
                       >
                         {p.providerLabel}
                       </span>
                       {p.isDefault && (
-                        <span className="inline-flex items-center gap-0.5 text-[9.5px] font-medium text-amber-300 shrink-0">
-                          <Star className="w-2.5 h-2.5 fill-amber-300 text-amber-300" />
+                        <span className="inline-flex items-center gap-0.5 px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[9.5px] font-medium shrink-0">
+                          <Star className="w-2.5 h-2.5 fill-zinc-950 text-zinc-950" />
                           <span>Mặc định</span>
                         </span>
                       )}
@@ -976,7 +975,9 @@ export function OpenAiCompatSettingsCard({
                         <span className="text-coastal-300/90">{pricingDesc.short}</span>
                       )}
                       {nightDiscountActive && m.nightDiscountPercent && (
-                        <span className="text-amber-300">-{m.nightDiscountPercent}%</span>
+                        <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-medium">
+                          -{m.nightDiscountPercent}%
+                        </span>
                       )}
                       {ctx && <span>{ctx}</span>}
                     </div>
@@ -1000,8 +1001,8 @@ export function OpenAiCompatSettingsCard({
               </span>
               <span
                 className={cn(
-                  "text-[10px] font-semibold",
-                  getOpenAiCompatProviderTextStyle(providerId),
+                  "px-2 py-px rounded-full text-[10px] font-semibold",
+                  getOpenAiCompatProviderSolidBadgeStyle(providerId),
                 )}
               >
                 {activePreset.label}
@@ -1092,7 +1093,7 @@ export function OpenAiCompatSettingsCard({
               <span className="text-[11px] text-zinc-400">API Key</span>
               {editorMode === "edit" && editingProfile?.apiKeyMasked && (
                 <div className="flex items-center gap-2 text-[10.5px]">
-                  <span className="font-mono text-emerald-300">
+                  <span className="px-1.5 py-px rounded-full bg-emerald-400 text-zinc-950 font-mono text-[10.5px] font-medium">
                     {clearKey ? "Sẽ xoá key" : editingProfile.apiKeyMasked}
                   </span>
                   {editingProfile.apiKeyConfigured && !originChanged && (

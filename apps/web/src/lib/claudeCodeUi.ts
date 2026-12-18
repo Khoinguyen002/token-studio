@@ -168,23 +168,6 @@ export function getClaudeProviderBadgeStyle(providerId?: ClaudeProviderId | stri
   }
 }
 
-export function getClaudeProviderTextStyle(providerId?: ClaudeProviderId | string): string {
-  switch (providerId) {
-    case "alibaba":
-      return "text-orange-300";
-    case "openrouter":
-      return "text-sky-300";
-    case "stali":
-      return "text-emerald-300";
-    case "gamikey":
-      return "text-amber-300";
-    case "anthropic":
-      return "text-violet-300";
-    default:
-      return "text-zinc-400";
-  }
-}
-
 export function getClaudeProviderSolidBadgeStyle(
   providerId?: ClaudeProviderId | string,
 ): string {
