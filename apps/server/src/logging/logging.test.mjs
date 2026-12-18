@@ -150,6 +150,103 @@ test("LogStore.recordToolCall links tool_executions.llm_request_id to latest tur
   }
 });
 
+test("parseSseDataEvent merges Anthropic message_delta usage for Stali-style streams without clobbering message_start", () => {
+  // 1. Stali-style stream: message_start has zeros, actual totals arrive in message_delta
+  const staliAcc = createAccumulator();
+  parseSseDataEvent(
+    "anthropic",
+    {
+      type: "message_start",
+      message: {
+        model: "claude-sonnet-5-5",
+        usage: { input_tokens: 0, output_tokens: 0 },
+      },
+    },
+    staliAcc,
+  );
+  parseSseDataEvent(
+    "anthropic",
+    {
+      type: "message_delta",
+      delta: { stop_reason: "end_turn" },
+      usage: {
+        input_tokens: 60_000,
+        cache_read_input_tokens: 25_000,
+        cache_creation_input_tokens: 0,
+        output_tokens: 178,
+      },
+    },
+    staliAcc,
+  );
+  assert.equal(staliAcc.usage.inputTokens, 85_000);
+  assert.equal(staliAcc.usage.cachedTokens, 25_000);
+  assert.equal(staliAcc.usage.cacheWriteTokens, 0);
+  assert.equal(staliAcc.usage.outputTokens, 178);
+
+  // 2. Standard Anthropic stream: message_start has totals, message_delta omits cache/input fields
+  const anthropicAcc = createAccumulator();
+  parseSseDataEvent(
+    "anthropic",
+    {
+      type: "message_start",
+      message: {
+        model: "claude-sonnet-4",
+        usage: {
+          input_tokens: 1000,
+          cache_read_input_tokens: 8500,
+          cache_creation_input_tokens: 500,
+          output_tokens: 1,
+        },
+      },
+    },
+    anthropicAcc,
+  );
+  parseSseDataEvent(
+    "anthropic",
+    {
+      type: "message_delta",
+      delta: { stop_reason: "end_turn" },
+      usage: { output_tokens: 120 },
+    },
+    anthropicAcc,
+  );
+  assert.equal(anthropicAcc.usage.inputTokens, 10_000);
+  assert.equal(anthropicAcc.usage.cachedTokens, 8500);
+  assert.equal(anthropicAcc.usage.cacheWriteTokens, 500);
+  assert.equal(anthropicAcc.usage.outputTokens, 120);
+
+  // 3. Zero-placeholder guard: message_delta emits placeholder input_tokens: 0
+  const zeroGuardAcc = createAccumulator();
+  parseSseDataEvent(
+    "anthropic",
+    {
+      type: "message_start",
+      message: {
+        model: "claude-sonnet-4",
+        usage: {
+          input_tokens: 1000,
+          cache_read_input_tokens: 8500,
+          cache_creation_input_tokens: 500,
+        },
+      },
+    },
+    zeroGuardAcc,
+  );
+  parseSseDataEvent(
+    "anthropic",
+    {
+      type: "message_delta",
+      delta: { stop_reason: "end_turn" },
+      usage: { input_tokens: 0, output_tokens: 90 },
+    },
+    zeroGuardAcc,
+  );
+  assert.equal(zeroGuardAcc.usage.inputTokens, 10_000);
+  assert.equal(zeroGuardAcc.usage.cachedTokens, 8500);
+  assert.equal(zeroGuardAcc.usage.cacheWriteTokens, 500);
+  assert.equal(zeroGuardAcc.usage.outputTokens, 90);
+});
+
 test("parseSseDataEvent normalizes Anthropic usage and LogStore computes bounded cache hit & context window stats", () => {
   const anthropicAcc = createAccumulator();
   parseSseDataEvent("anthropic", {

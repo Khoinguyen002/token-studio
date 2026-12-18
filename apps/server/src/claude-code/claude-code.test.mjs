@@ -688,6 +688,64 @@ for (const l of lines) process.stdout.write(JSON.stringify(l) + "\\n");
   }
 });
 
+test("ClaudeCodeAdapter falls back to stream_event message_delta usage for contextUsedTokens when message_start is zero", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "studio-claude-delta-ctx-"));
+  const workDir = path.join(tmp, "work");
+  const claudeHome = path.join(tmp, "claude-home");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const fakeClaude = path.join(tmp, "claude");
+  fs.writeFileSync(
+    fakeClaude,
+    `#!/usr/bin/env node
+const lines = [
+  { type: "system", subtype: "init", session_id: "claude-delta-1" },
+  { type: "assistant", session_id: "claude-delta-1", message: { usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, content: [{ type: "tool_use", id: "toolu_step1", name: "WebSearch", input: { query: "test" } }] } },
+  { type: "stream_event", session_id: "claude-delta-1", event: { type: "message_delta", usage: { input_tokens: 5000, cache_read_input_tokens: 0, output_tokens: 50 } } },
+  { type: "user", session_id: "claude-delta-1", message: { content: [{ type: "tool_result", tool_use_id: "toolu_step1", content: "ok", is_error: false }] } },
+  { type: "assistant", session_id: "claude-delta-1", message: { usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, content: [{ type: "text", text: "Done." }] } },
+  { type: "stream_event", session_id: "claude-delta-1", event: { type: "message_delta", usage: { input_tokens: 4000, cache_read_input_tokens: 2500, cache_creation_input_tokens: 500, output_tokens: 80 } } },
+  { type: "result", subtype: "success", session_id: "claude-delta-1", is_error: false, usage: { input_tokens: 9000, output_tokens: 130, cache_read_input_tokens: 2500, cache_creation_input_tokens: 500 }, modelUsage: { "claude-sonnet-5-5": { contextWindow: 1000000 } } },
+];
+for (const l of lines) process.stdout.write(JSON.stringify(l) + "\\n");
+`,
+    { mode: 0o755 },
+  );
+
+  try {
+    const adapter = new ClaudeCodeAdapter({
+      binaryPathOverride: fakeClaude,
+      getConfigDir: () => claudeHome,
+    });
+    const events = [];
+    await adapter.runTurn(
+      {
+        sessionId: "sess-delta",
+        turnId: "turn-delta",
+        prompt: "hi",
+        workspaceRoot: workDir,
+        model: "claude-sonnet-5-5",
+        apiKey: "",
+        permissionMode: "plan",
+        proxyConfig: {
+          anthropicBaseUrl: "http://127.0.0.1:4310/llm-proxy/anthropic",
+          openaiBaseUrl: "http://127.0.0.1:4310/llm-proxy/openai/v1",
+          ephemeralToken: "sk-studio-proxy-123",
+        },
+      },
+      (ev) => events.push(ev),
+      new AbortController().signal,
+    );
+
+    const usage = events.find((e) => e.type === "usage");
+    assert.ok(usage);
+    assert.equal(usage.usage.contextUsedTokens, 7000); // last step only: 4000 + 2500 + 500 (not 12000 sum)
+    assert.equal(usage.usage.contextWindowTokens, 1_000_000);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("SubagentManager lists and resolves claude-code provider and aliases", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "studio-claude-sub-"));
   const db = openStudioDatabase(path.join(tmp, "studio.db"));

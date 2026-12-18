@@ -54,6 +54,7 @@ interface ClaudeStreamPayload {
       text?: string;
       thinking?: string;
     };
+    usage?: ClaudeUsagePayload;
   };
   message?: {
     usage?: ClaudeUsagePayload;
@@ -455,6 +456,14 @@ export class ClaudeCodeAdapter implements AgentEngine {
                 turnId: input.turnId,
                 delta: ev.delta.text,
               });
+            }
+          } else if (ev.type === "message_delta" && ev.usage) {
+            const deltaCtx =
+              (ev.usage.input_tokens ?? 0) +
+              (ev.usage.cache_read_input_tokens ?? 0) +
+              (ev.usage.cache_creation_input_tokens ?? 0);
+            if (deltaCtx > 0) {
+              lastAssistantContextUsed = deltaCtx;
             }
           }
           return;

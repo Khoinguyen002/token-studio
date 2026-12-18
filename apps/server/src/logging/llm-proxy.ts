@@ -135,6 +135,7 @@ export function finalizeToolCalls(acc: SseAccumulator): LlmCapturedToolCall[] {
 function applyAnthropicUsage(
   u: Record<string, unknown>,
   target: SseAccumulator["usage"],
+  isDelta = false,
 ): void {
   const uncachedIn = typeof u.input_tokens === "number" ? u.input_tokens : undefined;
   const cacheRead =
@@ -143,13 +144,47 @@ function applyAnthropicUsage(
     typeof u.cache_creation_input_tokens === "number"
       ? u.cache_creation_input_tokens
       : undefined;
-  if (uncachedIn !== undefined || cacheRead !== undefined || cacheWrite !== undefined) {
-    // Anthropic keeps input_tokens disjoint from cache_read/cache_creation; normalize to total input.
-    target.inputTokens = (uncachedIn ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+
+  if (!isDelta) {
+    if (uncachedIn !== undefined || cacheRead !== undefined || cacheWrite !== undefined) {
+      // Anthropic keeps input_tokens disjoint from cache_read/cache_creation; normalize to total input.
+      target.inputTokens = (uncachedIn ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+    }
+    if (cacheRead !== undefined) target.cachedTokens = cacheRead;
+    if (cacheWrite !== undefined) target.cacheWriteTokens = cacheWrite;
+  } else if (uncachedIn !== undefined || cacheRead !== undefined || cacheWrite !== undefined) {
+    const deltaTotal = (uncachedIn ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+    if (deltaTotal > 0) {
+      const nextCacheRead =
+        cacheRead !== undefined && (cacheRead > 0 || target.cachedTokens === undefined)
+          ? cacheRead
+          : (target.cachedTokens ?? 0);
+      const nextCacheWrite =
+        cacheWrite !== undefined && (cacheWrite > 0 || target.cacheWriteTokens === undefined)
+          ? cacheWrite
+          : (target.cacheWriteTokens ?? 0);
+      const nextUncached =
+        uncachedIn !== undefined
+          ? uncachedIn
+          : Math.max(
+              0,
+              (target.inputTokens ?? 0) -
+                (target.cachedTokens ?? 0) -
+                (target.cacheWriteTokens ?? 0),
+            );
+      target.inputTokens = nextUncached + nextCacheRead + nextCacheWrite;
+      if (cacheRead !== undefined && (cacheRead > 0 || target.cachedTokens === undefined)) {
+        target.cachedTokens = cacheRead;
+      }
+      if (cacheWrite !== undefined && (cacheWrite > 0 || target.cacheWriteTokens === undefined)) {
+        target.cacheWriteTokens = cacheWrite;
+      }
+    } else if (target.inputTokens === undefined) {
+      target.inputTokens = 0;
+    }
   }
+
   if (typeof u.output_tokens === "number") target.outputTokens = u.output_tokens;
-  if (cacheRead !== undefined) target.cachedTokens = cacheRead;
-  if (cacheWrite !== undefined) target.cacheWriteTokens = cacheWrite;
 }
 
 export function parseSseDataEvent(
@@ -205,9 +240,7 @@ export function parseSseDataEvent(
         acc.receivedTerminalEvent = true;
       }
       const u = payload.usage as Record<string, unknown> | undefined;
-      if (u && typeof u.output_tokens === "number") {
-        acc.usage.outputTokens = u.output_tokens;
-      }
+      if (u) applyAnthropicUsage(u, acc.usage, true);
       return;
     }
 
