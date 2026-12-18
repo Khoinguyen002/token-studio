@@ -198,9 +198,10 @@ function OpenAiCompatQuotaBanner({
               {pct !== null && <span className={pctTone}>{pct}%</span>}
             </div>
           </div>
-          {accountSummary && (
-            <div className="text-[10px] font-mono text-zinc-400 tabular-nums">
-              {accountSummary}
+          {(accountSummary || resetText) && (
+            <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums">
+              <span className="text-zinc-400 truncate">{accountSummary ?? ""}</span>
+              {resetText && <span className="text-zinc-500 shrink-0">{resetText}</span>}
             </div>
           )}
           {pct !== null && (
@@ -211,7 +212,7 @@ function OpenAiCompatQuotaBanner({
               />
             </div>
           )}
-          {(hasUsageWindows || resetText || expLabel) && (
+          {(hasUsageWindows || expLabel) && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] font-mono text-zinc-400">
               {typeof quota.usageDaily === "number" && (
                 <span>Hôm nay: {formatOpenAiCompatQuotaAmount(quota.usageDaily, quota)}</span>
@@ -222,7 +223,6 @@ function OpenAiCompatQuotaBanner({
               {typeof quota.usageMonthly === "number" && (
                 <span>Tháng: {formatOpenAiCompatQuotaAmount(quota.usageMonthly, quota)}</span>
               )}
-              {resetText && <span className="text-zinc-500">{resetText}</span>}
               {expLabel && <span className="text-zinc-500">{expLabel}</span>}
             </div>
           )}

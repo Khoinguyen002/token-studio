@@ -14,15 +14,15 @@ test("formatClaudeQuotaAccountSummary shows OpenRouter account credits only when
     accountRemainingUsd: 9.59,
   };
 
-  assert.equal(
-    formatClaudeQuotaAccountSummary(base),
-    "Account credits: $9.59 / $10.00 · đã dùng $0.41",
-  );
+  assert.equal(formatClaudeQuotaAccountSummary(base), "Account: $9.59");
   // Already the main headline for uncapped keys -> do not duplicate.
   assert.equal(formatClaudeQuotaAccountSummary({ ...base, source: "openrouter-credits" }), null);
-  // Missing /credits fields -> no secondary line.
+  // Missing account remaining -> no secondary line; credits/usage not needed for remaining-only label.
   assert.equal(formatClaudeQuotaAccountSummary({ ...base, accountRemainingUsd: undefined }), null);
-  assert.equal(formatClaudeQuotaAccountSummary({ ...base, accountCreditsUsd: undefined }), null);
+  assert.equal(
+    formatClaudeQuotaAccountSummary({ ...base, accountCreditsUsd: undefined }),
+    "Account: $9.59",
+  );
   assert.equal(
     formatClaudeQuotaAccountSummary({ available: true, source: "openrouter-key", fetchedAt: 1 }),
     null,

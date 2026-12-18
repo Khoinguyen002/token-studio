@@ -225,18 +225,11 @@ export function formatClaudeQuotaAccountSummary(quota: ClaudeCodeQuota): string 
   if (quota.source !== "openrouter-key") return null;
   if (
     typeof quota.accountRemainingUsd !== "number" ||
-    !Number.isFinite(quota.accountRemainingUsd) ||
-    typeof quota.accountCreditsUsd !== "number" ||
-    !Number.isFinite(quota.accountCreditsUsd)
+    !Number.isFinite(quota.accountRemainingUsd)
   ) {
     return null;
   }
-  const fmt = (v: number | null | undefined) => formatClaudeQuotaAmount(v, quota);
-  const used =
-    typeof quota.accountUsageUsd === "number" && Number.isFinite(quota.accountUsageUsd)
-      ? ` · đã dùng ${fmt(quota.accountUsageUsd)}`
-      : "";
-  return `Account credits: ${fmt(quota.accountRemainingUsd)} / ${fmt(quota.accountCreditsUsd)}${used}`;
+  return `Account: ${formatClaudeQuotaAmount(quota.accountRemainingUsd, quota)}`;
 }
 
 export function formatClaudeQuotaReset(

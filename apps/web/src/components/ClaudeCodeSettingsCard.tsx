@@ -219,8 +219,11 @@ function QuotaBanner({ quota, compact = false }: { quota: ClaudeCodeQuota; compa
         </div>
       </div>
 
-      {accountSummary && (
-        <div className="text-[10px] font-mono text-zinc-400 tabular-nums">{accountSummary}</div>
+      {(accountSummary || resetText) && (
+        <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums">
+          <span className="text-zinc-400 truncate">{accountSummary ?? ""}</span>
+          {resetText && <span className="text-zinc-500 shrink-0">{resetText}</span>}
+        </div>
       )}
 
       {pct !== null && (
@@ -232,7 +235,6 @@ function QuotaBanner({ quota, compact = false }: { quota: ClaudeCodeQuota; compa
         </div>
       )}
 
-      {resetText && <div className="text-[10px] font-mono text-zinc-500">{resetText}</div>}
       {expiryText && <div className="text-[10px] font-mono text-zinc-500">{expiryText}</div>}
     </div>
   );

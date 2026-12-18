@@ -3516,9 +3516,12 @@ export const ChatComposer = memo(function ChatComposer({
                                           )}
                                         </div>
                                       </div>
-                                      {accountSummary && (
-                                        <div className="text-[10px] font-mono text-zinc-500 tabular-nums">
-                                          {accountSummary}
+                                      {(accountSummary || resetText) && (
+                                        <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-zinc-500 tabular-nums">
+                                          <span className="truncate">{accountSummary ?? ""}</span>
+                                          {resetText && (
+                                            <span className="shrink-0">{resetText}</span>
+                                          )}
                                         </div>
                                       )}
                                       {pct !== null && (
@@ -3527,11 +3530,6 @@ export const ChatComposer = memo(function ChatComposer({
                                             className={cn("h-full rounded-full transition-all", barTone)}
                                             style={{ width: `${pct}%` }}
                                           />
-                                        </div>
-                                      )}
-                                      {resetText && (
-                                        <div className="text-[10px] font-mono text-zinc-500">
-                                          {resetText}
                                         </div>
                                       )}
                                       {expLabel && (
@@ -3779,9 +3777,12 @@ export const ChatComposer = memo(function ChatComposer({
                                           {pct !== null && <span className={pctTone}>{pct}%</span>}
                                         </div>
                                       </div>
-                                      {accountSummary && (
-                                        <div className="text-[10px] font-mono text-zinc-500 tabular-nums">
-                                          {accountSummary}
+                                      {(accountSummary || resetText) && (
+                                        <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-zinc-500 tabular-nums">
+                                          <span className="truncate">{accountSummary ?? ""}</span>
+                                          {resetText && (
+                                            <span className="shrink-0">{resetText}</span>
+                                          )}
                                         </div>
                                       )}
                                       {pct !== null && (
@@ -3790,11 +3791,6 @@ export const ChatComposer = memo(function ChatComposer({
                                             className={cn("h-full rounded-full transition-all", barTone)}
                                             style={{ width: `${pct}%` }}
                                           />
-                                        </div>
-                                      )}
-                                      {resetText && (
-                                        <div className="text-[10px] font-mono text-zinc-500">
-                                          {resetText}
                                         </div>
                                       )}
                                       {expLabel && (
