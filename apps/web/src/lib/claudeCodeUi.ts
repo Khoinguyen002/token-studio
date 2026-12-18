@@ -221,6 +221,24 @@ export function formatClaudeQuotaHeadline(quota: ClaudeCodeQuota): string {
   return "—";
 }
 
+export function formatClaudeQuotaAccountSummary(quota: ClaudeCodeQuota): string | null {
+  if (quota.source !== "openrouter-key") return null;
+  if (
+    typeof quota.accountRemainingUsd !== "number" ||
+    !Number.isFinite(quota.accountRemainingUsd) ||
+    typeof quota.accountCreditsUsd !== "number" ||
+    !Number.isFinite(quota.accountCreditsUsd)
+  ) {
+    return null;
+  }
+  const fmt = (v: number | null | undefined) => formatClaudeQuotaAmount(v, quota);
+  const used =
+    typeof quota.accountUsageUsd === "number" && Number.isFinite(quota.accountUsageUsd)
+      ? ` · đã dùng ${fmt(quota.accountUsageUsd)}`
+      : "";
+  return `Account credits: ${fmt(quota.accountRemainingUsd)} / ${fmt(quota.accountCreditsUsd)}${used}`;
+}
+
 export function formatClaudeQuotaExpiry(iso?: string | null): string | null {
   if (!iso) return null;
   const ms = Date.parse(iso);

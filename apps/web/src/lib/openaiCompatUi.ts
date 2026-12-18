@@ -7,6 +7,7 @@ import {
 } from "@studio/protocol";
 import {
   formatClaudeContextShort,
+  formatClaudeQuotaAccountSummary,
   formatClaudeQuotaAmount,
   formatClaudeQuotaExpiry,
   formatClaudeQuotaHeadline,
@@ -192,6 +193,10 @@ export function formatOpenAiCompatQuotaAmount(
 
 export function formatOpenAiCompatQuotaHeadline(quota: OpenAiCompatQuota): string {
   return formatClaudeQuotaHeadline(quota);
+}
+
+export function formatOpenAiCompatQuotaAccountSummary(quota: OpenAiCompatQuota): string | null {
+  return formatClaudeQuotaAccountSummary(quota);
 }
 
 export const formatOpenAiCompatQuotaExpiry = formatClaudeQuotaExpiry;

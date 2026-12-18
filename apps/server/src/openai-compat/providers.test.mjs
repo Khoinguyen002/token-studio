@@ -232,6 +232,9 @@ test("openrouterAdapter normalizes baseUrl, injects headers, validates via /key,
   assert.equal(q1.remainingUsd, 10);
   assert.equal(q1.remainingPercent, 50);
   assert.equal(q1.status, "active");
+  assert.equal(q1.accountCreditsUsd, 100);
+  assert.equal(q1.accountUsageUsd, 90);
+  assert.equal(q1.accountRemainingUsd, 10);
 
   // (a2) Capped key with explicit limit === 0 -> exhausted
   const qZero = await openrouter.fetchBalance({
@@ -266,6 +269,9 @@ test("openrouterAdapter normalizes baseUrl, injects headers, validates via /key,
   assert.equal(q2.spentUsd, 5);
   assert.equal(q2.remainingUsd, 15);
   assert.equal(q2.remainingPercent, 75);
+  assert.equal(q2.accountCreditsUsd, 20);
+  assert.equal(q2.accountUsageUsd, 5);
+  assert.equal(q2.accountRemainingUsd, 15);
 
   // (c) Key limit === null + /credits 403 -> unlimited key reports spentUsd
   const q3 = await openrouter.fetchBalance({
@@ -283,6 +289,7 @@ test("openrouterAdapter normalizes baseUrl, injects headers, validates via /key,
   assert.equal(q3.limitUsd, null);
   assert.equal(q3.remainingUsd, null);
   assert.equal(q3.spentUsd, 4.25);
+  assert.equal(q3.accountCreditsUsd, undefined);
 });
 
 test("staliAdapter (OpenAI Compat) normalizes baseUrl, tests via billing subscription, filters non-responses models, parses VND & web pricing, and fetches balance", async () => {

@@ -407,6 +407,11 @@ export const openrouterAdapter: OpenAiCompatGatewayAdapter = {
       totalCredits !== null && totalUsage !== null
         ? Math.max(0, roundPrice(totalCredits - totalUsage))
         : null;
+    const accountFields = {
+      ...(totalCredits !== null ? { accountCreditsUsd: totalCredits } : {}),
+      ...(totalUsage !== null ? { accountUsageUsd: totalUsage } : {}),
+      ...(accountRemaining !== null ? { accountRemainingUsd: accountRemaining } : {}),
+    };
 
     const usageBreakdown = {
       ...(usageDaily !== null ? { usageDaily } : {}),
@@ -436,6 +441,7 @@ export const openrouterAdapter: OpenAiCompatGatewayAdapter = {
         remainingPercent,
         status: effectiveRem <= 0 ? "exhausted" : "active",
         ...usageBreakdown,
+        ...accountFields,
         fetchedAt: Date.now(),
       };
     }
@@ -457,6 +463,7 @@ export const openrouterAdapter: OpenAiCompatGatewayAdapter = {
         remainingPercent,
         status: remainingUsd <= 0 && totalCredits > 0 ? "exhausted" : "active",
         ...usageBreakdown,
+        ...accountFields,
         fetchedAt: Date.now(),
       };
     }
@@ -475,6 +482,7 @@ export const openrouterAdapter: OpenAiCompatGatewayAdapter = {
         remainingPercent: null,
         status: "active",
         ...usageBreakdown,
+        ...accountFields,
         fetchedAt: Date.now(),
       };
     }

@@ -162,6 +162,10 @@ export const ClaudeCodeQuotaSchema = z.object({
   spentUsd: z.number().nullable().optional(),
   remainingUsd: z.number().nullable().optional(),
   remainingPercent: z.number().min(0).max(100).nullable().optional(),
+  /** Optional account-wide credits snapshot (e.g. OpenRouter `/credits` alongside a capped key limit). */
+  accountCreditsUsd: z.number().nullable().optional(),
+  accountUsageUsd: z.number().nullable().optional(),
+  accountRemainingUsd: z.number().nullable().optional(),
   status: ClaudeCodeQuotaStatusSchema.optional(),
   expiresAt: z.string().nullable().optional(),
   updatedAt: z.string().nullable().optional(),

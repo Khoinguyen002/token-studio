@@ -34,6 +34,7 @@ import {
   detectClientOpenAiCompatProviderId,
   formatOpenAiCompatContextShort,
   formatOpenAiCompatQuotaAmount,
+  formatOpenAiCompatQuotaAccountSummary,
   formatOpenAiCompatQuotaExpiry,
   formatOpenAiCompatQuotaHeadline,
   getOpenAiCompatProviderSolidBadgeStyle,
@@ -95,6 +96,8 @@ function OpenAiCompatQuotaBanner({
           ? "text-amber-300"
           : "text-rose-300";
   const expLabel = formatOpenAiCompatQuotaExpiry(quota?.expiresAt);
+  const accountSummary =
+    quota?.available && quota ? formatOpenAiCompatQuotaAccountSummary(quota) : null;
   const hasUsageWindows =
     typeof quota?.usageDaily === "number" ||
     typeof quota?.usageWeekly === "number" ||
@@ -182,6 +185,11 @@ function OpenAiCompatQuotaBanner({
               {pct !== null && <span className={pctTone}>{pct}%</span>}
             </div>
           </div>
+          {accountSummary && (
+            <div className="text-[10px] font-mono text-zinc-400 tabular-nums">
+              {accountSummary}
+            </div>
+          )}
           {pct !== null && (
             <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
               <div

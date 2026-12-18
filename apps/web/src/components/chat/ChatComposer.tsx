@@ -67,6 +67,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../../hooks/useStudioSessions";
 import {
   formatClaudeContextShort,
+  formatClaudeQuotaAccountSummary,
   formatClaudeQuotaAmount,
   formatClaudeQuotaExpiry,
   formatClaudeQuotaHeadline,
@@ -74,6 +75,7 @@ import {
 } from "../../lib/claudeCodeUi";
 import {
   formatOpenAiCompatContextShort,
+  formatOpenAiCompatQuotaAccountSummary,
   formatOpenAiCompatQuotaAmount,
   formatOpenAiCompatQuotaExpiry,
   formatOpenAiCompatQuotaHeadline,
@@ -3476,6 +3478,7 @@ export const ChatComposer = memo(function ChatComposer({
                                           ? "text-amber-300"
                                           : "text-rose-300";
                                   const expLabel = formatClaudeQuotaExpiry(q.expiresAt);
+                                  const accountSummary = formatClaudeQuotaAccountSummary(q);
                                   const hasRemAndSpent =
                                     typeof q.remainingUsd === "number" &&
                                     typeof q.spentUsd === "number";
@@ -3501,6 +3504,11 @@ export const ChatComposer = memo(function ChatComposer({
                                           )}
                                         </div>
                                       </div>
+                                      {accountSummary && (
+                                        <div className="text-[10px] font-mono text-zinc-500 tabular-nums">
+                                          {accountSummary}
+                                        </div>
+                                      )}
                                       {pct !== null && (
                                         <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
                                           <div
@@ -3719,6 +3727,7 @@ export const ChatComposer = memo(function ChatComposer({
                                           ? "text-amber-300"
                                           : "text-rose-300";
                                   const expLabel = formatOpenAiCompatQuotaExpiry(q.expiresAt);
+                                  const accountSummary = formatOpenAiCompatQuotaAccountSummary(q);
                                   const hasRemAndSpent =
                                     typeof q.remainingUsd === "number" &&
                                     typeof q.spentUsd === "number";
@@ -3743,6 +3752,11 @@ export const ChatComposer = memo(function ChatComposer({
                                           {pct !== null && <span className={pctTone}>{pct}%</span>}
                                         </div>
                                       </div>
+                                      {accountSummary && (
+                                        <div className="text-[10px] font-mono text-zinc-500 tabular-nums">
+                                          {accountSummary}
+                                        </div>
+                                      )}
                                       {pct !== null && (
                                         <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
                                           <div

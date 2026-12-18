@@ -267,6 +267,11 @@ export const openrouterAdapter: ClaudeGatewayAdapter = {
       totalCredits !== null && totalUsage !== null
         ? Math.max(0, roundPrice(totalCredits - totalUsage))
         : null;
+    const accountFields = {
+      ...(totalCredits !== null ? { accountCreditsUsd: totalCredits } : {}),
+      ...(totalUsage !== null ? { accountUsageUsd: totalUsage } : {}),
+      ...(accountRemaining !== null ? { accountRemainingUsd: accountRemaining } : {}),
+    };
 
     if (keyLimit !== null) {
       const rawKeyRem =
@@ -288,6 +293,7 @@ export const openrouterAdapter: ClaudeGatewayAdapter = {
         remainingUsd: effectiveRem,
         remainingPercent,
         status: effectiveRem <= 0 ? "exhausted" : "active",
+        ...accountFields,
         fetchedAt: Date.now(),
       };
     }
@@ -309,6 +315,7 @@ export const openrouterAdapter: ClaudeGatewayAdapter = {
         remainingUsd,
         remainingPercent,
         status: remainingUsd <= 0 && totalCredits > 0 ? "exhausted" : "active",
+        ...accountFields,
         fetchedAt: Date.now(),
       };
     }
@@ -327,6 +334,7 @@ export const openrouterAdapter: ClaudeGatewayAdapter = {
         remainingUsd: null,
         remainingPercent: null,
         status: "active",
+        ...accountFields,
         fetchedAt: Date.now(),
       };
     }

@@ -211,6 +211,9 @@ test("openrouterAdapter fetchBalance handles capped keys (incl. limit=0), credit
   assert.equal(q1.spentUsd, 2.5);
   assert.equal(q1.remainingUsd, 5);
   assert.equal(q1.remainingPercent, 50);
+  assert.equal(q1.accountCreditsUsd, 50);
+  assert.equal(q1.accountUsageUsd, 45);
+  assert.equal(q1.accountRemainingUsd, 5);
   assert.ok(balanceHeaders.length >= 2);
   assert.ok(balanceHeaders.every((h) => h["anthropic-version"] === undefined));
 
@@ -248,6 +251,9 @@ test("openrouterAdapter fetchBalance handles capped keys (incl. limit=0), credit
   assert.equal(q2.spentUsd, 5);
   assert.equal(q2.remainingUsd, 15);
   assert.equal(q2.remainingPercent, 75);
+  assert.equal(q2.accountCreditsUsd, 20);
+  assert.equal(q2.accountUsageUsd, 5);
+  assert.equal(q2.accountRemainingUsd, 15);
 
   // (c) Key limit === null + /v1/credits 403 -> unlimited key still reports spentUsd cleanly
   const q3 = await openrouter.fetchBalance({
@@ -265,6 +271,7 @@ test("openrouterAdapter fetchBalance handles capped keys (incl. limit=0), credit
   assert.equal(q3.limitUsd, null);
   assert.equal(q3.remainingUsd, null);
   assert.equal(q3.spentUsd, 4.25);
+  assert.equal(q3.accountCreditsUsd, undefined);
 });
 
 test("anthropicAdapter skips quota probe cleanly and security helpers block SSRF/redirects/header injection", async () => {
