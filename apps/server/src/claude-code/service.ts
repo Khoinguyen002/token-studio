@@ -362,6 +362,42 @@ export function resolveClaudeProviderAdapter(baseUrl: string): ClaudeProviderAda
   );
 }
 
+function expectedWebPricingSource(
+  adapter?: ClaudeProviderAdapter,
+): "gamikey-web" | "stali-web" | null {
+  if (!adapter) return null;
+  return adapter.id === "stali" ? "stali-web" : "gamikey-web";
+}
+
+function isForeignWebPricing(
+  pricing: ClaudeCodeModelPricing | undefined,
+  expectedWebSource: "gamikey-web" | "stali-web" | null,
+): boolean {
+  if (!pricing?.source) return false;
+  if (pricing.source !== "gamikey-web" && pricing.source !== "stali-web") return false;
+  return pricing.source !== expectedWebSource;
+}
+
+function stripForeignWebPricing(
+  models: ClaudeCodeModelOption[],
+  expectedWebSource: "gamikey-web" | "stali-web" | null,
+): { models: ClaudeCodeModelOption[]; strippedCount: number } {
+  let strippedCount = 0;
+  const next = models.map((m) => {
+    if (isForeignWebPricing(m.pricing, expectedWebSource)) {
+      strippedCount += 1;
+      const copy: ClaudeCodeModelOption = { ...m };
+      delete copy.pricing;
+      return copy;
+    }
+    return {
+      ...m,
+      ...(m.pricing ? { pricing: { ...m.pricing } } : {}),
+    };
+  });
+  return { models: next, strippedCount };
+}
+
 function assertValidHttpBaseUrl(raw: string): string {
   const normalized = normalizeClaudeBaseUrl(raw);
   if (!normalized) return "";
@@ -698,9 +734,11 @@ export class ClaudeCodeService {
 
   private async loadProviderPricingMap(
     adapter: ClaudeProviderAdapter,
+    force = false,
   ): Promise<Map<string, ClaudePricingEntry>> {
     const url = this.pricingPageUrlOverride || adapter.pricingUrl;
     if (
+      !force &&
       this.cachedProviderPricing &&
       this.cachedProviderPricing.url === url &&
       Date.now() - this.cachedProviderPricing.fetchedAt < PRICING_CACHE_TTL_MS
@@ -810,28 +848,35 @@ export class ClaudeCodeService {
   }
 
   async getStatus(opts?: { force?: boolean }): Promise<ClaudeCodeStatus> {
-    const bin = await this.checkBinary(Boolean(opts?.force));
+    const force = Boolean(opts?.force);
+    const bin = await this.checkBinary(force);
     const cc = this.config.claudeCode;
-    const models = this.getModels().map((m) => ({
-      ...m,
-      ...(m.pricing ? { pricing: { ...m.pricing } } : {}),
-    }));
-
     const statusPricingAdapter = this.pricingAdapterFor(cc.baseUrl);
+    const expectedWebSource = expectedWebPricingSource(statusPricingAdapter);
+    const { models, strippedCount } = stripForeignWebPricing(
+      this.getModels(),
+      expectedWebSource,
+    );
+    let mutatedAny = strippedCount > 0;
+
     if (
       this.isConfigured() &&
       statusPricingAdapter &&
-      models.some((m) => !m.pricing)
+      (force || models.some((m) => !m.pricing))
     ) {
-      const pricingMap = await this.loadProviderPricingMap(statusPricingAdapter);
+      const pricingMap = await this.loadProviderPricingMap(statusPricingAdapter, force);
       if (pricingMap.size > 0) {
-        let enrichedAny = false;
         for (const m of models) {
           const match = pricingMap.get(m.id.toLowerCase());
           if (!match) continue;
-          if (!m.pricing) {
+          const shouldSetPricing =
+            !m.pricing ||
+            (force &&
+              m.pricing.source === expectedWebSource &&
+              JSON.stringify(m.pricing) !== JSON.stringify(match.pricing));
+          if (shouldSetPricing) {
             m.pricing = { ...match.pricing };
-            enrichedAny = true;
+            mutatedAny = true;
           }
           if (
             match.contextWindow &&
@@ -839,16 +884,16 @@ export class ClaudeCodeService {
             m.contextWindow !== match.contextWindow
           ) {
             m.contextWindow = match.contextWindow;
-            enrichedAny = true;
+            mutatedAny = true;
           }
         }
-        if (enrichedAny && this.config.claudeCode.models.length > 0) {
-          this.config.claudeCode.models = models.map((m) => ({
-            ...m,
-            ...(m.pricing ? { pricing: { ...m.pricing } } : {}),
-          }));
-        }
       }
+    }
+    if (mutatedAny && this.config.claudeCode.models.length > 0) {
+      this.config.claudeCode.models = models.map((m) => ({
+        ...m,
+        ...(m.pricing ? { pricing: { ...m.pricing } } : {}),
+      }));
     }
 
     const defaultModel = models.some((m) => m.id === cc.defaultModel)
@@ -900,16 +945,29 @@ export class ClaudeCodeService {
     }
 
     const nextAuthMode: ClaudeCodeAuthMode = patch.authMode ?? prev.authMode ?? "auto";
+    const envBase = normalizeClaudeBaseUrl(process.env.STUDIO_CLAUDE_BASE_URL ?? "");
+    const resolvedBase = nextBaseUrl || envBase;
+    const expectedWebSource = expectedWebPricingSource(this.pricingAdapterFor(resolvedBase));
 
+    let strippedAny = false;
     let nextModels: ClaudeCodeModelOption[] | undefined = prev.models;
     if (patch.models !== undefined) {
       const normalized = normalizeModelList(patch.models);
       nextModels =
         normalized.length > 0 ? normalized : DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
     }
+    if (nextModels) {
+      const strippedNext = stripForeignWebPricing(nextModels, expectedWebSource);
+      nextModels = strippedNext.models;
+      strippedAny ||= strippedNext.strippedCount > 0;
+    }
 
-    const effectiveModels =
+    const baseEffectiveModels =
       nextModels && nextModels.length > 0 ? nextModels : DEFAULT_CLAUDE_CODE_MODELS;
+    const strippedEffective = stripForeignWebPricing(baseEffectiveModels, expectedWebSource);
+    const effectiveModels = strippedEffective.models;
+    strippedAny ||= strippedEffective.strippedCount > 0;
+
     let nextDefaultModel = patch.defaultModel?.trim() || prev.defaultModel || effectiveModels[0]!.id;
     if (!effectiveModels.some((m) => m.id === nextDefaultModel)) {
       nextDefaultModel = effectiveModels[0]!.id;
@@ -925,8 +983,6 @@ export class ClaudeCodeService {
 
     saveStoredConfig({ claudeCode: storedClaude });
 
-    const envBase = normalizeClaudeBaseUrl(process.env.STUDIO_CLAUDE_BASE_URL ?? "");
-    const resolvedBase = nextBaseUrl || envBase;
     const envToken = process.env.STUDIO_CLAUDE_AUTH_TOKEN?.trim() || "";
     const resolvedToken = nextAuthToken?.trim() || envToken;
 
@@ -952,7 +1008,22 @@ export class ClaudeCodeService {
       `Updated Claude Code config (baseUrl=${resolvedBase || "(none)"}, authMode=${nextAuthMode}, models=${effectiveModels.length}, defaultModel=${nextDefaultModel})`,
     );
 
-    return this.getStatus();
+    const status = await this.getStatus();
+    if (
+      strippedAny &&
+      nextModels &&
+      status.models.length === effectiveModels.length &&
+      expectedWebSource &&
+      status.models.some((m) => m.pricing?.source === expectedWebSource)
+    ) {
+      saveStoredConfig({
+        claudeCode: {
+          ...storedClaude,
+          models: status.models,
+        },
+      });
+    }
+    return status;
   }
 
   private resolveDraftCredentials(opts?: {

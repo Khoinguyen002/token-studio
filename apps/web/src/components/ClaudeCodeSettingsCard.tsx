@@ -1,9 +1,10 @@
-import { describeClaudePricing } from "@studio/protocol";
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import {
   DEFAULT_CLAUDE_CODE_MODELS,
   DEFAULT_CLAUDE_EFFORT_LEVELS,
+  describeClaudePricing,
   inferClaudeModelMeta,
+  normalizeClaudeBaseUrl,
   type ClaudeCodeAuthMode,
   type ClaudeCodeModelOption,
   type ClaudeCodeModelPricing,
@@ -332,72 +333,101 @@ export function ClaudeCodeSettingsCard({
         onToast(res.error || "Không lấy được danh sách model từ API.", "error");
         return;
       }
-      const byLowerId = new Map<string, ClaudeCodeModelOption>();
-      for (const item of res.models) {
-        byLowerId.set(item.id.toLowerCase(), item);
+      const prevByLowerId = new Map<string, ClaudeCodeModelOption>();
+      for (const existing of models) {
+        prevByLowerId.set(existing.id.toLowerCase(), existing);
       }
+      const fetchedIds = new Set(res.models.map((m) => m.id.toLowerCase()));
+      const sameProvider = Boolean(
+        status?.baseUrl &&
+          baseUrl.trim() &&
+          normalizeClaudeBaseUrl(baseUrl) === normalizeClaudeBaseUrl(status.baseUrl),
+      );
 
+      let addedCount = 0;
       let updatedCount = 0;
-      const merged = models.map((existing) => {
-        const fetched = byLowerId.get(existing.id.toLowerCase());
-        if (!fetched) return existing;
-        let changed = false;
-        const next: ClaudeCodeModelOption = { ...existing };
-
-        if (fetched.pricing && JSON.stringify(fetched.pricing) !== JSON.stringify(existing.pricing)) {
-          next.pricing = fetched.pricing;
-          changed = true;
+      const nextModels: ClaudeCodeModelOption[] = res.models.map((fetched) => {
+        const existing = prevByLowerId.get(fetched.id.toLowerCase());
+        if (!existing) {
+          addedCount += 1;
+          return fetched;
         }
-        if (fetched.contextWindow && fetched.contextWindow !== existing.contextWindow) {
-          next.contextWindow = fetched.contextWindow;
-          changed = true;
-        }
-        if (
-          existing.supportsEffort !== false &&
-          fetched.thinkingLevels &&
-          fetched.thinkingLevels.length > 0 &&
-          JSON.stringify(fetched.thinkingLevels) !== JSON.stringify(existing.thinkingLevels)
-        ) {
-          next.thinkingLevels = fetched.thinkingLevels;
-          if (
-            fetched.defaultThinkingLevel &&
-            (!existing.defaultThinkingLevel ||
-              !fetched.thinkingLevels.some((l) => l.value === existing.defaultThinkingLevel))
+        const next: ClaudeCodeModelOption = { ...fetched };
+        if (sameProvider) {
+          if (existing.supportsEffort === false) {
+            next.supportsEffort = false;
+            next.thinkingLevels = [];
+            delete next.defaultThinkingLevel;
+          } else if (
+            existing.defaultThinkingLevel &&
+            next.thinkingLevels?.some((l) => l.value === existing.defaultThinkingLevel)
           ) {
-            next.defaultThinkingLevel = fetched.defaultThinkingLevel;
+            next.defaultThinkingLevel = existing.defaultThinkingLevel;
           }
-          changed = true;
         }
-        if (
-          fetched.label &&
-          fetched.label !== fetched.id &&
-          existing.label === existing.id &&
-          fetched.label !== existing.label
-        ) {
-          next.label = fetched.label;
-          changed = true;
+        if (JSON.stringify(next) !== JSON.stringify(existing)) {
+          updatedCount += 1;
         }
-        if (changed) updatedCount += 1;
         return next;
       });
 
-      const existingIds = new Set(models.map((m) => m.id.toLowerCase()));
-      const additions = res.models.filter((m) => !existingIds.has(m.id.toLowerCase()));
-      const addedCount = additions.length;
-      if (addedCount > 0 || updatedCount > 0) {
-        setModels([...merged, ...additions]);
-        setDirty(true);
-      }
+      const removedCount = models.filter((m) => !fetchedIds.has(m.id.toLowerCase())).length;
+      const nextDefaultModel = nextModels.some((m) => m.id === defaultModel)
+        ? defaultModel
+        : (nextModels.find((m) => /claude-sonnet/i.test(m.id))?.id ??
+          nextModels[0]?.id ??
+          defaultModel);
+
+      const deltaParts: string[] = [];
+      if (addedCount > 0) deltaParts.push(`+${addedCount}`);
+      if (updatedCount > 0) deltaParts.push(`cập nhật ${updatedCount}`);
+      if (removedCount > 0) deltaParts.push(`xoá ${removedCount} cũ`);
+      const deltaSummary = deltaParts.join(", ");
+
       const pricedNote =
         typeof res.pricedModelsCount === "number" && res.pricedModelsCount > 0
           ? ` (${res.pricedModelsCount} model có giá${(res.pricingSource && PRICING_SOURCE_LABELS[res.pricingSource]) || ""})`
           : "";
-      onToast(
-        addedCount > 0 || updatedCount > 0
-          ? `Đã thêm ${addedCount} và cập nhật ${updatedCount} model${pricedNote} — bấm Lưu để áp dụng.`
-          : `Tìm thấy ${res.models.length} model trên endpoint${pricedNote} (đã khớp danh sách).`,
-        "success",
+
+      const isSavedCredsUnchanged = Boolean(
+        status?.configured &&
+          !authTokenInput.trim() &&
+          sameProvider &&
+          authMode === status.authMode,
       );
+      const hasModelChanges =
+        addedCount > 0 ||
+        updatedCount > 0 ||
+        removedCount > 0 ||
+        nextDefaultModel !== defaultModel;
+
+      if (isSavedCredsUnchanged) {
+        if (hasModelChanges) {
+          const saved = await api.updateClaudeCodeConfig({
+            models: nextModels,
+            defaultModel: nextDefaultModel,
+          });
+          setModels(saved.status.models);
+          setDefaultModel(saved.status.defaultModel);
+          setDirty(false);
+          onStatusChange?.(saved.status);
+          await onSaved?.();
+          onToast(
+            `Đã đồng bộ & lưu ${saved.status.models.length} model (${deltaSummary || "cập nhật"}${pricedNote}).`,
+            "success",
+          );
+        } else {
+          onToast(`Đã khớp ${res.models.length} model trên endpoint${pricedNote}.`, "success");
+        }
+      } else {
+        setModels(nextModels);
+        setDefaultModel(nextDefaultModel);
+        setDirty(true);
+        onToast(
+          `Đã tải ${nextModels.length} model từ API (${deltaSummary || "mới"}${pricedNote}) — bấm Lưu Claude Code để áp dụng.`,
+          "success",
+        );
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Lỗi khi fetch /v1/models", "error");
     } finally {
