@@ -239,6 +239,32 @@ export function formatClaudeQuotaAccountSummary(quota: ClaudeCodeQuota): string 
   return `Account credits: ${fmt(quota.accountRemainingUsd)} / ${fmt(quota.accountCreditsUsd)}${used}`;
 }
 
+export function formatClaudeQuotaReset(
+  quota: Pick<ClaudeCodeQuota, "limitReset" | "resetsAt">,
+): string | null {
+  const interval = (quota.limitReset ?? "").trim().toLowerCase();
+  const ms = quota.resetsAt ? Date.parse(quota.resetsAt) : NaN;
+  if (!interval && !Number.isFinite(ms)) return null;
+  const intervalLabel = interval ? ` ${interval}` : "";
+  if (!Number.isFinite(ms)) return `Reset${intervalLabel}`;
+  const d = new Date(ms);
+  const diffMs = ms - Date.now();
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const yyyy = d.getFullYear();
+  const hh = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  const diffMins = Math.ceil(diffMs / 60_000);
+  const diffDays = Math.ceil(diffMs / 86_400_000);
+  const suffix =
+    diffMs > 0
+      ? diffDays >= 1
+        ? ` (còn ${diffDays} ngày)`
+        : ` (còn ${Math.max(1, diffMins)} phút)`
+      : " (đã reset)";
+  return `Reset${intervalLabel}: ${hh}:${min} ${dd}/${mm}/${yyyy}${suffix}`;
+}
+
 export function formatClaudeQuotaExpiry(iso?: string | null): string | null {
   if (!iso) return null;
   const ms = Date.parse(iso);

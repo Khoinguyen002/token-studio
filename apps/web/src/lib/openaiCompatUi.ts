@@ -11,6 +11,7 @@ import {
   formatClaudeQuotaAmount,
   formatClaudeQuotaExpiry,
   formatClaudeQuotaHeadline,
+  formatClaudeQuotaReset,
 } from "./claudeCodeUi";
 
 export const FALLBACK_OPENAI_COMPAT_PRESETS: OpenAiCompatPreset[] = [
@@ -197,6 +198,10 @@ export function formatOpenAiCompatQuotaHeadline(quota: OpenAiCompatQuota): strin
 
 export function formatOpenAiCompatQuotaAccountSummary(quota: OpenAiCompatQuota): string | null {
   return formatClaudeQuotaAccountSummary(quota);
+}
+
+export function formatOpenAiCompatQuotaReset(quota: OpenAiCompatQuota): string | null {
+  return formatClaudeQuotaReset(quota);
 }
 
 export const formatOpenAiCompatQuotaExpiry = formatClaudeQuotaExpiry;

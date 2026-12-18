@@ -37,6 +37,7 @@ import {
   formatOpenAiCompatQuotaAccountSummary,
   formatOpenAiCompatQuotaExpiry,
   formatOpenAiCompatQuotaHeadline,
+  formatOpenAiCompatQuotaReset,
   getOpenAiCompatProviderSolidBadgeStyle,
   tryGetOpenAiCompatBaseOrigin,
 } from "../lib/openaiCompatUi";
@@ -96,6 +97,7 @@ function OpenAiCompatQuotaBanner({
           ? "text-amber-300"
           : "text-rose-300";
   const expLabel = formatOpenAiCompatQuotaExpiry(quota?.expiresAt);
+  const resetText = quota?.available && quota ? formatOpenAiCompatQuotaReset(quota) : null;
   const accountSummary =
     quota?.available && quota ? formatOpenAiCompatQuotaAccountSummary(quota) : null;
   const keyClampedByAccount =
@@ -209,7 +211,7 @@ function OpenAiCompatQuotaBanner({
               />
             </div>
           )}
-          {(hasUsageWindows || expLabel) && (
+          {(hasUsageWindows || resetText || expLabel) && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] font-mono text-zinc-400">
               {typeof quota.usageDaily === "number" && (
                 <span>Hôm nay: {formatOpenAiCompatQuotaAmount(quota.usageDaily, quota)}</span>
@@ -220,6 +222,7 @@ function OpenAiCompatQuotaBanner({
               {typeof quota.usageMonthly === "number" && (
                 <span>Tháng: {formatOpenAiCompatQuotaAmount(quota.usageMonthly, quota)}</span>
               )}
+              {resetText && <span className="text-zinc-500">{resetText}</span>}
               {expLabel && <span className="text-zinc-500">{expLabel}</span>}
             </div>
           )}

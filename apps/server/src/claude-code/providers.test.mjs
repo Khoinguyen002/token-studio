@@ -200,7 +200,15 @@ test("openrouterAdapter fetchBalance handles capped keys (incl. limit=0), credit
     authToken: "sk-or-test",
     authHeaderMode: "bearer",
     fetchImpl: makeMockFetch(
-      { data: { label: "Team Key", limit: 10, usage: 2.5 } },
+      {
+        data: {
+          label: "Team Key",
+          limit: 10,
+          usage: 2.5,
+          limit_reset: "weekly",
+          budgets: [{ scope: "key_limit", resets_at: "2026-12-21T00:00:00.000Z" }],
+        },
+      },
       200,
       { data: { total_credits: 50, total_usage: 45 } }, // account remaining = 5 < key remaining = 7.5
     ),
@@ -215,6 +223,8 @@ test("openrouterAdapter fetchBalance handles capped keys (incl. limit=0), credit
   assert.equal(q1.accountCreditsUsd, 50);
   assert.equal(q1.accountUsageUsd, 45);
   assert.equal(q1.accountRemainingUsd, 5);
+  assert.equal(q1.limitReset, "weekly");
+  assert.equal(q1.resetsAt, "2026-12-21T00:00:00.000Z");
   assert.ok(balanceHeaders.length >= 2);
   assert.ok(balanceHeaders.every((h) => h["anthropic-version"] === undefined));
 

@@ -400,6 +400,27 @@ export const openrouterAdapter: OpenAiCompatGatewayAdapter = {
     const usageMonthly = keyData ? finiteNumberOrNull(keyData.usage_monthly) : null;
     const keyLabel = keyData && typeof keyData.label === "string" ? keyData.label.trim() : "";
     const isFreeTier = Boolean(keyData?.is_free_tier);
+    const rawLimitReset =
+      keyData && typeof keyData.limit_reset === "string" ? keyData.limit_reset.trim() : "";
+    const effectiveBudget =
+      keyData?.effective_budget && typeof keyData.effective_budget === "object"
+        ? (keyData.effective_budget as Record<string, unknown>)
+        : null;
+    const keyLimitBudget =
+      keyData && Array.isArray(keyData.budgets)
+        ? ((keyData.budgets as unknown[]).find(
+            (b) =>
+              b && typeof b === "object" && (b as Record<string, unknown>).scope === "key_limit",
+          ) as Record<string, unknown> | undefined)
+        : undefined;
+    const rawResetsAt =
+      effectiveBudget?.resets_at ?? keyLimitBudget?.resets_at ?? keyData?.resets_at;
+    const resetsAtMs = typeof rawResetsAt === "string" ? Date.parse(rawResetsAt) : NaN;
+    const resetsAt = Number.isFinite(resetsAtMs) ? new Date(resetsAtMs).toISOString() : null;
+    const resetFields = {
+      ...(rawLimitReset ? { limitReset: rawLimitReset } : {}),
+      ...(resetsAt ? { resetsAt } : {}),
+    };
 
     const totalCredits = creditsData ? finiteNumberOrNull(creditsData.total_credits) : null;
     const totalUsage = creditsData ? finiteNumberOrNull(creditsData.total_usage) : null;
@@ -442,6 +463,7 @@ export const openrouterAdapter: OpenAiCompatGatewayAdapter = {
         remainingPercent,
         status: effectiveRem <= 0 ? "exhausted" : "active",
         ...usageBreakdown,
+        ...resetFields,
         ...accountFields,
         fetchedAt: Date.now(),
       };
@@ -464,6 +486,7 @@ export const openrouterAdapter: OpenAiCompatGatewayAdapter = {
         remainingPercent,
         status: remainingUsd <= 0 && totalCredits > 0 ? "exhausted" : "active",
         ...usageBreakdown,
+        ...resetFields,
         ...accountFields,
         fetchedAt: Date.now(),
       };
@@ -483,6 +506,7 @@ export const openrouterAdapter: OpenAiCompatGatewayAdapter = {
         remainingPercent: null,
         status: "active",
         ...usageBreakdown,
+        ...resetFields,
         ...accountFields,
         fetchedAt: Date.now(),
       };

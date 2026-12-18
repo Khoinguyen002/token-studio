@@ -42,6 +42,7 @@ import {
   formatClaudeQuotaAmount,
   formatClaudeQuotaExpiry,
   formatClaudeQuotaHeadline,
+  formatClaudeQuotaReset,
   getClaudeProviderSolidBadgeStyle,
   tryGetClaudeBaseOrigin,
 } from "../lib/claudeCodeUi";
@@ -163,6 +164,7 @@ function QuotaBanner({ quota, compact = false }: { quota: ClaudeCodeQuota; compa
 
   const badge = quota.status ? QUOTA_STATUS_BADGES[quota.status] : undefined;
   const accountSummary = formatClaudeQuotaAccountSummary(quota);
+  const resetText = formatClaudeQuotaReset(quota);
   const expiryText = formatClaudeQuotaExpiry(quota.expiresAt);
   const showSpentSuffix =
     typeof quota.spentUsd === "number" &&
@@ -230,6 +232,7 @@ function QuotaBanner({ quota, compact = false }: { quota: ClaudeCodeQuota; compa
         </div>
       )}
 
+      {resetText && <div className="text-[10px] font-mono text-zinc-500">{resetText}</div>}
       {expiryText && <div className="text-[10px] font-mono text-zinc-500">{expiryText}</div>}
     </div>
   );

@@ -163,6 +163,10 @@ export const ClaudeCodeQuotaSchema = z.object({
   remainingUsd: z.number().nullable().optional(),
   /** Raw remaining for the scoped key before clamping by account credits (OpenRouter). */
   keyRemainingUsd: z.number().nullable().optional(),
+  /** Reset interval for the scoped key budget (OpenRouter `limit_reset`, e.g. weekly/daily/monthly). */
+  limitReset: z.string().trim().max(40).nullable().optional(),
+  /** ISO timestamp of the next key budget reset when the provider reports one. */
+  resetsAt: z.string().nullable().optional(),
   remainingPercent: z.number().min(0).max(100).nullable().optional(),
   /** Optional account-wide credits snapshot (e.g. OpenRouter `/credits` alongside a capped key limit). */
   accountCreditsUsd: z.number().nullable().optional(),

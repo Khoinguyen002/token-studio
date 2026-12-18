@@ -71,6 +71,7 @@ import {
   formatClaudeQuotaAmount,
   formatClaudeQuotaExpiry,
   formatClaudeQuotaHeadline,
+  formatClaudeQuotaReset,
   getClaudeProviderSolidBadgeStyle,
 } from "../../lib/claudeCodeUi";
 import {
@@ -79,6 +80,7 @@ import {
   formatOpenAiCompatQuotaAmount,
   formatOpenAiCompatQuotaExpiry,
   formatOpenAiCompatQuotaHeadline,
+  formatOpenAiCompatQuotaReset,
   getOpenAiCompatProviderSolidBadgeStyle,
 } from "../../lib/openaiCompatUi";
 import {
@@ -3478,6 +3480,7 @@ export const ChatComposer = memo(function ChatComposer({
                                           ? "text-amber-300"
                                           : "text-rose-300";
                                   const expLabel = formatClaudeQuotaExpiry(q.expiresAt);
+                                  const resetText = formatClaudeQuotaReset(q);
                                   const accountSummary = formatClaudeQuotaAccountSummary(q);
                                   const hasRemAndSpent =
                                     typeof q.remainingUsd === "number" &&
@@ -3524,6 +3527,11 @@ export const ChatComposer = memo(function ChatComposer({
                                             className={cn("h-full rounded-full transition-all", barTone)}
                                             style={{ width: `${pct}%` }}
                                           />
+                                        </div>
+                                      )}
+                                      {resetText && (
+                                        <div className="text-[10px] font-mono text-zinc-500">
+                                          {resetText}
                                         </div>
                                       )}
                                       {expLabel && (
@@ -3736,6 +3744,7 @@ export const ChatComposer = memo(function ChatComposer({
                                           ? "text-amber-300"
                                           : "text-rose-300";
                                   const expLabel = formatOpenAiCompatQuotaExpiry(q.expiresAt);
+                                  const resetText = formatOpenAiCompatQuotaReset(q);
                                   const accountSummary = formatOpenAiCompatQuotaAccountSummary(q);
                                   const hasRemAndSpent =
                                     typeof q.remainingUsd === "number" &&
@@ -3781,6 +3790,11 @@ export const ChatComposer = memo(function ChatComposer({
                                             className={cn("h-full rounded-full transition-all", barTone)}
                                             style={{ width: `${pct}%` }}
                                           />
+                                        </div>
+                                      )}
+                                      {resetText && (
+                                        <div className="text-[10px] font-mono text-zinc-500">
+                                          {resetText}
                                         </div>
                                       )}
                                       {expLabel && (

@@ -221,7 +221,17 @@ test("openrouterAdapter normalizes baseUrl, injects headers, validates via /key,
     apiKey: "sk-or-test",
     extraHeaders: {},
     fetchImpl: makeMockFetch(
-      { data: { label: "Cap Key", limit: 20, limit_remaining: 15, usage: 5, usage_daily: 1 } },
+      {
+        data: {
+          label: "Cap Key",
+          limit: 20,
+          limit_remaining: 15,
+          usage: 5,
+          usage_daily: 1,
+          limit_reset: "weekly",
+          effective_budget: { resets_at: "2026-12-21T00:00:00.000Z" },
+        },
+      },
       200,
       { data: { total_credits: 100, total_usage: 90 } },
     ),
@@ -236,6 +246,8 @@ test("openrouterAdapter normalizes baseUrl, injects headers, validates via /key,
   assert.equal(q1.accountCreditsUsd, 100);
   assert.equal(q1.accountUsageUsd, 90);
   assert.equal(q1.accountRemainingUsd, 10);
+  assert.equal(q1.limitReset, "weekly");
+  assert.equal(q1.resetsAt, "2026-12-21T00:00:00.000Z");
 
   // (a2) Capped key with explicit limit === 0 -> exhausted
   const qZero = await openrouter.fetchBalance({
