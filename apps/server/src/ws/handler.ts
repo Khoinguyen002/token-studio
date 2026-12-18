@@ -761,7 +761,7 @@ export function attachWebSocketHandler(
                 model: parsed.data.model,
                 thinkingLevel: parsed.data.thinkingLevel,
                 permissionMode: parsed.data.permissionMode,
-                apiKey: config.tokenPlanApiKey,
+                apiKey: "",
                 globalSystemPrompt: config.systemPrompt,
                 attachedContext: parsed.data.attachedContext,
               });

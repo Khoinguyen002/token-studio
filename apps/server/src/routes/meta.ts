@@ -74,15 +74,12 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
   app.get("/api/health", (c) => {
     return c.json({
       ok: true,
-      apiKeyConfigured: Boolean(config.tokenPlanApiKey),
-      apiKeySource: config.apiKeySource,
       authMode: config.authMode,
       defaultAdapter: config.defaultAdapter,
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
-      openAiCompatConfigured:
-        deps.openAiCompatService?.isConfigured() ?? Boolean(config.tokenPlanApiKey),
+      openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,
       nodeOverrides: config.nodeOverrides,
       inlineCodeColor: config.inlineCodeColor,
       inlineCodeCustomColor: config.inlineCodeCustomColor,
@@ -100,7 +97,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
 
   app.get("/api/models", async (c) => {
     const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
-    const catalog = await modelCatalog.getModels(config.tokenPlanApiKey, { force });
+    const catalog = await modelCatalog.getModels("", { force });
     return c.json({
       region: TOKEN_PLAN_ENDPOINTS.region,
       endpoints: TOKEN_PLAN_ENDPOINTS,
@@ -118,15 +115,12 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
 
   app.get("/api/settings", (c) => {
     return c.json({
-      apiKeyConfigured: Boolean(config.tokenPlanApiKey),
-      apiKeySource: config.apiKeySource,
       authMode: config.authMode,
       defaultAdapter: config.defaultAdapter,
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
-      openAiCompatConfigured:
-        deps.openAiCompatService?.isConfigured() ?? Boolean(config.tokenPlanApiKey),
+      openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,
       systemPrompt: config.systemPrompt,
       maxConcurrentAgents: config.maxConcurrentAgents,
       providerConcurrencyLimits: config.providerConcurrencyLimits,
@@ -167,8 +161,6 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       return c.json({
         ok: true,
         infisical: status,
-        apiKeyConfigured: Boolean(config.tokenPlanApiKey),
-        apiKeySource: config.apiKeySource,
         egressProxyConfigured: Boolean(config.egressProxyUrl),
         egressProxyMaskedUrl: redactProxyUrl(config.egressProxyUrl),
         egressProxySource: config.egressProxySource,
@@ -360,15 +352,12 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
     saveStoredConfig(toSave);
     return c.json({
       ok: true,
-      apiKeyConfigured: Boolean(config.tokenPlanApiKey),
-      apiKeySource: config.apiKeySource,
       authMode: config.authMode,
       defaultAdapter: config.defaultAdapter,
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
-      openAiCompatConfigured:
-        deps.openAiCompatService?.isConfigured() ?? Boolean(config.tokenPlanApiKey),
+      openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,
       systemPrompt: config.systemPrompt,
       maxConcurrentAgents: config.maxConcurrentAgents,
       providerConcurrencyLimits: config.providerConcurrencyLimits,

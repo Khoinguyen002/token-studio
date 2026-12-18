@@ -855,9 +855,6 @@ export function StudioSidebar({
             className="relative"
           >
             <Settings className="w-4 h-4" />
-            {health && !health.apiKeyConfigured && (
-              <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-rose-400" />
-            )}
           </Button>
         </div>
       </div>
@@ -1432,12 +1429,6 @@ export function StudioSidebar({
             <Settings className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
             <span className="truncate">Settings</span>
           </span>
-          {health && !health.apiKeyConfigured && (
-            <span
-              title="Server TOKEN_PLAN_API_KEY not configured"
-              className="w-1.5 h-1.5 rounded-full shrink-0 bg-rose-400 animate-pulse"
-            />
-          )}
         </Button>
       </div>
       </div>

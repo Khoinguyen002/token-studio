@@ -111,7 +111,7 @@ function buildRedactedCurl(req: LlmRequestDetail): string {
   return [
     `curl -X POST "${url}" \\`,
     `  -H "Content-Type: application/json" \\`,
-    `  -H "Authorization: Bearer $TOKEN_PLAN_API_KEY" \\`,
+    `  -H "Authorization: Bearer $API_KEY" \\`,
     `  -d '${JSON.stringify(body, null, 2).replace(/'/g, "'\\''")}'`,
   ].join("\n");
 }

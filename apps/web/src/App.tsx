@@ -692,8 +692,6 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
   const slashFetchedProjectRef = useRef<string | null | undefined>(undefined);
   const prevWorkspaceRefreshNonceRef = useRef(0);
   const { toasts, showToast, dismissToast } = useToastQueue();
-  const warnedMissingKeyRef = useRef(false);
-
   const refreshMeta = useCallback(async (refreshModels = false) => {
     const [h, a, m] = await Promise.all([
       api.health(),
@@ -706,14 +704,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     setEnabledModels(m.enabledModels ?? null);
     setEnabledModelsByProvider(m.enabledModelsByProvider ?? null);
     setNightDiscountActive(Boolean(m.nightDiscountActive ?? h.nightDiscountActive));
-    if (!h.apiKeyConfigured && !warnedMissingKeyRef.current) {
-      warnedMissingKeyRef.current = true;
-      showToast(
-        "Chưa cấu hình TOKEN_PLAN_API_KEY trên server (env hoặc ~/.config/token-studio/config.json).",
-        "warning",
-      );
-    }
-  }, [showToast]);
+  }, []);
 
   const visibleModels = useMemo(
     () => applyEnabledModelOrder(models, enabledModelsByProvider?.codex ?? enabledModels),

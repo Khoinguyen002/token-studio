@@ -192,7 +192,7 @@ export class SubagentManager {
   private readonly modelCatalog: ModelCatalogService;
   private readonly config: Pick<
     StudioRuntimeConfig,
-    "tokenPlanApiKey" | "enabledModels" | "defaultAdapter" | "defaultModel" | "defaultThinkingLevel"
+    "enabledModels" | "defaultAdapter" | "defaultModel" | "defaultThinkingLevel"
   > & {
     enabledModelsByProvider?: StudioRuntimeConfig["enabledModelsByProvider"];
   };
@@ -217,7 +217,7 @@ export class SubagentManager {
     modelCatalog: ModelCatalogService;
     config: Pick<
       StudioRuntimeConfig,
-      "tokenPlanApiKey" | "enabledModels" | "defaultAdapter" | "defaultModel" | "defaultThinkingLevel"
+      "enabledModels" | "defaultAdapter" | "defaultModel" | "defaultThinkingLevel"
     > & {
       enabledModelsByProvider?: StudioRuntimeConfig["enabledModelsByProvider"];
     };
@@ -352,7 +352,7 @@ export class SubagentManager {
         );
       }
     } else {
-      const apiKey = this.sessionHost.getRuntimeDefaultsSafe()?.apiKey ?? this.config.tokenPlanApiKey;
+      const apiKey = this.sessionHost.getRuntimeDefaultsSafe()?.apiKey ?? "";
       if (apiKey?.trim()) {
         const defCodex =
           this.config.defaultAdapter === "codex" ? this.config.defaultModel : "qwen4-max-preview";
@@ -634,7 +634,7 @@ export class SubagentManager {
         });
       } else {
         const apiKey =
-          this.sessionHost.getRuntimeDefaultsSafe()?.apiKey ?? this.config.tokenPlanApiKey ?? "";
+          this.sessionHost.getRuntimeDefaultsSafe()?.apiKey ?? "";
         const hasKey = Boolean(apiKey.trim());
         const catalog = hasKey
           ? await this.modelCatalog.getModels(apiKey, { force: Boolean(opts?.refresh) })

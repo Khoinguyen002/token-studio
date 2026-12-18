@@ -814,11 +814,6 @@ export function OpenAiCompatSettingsCard({
                           <span>Mặc định</span>
                         </span>
                       )}
-                      {p.apiKeySource === "env" && (
-                        <span className="px-1.5 py-px rounded bg-white/[0.06] border border-white/[0.08] text-[9.5px] text-zinc-400 shrink-0">
-                          ENV
-                        </span>
-                      )}
                     </div>
                     <div className="flex items-center gap-2 text-[10.5px] text-zinc-500 font-mono truncate">
                       <span className="truncate">{p.baseUrl || "Chưa có Base URL"}</span>
@@ -1101,7 +1096,7 @@ export function OpenAiCompatSettingsCard({
                   <span className="px-1.5 py-px rounded bg-emerald-500/12 border border-emerald-400/25 font-mono text-emerald-300">
                     {clearKey ? "Sẽ xoá key" : editingProfile.apiKeyMasked}
                   </span>
-                  {editingProfile.apiKeySource === "config" && !originChanged && (
+                  {editingProfile.apiKeyConfigured && !originChanged && (
                     <button
                       type="button"
                       onClick={() => {

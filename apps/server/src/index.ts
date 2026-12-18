@@ -159,12 +159,6 @@ let hunonicServiceRef: HunonicService | null = null;
 const redactContext: RedactContext = {
   getExactSecrets: () => {
     const out: Array<{ value: string; mask: string }> = [];
-    if (config.tokenPlanApiKey) {
-      out.push({
-        value: config.tokenPlanApiKey,
-        mask: maskSecretValue(config.tokenPlanApiKey),
-      });
-    }
     const seenClaudeTokens = new Set<string>();
     const addClaudeSecret = (raw?: string) => {
       const val = raw?.trim();
@@ -180,7 +174,6 @@ const redactContext: RedactContext = {
     for (const prof of config.openAiCompat?.profiles ?? []) {
       addClaudeSecret(prof.apiKey);
     }
-    addClaudeSecret(config.openAiCompat?.envApiKey);
     addClaudeSecret(config.openAiCompat?.apiKey);
     if (config.authToken) {
       out.push({ value: config.authToken, mask: "[REDACTED_STUDIO_TOKEN]" });
@@ -281,7 +274,7 @@ const sessionManager = new AgentSessionManager(
     const catalog = await modelCatalog.getModels(apiKey);
     return catalog.models.map((m) => m.id);
   },
-  () => ({ apiKey: config.tokenPlanApiKey, globalSystemPrompt: config.systemPrompt }),
+  () => ({ apiKey: "", globalSystemPrompt: config.systemPrompt }),
 );
 
 let wakeupDispatcherRef: WakeupDispatcher | null = null;
@@ -643,14 +636,16 @@ server.listen(config.port, "127.0.0.1", () => {
   console.log(`[token-studio] Server listening on http://127.0.0.1:${config.port}`);
   console.log(`[token-studio] SQLite DB: ${STUDIO_DB_PATH}`);
   console.log(`[token-studio] Logs DB: ${logStore.dbPath}`);
+  const oaiProfiles = openAiCompatService.getProfiles();
+  const oaiConfiguredCount = oaiProfiles.filter((p) => p.configured).length;
   console.log(
-    `[token-studio] Alibaba Token Plan key: ${config.tokenPlanApiKey ? `configured (${config.apiKeySource})` : "not configured yet"}`,
+    `[token-studio] OpenAI Compat profiles: ${oaiConfiguredCount}/${oaiProfiles.length} configured`,
   );
   console.log(
     `[token-studio] Auth mode: ${config.authMode}${config.authMode === "cf-access" ? ` (cf-verify=${cfAccessVerifier.mode})` : ""} (allowed hosts: ${config.allowedHosts.join(", ")})`,
   );
   loggerBus.info("system", "server.boot", `K Studio Server listening on 127.0.0.1:${config.port}`, {
-    data: { port: config.port, apiKeyConfigured: Boolean(config.tokenPlanApiKey) },
+    data: { port: config.port, openAiCompatConfigured: openAiCompatService.isConfigured() },
   });
 });
 

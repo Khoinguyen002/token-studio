@@ -6,7 +6,6 @@ import {
   getDefaultAlibabaCompatModels,
   isNightDiscountActive,
   normalizeOpenAiCompatBaseUrl,
-  TOKEN_PLAN_ENDPOINTS,
   type AttachedContext,
   type CreateOpenAiCompatProfileBody,
   type OpenAiCompatFetchModelsResult,
@@ -180,7 +179,6 @@ export class OpenAiCompatService {
     this.onInvalidateProfileSessions = options.onInvalidateProfileSessions;
 
     this.ensureProfilesInitialized();
-    this.syncLegacyTokenPlanKeyMirror();
     this.loadQuotaDiskCache();
   }
 
@@ -195,45 +193,16 @@ export class OpenAiCompatService {
 
   private ensureStateContainer(): NonNullable<StudioRuntimeConfig["openAiCompat"]> {
     if (!this.config.openAiCompat) {
-      const envBase = normalizeOpenAiCompatBaseUrl(TOKEN_PLAN_ENDPOINTS.openaiBaseUrl);
-      const envKey =
-        process.env.TOKEN_PLAN_API_KEY?.trim() ||
-        process.env.ALIBABA_TOKEN_PLAN_API_KEY?.trim() ||
-        "";
-      const legacyKey = (this.config.tokenPlanApiKey ?? "").trim();
-      const hasLegacy = Boolean(envKey || legacyKey);
       const models = getDefaultAlibabaCompatModels();
-      const defaultModel =
-        (!this.config.defaultAdapter || this.config.defaultAdapter === "codex") &&
-        this.config.defaultModel?.trim()
-          ? this.config.defaultModel.trim()
-          : "qwen4-max-preview";
       this.config.openAiCompat = {
         hasExplicitProfiles: false,
-        defaultProfileId: hasLegacy ? "default" : undefined,
-        profiles: hasLegacy
-          ? [
-              {
-                id: "default",
-                label: "Alibaba Token Plan",
-                providerId: "alibaba",
-                baseUrl: envBase,
-                apiKey: envKey && legacyKey === envKey ? "" : legacyKey,
-                defaultModel: models.some((m) => m.id === defaultModel)
-                  ? defaultModel
-                  : (models[0]?.id ?? defaultModel),
-                models,
-                enabledModels: this.config.enabledModelsByProvider?.codex ?? null,
-              },
-            ]
-          : [],
-        envBaseUrl: envBase,
-        envApiKey: envKey,
+        defaultProfileId: undefined,
+        profiles: [],
         baseUrl: "",
         baseUrlSource: "none",
         apiKey: "",
         apiKeySource: "none",
-        defaultModel,
+        defaultModel: "qwen4-max-preview",
         models,
       };
       syncOpenAiCompatRuntimeMirror(this.config.openAiCompat);
@@ -249,20 +218,6 @@ export class OpenAiCompatService {
     const next = this.getProfileRevision(profileId) + 1;
     this.profileRevisions.set(profileId, next);
     return next;
-  }
-
-  private getEnvSnapshot(): { envBase: string; envKey: string } {
-    const oc = this.ensureStateContainer();
-    const envBase = normalizeOpenAiCompatBaseUrl(
-      oc.envBaseUrl ?? TOKEN_PLAN_ENDPOINTS.openaiBaseUrl,
-    );
-    const envKey = (
-      oc.envApiKey ??
-      process.env.TOKEN_PLAN_API_KEY ??
-      process.env.ALIBABA_TOKEN_PLAN_API_KEY ??
-      ""
-    ).trim();
-    return { envBase, envKey };
   }
 
   private ensureProfilesInitialized(): StoredOpenAiCompatProfile[] {
@@ -368,18 +323,12 @@ export class OpenAiCompatService {
       profile = this.resolveTargetProfile();
     }
 
-    const { envBase, envKey } = this.getEnvSnapshot();
-    const isDefaultProfile = profile?.id === "default";
     const curStoredBase = normalizeOpenAiCompatBaseUrl(profile?.baseUrl ?? "");
-    const curEffectiveBase = curStoredBase || (isDefaultProfile ? envBase : "");
+    const curEffectiveBase = curStoredBase;
     const curOrigin = curEffectiveBase ? tryGetOpenAiCompatUrlOrigin(curEffectiveBase) : null;
 
     let nextBaseUrl = curEffectiveBase;
-    let nextBaseUrlSource: ApiKeySource = curStoredBase
-      ? "config"
-      : isDefaultProfile && envBase
-        ? "env"
-        : "none";
+    let nextBaseUrlSource: ApiKeySource = curStoredBase ? "config" : "none";
 
     if (overrides?.baseUrl !== undefined) {
       const validated = validateOpenAiCompatGatewayUrl(overrides.baseUrl);
@@ -432,16 +381,6 @@ export class OpenAiCompatService {
       if (storedKey && !originChanged && !originSetOverStoredKey) {
         effectiveKey = storedKey;
         apiKeySource = "config";
-      } else if (
-        isDefaultProfile &&
-        !originChanged &&
-        !originSetOverStoredKey &&
-        Boolean(envKey) &&
-        Boolean(nextOrigin) &&
-        nextOrigin === tryGetOpenAiCompatUrlOrigin(envBase)
-      ) {
-        effectiveKey = envKey;
-        apiKeySource = "env";
       }
     }
 
@@ -481,57 +420,6 @@ export class OpenAiCompatService {
     return run;
   }
 
-  private isAlibabaEndpointUrl(baseUrl: string): boolean {
-    if (!baseUrl) return false;
-    try {
-      const host = new URL(baseUrl).hostname.toLowerCase();
-      return getOpenAiCompatGatewayAdapterById("alibaba").matchesHost(host);
-    } catch {
-      return false;
-    }
-  }
-
-  private syncLegacyTokenPlanKeyMirror(): void {
-    const oc = this.ensureStateContainer();
-    const { envKey } = this.getEnvSnapshot();
-    const defaultProf =
-      (oc.defaultProfileId
-        ? (oc.profiles ?? []).find((p) => p.id === oc.defaultProfileId)
-        : undefined) ?? oc.profiles?.[0];
-    if (defaultProf?.providerId === "alibaba") {
-      try {
-        const creds = this.resolveEffectiveCredentials(defaultProf.id);
-        if (creds.configured && this.isAlibabaEndpointUrl(creds.baseUrl)) {
-          this.config.tokenPlanApiKey = creds.apiKey;
-          this.config.apiKeySource = creds.apiKeySource;
-          return;
-        }
-      } catch {
-        // fall through
-      }
-    }
-    for (const prof of oc.profiles ?? []) {
-      if (prof.providerId !== "alibaba") continue;
-      try {
-        const creds = this.resolveEffectiveCredentials(prof.id);
-        if (creds.configured && this.isAlibabaEndpointUrl(creds.baseUrl)) {
-          this.config.tokenPlanApiKey = creds.apiKey;
-          this.config.apiKeySource = creds.apiKeySource;
-          return;
-        }
-      } catch {
-        // continue checking other Alibaba profiles
-      }
-    }
-    if (!oc.hasExplicitProfiles && envKey) {
-      this.config.tokenPlanApiKey = envKey;
-      this.config.apiKeySource = "env";
-      return;
-    }
-    this.config.tokenPlanApiKey = "";
-    this.config.apiKeySource = "none";
-  }
-
   private persistProfilesToDisk(): void {
     const oc = this.ensureStateContainer();
     const profiles = (oc.profiles ?? []).map((p) => {
@@ -569,7 +457,6 @@ export class OpenAiCompatService {
       saveStoredConfig({ openAiCompat: storedPayload });
     }
     syncOpenAiCompatRuntimeMirror(oc);
-    this.syncLegacyTokenPlanKeyMirror();
   }
 
   private computeFingerprint(baseUrl: string, apiKey: string): string {

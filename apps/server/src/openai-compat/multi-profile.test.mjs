@@ -10,7 +10,12 @@ import { CodexAdapter, ProviderConcurrencyPool } from "@studio/adapters";
 import { Hono } from "hono";
 import { AgentSessionManager, SessionCompactionError } from "../../dist/agent/sessions.js";
 import { requestSessionTitle } from "../../dist/agent/title.js";
-import { initRuntimeConfig, invalidateStoredConfigCache, loadStoredConfig } from "../../dist/config.js";
+import {
+  initRuntimeConfig,
+  invalidateStoredConfigCache,
+  loadStoredConfig,
+  refreshRuntimeSecretsFromEnv,
+} from "../../dist/config.js";
 import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
 import { StudioRepository } from "../../dist/db/repository.js";
 import { LoggerBus } from "../../dist/logging/bus.js";
@@ -52,7 +57,7 @@ function waitUntil(fn, timeoutMs = 8000, intervalMs = 20) {
   });
 }
 
-test("Legacy TOKEN_PLAN_API_KEY migration seeds default Alibaba profile once, never saves env secrets, and does not resurrect empty profiles", async () => {
+test("Legacy TOKEN_PLAN_API_KEY in env or config.json does not seed any OpenAI Compat profile automatically", async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-oai-mig-"));
   const prevConfigDir = process.env.STUDIO_CONFIG_DIR;
   const prevTokenPlanKey = process.env.TOKEN_PLAN_API_KEY;
@@ -60,7 +65,7 @@ test("Legacy TOKEN_PLAN_API_KEY migration seeds default Alibaba profile once, ne
 
   try {
     process.env.STUDIO_CONFIG_DIR = tmpRoot;
-    delete process.env.ALIBABA_TOKEN_PLAN_API_KEY;
+    process.env.ALIBABA_TOKEN_PLAN_API_KEY = "sk-sp-alibaba-env-ignored";
     process.env.TOKEN_PLAN_API_KEY = "sk-sp-env-secret-no-persist";
     invalidateStoredConfigCache();
 
@@ -68,6 +73,7 @@ test("Legacy TOKEN_PLAN_API_KEY migration seeds default Alibaba profile once, ne
       path.join(tmpRoot, "config.json"),
       JSON.stringify(
         {
+          tokenPlanApiKey: "sk-sp-legacy-stored-ignored",
           enabledModelsByProvider: {
             codex: ["deepseek-v4.1-flash"],
           },
@@ -79,13 +85,12 @@ test("Legacy TOKEN_PLAN_API_KEY migration seeds default Alibaba profile once, ne
     );
 
     const cfg1 = initRuntimeConfig();
+    assert.equal("tokenPlanApiKey" in cfg1, false);
+    assert.equal("apiKeySource" in cfg1, false);
     assert.equal(cfg1.openAiCompat.hasExplicitProfiles, false);
-    assert.equal(cfg1.openAiCompat.profiles?.length, 1);
-    assert.equal(cfg1.openAiCompat.profiles?.[0]?.id, "default");
-    assert.equal(cfg1.openAiCompat.profiles?.[0]?.providerId, "alibaba");
-    assert.deepEqual(cfg1.openAiCompat.profiles?.[0]?.enabledModels, ["deepseek-v4.1-flash"]);
-    assert.equal(cfg1.openAiCompat.apiKey, "sk-sp-env-secret-no-persist");
-    assert.equal(cfg1.openAiCompat.apiKeySource, "env");
+    assert.equal(cfg1.openAiCompat.profiles?.length, 0);
+    assert.equal(cfg1.openAiCompat.apiKey, "");
+    assert.equal(cfg1.openAiCompat.apiKeySource, "none");
 
     const svc = new OpenAiCompatService({
       config: cfg1,
@@ -93,22 +98,12 @@ test("Legacy TOKEN_PLAN_API_KEY migration seeds default Alibaba profile once, ne
       profilesRoot: path.join(tmpRoot, "codex-profiles"),
       cacheFilePath: path.join(tmpRoot, "openai-compat-cache.json"),
     });
+    assert.equal(svc.isConfigured(), false);
+    assert.equal(svc.getProfiles().length, 0);
 
-    // Save mutation on default profile must NOT persist env key to disk
-    await svc.updateProfile("default", { label: "My Alibaba" });
-    const rawDisk = JSON.parse(fs.readFileSync(path.join(tmpRoot, "config.json"), "utf8"));
-    assert.equal(rawDisk.openAiCompat.profiles[0].apiKey, "");
-    assert.equal(JSON.stringify(rawDisk).includes("sk-sp-env-secret-no-persist"), false);
-
-    // Delete sole profile -> explicit profiles: [] persisted; reload must NOT resurrect from env
-    await svc.deleteProfile("default");
-    const diskAfterDelete = loadStoredConfig();
-    assert.deepEqual(diskAfterDelete.openAiCompat?.profiles, []);
-
-    invalidateStoredConfigCache();
-    const cfgReloaded = initRuntimeConfig();
-    assert.equal(cfgReloaded.openAiCompat.hasExplicitProfiles, true);
-    assert.equal(cfgReloaded.openAiCompat.profiles?.length, 0);
+    refreshRuntimeSecretsFromEnv(cfg1);
+    assert.equal("tokenPlanApiKey" in cfg1, false);
+    assert.equal(cfg1.openAiCompat.profiles?.length, 0);
   } finally {
     invalidateStoredConfigCache();
     if (prevConfigDir === undefined) delete process.env.STUDIO_CONFIG_DIR;
@@ -222,9 +217,7 @@ test("OpenAI Compat CRUD, routes, isolated CODEX_HOME, sync-models, origin-chang
     const orJson = await createOrRes.json();
     assert.equal(orJson.status.defaultProfileId, "openrouter");
     assert.equal(orJson.status.profiles.length, 1);
-    // Non-Alibaba profile MUST NOT mirror its key into legacy Alibaba config.tokenPlanApiKey
-    assert.equal(config.tokenPlanApiKey, "");
-    assert.equal(config.apiKeySource, "none");
+    assert.equal("tokenPlanApiKey" in config, false);
 
     // Create Alibaba profile (POST 201) on distinct origin
     const createAliRes = await app.request("/api/openai-compat/profiles", {
@@ -348,9 +341,7 @@ test("OpenAI Compat CRUD, routes, isolated CODEX_HOME, sync-models, origin-chang
     });
     assert.equal(delRes.status, 200);
     assert.equal((await delRes.json()).status.profiles.length, 1);
-    // After deleting the last Alibaba profile, legacy mirror is cleared too
-    assert.equal(config.tokenPlanApiKey, "");
-    assert.equal(config.apiKeySource, "none");
+    assert.equal("tokenPlanApiKey" in config, false);
   } finally {
     await new Promise((r) => upstreamOr.close(r));
     await new Promise((r) => upstreamAli.close(r));
@@ -1022,7 +1013,7 @@ test("Security regressions: no key mirror leak on boot, empty-baseUrl stored-key
   const prevTokenPlanKey = process.env.TOKEN_PLAN_API_KEY;
   const prevAlibabaKey = process.env.ALIBABA_TOKEN_PLAN_API_KEY;
   process.env.STUDIO_CONFIG_DIR = root;
-  delete process.env.TOKEN_PLAN_API_KEY;
+  process.env.TOKEN_PLAN_API_KEY = "sk-sp-legacy-ignored";
   delete process.env.ALIBABA_TOKEN_PLAN_API_KEY;
   invalidateStoredConfigCache();
 
@@ -1064,7 +1055,7 @@ test("Security regressions: no key mirror leak on boot, empty-baseUrl stored-key
   let sessionManager;
 
   try {
-    // 1. Boot with ONLY an OpenRouter profile -> legacy tokenPlanApiKey MUST stay empty
+    // 1. Boot with ONLY an OpenRouter profile (with legacy env key set) -> ignores env key & keeps only OpenRouter profile
     fs.writeFileSync(
       path.join(root, "config.json"),
       JSON.stringify(
@@ -1097,8 +1088,11 @@ test("Security regressions: no key mirror leak on boot, empty-baseUrl stored-key
       profilesRoot: path.join(root, "codex-profiles"),
       cacheFilePath: path.join(root, "openai-compat-cache.json"),
     });
-    assert.equal(config.tokenPlanApiKey, "");
-    assert.equal(config.apiKeySource, "none");
+    assert.equal("tokenPlanApiKey" in config, false);
+    assert.deepEqual(
+      openAiCompatService.getProfiles().map((p) => p.id),
+      ["custom-or"],
+    );
 
     // 2. Stored profile with empty baseUrl + stored key cannot set a new origin without a new key
     config.openAiCompat.profiles.push({

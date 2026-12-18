@@ -35,7 +35,7 @@ const MAX_UPLOAD_FILES = 8;
 const MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024; // 10 MB per file
 
 export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
-  const { config, repo, sfClient, sessionManager, logStore, modelCatalog } = deps;
+  const { config, repo, sfClient, sessionManager, logStore } = deps;
 
   app.get("/api/sessions", (c) => {
     const viewParam = c.req.query("view");
@@ -779,26 +779,11 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       // empty JSON body is fine
     }
 
-    const session = repo.getSession(sessionId);
-    let availableModels: string[] | undefined;
-    if (
-      config.tokenPlanApiKey &&
-      !(session?.adapterId === "codex" && deps.openAiCompatService)
-    ) {
-      try {
-        const catalog = await modelCatalog.getModels(config.tokenPlanApiKey);
-        availableModels = catalog.models.map((m) => m.id);
-      } catch {
-        // fallback to default flash selection
-      }
-    }
-
     try {
       const result = await sessionManager.compactSession({
         sessionId,
-        apiKey: config.tokenPlanApiKey,
+        apiKey: "",
         preferredModel,
-        availableModels,
       });
       return c.json(result);
     } catch (err) {

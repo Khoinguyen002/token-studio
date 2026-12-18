@@ -718,8 +718,6 @@ export function RuntimeSettingsTab({
           ? {
               ...prev,
               ...(res.infisical ? { infisical: res.infisical } : {}),
-              apiKeyConfigured: res.apiKeyConfigured ?? prev.apiKeyConfigured,
-              apiKeySource: res.apiKeySource ?? prev.apiKeySource,
               egressProxyConfigured: res.egressProxyConfigured ?? prev.egressProxyConfigured,
               egressProxyMaskedUrl:
                 res.egressProxyMaskedUrl !== undefined
@@ -940,13 +938,6 @@ export function RuntimeSettingsTab({
 
   const codexRefreshing = codexOpenAiStatusLoading || codexOpenAiQuotaLoading;
 
-  const alibabaSourceLabel =
-    settings?.apiKeySource === "env"
-      ? "Server env"
-      : settings?.apiKeySource === "config"
-        ? "config.json"
-        : "Chưa cấu hình";
-
   const claudeProfiles = claudeCodeStatus?.profiles ?? [];
   const configuredClaudeCount = claudeProfiles.filter((p) => p.configured).length;
   const openAiCompatProfiles = openAiCompatStatus?.profiles ?? [];
@@ -1000,13 +991,13 @@ export function RuntimeSettingsTab({
       label: "OpenAI Compat",
       logo: chatGptLogo,
       logoClassName: "text-emerald-300",
-      ready: configuredOpenAiCompatCount > 0 || Boolean(settings?.apiKeyConfigured),
+      ready: configuredOpenAiCompatCount > 0,
       subtext:
         openAiCompatProfiles.length > 0
           ? `${configuredOpenAiCompatCount}/${openAiCompatProfiles.length} profile`
           : openAiCompatStatus?.installed === false
             ? "CLI chưa cài"
-            : alibabaSourceLabel,
+            : "Chưa cấu hình",
     },
   ];
 

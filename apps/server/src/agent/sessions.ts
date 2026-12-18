@@ -1255,7 +1255,7 @@ export class AgentSessionManager {
         );
       }
     } else if (requiresTokenPlanKey(msg.adapterId) && !defaults?.apiKey) {
-      throw new SessionQueueError("Missing Alibaba Token Plan API Key. Configure it in Settings first.", 400);
+      throw new SessionQueueError("Missing OpenAI Compat API Key. Configure a profile in Settings → Providers first.", 400);
     }
     if (msg.adapterId === "claude-code") {
       const claudeSvc = this.taskServices?.claudeCodeService;
@@ -2486,7 +2486,7 @@ export class AgentSessionManager {
             ? "Antigravity"
             : params.adapterId === "claude-code"
               ? "Claude Code"
-              : "Alibaba Token Plan";
+              : "OpenAI Compat";
       emitSequenced({
         type: "status",
         sessionId: session.id,
@@ -2495,10 +2495,17 @@ export class AgentSessionManager {
       });
     }
 
+    const openAiCompatCreds =
+      params.adapterId === "codex"
+        ? (this.taskServices?.openAiCompatService?.getTurnCredentials(resolvedAccountId) ?? undefined)
+        : undefined;
+    const effectiveTokenPlanKey = openAiCompatCreds?.apiKey ?? params.apiKey;
+
     // Live SSE bridge for Codex: `codex exec --json` buffers reasoning, text, and web_search
     // until item.completed. Tapping LlmWireProxy SSE streams token-by-token live into the UI
     // while deduplicating against Codex's delayed item.completed events.
-    const enableCodexLiveBridge = params.adapterId === "codex" && Boolean(this.obs && params.apiKey);
+    const enableCodexLiveBridge =
+      params.adapterId === "codex" && Boolean(this.obs && effectiveTokenPlanKey);
     const proxyTextItems = new Map<string, string>();
     const proxyThinkingItems = new Map<string, string>();
     const proxyWebSearchIds = new Set<string>();
@@ -2647,11 +2654,6 @@ export class AgentSessionManager {
       params.adapterId === "claude-code"
         ? (this.taskServices?.claudeCodeService?.getTurnCredentials(resolvedAccountId) ?? undefined)
         : undefined;
-    const openAiCompatCreds =
-      params.adapterId === "codex"
-        ? (this.taskServices?.openAiCompatService?.getTurnCredentials(resolvedAccountId) ?? undefined)
-        : undefined;
-    const effectiveTokenPlanKey = openAiCompatCreds?.apiKey ?? params.apiKey;
     const proxyConfig =
       requiresTokenPlanKey(params.adapterId) && this.obs && effectiveTokenPlanKey
         ? this.obs.proxy.issueTurnProxyConfig({

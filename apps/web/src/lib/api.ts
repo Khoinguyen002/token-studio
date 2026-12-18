@@ -201,13 +201,12 @@ export interface ConcurrencySnapshot extends ConcurrencyBucketStats {
 
 export interface HealthResponse {
   ok: boolean;
-  apiKeyConfigured: boolean;
-  apiKeySource: "env" | "config" | "none";
   authMode: "token" | "cf-access";
   defaultAdapter?: AdapterId;
   defaultModel?: string;
   defaultThinkingLevel?: string | null;
   claudeCodeConfigured?: boolean;
+  openAiCompatConfigured?: boolean;
   nodeOverrides?: Record<string, NodeConfigOverride>;
   inlineCodeColor?: "coastal" | "amber" | "zinc" | "accent" | "custom";
   inlineCodeCustomColor?: string;
@@ -237,8 +236,6 @@ export interface AndroidLatestInfo {
 }
 
 export interface SettingsResponse {
-  apiKeyConfigured: boolean;
-  apiKeySource: "env" | "config" | "none";
   authMode: "token" | "cf-access";
   defaultAdapter?: AdapterId;
   defaultModel: string;
