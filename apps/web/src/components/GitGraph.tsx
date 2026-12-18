@@ -188,12 +188,12 @@ function RefBadge({ label }: { label: string }) {
   const text = label.replace("HEAD -> ", "HEAD → ");
   return (
     <span
-      className={`shrink-0 text-[9px] font-mono px-1 py-px rounded border ${
+      className={`shrink-0 text-[9px] font-mono ${
         isHead
-          ? "border-amber-400/40 bg-amber-500/15 text-amber-300"
+          ? "text-amber-300"
           : label.startsWith("tag:")
-            ? "border-violet-400/40 bg-violet-500/15 text-violet-300"
-            : "border-coastal-400/35 bg-coastal-500/12 text-coastal-300"
+            ? "text-violet-300"
+            : "text-coastal-300"
       }`}
     >
       {text}

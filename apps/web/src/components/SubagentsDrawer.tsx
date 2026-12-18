@@ -709,19 +709,31 @@ export function SubagentsDrawer({
               </span>
               <span
                 className={cn(
-                  "px-1.5 py-px rounded-full border text-[10px] font-mono",
+                  "inline-flex items-center gap-1.5 text-[10px] font-mono",
                   selectedSummary.status === "running" || selectedSummary.status === "queued"
-                    ? "bg-amber-500/12 border-amber-400/30 text-amber-200"
+                    ? "text-amber-300"
                     : selectedSummary.status === "completed"
-                      ? "bg-emerald-500/12 border-emerald-400/30 text-emerald-300"
+                      ? "text-emerald-300"
                       : selectedSummary.status === "error"
-                        ? "bg-rose-500/12 border-rose-400/30 text-rose-300"
-                        : "bg-white/[0.05] border-white/[0.09] text-zinc-400",
+                        ? "text-rose-300"
+                        : "text-zinc-400",
                 )}
               >
+                <span
+                  className={cn(
+                    "w-1.5 h-1.5 rounded-full",
+                    selectedSummary.status === "running" || selectedSummary.status === "queued"
+                      ? "bg-amber-400"
+                      : selectedSummary.status === "completed"
+                        ? "bg-emerald-400"
+                        : selectedSummary.status === "error"
+                          ? "bg-rose-400"
+                          : "bg-zinc-500",
+                  )}
+                />
                 {statusLabel(selectedSummary.status)}
               </span>
-              <span className="text-[10px] font-mono px-1.5 py-px rounded bg-white/[0.05] border border-white/[0.08] text-zinc-300">
+              <span className="text-[10px] font-mono text-zinc-400">
                 {providerDisplayName(normalizeDefaultAdapter(selectedSummary.adapterId))} ·{" "}
                 {selectedSummary.model}
               </span>

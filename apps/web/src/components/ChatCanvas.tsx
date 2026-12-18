@@ -2041,7 +2041,7 @@ export function ChatCanvas({
                                         className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0"
                                       />
                                     )}
-                                    <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
+                                    <span className="text-[10px] font-mono text-zinc-500">
                                       {subagentCountText}
                                     </span>
                                   </button>
@@ -2143,7 +2143,7 @@ export function ChatCanvas({
                                     className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0"
                                   />
                                 )}
-                                <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
+                                <span className="text-[10px] font-mono text-zinc-500">
                                   {tasks.length}
                                 </span>
                               </button>
@@ -2260,7 +2260,7 @@ export function ChatCanvas({
                                     className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0"
                                   />
                                 )}
-                                <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
+                                <span className="text-[10px] font-mono text-zinc-500">
                                   {schedCountText}
                                 </span>
                               </button>
@@ -2406,7 +2406,7 @@ export function ChatCanvas({
                               {attachmentsLoading ? (
                                 <Loader2 className="w-3 h-3 animate-spin text-zinc-500 shrink-0" />
                               ) : (
-                                <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
+                                <span className="text-[10px] font-mono text-zinc-500">
                                   {sessionAttachments.length}
                                 </span>
                               )}
@@ -2653,7 +2653,7 @@ export function ChatCanvas({
                         className="flex items-center gap-2.5 py-0.5 text-[11px] text-zinc-500 select-none"
                       >
                         <div className="h-px flex-1 bg-white/[0.07]" />
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-agy-surface border border-white/[0.08] text-zinc-300 font-medium">
+                        <span className="inline-flex items-center gap-1.5 text-zinc-400 font-medium">
                           <ArrowLeftRight className="w-3 h-3 text-agy-accent" />
                           <span>Chuyển sang {providerDisplayName(turnFamily)}</span>
                         </span>

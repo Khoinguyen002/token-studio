@@ -164,6 +164,25 @@ export function getOpenAiCompatProviderBadgeStyle(
   }
 }
 
+export function getOpenAiCompatProviderTextStyle(
+  providerId?: OpenAiCompatProviderId | string,
+): string {
+  switch (providerId) {
+    case "alibaba":
+      return "text-orange-300";
+    case "openrouter":
+      return "text-coastal-300";
+    case "openai":
+      return "text-emerald-300";
+    case "stali":
+      return "text-emerald-300";
+    case "gamikey":
+      return "text-amber-300";
+    default:
+      return "text-zinc-400";
+  }
+}
+
 export function getOpenAiCompatProviderSolidBadgeStyle(
   providerId?: OpenAiCompatProviderId | string,
 ): string {

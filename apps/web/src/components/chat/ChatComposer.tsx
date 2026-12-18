@@ -70,14 +70,14 @@ import {
   formatClaudeQuotaAmount,
   formatClaudeQuotaExpiry,
   formatClaudeQuotaHeadline,
-  getClaudeProviderSolidBadgeStyle,
+  getClaudeProviderTextStyle,
 } from "../../lib/claudeCodeUi";
 import {
   formatOpenAiCompatContextShort,
   formatOpenAiCompatQuotaAmount,
   formatOpenAiCompatQuotaExpiry,
   formatOpenAiCompatQuotaHeadline,
-  getOpenAiCompatProviderSolidBadgeStyle,
+  getOpenAiCompatProviderTextStyle,
 } from "../../lib/openaiCompatUi";
 import {
   applyEnabledModelOrder,
@@ -1511,24 +1511,16 @@ export const ChatComposer = memo(function ChatComposer({
                           </span>
                           <span className="flex items-center gap-1.5 shrink-0 text-[10px] font-mono">
                             {item.source === "builtin" && (
-                              <span className="px-1.5 py-px rounded bg-amber-500/12 border border-amber-400/30 text-amber-200">
-                                built-in
-                              </span>
+                              <span className="text-amber-300">built-in</span>
                             )}
                             {item.source === "global" && (
-                              <span className="px-1.5 py-px rounded bg-white/[0.06] border border-white/[0.1] text-zinc-400">
-                                global
-                              </span>
+                              <span className="text-zinc-400">global</span>
                             )}
                             {item.source === "project" && (
-                              <span className="px-1.5 py-px rounded bg-coastal-900/70 border border-coastal-400/20 text-coastal-300">
-                                project
-                              </span>
+                              <span className="text-coastal-300">project</span>
                             )}
                             {item.source === "node" && (
-                              <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/25 text-amber-200">
-                                node
-                              </span>
+                              <span className="text-amber-300">node</span>
                             )}
                             {item.kind !== "skill" && (
                               <span
@@ -1566,11 +1558,11 @@ export const ChatComposer = memo(function ChatComposer({
             >
               <div className="flex items-center gap-2 min-w-0">
                 <span className="text-xs font-medium text-zinc-300">Queued Messages</span>
-                <span className="px-1.5 py-px rounded-full bg-white/[0.08] text-[10.5px] font-mono text-zinc-300 tabular-nums">
+                <span className="text-[10.5px] font-mono text-zinc-400 tabular-nums">
                   {queue.length}
                 </span>
                 {(pendingSendNow?.phase === "draining" || pendingSendNow?.phase === "aborting") && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/30 text-[10px] text-amber-200">
+                  <span className="inline-flex items-center gap-1 text-[10px] text-amber-300">
                     <Loader2 className="w-2.5 h-2.5 animate-spin" />
                     <span className="truncate max-w-44">
                       {pendingSendNow.phase === "aborting"
@@ -2334,10 +2326,10 @@ export const ChatComposer = memo(function ChatComposer({
                     (isOpenAiCompat && activeOpenAiCompatProfile)) && (
                     <span
                       className={cn(
-                        "pointer-events-none absolute -top-2 right-2 z-10 px-1.5 py-[1px] rounded-full text-[9px] leading-[12px] font-semibold shadow-sm ring-1 ring-black/40 max-w-[92px] truncate",
+                        "pointer-events-none absolute -top-2 right-2 z-10 px-1 text-[9px] leading-[12px] font-semibold max-w-[92px] truncate",
                         isClaudeCode && activeClaudeProfile
-                          ? getClaudeProviderSolidBadgeStyle(activeClaudeProfile.providerId)
-                          : getOpenAiCompatProviderSolidBadgeStyle(
+                          ? getClaudeProviderTextStyle(activeClaudeProfile.providerId)
+                          : getOpenAiCompatProviderTextStyle(
                               activeOpenAiCompatProfile!.providerId,
                             ),
                       )}
@@ -2485,7 +2477,7 @@ export const ChatComposer = memo(function ChatComposer({
                             <span className="truncate">Codex</span>
                             {(activeCodexAccount?.account?.planType ??
                               codexOpenAiStatus?.account?.planType) && (
-                              <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9px] font-medium normal-case text-amber-200 shrink-0">
+                              <span className="text-[9px] font-medium normal-case text-amber-300 shrink-0">
                                 {activeCodexAccount?.account?.planType ??
                                   codexOpenAiStatus?.account?.planType}
                               </span>
@@ -2640,7 +2632,7 @@ export const ChatComposer = memo(function ChatComposer({
                             <img src={antigravityLogo} alt="" className="size-3.5 shrink-0" />
                             <span>Antigravity</span>
                             {(activeAgyAccount?.tier?.name ?? agyNodeStatus?.tier?.name) && (
-                              <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9px] font-medium normal-case text-amber-200 shrink-0">
+                              <span className="text-[9px] font-medium normal-case text-amber-300 shrink-0">
                                 {activeAgyAccount?.tier?.name ?? agyNodeStatus?.tier?.name}
                               </span>
                             )}
@@ -2883,15 +2875,15 @@ export const ChatComposer = memo(function ChatComposer({
                             {activeClaudeProfile && (
                               <span
                                 className={cn(
-                                  "px-1.5 py-px rounded-full text-[9px] font-semibold normal-case shrink-0",
-                                  getClaudeProviderSolidBadgeStyle(activeClaudeProfile.providerId),
+                                  "text-[9px] font-semibold normal-case shrink-0",
+                                  getClaudeProviderTextStyle(activeClaudeProfile.providerId),
                                 )}
                               >
                                 {activeClaudeProfile.providerLabel}
                               </span>
                             )}
                             {(activeClaudeProfile?.baseUrl ?? claudeCodeStatus?.baseUrl) && (
-                              <span className="px-1.5 py-px rounded bg-white/[0.06] border border-white/[0.08] text-[9px] font-mono normal-case text-zinc-300 truncate max-w-[120px]">
+                              <span className="text-[9px] font-mono normal-case text-zinc-500 truncate max-w-[120px]">
                                 {(activeClaudeProfile?.baseUrl ?? claudeCodeStatus?.baseUrl ?? "").replace(/^https?:\/\//, "")}
                               </span>
                             )}
@@ -3092,8 +3084,8 @@ export const ChatComposer = memo(function ChatComposer({
                             {activeOpenAiCompatProfile && (
                               <span
                                 className={cn(
-                                  "px-1.5 py-px rounded-full text-[9px] font-semibold normal-case shrink-0",
-                                  getOpenAiCompatProviderSolidBadgeStyle(
+                                  "text-[9px] font-semibold normal-case shrink-0",
+                                  getOpenAiCompatProviderTextStyle(
                                     activeOpenAiCompatProfile.providerId,
                                   ),
                                 )}
@@ -3102,7 +3094,7 @@ export const ChatComposer = memo(function ChatComposer({
                               </span>
                             )}
                             {(activeOpenAiCompatProfile?.baseUrl ?? openAiCompatStatus?.baseUrl) && (
-                              <span className="px-1.5 py-px rounded bg-white/[0.06] border border-white/[0.08] text-[9px] font-mono normal-case text-zinc-300 truncate max-w-[120px]">
+                              <span className="text-[9px] font-mono normal-case text-zinc-500 truncate max-w-[120px]">
                                 {(activeOpenAiCompatProfile?.baseUrl ??
                                   openAiCompatStatus?.baseUrl ??
                                   "").replace(/^https?:\/\//, "")}
@@ -3275,7 +3267,7 @@ export const ChatComposer = memo(function ChatComposer({
                                         </span>
                                       )}
                                       {showNight && (
-                                        <span className="text-[10px] font-mono px-1.5 py-px rounded bg-amber-500/15 text-amber-300">
+                                        <span className="text-[10px] font-mono text-amber-300">
                                           -{m.nightDiscountPercent}%
                                         </span>
                                       )}
@@ -3368,8 +3360,8 @@ export const ChatComposer = memo(function ChatComposer({
                                       <span className="truncate">{p.label}</span>
                                       <span
                                         className={cn(
-                                          "text-[9px] leading-[13px] px-1.5 py-px rounded-full font-semibold shrink-0",
-                                          getClaudeProviderSolidBadgeStyle(p.providerId),
+                                          "text-[9px] leading-[13px] font-semibold shrink-0",
+                                          getClaudeProviderTextStyle(p.providerId),
                                         )}
                                       >
                                         {p.providerLabel}
@@ -3403,7 +3395,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   Số dư / Quota · {activeClaudeProfile.providerLabel}
                                 </span>
                                 {displayedClaudeQuota?.planName && (
-                                  <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9.5px] font-medium text-amber-200 truncate">
+                                  <span className="text-[9.5px] font-medium text-amber-300 truncate">
                                     {displayedClaudeQuota.planName}
                                   </span>
                                 )}
@@ -3602,8 +3594,8 @@ export const ChatComposer = memo(function ChatComposer({
                                       <span className="truncate">{p.label}</span>
                                       <span
                                         className={cn(
-                                          "text-[9px] leading-[13px] px-1.5 py-px rounded-full font-semibold shrink-0",
-                                          getOpenAiCompatProviderSolidBadgeStyle(p.providerId),
+                                          "text-[9px] leading-[13px] font-semibold shrink-0",
+                                          getOpenAiCompatProviderTextStyle(p.providerId),
                                         )}
                                       >
                                         {p.providerLabel}
@@ -3637,13 +3629,13 @@ export const ChatComposer = memo(function ChatComposer({
                                   Số dư / Quota · {activeOpenAiCompatProfile.providerLabel}
                                 </span>
                                 {displayedOpenAiCompatQuota?.planName && (
-                                  <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9.5px] font-medium text-amber-200 truncate">
+                                  <span className="text-[9.5px] font-medium text-amber-300 truncate">
                                     {displayedOpenAiCompatQuota.planName}
                                   </span>
                                 )}
                                 {nightDiscountActive &&
                                   activeOpenAiCompatProfile.capabilities.nightDiscount && (
-                                    <span className="px-1.5 py-px rounded-full bg-amber-500/15 border border-amber-400/30 text-[9px] font-medium text-amber-200 shrink-0">
+                                    <span className="text-[9px] font-medium text-amber-300 shrink-0">
                                       Night Discount
                                     </span>
                                   )}
@@ -3886,7 +3878,7 @@ export const ChatComposer = memo(function ChatComposer({
                               {(activeCodexAccount?.account?.planType ??
                                 displayedCodexQuota?.planType ??
                                 codexOpenAiStatus?.account?.planType) && (
-                                <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9.5px] font-medium text-amber-200 truncate">
+                                <span className="text-[9.5px] font-medium text-amber-300 truncate">
                                   {activeCodexAccount?.account?.planType ??
                                     displayedCodexQuota?.planType ??
                                     codexOpenAiStatus?.account?.planType}
@@ -4076,7 +4068,7 @@ export const ChatComposer = memo(function ChatComposer({
                                         {shortAccountLabel(acc.label, acc.email, acc.id)}
                                       </span>
                                       {acc.tier?.name && (
-                                        <span className="text-[9px] px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-amber-200 whitespace-nowrap shrink-0">
+                                        <span className="text-[9px] text-amber-300 whitespace-nowrap shrink-0">
                                           {acc.tier.name}
                                         </span>
                                       )}
@@ -4110,7 +4102,7 @@ export const ChatComposer = memo(function ChatComposer({
                               {(displayedAgyQuota?.tier?.name ??
                                 activeAgyAccount?.tier?.name ??
                                 agyNodeStatus?.tier?.name) && (
-                                <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9.5px] font-medium text-amber-200 truncate">
+                                <span className="text-[9.5px] font-medium text-amber-300 truncate">
                                   {displayedAgyQuota?.tier?.name ??
                                     activeAgyAccount?.tier?.name ??
                                     agyNodeStatus?.tier?.name}

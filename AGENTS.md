@@ -297,3 +297,20 @@ Chỉ dùng cho **trạng thái**, KHÔNG dùng làm màu brand, feature icon, h
 - Không hardcode `bg-[#...]` cho surface — dùng token `bg-agy-*`. Chỉ dùng hex trực tiếp trong config JS của Monaco/xterm/SVG canvas và phải khớp đúng hex trong bảng token.
 - Ngoại lệ duy nhất cho multi-hue: data-viz / observability cần phân biệt nhiều series (`GitGraph.tsx` lanes 2..7 & tag refs; `LogInspectorModal.tsx` correlation IDs).
 - **Typography & Controls**: `--font-sans`, `--font-mono`; nút bấm ưu tiên `<Button>` (`apps/web/src/components/ui/Button.tsx`, `rounded-full`, mobile touch targets lớn hơn desktop).
+
+### Badge / Trạng thái — KHÔNG dùng badge dạng hộp
+
+- **Cấm** dùng badge/pill dạng hộp (`border` + `bg-*` + `rounded-*`) cho nội dung **không tương tác**: trạng thái (`Hoạt động`, `Đang chạy`, `Lỗi`, `Online`...), nhãn (`Mặc định`, `Built-in`, `Release`...), thông số (`13%`, `context`, `tier`, `-20%`, version...).
+- **Trạng thái** → chấm tròn màu + text màu (không nền, không viền):
+  ```tsx
+  <span className="inline-flex items-center gap-1.5 text-[11px] text-emerald-300">
+    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+    Hoạt động
+  </span>
+  ```
+  Trạng thái live/running thêm `animate-pulse` trên dot; màu theo Semantic Status Colors.
+- **Nhãn / metadata / thông số** → text màu trơn (`font-mono` + `tabular-nums` cho số), phân tách bằng khoảng trắng hoặc `·`; không nền, không viền, không `rounded`.
+- **Ngoại lệ:**
+  - Phần tử **tương tác** (button, tab, segmented control, chip chọn được) vẫn được dùng nền/viền/bo tròn để thể hiện affordance.
+  - Inline code / key / command (`<code>`, `/skill`, MCP server) giữ style chip code.
+  - Counter gắn trực tiếp lên icon button (overlay số) có thể giữ badge nhỏ.

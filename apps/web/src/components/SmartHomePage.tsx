@@ -135,10 +135,17 @@ function describeDoorStatus(door: HunonicDoorDevice): {
 }
 
 const TONE_BADGE: Record<"emerald" | "amber" | "coastal" | "zinc", string> = {
-  emerald: "bg-emerald-500/12 text-emerald-300 border-emerald-400/25",
-  amber: "bg-amber-500/15 text-amber-200 border-amber-400/25",
-  coastal: "bg-agy-secondary-surface text-coastal-200 border-agy-secondary/35",
-  zinc: "bg-white/[0.05] text-zinc-400 border-white/[0.08]",
+  emerald: "text-emerald-300",
+  amber: "text-amber-300",
+  coastal: "text-coastal-300",
+  zinc: "text-zinc-400",
+};
+
+const TONE_DOT: Record<"emerald" | "amber" | "coastal" | "zinc", string> = {
+  emerald: "bg-emerald-400",
+  amber: "bg-amber-400",
+  coastal: "bg-agy-accent",
+  zinc: "bg-zinc-500",
 };
 
 type SmartHomeTab = "controls" | "camera";
@@ -246,17 +253,15 @@ function DoorCard({
         <div className="min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <h2 className="text-base font-semibold text-zinc-100 truncate">{door.name}</h2>
-            <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-white/[0.05] border border-white/[0.08] text-zinc-300">
-              {door.rootType}
-            </span>
+            <span className="text-[11px] font-mono text-zinc-400">{door.rootType}</span>
             {door.locked === true && (
-              <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/25 text-amber-200">
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-300">
                 <Lock className="w-3 h-3" />
                 <span>Đã khóa</span>
               </span>
             )}
             {door.blocked && (
-              <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-rose-500/15 border border-rose-400/25 text-rose-300">
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-rose-300">
                 Bị khóa quyền
               </span>
             )}
@@ -315,9 +320,7 @@ function DoorCard({
 
               {!posKnown && (
                 <div className="absolute inset-0 flex items-center justify-center px-2 text-center">
-                  <span className="text-[11px] font-medium text-zinc-400 bg-agy-canvas/85 px-2 py-0.5 rounded-full border border-white/[0.08]">
-                    Chưa rõ %
-                  </span>
+                  <span className="text-[11px] font-medium text-zinc-400">Chưa rõ %</span>
                 </div>
               )}
             </div>
@@ -331,13 +334,17 @@ function DoorCard({
             <div className="flex items-center justify-center sm:justify-start gap-2">
               <span
                 className={cn(
-                  "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border",
+                  "inline-flex items-center gap-2 text-xs font-medium",
                   TONE_BADGE[statusMeta.tone],
                 )}
               >
-                {(door.motion === "opening" || door.motion === "closing") && (
-                  <span className="w-1.5 h-1.5 rounded-full bg-current animate-ping" />
-                )}
+                <span
+                  className={cn(
+                    "w-1.5 h-1.5 rounded-full",
+                    TONE_DOT[statusMeta.tone],
+                    (door.motion === "opening" || door.motion === "closing") && "animate-pulse",
+                  )}
+                />
                 <span>{statusMeta.label}</span>
               </span>
             </div>
@@ -601,20 +608,23 @@ function QuickDoorStrip({
             <span className="text-xs font-semibold text-zinc-100 truncate">{door.name}</span>
             <span
               className={cn(
-                "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium border",
+                "inline-flex items-center gap-1.5 text-[10.5px] font-medium",
                 TONE_BADGE[statusMeta.tone],
               )}
             >
+              <span
+                className={cn("w-1.5 h-1.5 rounded-full", TONE_DOT[statusMeta.tone])}
+              />
               <span>{statusMeta.label}</span>
             </span>
             {door.locked === true && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] bg-amber-500/15 border border-amber-400/25 text-amber-200">
+              <span className="inline-flex items-center gap-1 text-[10.5px] text-amber-300">
                 <Lock className="w-3 h-3" />
                 <span>Đã khóa</span>
               </span>
             )}
             {door.blocked && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] bg-rose-500/15 border border-rose-400/25 text-rose-300">
+              <span className="inline-flex items-center gap-1 text-[10.5px] text-rose-300">
                 Bị khóa quyền
               </span>
             )}
@@ -1054,7 +1064,7 @@ export function SmartHomePage() {
               />
               <span>Công tắc</span>
               {configured && primaryDoor && (
-                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-white/[0.06] text-[10.5px] font-mono tabular-nums text-zinc-300">
+                <span className="inline-flex items-center gap-1 text-[10.5px] font-mono tabular-nums text-zinc-300">
                   <span
                     className={cn(
                       "w-1.5 h-1.5 rounded-full",
@@ -1100,7 +1110,7 @@ export function SmartHomePage() {
               />
               <span>Camera</span>
               {activeTab === "camera" && cameraPhase === "live" && (
-                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-400/25 text-[10px] text-emerald-300">
+                <span className="inline-flex items-center gap-1 text-[10px] text-emerald-300">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                   <span>Live</span>
                 </span>
@@ -1365,7 +1375,7 @@ export function SmartHomePage() {
                       {(snapshot?.brokers ?? []).map((b) => (
                         <div
                           key={b.host}
-                          className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-agy-code border border-white/[0.08] text-xs font-mono"
+                          className="inline-flex items-center gap-2 text-xs font-mono"
                         >
                           <span
                             className={cn(
@@ -1409,7 +1419,7 @@ export function SmartHomePage() {
                             </div>
                             <div className="flex items-center gap-2 shrink-0">
                               {item.position !== undefined && item.position !== null && (
-                                <span className="px-1.5 py-0.5 rounded-full bg-white/[0.05] text-[10.5px] font-mono tabular-nums text-zinc-300">
+                                <span className="text-[10.5px] font-mono tabular-nums text-zinc-400">
                                   {item.position}%
                                 </span>
                               )}

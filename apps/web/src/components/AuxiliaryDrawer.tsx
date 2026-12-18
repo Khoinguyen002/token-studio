@@ -636,10 +636,8 @@ export function AuxiliaryDrawer({
               {subagents.length > 0 && (
                 <span
                   className={cn(
-                    "text-[10px] font-mono px-1.5 py-px rounded-full",
-                    runningSubagentCount > 0
-                      ? "bg-amber-500/25 text-amber-200"
-                      : "bg-white/[0.08] text-zinc-300",
+                    "text-[10px] font-mono",
+                    runningSubagentCount > 0 ? "text-amber-300" : "text-zinc-400",
                   )}
                 >
                   {runningSubagentCount > 0 ? runningSubagentCount : subagents.length}
@@ -662,7 +660,7 @@ export function AuxiliaryDrawer({
               <GitBranch className="w-3.5 h-3.5" />
               <span>Git</span>
               {gitEntries.length > 0 && (
-                <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-amber-500/20 text-amber-300">
+                <span className="text-[10px] font-mono text-amber-300">
                   {gitEntries.length}
                 </span>
               )}
@@ -832,7 +830,7 @@ export function AuxiliaryDrawer({
                   className="gap-2 border border-white/[0.07] bg-agy-surface/80 font-mono text-left transition-colors hover:bg-agy-elevated"
                 >
                   <span className="truncate text-zinc-200">{entry.path}</span>
-                  <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-300 shrink-0">
+                  <span className="text-[10px] font-mono text-amber-300 shrink-0">
                     {entry.status}
                   </span>
                 </Button>

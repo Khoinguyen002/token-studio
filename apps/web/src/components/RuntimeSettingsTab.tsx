@@ -107,11 +107,11 @@ function StatusPill({
   label: string;
   pulse?: boolean;
 }) {
-  const pillStyle: Record<StatusTone, string> = {
-    emerald: "bg-emerald-500/12 border-emerald-400/25 text-emerald-300",
-    amber: "bg-amber-500/12 border-amber-400/25 text-amber-300",
-    rose: "bg-rose-500/12 border-rose-400/25 text-rose-300",
-    neutral: "bg-white/[0.04] border-white/[0.08] text-zinc-400",
+  const textStyle: Record<StatusTone, string> = {
+    emerald: "text-emerald-300",
+    amber: "text-amber-300",
+    rose: "text-rose-300",
+    neutral: "text-zinc-400",
   };
   const dotStyle: Record<StatusTone, string> = {
     emerald: "bg-emerald-400",
@@ -120,12 +120,7 @@ function StatusPill({
     neutral: "bg-zinc-500",
   };
   return (
-    <span
-      className={cn(
-        "inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full border shrink-0",
-        pillStyle[tone],
-      )}
-    >
+    <span className={cn("inline-flex items-center gap-1.5 text-[11px] font-mono shrink-0", textStyle[tone])}>
       <span className={cn("w-1.5 h-1.5 rounded-full", dotStyle[tone], pulse && "animate-pulse")} />
       {label}
     </span>
@@ -1227,12 +1222,12 @@ export function RuntimeSettingsTab({
                       />
                       <span className="text-xs font-medium text-zinc-100 truncate">{row.label}</span>
                       {row.isDefault && (
-                        <span className="px-1.5 py-px rounded-full bg-coastal-900/90 border border-coastal-400/25 text-[10px] font-medium text-coastal-200 shrink-0">
+                        <span className="text-[10px] font-medium text-coastal-200 shrink-0">
                           Mặc định
                         </span>
                       )}
                       {row.tierName && (
-                        <span className="px-1.5 py-px rounded-full bg-amber-950/60 border border-amber-400/20 text-[10px] font-medium text-amber-200 shrink-0">
+                        <span className="text-[10px] font-medium text-amber-300 shrink-0">
                           {row.tierName}
                         </span>
                       )}
@@ -1545,12 +1540,12 @@ export function RuntimeSettingsTab({
                       />
                       <span className="text-xs font-medium text-zinc-100 truncate">{row.label}</span>
                       {row.isDefault && (
-                        <span className="px-1.5 py-px rounded-full bg-coastal-900/90 border border-coastal-400/25 text-[10px] font-medium text-coastal-200 shrink-0">
+                        <span className="text-[10px] font-medium text-coastal-200 shrink-0">
                           Mặc định
                         </span>
                       )}
                       {row.planType && (
-                        <span className="px-1.5 py-px rounded-full bg-amber-950/60 border border-amber-400/20 text-[10px] font-medium text-amber-200 shrink-0">
+                        <span className="text-[10px] font-medium text-amber-300 shrink-0">
                           {row.planType}
                         </span>
                       )}
@@ -1685,9 +1680,7 @@ export function RuntimeSettingsTab({
               <Globe className="w-4 h-4 text-coastal-300 shrink-0" />
               <span className="text-xs font-semibold text-zinc-100">VPN Gate (Egress Proxy)</span>
               {settings?.egressProxySource === "env" && (
-                <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[10px] font-mono text-amber-200">
-                  ENV
-                </span>
+                <span className="text-[10px] font-mono text-amber-300">ENV</span>
               )}
               {settings?.egressProxyMaskedUrl && (
                 <span className="font-mono text-[10.5px] text-zinc-300 bg-agy-code px-2 py-0.5 rounded border border-white/[0.07] truncate max-w-60">
@@ -1830,7 +1823,7 @@ export function RuntimeSettingsTab({
               <KeyRound className="w-4 h-4 text-agy-accent shrink-0" />
               <span className="text-xs font-semibold text-zinc-100">Infisical Cloud</span>
               {settings?.infisical?.configured && settings.infisical.environment && (
-                <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[10px] font-mono text-amber-200">
+                <span className="text-[10px] font-mono text-amber-300">
                   {settings.infisical.environment}
                   {settings.infisical.secretPath && settings.infisical.secretPath !== "/"
                     ? `:${settings.infisical.secretPath}`
@@ -1934,12 +1927,20 @@ export function RuntimeSettingsTab({
             {pureHubAdapters.length > 0 && (
               <span
                 className={cn(
-                  "text-[10.5px] font-mono px-1.5 py-px rounded-full border",
+                  "inline-flex items-center gap-1.5 text-[10.5px] font-mono",
                   activePureHubCount === pureHubAdapters.length
-                    ? "bg-emerald-500/10 border-emerald-400/20 text-emerald-300"
-                    : "bg-amber-500/10 border-amber-400/25 text-amber-300",
+                    ? "text-emerald-300"
+                    : "text-amber-300",
                 )}
               >
+                <span
+                  className={cn(
+                    "w-1.5 h-1.5 rounded-full",
+                    activePureHubCount === pureHubAdapters.length
+                      ? "bg-emerald-400"
+                      : "bg-amber-400",
+                  )}
+                />
                 {activePureHubCount}/{pureHubAdapters.length} Hub active
               </span>
             )}

@@ -59,29 +59,32 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function taskStatusBadge(status: BackgroundTaskSummary["status"]): string {
+function taskStatusMeta(status: BackgroundTaskSummary["status"]): { text: string; dot: string } {
   switch (status) {
     case "running":
-      return "bg-emerald-500/15 text-emerald-300 border-emerald-400/30";
+      return { text: "text-emerald-300", dot: "bg-emerald-400" };
     case "completed":
-      return "bg-zinc-500/15 text-zinc-300 border-white/10";
+      return { text: "text-zinc-300", dot: "bg-zinc-500" };
     case "failed":
-      return "bg-rose-500/15 text-rose-300 border-rose-400/30";
+      return { text: "text-rose-300", dot: "bg-rose-400" };
     case "killed":
     case "orphaned":
-      return "bg-amber-500/15 text-amber-300 border-amber-400/30";
+      return { text: "text-amber-300", dot: "bg-amber-400" };
   }
 }
 
-function scheduleStatusBadge(status: ScheduledJobSummary["status"]): string {
+function scheduleStatusMeta(status: ScheduledJobSummary["status"]): {
+  text: string;
+  dot: string;
+} {
   switch (status) {
     case "active":
-      return "bg-emerald-500/15 text-emerald-300 border-emerald-400/30";
+      return { text: "text-emerald-300", dot: "bg-emerald-400" };
     case "fired":
     case "completed":
-      return "bg-zinc-500/15 text-zinc-300 border-white/10";
+      return { text: "text-zinc-300", dot: "bg-zinc-500" };
     case "cancelled":
-      return "bg-amber-500/15 text-amber-300 border-amber-400/30";
+      return { text: "text-amber-300", dot: "bg-amber-400" };
   }
 }
 
@@ -295,7 +298,7 @@ export function TasksDrawer({
           <h2 className="text-sm font-semibold text-zinc-100 truncate">
             Background Tasks &amp; Schedules
           </h2>
-          <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-white/[0.06] text-zinc-300 border border-white/[0.08] whitespace-nowrap shrink-0">
+          <span className="text-[11px] font-mono text-zinc-400 whitespace-nowrap shrink-0">
             {runningCount} running · {activeSchedCount} scheduled
           </span>
         </div>
@@ -397,13 +400,19 @@ export function TasksDrawer({
                         >
                           <span
                             className={cn(
-                              "text-[10px] font-mono px-1.5 py-px rounded border uppercase",
-                              taskStatusBadge(t.status),
+                              "inline-flex items-center gap-1.5 text-[10px] font-mono uppercase",
+                              taskStatusMeta(t.status).text,
                             )}
                           >
+                            <span
+                              className={cn(
+                                "w-1.5 h-1.5 rounded-full",
+                                taskStatusMeta(t.status).dot,
+                              )}
+                            />
                             {t.status}
                           </span>
-                          <span className="text-[10px] font-mono px-1.5 py-px rounded bg-white/[0.05] text-zinc-400">
+                          <span className="text-[10px] font-mono text-zinc-500">
                             {t.tty ? "PTY" : t.kind === "daemon" ? "Daemon" : "Cmd"}
                           </span>
                           <span className="text-[11px] font-mono text-zinc-500 truncate">
@@ -486,13 +495,19 @@ export function TasksDrawer({
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span
                           className={cn(
-                            "text-[10px] font-mono px-1.5 py-px rounded border uppercase",
-                            scheduleStatusBadge(j.status),
+                            "inline-flex items-center gap-1.5 text-[10px] font-mono uppercase",
+                            scheduleStatusMeta(j.status).text,
                           )}
                         >
+                          <span
+                            className={cn(
+                              "w-1.5 h-1.5 rounded-full",
+                              scheduleStatusMeta(j.status).dot,
+                            )}
+                          />
                           {j.status}
                         </span>
-                        <span className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-px rounded bg-white/[0.05] text-zinc-400">
+                        <span className="inline-flex items-center gap-1 text-[10px] font-mono text-zinc-500">
                           <Clock className="w-2.5 h-2.5" />
                           {j.kind}
                         </span>

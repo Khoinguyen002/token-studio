@@ -1000,14 +1000,14 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
   const statusPill = (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-medium border shrink-0",
+        "inline-flex items-center gap-1.5 text-[10.5px] font-medium shrink-0",
         phase === "live"
-          ? "bg-emerald-500/12 text-emerald-300 border-emerald-400/25"
+          ? "text-emerald-300"
           : phase === "connecting"
-            ? "bg-amber-500/12 text-amber-200 border-amber-400/25"
+            ? "text-amber-300"
             : phase === "error"
-              ? "bg-rose-500/12 text-rose-300 border-rose-400/25"
-              : "bg-white/[0.04] text-zinc-400 border-white/[0.08]",
+              ? "text-rose-300"
+              : "text-zinc-400",
       )}
     >
       <span

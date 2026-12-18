@@ -206,9 +206,7 @@ function DomainSubTabs({
             <Icon className={`w-3.5 h-3.5 transition-colors duration-200 ${active ? "text-amber-400" : "text-zinc-500"}`} />
             <span>{item.label}</span>
             {item.badge && (
-              <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
-                {item.badge}
-              </span>
+              <span className="text-[10px] font-mono text-zinc-500">{item.badge}</span>
             )}
           </Button>
         );
@@ -889,9 +887,7 @@ export function SettingsModal({
                 <Icon className={`w-3.5 h-3.5 transition-colors duration-200 ${active ? "text-amber-400" : "text-zinc-500"}`} />
                 <span>{t.label}</span>
                 {t.badge && (
-                  <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
-                    {t.badge}
-                  </span>
+                  <span className="text-[10px] font-mono text-zinc-500">{t.badge}</span>
                 )}
               </Button>
             );
@@ -1307,7 +1303,7 @@ export function SettingsModal({
                               {projInheritModel ? (
                                 <span
                                   title={projInheritedSummary.fullText}
-                                  className="inline-flex items-center gap-1.5 text-[11px] font-mono text-zinc-300 px-2 py-0.5 rounded-md bg-agy-code/80 border border-white/[0.06] truncate max-w-64"
+                                  className="inline-flex items-center gap-1.5 text-[11px] font-mono text-zinc-300 truncate max-w-64"
                                 >
                                   <DefaultProviderLogo
                                     adapterId={projInheritedSelection.adapterId}
@@ -1316,9 +1312,7 @@ export function SettingsModal({
                                   <span className="truncate">{projInheritedSummary.fullText}</span>
                                 </span>
                               ) : (
-                                <span className="text-[10px] font-mono px-2 py-0.5 rounded-full border bg-amber-500/15 border-amber-400/35 text-amber-300">
-                                  Custom
-                                </span>
+                                <span className="text-[10px] font-mono text-amber-300">Custom</span>
                               )}
                             </div>
 
@@ -1389,16 +1383,27 @@ export function SettingsModal({
                                 </span>
                               </label>
                               <span
-                                className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+                                className={`inline-flex items-center gap-1.5 text-[10px] font-mono ${
                                   projComposedPrompt
                                     ? projInheritPrompt && projPromptOverride.trim()
-                                      ? "bg-amber-500/15 border-amber-400/35 text-amber-300"
+                                      ? "text-amber-300"
                                       : projInheritPrompt
-                                        ? "bg-white/[0.04] border-white/[0.08] text-zinc-400"
-                                        : "bg-amber-500/15 border-amber-400/35 text-amber-300"
-                                    : "bg-rose-500/10 border-rose-400/30 text-rose-300"
+                                        ? "text-zinc-400"
+                                        : "text-amber-300"
+                                    : "text-rose-300"
                                 }`}
                               >
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full ${
+                                    projComposedPrompt
+                                      ? projInheritPrompt && projPromptOverride.trim()
+                                        ? "bg-amber-400"
+                                        : projInheritPrompt
+                                          ? "bg-zinc-500"
+                                          : "bg-amber-400"
+                                      : "bg-rose-400"
+                                  }`}
+                                />
                                 {projInheritPrompt
                                   ? projPromptOverride.trim()
                                     ? "Global + Project"
@@ -1566,7 +1571,7 @@ export function SettingsModal({
                       {nodeInheritModel ? (
                         <span
                           title={globalDefaultSummary.fullText}
-                          className="inline-flex items-center gap-1.5 text-[11px] font-mono text-zinc-300 px-2 py-0.5 rounded-md bg-agy-code/80 border border-white/[0.06] truncate max-w-52"
+                          className="inline-flex items-center gap-1.5 text-[11px] font-mono text-zinc-300 truncate max-w-52"
                         >
                           <DefaultProviderLogo
                             adapterId={defaultSelection.adapterId}
@@ -1575,9 +1580,7 @@ export function SettingsModal({
                           <span className="truncate">{globalDefaultSummary.fullText}</span>
                         </span>
                       ) : (
-                        <span className="text-[10px] font-mono px-2 py-0.5 rounded-full border bg-amber-500/15 border-amber-400/35 text-amber-300">
-                          Custom
-                        </span>
+                        <span className="text-[10px] font-mono text-amber-300">Custom</span>
                       )}
                     </div>
 

@@ -318,12 +318,13 @@ function ConnectDevicePanel({
             {joinInfo && (
               <span
                 className={cn(
-                  "px-2 py-0.5 rounded-full border text-[10.5px] font-mono",
-                  expired
-                    ? "bg-rose-500/10 border-rose-400/25 text-rose-300"
-                    : "bg-emerald-500/10 border-emerald-400/25 text-emerald-300",
+                  "inline-flex items-center gap-1.5 text-[10.5px] font-mono",
+                  expired ? "text-rose-300" : "text-emerald-300",
                 )}
               >
+                <span
+                  className={cn("w-1.5 h-1.5 rounded-full", expired ? "bg-rose-400" : "bg-emerald-400")}
+                />
                 {expired ? "token hết hạn" : `còn ${mm}:${String(ss).padStart(2, "0")}`}
               </span>
             )}
@@ -1209,7 +1210,7 @@ export function NodesModal({
           </div>
 
           {hub?.reachable && hub.version && (
-            <span className="hidden lg:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-white/[0.07] bg-agy-surface text-[10.5px] font-mono text-zinc-400">
+            <span className="hidden lg:inline-flex items-center gap-1.5 text-[10.5px] font-mono text-zinc-400">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
               sf hub {formatVersion(hub.version)}
             </span>
@@ -1422,12 +1423,16 @@ export function NodesModal({
                         <code className="text-[10.5px] font-mono text-zinc-400">{relay.id}</code>
                         <span
                           className={cn(
-                            "text-[10px] px-1.5 py-0.5 rounded-full border font-mono",
-                            relay.online
-                              ? "bg-emerald-500/10 text-emerald-300 border-emerald-400/25"
-                              : "bg-white/[0.04] text-zinc-400 border-white/[0.08]",
+                            "inline-flex items-center gap-1.5 text-[10px] font-mono",
+                            relay.online ? "text-emerald-300" : "text-zinc-400",
                           )}
                         >
+                          <span
+                            className={cn(
+                              "w-1.5 h-1.5 rounded-full",
+                              relay.online ? "bg-emerald-400" : "bg-zinc-500",
+                            )}
+                          />
                           {relay.online ? "online" : "offline"}
                         </span>
                       </div>
@@ -1612,9 +1617,7 @@ export function NodesModal({
                         {node.name}
                       </span>
                       {node.isVps && (
-                        <span className="text-[9.5px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400 shrink-0">
-                          VPS
-                        </span>
+                        <span className="text-[9.5px] font-mono text-zinc-500 shrink-0">VPS</span>
                       )}
                       {node.online && node.keyringLocked === true && (
                         <span title="GNOME keyring locked">
@@ -1701,10 +1704,16 @@ export function NodesModal({
                           {selectedPowerMeta && (
                             <span
                               className={cn(
-                                "text-[10.5px] font-mono px-2 py-0.5 rounded-full border shrink-0",
+                                "inline-flex items-center gap-1.5 text-[10.5px] font-mono shrink-0",
                                 selectedPowerMeta.badgeClass,
                               )}
                             >
+                              <span
+                                className={cn(
+                                  "w-1.5 h-1.5 rounded-full",
+                                  selectedPowerMeta.dotClass,
+                                )}
+                              />
                               {selectedPowerMeta.label}
                             </span>
                           )}

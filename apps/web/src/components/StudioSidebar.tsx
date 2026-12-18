@@ -682,7 +682,7 @@ export function StudioSidebar({
 
         {((s.runningTaskCount ?? 0) > 0 || (s.activeScheduleCount ?? 0) > 0) && (
           <span
-            className="shrink-0 inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-px rounded-full bg-amber-500/15 text-amber-300 border border-amber-400/25"
+            className="shrink-0 inline-flex items-center gap-1 text-[10px] font-mono text-amber-300"
             title={`${s.runningTaskCount ?? 0} background task(s), ${s.activeScheduleCount ?? 0} schedule(s)`}
           >
             <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
@@ -820,7 +820,7 @@ export function StudioSidebar({
           {concurrencyBadge.show && (
             <div
               title={concurrencyBadge.title}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/12 border border-amber-400/25 text-[10px] font-mono text-amber-300"
+              className="inline-flex items-center gap-1 text-[10px] font-mono text-amber-300"
             >
               <Loader2 className="w-3 h-3 animate-spin" />
               {concurrencyBadge.queued > 0 && <span>{concurrencyBadge.queued}</span>}
@@ -877,7 +877,7 @@ export function StudioSidebar({
             {concurrencyBadge.show && (
               <span
                 title={concurrencyBadge.title}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-amber-400/25 bg-amber-500/12 text-[10px] font-mono text-amber-300 shrink-0"
+                className="inline-flex items-center gap-1 text-[10px] font-mono text-amber-300 shrink-0"
               >
                 <Loader2 className="w-3 h-3 animate-spin" />
                 <span>Queue{concurrencyBadge.queued > 0 ? ` ${concurrencyBadge.queued}` : ""}</span>
@@ -983,17 +983,10 @@ export function StudioSidebar({
                         {n.name}
                       </span>
                       {n.isVps && (
-                        <span className="text-[9.5px] font-mono px-1.5 py-px rounded-full bg-amber-500/15 text-amber-300 border border-amber-400/25 shrink-0">
-                          VPS
-                        </span>
+                        <span className="text-[9.5px] font-mono text-amber-300 shrink-0">VPS</span>
                       )}
                       {n.powerState && n.powerState !== "active" && n.powerState !== "offline" && (
-                        <span
-                          className={cn(
-                            "text-[9.5px] font-mono px-1.5 py-px rounded-full border shrink-0",
-                            pm.badgeClass,
-                          )}
-                        >
+                        <span className={cn("text-[9.5px] font-mono shrink-0", pm.badgeClass)}>
                           {pm.label}
                         </span>
                       )}
@@ -1291,7 +1284,7 @@ export function StudioSidebar({
                         {proj.name}
                       </span>
                       {activeInProj > 0 && (
-                        <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-amber-500/20 text-amber-300 shrink-0">
+                        <span className="text-[10px] font-mono text-amber-300 shrink-0">
                           {activeInProj}
                         </span>
                       )}
