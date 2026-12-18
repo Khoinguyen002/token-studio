@@ -1,8 +1,10 @@
 import type { OpenAiCompatPreset, OpenAiCompatProviderId } from "@studio/protocol";
 import { alibabaAdapter } from "./alibaba.js";
 import { customAdapter } from "./custom.js";
+import { gamikeyAdapter } from "./gamikey.js";
 import { openaiAdapter } from "./openai.js";
 import { openrouterAdapter } from "./openrouter.js";
+import { staliAdapter } from "./stali.js";
 import {
   buildOpenAiAuthHeaders,
   domainMatchesHost,
@@ -37,6 +39,8 @@ export const OPENAI_COMPAT_GATEWAY_ADAPTERS: readonly OpenAiCompatGatewayAdapter
   alibabaAdapter,
   openrouterAdapter,
   openaiAdapter,
+  staliAdapter,
+  gamikeyAdapter,
   customAdapter,
 ];
 

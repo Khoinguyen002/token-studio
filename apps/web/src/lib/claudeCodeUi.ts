@@ -67,7 +67,7 @@ export const FALLBACK_CLAUDE_PRESETS: ClaudeProviderPreset[] = [
       inlinePricing: false,
       webPricing: true,
       balanceQuota: true,
-      webSearch: true,
+      webSearch: false,
       customHeaders: false,
     },
   },
@@ -77,7 +77,7 @@ export const FALLBACK_CLAUDE_PRESETS: ClaudeProviderPreset[] = [
     description: "Gamikey AI Gateway (giá & balance USD)",
     defaultBaseUrl: "https://ai.gamikey.com",
     defaultAuthMode: "auth-token",
-    tokenPlaceholder: "sk-...",
+    tokenPlaceholder: "sk-gk-...",
     capabilities: {
       modelsApi: true,
       inlinePricing: false,

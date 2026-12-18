@@ -186,7 +186,7 @@ export class SubagentMcpServer {
             type: "string",
             enum: ["agy-acp", "codex-openai", "claude-code", "codex"],
             description:
-              "Optional filter to inspect only one provider (supports Anthropic Compat aliases like openrouter, stali, gamikey, anthropic, and OpenAI Compat aliases like alibaba, dashscope, openrouter-openai, openai-api).",
+              "Optional filter to inspect only one provider (supports Anthropic Compat aliases like openrouter, stali, gamikey, anthropic, and OpenAI Compat aliases like alibaba, dashscope, openrouter-openai, openai-api, stali-openai, gamikey-openai).",
           },
           refresh: {
             type: "boolean",

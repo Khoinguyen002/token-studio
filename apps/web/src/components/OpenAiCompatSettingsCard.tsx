@@ -718,7 +718,7 @@ export function OpenAiCompatSettingsCard({
               )}
             </div>
             <p className="text-[10.5px] text-zinc-500 mt-0.5">
-              Codex CLI · Đa profile (Alibaba Token Plan, OpenRouter, OpenAI, Custom)
+              Codex CLI · Đa profile (Alibaba Token Plan, OpenRouter, OpenAI, Stali, Gamikey, Custom)
             </p>
           </div>
         </div>
@@ -758,7 +758,7 @@ export function OpenAiCompatSettingsCard({
       {profiles.length === 0 ? (
         <div className="rounded-xl bg-agy-sidebar/65 border border-dashed border-white/[0.1] px-3 py-4 text-center space-y-2">
           <div className="text-xs text-zinc-400">
-            Chưa có profile OpenAI Compat nào. Thêm Alibaba Token Plan, OpenRouter, OpenAI hoặc Custom Proxy để dùng trong Codex CLI.
+            Chưa có profile OpenAI Compat nào. Thêm Alibaba Token Plan, OpenRouter, OpenAI, Stali, Gamikey hoặc Custom Proxy để dùng trong Codex CLI.
           </div>
           <Button
             size="sm"

@@ -76,7 +76,7 @@ let cachedStaliPricing: {
   byLowerId: Map<string, ClaudePricingEntry>;
 } | null = null;
 
-async function loadStaliPricing(ctx: ClaudeLoadPricingContext): Promise<Map<string, ClaudePricingEntry>> {
+export async function loadStaliPricing(ctx: ClaudeLoadPricingContext): Promise<Map<string, ClaudePricingEntry>> {
   const url = ctx.pricingPageUrlOverride || STALI_PRICING_URL;
   if (
     !ctx.force &&

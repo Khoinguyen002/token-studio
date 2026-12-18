@@ -15,7 +15,7 @@ import {
 
 test("OpenAI Compat gateway registry, detection, presets, and aliases behave consistently", () => {
   const ids = OPENAI_COMPAT_GATEWAY_ADAPTERS.map((a) => a.id);
-  assert.deepEqual(ids, ["alibaba", "openrouter", "openai", "custom"]);
+  assert.deepEqual(ids, ["alibaba", "openrouter", "openai", "stali", "gamikey", "custom"]);
 
   assert.equal(
     detectOpenAiCompatProviderId("https://coding-intl.dashscope.aliyuncs.com/v1"),
@@ -27,7 +27,11 @@ test("OpenAI Compat gateway registry, detection, presets, and aliases behave con
   );
   assert.equal(detectOpenAiCompatProviderId("https://openrouter.ai/api/v1"), "openrouter");
   assert.equal(detectOpenAiCompatProviderId("https://api.openai.com/v1"), "openai");
+  assert.equal(detectOpenAiCompatProviderId("https://api.stali.vn/v1"), "stali");
+  assert.equal(detectOpenAiCompatProviderId("https://ai.gamikey.com/v1"), "gamikey");
   assert.equal(detectOpenAiCompatProviderId("https://evilopenrouter.ai/v1"), "custom");
+  assert.equal(detectOpenAiCompatProviderId("https://evilstali.vn/v1"), "custom");
+  assert.equal(detectOpenAiCompatProviderId("https://evilgamikey.com/v1"), "custom");
   assert.equal(detectOpenAiCompatProviderId("http://127.0.0.1:4000/v1"), "custom");
 
   // Known host overrides mismatched explicit providerId; unknown host respects explicit providerId
@@ -39,10 +43,18 @@ test("OpenAI Compat gateway registry, detection, presets, and aliases behave con
     resolveOpenAiCompatGatewayAdapter("http://127.0.0.1:4000/v1", "openrouter").id,
     "openrouter",
   );
+  assert.equal(
+    resolveOpenAiCompatGatewayAdapter("http://127.0.0.1:4000/v1", "stali").id,
+    "stali",
+  );
+  assert.equal(
+    resolveOpenAiCompatGatewayAdapter("http://127.0.0.1:4000/v1", "gamikey").id,
+    "gamikey",
+  );
   assert.equal(resolveOpenAiCompatGatewayAdapter("http://127.0.0.1:4000/v1").id, "custom");
 
   const presets = getOpenAiCompatProviderPresets();
-  assert.equal(presets.length, 4);
+  assert.equal(presets.length, 6);
 
   const orPreset = presets.find((p) => p.id === "openrouter");
   assert.equal(orPreset?.defaultBaseUrl, "https://openrouter.ai/api/v1");
@@ -58,12 +70,32 @@ test("OpenAI Compat gateway registry, detection, presets, and aliases behave con
   assert.equal(alibabaPreset?.capabilities.webSearch, true);
   assert.equal(alibabaPreset?.capabilities.balanceQuota, false);
 
+  const staliPreset = presets.find((p) => p.id === "stali");
+  assert.equal(staliPreset?.defaultBaseUrl, "https://api.stali.vn/v1");
+  assert.equal(staliPreset?.tokenPlaceholder, "sk-stali-...");
+  assert.equal(staliPreset?.capabilities.inlinePricing, true);
+  assert.equal(staliPreset?.capabilities.balanceQuota, true);
+  assert.equal(staliPreset?.capabilities.webSearch, true);
+
+  const gamikeyPreset = presets.find((p) => p.id === "gamikey");
+  assert.equal(gamikeyPreset?.defaultBaseUrl, "https://ai.gamikey.com/v1");
+  assert.equal(gamikeyPreset?.tokenPlaceholder, "sk-gk-...");
+  assert.equal(gamikeyPreset?.capabilities.inlinePricing, false);
+  assert.equal(gamikeyPreset?.capabilities.balanceQuota, true);
+  assert.equal(gamikeyPreset?.capabilities.webSearch, true);
+
   const aliases = getOpenAiCompatProviderAliases();
   assert.equal(aliases.get("alibaba"), "alibaba");
   assert.equal(aliases.get("token-plan"), "alibaba");
   assert.equal(aliases.get("openrouter-openai"), "openrouter");
   assert.equal(aliases.get("or-openai"), "openrouter");
   assert.equal(aliases.get("openai-api"), "openai");
+  assert.equal(aliases.get("stali-openai"), "stali");
+  assert.equal(aliases.get("stali-codex"), "stali");
+  assert.equal(aliases.get("stali"), undefined);
+  assert.equal(aliases.get("gamikey-openai"), "gamikey");
+  assert.equal(aliases.get("gamikey-codex"), "gamikey");
+  assert.equal(aliases.get("gamikey"), undefined);
 });
 
 test("openrouterAdapter normalizes baseUrl, injects headers, validates via /key, parses models & balance", async () => {
@@ -251,6 +283,337 @@ test("openrouterAdapter normalizes baseUrl, injects headers, validates via /key,
   assert.equal(q3.limitUsd, null);
   assert.equal(q3.remainingUsd, null);
   assert.equal(q3.spentUsd, 4.25);
+});
+
+test("staliAdapter (OpenAI Compat) normalizes baseUrl, tests via billing subscription, filters non-responses models, parses VND & web pricing, and fetches balance", async () => {
+  const stali = getOpenAiCompatGatewayAdapterById("stali");
+  assert.equal(stali.normalizeBaseUrl?.("https://api.stali.vn"), "https://api.stali.vn/v1");
+  assert.equal(
+    stali.normalizeBaseUrl?.("https://api.stali.vn/v1/responses"),
+    "https://api.stali.vn/v1",
+  );
+  assert.ok((stali.getStarterModels?.() ?? []).length > 0);
+
+  const badTest = await stali.testConnection({
+    baseUrl: "https://api.stali.vn/v1",
+    apiKey: "sk-stali-bad",
+    extraHeaders: {},
+    fetchImpl: async (url) => {
+      assert.equal(String(url), "https://api.stali.vn/v1/dashboard/billing/subscription");
+      return new Response(JSON.stringify({ error: { message: "Unauthorized" } }), { status: 401 });
+    },
+  });
+  assert.equal(badTest.ok, false);
+  assert.equal(badTest.httpStatus, 401);
+
+  const goodTest = await stali.testConnection({
+    baseUrl: "https://api.stali.vn/v1",
+    apiKey: "sk-stali-good",
+    extraHeaders: {},
+    fetchImpl: async (url) => {
+      assert.equal(String(url), "https://api.stali.vn/v1/dashboard/billing/subscription");
+      return new Response(JSON.stringify({ hard_limit_usd: 100 }), { status: 200 });
+    },
+  });
+  assert.equal(goodTest.ok, true);
+
+  const staliPricingRow = (id, unit, price, min, ctx) =>
+    `<tr><td><code>${id}</code></td><td>Name</td><td>gpt</td><td>${unit}</td><td>${price}</td><td>${min}</td><td>${ctx}</td><td>openai</td></tr>`;
+  const mockStaliPricingHtml = `<table><tbody>${staliPricingRow("claude-sonnet-5-5", "1M token", "7.700 ST/1M tok", "100 ST", "1M")}</tbody></table>`;
+
+  const fetchRes = await stali.fetchModels({
+    baseUrl: "https://api.stali.vn/v1",
+    apiKey: "sk-stali-good",
+    extraHeaders: {},
+    pricingPageUrlOverride: "https://mock.stali.local/vi/pricing?test=openai-compat",
+    fetchImpl: async (url) => {
+      const s = String(url);
+      if (s === "https://api.stali.vn/v1/models") {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "req/banana-2",
+                name: "Banana 2",
+                supported_endpoint_types: ["images"],
+                architecture: { output_modalities: ["image"] },
+              },
+              {
+                id: "st1/veo-3.1",
+                name: "Veo 3.1",
+                supported_endpoint_types: ["videos"],
+                architecture: { output_modalities: ["video"] },
+              },
+              {
+                id: "req/text-embedding-3-large",
+                name: "Text Embedding",
+                supported_endpoint_types: ["embeddings"],
+                architecture: { output_modalities: ["embeddings"] },
+              },
+              {
+                id: "grok-stt",
+                name: "Grok STT",
+                supported_endpoint_types: ["audio"],
+                architecture: { output_modalities: ["text"] },
+              },
+              {
+                id: "claude-sonnet-5-5",
+                name: "Claude Sonnet 5.5",
+                supported_endpoint_types: ["openai", "anthropic", "openai-response"],
+                architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+                capabilities: { reasoning: true, vision: true },
+              },
+              {
+                id: "req/gpt-5.4",
+                name: "GPT-5.4 (Req)",
+                context_length: 1_050_000,
+                supported_endpoint_types: ["openai", "openai-response"],
+                architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+                capabilities: { reasoning: true, vision: true },
+                pricing_vnd: { min_per_request: 1450, per_mtok: null, per_request: 1450 },
+              },
+              {
+                id: "gpt-6.3-astra",
+                name: "GPT 6.3 Astra",
+                context_length: 1_050_000,
+                supported_endpoint_types: ["openai", "openai-response"],
+                architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+                capabilities: { reasoning: true, vision: true },
+                pricing_vnd: { min_per_request: 300, per_mtok: 26800, per_request: null },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (s === "https://mock.stali.local/vi/pricing?test=openai-compat") {
+        return new Response(mockStaliPricingHtml, { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  assert.equal(fetchRes.ok, true);
+  assert.deepEqual(
+    fetchRes.models.map((m) => m.id),
+    ["gpt-6.3-astra", "claude-sonnet-5-5", "req/gpt-5.4"],
+  );
+  assert.equal(fetchRes.pricingSource, "mixed");
+  assert.equal(fetchRes.pricingSourceLabel, "Stali");
+  assert.equal(fetchRes.pricedModelsCount, 3);
+
+  const astra = fetchRes.models.find((m) => m.id === "gpt-6.3-astra");
+  assert.equal(astra?.supportsReasoningEffort, true);
+  assert.equal(astra?.supportsVision, true);
+  assert.equal(astra?.pricing?.inputPerMillion, 26800);
+  assert.equal(astra?.pricing?.minChargePerCall, 300);
+  assert.equal(astra?.pricing?.currency, "VND");
+  assert.equal(astra?.pricing?.source, "api");
+
+  const reqGpt = fetchRes.models.find((m) => m.id === "req/gpt-5.4");
+  assert.equal(reqGpt?.pricing?.perRequest, 1450);
+  assert.equal(reqGpt?.pricing?.currency, "VND");
+  assert.equal(reqGpt?.pricing?.source, "api");
+
+  const sonnet = fetchRes.models.find((m) => m.id === "claude-sonnet-5-5");
+  assert.equal(sonnet?.pricing?.inputPerMillion, 7700);
+  assert.equal(sonnet?.pricing?.source, "web");
+  assert.equal(sonnet?.contextWindow, 1_000_000);
+
+  const balUrls = [];
+  const bal = await stali.fetchBalance({
+    baseUrl: "https://api.stali.vn/v1",
+    apiKey: "sk-stali-good",
+    extraHeaders: {},
+    fetchImpl: async (url) => {
+      const s = String(url);
+      balUrls.push(s);
+      if (s === "https://api.stali.vn/v1/dashboard/billing/subscription") {
+        return new Response(JSON.stringify({ hard_limit_usd: 50 }), { status: 200 });
+      }
+      if (s.startsWith("https://api.stali.vn/v1/dashboard/billing/usage")) {
+        return new Response(JSON.stringify({ total_usage: 1200 }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  assert.equal(bal.available, true);
+  assert.equal(bal.limitUsd, 50);
+  assert.equal(bal.spentUsd, 12);
+  assert.equal(bal.remainingUsd, 38);
+  assert.ok(balUrls.every((u) => !u.includes("/v1/v1")));
+});
+
+test("gamikeyAdapter (OpenAI Compat) normalizes baseUrl, validates via balance/subscription, keeps reasoning enabled on text models, enriches web pricing, and fetches balance", async () => {
+  const gamikey = getOpenAiCompatGatewayAdapterById("gamikey");
+  assert.equal(gamikey.normalizeBaseUrl?.("https://ai.gamikey.com"), "https://ai.gamikey.com/v1");
+  assert.ok((gamikey.getStarterModels?.() ?? []).length > 0);
+
+  const badTest = await gamikey.testConnection({
+    baseUrl: "https://ai.gamikey.com/v1",
+    apiKey: "sk-gk-bad",
+    extraHeaders: {},
+    fetchImpl: async (url) => {
+      assert.equal(String(url), "https://ai.gamikey.com/v1/gamikey/balance");
+      return new Response(JSON.stringify({ error: { message: "Invalid key" } }), { status: 401 });
+    },
+  });
+  assert.equal(badTest.ok, false);
+  assert.equal(badTest.httpStatus, 401);
+
+  const goodNativeTest = await gamikey.testConnection({
+    baseUrl: "https://ai.gamikey.com/v1",
+    apiKey: "sk-gk-good",
+    extraHeaders: {},
+    fetchImpl: async (url) => {
+      assert.equal(String(url), "https://ai.gamikey.com/v1/gamikey/balance");
+      return new Response(JSON.stringify({ object: "gamikey.balance", remaining_usd: 15 }), {
+        status: 200,
+      });
+    },
+  });
+  assert.equal(goodNativeTest.ok, true);
+
+  const fallbackSubUrls = [];
+  const fallbackSubTest = await gamikey.testConnection({
+    baseUrl: "https://ai.gamikey.com/v1",
+    apiKey: "sk-gk-good",
+    extraHeaders: {},
+    fetchImpl: async (url) => {
+      const s = String(url);
+      fallbackSubUrls.push(s);
+      if (s === "https://ai.gamikey.com/v1/gamikey/balance") {
+        return new Response("Not Found", { status: 404 });
+      }
+      if (s === "https://ai.gamikey.com/v1/dashboard/billing/subscription") {
+        return new Response(JSON.stringify({ hard_limit_usd: 30 }), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  });
+  assert.equal(fallbackSubTest.ok, true);
+  assert.deepEqual(fallbackSubUrls, [
+    "https://ai.gamikey.com/v1/gamikey/balance",
+    "https://ai.gamikey.com/v1/dashboard/billing/subscription",
+  ]);
+
+  const mockGamikeyPricingHtml = `
+    <div class="rt-row">
+      <span class="mono">gpt-6.3-astra</span>
+      <span data-l="Ngữ cảnh">1.05M</span>
+      <span data-l="Vào">0,85</span>
+      <span data-l="Ra">4,20</span>
+      <span data-l="Đọc cache">0,08</span>
+      <span data-l="Ghi cache">—</span>
+    </div>
+    <button>close</button>
+  `;
+
+  const fetchRes = await gamikey.fetchModels({
+    baseUrl: "https://ai.gamikey.com/v1",
+    apiKey: "sk-gk-good",
+    extraHeaders: {},
+    pricingPageUrlOverride: "https://mock.gamikey.local/bang-gia?test=openai-compat",
+    fetchImpl: async (url) => {
+      const s = String(url);
+      if (s === "https://ai.gamikey.com/v1/models") {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: "gpt-realtime", architecture: { output_modalities: ["text", "audio"] } },
+              { id: "gpt-4o-transcribe", architecture: { output_modalities: ["text"] } },
+              { id: "grok-stt", architecture: { output_modalities: ["text"] } },
+              { id: "grok-voice-3.0", architecture: { output_modalities: ["audio"] } },
+              { id: "gpt-image-2", architecture: { output_modalities: ["image"] } },
+              { id: "kling-3.0", architecture: { output_modalities: ["video"] } },
+              {
+                id: "deepseek-v4.1-flash",
+                name: "DeepSeek V4.1 Flash",
+                context_length: 1_000_000,
+                supported_parameters: ["max_tokens", "tools", "tool_choice"],
+                architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+              },
+              {
+                id: "gpt-6.3-astra",
+                name: "GPT-6.3 Astra",
+                context_length: 0,
+                supported_parameters: ["max_tokens", "tools", "tool_choice"],
+                architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (s === "https://mock.gamikey.local/bang-gia?test=openai-compat") {
+        return new Response(mockGamikeyPricingHtml, { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  assert.equal(fetchRes.ok, true);
+  assert.deepEqual(
+    fetchRes.models.map((m) => m.id),
+    ["gpt-6.3-astra", "deepseek-v4.1-flash"],
+  );
+  assert.equal(fetchRes.pricingSource, "web");
+  assert.equal(fetchRes.pricingSourceLabel, "Gamikey");
+  assert.equal(fetchRes.pricedModelsCount, 1);
+
+  const astra = fetchRes.models.find((m) => m.id === "gpt-6.3-astra");
+  assert.equal(astra?.supportsReasoningEffort, true);
+  assert.equal(astra?.contextWindow, 1_050_000);
+  assert.equal(astra?.pricing?.inputPerMillion, 0.85);
+  assert.equal(astra?.pricing?.outputPerMillion, 4.2);
+  assert.equal(astra?.pricing?.cacheReadPerMillion, 0.08);
+  assert.equal(astra?.pricing?.providerId, "gamikey");
+
+  const bal1Urls = [];
+  const balNative = await gamikey.fetchBalance({
+    baseUrl: "https://ai.gamikey.com/v1",
+    apiKey: "sk-gk-good",
+    extraHeaders: {},
+    fetchImpl: async (url) => {
+      const s = String(url);
+      bal1Urls.push(s);
+      return new Response(
+        JSON.stringify({ object: "gamikey.balance", limit_usd: 25, spent_usd: 5, remaining_usd: 20 }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(balNative.available, true);
+  assert.equal(balNative.source, "gamikey-balance");
+  assert.equal(balNative.remainingUsd, 20);
+  assert.deepEqual(bal1Urls, ["https://ai.gamikey.com/v1/gamikey/balance"]);
+
+  const bal2Urls = [];
+  const balFallback = await gamikey.fetchBalance({
+    baseUrl: "https://ai.gamikey.com/v1",
+    apiKey: "sk-gk-good",
+    extraHeaders: {},
+    fetchImpl: async (url) => {
+      const s = String(url);
+      bal2Urls.push(s);
+      if (s === "https://ai.gamikey.com/v1/gamikey/balance") {
+        return new Response("Not Found", { status: 404 });
+      }
+      if (s === "https://ai.gamikey.com/v1/dashboard/billing/subscription") {
+        return new Response(JSON.stringify({ hard_limit_usd: 40 }), { status: 200 });
+      }
+      if (s.startsWith("https://ai.gamikey.com/v1/dashboard/billing/usage")) {
+        return new Response(JSON.stringify({ total_usage: 1000 }), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  });
+  assert.equal(balFallback.available, true);
+  assert.equal(balFallback.source, "billing-subscription");
+  assert.equal(balFallback.limitUsd, 40);
+  assert.equal(balFallback.spentUsd, 10);
+  assert.equal(balFallback.remainingUsd, 30);
+  assert.ok(bal2Urls.every((u) => !u.includes("/v1/v1")));
 });
 
 test("alibabaAdapter, openaiAdapter, customAdapter, and security validators work correctly", async () => {

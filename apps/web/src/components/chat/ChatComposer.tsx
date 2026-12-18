@@ -3135,7 +3135,7 @@ export const ChatComposer = memo(function ChatComposer({
                             <div>
                               {!openAiCompatStatus.installed
                                 ? "Cài Codex CLI (`@openai/codex`) trên Hub server để dùng OpenAI Compat."
-                                : "Thêm profile Alibaba Token Plan / OpenRouter / OpenAI / Custom trong Settings để dùng OpenAI Compat."}
+                                : "Thêm profile Alibaba Token Plan / OpenRouter / OpenAI / Stali / Gamikey / Custom trong Settings để dùng OpenAI Compat."}
                             </div>
                             <Button
                               variant="coastal"

@@ -956,6 +956,23 @@ export class OpenAiCompatService {
         if (starter && starter.length > 0) {
           existing.models = starter.map((m) => ({ ...m }));
         }
+      } else if (originChanged) {
+        existing.models = existing.models.map((m) => {
+          if (!m.pricing || m.pricing.source === "manual") return m;
+          const implied =
+            m.pricing.providerId ??
+            (m.pricing.source === "gamikey-web"
+              ? "gamikey"
+              : m.pricing.source === "stali-web"
+                ? "stali"
+                : undefined);
+          if (!implied || implied !== nextCreds.adapter.id) {
+            const copy = { ...m };
+            delete copy.pricing;
+            return copy;
+          }
+          return m;
+        });
       }
 
       const models = existing.models ?? [];

@@ -291,6 +291,7 @@ export function sanitizeClaudePricing(raw: unknown): ClaudeCodeModelPricing | un
       : undefined;
   const providerId =
     r.providerId === "anthropic" ||
+    r.providerId === "alibaba" ||
     r.providerId === "openrouter" ||
     r.providerId === "stali" ||
     r.providerId === "gamikey" ||

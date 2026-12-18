@@ -13,6 +13,7 @@ export interface OpenAiCompatGatewayContext {
   apiKey: string;
   extraHeaders: Record<string, string>;
   fetchImpl: typeof fetch;
+  pricingPageUrlOverride?: string;
   onRateLimit?: (retryAfterMs: number) => void;
 }
 

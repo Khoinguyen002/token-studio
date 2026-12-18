@@ -22,6 +22,8 @@ export const OpenAiCompatProviderIdSchema = z.enum([
   "alibaba",
   "openrouter",
   "openai",
+  "stali",
+  "gamikey",
   "custom",
 ]);
 export type OpenAiCompatProviderId = z.infer<typeof OpenAiCompatProviderIdSchema>;

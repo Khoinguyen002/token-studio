@@ -59,6 +59,36 @@ export const FALLBACK_OPENAI_COMPAT_PRESETS: OpenAiCompatPreset[] = [
     },
   },
   {
+    id: "stali",
+    label: "Stali",
+    description: "Stali AI Gateway (OpenAI Responses API, bảng giá ST / VND)",
+    defaultBaseUrl: "https://api.stali.vn/v1",
+    tokenPlaceholder: "sk-stali-...",
+    capabilities: {
+      modelsApi: true,
+      inlinePricing: true,
+      balanceQuota: true,
+      nightDiscount: false,
+      webSearch: true,
+      customHeaders: false,
+    },
+  },
+  {
+    id: "gamikey",
+    label: "Gamikey",
+    description: "Gamikey AI Gateway (OpenAI Responses API, giá & balance USD)",
+    defaultBaseUrl: "https://ai.gamikey.com/v1",
+    tokenPlaceholder: "sk-gk-...",
+    capabilities: {
+      modelsApi: true,
+      inlinePricing: false,
+      balanceQuota: true,
+      nightDiscount: false,
+      webSearch: true,
+      customHeaders: false,
+    },
+  },
+  {
     id: "custom",
     label: "Custom Proxy",
     description: "Gateway OpenAI Responses API tuỳ chỉnh (/v1/responses)",
@@ -107,6 +137,8 @@ export function detectClientOpenAiCompatProviderId(
     }
     if (host === "openrouter.ai" || host.endsWith(".openrouter.ai")) return "openrouter";
     if (host === "api.openai.com") return "openai";
+    if (host === "stali.vn" || host.endsWith(".stali.vn")) return "stali";
+    if (host === "gamikey.com" || host.endsWith(".gamikey.com")) return "gamikey";
     return "custom";
   } catch {
     return null;
@@ -123,6 +155,10 @@ export function getOpenAiCompatProviderBadgeStyle(
       return "bg-coastal-500/12 border-coastal-400/25 text-coastal-300";
     case "openai":
       return "bg-emerald-500/12 border-emerald-400/25 text-emerald-300";
+    case "stali":
+      return "bg-emerald-500/12 border-emerald-400/25 text-emerald-300";
+    case "gamikey":
+      return "bg-amber-500/12 border-amber-400/25 text-amber-300";
     default:
       return "bg-white/[0.06] border-white/[0.12] text-zinc-300";
   }
@@ -138,6 +174,10 @@ export function getOpenAiCompatProviderSolidBadgeStyle(
       return "bg-coastal-500 text-white";
     case "openai":
       return "bg-emerald-600 text-white";
+    case "stali":
+      return "bg-emerald-500 text-zinc-950";
+    case "gamikey":
+      return "bg-amber-400 text-zinc-950";
     default:
       return "bg-zinc-600 text-zinc-100";
   }
