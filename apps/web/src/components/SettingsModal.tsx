@@ -97,6 +97,8 @@ interface SettingsModalProps {
   claudeCodeStatus?: ClaudeCodeStatus | null;
   claudeCodeStatusLoading?: boolean;
   onRefreshClaudeCodeStatus?: (force?: boolean) => void;
+  claudeCodeQuotaLoading?: boolean;
+  onRefreshClaudeCodeQuota?: (force?: boolean, profileId?: string) => void;
   onClaudeCodeStatusChange?: (status: ClaudeCodeStatus) => void;
   nightDiscountActive: boolean;
   onRefreshModels?: () => Promise<void>;
@@ -225,6 +227,8 @@ export function SettingsModal({
   claudeCodeStatus = null,
   claudeCodeStatusLoading = false,
   onRefreshClaudeCodeStatus,
+  claudeCodeQuotaLoading = false,
+  onRefreshClaudeCodeQuota,
   onClaudeCodeStatusChange,
   nightDiscountActive,
   onRefreshModels,
@@ -1146,6 +1150,8 @@ export function SettingsModal({
                 claudeCodeStatus={claudeCodeStatus}
                 claudeCodeLoading={claudeCodeStatusLoading}
                 onRefreshClaudeCode={onRefreshClaudeCodeStatus}
+                claudeCodeQuotaLoading={claudeCodeQuotaLoading}
+                onRefreshClaudeCodeQuota={onRefreshClaudeCodeQuota}
                 onClaudeCodeStatusChange={onClaudeCodeStatusChange}
                 onSaved={onSaved}
                 onToast={onToast}

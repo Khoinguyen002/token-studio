@@ -4,11 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
-  CLAUDE_PROVIDER_ADAPTERS,
+  CLAUDE_GATEWAY_ADAPTERS,
   ClaudeCodeService,
+  detectClaudeProviderId,
   parseStaliAmount,
   parseStaliPricingHtml,
-  resolveClaudeProviderAdapter,
+  resolveClaudeGatewayAdapter,
   sanitizeClaudePricing,
 } from "../../dist/claude-code/service.js";
 import { invalidateStoredConfigCache, loadStoredConfig } from "../../dist/config.js";
@@ -44,7 +45,9 @@ test("parseStaliPricingHtml parses token, stali/, req/ and free/ 0 ST lanes", ()
       cacheWritePerMillion: 7700,
       minChargePerCall: 100,
       currency: "VND",
-      source: "stali-web",
+      source: "web",
+      sourceLabel: "Stali",
+      providerId: "stali",
     },
     contextWindow: 1_000_000,
   });
@@ -52,7 +55,13 @@ test("parseStaliPricingHtml parses token, stali/, req/ and free/ 0 ST lanes", ()
   assert.equal(map.get("stali/claude-sonnet-5-5-medium")?.pricing.inputPerMillion, 26800);
 
   const req = map.get("req/claude-sonnet-5-5");
-  assert.deepEqual(req?.pricing, { perRequest: 1200, currency: "VND", source: "stali-web" });
+  assert.deepEqual(req?.pricing, {
+    perRequest: 1200,
+    currency: "VND",
+    source: "web",
+    sourceLabel: "Stali",
+    providerId: "stali",
+  });
 
   const freeDs = map.get("free/deepseek-v4-flash");
   assert.deepEqual(freeDs, {
@@ -62,7 +71,9 @@ test("parseStaliPricingHtml parses token, stali/, req/ and free/ 0 ST lanes", ()
       cacheReadPerMillion: 0,
       cacheWritePerMillion: 0,
       currency: "VND",
-      source: "stali-web",
+      source: "web",
+      sourceLabel: "Stali",
+      providerId: "stali",
     },
     contextWindow: 1_000_000,
   });
@@ -70,13 +81,16 @@ test("parseStaliPricingHtml parses token, stali/, req/ and free/ 0 ST lanes", ()
   assert.equal(map.get("claude-haiku-4-5")?.contextWindow, 200_000);
 });
 
-test("resolveClaudeProviderAdapter matches by host", () => {
-  assert.equal(resolveClaudeProviderAdapter("https://api.stali.vn")?.id, "stali");
-  assert.equal(resolveClaudeProviderAdapter("https://ai.gamikey.com")?.id, "gamikey");
-  assert.equal(resolveClaudeProviderAdapter("https://api.anthropic.com"), undefined);
-  assert.equal(resolveClaudeProviderAdapter("https://evilstali.vn"), undefined);
-  assert.equal(resolveClaudeProviderAdapter("not a url"), undefined);
-  assert.equal(CLAUDE_PROVIDER_ADAPTERS.find((a) => a.id === "stali")?.balance, "none");
+test("detectClaudeProviderId and resolveClaudeGatewayAdapter match by host", () => {
+  assert.equal(detectClaudeProviderId("https://api.stali.vn"), "stali");
+  assert.equal(detectClaudeProviderId("https://ai.gamikey.com"), "gamikey");
+  assert.equal(detectClaudeProviderId("https://openrouter.ai/api"), "openrouter");
+  assert.equal(detectClaudeProviderId("https://api.anthropic.com"), "anthropic");
+  assert.equal(detectClaudeProviderId("https://evilstali.vn"), "custom");
+  assert.equal(detectClaudeProviderId("not a url"), "custom");
+  assert.equal(resolveClaudeGatewayAdapter("https://api.stali.vn").id, "stali");
+  assert.equal(resolveClaudeGatewayAdapter("https://custom.local", "openrouter").id, "openrouter");
+  assert.equal(CLAUDE_GATEWAY_ADAPTERS.find((a) => a.id === "stali")?.capabilities.webPricing, true);
 });
 
 test("sanitizeClaudePricing keeps perRequest-only pricing", () => {
@@ -165,13 +179,16 @@ test("ClaudeCodeService strips foreign web pricing on provider switch and force-
     assert.equal(pricingHits, 1);
 
     const sonnet1 = status1.models.find((m) => m.id === "claude-sonnet-5-5");
-    assert.equal(sonnet1?.pricing?.source, "stali-web");
+    assert.equal(sonnet1?.pricing?.source, "web");
+    assert.equal(sonnet1?.pricing?.sourceLabel, "Stali");
+    assert.equal(sonnet1?.pricing?.providerId, "stali");
     assert.equal(sonnet1?.pricing?.currency, "VND");
     assert.equal(sonnet1?.pricing?.inputPerMillion, 7700);
     assert.equal(sonnet1?.contextWindow, 1_000_000);
 
     const freeDs = status1.models.find((m) => m.id === "free/deepseek-v4-flash");
-    assert.equal(freeDs?.pricing?.source, "stali-web");
+    assert.equal(freeDs?.pricing?.source, "web");
+    assert.equal(freeDs?.pricing?.providerId, "stali");
     assert.equal(freeDs?.pricing?.currency, "VND");
     assert.equal(freeDs?.pricing?.inputPerMillion, 0);
 
@@ -191,17 +208,28 @@ test("ClaudeCodeService strips foreign web pricing on provider switch and force-
       8100,
     );
 
-    // 4. Switching to api.anthropic.com strips all stali-web/gamikey-web pricing in status & config.json
+    // 4. Switching to api.anthropic.com requires a new token (origin-change guard) & strips Stali pricing
     await svc.updateConfig({
       baseUrl: "https://api.stali.vn",
       authToken: "sk-stali-test-token-123456",
       models: statusForce.models,
     });
-    const statusAnthropic = await svc.updateConfig({ baseUrl: "https://api.anthropic.com" });
+    await assert.rejects(
+      () => svc.updateConfig({ baseUrl: "https://api.anthropic.com" }),
+      (err) => err?.status === 400,
+    );
+    const statusAnthropic = await svc.updateConfig({
+      baseUrl: "https://api.anthropic.com",
+      authToken: "sk-ant-fresh-token-123456",
+    });
     assert.equal(statusAnthropic.models.find((m) => m.id === "claude-sonnet-5-5")?.pricing, undefined);
     assert.equal(statusAnthropic.models.find((m) => m.id === "free/deepseek-v4-flash")?.pricing, undefined);
     const stored = loadStoredConfig();
     assert.equal(stored.claudeCode?.models?.find((m) => m.id === "claude-sonnet-5-5")?.pricing, undefined);
+    assert.equal(
+      stored.claudeCode?.profiles?.[0]?.models?.find((m) => m.id === "claude-sonnet-5-5")?.pricing,
+      undefined,
+    );
   } finally {
     invalidateStoredConfigCache();
     if (prevConfigDir === undefined) delete process.env.STUDIO_CONFIG_DIR;

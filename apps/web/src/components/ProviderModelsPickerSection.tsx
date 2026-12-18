@@ -5,6 +5,7 @@ import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import type {
   AgyNodeStatus,
+  ClaudeCodeModelOption,
   ClaudeCodeModelPricing,
   ClaudeCodeStatus,
   CodexOpenAiStatus,
@@ -28,10 +29,15 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type SettingsResponse } from "../lib/api";
+import {
+  formatClaudeContextShort,
+  getClaudeProviderBadgeStyle,
+} from "../lib/claudeCodeUi";
 import { cn } from "../lib/cn";
 import {
   applyEnabledModelOrder,
   collectAgyModels,
+  collectClaudeCodeModels,
   collectCodexOpenAiModels,
 } from "../lib/defaultModel";
 import type { NotifyFn } from "./ToastViewport";
@@ -47,6 +53,7 @@ export interface ProviderModelsPickerSectionProps {
   claudeCodeStatus?: ClaudeCodeStatus | null;
   claudeCodeLoading?: boolean;
   onRefreshClaudeCode?: (force?: boolean) => void;
+  onClaudeCodeStatusChange?: (status: ClaudeCodeStatus) => void;
   agyStatus?: AgyNodeStatus | null;
   agyStatusLoading?: boolean;
   onRefreshAgyStatus?: (force?: boolean) => void;
@@ -104,13 +111,14 @@ function ProviderLogo({ src, className }: { src: string; className?: string }) {
   return <img src={src} alt="" className={className} />;
 }
 
-function formatContextShort(tokens?: number): string | undefined {
-  if (!tokens) return undefined;
-  if (tokens >= 1_000_000) {
-    const m = tokens / 1_000_000;
-    return `${Number.isInteger(m) ? m : Number(m.toFixed(2))}M`;
-  }
-  return `${Math.round(tokens / 1_000)}k`;
+function toClaudePickerItems(list: ClaudeCodeModelOption[]): PickerModelItem[] {
+  return list.map((m) => ({
+    id: m.id,
+    label: m.label,
+    searchText: `${m.label} ${m.id}`.toLowerCase(),
+    contextShort: formatClaudeContextShort(m.contextWindow),
+    pricingShort: formatCompactPricing(m.pricing),
+  }));
 }
 
 function formatCompactPricing(pricing?: ClaudeCodeModelPricing): string | undefined {
@@ -140,6 +148,7 @@ export function ProviderModelsPickerSection({
   claudeCodeStatus = null,
   claudeCodeLoading = false,
   onRefreshClaudeCode,
+  onClaudeCodeStatusChange,
   agyStatus = null,
   agyStatusLoading = false,
   onRefreshAgyStatus,
@@ -150,10 +159,23 @@ export function ProviderModelsPickerSection({
   onToast,
 }: ProviderModelsPickerSectionProps) {
   const [activeProvider, setActiveProvider] = useState<ConcurrencyProviderKey>("claude-code");
+  const claudeProfiles = claudeCodeStatus?.profiles ?? [];
+  const hasClaudeProfiles = claudeProfiles.length > 0;
+  const [selectedClaudeProfileId, setSelectedClaudeProfileId] = useState<string | null>(
+    () =>
+      claudeCodeStatus?.defaultProfileId ??
+      claudeCodeStatus?.profileId ??
+      claudeCodeStatus?.profiles?.[0]?.id ??
+      null,
+  );
   const [draftIdsByProvider, setDraftIdsByProvider] =
     useState<Record<ConcurrencyProviderKey, string[]>>(EMPTY_IDS);
   const [dirtyByProvider, setDirtyByProvider] =
     useState<Record<ConcurrencyProviderKey, boolean>>(EMPTY_DIRTY);
+  const [claudeDraftIdsByProfile, setClaudeDraftIdsByProfile] = useState<
+    Record<string, string[]>
+  >({});
+  const [claudeDirtyByProfile, setClaudeDirtyByProfile] = useState<Record<string, boolean>>({});
   const [leftSearch, setLeftSearch] = useState("");
   const [saving, setSaving] = useState(false);
   const [syncingProvider, setSyncingProvider] = useState<ConcurrencyProviderKey | null>(null);
@@ -163,14 +185,46 @@ export function ProviderModelsPickerSection({
   const [dropIndicator, setDropIndicator] = useState<DropIndicator | null>(null);
   const [overZone, setOverZone] = useState<"left" | "right" | null>(null);
 
+  useEffect(() => {
+    if (claudeProfiles.length === 0) {
+      if (selectedClaudeProfileId !== null) setSelectedClaudeProfileId(null);
+      return;
+    }
+    if (!claudeProfiles.some((p) => p.id === selectedClaudeProfileId)) {
+      setSelectedClaudeProfileId(
+        claudeCodeStatus?.defaultProfileId ??
+          claudeCodeStatus?.profileId ??
+          claudeProfiles[0]!.id,
+      );
+    }
+  }, [
+    claudeProfiles,
+    selectedClaudeProfileId,
+    claudeCodeStatus?.defaultProfileId,
+    claudeCodeStatus?.profileId,
+  ]);
+
+  const activeClaudeProfile = useMemo(
+    () =>
+      claudeProfiles.find((p) => p.id === selectedClaudeProfileId) ??
+      claudeProfiles.find((p) => p.isDefault) ??
+      claudeProfiles[0] ??
+      null,
+    [claudeProfiles, selectedClaudeProfileId],
+  );
+
+  const claudeItemsByProfileId = useMemo<Record<string, PickerModelItem[]>>(() => {
+    const out: Record<string, PickerModelItem[]> = {};
+    for (const p of claudeProfiles) {
+      out[p.id] = toClaudePickerItems(p.models ?? []);
+    }
+    return out;
+  }, [claudeProfiles]);
+
   const allItemsByProvider = useMemo<Record<ConcurrencyProviderKey, PickerModelItem[]>>(() => {
-    const claudeItems: PickerModelItem[] = (claudeCodeStatus?.models ?? []).map((m) => ({
-      id: m.id,
-      label: m.label,
-      searchText: `${m.label} ${m.id}`.toLowerCase(),
-      contextShort: formatContextShort(m.contextWindow) ?? "200k",
-      pricingShort: formatCompactPricing(m.pricing),
-    }));
+    const claudeItems: PickerModelItem[] = activeClaudeProfile
+      ? (claudeItemsByProfileId[activeClaudeProfile.id] ?? [])
+      : toClaudePickerItems(collectClaudeCodeModels(claudeCodeStatus));
 
     const agyItems: PickerModelItem[] = collectAgyModels(agyStatus).map((m) => ({
       id: m.id,
@@ -200,20 +254,24 @@ export function ProviderModelsPickerSection({
       "codex-openai": codexOpenAiItems,
       codex: tokenPlanItems,
     };
-  }, [claudeCodeStatus, agyStatus, codexOpenAiStatus, models]);
+  }, [activeClaudeProfile, claudeItemsByProfileId, claudeCodeStatus, agyStatus, codexOpenAiStatus, models]);
 
-  // Keep untouched providers synced with server settings & live catalog updates
+  // Keep untouched providers & Claude profiles synced with server settings & live catalogs
   useEffect(() => {
     setDraftIdsByProvider((prev) => {
       let changed = false;
       const next = { ...prev };
       for (const { key } of PROVIDER_TABS) {
+        if (key === "claude-code" && hasClaudeProfiles) continue;
         if (dirtyByProvider[key]) continue;
         const allItems = allItemsByProvider[key];
         const savedIds =
           settings?.enabledModelsByProvider?.[key] ??
           (key === "codex" ? settings?.enabledModels : null);
-        const resolvedIds = applyEnabledModelOrder(allItems, savedIds).map((m) => m.id);
+        const resolvedIds =
+          savedIds == null
+            ? allItems.map((m) => m.id)
+            : applyEnabledModelOrder(allItems, savedIds).map((m) => m.id);
         const prevIds = prev[key];
         if (
           prevIds.length !== resolvedIds.length ||
@@ -225,10 +283,57 @@ export function ProviderModelsPickerSection({
       }
       return changed ? next : prev;
     });
-  }, [settings, allItemsByProvider, dirtyByProvider]);
+  }, [settings, allItemsByProvider, dirtyByProvider, hasClaudeProfiles]);
 
-  const activeItems = allItemsByProvider[activeProvider];
-  const activeDraftIds = draftIdsByProvider[activeProvider];
+  useEffect(() => {
+    if (!hasClaudeProfiles) return;
+    const validProfileIds = new Set(claudeProfiles.map((p) => p.id));
+    setClaudeDirtyByProfile((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const [id, val] of Object.entries(prev)) {
+        if (validProfileIds.has(id)) next[id] = val;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setClaudeDraftIdsByProfile((prev) => {
+      let changed = false;
+      const next: Record<string, string[]> = {};
+      for (const [id, list] of Object.entries(prev)) {
+        if (validProfileIds.has(id)) next[id] = list;
+        else changed = true;
+      }
+      for (const p of claudeProfiles) {
+        if (claudeDirtyByProfile[p.id]) continue;
+        const items = claudeItemsByProfileId[p.id] ?? [];
+        const validSet = new Set(items.map((m) => m.id));
+        const resolvedIds =
+          p.enabledModels == null
+            ? items.map((m) => m.id)
+            : Array.from(new Set(p.enabledModels.filter((id) => validSet.has(id))));
+        const prevIds = next[p.id] ?? [];
+        if (
+          !(p.id in next) ||
+          prevIds.length !== resolvedIds.length ||
+          prevIds.some((id, i) => id !== resolvedIds[i])
+        ) {
+          next[p.id] = resolvedIds;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [hasClaudeProfiles, claudeProfiles, claudeItemsByProfileId, claudeDirtyByProfile]);
+
+  const activeItems =
+    activeProvider === "claude-code" && activeClaudeProfile
+      ? (claudeItemsByProfileId[activeClaudeProfile.id] ?? [])
+      : allItemsByProvider[activeProvider];
+  const activeDraftIds =
+    activeProvider === "claude-code" && activeClaudeProfile
+      ? (claudeDraftIdsByProfile[activeClaudeProfile.id] ?? [])
+      : draftIdsByProvider[activeProvider];
 
   const activeById = useMemo(
     () => new Map(activeItems.map((m) => [m.id, m])),
@@ -253,18 +358,38 @@ export function ProviderModelsPickerSection({
     });
   }, [activeItems, selectedSet, leftSearch]);
 
+  const isClaudeTabDirty = hasClaudeProfiles
+    ? claudeProfiles.some((p) => Boolean(claudeDirtyByProfile[p.id]))
+    : dirtyByProvider["claude-code"];
+
   const dirtyCount = useMemo(
-    () => PROVIDER_TABS.filter((t) => dirtyByProvider[t.key]).length,
-    [dirtyByProvider],
+    () =>
+      PROVIDER_TABS.filter((t) =>
+        t.key === "claude-code" ? isClaudeTabDirty : dirtyByProvider[t.key],
+      ).length,
+    [dirtyByProvider, isClaudeTabDirty],
   );
   const isAnyDirty = dirtyCount > 0;
 
   const setActiveSelection = (updater: (prev: string[]) => string[]) => {
+    if (activeProvider === "claude-code" && activeClaudeProfile) {
+      const targetProfileId = activeClaudeProfile.id;
+      setClaudeDraftIdsByProfile((prev) => ({
+        ...prev,
+        [targetProfileId]: updater(prev[targetProfileId] ?? []),
+      }));
+      setClaudeDirtyByProfile((prev) =>
+        prev[targetProfileId] ? prev : { ...prev, [targetProfileId]: true },
+      );
+      return;
+    }
     setDraftIdsByProvider((prev) => ({
       ...prev,
       [activeProvider]: updater(prev[activeProvider]),
     }));
-    setDirtyByProvider((prev) => (prev[activeProvider] ? prev : { ...prev, [activeProvider]: true }));
+    setDirtyByProvider((prev) =>
+      prev[activeProvider] ? prev : { ...prev, [activeProvider]: true },
+    );
   };
 
   const addModelAt = (id: string, targetId?: string, position: "before" | "after" = "after") => {
@@ -334,10 +459,37 @@ export function ProviderModelsPickerSection({
   const handleSaveVisibleModels = async () => {
     if (!isAnyDirty || saving) return;
 
+    const claudeUpdates: Array<{ profileId: string; enabledModels: string[] | null }> = [];
+    if (hasClaudeProfiles) {
+      for (const p of claudeProfiles) {
+        if (!claudeDirtyByProfile[p.id]) continue;
+        const catalog = claudeItemsByProfileId[p.id] ?? [];
+        const validIds = new Set(catalog.map((m) => m.id));
+        const chosen = (claudeDraftIdsByProfile[p.id] ?? []).filter((id) => validIds.has(id));
+        if (catalog.length > 0 && chosen.length === 0) {
+          setActiveProvider("claude-code");
+          setSelectedClaudeProfileId(p.id);
+          onToast(
+            `Chọn ít nhất 1 model cho ${p.label} hoặc bấm All trước khi lưu.`,
+            "warning",
+          );
+          return;
+        }
+        const isDefaultAllOrder =
+          chosen.length === catalog.length &&
+          catalog.every((m, idx) => chosen[idx] === m.id);
+        claudeUpdates.push({
+          profileId: p.id,
+          enabledModels: isDefaultAllOrder ? null : chosen,
+        });
+      }
+    }
+
     const patch: ProviderEnabledModels = {};
     const savedKeys: ConcurrencyProviderKey[] = [];
 
     for (const { key, label } of PROVIDER_TABS) {
+      if (key === "claude-code" && hasClaudeProfiles) continue;
       if (!dirtyByProvider[key]) continue;
       const catalog = allItemsByProvider[key];
       const validIds = new Set(catalog.map((m) => m.id));
@@ -357,27 +509,44 @@ export function ProviderModelsPickerSection({
       savedKeys.push(key);
     }
 
-    if (savedKeys.length === 0) return;
+    if (claudeUpdates.length === 0 && savedKeys.length === 0) return;
 
     setSaving(true);
     try {
-      const updated = await api.updateSettings({ enabledModelsByProvider: patch });
-      onSettingsChange((prev) =>
-        prev
-          ? {
-              ...prev,
-              enabledModels:
-                updated.enabledModels !== undefined ? updated.enabledModels : prev.enabledModels,
-              enabledModelsByProvider:
-                updated.enabledModelsByProvider ?? prev.enabledModelsByProvider,
-            }
-          : prev,
-      );
-      setDirtyByProvider((prev) => {
-        const next = { ...prev };
-        for (const k of savedKeys) next[k] = false;
-        return next;
-      });
+      if (claudeUpdates.length > 0) {
+        let latestStatus: ClaudeCodeStatus | null = null;
+        for (const item of claudeUpdates) {
+          const res = await api.updateClaudeCodeProfile(item.profileId, {
+            enabledModels: item.enabledModels,
+          });
+          latestStatus = res.status;
+          setClaudeDirtyByProfile((prev) => ({ ...prev, [item.profileId]: false }));
+        }
+        if (latestStatus) {
+          onClaudeCodeStatusChange?.(latestStatus);
+        }
+      }
+
+      if (savedKeys.length > 0) {
+        const updated = await api.updateSettings({ enabledModelsByProvider: patch });
+        onSettingsChange((prev) =>
+          prev
+            ? {
+                ...prev,
+                enabledModels:
+                  updated.enabledModels !== undefined ? updated.enabledModels : prev.enabledModels,
+                enabledModelsByProvider:
+                  updated.enabledModelsByProvider ?? prev.enabledModelsByProvider,
+              }
+            : prev,
+        );
+        setDirtyByProvider((prev) => {
+          const next = { ...prev };
+          for (const k of savedKeys) next[k] = false;
+          return next;
+        });
+      }
+
       await onSaved();
       onToast("Đã lưu danh sách model hiển thị trong Chat.", "success");
     } catch (err) {
@@ -456,11 +625,20 @@ export function ProviderModelsPickerSection({
             >
               {PROVIDER_TABS.map((t) => {
                 const isSelected = activeProvider === t.key;
-                const total = allItemsByProvider[t.key].length;
-                const validSet = new Set(allItemsByProvider[t.key].map((m) => m.id));
-                const chosenCount = draftIdsByProvider[t.key].filter((id) =>
-                  validSet.has(id),
-                ).length;
+                const isClaudeMulti = t.key === "claude-code" && hasClaudeProfiles;
+                const tabItems =
+                  isClaudeMulti && activeClaudeProfile
+                    ? (claudeItemsByProfileId[activeClaudeProfile.id] ?? [])
+                    : allItemsByProvider[t.key];
+                const total = tabItems.length;
+                const validSet = new Set(tabItems.map((m) => m.id));
+                const tabDraftIds =
+                  isClaudeMulti && activeClaudeProfile
+                    ? (claudeDraftIdsByProfile[activeClaudeProfile.id] ?? [])
+                    : draftIdsByProvider[t.key];
+                const chosenCount = tabDraftIds.filter((id) => validSet.has(id)).length;
+                const isTabDirty =
+                  t.key === "claude-code" ? isClaudeTabDirty : dirtyByProvider[t.key];
                 return (
                   <button
                     key={t.key}
@@ -483,7 +661,7 @@ export function ProviderModelsPickerSection({
                     <span className="text-[10px] font-mono px-1.5 py-px rounded-full bg-white/[0.06] text-zinc-400">
                       {chosenCount}/{total}
                     </span>
-                    {dirtyByProvider[t.key] && (
+                    {isTabDirty && (
                       <span
                         title="Có thay đổi chưa lưu"
                         className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
@@ -495,6 +673,54 @@ export function ProviderModelsPickerSection({
             </TabRail>
           </div>
         </div>
+
+        {/* Per-profile pills for Claude Code */}
+        {activeProvider === "claude-code" && hasClaudeProfiles && (
+          <div className="flex flex-wrap items-center gap-1.5 pb-1 border-b border-white/[0.05]">
+            <span className="text-[10.5px] font-medium text-zinc-400 mr-1">Profile:</span>
+            {claudeProfiles.map((p) => {
+              const active = p.id === activeClaudeProfile?.id;
+              const items = claudeItemsByProfileId[p.id] ?? [];
+              const validSet = new Set(items.map((m) => m.id));
+              const chosen = (claudeDraftIdsByProfile[p.id] ?? []).filter((id) =>
+                validSet.has(id),
+              ).length;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedClaudeProfileId(p.id);
+                    setLeftSearch("");
+                  }}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors",
+                    active
+                      ? getClaudeProviderBadgeStyle(p.providerId)
+                      : "bg-agy-code/60 border-white/[0.08] text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]",
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "w-1.5 h-1.5 rounded-full shrink-0",
+                      p.configured ? "bg-emerald-400" : "bg-zinc-600",
+                    )}
+                  />
+                  <span>{p.label}</span>
+                  <span className="text-[10px] font-mono opacity-80">
+                    {chosen}/{items.length}
+                  </span>
+                  {claudeDirtyByProfile[p.id] && (
+                    <span
+                      title="Profile có thay đổi chưa lưu"
+                      className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Toolbar */}
         <div className="flex flex-wrap items-center justify-between gap-2">

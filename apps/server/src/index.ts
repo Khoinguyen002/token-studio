@@ -162,12 +162,18 @@ const redactContext: RedactContext = {
         mask: maskSecretValue(config.tokenPlanApiKey),
       });
     }
-    if (config.claudeCode.authToken) {
-      out.push({
-        value: config.claudeCode.authToken,
-        mask: maskSecretValue(config.claudeCode.authToken),
-      });
+    const seenClaudeTokens = new Set<string>();
+    const addClaudeSecret = (raw?: string) => {
+      const val = raw?.trim();
+      if (!val || seenClaudeTokens.has(val)) return;
+      seenClaudeTokens.add(val);
+      out.push({ value: val, mask: maskSecretValue(val) });
+    };
+    for (const prof of config.claudeCode.profiles ?? []) {
+      addClaudeSecret(prof.authToken);
     }
+    addClaudeSecret(config.claudeCode.envAuthToken);
+    addClaudeSecret(config.claudeCode.authToken);
     if (config.authToken) {
       out.push({ value: config.authToken, mask: "[REDACTED_STUDIO_TOKEN]" });
     }
@@ -376,6 +382,8 @@ codexOpenAiRef = codexOpenAiService;
 const claudeCodeService = new ClaudeCodeService({
   config,
   claudeHomeDir: STUDIO_CLAUDE_HOME_DIR,
+  profilesRoot: path.join(STUDIO_CONFIG_DIR, "claude-profiles"),
+  cacheFilePath: path.join(STUDIO_CONFIG_DIR, "claude-code-cache.json"),
   loggerBus,
 });
 
@@ -441,6 +449,12 @@ sessionManager.setTaskServices({
   agyManager,
   codexOpenAiService,
   claudeCodeService,
+});
+
+claudeCodeService.setLifecycleHooks({
+  hasActiveTurnForProfile: (profileId) => sessionManager.hasActiveTurnForClaudeProfile(profileId),
+  onInvalidateProfileSessions: (profileId) =>
+    repo.invalidateExternalSessionsForAccount("claude-code", profileId),
 });
 
 const allowedHostSet = new Set(config.allowedHosts);

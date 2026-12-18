@@ -15,6 +15,8 @@ import type {
   AgySessionRuntimeState,
   AttachedContext,
   ClaudeCodeModelOption,
+  ClaudeCodeProfileSummary,
+  ClaudeCodeQuota,
   ClaudeCodeStatus,
   CodexOpenAiAccountSummary,
   CodexOpenAiModelOption,
@@ -47,6 +49,7 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  Search,
   Shield,
   ShieldAlert,
   SlidersHorizontal,
@@ -59,7 +62,18 @@ import {
 } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../../hooks/useStudioSessions";
-import { applyEnabledModelOrder } from "../../lib/defaultModel";
+import {
+  formatClaudeContextShort,
+  formatClaudeQuotaAmount,
+  formatClaudeQuotaExpiry,
+  formatClaudeQuotaHeadline,
+  getClaudeProviderBadgeStyle,
+} from "../../lib/claudeCodeUi";
+import {
+  applyEnabledModelOrder,
+  resolveClaudeProfile,
+  resolveClaudeProfileModels,
+} from "../../lib/defaultModel";
 import { buildApiAssetUrl } from "../../lib/api";
 import { guardClickAfterDismiss } from "../../lib/click-guard";
 import { cn } from "../../lib/cn";
@@ -113,6 +127,8 @@ export interface ChatComposerProps {
   claudeCodeStatus?: ClaudeCodeStatus | null;
   claudeCodeStatusLoading?: boolean;
   onRefreshClaudeCodeStatus?: (force?: boolean) => void;
+  claudeCodeQuotaLoading?: boolean;
+  onRefreshClaudeCodeQuota?: (force?: boolean, profileId?: string) => void;
   nightDiscountActive: boolean;
   isRunning: boolean;
   isSubmitting: boolean;
@@ -356,6 +372,8 @@ export const ChatComposer = memo(function ChatComposer({
   claudeCodeStatus,
   claudeCodeStatusLoading = false,
   onRefreshClaudeCodeStatus,
+  claudeCodeQuotaLoading = false,
+  onRefreshClaudeCodeQuota,
   nightDiscountActive,
   isRunning,
   isSubmitting,
@@ -395,10 +413,12 @@ export const ChatComposer = memo(function ChatComposer({
   const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | null>(null);
   const [modelTab, setModelTab] = useState<AdapterId>("codex");
   const [orchestratorConfigOpen, setOrchestratorConfigOpen] = useState(false);
+  const [claudeSearch, setClaudeSearch] = useState("");
 
   useEffect(() => {
     if (openMenu !== "model") {
       setOrchestratorConfigOpen(false);
+      setClaudeSearch("");
     }
   }, [openMenu]);
 
@@ -577,15 +597,38 @@ export const ChatComposer = memo(function ChatComposer({
       ),
     [codexOpenAiModels, enabledModelsByProvider],
   );
-  const claudeCodeModels: ClaudeCodeModelOption[] = claudeCodeStatus?.models ?? [];
+  const claudeProfiles: ClaudeCodeProfileSummary[] = claudeCodeStatus?.profiles ?? [];
+  const activeClaudeProfileId =
+    (isClaudeCode && accountId && claudeProfiles.some((p) => p.id === accountId)
+      ? accountId
+      : undefined) ??
+    claudeCodeStatus?.defaultProfileId ??
+    claudeCodeStatus?.profileId ??
+    claudeProfiles[0]?.id;
+  const activeClaudeProfile = resolveClaudeProfile(claudeCodeStatus, activeClaudeProfileId);
+  const displayedClaudeQuota: ClaudeCodeQuota | null =
+    activeClaudeProfile?.quota ??
+    (claudeProfiles.length <= 1 || activeClaudeProfileId === claudeCodeStatus?.profileId
+      ? (claudeCodeStatus?.quota ?? null)
+      : null);
+
+  const claudeCodeModels: ClaudeCodeModelOption[] = activeClaudeProfile
+    ? resolveClaudeProfileModels(claudeCodeStatus, activeClaudeProfile.id)
+    : (claudeCodeStatus?.models ?? []);
+  const claudeProfileEnabledIds = activeClaudeProfile
+    ? activeClaudeProfile.enabledModels
+    : enabledModelsByProvider?.["claude-code"];
   const visibleClaudeCodeModels = useMemo(
-    () =>
-      applyEnabledModelOrder(
-        claudeCodeModels,
-        enabledModelsByProvider?.["claude-code"],
-      ),
-    [claudeCodeModels, enabledModelsByProvider],
+    () => applyEnabledModelOrder(claudeCodeModels, claudeProfileEnabledIds),
+    [claudeCodeModels, claudeProfileEnabledIds],
   );
+  const filteredVisibleClaudeModels = useMemo(() => {
+    const q = claudeSearch.trim().toLowerCase();
+    if (!q) return visibleClaudeCodeModels;
+    return visibleClaudeCodeModels.filter(
+      (m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q),
+    );
+  }, [visibleClaudeCodeModels, claudeSearch]);
   const useLiveAgyRuntime = Boolean(
     agyRuntime?.connected &&
       (!agyNodeStatus ||
@@ -865,7 +908,9 @@ export const ChatComposer = memo(function ChatComposer({
   const selectClaudeCodeModel = (
     targetModel: ClaudeCodeModelOption,
     chosenEffort?: string,
+    overrideProfileId?: string,
   ) => {
+    const nextAccountId = overrideProfileId ?? activeClaudeProfileId ?? null;
     const levels = targetModel.supportsEffort === false ? [] : (targetModel.thinkingLevels ?? []);
     const nextThinking =
       levels.length === 0
@@ -884,18 +929,59 @@ export const ChatComposer = memo(function ChatComposer({
         ? "acceptEdits"
         : undefined;
     setAdapterId("claude-code");
-    setAccountId(undefined);
+    setAccountId(nextAccountId ?? undefined);
     setModel(targetModel.id);
     setThinkingLevel(nextThinking ?? undefined);
     if (nextPerm) setPermissionMode(nextPerm);
     commitPrefsUpdate({
       adapterId: "claude-code",
-      accountId: null,
+      accountId: nextAccountId,
       model: targetModel.id,
       thinkingLevel: nextThinking,
       ...(nextPerm ? { permissionMode: nextPerm } : {}),
     });
     setOpenMenu(null);
+  };
+
+  const switchClaudeProfile = (profile: ClaudeCodeProfileSummary) => {
+    const profModels = profile.models ?? [];
+    const keptModel =
+      isClaudeCode && profModels.some((m) => m.id === model)
+        ? profModels.find((m) => m.id === model)
+        : (profModels.find((m) => m.id === profile.defaultModel) ??
+           applyEnabledModelOrder(profModels, profile.enabledModels)[0] ??
+           profModels[0]);
+    const nextModelId = keptModel?.id ?? profile.defaultModel ?? model;
+    const levels = keptModel?.supportsEffort === false ? [] : (keptModel?.thinkingLevels ?? []);
+    const nextThinking =
+      levels.length === 0
+        ? null
+        : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
+            ? thinkingLevel
+            : (keptModel?.defaultThinkingLevel ??
+               levels.find((l) => l.value === "medium")?.value ??
+               levels[0]?.value)) ?? null;
+    const nextPerm =
+      permissionMode === "default" ||
+      permissionMode === "auto" ||
+      permissionMode === "dontAsk"
+        ? "acceptEdits"
+        : undefined;
+    setAdapterId("claude-code");
+    setAccountId(profile.id);
+    if (nextModelId) setModel(nextModelId);
+    setThinkingLevel(nextThinking ?? undefined);
+    if (nextPerm) setPermissionMode(nextPerm);
+    commitPrefsUpdate({
+      adapterId: "claude-code",
+      accountId: profile.id,
+      ...(nextModelId ? { model: nextModelId } : {}),
+      thinkingLevel: nextThinking,
+      ...(nextPerm ? { permissionMode: nextPerm } : {}),
+    });
+    if (profile.configured && (!profile.quota || (!profile.quota.available && !profile.quota.unsupported))) {
+      onRefreshClaudeCodeQuota?.(false, profile.id);
+    }
   };
 
   const selectedAdapter = adapters.find((a) => a.id === adapterId);
@@ -982,15 +1068,20 @@ export const ChatComposer = memo(function ChatComposer({
       );
       return;
     }
+    const activeClaudeReady = activeClaudeProfile
+      ? activeClaudeProfile.configured
+      : Boolean(claudeCodeStatus?.configured);
     if (
       isClaudeCode &&
       claudeCodeStatus &&
-      (!claudeCodeStatus.installed || !claudeCodeStatus.configured)
+      (!claudeCodeStatus.installed || !activeClaudeReady)
     ) {
       onNotify(
         !claudeCodeStatus.installed
           ? "Claude Code CLI (`claude`) chưa được cài trên Hub server."
-          : "Claude Code chưa cấu hình Base URL hoặc Auth Token. Mở Settings → Global → Runtime để cài đặt.",
+          : activeClaudeProfile
+            ? `Profile Claude Code "${activeClaudeProfile.label}" chưa cấu hình Base URL hoặc Auth Token. Mở Settings → Global → Runtime để cài đặt.`
+            : "Claude Code chưa cấu hình Base URL hoặc Auth Token. Mở Settings → Global → Runtime để cài đặt.",
         "error",
       );
       return;
@@ -1005,11 +1096,17 @@ export const ChatComposer = memo(function ChatComposer({
         ? activeAgyAccountId
         : isCodexOpenAi
           ? activeCodexAccountId
-          : undefined,
+          : isClaudeCode
+            ? activeClaudeProfileId
+            : undefined,
       model,
       thinkingLevel:
         isAgyAcp || isCodexOpenAi || isClaudeCode
-          ? (activeThinkingValue ?? (isCodexOpenAi || isClaudeCode ? thinkingLevel : undefined) ?? null)
+          ? (activeThinkingValue ??
+            (isCodexOpenAi || (isClaudeCode && activeClaudeCodeModelMeta?.supportsEffort !== false)
+              ? thinkingLevel
+              : undefined) ??
+            null)
           : undefined,
       permissionMode: normalizedMode,
     });
@@ -2001,6 +2098,16 @@ export const ChatComposer = memo(function ChatComposer({
                           onRefreshAgyQuota?.(false, activeAgyAccountId);
                         }
                       }
+                      if (
+                        claudeCodeStatus?.installed &&
+                        (activeClaudeProfile?.configured || claudeCodeStatus.configured) &&
+                        !claudeCodeQuotaLoading &&
+                        (!displayedClaudeQuota ||
+                          (!displayedClaudeQuota.available && !displayedClaudeQuota.unsupported) ||
+                          Date.now() - displayedClaudeQuota.fetchedAt >= 5 * 60_000)
+                      ) {
+                        onRefreshClaudeCodeQuota?.(false, activeClaudeProfileId);
+                      }
                     }
                   }}
                   className={cn(
@@ -2021,6 +2128,17 @@ export const ChatComposer = memo(function ChatComposer({
                     className="size-4 shrink-0"
                   />
                   <span className="truncate">{activeModelLabel}</span>
+                  {isClaudeCode && activeClaudeProfile && (
+                    <span
+                      className={cn(
+                        "px-1.5 py-px rounded border text-[10px] font-medium shrink-0 max-w-[90px] truncate",
+                        getClaudeProviderBadgeStyle(activeClaudeProfile.providerId),
+                      )}
+                      title={`${activeClaudeProfile.label} (${activeClaudeProfile.providerLabel})`}
+                    >
+                      {activeClaudeProfile.label}
+                    </span>
+                  )}
                   {(isAgyAcp || isCodexOpenAi || isClaudeCode) && activeThinkingLabel && (
                     <span className="text-[11px] font-normal text-coastal-300/90 shrink-0">
                       {activeThinkingLabel}
@@ -2100,13 +2218,19 @@ export const ChatComposer = memo(function ChatComposer({
                       </div>
                     ) : (
                       session.turnCount > 0 &&
-                      modelTab === "codex-openai" &&
-                      threadOwnerAdapter === "codex-openai" &&
-                      threadOwnerAccount &&
-                      activeCodexAccountId &&
-                      threadOwnerAccount !== activeCodexAccountId && (
+                      ((modelTab === "codex-openai" &&
+                        threadOwnerAdapter === "codex-openai" &&
+                        threadOwnerAccount &&
+                        activeCodexAccountId &&
+                        threadOwnerAccount !== activeCodexAccountId) ||
+                        (modelTab === "claude-code" &&
+                          threadOwnerAdapter === "claude-code" &&
+                          activeClaudeProfileId &&
+                          (threadOwnerAccount ?? "default") !== activeClaudeProfileId)) && (
                         <div className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-agy-secondary-surface/55 border border-agy-secondary/25 text-[10.5px] text-coastal-200/95 leading-snug shrink-0">
-                          Đổi tài khoản Codex sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới.
+                          {modelTab === "claude-code"
+                            ? "Đổi profile Claude Code sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."
+                            : "Đổi tài khoản Codex sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."}
                         </div>
                       )
                     )}
@@ -2514,9 +2638,19 @@ export const ChatComposer = memo(function ChatComposer({
                           <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
                             <img src={claudeLogo} alt="" className="size-3.5 shrink-0" />
                             <span className="truncate">Claude Code</span>
-                            {claudeCodeStatus?.baseUrl && (
-                              <span className="px-1.5 py-px rounded bg-white/[0.06] border border-white/[0.08] text-[9px] font-mono normal-case text-zinc-300 truncate max-w-[140px]">
-                                {claudeCodeStatus.baseUrl.replace(/^https?:\/\//, "")}
+                            {activeClaudeProfile && (
+                              <span
+                                className={cn(
+                                  "px-1.5 py-px rounded border text-[9px] font-medium normal-case shrink-0",
+                                  getClaudeProviderBadgeStyle(activeClaudeProfile.providerId),
+                                )}
+                              >
+                                {activeClaudeProfile.providerLabel}
+                              </span>
+                            )}
+                            {(activeClaudeProfile?.baseUrl ?? claudeCodeStatus?.baseUrl) && (
+                              <span className="px-1.5 py-px rounded bg-white/[0.06] border border-white/[0.08] text-[9px] font-mono normal-case text-zinc-300 truncate max-w-[120px]">
+                                {(activeClaudeProfile?.baseUrl ?? claudeCodeStatus?.baseUrl ?? "").replace(/^https?:\/\//, "")}
                               </span>
                             )}
                           </span>
@@ -2538,13 +2672,15 @@ export const ChatComposer = memo(function ChatComposer({
                           )}
                         </div>
 
-                        {claudeCodeStatus && (!claudeCodeStatus.installed || !claudeCodeStatus.configured) ? (
+                        {claudeCodeStatus &&
+                        (!claudeCodeStatus.installed ||
+                          (claudeProfiles.length === 0 && !claudeCodeStatus.configured)) ? (
                           <div className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
                           <div className="mx-1.5 mb-1 px-2.5 py-2 rounded-lg bg-agy-surface border border-white/[0.06] text-[11px] text-zinc-400 leading-snug space-y-1.5">
                             <div>
                               {!claudeCodeStatus.installed
                                 ? "Cài `@anthropic-ai/claude-code` trên Hub host rồi cấu hình Base URL & Auth Token để dùng Claude Code."
-                                : "Nhập Base URL (vd: https://api.stali.vn hoặc https://ai.gamikey.com) & Auth Token trong Settings để dùng Claude Code."}
+                                : "Thêm profile OpenRouter / Stali / Gamikey / Anthropic trong Settings để dùng Claude Code."}
                             </div>
                             <Button
                               variant="coastal"
@@ -2561,61 +2697,38 @@ export const ChatComposer = memo(function ChatComposer({
                           </div>
                         ) : (
                           <>
-                            {claudeCodeStatus?.quota?.available && (() => {
-                              const q = claudeCodeStatus.quota;
-                              const pct =
-                                typeof q.remainingPercent === "number" && Number.isFinite(q.remainingPercent)
-                                  ? Math.max(0, Math.min(100, Math.round(q.remainingPercent)))
-                                  : null;
-                              const barCls =
-                                pct === null
-                                  ? "bg-zinc-600"
-                                  : pct >= 50
-                                    ? "bg-emerald-400"
-                                    : pct >= 15
-                                      ? "bg-amber-400"
-                                      : "bg-rose-400";
-                              const pctCls =
-                                pct === null
-                                  ? "text-zinc-400"
-                                  : pct >= 50
-                                    ? "text-emerald-300"
-                                    : pct >= 15
-                                      ? "text-amber-300"
-                                      : "text-rose-300";
-                              const expDate = q.expiresAt ? new Date(q.expiresAt) : null;
-                              const expLabel =
-                                expDate && Number.isFinite(expDate.getTime())
-                                  ? `HSD ${String(expDate.getDate()).padStart(2, "0")}/${String(expDate.getMonth() + 1).padStart(2, "0")}`
-                                  : null;
-                              return (
-                                <div className="mx-1.5 mb-1.5 px-2.5 py-1.5 rounded-lg bg-agy-surface/75 border border-white/[0.06] space-y-1 shrink-0">
-                                  <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono tabular-nums">
-                                    <span className="text-zinc-200 truncate">
-                                      ${typeof q.remainingUsd === "number" ? q.remainingUsd.toFixed(2) : "—"} /{" "}
-                                      ${typeof q.limitUsd === "number" ? q.limitUsd.toFixed(2) : "—"}
-                                    </span>
-                                    <div className="flex items-center gap-1.5 shrink-0">
-                                      {q.status && q.status !== "active" && (
-                                        <span className="text-[9.5px] text-rose-300 uppercase">
-                                          {q.status}
-                                        </span>
-                                      )}
-                                      {expLabel && <span className="text-[9.5px] text-zinc-500">{expLabel}</span>}
-                                      {pct !== null && <span className={pctCls}>{pct}%</span>}
-                                    </div>
-                                  </div>
-                                  {pct !== null && (
-                                    <div className="h-1 w-full rounded-full bg-white/[0.07] overflow-hidden">
-                                      <div
-                                        className={cn("h-full rounded-full transition-all", barCls)}
-                                        style={{ width: `${pct}%` }}
-                                      />
-                                    </div>
-                                  )}
+                            {activeClaudeProfile && !activeClaudeProfile.configured && (
+                              <div className="mx-1.5 mb-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-400/25 text-[10.5px] text-amber-200 flex items-center justify-between gap-2 shrink-0">
+                                <span className="truncate">
+                                  Profile &ldquo;{activeClaudeProfile.label}&rdquo; chưa có Auth Token.
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMenu(null);
+                                    onOpenSettings("global", "runtime");
+                                  }}
+                                  className="underline underline-offset-2 shrink-0 hover:text-amber-100"
+                                >
+                                  Cấu hình
+                                </button>
+                              </div>
+                            )}
+                            {visibleClaudeCodeModels.length > 12 && (
+                              <div className="px-1.5 pb-1.5 shrink-0">
+                                <div className="relative flex items-center">
+                                  <Search className="w-3 h-3 text-zinc-500 absolute left-2.5 pointer-events-none" />
+                                  <input
+                                    type="text"
+                                    value={claudeSearch}
+                                    onChange={(e) => setClaudeSearch(e.target.value)}
+                                    onClick={(e) => e.stopPropagation()}
+                                    placeholder={`Tìm trong ${visibleClaudeCodeModels.length} model...`}
+                                    className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-7 pr-2.5 py-1 text-base sm:text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/40"
+                                  />
                                 </div>
-                              );
-                            })()}
+                              </div>
+                            )}
                             <div className="min-h-0 flex-1 space-y-px overflow-y-auto overscroll-contain">
                             {isClaudeCode && !visibleClaudeCodeModels.some((m) => m.id === model) && model && (
                               <Button
@@ -2630,95 +2743,99 @@ export const ChatComposer = memo(function ChatComposer({
                                 <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                               </Button>
                             )}
-                            {visibleClaudeCodeModels.map((m) => {
-                              const selected = isClaudeCode && m.id === model;
-                              const disabled = engineSwitchBlocked && !isClaudeCode;
-                              const levels = m.supportsEffort === false ? [] : (m.thinkingLevels ?? []);
-                              const rowEffortValue =
-                                levels.length > 0
-                                  ? selected
-                                    ? activeThinkingValue
-                                    : (levels.find(
-                                        (l) =>
-                                          l.value ===
-                                          (thinkingLevel &&
-                                          levels.some((x) => x.value === thinkingLevel)
-                                            ? thinkingLevel
-                                            : m.defaultThinkingLevel),
-                                      )?.value ??
-                                        levels.find((l) => l.value === "medium")?.value ??
-                                        levels[0]?.value)
-                                  : undefined;
-                              const rowEffortLabel = rowEffortValue
-                                ? (levels.find((l) => l.value === rowEffortValue)?.name ??
-                                    rowEffortValue)
-                                : null;
-                              const ctxShort = m.contextWindow
-                                ? m.contextWindow >= 1_000_000
-                                  ? `${Number((m.contextWindow / 1_000_000).toFixed(2))}M`
-                                  : `${Math.round(m.contextWindow / 1_000)}k`
-                                : "200k";
-                              const pricingDesc = describeClaudePricing(m.pricing);
-                              const titleText = disabled
-                                ? "Đang chạy turn — chờ hoàn tất để chuyển sang Claude Code"
-                                : [
-                                    m.description || m.id,
-                                    `Context ${ctxShort}`,
-                                    pricingDesc?.full ?? null,
-                                  ]
-                                    .filter(Boolean)
-                                    .join(" · ");
-                              const shortPrice = pricingDesc?.short ?? null;
-                              return (
-                                <div
-                                  key={`claude-code:${m.id}`}
-                                  className={cn(
-                                    "group flex items-center justify-between gap-1 rounded-full h-[34px] md:h-[32px] transition-colors duration-150",
-                                    selected
-                                      ? "bg-white/[0.08] text-zinc-50 font-medium"
-                                      : "text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100",
-                                    disabled && "opacity-45",
-                                  )}
-                                >
-                                  <button
-                                    type="button"
-                                    disabled={disabled}
-                                    title={titleText}
-                                    onClick={() => selectClaudeCodeModel(m)}
-                                    className="flex-1 min-w-0 h-full inline-flex items-center pl-[12px] pr-1 text-left text-[12px] font-medium truncate outline-none rounded-l-full focus-visible:ring-2 focus-visible:ring-agy-accent/40 disabled:pointer-events-none"
-                                  >
-                                    <span className="truncate">{m.label}</span>
-                                  </button>
-                                  <div className="flex items-center gap-1 pr-2 shrink-0">
-                                    {shortPrice && (
-                                      <span className="text-[10px] font-mono text-zinc-500 tabular-nums">
-                                        {shortPrice}
-                                      </span>
+                            {filteredVisibleClaudeModels.length === 0 ? (
+                              <div className="px-2 py-4 text-center text-[11px] text-zinc-500">
+                                {claudeSearch.trim()
+                                  ? "Không có model khớp tìm kiếm."
+                                  : "Profile này chưa có model nào."}
+                              </div>
+                            ) : (
+                              filteredVisibleClaudeModels.map((m) => {
+                                const selected = isClaudeCode && m.id === model;
+                                const disabled = engineSwitchBlocked && !isClaudeCode;
+                                const levels = m.supportsEffort === false ? [] : (m.thinkingLevels ?? []);
+                                const rowEffortValue =
+                                  levels.length > 0
+                                    ? selected
+                                      ? activeThinkingValue
+                                      : (levels.find(
+                                          (l) =>
+                                            l.value ===
+                                            (thinkingLevel &&
+                                            levels.some((x) => x.value === thinkingLevel)
+                                              ? thinkingLevel
+                                              : m.defaultThinkingLevel),
+                                        )?.value ??
+                                          levels.find((l) => l.value === "medium")?.value ??
+                                          levels[0]?.value)
+                                    : undefined;
+                                const rowEffortLabel = rowEffortValue
+                                  ? (levels.find((l) => l.value === rowEffortValue)?.name ??
+                                      rowEffortValue)
+                                  : null;
+                                const ctxShort = formatClaudeContextShort(m.contextWindow);
+                                const pricingDesc = describeClaudePricing(m.pricing);
+                                const titleText = disabled
+                                  ? "Đang chạy turn — chờ hoàn tất để chuyển sang Claude Code"
+                                  : [
+                                      m.description || m.id,
+                                      `Context ${ctxShort}`,
+                                      pricingDesc?.full ?? null,
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" · ");
+                                const shortPrice = pricingDesc?.short ?? null;
+                                return (
+                                  <div
+                                    key={`claude-code:${m.id}`}
+                                    className={cn(
+                                      "group flex items-center justify-between gap-1 rounded-full h-[34px] md:h-[32px] transition-colors duration-150",
+                                      selected
+                                        ? "bg-white/[0.08] text-zinc-50 font-medium"
+                                        : "text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100",
+                                      disabled && "opacity-45",
                                     )}
-                                    {levels.length > 1 && rowEffortValue ? (
-                                      <InlineEffortSelect
-                                        value={rowEffortValue}
-                                        options={levels}
-                                        selected={selected}
-                                        disabled={disabled}
-                                        ariaLabel={`Effort cho ${m.label}`}
-                                        onChange={(val) => selectClaudeCodeModel(m, val)}
-                                      />
-                                    ) : rowEffortLabel ? (
-                                      <span
-                                        className={cn(
-                                          "text-[10.5px] px-1",
-                                          selected ? "text-coastal-300" : "text-zinc-500",
-                                        )}
-                                      >
-                                        {rowEffortLabel}
-                                      </span>
-                                    ) : null}
-                                    {selected && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                                  >
+                                    <button
+                                      type="button"
+                                      disabled={disabled}
+                                      title={titleText}
+                                      onClick={() => selectClaudeCodeModel(m)}
+                                      className="flex-1 min-w-0 h-full inline-flex items-center pl-[12px] pr-1 text-left text-[12px] font-medium truncate outline-none rounded-l-full focus-visible:ring-2 focus-visible:ring-agy-accent/40 disabled:pointer-events-none"
+                                    >
+                                      <span className="truncate">{m.label}</span>
+                                    </button>
+                                    <div className="flex items-center gap-1 pr-2 shrink-0">
+                                      {shortPrice && (
+                                        <span className="text-[10px] font-mono text-zinc-500 tabular-nums">
+                                          {shortPrice}
+                                        </span>
+                                      )}
+                                      {levels.length > 1 && rowEffortValue ? (
+                                        <InlineEffortSelect
+                                          value={rowEffortValue}
+                                          options={levels}
+                                          selected={selected}
+                                          disabled={disabled}
+                                          ariaLabel={`Effort cho ${m.label}`}
+                                          onChange={(val) => selectClaudeCodeModel(m, val)}
+                                        />
+                                      ) : rowEffortLabel ? (
+                                        <span
+                                          className={cn(
+                                            "text-[10.5px] px-1",
+                                            selected ? "text-coastal-300" : "text-zinc-500",
+                                          )}
+                                        >
+                                          {rowEffortLabel}
+                                        </span>
+                                      ) : null}
+                                      {selected && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                                    </div>
                                   </div>
-                                </div>
-                              );
-                            })}
+                                );
+                              })
+                            )}
                             </div>
                           </>
                         )}
@@ -2805,6 +2922,239 @@ export const ChatComposer = memo(function ChatComposer({
                         </>
                       )}
                     </div>
+                    {modelTab === "claude-code" && (
+                      <>
+                        {claudeProfiles.length > 0 && (
+                          <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[28%] shrink-0 flex-col gap-1 overflow-hidden">
+                            <div className="flex items-center justify-between gap-1.5 px-1 shrink-0">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                                Profiles ({claudeProfiles.length})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenMenu(null);
+                                  onOpenSettings("global", "runtime");
+                                }}
+                                title="Thêm hoặc quản lý Claude Code profile"
+                                className="inline-flex items-center gap-0.5 text-[10px] text-coastal-300 hover:text-coastal-200"
+                              >
+                                <Plus className="w-3 h-3" />
+                                <span>Thêm</span>
+                              </button>
+                            </div>
+                            <div className="min-h-0 overflow-y-auto overscroll-contain space-y-0.5">
+                              {claudeProfiles.map((p) => {
+                                const isSel = p.id === activeClaudeProfileId;
+                                const disabled = engineSwitchBlocked && (!isClaudeCode || !isSel);
+                                const syncedAt =
+                                  p.quota?.available && typeof p.quota.fetchedAt === "number"
+                                    ? p.quota.fetchedAt
+                                    : p.fetchedAt;
+                                const syncAgo = formatRelativeAgo(syncedAt, pickerNowMs);
+                                return (
+                                  <button
+                                    key={p.id}
+                                    type="button"
+                                    disabled={disabled}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      switchClaudeProfile(p);
+                                    }}
+                                    title={`${p.label} (${p.providerLabel} · ${p.baseUrl})`}
+                                    className={cn(
+                                      "w-full flex items-center justify-between gap-1.5 px-1.5 py-1 rounded-lg text-left text-[11px] transition-colors disabled:opacity-40",
+                                      isSel
+                                        ? "bg-white/[0.09] text-zinc-50 font-medium"
+                                        : "text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100",
+                                    )}
+                                  >
+                                    <span className="flex items-center gap-1.5 min-w-0">
+                                      <span
+                                        className={cn(
+                                          "w-1.5 h-1.5 rounded-full shrink-0",
+                                          p.configured ? "bg-emerald-400" : "bg-zinc-600",
+                                        )}
+                                      />
+                                      <span className="truncate">{p.label}</span>
+                                      <span
+                                        className={cn(
+                                          "text-[9px] px-1 rounded border shrink-0",
+                                          getClaudeProviderBadgeStyle(p.providerId),
+                                        )}
+                                      >
+                                        {p.providerLabel}
+                                      </span>
+                                    </span>
+                                    <span className="flex items-center gap-1.5 shrink-0">
+                                      <span
+                                        className="text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
+                                        title={
+                                          syncedAt
+                                            ? `Sync lúc ${new Date(syncedAt).toLocaleString("vi-VN")}`
+                                            : "Chưa sync"
+                                        }
+                                      >
+                                        {syncAgo ?? "—"}
+                                      </span>
+                                      {isSel && <Check className="w-3 h-3 text-amber-300 shrink-0" />}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {activeClaudeProfile?.configured && (
+                          <div className="mt-2 pt-2 border-t border-white/[0.08] flex min-h-0 max-h-[30%] shrink-0 flex-col gap-1.5 overflow-hidden">
+                            <div className="flex items-center justify-between gap-1.5 px-1 shrink-0">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                                  Số dư / Quota · {activeClaudeProfile.providerLabel}
+                                </span>
+                                {displayedClaudeQuota?.planName && (
+                                  <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/20 text-[9.5px] font-medium text-amber-200 truncate">
+                                    {displayedClaudeQuota.planName}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {displayedClaudeQuota?.available &&
+                                  typeof displayedClaudeQuota.fetchedAt === "number" && (
+                                    <span
+                                      className="text-[10px] font-mono tabular-nums text-zinc-500 whitespace-nowrap"
+                                      title={`Sync quota lúc ${new Date(displayedClaudeQuota.fetchedAt).toLocaleString("vi-VN")}`}
+                                    >
+                                      {formatRelativeAgo(displayedClaudeQuota.fetchedAt, pickerNowMs)}
+                                    </span>
+                                  )}
+                                {onRefreshClaudeCodeQuota && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onRefreshClaudeCodeQuota(true, activeClaudeProfileId);
+                                    }}
+                                    disabled={claudeCodeQuotaLoading}
+                                    title={`Làm mới số dư (${activeClaudeProfile.label})`}
+                                    className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50 shrink-0"
+                                  >
+                                    <RefreshCw
+                                      className={cn(
+                                        "w-3 h-3",
+                                        claudeCodeQuotaLoading && "animate-spin",
+                                      )}
+                                    />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="min-h-0 overflow-y-auto overscroll-contain">
+                              {claudeCodeQuotaLoading && !displayedClaudeQuota ? (
+                                <div className="px-1 py-1 text-[10.5px] text-zinc-500 flex items-center gap-1.5">
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                  <span>Đang tải số dư...</span>
+                                </div>
+                              ) : displayedClaudeQuota?.unsupported ? (
+                                <div className="px-1 py-1 text-[10.5px] text-zinc-500">
+                                  {displayedClaudeQuota.label ||
+                                    `Gateway ${activeClaudeProfile.providerLabel} không hỗ trợ API kiểm tra số dư.`}
+                                </div>
+                              ) : displayedClaudeQuota?.available ? (
+                                (() => {
+                                  const q = displayedClaudeQuota;
+                                  const pct =
+                                    typeof q.remainingPercent === "number" &&
+                                    Number.isFinite(q.remainingPercent)
+                                      ? Math.max(0, Math.min(100, Math.round(q.remainingPercent)))
+                                      : null;
+                                  const barTone =
+                                    pct === null
+                                      ? "bg-zinc-600"
+                                      : pct >= 50
+                                        ? "bg-emerald-400"
+                                        : pct >= 15
+                                          ? "bg-amber-400"
+                                          : "bg-rose-400";
+                                  const pctTone =
+                                    pct === null
+                                      ? "text-zinc-400"
+                                      : pct >= 50
+                                        ? "text-emerald-300"
+                                        : pct >= 15
+                                          ? "text-amber-300"
+                                          : "text-rose-300";
+                                  const expLabel = formatClaudeQuotaExpiry(q.expiresAt);
+                                  const hasRemAndSpent =
+                                    typeof q.remainingUsd === "number" &&
+                                    typeof q.spentUsd === "number";
+                                  return (
+                                    <div className="px-1 space-y-1.5">
+                                      <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono tabular-nums">
+                                        <span className="text-zinc-200 truncate">
+                                          {formatClaudeQuotaHeadline(q)}
+                                          {hasRemAndSpent && (
+                                            <span className="text-[10px] text-zinc-500 ml-1">
+                                              (đã dùng {formatClaudeQuotaAmount(q.spentUsd, q)})
+                                            </span>
+                                          )}
+                                        </span>
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                          {q.status && q.status !== "active" && (
+                                            <span className="text-[9.5px] text-rose-300 uppercase">
+                                              {q.status}
+                                            </span>
+                                          )}
+                                          {pct !== null && (
+                                            <span className={pctTone}>{pct}%</span>
+                                          )}
+                                        </div>
+                                      </div>
+                                      {pct !== null && (
+                                        <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                                          <div
+                                            className={cn("h-full rounded-full transition-all", barTone)}
+                                            style={{ width: `${pct}%` }}
+                                          />
+                                        </div>
+                                      )}
+                                      {expLabel && (
+                                        <div className="text-[10px] font-mono text-zinc-500">
+                                          {expLabel}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()
+                              ) : (
+                                <div className="px-1 py-1 text-[10.5px] text-zinc-500 flex items-center justify-between gap-2">
+                                  <span className="truncate">
+                                    {displayedClaudeQuota?.error
+                                      ? displayedClaudeQuota.error
+                                      : "Chưa có dữ liệu số dư"}
+                                  </span>
+                                  {onRefreshClaudeCodeQuota && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onRefreshClaudeCodeQuota(true, activeClaudeProfileId);
+                                      }}
+                                      className="text-amber-200 hover:text-amber-100 shrink-0"
+                                    >
+                                      Tải
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
                     {modelTab === "codex-openai" && (
                       <>
                         {codexAccounts.length > 0 && (

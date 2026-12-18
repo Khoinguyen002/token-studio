@@ -36,7 +36,7 @@ const SpawnSubagentArgsSchema = z.object({
   prompt: z.string().trim().min(1),
   title: z.string().trim().min(1).max(120).optional(),
   adapterId: z.string().trim().min(1).max(60).optional(),
-  model: z.string().trim().min(1).max(120).optional(),
+  model: z.string().trim().min(1).max(200).optional(),
   thinkingLevel: z.string().trim().min(1).max(60).optional(),
   accountId: z.string().trim().min(1).max(64).optional(),
   permissionMode: PermissionModeSchema.optional(),
@@ -173,7 +173,7 @@ export class SubagentMcpServer {
     const listModelsTool = {
       name: "list_subagent_models",
       description:
-        "Fetch live/cached list of valid K Studio providers (agy-acp, codex-openai, codex), authenticated accounts, model IDs, default models, and supported thinkingLevels for spawning subagents.",
+        "Fetch live/cached list of valid K Studio providers (agy-acp, codex-openai, claude-code, codex), authenticated accounts/profiles, model IDs, default models, and supported thinkingLevels for spawning subagents.",
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -184,8 +184,9 @@ export class SubagentMcpServer {
         properties: {
           provider: {
             type: "string",
-            enum: ["agy-acp", "codex-openai", "codex"],
-            description: "Optional filter to inspect only one provider.",
+            enum: ["agy-acp", "codex-openai", "claude-code", "codex"],
+            description:
+              "Optional filter to inspect only one provider (also supports aliases like openrouter, stali, gamikey, anthropic).",
           },
           refresh: {
             type: "boolean",
@@ -258,7 +259,7 @@ export class SubagentMcpServer {
             },
             adapterId: {
               type: "string",
-              enum: ["agy-acp", "codex-openai", "codex"],
+              enum: ["agy-acp", "codex-openai", "claude-code", "codex"],
               description: "Optional provider ID (auto-inferred when `model` uniquely matches one provider).",
             },
             model: {
@@ -267,11 +268,11 @@ export class SubagentMcpServer {
             },
             thinkingLevel: {
               type: "string",
-              description: "Optional thinking/effort level for agy-acp or codex-openai models.",
+              description: "Optional thinking/effort level for agy-acp, codex-openai, or claude-code models.",
             },
             accountId: {
               type: "string",
-              description: "Optional account ID for multi-account providers.",
+              description: "Optional account/profile ID for multi-account providers (e.g. agy-acp, codex-openai, claude-code profiles).",
             },
             permissionMode: {
               type: "string",

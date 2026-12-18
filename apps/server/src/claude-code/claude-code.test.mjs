@@ -926,7 +926,9 @@ test("parseVietnameseDecimal, parseContextLabel, parseGamikeyPricingHtml, and pa
     outputPerMillion: 25,
     cacheReadPerMillion: 0.5,
     currency: "USD",
-    source: "gamikey-web",
+    source: "web",
+    sourceLabel: "Gamikey",
+    providerId: "gamikey",
   });
   const luna = priceMap.get("gpt-6-luna");
   assert.equal(luna?.contextWindow, 1_050_000);
@@ -1104,7 +1106,9 @@ test("ClaudeCodeService enriches pricing + context via pricingPageUrlOverride an
       outputPerMillion: 10,
       cacheReadPerMillion: 0.1,
       currency: "USD",
-      source: "gamikey-web",
+      source: "web",
+      sourceLabel: "Gamikey",
+      providerId: "gamikey",
     });
     const gpt = fetched.models.find((m) => m.id === "gpt-6.2-sol");
     assert.equal(gpt?.contextWindow, 1_050_000);
@@ -1152,7 +1156,9 @@ test("ClaudeCodeService enriches pricing + context via pricingPageUrlOverride an
       outputPerMillion: 10,
       cacheReadPerMillion: 0.1,
       currency: "USD",
-      source: "gamikey-web",
+      source: "web",
+      sourceLabel: "Gamikey",
+      providerId: "gamikey",
     });
 
     // 2. GET /api/claude-code/quota -> Gamikey balance primary path + 60s cache + status attachment
@@ -1190,8 +1196,17 @@ test("ClaudeCodeService enriches pricing + context via pricingPageUrlOverride an
     assert.equal(q3Json.quota.available, false);
     assert.equal(q3Json.quota.unsupported, true);
 
-    // 5. Official Anthropic skips probing cleanly
-    await svc.updateConfig({ baseUrl: "https://api.anthropic.com", authMode: "auto" });
+    // 5. Official Anthropic enforces origin-change guard (400 without fresh token), strips foreign pricing, and skips probing cleanly
+    await assert.rejects(
+      () => svc.updateConfig({ baseUrl: "https://api.anthropic.com", authMode: "auto" }),
+      (err) => err?.status === 400,
+    );
+    const switched = await svc.updateConfig({
+      baseUrl: "https://api.anthropic.com",
+      authToken: "sk-ant-switch-test-123456",
+      authMode: "auto",
+    });
+    assert.equal(switched.models.find((m) => m.id === "claude-sonnet-5-5")?.pricing, undefined);
     const hitsBeforeAnthropic = balanceHits;
     const q4Json = await (await app.request("/api/claude-code/quota?refresh=1")).json();
     assert.equal(q4Json.quota.available, false);

@@ -4,19 +4,22 @@ import {
   DEFAULT_CLAUDE_EFFORT_LEVELS,
   describeClaudePricing,
   inferClaudeModelMeta,
-  normalizeClaudeBaseUrl,
   type ClaudeCodeAuthMode,
   type ClaudeCodeModelOption,
-  type ClaudeCodeModelPricing,
+  type ClaudeCodeProfileSummary,
   type ClaudeCodeQuota,
   type ClaudeCodeStatus,
   type ClaudeCodeTestResult,
+  type ClaudeProviderId,
+  type ClaudeProviderPreset,
 } from "@studio/protocol";
 import {
+  AlertTriangle,
   Check,
   Eye,
   EyeOff,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -26,8 +29,18 @@ import {
   Star,
   Trash2,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
+import {
+  detectClientClaudeProviderId,
+  FALLBACK_CLAUDE_PRESETS,
+  formatClaudeContextShort,
+  formatClaudeQuotaAmount,
+  formatClaudeQuotaExpiry,
+  formatClaudeQuotaHeadline,
+  getClaudeProviderBadgeStyle,
+  tryGetClaudeBaseOrigin,
+} from "../lib/claudeCodeUi";
 import { cn } from "../lib/cn";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
@@ -35,55 +48,70 @@ import { Button } from "./ui/Button";
 interface ClaudeCodeSettingsCardProps {
   status: ClaudeCodeStatus | null;
   loading?: boolean;
+  quotaLoading?: boolean;
   onRefresh?: (force?: boolean) => void;
+  onRefreshQuota?: (force?: boolean, profileId?: string) => void;
   onStatusChange?: (status: ClaudeCodeStatus) => void;
   onSaved?: () => Promise<void>;
   onToast: NotifyFn;
 }
 
-function formatContextShort(tokens?: number): string {
-  if (!tokens) return "200k";
-  if (tokens >= 1_000_000) {
-    const m = tokens / 1_000_000;
-    if (Number.isInteger(m)) return `${m}M`;
-    return `${Number(m.toFixed(2))}M`;
-  }
-  return `${Math.round(tokens / 1_000)}k`;
-}
-
-function formatPricingLine(pricing?: ClaudeCodeModelPricing): string | null {
-  return describeClaudePricing(pricing)?.full ?? null;
-}
-
-const PRICING_SOURCE_LABELS: Record<string, string> = {
-  "gamikey-web": " từ Gamikey",
-  "stali-web": " từ Stali",
+const QUOTA_STATUS_BADGES: Record<string, { cls: string; label: string }> = {
+  active: {
+    cls: "bg-emerald-500/12 border-emerald-400/25 text-emerald-300",
+    label: "Hoạt động",
+  },
+  paused: {
+    cls: "bg-amber-500/12 border-amber-400/25 text-amber-300",
+    label: "Tạm khoá",
+  },
+  exhausted: {
+    cls: "bg-rose-500/12 border-rose-400/25 text-rose-300",
+    label: "Hết hạn mức",
+  },
+  expired: {
+    cls: "bg-rose-500/12 border-rose-400/25 text-rose-300",
+    label: "Hết hạn",
+  },
 };
 
-function formatQuotaMoney(val?: number | null): string {
-  if (typeof val !== "number" || !Number.isFinite(val)) return "—";
-  return `$${val.toFixed(2)}`;
+function starterModelsForPreset(presetId: ClaudeProviderId): ClaudeCodeModelOption[] {
+  if (presetId === "openrouter") {
+    return [
+      inferClaudeModelMeta("anthropic/claude-sonnet-4", "Claude Sonnet 4"),
+      inferClaudeModelMeta("anthropic/claude-opus-4", "Claude Opus 4"),
+      inferClaudeModelMeta("anthropic/claude-haiku-4.5", "Claude Haiku 4.5"),
+    ];
+  }
+  return DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
 }
 
-function formatQuotaExpiry(iso?: string | null): string | null {
-  if (!iso) return null;
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return null;
-  const d = new Date(ms);
-  const dd = String(d.getDate()).padStart(2, "0");
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const yyyy = d.getFullYear();
-  const diffDays = Math.ceil((ms - Date.now()) / 86_400_000);
-  const suffix = diffDays > 0 ? ` (còn ${diffDays} ngày)` : " (hết hạn)";
-  return `HSD ${dd}/${mm}/${yyyy}${suffix}`;
+function defaultModelForPreset(presetId: ClaudeProviderId): string {
+  return presetId === "openrouter" ? "anthropic/claude-sonnet-4" : "claude-sonnet-4-6";
 }
 
-function QuotaBanner({ quota }: { quota: ClaudeCodeQuota }) {
-  if (quota.unsupported) return null;
+function formatHostBadge(baseUrl: string): string {
+  return baseUrl.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+}
+
+function QuotaBanner({ quota, compact = false }: { quota: ClaudeCodeQuota; compact?: boolean }) {
+  if (quota.unsupported) {
+    if (compact) return null;
+    return (
+      <div className="px-3 py-2 rounded-lg bg-agy-code/50 border border-white/[0.06] text-[10.5px] text-zinc-400">
+        {quota.label || "Gateway này không cung cấp API kiểm tra số dư."}
+      </div>
+    );
+  }
   if (!quota.available) {
     if (!quota.error) return null;
     return (
-      <div className="px-3 py-2 rounded-lg bg-agy-code/60 border border-white/[0.07] text-[10.5px] text-zinc-400 break-words">
+      <div
+        className={cn(
+          "rounded-lg bg-agy-code/60 border border-white/[0.07] text-[10.5px] text-zinc-400 break-words",
+          compact ? "px-2.5 py-1.5" : "px-3 py-2",
+        )}
+      >
         Không đọc được số dư API: {quota.error}
       </div>
     );
@@ -110,38 +138,30 @@ function QuotaBanner({ quota }: { quota: ClaudeCodeQuota }) {
           ? "text-amber-300"
           : "text-rose-300";
 
-  const statusMeta: Record<string, { cls: string; label: string }> = {
-    active: {
-      cls: "bg-emerald-500/12 border-emerald-400/25 text-emerald-300",
-      label: "Hoạt động",
-    },
-    paused: {
-      cls: "bg-amber-500/12 border-amber-400/25 text-amber-300",
-      label: "Tạm khoá",
-    },
-    exhausted: {
-      cls: "bg-rose-500/12 border-rose-400/25 text-rose-300",
-      label: "Hết hạn mức",
-    },
-    expired: {
-      cls: "bg-rose-500/12 border-rose-400/25 text-rose-300",
-      label: "Hết hạn",
-    },
-  };
-  const badge = quota.status ? statusMeta[quota.status] : undefined;
-  const expiryText = formatQuotaExpiry(quota.expiresAt);
+  const badge = quota.status ? QUOTA_STATUS_BADGES[quota.status] : undefined;
+  const expiryText = formatClaudeQuotaExpiry(quota.expiresAt);
+  const showSpentSuffix =
+    typeof quota.spentUsd === "number" &&
+    Number.isFinite(quota.spentUsd) &&
+    typeof quota.remainingUsd === "number" &&
+    Number.isFinite(quota.remainingUsd);
 
   return (
-    <div className="px-3 py-2.5 rounded-lg bg-agy-code/60 border border-white/[0.07] space-y-1.5">
+    <div
+      className={cn(
+        "rounded-lg bg-agy-code/60 border border-white/[0.07] space-y-1.5",
+        compact ? "px-2.5 py-2" : "px-3 py-2.5",
+      )}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="text-zinc-400 font-medium">Số dư API</span>
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          <span className="text-zinc-400 font-medium">{quota.label || "Số dư API"}</span>
           <span className="font-mono font-medium text-zinc-100 tabular-nums">
-            {formatQuotaMoney(quota.remainingUsd)} / {formatQuotaMoney(quota.limitUsd)}
+            {formatClaudeQuotaHeadline(quota)}
           </span>
-          {typeof quota.spentUsd === "number" && (
+          {showSpentSuffix && (
             <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
-              (đã dùng {formatQuotaMoney(quota.spentUsd)})
+              (đã dùng {formatClaudeQuotaAmount(quota.spentUsd, quota)})
             </span>
           )}
         </div>
@@ -173,24 +193,88 @@ function QuotaBanner({ quota }: { quota: ClaudeCodeQuota }) {
   );
 }
 
-export function ClaudeCodeSettingsCard({
-  status,
-  loading = false,
-  onRefresh,
+interface ClaudeProfileEditorProps {
+  mode: "create" | "edit";
+  profile: ClaudeCodeProfileSummary | null;
+  presets: ClaudeProviderPreset[];
+  hasExistingProfiles: boolean;
+  existingIds: Set<string>;
+  onStatusChange?: (status: ClaudeCodeStatus) => void;
+  onRefreshQuota?: (force?: boolean, profileId?: string) => void;
+  onSaved?: () => Promise<void>;
+  onCreatedProfile?: (profileId: string) => void;
+  onCancelCreate?: () => void;
+  onToast: NotifyFn;
+}
+
+function pickInitialCreatePreset(
+  presets: ClaudeProviderPreset[],
+  existingIds: Set<string>,
+): ClaudeProviderPreset {
+  const preferredOrder: ClaudeProviderId[] = ["openrouter", "stali", "gamikey", "anthropic", "custom"];
+  for (const id of preferredOrder) {
+    if (!existingIds.has(id)) {
+      const found = presets.find((p) => p.id === id);
+      if (found) return found;
+    }
+  }
+  return presets.find((p) => p.id === "openrouter") ?? presets[0] ?? FALLBACK_CLAUDE_PRESETS[0]!;
+}
+
+function ClaudeProfileEditor({
+  mode,
+  profile,
+  presets,
+  hasExistingProfiles,
+  existingIds,
   onStatusChange,
+  onRefreshQuota,
   onSaved,
+  onCreatedProfile,
+  onCancelCreate,
   onToast,
-}: ClaudeCodeSettingsCardProps) {
-  const [baseUrl, setBaseUrl] = useState(status?.baseUrl ?? "");
+}: ClaudeProfileEditorProps) {
+  const initialPreset = useMemo(
+    () => pickInitialCreatePreset(presets, existingIds),
+    // Computed once per keyed editor mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  const [providerId, setProviderId] = useState<ClaudeProviderId>(
+    mode === "edit" && profile ? profile.providerId : initialPreset.id,
+  );
+  const [label, setLabel] = useState<string>(
+    mode === "edit" && profile
+      ? profile.label
+      : initialPreset.id === "custom"
+        ? "Custom Proxy"
+        : initialPreset.label,
+  );
+  const [customId, setCustomId] = useState("");
+  const [labelManuallyEdited, setLabelManuallyEdited] = useState(mode === "edit");
+  const [setAsDefault, setSetAsDefault] = useState(!hasExistingProfiles);
+
+  const [baseUrl, setBaseUrl] = useState<string>(
+    mode === "edit" && profile ? profile.baseUrl : initialPreset.defaultBaseUrl,
+  );
   const [authTokenInput, setAuthTokenInput] = useState("");
   const [showToken, setShowToken] = useState(false);
-  const [authMode, setAuthMode] = useState<ClaudeCodeAuthMode>(status?.authMode ?? "auto");
-  const [models, setModels] = useState<ClaudeCodeModelOption[]>(
-    status?.models && status.models.length > 0 ? status.models : DEFAULT_CLAUDE_CODE_MODELS,
+  const [authMode, setAuthMode] = useState<ClaudeCodeAuthMode>(
+    mode === "edit" && profile ? profile.authMode : initialPreset.defaultAuthMode,
   );
-  const [defaultModel, setDefaultModel] = useState(
-    status?.defaultModel ?? "claude-sonnet-4-6",
-  );
+  const [models, setModels] = useState<ClaudeCodeModelOption[]>(() => {
+    if (mode === "edit" && profile) {
+      return profile.models.length > 0 ? profile.models : DEFAULT_CLAUDE_CODE_MODELS;
+    }
+    return starterModelsForPreset(initialPreset.id);
+  });
+  const [defaultModel, setDefaultModel] = useState<string>(() => {
+    if (mode === "edit" && profile) {
+      return profile.defaultModel || profile.models[0]?.id || "claude-sonnet-4-6";
+    }
+    return defaultModelForPreset(initialPreset.id);
+  });
   const [dirty, setDirty] = useState(false);
 
   const [newModelId, setNewModelId] = useState("");
@@ -198,6 +282,37 @@ export function ClaudeCodeSettingsCard({
   const [newModelCtx, setNewModelCtx] = useState<"200k" | "1m">("200k");
   const [newModelEffort, setNewModelEffort] = useState(true);
   const [modelFilter, setModelFilter] = useState("");
+
+  const [busy, setBusy] = useState<"test" | "fetch" | "save" | "clear" | null>(null);
+  const [testResult, setTestResult] = useState<ClaudeCodeTestResult | null>(null);
+  const tokenInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (mode !== "edit" || !profile || dirty) return;
+    setProviderId(profile.providerId);
+    setLabel(profile.label);
+    setBaseUrl(profile.baseUrl);
+    setAuthMode(profile.authMode);
+    setModels(profile.models.length > 0 ? profile.models : DEFAULT_CLAUDE_CODE_MODELS);
+    setDefaultModel(profile.defaultModel || profile.models[0]?.id || "claude-sonnet-4-6");
+  }, [mode, profile, dirty]);
+
+  const activePreset = useMemo(
+    () => presets.find((p) => p.id === providerId) ?? FALLBACK_CLAUDE_PRESETS.find((p) => p.id === providerId),
+    [presets, providerId],
+  );
+
+  const originalOrigin = useMemo(
+    () => (mode === "edit" && profile?.baseUrl ? tryGetClaudeBaseOrigin(profile.baseUrl) : null),
+    [mode, profile?.baseUrl],
+  );
+  const currentOrigin = useMemo(() => tryGetClaudeBaseOrigin(baseUrl), [baseUrl]);
+  const isOriginChanged = Boolean(
+    mode === "edit" &&
+      profile?.baseUrl &&
+      ((originalOrigin && currentOrigin && originalOrigin !== currentOrigin) ||
+        (!originalOrigin && baseUrl.trim() !== profile.baseUrl.trim())),
+  );
 
   const filteredModels = useMemo(() => {
     const q = modelFilter.trim().toLowerCase();
@@ -207,30 +322,44 @@ export function ClaudeCodeSettingsCard({
     );
   }, [models, modelFilter]);
 
-  const [busy, setBusy] = useState<"test" | "fetch" | "save" | "clear" | null>(null);
-  const [testResult, setTestResult] = useState<ClaudeCodeTestResult | null>(null);
-
-  useEffect(() => {
-    if (!status || dirty) return;
-    setBaseUrl(status.baseUrl ?? "");
-    setAuthMode(status.authMode ?? "auto");
-    setModels(status.models.length > 0 ? status.models : DEFAULT_CLAUDE_CODE_MODELS);
-    setDefaultModel(status.defaultModel || status.models[0]?.id || "claude-sonnet-4-6");
-  }, [status, dirty]);
-
-  const applyPreset = (preset: "gamikey" | "stali" | "anthropic") => {
+  const applyPreset = (preset: ClaudeProviderPreset) => {
     setDirty(true);
     setTestResult(null);
-    if (preset === "gamikey") {
-      setBaseUrl("https://ai.gamikey.com");
-      setAuthMode("auth-token");
-    } else if (preset === "stali") {
-      setBaseUrl("https://api.stali.vn");
-      setAuthMode("auth-token");
-    } else {
-      setBaseUrl("https://api.anthropic.com");
-      setAuthMode("api-key");
+    setProviderId(preset.id);
+    if (preset.defaultBaseUrl) {
+      setBaseUrl(preset.defaultBaseUrl);
+    } else if (mode === "create") {
+      setBaseUrl("");
     }
+    setAuthMode(preset.defaultAuthMode);
+    if (mode === "create") {
+      if (!labelManuallyEdited) {
+        setLabel(preset.id === "custom" ? "Custom Proxy" : preset.label);
+      }
+      const nextStarter = starterModelsForPreset(preset.id);
+      setModels(nextStarter);
+      setDefaultModel(defaultModelForPreset(preset.id));
+    }
+  };
+
+  const requireTokenIfOriginChanged = (): boolean => {
+    if (mode === "create") {
+      if (!authTokenInput.trim()) {
+        onToast("Nhập Auth Token trước khi kiểm tra hoặc lưu profile mới.", "warning");
+        tokenInputRef.current?.focus();
+        return false;
+      }
+      return true;
+    }
+    if (isOriginChanged && !authTokenInput.trim()) {
+      onToast(
+        "Đã đổi sang gateway/origin mới — vui lòng nhập Auth Token mới cho endpoint này.",
+        "warning",
+      );
+      tokenInputRef.current?.focus();
+      return false;
+    }
+    return true;
   };
 
   const handleAddCustomModel = () => {
@@ -285,9 +414,9 @@ export function ClaudeCodeSettingsCard({
           ...m,
           supportsEffort: nextEffort,
           thinkingLevels: nextEffort
-            ? (m.thinkingLevels && m.thinkingLevels.length > 0
-                ? m.thinkingLevels
-                : inferred.thinkingLevels ?? DEFAULT_CLAUDE_EFFORT_LEVELS)
+            ? m.thinkingLevels && m.thinkingLevels.length > 0
+              ? m.thinkingLevels
+              : (inferred.thinkingLevels ?? DEFAULT_CLAUDE_EFFORT_LEVELS)
             : [],
           defaultThinkingLevel: nextEffort
             ? (m.defaultThinkingLevel ?? inferred.defaultThinkingLevel ?? "medium")
@@ -299,12 +428,20 @@ export function ClaudeCodeSettingsCard({
   };
 
   const handleTest = async () => {
+    if (!baseUrl.trim()) {
+      onToast("Nhập Base URL trước khi kiểm tra kết nối.", "warning");
+      return;
+    }
+    if (!requireTokenIfOriginChanged()) return;
+
     setBusy("test");
     setTestResult(null);
     try {
       const res = await api.testClaudeCodeConnection({
-        baseUrl: baseUrl.trim() || undefined,
-        authToken: authTokenInput.trim() || undefined,
+        ...(mode === "edit" && profile ? { profileId: profile.id } : {}),
+        providerId,
+        baseUrl: baseUrl.trim(),
+        ...(authTokenInput.trim() ? { authToken: authTokenInput.trim() } : {}),
         authMode,
         model: defaultModel || undefined,
       });
@@ -322,27 +459,32 @@ export function ClaudeCodeSettingsCard({
   };
 
   const handleFetchModels = async () => {
+    if (!baseUrl.trim()) {
+      onToast("Nhập Base URL trước khi lấy model.", "warning");
+      return;
+    }
+    if (!requireTokenIfOriginChanged()) return;
+
     setBusy("fetch");
     try {
       const res = await api.fetchClaudeCodeModels({
-        baseUrl: baseUrl.trim() || undefined,
-        authToken: authTokenInput.trim() || undefined,
+        ...(mode === "edit" && profile ? { profileId: profile.id } : {}),
+        providerId,
+        baseUrl: baseUrl.trim(),
+        ...(authTokenInput.trim() ? { authToken: authTokenInput.trim() } : {}),
         authMode,
       });
       if (!res.ok) {
         onToast(res.error || "Không lấy được danh sách model từ API.", "error");
         return;
       }
+
       const prevByLowerId = new Map<string, ClaudeCodeModelOption>();
       for (const existing of models) {
         prevByLowerId.set(existing.id.toLowerCase(), existing);
       }
       const fetchedIds = new Set(res.models.map((m) => m.id.toLowerCase()));
-      const sameProvider = Boolean(
-        status?.baseUrl &&
-          baseUrl.trim() &&
-          normalizeClaudeBaseUrl(baseUrl) === normalizeClaudeBaseUrl(status.baseUrl),
-      );
+      const sameOrigin = mode === "edit" && !isOriginChanged;
 
       let addedCount = 0;
       let updatedCount = 0;
@@ -353,7 +495,7 @@ export function ClaudeCodeSettingsCard({
           return fetched;
         }
         const next: ClaudeCodeModelOption = { ...fetched };
-        if (sameProvider) {
+        if (sameOrigin) {
           if (existing.supportsEffort === false) {
             next.supportsEffort = false;
             next.thinkingLevels = [];
@@ -384,16 +526,27 @@ export function ClaudeCodeSettingsCard({
       if (removedCount > 0) deltaParts.push(`xoá ${removedCount} cũ`);
       const deltaSummary = deltaParts.join(", ");
 
+      const pricedSourceDesc = res.pricingSourceLabel
+        ? ` từ ${res.pricingSourceLabel}`
+        : res.pricingSource === "web"
+          ? " từ web gateway"
+          : res.pricingSource === "api"
+            ? " từ API"
+            : "";
       const pricedNote =
         typeof res.pricedModelsCount === "number" && res.pricedModelsCount > 0
-          ? ` (${res.pricedModelsCount} model có giá${(res.pricingSource && PRICING_SOURCE_LABELS[res.pricingSource]) || ""})`
+          ? ` (${res.pricedModelsCount} model có giá${pricedSourceDesc})`
           : "";
 
-      const isSavedCredsUnchanged = Boolean(
-        status?.configured &&
+      const isSavedProfileUnchanged = Boolean(
+        mode === "edit" &&
+          profile &&
+          profile.configured &&
           !authTokenInput.trim() &&
-          sameProvider &&
-          authMode === status.authMode,
+          !isOriginChanged &&
+          authMode === profile.authMode &&
+          providerId === profile.providerId &&
+          label.trim() === profile.label,
       );
       const hasModelChanges =
         addedCount > 0 ||
@@ -401,19 +554,21 @@ export function ClaudeCodeSettingsCard({
         removedCount > 0 ||
         nextDefaultModel !== defaultModel;
 
-      if (isSavedCredsUnchanged) {
+      if (isSavedProfileUnchanged && profile) {
         if (hasModelChanges) {
-          const saved = await api.updateClaudeCodeConfig({
+          const saved = await api.updateClaudeCodeProfile(profile.id, {
             models: nextModels,
             defaultModel: nextDefaultModel,
           });
-          setModels(saved.status.models);
-          setDefaultModel(saved.status.defaultModel);
+          const savedProfile =
+            saved.status.profiles.find((p) => p.id === profile.id) ?? null;
+          setModels(savedProfile?.models ?? nextModels);
+          setDefaultModel(savedProfile?.defaultModel ?? nextDefaultModel);
           setDirty(false);
           onStatusChange?.(saved.status);
           await onSaved?.();
           onToast(
-            `Đã đồng bộ & lưu ${saved.status.models.length} model (${deltaSummary || "cập nhật"}${pricedNote}).`,
+            `Đã đồng bộ & lưu ${(savedProfile?.models ?? nextModels).length} model (${deltaSummary || "cập nhật"}${pricedNote}).`,
             "success",
           );
         } else {
@@ -424,7 +579,7 @@ export function ClaudeCodeSettingsCard({
         setDefaultModel(nextDefaultModel);
         setDirty(true);
         onToast(
-          `Đã tải ${nextModels.length} model từ API (${deltaSummary || "mới"}${pricedNote}) — bấm Lưu Claude Code để áp dụng.`,
+          `Đã tải ${nextModels.length} model từ API (${deltaSummary || "mới"}${pricedNote}) — bấm Lưu để áp dụng.`,
           "success",
         );
       }
@@ -436,49 +591,95 @@ export function ClaudeCodeSettingsCard({
   };
 
   const handleSave = async () => {
+    const trimmedLabel = label.trim();
+    const trimmedBaseUrl = baseUrl.trim();
+    if (!trimmedLabel) {
+      onToast("Nhập tên hiển thị cho profile trước khi lưu.", "warning");
+      return;
+    }
+    if (!trimmedBaseUrl) {
+      onToast("Nhập Base URL trước khi lưu.", "warning");
+      return;
+    }
+    if (!requireTokenIfOriginChanged()) return;
+
     setBusy("save");
     try {
-      const res = await api.updateClaudeCodeConfig({
-        baseUrl: baseUrl.trim(),
-        ...(authTokenInput.trim() ? { authToken: authTokenInput.trim() } : {}),
-        authMode,
-        defaultModel,
-        models,
-      });
-      setAuthTokenInput("");
-      setDirty(false);
-      setBaseUrl(res.status.baseUrl);
-      setAuthMode(res.status.authMode);
-      setModels(res.status.models);
-      setDefaultModel(res.status.defaultModel);
-      onStatusChange?.(res.status);
-      await onSaved?.();
-      if (res.status.configured) {
-        void api
-          .getClaudeCodeQuota(true)
-          .then((qRes) => {
-            onStatusChange?.({ ...res.status, quota: qRes.quota });
-          })
-          .catch(() => {
-            // ignore transient quota refresh error after save
-          });
+      if (mode === "create") {
+        const beforeIds = existingIds;
+        const res = await api.createClaudeCodeProfile({
+          ...(customId.trim() ? { id: customId.trim() } : {}),
+          label: trimmedLabel,
+          providerId,
+          baseUrl: trimmedBaseUrl,
+          authToken: authTokenInput.trim(),
+          authMode,
+          defaultModel: defaultModel || undefined,
+          models,
+          ...(setAsDefault ? { setAsDefault: true } : {}),
+        });
+        const createdProfile =
+          (customId.trim()
+            ? res.status.profiles.find((p) => p.id === customId.trim())
+            : undefined) ??
+          res.status.profiles.find((p) => !beforeIds.has(p.id)) ??
+          res.status.profiles[res.status.profiles.length - 1];
+        setAuthTokenInput("");
+        setDirty(false);
+        onStatusChange?.(res.status);
+        await onSaved?.();
+        if (createdProfile) {
+          onCreatedProfile?.(createdProfile.id);
+          if (createdProfile.configured) {
+            onRefreshQuota?.(true, createdProfile.id);
+          }
+        }
+        onToast(`Đã tạo profile "${trimmedLabel}".`, "success");
+      } else if (profile) {
+        const res = await api.updateClaudeCodeProfile(profile.id, {
+          label: trimmedLabel,
+          providerId,
+          baseUrl: trimmedBaseUrl,
+          ...(authTokenInput.trim() ? { authToken: authTokenInput.trim() } : {}),
+          authMode,
+          defaultModel: defaultModel || undefined,
+          models,
+        });
+        const updatedProfile = res.status.profiles.find((p) => p.id === profile.id);
+        setAuthTokenInput("");
+        setDirty(false);
+        if (updatedProfile) {
+          setProviderId(updatedProfile.providerId);
+          setLabel(updatedProfile.label);
+          setBaseUrl(updatedProfile.baseUrl);
+          setAuthMode(updatedProfile.authMode);
+          setModels(updatedProfile.models.length > 0 ? updatedProfile.models : models);
+          setDefaultModel(updatedProfile.defaultModel);
+        }
+        onStatusChange?.(res.status);
+        await onSaved?.();
+        if (updatedProfile?.configured) {
+          onRefreshQuota?.(true, profile.id);
+        }
+        onToast(`Đã lưu profile "${trimmedLabel}".`, "success");
       }
-      onToast("Đã lưu cấu hình Claude Code.", "success");
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Không lưu được cấu hình Claude Code.", "error");
+      onToast(err instanceof Error ? err.message : "Không lưu được profile Claude Code.", "error");
     } finally {
       setBusy(null);
     }
   };
 
   const handleClearToken = async () => {
+    if (mode !== "edit" || !profile) return;
     setBusy("clear");
     try {
-      const res = await api.updateClaudeCodeConfig({ clearAuthToken: true });
+      const res = await api.updateClaudeCodeProfile(profile.id, { clearAuthToken: true });
       setAuthTokenInput("");
+      setDirty(false);
       onStatusChange?.(res.status);
       await onSaved?.();
-      onToast("Đã xoá Auth Token đã lưu của Claude Code.", "success");
+      onToast(`Đã xoá Auth Token đã lưu của "${profile.label}".`, "success");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Không xoá được token.", "error");
     } finally {
@@ -486,336 +687,398 @@ export function ClaudeCodeSettingsCard({
     }
   };
 
-  const toneClass = !status
-    ? "bg-white/[0.04] border-white/[0.08] text-zinc-400"
-    : !status.installed
-      ? "bg-rose-500/12 border-rose-400/25 text-rose-300"
-      : status.configured
-        ? "bg-emerald-500/12 border-emerald-400/25 text-emerald-300"
-        : "bg-white/[0.04] border-white/[0.08] text-zinc-400";
-
-  const dotClass = !status
-    ? "bg-zinc-500"
-    : !status.installed
-      ? "bg-rose-400"
-      : status.configured
-        ? "bg-emerald-400"
-        : "bg-zinc-500";
-
-  const statusText = !status
-    ? "Đang kiểm tra"
-    : !status.installed
-      ? "CLI chưa cài"
-      : status.configured
-        ? "Đã cấu hình"
-        : "Chưa cấu hình";
+  const tokenPlaceholder =
+    mode === "create"
+      ? activePreset?.tokenPlaceholder || "sk-..."
+      : isOriginChanged
+        ? `Bắt buộc nhập Auth Token mới (${activePreset?.tokenPlaceholder || "sk-..."})`
+        : profile?.authTokenConfigured
+          ? "Để trống để giữ nguyên token hiện tại, hoặc dán token mới..."
+          : activePreset?.tokenPlaceholder || "sk-...";
 
   return (
-    <div className="rounded-xl bg-agy-surface/70 border border-white/[0.08] overflow-hidden">
-      {/* Header */}
-      <div className="px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <img src={claudeLogo} alt="" className="w-4 h-4 shrink-0" />
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="text-xs font-semibold text-zinc-100">Claude Code</span>
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full border shrink-0",
-                  toneClass,
-                )}
-              >
-                <span className={cn("w-1.5 h-1.5 rounded-full", dotClass)} />
-                {statusText}
-              </span>
-              {status?.version && (
-                <span className="text-[10.5px] font-mono text-zinc-500 truncate">
-                  {status.version}
-                </span>
-              )}
-              {dirty && (
-                <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/25 text-[10px] font-medium text-amber-200">
-                  Chưa lưu
-                </span>
-              )}
-            </div>
-            <p className="text-[10.5px] text-zinc-500 mt-0.5">
-              Claude Code CLI + Anthropic / Gamikey / Stali API token + Hub MCP &amp; Log Inspector
-            </p>
-          </div>
+    <div className="pt-3 border-t border-white/[0.06] space-y-3">
+      {/* Editor Title Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+            {mode === "create" ? "Thêm profile mới" : `Chỉnh sửa: ${profile?.label ?? ""}`}
+          </span>
+          <span
+            className={cn(
+              "px-1.5 py-px rounded border text-[10px] font-mono",
+              getClaudeProviderBadgeStyle(providerId),
+            )}
+          >
+            {activePreset?.label ?? providerId}
+          </span>
+          {mode === "edit" && profile && (
+            <span className="text-[10px] font-mono text-zinc-500">id: {profile.id}</span>
+          )}
+          {dirty && (
+            <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/25 text-[10px] font-medium text-amber-200">
+              Chưa lưu
+            </span>
+          )}
         </div>
 
-        <Button
-          variant="subtle"
-          size="sm"
-          disabled={loading || busy !== null}
-          onClick={() => onRefresh?.(true)}
-          className="h-7 px-2.5 gap-1.5 text-[11px]"
-        >
-          <RefreshCw className={cn("w-3 h-3", loading && "animate-spin")} />
-          <span>Kiểm tra</span>
-        </Button>
+        {mode === "create" && hasExistingProfiles && onCancelCreate && (
+          <button
+            type="button"
+            onClick={onCancelCreate}
+            className="text-[11px] text-zinc-400 hover:text-zinc-200 underline underline-offset-2"
+          >
+            Huỷ tạo mới
+          </button>
+        )}
       </div>
 
-      {/* Body */}
-      <div className="border-t border-white/[0.06] px-3.5 py-3 space-y-3">
-        {status && !status.installed && (
-          <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-400/25 text-[11px] text-rose-200 space-y-1">
-            <div>Binary <code className="font-mono">claude</code> chưa có trên Hub host.</div>
-            <div className="font-mono text-[10.5px] text-rose-300/90">
-              npm install -g --prefix ~/.local @anthropic-ai/claude-code
-            </div>
-          </div>
-        )}
+      {/* Presets (data-driven from status.presets) */}
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+        <span className="text-zinc-500">Preset nhanh:</span>
+        {presets.map((preset) => {
+          const active = providerId === preset.id;
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              title={preset.description}
+              onClick={() => applyPreset(preset)}
+              className={cn(
+                "px-2 py-0.5 rounded-full border transition-colors",
+                active
+                  ? getClaudeProviderBadgeStyle(preset.id)
+                  : "bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-zinc-300",
+              )}
+            >
+              {preset.label}
+              {preset.defaultBaseUrl ? ` (${formatHostBadge(preset.defaultBaseUrl)})` : ""}
+            </button>
+          );
+        })}
+      </div>
 
-        {/* Presets */}
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-          <span className="text-zinc-500">Preset nhanh:</span>
-          <button
-            type="button"
-            onClick={() => applyPreset("gamikey")}
-            className="px-2 py-0.5 rounded-full bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-amber-200 transition-colors"
-          >
-            Gamikey (ai.gamikey.com)
-          </button>
-          <button
-            type="button"
-            onClick={() => applyPreset("stali")}
-            className="px-2 py-0.5 rounded-full bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-emerald-200 transition-colors"
-          >
-            Stali (api.stali.vn)
-          </button>
-          <button
-            type="button"
-            onClick={() => applyPreset("anthropic")}
-            className="px-2 py-0.5 rounded-full bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-zinc-300 transition-colors"
-          >
-            Anthropic (api.anthropic.com)
-          </button>
+      {/* Label + Optional Custom ID (create) + Default toggle */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div className={cn("space-y-1", mode === "create" ? "sm:col-span-2" : "sm:col-span-2")}>
+          <label htmlFor="claude-profile-label" className="text-[11px] font-medium text-zinc-300">
+            Tên Profile
+          </label>
+          <input
+            id="claude-profile-label"
+            type="text"
+            value={label}
+            onChange={(e) => {
+              setLabel(e.target.value);
+              setLabelManuallyEdited(true);
+              setDirty(true);
+            }}
+            placeholder="vd: OpenRouter, Stali, Anthropic Official..."
+            className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+          />
         </div>
 
-        {/* Base URL + Auth Header */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div className="space-y-1">
+          <label htmlFor="claude-provider-id" className="text-[11px] font-medium text-zinc-300">
+            Gateway Adapter
+          </label>
+          <select
+            id="claude-provider-id"
+            value={providerId}
+            onChange={(e) => {
+              setProviderId(e.target.value as ClaudeProviderId);
+              setDirty(true);
+              setTestResult(null);
+            }}
+            className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-2.5 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+          >
+            {presets.map((p) => (
+              <option key={p.id} value={p.id} className="bg-agy-surface">
+                {p.label} ({p.id})
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {mode === "create" && (
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
           <div className="sm:col-span-2 space-y-1">
             <div className="flex items-center justify-between gap-2">
-              <label htmlFor="claude-base-url" className="text-[11px] font-medium text-zinc-300">
-                Base URL
+              <label htmlFor="claude-profile-id" className="text-[11px] font-medium text-zinc-300">
+                Profile ID (tuỳ chọn)
               </label>
-              <span className="text-[10px] text-zinc-500">Không cần /v1 (tự chuẩn hoá)</span>
+              <span className="text-[10px] text-zinc-500">Để trống để tự tạo slug</span>
             </div>
             <input
-              id="claude-base-url"
+              id="claude-profile-id"
               type="text"
-              value={baseUrl}
-              onChange={(e) => {
-                setBaseUrl(e.target.value);
-                setDirty(true);
-                setTestResult(null);
-              }}
-              placeholder="https://api.stali.vn"
-              autoComplete="off"
+              value={customId}
+              onChange={(e) => setCustomId(e.target.value)}
+              placeholder={`vd: ${providerId} (chỉ gồm chữ, số, -, _)`}
               className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
             />
           </div>
 
-          <div className="space-y-1">
-            <label htmlFor="claude-auth-mode" className="text-[11px] font-medium text-zinc-300">
-              Auth Header
-            </label>
-            <select
-              id="claude-auth-mode"
-              value={authMode}
-              onChange={(e) => {
-                setAuthMode(e.target.value as ClaudeCodeAuthMode);
-                setDirty(true);
-                setTestResult(null);
-              }}
-              className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-2.5 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
-            >
-              <option value="auto" className="bg-agy-surface">
-                Auto (Host-based)
-              </option>
-              <option value="auth-token" className="bg-agy-surface">
-                Bearer (AUTH_TOKEN)
-              </option>
-              <option value="api-key" className="bg-agy-surface">
-                x-api-key (API_KEY)
-              </option>
-            </select>
-          </div>
-        </div>
-
-        {/* Auth Token */}
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <label htmlFor="claude-auth-token" className="text-[11px] font-medium text-zinc-300">
-              Auth Token
-            </label>
-            <div className="flex items-center gap-2 text-[10.5px]">
-              {status?.authTokenConfigured && status.authTokenMasked && (
-                <span className="font-mono text-emerald-300/90 bg-emerald-500/10 border border-emerald-400/20 px-1.5 py-px rounded">
-                  {status.authTokenSource === "env" ? "env: " : ""}
-                  {status.authTokenMasked}
-                </span>
-              )}
-              {status?.authTokenSource === "config" && (
-                <button
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={() => void handleClearToken()}
-                  className="text-rose-300 hover:text-rose-200 underline underline-offset-2 disabled:opacity-50"
-                >
-                  Xoá token
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="relative flex items-center">
+          <label className="inline-flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none pb-1.5">
             <input
-              id="claude-auth-token"
-              type={showToken ? "text" : "password"}
-              value={authTokenInput}
-              onChange={(e) => {
-                setAuthTokenInput(e.target.value);
-                setDirty(true);
-                setTestResult(null);
-              }}
-              placeholder={
-                status?.authTokenConfigured
-                  ? "Để trống để giữ nguyên token hiện tại, hoặc dán token mới..."
-                  : "sk-..."
-              }
-              autoComplete="new-password"
-              className="w-full bg-agy-code border border-white/[0.09] rounded-xl pl-3 pr-9 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+              type="checkbox"
+              checked={setAsDefault}
+              onChange={(e) => setSetAsDefault(e.target.checked)}
+              className="accent-agy-accent"
             />
-            <button
-              type="button"
-              onClick={() => setShowToken((v) => !v)}
-              aria-label={showToken ? "Ẩn token" : "Hiện token"}
-              className="absolute right-2.5 text-zinc-400 hover:text-zinc-200"
-            >
-              {showToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-            </button>
+            <span>Đặt làm profile mặc định</span>
+          </label>
+        </div>
+      )}
+
+      {/* Base URL + Auth Header */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div className="sm:col-span-2 space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="claude-base-url" className="text-[11px] font-medium text-zinc-300">
+              Base URL
+            </label>
+            <span className="text-[10px] text-zinc-500">
+              {providerId === "openrouter"
+                ? "OpenRouter tự chuẩn hoá thành /api"
+                : "Không cần /v1 (tự chuẩn hoá)"}
+            </span>
+          </div>
+          <input
+            id="claude-base-url"
+            type="text"
+            value={baseUrl}
+            onChange={(e) => {
+              const nextUrl = e.target.value;
+              const prevOrigin = tryGetClaudeBaseOrigin(baseUrl);
+              const nextOrigin = tryGetClaudeBaseOrigin(nextUrl);
+              setBaseUrl(nextUrl);
+              const detected = detectClientClaudeProviderId(nextUrl);
+              if (
+                detected &&
+                (detected !== "custom" ||
+                  (prevOrigin !== null && nextOrigin !== null && nextOrigin !== prevOrigin))
+              ) {
+                setProviderId(detected);
+              }
+              setDirty(true);
+              setTestResult(null);
+            }}
+            placeholder="https://openrouter.ai/api hoặc https://api.stali.vn"
+            autoComplete="off"
+            className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+          />
+        </div>
+
+        <div className="space-y-1">
+          <label htmlFor="claude-auth-mode" className="text-[11px] font-medium text-zinc-300">
+            Auth Header
+          </label>
+          <select
+            id="claude-auth-mode"
+            value={authMode}
+            onChange={(e) => {
+              setAuthMode(e.target.value as ClaudeCodeAuthMode);
+              setDirty(true);
+              setTestResult(null);
+            }}
+            className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-2.5 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+          >
+            <option value="auto" className="bg-agy-surface">
+              Auto (Host-based)
+            </option>
+            <option value="auth-token" className="bg-agy-surface">
+              Bearer (AUTH_TOKEN)
+            </option>
+            <option value="api-key" className="bg-agy-surface">
+              x-api-key (API_KEY)
+            </option>
+          </select>
+        </div>
+      </div>
+
+      {isOriginChanged && (
+        <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-200 flex items-start gap-2 leading-snug">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
+          <span>
+            Đổi sang gateway/origin mới (<code className="font-mono">{currentOrigin || baseUrl}</code>):
+            cần nhập Auth Token mới cho endpoint này (token cũ không được gửi sang host mới). Khi lưu,
+            các session Claude gắn với profile này sẽ chuyển sang ngữ cảnh mới để tránh resume chéo gateway.
+          </span>
+        </div>
+      )}
+
+      {/* Auth Token */}
+      <div className="space-y-1">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label htmlFor="claude-auth-token" className="text-[11px] font-medium text-zinc-300">
+            Auth Token
+          </label>
+          <div className="flex items-center gap-2 text-[10.5px]">
+            {mode === "edit" && profile?.authTokenConfigured && profile.authTokenMasked && (
+              <span className="font-mono text-emerald-300/90 bg-emerald-500/10 border border-emerald-400/20 px-1.5 py-px rounded">
+                {profile.authTokenSource === "env" ? "env: " : ""}
+                {profile.authTokenMasked}
+              </span>
+            )}
+            {mode === "edit" && profile?.authTokenSource === "config" && (
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => void handleClearToken()}
+                className="text-rose-300 hover:text-rose-200 underline underline-offset-2 disabled:opacity-50"
+              >
+                Xoá token
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Actions */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Button
-              variant="coastal"
-              size="sm"
-              disabled={busy !== null}
-              onClick={() => void handleTest()}
-              className="gap-1.5"
-            >
-              {busy === "test" ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="w-3.5 h-3.5" />
-              )}
-              <span>Kiểm tra kết nối</span>
-            </Button>
+        <div className="relative flex items-center">
+          <input
+            ref={tokenInputRef}
+            id="claude-auth-token"
+            type={showToken ? "text" : "password"}
+            value={authTokenInput}
+            onChange={(e) => {
+              setAuthTokenInput(e.target.value);
+              setDirty(true);
+              setTestResult(null);
+            }}
+            placeholder={tokenPlaceholder}
+            autoComplete="new-password"
+            className="w-full bg-agy-code border border-white/[0.09] rounded-xl pl-3 pr-9 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+          />
+          <button
+            type="button"
+            onClick={() => setShowToken((v) => !v)}
+            aria-label={showToken ? "Ẩn token" : "Hiện token"}
+            className="absolute right-2.5 text-zinc-400 hover:text-zinc-200"
+          >
+            {showToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+          </button>
+        </div>
+      </div>
 
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={busy !== null}
-              onClick={() => void handleFetchModels()}
-              className="gap-1.5"
-            >
-              {busy === "fetch" ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="w-3.5 h-3.5" />
-              )}
-              <span>Lấy model từ API</span>
-            </Button>
-          </div>
-
+      {/* Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <Button
-            variant="primary"
+            variant="coastal"
             size="sm"
             disabled={busy !== null}
-            onClick={() => void handleSave()}
+            onClick={() => void handleTest()}
             className="gap-1.5"
           >
-            {busy === "save" ? (
+            {busy === "test" ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             ) : (
-              <Save className="w-3.5 h-3.5" />
+              <Sparkles className="w-3.5 h-3.5" />
             )}
-            <span>Lưu Claude Code</span>
+            <span>Kiểm tra kết nối</span>
+          </Button>
+
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={busy !== null || activePreset?.capabilities.modelsApi === false}
+            onClick={() => void handleFetchModels()}
+            className="gap-1.5"
+          >
+            {busy === "fetch" ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5" />
+            )}
+            <span>Lấy model từ API</span>
           </Button>
         </div>
 
-        {testResult && (
-          <div
-            className={cn(
-              "px-3 py-2 rounded-lg border text-[11px] font-mono break-words",
-              testResult.ok
-                ? "bg-emerald-500/10 border-emerald-400/25 text-emerald-300"
-                : "bg-rose-500/10 border-rose-400/25 text-rose-300",
-            )}
+        <Button
+          variant="primary"
+          size="sm"
+          disabled={busy !== null}
+          onClick={() => void handleSave()}
+          className="gap-1.5"
+        >
+          {busy === "save" ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : (
+            <Save className="w-3.5 h-3.5" />
+          )}
+          <span>{mode === "create" ? "Tạo Profile" : "Lưu Profile"}</span>
+        </Button>
+      </div>
+
+      {testResult && (
+        <div
+          className={cn(
+            "px-3 py-2 rounded-lg border text-[11px] font-mono break-words",
+            testResult.ok
+              ? "bg-emerald-500/10 border-emerald-400/25 text-emerald-300"
+              : "bg-rose-500/10 border-rose-400/25 text-rose-300",
+          )}
+        >
+          {testResult.ok ? (
+            <span>
+              {testResult.message || "Kết nối thành công"} · header:{testResult.resolvedAuthHeader} ·{" "}
+              {testResult.latencyMs}ms
+            </span>
+          ) : (
+            <span>{testResult.error || "Kết nối thất bại"}</span>
+          )}
+        </div>
+      )}
+
+      {mode === "edit" && profile?.configured && profile.quota && (
+        <QuotaBanner quota={profile.quota} />
+      )}
+
+      {/* Flexible Model List */}
+      <div className="pt-2.5 border-t border-white/[0.06] space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] font-medium text-zinc-300">
+            Danh sách Model của Profile (
+            {modelFilter.trim() ? `${filteredModels.length}/${models.length}` : models.length})
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setModels(starterModelsForPreset(providerId));
+              setDefaultModel(defaultModelForPreset(providerId));
+              setDirty(true);
+            }}
+            className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400 hover:text-zinc-200 transition-colors"
           >
-            {testResult.ok ? (
-              <span>
-                {testResult.message || "Kết nối thành công"} · header:{testResult.resolvedAuthHeader} ·{" "}
-                {testResult.latencyMs}ms
-              </span>
-            ) : (
-              <span>{testResult.error || "Kết nối thất bại"}</span>
-            )}
+            <RotateCcw className="w-3 h-3" />
+            <span>Khôi phục mặc định</span>
+          </button>
+        </div>
+
+        {models.length > 8 && (
+          <div className="relative flex items-center">
+            <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 pointer-events-none" />
+            <input
+              type="text"
+              value={modelFilter}
+              onChange={(e) => setModelFilter(e.target.value)}
+              placeholder="Tìm model theo ID hoặc tên..."
+              className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-8 pr-3 py-1.5 sm:py-1 text-base sm:text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+            />
           </div>
         )}
 
-        {status?.configured && status.quota && <QuotaBanner quota={status.quota} />}
-
-        {/* Flexible Model List */}
-        <div className="pt-2.5 border-t border-white/[0.06] space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[11px] font-medium text-zinc-300">
-              Danh sách Model (
-              {modelFilter.trim() ? `${filteredModels.length}/${models.length}` : models.length})
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                setModels(DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m })));
-                setDefaultModel("claude-sonnet-4-6");
-                setDirty(true);
-              }}
-              className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400 hover:text-zinc-200 transition-colors"
-            >
-              <RotateCcw className="w-3 h-3" />
-              <span>Khôi phục mặc định</span>
-            </button>
-          </div>
-
-          {models.length > 8 && (
-            <div className="relative flex items-center">
-              <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 pointer-events-none" />
-              <input
-                type="text"
-                value={modelFilter}
-                onChange={(e) => setModelFilter(e.target.value)}
-                placeholder="Tìm model theo ID hoặc tên..."
-                className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-8 pr-3 py-1.5 sm:py-1 text-base sm:text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
-              />
+        <div className="rounded-lg bg-agy-code/60 border border-white/[0.07] divide-y divide-white/[0.06] max-h-60 overflow-y-auto">
+          {filteredModels.length === 0 ? (
+            <div className="px-3 py-4 text-center text-[11px] text-zinc-500">
+              Không có model khớp bộ lọc.
             </div>
-          )}
-
-          <div className="rounded-lg bg-agy-code/60 border border-white/[0.07] divide-y divide-white/[0.06] max-h-60 overflow-y-auto">
-            {filteredModels.length === 0 ? (
-              <div className="px-3 py-4 text-center text-[11px] text-zinc-500">
-                Không có model khớp bộ lọc.
-              </div>
-            ) : (
+          ) : (
             filteredModels.map((m) => {
               const isDefault = m.id === defaultModel;
               const effortOn = m.supportsEffort !== false;
-              const pricingLine = formatPricingLine(m.pricing);
+              const pricingLine = describeClaudePricing(m.pricing)?.full ?? null;
               return (
                 <div
                   key={m.id}
@@ -828,7 +1091,7 @@ export function ClaudeCodeSettingsCard({
                         {m.id}
                       </span>
                       <span className="font-mono text-[10px] text-zinc-500">
-                        {formatContextShort(m.contextWindow)}
+                        {formatClaudeContextShort(m.contextWindow)}
                       </span>
                     </div>
                     {pricingLine && (
@@ -859,7 +1122,7 @@ export function ClaudeCodeSettingsCard({
                         setDefaultModel(m.id);
                         setDirty(true);
                       }}
-                      title={isDefault ? "Model mặc định của Claude Code" : "Đặt làm mặc định"}
+                      title={isDefault ? "Model mặc định của Profile" : "Đặt làm mặc định"}
                       className={cn(
                         "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] border transition-colors",
                         isDefault
@@ -888,62 +1151,415 @@ export function ClaudeCodeSettingsCard({
                   </div>
                 </div>
               );
-            }))}
-          </div>
+            })
+          )}
+        </div>
 
-          {/* Add custom model row */}
-          <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 p-2 rounded-lg bg-agy-code/40 border border-white/[0.06] items-center">
-            <input
-              type="text"
-              value={newModelId}
-              onChange={(e) => setNewModelId(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  handleAddCustomModel();
-                }
-              }}
-              placeholder="Model ID (vd: claude-opus-4-6)"
-              className="sm:col-span-5 bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-[11px] font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
-            />
-            <input
-              type="text"
-              value={newModelLabel}
-              onChange={(e) => setNewModelLabel(e.target.value)}
-              placeholder="Tên hiển thị (tuỳ chọn)"
-              className="sm:col-span-3 bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
-            />
-            <select
-              aria-label="Context window"
-              value={newModelCtx}
-              onChange={(e) => setNewModelCtx(e.target.value as "200k" | "1m")}
-              className="sm:col-span-2 bg-agy-code border border-white/[0.09] rounded-lg px-2 py-1.5 text-base sm:text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+        {/* Add custom model row */}
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 p-2 rounded-lg bg-agy-code/40 border border-white/[0.06] items-center">
+          <input
+            type="text"
+            value={newModelId}
+            onChange={(e) => setNewModelId(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                handleAddCustomModel();
+              }
+            }}
+            placeholder={
+              providerId === "openrouter"
+                ? "Model ID (vd: anthropic/claude-sonnet-4)"
+                : "Model ID (vd: claude-opus-4-6)"
+            }
+            className="sm:col-span-5 bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-[11px] font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+          />
+          <input
+            type="text"
+            value={newModelLabel}
+            onChange={(e) => setNewModelLabel(e.target.value)}
+            placeholder="Tên hiển thị (tuỳ chọn)"
+            className="sm:col-span-3 bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+          />
+          <select
+            aria-label="Context window"
+            value={newModelCtx}
+            onChange={(e) => setNewModelCtx(e.target.value as "200k" | "1m")}
+            className="sm:col-span-2 bg-agy-code border border-white/[0.09] rounded-lg px-2 py-1.5 text-base sm:text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+          >
+            <option value="200k" className="bg-agy-surface">200k</option>
+            <option value="1m" className="bg-agy-surface">1M</option>
+          </select>
+          <div className="sm:col-span-2 flex items-center justify-between gap-2">
+            <label className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={newModelEffort}
+                onChange={(e) => setNewModelEffort(e.target.checked)}
+                className="accent-agy-accent"
+              />
+              <span>Effort</span>
+            </label>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={handleAddCustomModel}
+              className="gap-1 h-7 px-2.5 shrink-0"
             >
-              <option value="200k" className="bg-agy-surface">200k</option>
-              <option value="1m" className="bg-agy-surface">1M</option>
-            </select>
-            <div className="sm:col-span-2 flex items-center justify-between gap-2">
-              <label className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={newModelEffort}
-                  onChange={(e) => setNewModelEffort(e.target.checked)}
-                  className="accent-agy-accent"
-                />
-                <span>Effort</span>
-              </label>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={handleAddCustomModel}
-                className="gap-1 h-7 px-2.5 shrink-0"
-              >
-                <Plus className="w-3 h-3" />
-                <span>Thêm</span>
-              </Button>
-            </div>
+              <Plus className="w-3 h-3" />
+              <span>Thêm</span>
+            </Button>
           </div>
         </div>
+      </div>
+    </div>
+  );
+}
+
+export function ClaudeCodeSettingsCard({
+  status,
+  loading = false,
+  quotaLoading = false,
+  onRefresh,
+  onRefreshQuota,
+  onStatusChange,
+  onSaved,
+  onToast,
+}: ClaudeCodeSettingsCardProps) {
+  const profiles = status?.profiles ?? [];
+  const presets = status?.presets && status.presets.length > 0 ? status.presets : FALLBACK_CLAUDE_PRESETS;
+  const existingIds = useMemo(() => new Set(profiles.map((p) => p.id)), [profiles]);
+
+  const [editingKey, setEditingKey] = useState<string | "new">(() => {
+    if (!status || status.profiles.length === 0) return "new";
+    return status.defaultProfileId ?? status.profileId ?? status.profiles[0]!.id;
+  });
+  const [rowBusyId, setRowBusyId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!status) return;
+    if (status.profiles.length === 0) {
+      if (editingKey !== "new") setEditingKey("new");
+      return;
+    }
+    if (editingKey !== "new" && !status.profiles.some((p) => p.id === editingKey)) {
+      setEditingKey(status.defaultProfileId ?? status.profileId ?? status.profiles[0]!.id);
+    }
+  }, [status, editingKey]);
+
+  const editingProfile =
+    editingKey === "new" ? null : (profiles.find((p) => p.id === editingKey) ?? null);
+  const editorMode: "create" | "edit" = editingProfile ? "edit" : "create";
+  const editorRenderKey = editingProfile ? `edit:${editingProfile.id}` : "create:new";
+
+  const configuredCount = profiles.filter((p) => p.configured).length;
+
+  const toneClass = !status
+    ? "bg-white/[0.04] border-white/[0.08] text-zinc-400"
+    : !status.installed
+      ? "bg-rose-500/12 border-rose-400/25 text-rose-300"
+      : configuredCount > 0
+        ? "bg-emerald-500/12 border-emerald-400/25 text-emerald-300"
+        : "bg-white/[0.04] border-white/[0.08] text-zinc-400";
+
+  const dotClass = !status
+    ? "bg-zinc-500"
+    : !status.installed
+      ? "bg-rose-400"
+      : configuredCount > 0
+        ? "bg-emerald-400"
+        : "bg-zinc-500";
+
+  const statusText = !status
+    ? "Đang kiểm tra"
+    : !status.installed
+      ? "CLI chưa cài"
+      : profiles.length === 0
+        ? "Chưa cấu hình"
+        : `${configuredCount}/${profiles.length} profile sẵn sàng`;
+
+  const handleSetDefault = async (profile: ClaudeCodeProfileSummary) => {
+    setRowBusyId(profile.id);
+    try {
+      const res = await api.setDefaultClaudeCodeProfile({ profileId: profile.id });
+      onStatusChange?.(res.status);
+      await onSaved?.();
+      onToast(`Đã đặt "${profile.label}" làm profile mặc định cho Claude Code.`, "success");
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : "Không đổi được profile mặc định.",
+        "error",
+      );
+    } finally {
+      setRowBusyId(null);
+    }
+  };
+
+  const handleDeleteProfile = async (profile: ClaudeCodeProfileSummary) => {
+    setRowBusyId(profile.id);
+    try {
+      const res = await api.deleteClaudeCodeProfile(profile.id);
+      setConfirmDeleteId(null);
+      onStatusChange?.(res.status);
+      await onSaved?.();
+      if (editingKey === profile.id) {
+        const nextProfile =
+          res.status.profiles.find((p) => p.isDefault) ?? res.status.profiles[0];
+        setEditingKey(nextProfile ? nextProfile.id : "new");
+      }
+      onToast(`Đã xoá profile "${profile.label}".`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không xoá được profile.", "error");
+    } finally {
+      setRowBusyId(null);
+    }
+  };
+
+  return (
+    <div className="rounded-xl bg-agy-surface/70 border border-white/[0.08] overflow-hidden">
+      {/* Header */}
+      <div className="px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <img src={claudeLogo} alt="" className="w-4 h-4 shrink-0" />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-xs font-semibold text-zinc-100">Claude Code</span>
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded-full border shrink-0",
+                  toneClass,
+                )}
+              >
+                <span className={cn("w-1.5 h-1.5 rounded-full", dotClass)} />
+                {statusText}
+              </span>
+              {status?.version && (
+                <span className="text-[10.5px] font-mono text-zinc-500 truncate">
+                  {status.version}
+                </span>
+              )}
+            </div>
+            <p className="text-[10.5px] text-zinc-500 mt-0.5">
+              Claude Code CLI · Đa profile (Anthropic, OpenRouter, Stali, Gamikey, Custom Proxy)
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <Button
+            variant="coastal"
+            size="sm"
+            disabled={loading || rowBusyId !== null}
+            onClick={() => {
+              setConfirmDeleteId(null);
+              setEditingKey("new");
+            }}
+            className="h-7 px-2.5 gap-1 text-[11px]"
+          >
+            <Plus className="w-3 h-3" />
+            <span>Thêm profile</span>
+          </Button>
+          <Button
+            variant="subtle"
+            size="sm"
+            disabled={loading || rowBusyId !== null}
+            onClick={() => onRefresh?.(true)}
+            className="h-7 px-2.5 gap-1.5 text-[11px]"
+          >
+            <RefreshCw className={cn("w-3 h-3", loading && "animate-spin")} />
+            <span>Kiểm tra</span>
+          </Button>
+        </div>
+      </div>
+
+      {/* Body */}
+      <div className="border-t border-white/[0.06] px-3.5 py-3 space-y-3">
+        {status && !status.installed && (
+          <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-400/25 text-[11px] text-rose-200 space-y-1">
+            <div>Binary <code className="font-mono">claude</code> chưa có trên Hub host.</div>
+            <div className="font-mono text-[10.5px] text-rose-300/90">
+              npm install -g --prefix ~/.local @anthropic-ai/claude-code
+            </div>
+          </div>
+        )}
+
+        {/* Multi-profile list */}
+        {profiles.length > 0 && (
+          <div className="space-y-2">
+            <div className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500">
+              Profiles đã cấu hình ({profiles.length})
+            </div>
+            <div className="rounded-xl bg-agy-code/40 border border-white/[0.07] divide-y divide-white/[0.06]">
+              {profiles.map((p) => {
+                const isEditing = editingKey === p.id;
+                const isBusyRow = rowBusyId === p.id;
+                const isConfirmingDelete = confirmDeleteId === p.id;
+                return (
+                  <div
+                    key={p.id}
+                    className={cn(
+                      "px-3 py-2.5 space-y-2 transition-colors",
+                      isEditing && "bg-white/[0.03]",
+                    )}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmDeleteId(null);
+                          setEditingKey(p.id);
+                        }}
+                        className="flex flex-wrap items-center gap-1.5 min-w-0 text-left group"
+                      >
+                        <span
+                          className={cn(
+                            "w-1.5 h-1.5 rounded-full shrink-0",
+                            p.configured ? "bg-emerald-400" : "bg-zinc-500",
+                          )}
+                        />
+                        <span className="text-xs font-medium text-zinc-100 group-hover:text-amber-200 transition-colors truncate">
+                          {p.label}
+                        </span>
+                        <span
+                          className={cn(
+                            "px-1.5 py-px rounded border text-[10px] font-mono shrink-0",
+                            getClaudeProviderBadgeStyle(p.providerId),
+                          )}
+                        >
+                          {p.providerLabel}
+                        </span>
+                        {p.isDefault && (
+                          <span className="px-1.5 py-px rounded-full bg-coastal-900/90 border border-coastal-400/25 text-[10px] font-medium text-coastal-200 shrink-0">
+                            Mặc định
+                          </span>
+                        )}
+                        {isEditing && (
+                          <span className="px-1.5 py-px rounded bg-amber-950/60 border border-amber-400/25 text-[10px] text-amber-200 shrink-0">
+                            Đang sửa
+                          </span>
+                        )}
+                      </button>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        {!p.isDefault && (
+                          <Button
+                            variant="subtle"
+                            size="sm"
+                            disabled={rowBusyId !== null}
+                            onClick={() => void handleSetDefault(p)}
+                            className="h-6 px-2 text-[10.5px]"
+                          >
+                            Đặt mặc định
+                          </Button>
+                        )}
+                        {p.configured && onRefreshQuota && (
+                          <Button
+                            variant="subtle"
+                            size="icon-2xs"
+                            disabled={quotaLoading || rowBusyId !== null}
+                            onClick={() => onRefreshQuota(true, p.id)}
+                            title={`Làm mới số dư (${p.label})`}
+                            aria-label={`Làm mới số dư ${p.label}`}
+                          >
+                            <RefreshCw className={cn("w-3 h-3", quotaLoading && "animate-spin")} />
+                          </Button>
+                        )}
+                        <Button
+                          variant="subtle"
+                          size="icon-2xs"
+                          disabled={rowBusyId !== null}
+                          onClick={() => {
+                            setConfirmDeleteId(null);
+                            setEditingKey(p.id);
+                          }}
+                          title={`Chỉnh sửa ${p.label}`}
+                          aria-label={`Chỉnh sửa ${p.label}`}
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </Button>
+                        {isConfirmingDelete ? (
+                          <div className="flex items-center gap-1">
+                            <Button
+                              variant="danger"
+                              size="sm"
+                              disabled={isBusyRow}
+                              onClick={() => void handleDeleteProfile(p)}
+                              className="h-6 px-2 text-[10px]"
+                            >
+                              Xoá thật?
+                            </Button>
+                            <Button
+                              variant="subtle"
+                              size="sm"
+                              disabled={isBusyRow}
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="h-6 px-1.5 text-[10px]"
+                            >
+                              Huỷ
+                            </Button>
+                          </div>
+                        ) : (
+                          <Button
+                            variant="danger"
+                            size="icon-2xs"
+                            disabled={rowBusyId !== null}
+                            onClick={() => setConfirmDeleteId(p.id)}
+                            title={`Xoá profile ${p.label}`}
+                            aria-label={`Xoá profile ${p.label}`}
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10.5px] font-mono text-zinc-500 pl-3">
+                      <span className="text-zinc-400">{p.id}</span>
+                      {p.baseUrl && <span>{formatHostBadge(p.baseUrl)}</span>}
+                      <span>{p.models.length} model</span>
+                      {p.authTokenMasked && (
+                        <span className="text-emerald-300/80">
+                          {p.authTokenSource === "env" ? "env:" : ""}
+                          {p.authTokenMasked}
+                        </span>
+                      )}
+                    </div>
+
+                    {p.configured && p.quota && !p.quota.unsupported && (
+                      <div className="pl-3">
+                        <QuotaBanner quota={p.quota} compact />
+                      </div>
+                    )}
+
+                    {p.error && (
+                      <div className="pl-3 text-[10.5px] text-rose-300 break-words">{p.error}</div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Keyed Profile Editor (isolated draft/token state per profile ID or "new") */}
+        <ClaudeProfileEditor
+          key={editorRenderKey}
+          mode={editorMode}
+          profile={editingProfile}
+          presets={presets}
+          hasExistingProfiles={profiles.length > 0}
+          existingIds={existingIds}
+          onStatusChange={onStatusChange}
+          onRefreshQuota={onRefreshQuota}
+          onSaved={onSaved}
+          onCreatedProfile={(newId) => setEditingKey(newId)}
+          onCancelCreate={() => {
+            const first = profiles.find((p) => p.isDefault) ?? profiles[0];
+            if (first) setEditingKey(first.id);
+          }}
+          onToast={onToast}
+        />
       </div>
     </div>
   );

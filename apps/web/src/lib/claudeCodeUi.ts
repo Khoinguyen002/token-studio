@@ -1,0 +1,186 @@
+import {
+  normalizeClaudeBaseUrl,
+  type ClaudeCodeQuota,
+  type ClaudeProviderId,
+  type ClaudeProviderPreset,
+} from "@studio/protocol";
+
+export const FALLBACK_CLAUDE_PRESETS: ClaudeProviderPreset[] = [
+  {
+    id: "anthropic",
+    label: "Anthropic Official",
+    description: "API chính chủ Anthropic (api.anthropic.com)",
+    defaultBaseUrl: "https://api.anthropic.com",
+    defaultAuthMode: "api-key",
+    tokenPlaceholder: "sk-ant-api03-...",
+    capabilities: {
+      modelsApi: true,
+      inlinePricing: false,
+      webPricing: false,
+      balanceQuota: false,
+      webSearch: true,
+      customHeaders: false,
+    },
+  },
+  {
+    id: "openrouter",
+    label: "OpenRouter",
+    description: "OpenRouter Anthropic-compatible API (/api)",
+    defaultBaseUrl: "https://openrouter.ai/api",
+    defaultAuthMode: "auth-token",
+    tokenPlaceholder: "sk-or-v1-...",
+    capabilities: {
+      modelsApi: true,
+      inlinePricing: true,
+      webPricing: false,
+      balanceQuota: true,
+      webSearch: false,
+      customHeaders: true,
+    },
+  },
+  {
+    id: "stali",
+    label: "Stali",
+    description: "Stali AI Gateway (bảng giá ST / VND)",
+    defaultBaseUrl: "https://api.stali.vn",
+    defaultAuthMode: "auth-token",
+    tokenPlaceholder: "sk-stali-...",
+    capabilities: {
+      modelsApi: true,
+      inlinePricing: false,
+      webPricing: true,
+      balanceQuota: true,
+      webSearch: true,
+      customHeaders: false,
+    },
+  },
+  {
+    id: "gamikey",
+    label: "Gamikey",
+    description: "Gamikey AI Gateway (giá & balance USD)",
+    defaultBaseUrl: "https://ai.gamikey.com",
+    defaultAuthMode: "auth-token",
+    tokenPlaceholder: "sk-...",
+    capabilities: {
+      modelsApi: true,
+      inlinePricing: false,
+      webPricing: true,
+      balanceQuota: true,
+      webSearch: true,
+      customHeaders: false,
+    },
+  },
+  {
+    id: "custom",
+    label: "Custom Proxy",
+    description: "Gateway Anthropic-compatible tuỳ chỉnh",
+    defaultBaseUrl: "",
+    defaultAuthMode: "auth-token",
+    tokenPlaceholder: "sk-...",
+    capabilities: {
+      modelsApi: true,
+      inlinePricing: false,
+      webPricing: false,
+      balanceQuota: true,
+      webSearch: true,
+      customHeaders: false,
+    },
+  },
+];
+
+export function formatClaudeContextShort(tokens?: number): string {
+  if (!tokens) return "200k";
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    if (Number.isInteger(m)) return `${m}M`;
+    return `${Number(m.toFixed(2))}M`;
+  }
+  return `${Math.round(tokens / 1_000)}k`;
+}
+
+export function tryGetClaudeBaseOrigin(rawUrl: string): string | null {
+  const normalized = normalizeClaudeBaseUrl(rawUrl);
+  if (!normalized) return null;
+  try {
+    return new URL(normalized).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export function detectClientClaudeProviderId(rawUrl: string): ClaudeProviderId | null {
+  const origin = tryGetClaudeBaseOrigin(rawUrl);
+  if (!origin) return null;
+  try {
+    const host = new URL(origin).hostname.toLowerCase();
+    if (host === "api.anthropic.com" || host.endsWith(".anthropic.com")) return "anthropic";
+    if (host === "openrouter.ai" || host.endsWith(".openrouter.ai")) return "openrouter";
+    if (host === "stali.vn" || host.endsWith(".stali.vn")) return "stali";
+    if (host === "gamikey.com" || host.endsWith(".gamikey.com")) return "gamikey";
+    return "custom";
+  } catch {
+    return null;
+  }
+}
+
+export function getClaudeProviderBadgeStyle(providerId?: ClaudeProviderId | string): string {
+  switch (providerId) {
+    case "openrouter":
+      return "bg-sky-500/12 border-sky-400/25 text-sky-300";
+    case "stali":
+      return "bg-emerald-500/12 border-emerald-400/25 text-emerald-300";
+    case "gamikey":
+      return "bg-amber-500/12 border-amber-400/25 text-amber-300";
+    case "anthropic":
+      return "bg-violet-500/12 border-violet-400/25 text-violet-300";
+    default:
+      return "bg-white/[0.06] border-white/[0.12] text-zinc-300";
+  }
+}
+
+export function formatClaudeQuotaAmount(
+  val: number | null | undefined,
+  quota?: Pick<ClaudeCodeQuota, "currencySymbol" | "unit"> | null,
+): string {
+  if (typeof val !== "number" || !Number.isFinite(val)) return "—";
+  const sym = quota?.currencySymbol?.trim();
+  const unit = quota?.unit?.trim().toUpperCase();
+  if (unit === "VND" || unit === "ST" || sym === "ST") {
+    return `${Math.round(val).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".")} ST`;
+  }
+  const prefix = sym || (unit === "USD" || !unit ? "$" : "");
+  const formatted = val.toFixed(2);
+  if (prefix) return `${prefix}${formatted}`;
+  return unit ? `${formatted} ${unit}` : formatted;
+}
+
+export function formatClaudeQuotaHeadline(quota: ClaudeCodeQuota): string {
+  const fmt = (v: number | null | undefined) => formatClaudeQuotaAmount(v, quota);
+  const hasRemaining = typeof quota.remainingUsd === "number" && Number.isFinite(quota.remainingUsd);
+  const hasLimit = typeof quota.limitUsd === "number" && Number.isFinite(quota.limitUsd);
+  const hasSpent = typeof quota.spentUsd === "number" && Number.isFinite(quota.spentUsd);
+
+  if (hasRemaining && hasLimit) {
+    return `${fmt(quota.remainingUsd)} / ${fmt(quota.limitUsd)}`;
+  }
+  if (hasRemaining) {
+    return `Còn ${fmt(quota.remainingUsd)}`;
+  }
+  if (hasSpent) {
+    return `Đã dùng ${fmt(quota.spentUsd)} · Không giới hạn`;
+  }
+  return "—";
+}
+
+export function formatClaudeQuotaExpiry(iso?: string | null): string | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const yyyy = d.getFullYear();
+  const diffDays = Math.ceil((ms - Date.now()) / 86_400_000);
+  const suffix = diffDays > 0 ? ` (còn ${diffDays} ngày)` : " (hết hạn)";
+  return `HSD ${dd}/${mm}/${yyyy}${suffix}`;
+}

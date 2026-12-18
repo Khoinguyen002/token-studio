@@ -2,6 +2,8 @@ import type {
   AdapterId,
   AgyNodeModelOption,
   AgyNodeStatus,
+  ClaudeCodeModelOption,
+  ClaudeCodeProfileSummary,
   ClaudeCodeStatus,
   CodexOpenAiModelOption,
   CodexOpenAiStatus,
@@ -87,6 +89,55 @@ export function applyEnabledModelOrder<T extends { id: string }>(
   return ordered.length > 0 ? ordered : allModels;
 }
 
+export function resolveClaudeProfile(
+  status?: ClaudeCodeStatus | null,
+  profileId?: string | null,
+): ClaudeCodeProfileSummary | null {
+  if (!status) return null;
+  const profiles = status.profiles ?? [];
+  if (profiles.length === 0) return null;
+  const targetId = profileId ?? status.defaultProfileId ?? status.profileId;
+  return (
+    profiles.find((p) => p.id === targetId) ??
+    profiles.find((p) => p.isDefault) ??
+    profiles[0] ??
+    null
+  );
+}
+
+export function resolveClaudeProfileModels(
+  status?: ClaudeCodeStatus | null,
+  profileId?: string | null,
+): ClaudeCodeModelOption[] {
+  if (!status) return [];
+  const profile = resolveClaudeProfile(status, profileId);
+  if (profile) return profile.models ?? [];
+  return status.models ?? [];
+}
+
+export function collectClaudeCodeModels(
+  status?: ClaudeCodeStatus | null,
+): ClaudeCodeModelOption[] {
+  if (!status) return [];
+  const byId = new Map<string, ClaudeCodeModelOption>();
+  const profiles = status.profiles ?? [];
+  const defaultProfile =
+    profiles.find((p) => p.id === (status.defaultProfileId ?? status.profileId)) ??
+    profiles.find((p) => p.isDefault) ??
+    profiles[0];
+  const lists = [
+    defaultProfile?.models ?? [],
+    status.models ?? [],
+    ...profiles.map((p) => p.models ?? []),
+  ];
+  for (const list of lists) {
+    for (const m of list) {
+      if (!byId.has(m.id)) byId.set(m.id, m);
+    }
+  }
+  return [...byId.values()];
+}
+
 export function collectCodexOpenAiModels(
   status?: CodexOpenAiStatus | null,
 ): CodexOpenAiModelOption[] {
@@ -166,7 +217,9 @@ export function buildProviderModelsCatalog(params: {
     defaultThinkingLevel: m.defaultThinkingLevel,
   }));
 
-  const claudeCode: UnifiedModelOption[] = (params.claudeCodeStatus?.models ?? []).map((m) => ({
+  const claudeCode: UnifiedModelOption[] = collectClaudeCodeModels(
+    params.claudeCodeStatus,
+  ).map((m) => ({
     adapterId: "claude-code",
     id: m.id,
     label: m.label,

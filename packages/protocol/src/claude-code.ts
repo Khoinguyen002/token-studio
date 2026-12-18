@@ -6,6 +6,43 @@ export type ClaudeCodeAuthMode = z.infer<typeof ClaudeCodeAuthModeSchema>;
 export const ClaudeCodeAuthHeaderModeSchema = z.enum(["bearer", "x-api-key"]);
 export type ClaudeCodeAuthHeaderMode = z.infer<typeof ClaudeCodeAuthHeaderModeSchema>;
 
+export const ClaudeProviderIdSchema = z.enum([
+  "anthropic",
+  "openrouter",
+  "stali",
+  "gamikey",
+  "custom",
+]);
+export type ClaudeProviderId = z.infer<typeof ClaudeProviderIdSchema>;
+
+export const ClaudeProfileIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
+
+export const ClaudeGatewayCapabilitiesSchema = z.object({
+  modelsApi: z.boolean(),
+  inlinePricing: z.boolean(),
+  webPricing: z.boolean(),
+  balanceQuota: z.boolean(),
+  webSearch: z.boolean(),
+  customHeaders: z.boolean(),
+});
+export type ClaudeGatewayCapabilities = z.infer<typeof ClaudeGatewayCapabilitiesSchema>;
+
+export const ClaudeProviderPresetSchema = z.object({
+  id: ClaudeProviderIdSchema,
+  label: z.string(),
+  description: z.string().optional(),
+  defaultBaseUrl: z.string(),
+  defaultAuthMode: ClaudeCodeAuthModeSchema,
+  tokenPlaceholder: z.string().optional(),
+  capabilities: ClaudeGatewayCapabilitiesSchema,
+});
+export type ClaudeProviderPreset = z.infer<typeof ClaudeProviderPresetSchema>;
+
 export const ClaudeCodeThinkingOptionSchema = z.object({
   value: z.string().min(1),
   name: z.string().min(1),
@@ -31,27 +68,31 @@ export const ClaudeCodeModelPricingSchema = z.object({
   outputPerMillion: z.number().min(0).optional(),
   cacheReadPerMillion: z.number().min(0).optional(),
   cacheWritePerMillion: z.number().min(0).optional(),
-  /** Flat price per call (Stali `req/*` lane). */
+  /** Flat price per call (e.g. `req/*` flat-rate lane). */
   perRequest: z.number().min(0).optional(),
-  /** Minimum charge per call (Stali "Sàn tối thiểu"). */
+  /** Minimum charge per call when enforced by gateway. */
   minChargePerCall: z.number().min(0).optional(),
   currency: z.string().trim().min(1).max(20).optional(),
-  source: z.enum(["api", "gamikey-web", "stali-web", "manual"]).optional(),
+  /** Canonical ("api" | "web" | "manual") or legacy ("gamikey-web" | "stali-web"). */
+  source: z.string().trim().min(1).max(40).optional(),
+  sourceLabel: z.string().trim().min(1).max(60).optional(),
+  providerId: ClaudeProviderIdSchema.optional(),
 });
 export type ClaudeCodeModelPricing = z.infer<typeof ClaudeCodeModelPricingSchema>;
 
-/** Formats one price amount. VND/ST (Stali: 1 ST = 1 VND) renders as "7.700 ST", USD as "$3". */
+/** Formats one price amount. VND/ST renders as "7.700 ST", USD as "$3". */
 export function formatClaudePriceAmount(val: number, currency?: string): string {
   const cur = (currency || "USD").trim().toUpperCase();
   if (cur === "VND" || cur === "ST") {
     return `${Math.round(val).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".")} ST`;
   }
-  if (val === 0) return "$0";
-  if (Number.isInteger(val)) return `$${val}`;
+  const prefix = cur === "USD" ? "$" : `${cur} `;
+  if (val === 0) return `${prefix}0`;
+  if (Number.isInteger(val)) return `${prefix}${val}`;
   const str = Number(val.toFixed(6)).toString();
   const dotIdx = str.indexOf(".");
-  if (dotIdx >= 0 && str.length - dotIdx - 1 === 1) return `$${val.toFixed(2)}`;
-  return `$${str}`;
+  if (dotIdx >= 0 && str.length - dotIdx - 1 === 1) return `${prefix}${val.toFixed(2)}`;
+  return `${prefix}${str}`;
 }
 
 /**
@@ -108,9 +149,14 @@ export const ClaudeCodeQuotaStatusSchema = z.enum([
 export type ClaudeCodeQuotaStatus = z.infer<typeof ClaudeCodeQuotaStatusSchema>;
 
 export const ClaudeCodeQuotaSchema = z.object({
+  profileId: z.string().optional(),
   available: z.boolean(),
   unsupported: z.boolean().optional(),
-  source: z.enum(["gamikey-balance", "billing-subscription"]).optional(),
+  source: z.string().trim().min(1).max(60).optional(),
+  label: z.string().trim().max(80).optional(),
+  unit: z.string().trim().max(24).optional(),
+  currencySymbol: z.string().trim().max(8).optional(),
+  planName: z.string().trim().max(120).optional(),
   limitUsd: z.number().nullable().optional(),
   spentUsd: z.number().nullable().optional(),
   remainingUsd: z.number().nullable().optional(),
@@ -153,11 +199,41 @@ export const DEFAULT_CLAUDE_CODE_MODELS: ClaudeCodeModelOption[] = [
   },
 ];
 
+export const ClaudeCodeProfileSummarySchema = z.object({
+  id: ClaudeProfileIdSchema,
+  label: z.string(),
+  providerId: ClaudeProviderIdSchema,
+  providerLabel: z.string(),
+  baseUrl: z.string(),
+  baseUrlSource: z.enum(["config", "env", "none"]).optional(),
+  authTokenConfigured: z.boolean(),
+  authTokenMasked: z.string().nullable(),
+  authTokenSource: z.enum(["config", "env", "none"]).optional(),
+  authMode: ClaudeCodeAuthModeSchema,
+  resolvedAuthHeader: ClaudeCodeAuthHeaderModeSchema,
+  configured: z.boolean(),
+  isDefault: z.boolean().default(false),
+  models: z.array(ClaudeCodeModelOptionSchema).default([]),
+  defaultModel: z.string(),
+  enabledModels: z.array(z.string().min(1)).nullable().optional(),
+  quota: ClaudeCodeQuotaSchema.nullable().optional(),
+  fetchedAt: z.number().optional(),
+  error: z.string().optional(),
+  capabilities: ClaudeGatewayCapabilitiesSchema,
+});
+export type ClaudeCodeProfileSummary = z.infer<typeof ClaudeCodeProfileSummarySchema>;
+
 export const ClaudeCodeStatusSchema = z.object({
   installed: z.boolean(),
   binaryPath: z.string().optional(),
   version: z.string().optional(),
+  configDir: z.string().optional(),
   configured: z.boolean(),
+  providerId: ClaudeProviderIdSchema.optional(),
+  profileId: z.string().optional(),
+  defaultProfileId: z.string().optional(),
+  profiles: z.array(ClaudeCodeProfileSummarySchema).default([]),
+  presets: z.array(ClaudeProviderPresetSchema).default([]),
   baseUrl: z.string(),
   baseUrlSource: z.enum(["config", "env", "none"]),
   authTokenConfigured: z.boolean(),
@@ -168,21 +244,58 @@ export const ClaudeCodeStatusSchema = z.object({
   defaultModel: z.string(),
   models: z.array(ClaudeCodeModelOptionSchema),
   quota: ClaudeCodeQuotaSchema.optional(),
+  fetchedAt: z.number().optional(),
   error: z.string().optional(),
 });
 export type ClaudeCodeStatus = z.infer<typeof ClaudeCodeStatusSchema>;
 
 export const UpdateClaudeCodeConfigBodySchema = z.object({
+  profileId: ClaudeProfileIdSchema.optional(),
+  providerId: ClaudeProviderIdSchema.optional(),
   baseUrl: z.string().trim().max(500).optional(),
   authToken: z.string().trim().max(2000).optional(),
   clearAuthToken: z.boolean().optional(),
   authMode: ClaudeCodeAuthModeSchema.optional(),
   defaultModel: z.string().trim().min(1).max(200).optional(),
-  models: z.array(ClaudeCodeModelOptionSchema).max(200).optional(),
+  models: z.array(ClaudeCodeModelOptionSchema).max(2000).optional(),
 });
 export type UpdateClaudeCodeConfigBody = z.infer<typeof UpdateClaudeCodeConfigBodySchema>;
 
+export const CreateClaudeCodeProfileBodySchema = z.object({
+  id: ClaudeProfileIdSchema.optional(),
+  label: z.string().trim().min(1).max(80),
+  providerId: ClaudeProviderIdSchema.optional(),
+  baseUrl: z.string().trim().max(500),
+  authToken: z.string().trim().min(1).max(2000),
+  authMode: ClaudeCodeAuthModeSchema.optional(),
+  defaultModel: z.string().trim().min(1).max(200).optional(),
+  models: z.array(ClaudeCodeModelOptionSchema).max(2000).optional(),
+  enabledModels: z.array(z.string().min(1).max(200)).max(2000).nullable().optional(),
+  setAsDefault: z.boolean().optional(),
+});
+export type CreateClaudeCodeProfileBody = z.infer<typeof CreateClaudeCodeProfileBodySchema>;
+
+export const UpdateClaudeCodeProfileBodySchema = z.object({
+  label: z.string().trim().min(1).max(80).optional(),
+  providerId: ClaudeProviderIdSchema.optional(),
+  baseUrl: z.string().trim().max(500).optional(),
+  authToken: z.string().trim().max(2000).optional(),
+  clearAuthToken: z.boolean().optional(),
+  authMode: ClaudeCodeAuthModeSchema.optional(),
+  defaultModel: z.string().trim().min(1).max(200).optional(),
+  models: z.array(ClaudeCodeModelOptionSchema).max(2000).optional(),
+  enabledModels: z.array(z.string().min(1).max(200)).max(2000).nullable().optional(),
+});
+export type UpdateClaudeCodeProfileBody = z.infer<typeof UpdateClaudeCodeProfileBodySchema>;
+
+export const SetDefaultClaudeCodeProfileBodySchema = z.object({
+  profileId: ClaudeProfileIdSchema,
+});
+export type SetDefaultClaudeCodeProfileBody = z.infer<typeof SetDefaultClaudeCodeProfileBodySchema>;
+
 export const TestClaudeCodeBodySchema = z.object({
+  profileId: ClaudeProfileIdSchema.optional(),
+  providerId: ClaudeProviderIdSchema.optional(),
   baseUrl: z.string().trim().max(500).optional(),
   authToken: z.string().trim().max(2000).optional(),
   authMode: ClaudeCodeAuthModeSchema.optional(),
@@ -205,7 +318,8 @@ export interface ClaudeCodeFetchModelsResult {
   models: ClaudeCodeModelOption[];
   latencyMs: number;
   httpStatus?: number;
-  pricingSource?: "api" | "gamikey-web" | "stali-web" | "mixed" | null;
+  pricingSource?: string | null;
+  pricingSourceLabel?: string | null;
   pricedModelsCount?: number;
   error?: string;
 }

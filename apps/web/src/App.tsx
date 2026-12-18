@@ -5,6 +5,7 @@ import {
   type AgyNodeStatus,
   type AgyOrchestratorConfig,
   type AgyOrchestratorUpdateBody,
+  type ClaudeCodeQuota,
   type ClaudeCodeStatus,
   type CodexOpenAiStatus,
   type FleetHubInfo,
@@ -1277,30 +1278,106 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
 
   const [claudeCodeStatus, setClaudeCodeStatus] = useState<ClaudeCodeStatus | null>(null);
   const [claudeCodeStatusLoading, setClaudeCodeStatusLoading] = useState(false);
+  const [claudeCodeQuotaLoading, setClaudeCodeQuotaLoading] = useState(false);
+  const claudeStatusRevRef = useRef(0);
+  const claudeQuotaSeqRef = useRef(0);
 
-  const refreshClaudeCodeStatus = useCallback(async (force = false) => {
-    setClaudeCodeStatusLoading(true);
-    try {
-      const res = await api.getClaudeCodeStatus(force);
-      setClaudeCodeStatus(res.status);
-      if (res.status.configured) {
-        void api
-          .getClaudeCodeQuota(force)
-          .then((qRes) => {
-            setClaudeCodeStatus((prev) =>
-              prev ? { ...prev, quota: qRes.quota } : prev,
-            );
-          })
-          .catch(() => {
-            // ignore transient quota fetch errors
-          });
-      }
-    } catch {
-      // ignore transient probe errors; explicit refresh in Settings shows feedback
-    } finally {
-      setClaudeCodeStatusLoading(false);
-    }
+  const applyClaudeCodeStatus = useCallback((next: ClaudeCodeStatus) => {
+    claudeStatusRevRef.current += 1;
+    setClaudeCodeStatus(next);
   }, []);
+
+  const mergeClaudeCodeQuota = useCallback(
+    (
+      prev: ClaudeCodeStatus | null,
+      quota: ClaudeCodeQuota,
+      quotas?: Record<string, ClaudeCodeQuota>,
+      targetProfileId?: string,
+    ): ClaudeCodeStatus | null => {
+      if (!prev) return prev;
+      const byProfile = new Map<string, ClaudeCodeQuota>();
+      for (const [id, q] of Object.entries(quotas ?? {})) {
+        if (q) byProfile.set(q.profileId || id, q);
+      }
+      if (targetProfileId) {
+        byProfile.set(targetProfileId, quota);
+      } else if (quota.profileId) {
+        byProfile.set(quota.profileId, quota);
+      }
+      const nextProfiles = prev.profiles?.map((profile) => {
+        const updated = byProfile.get(profile.id);
+        return updated ? { ...profile, quota: updated } : profile;
+      });
+      const primaryId = prev.profileId ?? prev.defaultProfileId;
+      const nextPrimaryQuota =
+        (primaryId ? byProfile.get(primaryId) : undefined) ??
+        (!targetProfileId || targetProfileId === primaryId ? quota : prev.quota);
+      return {
+        ...prev,
+        quota: nextPrimaryQuota,
+        ...(nextProfiles ? { profiles: nextProfiles } : {}),
+      };
+    },
+    [],
+  );
+
+  const refreshClaudeCodeQuota = useCallback(
+    async (force = false, profileId?: string) => {
+      const startStatusRev = claudeStatusRevRef.current;
+      const quotaSeq = ++claudeQuotaSeqRef.current;
+      setClaudeCodeQuotaLoading(true);
+      try {
+        const qRes = await api.getClaudeCodeQuota(
+          force,
+          profileId ? { profileId } : { all: true },
+        );
+        if (claudeStatusRevRef.current !== startStatusRev) return;
+        setClaudeCodeStatus((prev) =>
+          mergeClaudeCodeQuota(prev, qRes.quota, qRes.quotas, profileId),
+        );
+      } catch {
+        // ignore transient quota fetch errors
+      } finally {
+        if (claudeQuotaSeqRef.current === quotaSeq) {
+          setClaudeCodeQuotaLoading(false);
+        }
+      }
+    },
+    [mergeClaudeCodeQuota],
+  );
+
+  const refreshClaudeCodeStatus = useCallback(
+    async (force = false) => {
+      const startStatusRev = claudeStatusRevRef.current;
+      setClaudeCodeStatusLoading(true);
+      try {
+        const res = await api.getClaudeCodeStatus(force);
+        if (claudeStatusRevRef.current !== startStatusRev && !force) return;
+        applyClaudeCodeStatus(res.status);
+        const appliedRev = claudeStatusRevRef.current;
+        const hasConfigured =
+          res.status.configured || (res.status.profiles?.some((p) => p.configured) ?? false);
+        if (hasConfigured) {
+          void api
+            .getClaudeCodeQuota(force, { all: true })
+            .then((qRes) => {
+              if (claudeStatusRevRef.current !== appliedRev) return;
+              setClaudeCodeStatus((prev) =>
+                mergeClaudeCodeQuota(prev, qRes.quota, qRes.quotas),
+              );
+            })
+            .catch(() => {
+              // ignore transient quota fetch errors
+            });
+        }
+      } catch {
+        // ignore transient probe errors; explicit refresh in Settings shows feedback
+      } finally {
+        setClaudeCodeStatusLoading(false);
+      }
+    },
+    [applyClaudeCodeStatus, mergeClaudeCodeQuota],
+  );
 
   useEffect(() => {
     void refreshClaudeCodeStatus(false);
@@ -1537,17 +1614,41 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         fallbackModel: visibleModels[0]?.id ?? "glm-5.3",
         catalog: providerModelsCatalog,
       });
+      const defaultClaudeProfileId =
+        claudeCodeStatus?.defaultProfileId ?? claudeCodeStatus?.profileId ?? null;
+      const matchedClaudeProfile =
+        resolved.adapterId === "claude-code"
+          ? (claudeCodeStatus?.profiles?.find(
+              (p) =>
+                p.id === defaultClaudeProfileId &&
+                p.models.some((m) => m.id === resolved.model),
+            ) ??
+            claudeCodeStatus?.profiles?.find((p) =>
+              p.models.some((m) => m.id === resolved.model),
+            ) ??
+            claudeCodeStatus?.profiles?.find((p) => p.id === defaultClaudeProfileId) ??
+            null)
+          : null;
+      const matchedClaudeModel = matchedClaudeProfile?.models.find(
+        (m) => m.id === resolved.model,
+      );
+      const effectiveThinkingLevel =
+        resolved.adapterId === "claude-code" && matchedClaudeModel?.supportsEffort === false
+          ? null
+          : resolved.thinkingLevel;
       const accountId =
         resolved.adapterId === "agy-acp"
           ? (activeAgyNodeStatus?.defaultAccountId ?? activeAgyNodeStatus?.accountId ?? null)
           : resolved.adapterId === "codex-openai"
             ? (codexOpenAiStatus?.defaultAccountId ?? codexOpenAiStatus?.accountId ?? null)
-            : null;
+            : resolved.adapterId === "claude-code"
+              ? (matchedClaudeProfile?.id ?? defaultClaudeProfileId)
+              : null;
       return {
         adapterId: resolved.adapterId,
         accountId,
         model: resolved.model,
-        thinkingLevel: resolved.thinkingLevel,
+        thinkingLevel: effectiveThinkingLevel,
       };
     },
     [
@@ -1559,6 +1660,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
       activeAgyNodeStatus?.accountId,
       codexOpenAiStatus?.defaultAccountId,
       codexOpenAiStatus?.accountId,
+      claudeCodeStatus,
     ],
   );
 
@@ -1905,6 +2007,10 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         claudeCodeStatus={claudeCodeStatus}
         claudeCodeStatusLoading={claudeCodeStatusLoading}
         onRefreshClaudeCodeStatus={(force) => void refreshClaudeCodeStatus(force ?? true)}
+        claudeCodeQuotaLoading={claudeCodeQuotaLoading}
+        onRefreshClaudeCodeQuota={(force, profileId) =>
+          void refreshClaudeCodeQuota(force ?? false, profileId)
+        }
         nightDiscountActive={nightDiscountActive}
         runningMap={studio.runningMap}
         draft={activeDraft}
@@ -2324,7 +2430,11 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             claudeCodeStatus={claudeCodeStatus}
             claudeCodeStatusLoading={claudeCodeStatusLoading}
             onRefreshClaudeCodeStatus={(force) => void refreshClaudeCodeStatus(force ?? true)}
-            onClaudeCodeStatusChange={(next) => setClaudeCodeStatus(next)}
+            claudeCodeQuotaLoading={claudeCodeQuotaLoading}
+            onRefreshClaudeCodeQuota={(force, profileId) =>
+              void refreshClaudeCodeQuota(force ?? false, profileId)
+            }
+            onClaudeCodeStatusChange={applyClaudeCodeStatus}
             nightDiscountActive={nightDiscountActive}
             onRefreshModels={() => refreshMeta(true)}
             onClose={() => setSettingsOpen(false)}

@@ -96,7 +96,9 @@ export const QueuedMessageSchema = z.object({
   prompt: z.string(),
   attachedContext: z.array(AttachedContextSchema).optional(),
   adapterId: AdapterIdSchema,
+  accountId: z.string().nullable().optional(),
   model: z.string(),
+  thinkingLevel: z.string().nullable().optional(),
   permissionMode: PermissionModeSchema,
   createdAt: z.number(),
 });

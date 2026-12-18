@@ -295,7 +295,7 @@ export const UpdateProjectSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   pinned: z.boolean().optional(),
   defaultAdapter: AdapterIdSchema.nullable().optional(),
-  defaultModel: z.string().trim().min(1).max(120).nullable().optional(),
+  defaultModel: z.string().trim().min(1).max(200).nullable().optional(),
   defaultThinkingLevel: z.string().trim().min(1).max(60).nullable().optional(),
   systemPrompt: z.string().max(32_000).nullable().optional(),
   appendToGlobalPrompt: z.boolean().optional(),
@@ -333,7 +333,9 @@ export const EnqueueMessageSchema = z.object({
   prompt: z.string().min(1),
   attachedContext: z.array(AttachedContextSchema).optional(),
   adapterId: AdapterIdSchema,
+  accountId: z.string().trim().min(1).max(64).nullable().optional(),
   model: z.string().min(1),
+  thinkingLevel: z.string().trim().min(1).max(60).nullable().optional(),
   permissionMode: PermissionModeSchema.default("acceptEdits"),
 });
 

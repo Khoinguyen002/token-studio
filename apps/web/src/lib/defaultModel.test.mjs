@@ -3,8 +3,11 @@ import test from "node:test";
 import {
   applyEnabledModelOrder,
   buildProviderModelsCatalog,
+  collectClaudeCodeModels,
   formatDefaultModelSummary,
   normalizePermissionModeForAdapter,
+  resolveClaudeProfile,
+  resolveClaudeProfileModels,
   resolveEffectiveDefaultSelection,
   resolveThinkingForUnifiedModel,
 } from "./defaultModel.ts";
@@ -254,3 +257,113 @@ test("applyEnabledModelOrder filters, preserves custom order, and falls back saf
   );
   assert.deepEqual(applyEnabledModelOrder(catalog, ["nonexistent-only"]), catalog);
 });
+
+test("collectClaudeCodeModels, resolveClaudeProfile, and resolveClaudeProfileModels handle multi-profile catalogs cleanly", () => {
+  const multiStatus = {
+    installed: true,
+    configured: true,
+    providerId: "openrouter",
+    profileId: "openrouter",
+    defaultProfileId: "openrouter",
+    baseUrl: "https://openrouter.ai/api",
+    baseUrlSource: "config",
+    authTokenConfigured: true,
+    authTokenMasked: "sk-or…1111",
+    authTokenSource: "config",
+    authMode: "auth-token",
+    resolvedAuthHeader: "bearer",
+    defaultModel: "anthropic/claude-sonnet-4",
+    models: [],
+    profiles: [
+      {
+        id: "stali",
+        label: "Stali",
+        providerId: "stali",
+        providerLabel: "Stali",
+        baseUrl: "https://api.stali.vn",
+        authTokenConfigured: true,
+        authTokenMasked: "sk-st…2222",
+        authMode: "auth-token",
+        resolvedAuthHeader: "bearer",
+        configured: true,
+        isDefault: false,
+        defaultModel: "claude-sonnet-4-6",
+        models: [
+          {
+            id: "claude-sonnet-4-6",
+            label: "Stali Sonnet",
+            supportsEffort: true,
+          },
+        ],
+        capabilities: {
+          modelsApi: true,
+          inlinePricing: false,
+          webPricing: true,
+          balanceQuota: true,
+          webSearch: true,
+          customHeaders: false,
+        },
+      },
+      {
+        id: "openrouter",
+        label: "OpenRouter",
+        providerId: "openrouter",
+        providerLabel: "OpenRouter",
+        baseUrl: "https://openrouter.ai/api",
+        authTokenConfigured: true,
+        authTokenMasked: "sk-or…1111",
+        authMode: "auth-token",
+        resolvedAuthHeader: "bearer",
+        configured: true,
+        isDefault: true,
+        defaultModel: "anthropic/claude-sonnet-4",
+        models: [
+          {
+            id: "anthropic/claude-sonnet-4",
+            label: "OR Sonnet 4",
+            supportsEffort: true,
+          },
+          {
+            id: "deepseek/deepseek-r1",
+            label: "DeepSeek R1",
+            supportsEffort: false,
+          },
+        ],
+        capabilities: {
+          modelsApi: true,
+          inlinePricing: true,
+          webPricing: false,
+          balanceQuota: true,
+          webSearch: false,
+          customHeaders: true,
+        },
+      },
+    ],
+  };
+
+  assert.equal(resolveClaudeProfile(multiStatus)?.id, "openrouter");
+  assert.equal(resolveClaudeProfile(multiStatus, "stali")?.id, "stali");
+  assert.deepEqual(
+    resolveClaudeProfileModels(multiStatus, "stali").map((m) => m.id),
+    ["claude-sonnet-4-6"],
+  );
+  assert.deepEqual(
+    resolveClaudeProfileModels(multiStatus, "openrouter").map((m) => m.id),
+    ["anthropic/claude-sonnet-4", "deepseek/deepseek-r1"],
+  );
+
+  // Default profile models come first, followed by union from non-default profiles
+  const collected = collectClaudeCodeModels(multiStatus);
+  assert.deepEqual(
+    collected.map((m) => m.id),
+    ["anthropic/claude-sonnet-4", "deepseek/deepseek-r1", "claude-sonnet-4-6"],
+  );
+
+  const cat = buildProviderModelsCatalog({
+    tokenPlanModels: [],
+    claudeCodeStatus: multiStatus,
+  });
+  const ds = cat.claudeCode.find((m) => m.id === "deepseek/deepseek-r1");
+  assert.deepEqual(ds?.thinkingLevels, []);
+});
+

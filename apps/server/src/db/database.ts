@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 20;
+const CURRENT_SCHEMA_VERSION = 21;
 
 const SELF_HISTORY_TOOL_RE =
   /(?:^|:)(?:conversation_(?:search|read_turn)|search_conversations|get_conversation|read_conversation_turn)$/i;
@@ -223,6 +223,31 @@ function ensureTurnTriggerColumns(db: DatabaseSync): void {
   if (!new Set(qCols.map((c) => String(c.name ?? ""))).has("trigger")) {
     db.exec("ALTER TABLE queued_messages ADD COLUMN trigger TEXT NOT NULL DEFAULT 'user';");
   }
+}
+
+function ensureQueuedMessageContextColumns(db: DatabaseSync): void {
+  ensureQueuedMessagesTable(db);
+  const qCols = db.prepare("PRAGMA table_info(queued_messages)").all() as Array<{ name?: string }>;
+  const names = new Set(qCols.map((c) => String(c.name ?? "")));
+  if (!names.has("account_id")) {
+    db.exec("ALTER TABLE queued_messages ADD COLUMN account_id TEXT;");
+  }
+  if (!names.has("thinking_level")) {
+    db.exec("ALTER TABLE queued_messages ADD COLUMN thinking_level TEXT;");
+  }
+}
+
+function backfillLegacyClaudeExternalAccountId(db: DatabaseSync): void {
+  db.exec(`
+    UPDATE sessions
+    SET external_session_account_id = 'default'
+    WHERE external_session_id IS NOT NULL
+      AND external_session_account_id IS NULL
+      AND (
+        external_session_adapter_id = 'claude-code'
+        OR (external_session_adapter_id IS NULL AND adapter_id = 'claude-code')
+      );
+  `);
 }
 
 function ensureBackgroundTasksTable(db: DatabaseSync): void {
@@ -704,6 +729,11 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         ensureTurnsFtsTable(db);
       }
 
+      if (currentVersion < 21) {
+        ensureQueuedMessageContextColumns(db);
+        backfillLegacyClaudeExternalAccountId(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -720,6 +750,7 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureSessionCompactionColumns(db);
   ensureQueuedMessagesTable(db);
   ensureTurnTriggerColumns(db);
+  ensureQueuedMessageContextColumns(db);
   ensureBackgroundTasksTable(db);
   ensureScheduledJobsTable(db);
   ensureSessionNodeColumn(db);

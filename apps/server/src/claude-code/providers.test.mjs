@@ -1,0 +1,278 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  CLAUDE_GATEWAY_ADAPTERS,
+  detectClaudeProviderId,
+  fetchNoRedirect,
+  getClaudeGatewayAdapterById,
+  getClaudeProviderAliases,
+  getClaudeProviderPresets,
+  resolveClaudeGatewayAdapter,
+  sanitizeExtraHeaders,
+  validateClaudeGatewayUrl,
+} from "../../dist/claude-code/providers/index.js";
+
+test("Claude gateway registry, detection, presets, and aliases behave consistently", () => {
+  const ids = CLAUDE_GATEWAY_ADAPTERS.map((a) => a.id);
+  assert.deepEqual(ids, ["anthropic", "openrouter", "stali", "gamikey", "custom"]);
+
+  assert.equal(detectClaudeProviderId("https://api.anthropic.com"), "anthropic");
+  assert.equal(detectClaudeProviderId("https://openrouter.ai/api"), "openrouter");
+  assert.equal(detectClaudeProviderId("https://api.stali.vn"), "stali");
+  assert.equal(detectClaudeProviderId("https://ai.gamikey.com"), "gamikey");
+  assert.equal(detectClaudeProviderId("https://evilopenrouter.ai"), "custom");
+  assert.equal(detectClaudeProviderId("http://127.0.0.1:4000"), "custom");
+
+  // Known host overrides mismatched explicit providerId; unknown host respects explicit providerId
+  assert.equal(resolveClaudeGatewayAdapter("https://openrouter.ai/api", "stali").id, "openrouter");
+  assert.equal(resolveClaudeGatewayAdapter("http://127.0.0.1:4000", "openrouter").id, "openrouter");
+  assert.equal(resolveClaudeGatewayAdapter("http://127.0.0.1:4000").id, "custom");
+
+  const presets = getClaudeProviderPresets();
+  assert.equal(presets.length, 5);
+  const orPreset = presets.find((p) => p.id === "openrouter");
+  assert.equal(orPreset?.defaultBaseUrl, "https://openrouter.ai/api");
+  assert.equal(orPreset?.capabilities.inlinePricing, true);
+  assert.equal(orPreset?.capabilities.webSearch, false);
+  assert.equal(orPreset?.capabilities.customHeaders, true);
+
+  const aliases = getClaudeProviderAliases();
+  assert.equal(aliases.get("openrouter"), "openrouter");
+  assert.equal(aliases.get("stali"), "stali");
+  assert.equal(aliases.get("gamikey"), "gamikey");
+  assert.equal(aliases.get("anthropic"), "anthropic");
+});
+
+test("openrouterAdapter normalizes baseUrl, injects attribution headers, filters text models, converts pricing, and guards effort", async () => {
+  const openrouter = getClaudeGatewayAdapterById("openrouter");
+  assert.equal(openrouter.normalizeBaseUrl?.("https://openrouter.ai"), "https://openrouter.ai/api");
+  assert.equal(
+    openrouter.normalizeBaseUrl?.("https://openrouter.ai/api/v1/"),
+    "https://openrouter.ai/api",
+  );
+  assert.equal(
+    openrouter.normalizeBaseUrl?.("http://127.0.0.1:9999/custom/v1"),
+    "http://127.0.0.1:9999/custom",
+  );
+
+  const extra = openrouter.getExtraHeaders?.({ baseUrl: "https://openrouter.ai/api" });
+  assert.deepEqual(extra, {
+    "http-referer": "https://token-studio.local",
+    "x-title": "K Studio",
+  });
+
+  const seenCalls = [];
+  const fetchImpl = async (url, init) => {
+    seenCalls.push({ url: String(url), init });
+    return new Response(
+      JSON.stringify({
+        data: [
+          {
+            id: "openai/gpt-image-gen",
+            name: "Image Gen",
+            architecture: { output_modalities: ["image"] },
+            reasoning: true,
+          },
+          {
+            id: "deepseek/deepseek-r1",
+            name: "DeepSeek R1",
+            context_length: 163840,
+            architecture: { output_modalities: ["text"] },
+            reasoning: true,
+            pricing: {
+              prompt: "0.00000055",
+              completion: "0.00000219",
+              input_cache_read: "0.00000014",
+            },
+          },
+          {
+            id: "anthropic/claude-sonnet-4.6",
+            name: "Claude Sonnet 4.6",
+            context_length: 1_000_000,
+            architecture: { output_modalities: ["text"] },
+            pricing: {
+              prompt: "0.000003",
+              completion: "0.000015",
+              input_cache_read: "0.0000003",
+              input_cache_write: "0.00000375",
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+
+  const result = await openrouter.fetchModels({
+    baseUrl: "https://openrouter.ai/api",
+    authToken: "sk-or-v1-test",
+    authHeaderMode: "bearer",
+    extraHeaders: extra,
+    fetchImpl,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(seenCalls.length, 1);
+  assert.equal(seenCalls[0].url, "https://openrouter.ai/api/v1/models");
+  assert.equal(seenCalls[0].init.redirect, "error");
+  assert.equal(seenCalls[0].init.headers["http-referer"], "https://token-studio.local");
+  assert.equal(seenCalls[0].init.headers["x-title"], "K Studio");
+
+  // Image-only filtered out; anthropic/claude-* sorted first
+  assert.deepEqual(
+    result.models.map((m) => m.id),
+    ["anthropic/claude-sonnet-4.6", "deepseek/deepseek-r1"],
+  );
+
+  const claude = result.models[0];
+  assert.equal(claude.supportsEffort, true);
+  assert.equal(claude.contextWindow, 1_000_000);
+  assert.deepEqual(claude.pricing, {
+    inputPerMillion: 3,
+    outputPerMillion: 15,
+    cacheReadPerMillion: 0.3,
+    cacheWritePerMillion: 3.75,
+    currency: "USD",
+    source: "api",
+    sourceLabel: "OpenRouter",
+    providerId: "openrouter",
+  });
+
+  // Non-Claude model does NOT enable CLI --effort merely because OpenRouter reasoning: true
+  const ds = result.models[1];
+  assert.equal(ds.supportsEffort, false);
+  assert.deepEqual(ds.thinkingLevels, []);
+});
+
+test("openrouterAdapter fetchBalance handles capped keys (incl. limit=0), credits fallback, and 403 unlimited keys", async () => {
+  const openrouter = getClaudeGatewayAdapterById("openrouter");
+
+  const makeMockFetch = (keyBody, creditsStatus, creditsBody) => async (url) => {
+    if (String(url).endsWith("/v1/key")) {
+      return new Response(JSON.stringify(keyBody), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (String(url).endsWith("/v1/credits")) {
+      return new Response(JSON.stringify(creditsBody), {
+        status: creditsStatus,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+
+  // (a1) Capped key with explicit limit > 0 clamped by account remaining
+  const q1 = await openrouter.fetchBalance({
+    baseUrl: "https://openrouter.ai/api",
+    authToken: "sk-or-test",
+    authHeaderMode: "bearer",
+    fetchImpl: makeMockFetch(
+      { data: { label: "Team Key", limit: 10, usage: 2.5 } },
+      200,
+      { data: { total_credits: 50, total_usage: 45 } }, // account remaining = 5 < key remaining = 7.5
+    ),
+  });
+  assert.equal(q1.available, true);
+  assert.equal(q1.source, "openrouter-key");
+  assert.equal(q1.limitUsd, 10);
+  assert.equal(q1.spentUsd, 2.5);
+  assert.equal(q1.remainingUsd, 5);
+  assert.equal(q1.remainingPercent, 50);
+
+  // (a2) Capped key with explicit limit === 0 -> exhausted (NOT treated as unlimited)
+  const qZero = await openrouter.fetchBalance({
+    baseUrl: "https://openrouter.ai/api",
+    authToken: "sk-or-test",
+    authHeaderMode: "bearer",
+    fetchImpl: makeMockFetch(
+      { data: { label: "Zero Cap Key", limit: 0, limit_remaining: 0, usage: 0 } },
+      200,
+      { data: { total_credits: 50, total_usage: 0 } },
+    ),
+  });
+  assert.equal(qZero.available, true);
+  assert.equal(qZero.source, "openrouter-key");
+  assert.equal(qZero.limitUsd, 0);
+  assert.equal(qZero.remainingUsd, 0);
+  assert.equal(qZero.status, "exhausted");
+
+  // (b) Key limit === null -> falls back to /v1/credits
+  const q2 = await openrouter.fetchBalance({
+    baseUrl: "https://openrouter.ai/api",
+    authToken: "sk-or-test",
+    authHeaderMode: "bearer",
+    fetchImpl: makeMockFetch(
+      { data: { label: "Unlimited", limit: null, usage: 1.5 } },
+      200,
+      { data: { total_credits: 20, total_usage: 5 } },
+    ),
+  });
+  assert.equal(q2.available, true);
+  assert.equal(q2.source, "openrouter-credits");
+  assert.equal(q2.limitUsd, 20);
+  assert.equal(q2.spentUsd, 5);
+  assert.equal(q2.remainingUsd, 15);
+  assert.equal(q2.remainingPercent, 75);
+
+  // (c) Key limit === null + /v1/credits 403 -> unlimited key still reports spentUsd cleanly
+  const q3 = await openrouter.fetchBalance({
+    baseUrl: "https://openrouter.ai/api",
+    authToken: "sk-or-test",
+    authHeaderMode: "bearer",
+    fetchImpl: makeMockFetch(
+      { data: { label: "Scoped Key", limit: null, usage: 4.25, is_free_tier: false } },
+      403,
+      { error: { message: "Management key required" } },
+    ),
+  });
+  assert.equal(q3.available, true);
+  assert.equal(q3.source, "openrouter-key");
+  assert.equal(q3.limitUsd, null);
+  assert.equal(q3.remainingUsd, null);
+  assert.equal(q3.spentUsd, 4.25);
+});
+
+test("anthropicAdapter skips quota probe cleanly and security helpers block SSRF/redirects/header injection", async () => {
+  const anthropic = getClaudeGatewayAdapterById("anthropic");
+  assert.equal(anthropic.capabilities.webSearch, true);
+  const q = await anthropic.fetchBalance({
+    baseUrl: "https://api.anthropic.com",
+    authToken: "sk-ant-test",
+    authHeaderMode: "x-api-key",
+    fetchImpl: async () => {
+      throw new Error("Should not be called");
+    },
+  });
+  assert.equal(q.available, false);
+  assert.equal(q.unsupported, true);
+
+  // URL validator allows LAN/loopback proxies while rejecting userinfo/query/fragment & metadata IPs
+  assert.equal(validateClaudeGatewayUrl("http://127.0.0.1:4000/proxy/v1").baseUrl, "http://127.0.0.1:4000/proxy");
+  assert.equal(validateClaudeGatewayUrl("http://192.168.1.50:8080").hostname, "192.168.1.50");
+  assert.throws(() => validateClaudeGatewayUrl("https://user:pass@openrouter.ai"));
+  assert.throws(() => validateClaudeGatewayUrl("https://openrouter.ai/api?foo=bar"));
+  assert.throws(() => validateClaudeGatewayUrl("https://openrouter.ai/api#frag"));
+  assert.throws(() => validateClaudeGatewayUrl("http://169.254.169.254/latest/meta-data"));
+  assert.throws(() => validateClaudeGatewayUrl("http://metadata.google.internal/computeMetadata"));
+
+  // fetchNoRedirect forces redirect: "error"
+  let observedInit;
+  await fetchNoRedirect(
+    async (_url, init) => {
+      observedInit = init;
+      return new Response("ok", { status: 200 });
+    },
+    "https://example.com/v1/models",
+    { method: "GET" },
+  );
+  assert.equal(observedInit?.redirect, "error");
+
+  // sanitizeExtraHeaders blocks control chars and forbidden auth/hop-by-hop headers
+  assert.deepEqual(sanitizeExtraHeaders({ " X-Title ": "K Studio" }), { "x-title": "K Studio" });
+  assert.throws(() => sanitizeExtraHeaders({ Authorization: "Bearer spoof" }));
+  assert.throws(() => sanitizeExtraHeaders({ "x-api-key": "spoof" }));
+  assert.throws(() => sanitizeExtraHeaders({ Host: "evil.com" }));
+  assert.throws(() => sanitizeExtraHeaders({ "x-title": "bad\r\nInjected: 1" }));
+});

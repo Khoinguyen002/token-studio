@@ -302,7 +302,9 @@ export class ClaudeCodeAdapter implements AgentEngine {
     ];
 
     if (isRemoteHub) {
-      args.push("--tools", "WebSearch,WebFetch");
+      const toolsArg =
+        input.claudeCodeConfig?.webSearch === false ? "WebFetch" : "WebSearch,WebFetch";
+      args.push("--tools", toolsArg);
     }
     if (tempMcpPath) {
       args.push(`--mcp-config=${tempMcpPath}`, "--strict-mcp-config");
@@ -328,13 +330,29 @@ export class ClaudeCodeAdapter implements AgentEngine {
       input.claudeCodeConfig?.configDir?.trim() ||
       this.options.getConfigDir?.() ||
       path.join(os.homedir(), ".config", "token-studio", "claude-home");
+    const resolvedConfigDir = path.resolve(configDir);
     try {
-      fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
-    } catch {
-      // ignore if directory exists with strict permissions
+      const st = fs.lstatSync(resolvedConfigDir);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing symlink CLAUDE_CONFIG_DIR: ${resolvedConfigDir}`);
+      }
+      if (!st.isDirectory()) {
+        throw new Error(`CLAUDE_CONFIG_DIR is not a directory: ${resolvedConfigDir}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        fs.mkdirSync(resolvedConfigDir, { recursive: true, mode: 0o700 });
+      } else {
+        throw err;
+      }
     }
 
     const childEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const envKey of Object.keys(childEnv)) {
+      if (envKey.startsWith("STUDIO_")) {
+        delete childEnv[envKey];
+      }
+    }
     // Avoid nesting conflicts or credential leakage from host Claude installations
     delete childEnv.CLAUDECODE;
     delete childEnv.CLAUDE_CODE_ENTRYPOINT;
@@ -371,6 +389,39 @@ export class ClaudeCodeAdapter implements AgentEngine {
         childEnv.ANTHROPIC_API_KEY = directToken;
       } else {
         childEnv.ANTHROPIC_AUTH_TOKEN = directToken;
+      }
+      const rawExtra = input.claudeCodeConfig?.extraHeaders;
+      if (rawExtra && Object.keys(rawExtra).length > 0) {
+        const forbidden = new Set([
+          "authorization",
+          "x-api-key",
+          "host",
+          "content-length",
+          "transfer-encoding",
+          "connection",
+          "keep-alive",
+          "proxy-authorization",
+          "cookie",
+          "set-cookie",
+        ]);
+        const safeLines: string[] = [];
+        for (const [k, v] of Object.entries(rawExtra)) {
+          const name = k.trim().toLowerCase();
+          const val = String(v ?? "").trim();
+          if (
+            !name ||
+            !/^[a-z0-9][a-z0-9-]{0,63}$/.test(name) ||
+            forbidden.has(name) ||
+            /[\r\n\0]/.test(k) ||
+            /[\r\n\0]/.test(val)
+          ) {
+            throw new Error(`Invalid or unsafe custom gateway header "${k}".`);
+          }
+          safeLines.push(`${name}: ${val}`);
+        }
+        if (safeLines.length > 0) {
+          childEnv.ANTHROPIC_CUSTOM_HEADERS = safeLines.join("\n");
+        }
       }
     }
 

@@ -61,6 +61,8 @@ export interface RuntimeSettingsTabProps {
   claudeCodeStatus?: ClaudeCodeStatus | null;
   claudeCodeLoading?: boolean;
   onRefreshClaudeCode?: (force?: boolean) => void;
+  claudeCodeQuotaLoading?: boolean;
+  onRefreshClaudeCodeQuota?: (force?: boolean, profileId?: string) => void;
   onClaudeCodeStatusChange?: (status: ClaudeCodeStatus) => void;
   onSaved: () => Promise<void>;
   onToast: NotifyFn;
@@ -235,6 +237,8 @@ export function RuntimeSettingsTab({
   claudeCodeStatus = null,
   claudeCodeLoading = false,
   onRefreshClaudeCode,
+  claudeCodeQuotaLoading = false,
+  onRefreshClaudeCodeQuota,
   onClaudeCodeStatusChange,
   onSaved,
   onToast,
@@ -1460,11 +1464,13 @@ export function RuntimeSettingsTab({
           )}
         </div>
 
-        {/* 1C. Claude Code (Anthropic / Custom API Endpoint) */}
+        {/* 1C. Claude Code (Anthropic / Gateway Profiles) */}
         <ClaudeCodeSettingsCard
           status={claudeCodeStatus}
           loading={claudeCodeLoading}
+          quotaLoading={claudeCodeQuotaLoading}
           onRefresh={onRefreshClaudeCode}
+          onRefreshQuota={onRefreshClaudeCodeQuota}
           onStatusChange={onClaudeCodeStatusChange}
           onSaved={onSaved}
           onToast={onToast}
@@ -1510,6 +1516,7 @@ export function RuntimeSettingsTab({
         claudeCodeStatus={claudeCodeStatus}
         claudeCodeLoading={claudeCodeLoading}
         onRefreshClaudeCode={onRefreshClaudeCode}
+        onClaudeCodeStatusChange={onClaudeCodeStatusChange}
         agyStatus={agyHubStatus ?? agyStatus}
         agyStatusLoading={agyStatusLoading || agyHubBusy === "refresh"}
         onRefreshAgyStatus={(force) => {

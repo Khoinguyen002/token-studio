@@ -83,6 +83,7 @@ import {
 } from "../lib/media";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 import { cn } from "../lib/cn";
+import { collectClaudeCodeModels, resolveClaudeProfileModels } from "../lib/defaultModel";
 import { normalizeDefaultAdapter, providerDisplayName } from "../lib/defaultModel";
 import {
   AgyArtifactModal,
@@ -152,6 +153,8 @@ interface ChatCanvasProps {
   claudeCodeStatus?: ClaudeCodeStatus | null;
   claudeCodeStatusLoading?: boolean;
   onRefreshClaudeCodeStatus?: (force?: boolean) => void;
+  claudeCodeQuotaLoading?: boolean;
+  onRefreshClaudeCodeQuota?: (force?: boolean, profileId?: string) => void;
   nightDiscountActive: boolean;
   runningMap: Record<string, ActiveSessionRuntimeSummary>;
   draft: string;
@@ -322,6 +325,8 @@ export function ChatCanvas({
   claudeCodeStatus = null,
   claudeCodeStatusLoading = false,
   onRefreshClaudeCodeStatus,
+  claudeCodeQuotaLoading = false,
+  onRefreshClaudeCodeQuota,
   nightDiscountActive,
   runningMap,
   draft,
@@ -1245,13 +1250,21 @@ export function ChatCanvas({
   const sessionFamily = normalizeDefaultAdapter(session.adapterId);
   const externalOwnerAdapter = session.externalSessionAdapterId ?? lastTurn?.adapterId;
   const externalOwnerAccount = session.externalSessionAccountId ?? lastTurn?.accountId;
+  const effectiveExternalOwnerAccount =
+    externalOwnerAccount ?? (session.adapterId === "claude-code" ? "default" : undefined);
+  const effectiveSelectedAccount =
+    session.adapterId === "claude-code"
+      ? (session.accountId ?? claudeCodeStatus?.defaultProfileId ?? claudeCodeStatus?.profileId)
+      : session.accountId;
+  const isAccountScopedProvider =
+    session.adapterId === "codex-openai" || session.adapterId === "claude-code";
   const hasMatchingExternalSession = Boolean(
     session.externalSessionId &&
       (!externalOwnerAdapter || normalizeDefaultAdapter(externalOwnerAdapter) === sessionFamily) &&
-      (session.adapterId !== "codex-openai" ||
-        !externalOwnerAccount ||
-        !session.accountId ||
-        externalOwnerAccount === session.accountId),
+      (!isAccountScopedProvider ||
+        !effectiveExternalOwnerAccount ||
+        !effectiveSelectedAccount ||
+        effectiveExternalOwnerAccount === effectiveSelectedAccount),
   );
 
   const latestTurnContextWindow = (() => {
@@ -1273,7 +1286,11 @@ export function ChatCanvas({
       ? contextStats.contextWindowTokens
       : undefined) ??
     (session.adapterId === "claude-code"
-      ? claudeCodeStatus?.models.find((m) => m.id === session.model)?.contextWindow
+      ? (resolveClaudeProfileModels(claudeCodeStatus, session.accountId).find(
+          (m) => m.id === session.model,
+        )?.contextWindow ??
+        collectClaudeCodeModels(claudeCodeStatus).find((m) => m.id === session.model)
+          ?.contextWindow)
       : undefined) ??
     models.find((m) => m.id === session.model)?.contextWindow ??
     getModelContextWindow(session.model);
@@ -1364,7 +1381,10 @@ export function ChatCanvas({
       : session.adapterId === "agy-acp"
         ? agyNodeStatus?.models.find((m) => m.id === session.model)?.label
         : session.adapterId === "claude-code"
-          ? claudeCodeStatus?.models.find((m) => m.id === session.model)?.label
+          ? (resolveClaudeProfileModels(claudeCodeStatus, session.accountId).find(
+              (m) => m.id === session.model,
+            )?.label ??
+            collectClaudeCodeModels(claudeCodeStatus).find((m) => m.id === session.model)?.label)
           : models.find((m) => m.id === session.model)?.label) ?? session.model;
   // Branch chỉ hiện khi đã load xong session đang xem (lúc chuyển session thì ẩn).
   const headerBranch = isSwitching ? null : (gitBranch ?? projectRecord?.gitBranch ?? null);
@@ -2679,6 +2699,8 @@ export function ChatCanvas({
         claudeCodeStatus={claudeCodeStatus}
         claudeCodeStatusLoading={claudeCodeStatusLoading}
         onRefreshClaudeCodeStatus={onRefreshClaudeCodeStatus}
+        claudeCodeQuotaLoading={claudeCodeQuotaLoading}
+        onRefreshClaudeCodeQuota={onRefreshClaudeCodeQuota}
         nightDiscountActive={nightDiscountActive}
         isRunning={isRunning}
         isSubmitting={isSubmitting}

@@ -48,6 +48,35 @@ const STRIP_RESPONSE_HEADERS = new Set([
   "keep-alive",
 ]);
 
+const FORBIDDEN_EXTRA_HEADER_NAMES = new Set([
+  ...STRIP_REQUEST_HEADERS,
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+]);
+const SAFE_EXTRA_HEADER_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const EXTRA_HEADER_CONTROL_RE = /[\r\n\0]/;
+
+function sanitizeProxyExtraHeaders(
+  headers?: Record<string, string>,
+): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const out: Record<string, string> = {};
+  for (const [rawKey, rawVal] of Object.entries(headers)) {
+    const key = rawKey.trim().toLowerCase();
+    if (!key) continue;
+    if (!SAFE_EXTRA_HEADER_NAME_RE.test(key) || FORBIDDEN_EXTRA_HEADER_NAMES.has(key)) {
+      continue;
+    }
+    const val = String(rawVal ?? "").trim();
+    if (EXTRA_HEADER_CONTROL_RE.test(val) || EXTRA_HEADER_CONTROL_RE.test(rawKey)) {
+      continue;
+    }
+    out[key] = val;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export type LlmProxyLiveEvent =
   | { type: "thinking_delta"; itemId: string; delta: string }
   | { type: "text_delta"; itemId: string; delta: string }
@@ -63,6 +92,7 @@ interface EphemeralTokenEntry {
   realApiKey: string;
   upstreamBaseUrl?: string;
   authHeaderMode?: ClaudeCodeAuthHeaderMode;
+  extraHeaders?: Record<string, string>;
   turnAbortSignal: AbortSignal;
   onLiveEvent?: (event: LlmProxyLiveEvent) => void;
   graceTimer?: NodeJS.Timeout;
@@ -857,10 +887,12 @@ export class LlmProxyManager {
     realApiKey: string;
     upstreamBaseUrl?: string;
     authHeaderMode?: ClaudeCodeAuthHeaderMode;
+    extraHeaders?: Record<string, string>;
     turnAbortSignal: AbortSignal;
     onLiveEvent?: (event: LlmProxyLiveEvent) => void;
   }): ProxyConfig {
     const token = `sk-studio-proxy-${crypto.randomUUID()}`;
+    const safeExtraHeaders = sanitizeProxyExtraHeaders(params.extraHeaders);
     this.tokens.set(token, {
       token,
       sessionId: params.sessionId,
@@ -870,6 +902,7 @@ export class LlmProxyManager {
       realApiKey: params.realApiKey,
       ...(params.upstreamBaseUrl ? { upstreamBaseUrl: params.upstreamBaseUrl } : {}),
       ...(params.authHeaderMode ? { authHeaderMode: params.authHeaderMode } : {}),
+      ...(safeExtraHeaders ? { extraHeaders: safeExtraHeaders } : {}),
       turnAbortSignal: params.turnAbortSignal,
       onLiveEvent: params.onLiveEvent,
     });
@@ -981,6 +1014,22 @@ export class LlmProxyManager {
       outgoingHeaders[lower] = value;
     });
     outgoingHeaders["accept-encoding"] = "identity";
+    if (entry.extraHeaders) {
+      for (const [key, value] of Object.entries(entry.extraHeaders)) {
+        const lower = key.trim().toLowerCase();
+        if (
+          !lower ||
+          !SAFE_EXTRA_HEADER_NAME_RE.test(lower) ||
+          FORBIDDEN_EXTRA_HEADER_NAMES.has(lower) ||
+          EXTRA_HEADER_CONTROL_RE.test(value)
+        ) {
+          continue;
+        }
+        if (outgoingHeaders[lower] === undefined) {
+          outgoingHeaders[lower] = value;
+        }
+      }
+    }
     if (entry.authHeaderMode === "x-api-key") {
       outgoingHeaders["x-api-key"] = entry.realApiKey;
     } else {

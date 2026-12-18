@@ -428,6 +428,8 @@ interface ActiveTurnRuntime {
   seq: number;
   workDir: string;
   permissionMode: PermissionMode;
+  adapterId?: AdapterId;
+  accountId?: string | null;
   status: "queued" | "running";
   abortController: AbortController;
   mcpAbortController: AbortController;
@@ -1046,6 +1048,15 @@ export class AgentSessionManager {
     timer.unref();
   }
 
+  hasActiveTurnForClaudeProfile(profileId: string): boolean {
+    for (const rt of this.activeTurns.values()) {
+      if (rt.adapterId === "claude-code" && (rt.accountId ?? "default") === profileId) {
+        return true;
+      }
+    }
+    return this.claudeTitleQueues.has(`claude-code:${profileId}`);
+  }
+
   private async maybeDrainQueue(sessionId: string): Promise<void> {
     if (this.shuttingDown || this.deletingSessions.has(sessionId)) return;
     if (this.activeTurns.has(sessionId) || this.queuePaused.has(sessionId)) return;
@@ -1062,22 +1073,30 @@ export class AgentSessionManager {
     const peek = this.repo.listQueuedMessages(sessionId)[0];
     if (!peek) return;
     if (requiresTokenPlanKey(peek.adapterId) && !defaults?.apiKey) return;
-    if (peek.adapterId === "claude-code" && !this.taskServices?.claudeCodeService?.isConfigured()) {
+    if (
+      peek.adapterId === "claude-code" &&
+      !peek.accountId &&
+      !this.taskServices?.claudeCodeService?.isConfigured()
+    ) {
       return;
     }
     const next = this.repo.popNextQueuedMessage(sessionId);
     if (!next) return;
     this.broadcastQueueUpdated(sessionId);
+    const resolvedQueuedThinking =
+      next.thinkingLevel !== undefined
+        ? (next.thinkingLevel ?? undefined)
+        : engineFamily(next.adapterId) === engineFamily(session.adapterId)
+          ? session.thinkingLevel
+          : undefined;
     await this.runTurn(
       {
         sessionId,
         prompt: next.prompt,
         adapterId: next.adapterId,
+        accountId: next.accountId ?? undefined,
         model: next.model,
-        thinkingLevel:
-          engineFamily(next.adapterId) === engineFamily(session.adapterId)
-            ? session.thinkingLevel
-            : undefined,
+        thinkingLevel: resolvedQueuedThinking,
         permissionMode: next.permissionMode,
         trigger: next.trigger ?? "user",
         apiKey: defaults?.apiKey ?? "",
@@ -1092,7 +1111,9 @@ export class AgentSessionManager {
     sessionId: string;
     prompt: string;
     adapterId: AdapterId;
+    accountId?: string | null;
     model: string;
+    thinkingLevel?: string | null;
     permissionMode: PermissionMode;
     trigger?: TurnTrigger;
     attachedContext?: AttachedContext[];
@@ -1102,6 +1123,19 @@ export class AgentSessionManager {
     }
     const session = this.repo.getSession(params.sessionId);
     if (!session) throw new SessionQueueError("Session not found.", 404);
+    const sameFamily = engineFamily(params.adapterId) === engineFamily(session.adapterId);
+    const snapshotAccountId =
+      params.accountId !== undefined
+        ? params.accountId
+        : sameFamily
+          ? (session.accountId ?? null)
+          : null;
+    const snapshotThinking =
+      params.thinkingLevel !== undefined
+        ? params.thinkingLevel
+        : sameFamily
+          ? (session.thinkingLevel ?? null)
+          : null;
     const item = this.repo.insertQueuedMessage({
       id: crypto.randomUUID(),
       sessionId: params.sessionId,
@@ -1109,7 +1143,9 @@ export class AgentSessionManager {
       prompt: params.prompt,
       attachedContext: params.attachedContext,
       adapterId: params.adapterId,
+      accountId: snapshotAccountId,
       model: params.model,
+      thinkingLevel: snapshotThinking,
       permissionMode: params.permissionMode,
       createdAt: Date.now(),
     });
@@ -1169,11 +1205,21 @@ export class AgentSessionManager {
     if (requiresTokenPlanKey(msg.adapterId) && !defaults?.apiKey) {
       throw new SessionQueueError("Missing Alibaba Token Plan API Key. Configure it in Settings first.", 400);
     }
-    if (msg.adapterId === "claude-code" && !this.taskServices?.claudeCodeService?.isConfigured()) {
-      throw new SessionQueueError(
-        "Claude Code chưa được cấu hình Base URL hoặc Auth Token. Mở Settings → Runtime để cài đặt.",
-        400,
-      );
+    if (msg.adapterId === "claude-code") {
+      const claudeSvc = this.taskServices?.claudeCodeService;
+      if (msg.accountId) {
+        if (!claudeSvc?.hasProfile(msg.accountId) || !claudeSvc.isConfigured(msg.accountId)) {
+          throw new SessionQueueError(
+            `Claude Code profile "${msg.accountId}" không tồn tại hoặc chưa cấu hình Base URL / Auth Token.`,
+            400,
+          );
+        }
+      } else if (!claudeSvc?.isConfigured()) {
+        throw new SessionQueueError(
+          "Claude Code chưa được cấu hình Base URL hoặc Auth Token. Mở Settings → Runtime để cài đặt.",
+          400,
+        );
+      }
     }
 
     const activeRt = this.activeTurns.get(sessionId);
@@ -1266,16 +1312,20 @@ export class AgentSessionManager {
     }
     this.queuePaused.delete(sessionId);
     this.broadcastQueueUpdated(sessionId);
+    const resolvedTakenThinking =
+      taken.thinkingLevel !== undefined
+        ? (taken.thinkingLevel ?? undefined)
+        : engineFamily(taken.adapterId) === engineFamily(session.adapterId)
+          ? session.thinkingLevel
+          : undefined;
     // runTurn registers the active turn synchronously before its first await.
     void this.runTurn({
       sessionId,
       prompt: taken.prompt,
       adapterId: taken.adapterId,
+      accountId: taken.accountId ?? undefined,
       model: taken.model,
-      thinkingLevel:
-        engineFamily(taken.adapterId) === engineFamily(session.adapterId)
-          ? session.thinkingLevel
-          : undefined,
+      thinkingLevel: resolvedTakenThinking,
       permissionMode: taken.permissionMode,
       trigger: taken.trigger ?? "user",
       apiKey: defaults?.apiKey ?? "",
@@ -1634,18 +1684,6 @@ export class AgentSessionManager {
       return;
     }
 
-    if (params.adapterId === "claude-code" && !this.taskServices?.claudeCodeService?.isConfigured()) {
-      this.broadcast({
-        type: "error",
-        sessionId: params.sessionId,
-        turnId: "claude-unconfigured",
-        code: "CLAUDE_CODE_NOT_CONFIGURED",
-        message:
-          "Claude Code chưa được cấu hình Base URL hoặc Auth Token. Mở Settings → Runtime để cài đặt.",
-      });
-      return;
-    }
-
     if (isNodeThinClientAgy && trigger !== "user") {
       this.broadcast({
         type: "error",
@@ -1656,6 +1694,54 @@ export class AgentSessionManager {
           "Antigravity ACP (Strict Thin Client) only runs interactive human-typed prompts.",
       });
       return;
+    }
+
+    // Validate Claude Code profile & credentials BEFORE starting turn / settling handover
+    const sameSessionFamilyPre = engineFamily(session.adapterId) === engineFamily(params.adapterId);
+    const requestedClaudeAccountPre =
+      params.adapterId === "claude-code"
+        ? params.accountId === null || params.accountId === ""
+          ? undefined
+          : params.accountId !== undefined
+            ? params.accountId
+            : sameSessionFamilyPre
+              ? session.accountId
+              : undefined
+        : undefined;
+    if (params.adapterId === "claude-code") {
+      const claudeSvc = this.taskServices?.claudeCodeService;
+      if (requestedClaudeAccountPre) {
+        if (!claudeSvc?.hasProfile(requestedClaudeAccountPre)) {
+          this.broadcast({
+            type: "error",
+            sessionId: params.sessionId,
+            turnId: "claude-profile-missing",
+            code: "CLAUDE_CODE_PROFILE_NOT_FOUND",
+            message: `Claude Code profile "${requestedClaudeAccountPre}" không còn tồn tại. Vui lòng chọn profile khác.`,
+          });
+          return;
+        }
+        if (!claudeSvc.isConfigured(requestedClaudeAccountPre)) {
+          this.broadcast({
+            type: "error",
+            sessionId: params.sessionId,
+            turnId: "claude-unconfigured",
+            code: "CLAUDE_CODE_NOT_CONFIGURED",
+            message: `Claude Code profile "${requestedClaudeAccountPre}" chưa cấu hình Base URL hoặc Auth Token.`,
+          });
+          return;
+        }
+      } else if (!claudeSvc?.isConfigured()) {
+        this.broadcast({
+          type: "error",
+          sessionId: params.sessionId,
+          turnId: "claude-unconfigured",
+          code: "CLAUDE_CODE_NOT_CONFIGURED",
+          message:
+            "Claude Code chưa được cấu hình Base URL hoặc Auth Token. Mở Settings → Runtime để cài đặt.",
+        });
+        return;
+      }
     }
 
     // Settle any autonomous native wakeup turn synchronously before building handover
@@ -1689,16 +1775,6 @@ export class AgentSessionManager {
       params.adapterId === "codex-openai" ||
       params.adapterId === "claude-code";
     const sameSessionFamily = engineFamily(session.adapterId) === engineFamily(params.adapterId);
-    const resolvedThinkingLevel = !supportsThinking
-      ? undefined
-      : params.thinkingLevel === "" || params.thinkingLevel === null
-        ? undefined
-        : params.thinkingLevel !== undefined
-          ? params.thinkingLevel
-          : sameSessionFamily
-            ? session.thinkingLevel
-            : undefined;
-
     const requestedAccountId =
       params.accountId === null || params.accountId === ""
         ? undefined
@@ -1711,11 +1787,31 @@ export class AgentSessionManager {
       ? this.taskServices?.agyManager?.resolveHubAccountId(requestedAccountId)
       : params.adapterId === "codex-openai"
         ? this.taskServices?.codexOpenAiService?.resolveAccountId(requestedAccountId)
-        : undefined;
+        : params.adapterId === "claude-code"
+          ? this.taskServices?.claudeCodeService?.resolveProfileId(requestedAccountId)
+          : undefined;
+
+    let resolvedThinkingLevel = !supportsThinking
+      ? undefined
+      : params.thinkingLevel === "" || params.thinkingLevel === null
+        ? undefined
+        : params.thinkingLevel !== undefined
+          ? params.thinkingLevel
+          : sameSessionFamily
+            ? session.thinkingLevel
+            : undefined;
+    if (params.adapterId === "claude-code" && resolvedThinkingLevel) {
+      const targetMeta = this.taskServices?.claudeCodeService
+        ?.getModels(resolvedAccountId)
+        .find((m) => m.id === params.model);
+      if (targetMeta?.supportsEffort === false) {
+        resolvedThinkingLevel = undefined;
+      }
+    }
 
     // Lazy cross-provider / cross-account handover: only reset native thread
     // when a turn actually starts on a different engine family (or different
-    // Codex Official account, whose CODEX_HOME is isolated on disk).
+    // Codex Official / Claude Code isolated profile).
     let externalSessionId = session.externalSessionId;
     let priorDetail: SessionDetail | null = null;
     const getPriorDetail = (): SessionDetail | null => {
@@ -1737,14 +1833,17 @@ export class AgentSessionManager {
       (lastPriorTurn && engineFamily(ownerAdapterId) === engineFamily(lastPriorTurn.adapterId)
         ? lastPriorTurn.accountId
         : undefined) ??
-      (engineFamily(ownerAdapterId) === engineFamily(session.adapterId)
-        ? session.accountId
-        : undefined);
+      (engineFamily(ownerAdapterId) === "claude-code" && externalSessionId
+        ? "default"
+        : engineFamily(ownerAdapterId) === engineFamily(session.adapterId)
+          ? session.accountId
+          : undefined);
 
+    const isInvalidatedOwner = Boolean(ownerAccountId?.startsWith("__invalidated__:"));
     const isCrossProviderSwitch =
       session.turnCount > 0 && engineFamily(ownerAdapterId) !== engineFamily(params.adapterId);
     const isCrossAccountSwitch = Boolean(
-      externalSessionId &&
+      (externalSessionId || isInvalidatedOwner) &&
         !isCrossProviderSwitch &&
         ownerAccountId &&
         resolvedAccountId &&
@@ -1752,7 +1851,8 @@ export class AgentSessionManager {
     );
     const shouldProactiveHandover =
       isCrossProviderSwitch ||
-      (isCrossAccountSwitch && params.adapterId === "codex-openai");
+      (isCrossAccountSwitch &&
+        (params.adapterId === "codex-openai" || params.adapterId === "claude-code"));
 
     const shouldClosePreviousAgy =
       shouldProactiveHandover &&
@@ -1847,7 +1947,7 @@ export class AgentSessionManager {
           data: {
             fromAdapterId: ownerAdapterId,
             toAdapterId: params.adapterId,
-            fromAccountId: ownerAccountId ?? null,
+            fromAccountId: ownerAccountId?.replace(/^__invalidated__:/, "") ?? null,
             toAccountId: resolvedAccountId ?? null,
             reason: isCrossProviderSwitch ? "provider_switch" : "account_switch",
           },
@@ -1855,9 +1955,13 @@ export class AgentSessionManager {
       );
     } else if (
       externalSessionId &&
-      engineFamily(ownerAdapterId) !== engineFamily(params.adapterId)
+      (engineFamily(ownerAdapterId) !== engineFamily(params.adapterId) ||
+        ((params.adapterId === "codex-openai" || params.adapterId === "claude-code") &&
+          ownerAccountId &&
+          resolvedAccountId &&
+          ownerAccountId !== resolvedAccountId))
     ) {
-      // Fresh session (turnCount === 0) with an adopted externalSessionId from another provider
+      // Fresh session (turnCount === 0) with an adopted externalSessionId from another provider/profile
       externalSessionId = undefined;
       this.repo.updateSession(session.id, {
         externalSessionId: null,
@@ -1946,7 +2050,7 @@ export class AgentSessionManager {
         codexTitlePlaceholder = autoTitle;
       } else if (
         params.adapterId === "claude-code" &&
-        this.taskServices?.claudeCodeService?.isConfigured()
+        this.taskServices?.claudeCodeService?.isConfigured(resolvedAccountId)
       ) {
         claudeTitlePlaceholder = autoTitle;
       }
@@ -1974,6 +2078,8 @@ export class AgentSessionManager {
       seq: storedTurn.seq,
       workDir,
       permissionMode: params.permissionMode,
+      adapterId: params.adapterId,
+      accountId: resolvedAccountId ?? null,
       status: initialStatus,
       abortController,
       mcpAbortController,
@@ -2401,7 +2507,7 @@ export class AgentSessionManager {
     let subagentMcp: import("@studio/protocol").SubagentMcpConfig | undefined;
     const claudeCreds =
       params.adapterId === "claude-code"
-        ? (this.taskServices?.claudeCodeService?.getTurnCredentials() ?? undefined)
+        ? (this.taskServices?.claudeCodeService?.getTurnCredentials(resolvedAccountId) ?? undefined)
         : undefined;
     const proxyConfig =
       requiresTokenPlanKey(params.adapterId) && this.obs && params.apiKey
@@ -2423,11 +2529,17 @@ export class AgentSessionManager {
               realApiKey: claudeCreds.authToken,
               upstreamBaseUrl: claudeCreds.baseUrl,
               authHeaderMode: claudeCreds.authHeaderMode,
+              extraHeaders: claudeCreds.extraHeaders,
               turnAbortSignal: abortController.signal,
             })
           : undefined;
 
     try {
+      if (params.adapterId === "claude-code" && !claudeCreds) {
+        throw new Error(
+          `Claude Code profile "${resolvedAccountId ?? "default"}" chưa được cấu hình hoặc vừa bị xóa.`,
+        );
+      }
       if (shouldClosePreviousAgy) {
         try {
           await this.taskServices?.agyManager?.closeSession(session.id);
@@ -2829,6 +2941,7 @@ export class AgentSessionManager {
           placeholderTitle: claudeTitlePlaceholder,
           prompt: params.prompt,
           attachedContext: turnAttachedContext,
+          accountId: resolvedAccountId,
           sessionModel: params.model,
         });
       }
@@ -3502,16 +3615,17 @@ export class AgentSessionManager {
     placeholderTitle: string;
     prompt: string;
     attachedContext?: AttachedContext[];
+    accountId?: string;
     sessionModel: string;
   }): void {
     const service = this.taskServices?.claudeCodeService;
-    const { sessionId, placeholderTitle, prompt, attachedContext, sessionModel } = params;
-    if (!service || !service.isConfigured() || this.titlingSessions.has(sessionId)) return;
+    const { sessionId, placeholderTitle, prompt, attachedContext, accountId, sessionModel } = params;
+    if (!service || !service.isConfigured(accountId) || this.titlingSessions.has(sessionId)) return;
     if (!prompt.trim() && !(attachedContext && attachedContext.length > 0)) return;
 
     this.titlingSessions.add(sessionId);
     const startedAt = Date.now();
-    const key = "claude-code";
+    const key = `claude-code:${accountId ?? "default"}`;
     const previous = this.claudeTitleQueues.get(key) ?? Promise.resolve();
     const job = previous.then(async () => {
       try {
@@ -3521,6 +3635,7 @@ export class AgentSessionManager {
         const { title, model } = await service.generateSessionTitle({
           prompt,
           attachedContext,
+          profileId: accountId,
           sessionModel,
         });
         if (this.shuttingDown || this.deletingSessions.has(sessionId)) return;

@@ -15,6 +15,7 @@ import {
 } from "@studio/protocol";
 import type { AgyAcpRuntimeManager } from "../agy/runtime-manager.js";
 import type { ClaudeCodeService } from "../claude-code/service.js";
+import { getClaudeProviderAliases } from "../claude-code/providers/index.js";
 import type { CodexOpenAiService } from "../codex-openai/service.js";
 import type { StudioRuntimeConfig } from "../config.js";
 import type { StudioRepository, SubagentSessionRow } from "../db/repository.js";
@@ -46,9 +47,11 @@ export interface SubagentProviderCatalog {
     id: string;
     label?: string;
     email?: string;
+    providerId?: string;
     isDefault: boolean;
     authenticated: boolean;
     defaultModel?: string;
+    models?: SubagentModelOption[];
   }>;
   models: SubagentModelOption[];
 }
@@ -80,7 +83,9 @@ export interface SubagentSessionHost {
     sessionId: string;
     prompt: string;
     adapterId: AdapterId;
+    accountId?: string | null;
     model: string;
+    thinkingLevel?: string | null;
     permissionMode: PermissionMode;
     trigger?: TurnTrigger;
   }): QueuedMessage;
@@ -120,9 +125,7 @@ function normalizeProviderAlias(
     s === "claude-code" ||
     s === "claude_code" ||
     s === "claude" ||
-    s === "anthropic" ||
-    s === "gamikey" ||
-    s === "stali"
+    getClaudeProviderAliases().has(s)
   ) {
     return "claude-code";
   }
@@ -478,21 +481,52 @@ export class SubagentManager {
     }
 
     if (!filterProvider || filterProvider === "claude-code") {
+      const profiles = this.claudeCodeService?.getProfiles() ?? [];
       const configured = Boolean(this.claudeCodeService?.isConfigured());
-      const models = this.claudeCodeService?.getModels() ?? [];
-      const mapped: SubagentModelOption[] = models.map((m) => ({
-        id: m.id,
-        label: m.label,
-        thinkingLevels:
-          m.supportsEffort === false ? [] : (m.thinkingLevels ?? []).map((t) => t.value),
-        ...(m.defaultThinkingLevel ? { defaultThinkingLevel: m.defaultThinkingLevel } : {}),
-        ...(m.description ? { description: m.description } : {}),
-      }));
-      const claudeFiltered = applyEnabledFilter(
-        mapped,
-        this.config.enabledModelsByProvider?.["claude-code"],
-      );
-      const rawClaudeDefault = this.claudeCodeService?.getDefaultModel() ?? models[0]?.id;
+      const defaultProf =
+        profiles.find((p) => p.isDefault && p.configured) ??
+        profiles.find((p) => p.configured) ??
+        profiles[0];
+      const orderedProfs = defaultProf
+        ? [defaultProf, ...profiles.filter((p) => p.id !== defaultProf.id)]
+        : profiles;
+      const mergedModels = new Map<string, SubagentModelOption>();
+      const mappedAccounts: NonNullable<SubagentProviderCatalog["accounts"]> = [];
+
+      for (const prof of orderedProfs) {
+        const mappedProfModels: SubagentModelOption[] = prof.models.map((m) => ({
+          id: m.id,
+          label: m.label,
+          thinkingLevels:
+            m.supportsEffort === false ? [] : (m.thinkingLevels ?? []).map((t) => t.value),
+          ...(m.defaultThinkingLevel ? { defaultThinkingLevel: m.defaultThinkingLevel } : {}),
+          ...(m.description ? { description: m.description } : {}),
+        }));
+        const fallbackGlobalEnabled =
+          prof.enabledModels === undefined && prof.id === "default"
+            ? this.config.enabledModelsByProvider?.["claude-code"]
+            : prof.enabledModels;
+        const profFiltered = applyEnabledFilter(mappedProfModels, fallbackGlobalEnabled);
+        if (prof.configured) {
+          for (const m of profFiltered) {
+            if (!mergedModels.has(m.id)) mergedModels.set(m.id, m);
+          }
+        }
+        mappedAccounts.push({
+          id: prof.id,
+          label: prof.label,
+          providerId: prof.providerId,
+          isDefault: prof.isDefault,
+          authenticated: prof.configured,
+          defaultModel: prof.defaultModel,
+          models: profFiltered,
+        });
+      }
+
+      const claudeFiltered = [...mergedModels.values()];
+      const rawClaudeDefault =
+        this.claudeCodeService?.getDefaultModel(defaultProf?.id) ??
+        defaultProf?.models[0]?.id;
       const claudeDefault =
         rawClaudeDefault && claudeFiltered.some((m) => m.id === rawClaudeDefault)
           ? rawClaudeDefault
@@ -502,6 +536,7 @@ export class SubagentManager {
         label: "Claude Code",
         available: configured,
         defaultModel: claudeDefault,
+        ...(mappedAccounts.length > 0 ? { accounts: mappedAccounts } : {}),
         models: claudeFiltered,
       });
     }
@@ -559,6 +594,8 @@ export class SubagentManager {
     thinkingLevel: string | null;
     accountId: string | null;
   }> {
+    const rawAlias = req.adapterId?.trim().toLowerCase() || undefined;
+    const claudeAliasProviderId = rawAlias ? getClaudeProviderAliases().get(rawAlias) : undefined;
     let requestedAdapter: "agy-acp" | "codex-openai" | "claude-code" | "codex" | undefined;
     if (req.adapterId?.trim()) {
       requestedAdapter = normalizeProviderAlias(req.adapterId);
@@ -573,7 +610,11 @@ export class SubagentManager {
     const requestedThinking = req.thinkingLevel?.trim() || undefined;
     const requestedAccount = req.accountId?.trim() || undefined;
 
-    if (!requestedAdapter && !requestedModel) {
+    if (
+      !requestedAdapter &&
+      !requestedModel &&
+      (!requestedAccount || requestedAccount === parentSession.accountId)
+    ) {
       const inheritedThinking =
         parentSession.adapterId === "agy-acp" ||
         parentSession.adapterId === "codex-openai" ||
@@ -588,14 +629,15 @@ export class SubagentManager {
       };
     }
 
-    let catalogs = await this.listValidModels({ provider: requestedAdapter, refresh: false });
+    const effectiveLookupProvider = requestedAdapter ?? (!requestedModel && requestedAccount ? normalizeProviderAlias(parentSession.adapterId) : undefined);
+    let catalogs = await this.listValidModels({ provider: effectiveLookupProvider, refresh: false });
     if (requestedModel) {
       const needle = requestedModel.toLowerCase();
       const hasCachedHit = catalogs.some((c) =>
         c.models.some((m) => m.id.toLowerCase() === needle),
       );
       if (!hasCachedHit) {
-        catalogs = await this.listValidModels({ provider: requestedAdapter, refresh: true });
+        catalogs = await this.listValidModels({ provider: effectiveLookupProvider, refresh: true });
       }
     }
 
@@ -607,40 +649,128 @@ export class SubagentManager {
 
     let chosenProvider: SubagentProviderCatalog | undefined;
     let chosenModel: SubagentModelOption | undefined;
+    let resolvedAccount: string | null = requestedAccount ?? null;
 
-    if (requestedAdapter && !requestedModel) {
-      chosenProvider = catalogs.find((c) => c.adapterId === requestedAdapter);
-      if (!chosenProvider || !chosenProvider.available) {
+    const findMatchingClaudeProfile = () => {
+      const claudeCat = catalogs.find((c) => c.adapterId === "claude-code");
+      if (!claudeCat) return undefined;
+      const accounts = claudeCat.accounts ?? [];
+      if (accounts.length === 0) return undefined;
+
+      if (requestedAccount) {
+        const match = accounts.find((a) => a.id === requestedAccount);
+        if (!match || !match.authenticated) {
+          throw new Error(
+            `Claude Code profile "${requestedAccount}" is not found or not configured.`,
+          );
+        }
+        if (claudeAliasProviderId && match.providerId !== claudeAliasProviderId) {
+          throw new Error(
+            `Claude Code profile "${requestedAccount}" (${match.providerId}) conflicts with requested provider alias "${rawAlias}".`,
+          );
+        }
+        return match;
+      }
+
+      const pool = claudeAliasProviderId
+        ? accounts.filter((a) => a.authenticated && a.providerId === claudeAliasProviderId)
+        : accounts.filter((a) => a.authenticated);
+
+      if (claudeAliasProviderId && pool.length === 0) {
         throw new Error(
-          `Provider "${requestedAdapter}" is not configured or authenticated. Available: ${formatCatalogHint(catalogs)}`,
+          `No configured Claude Code profile matches provider "${rawAlias}".`,
         );
       }
-      const defId = chosenProvider.defaultModel ?? chosenProvider.models[0]?.id;
-      if (!defId) {
-        throw new Error(`Provider "${requestedAdapter}" has no models available.`);
+      if (requestedModel) {
+        const needle = requestedModel.toLowerCase();
+        const withModel = pool.filter((a) =>
+          (a.models ?? claudeCat.models).some((m) => m.id.toLowerCase() === needle),
+        );
+        if (withModel.length > 0) {
+          return (
+            (parentSession.adapterId === "claude-code" && parentSession.accountId
+              ? withModel.find((a) => a.id === parentSession.accountId)
+              : undefined) ??
+            withModel.find((a) => a.isDefault) ??
+            withModel[0]
+          );
+        }
       }
-      chosenModel = chosenProvider.models.find((m) => m.id === defId) ?? {
-        id: defId,
-        label: defId,
-        thinkingLevels: [],
-      };
+      return (
+        (parentSession.adapterId === "claude-code" && parentSession.accountId
+          ? pool.find((a) => a.id === parentSession.accountId)
+          : undefined) ??
+        pool.find((a) => a.isDefault) ??
+        pool[0]
+      );
+    };
+
+    if (!requestedModel && (requestedAdapter || requestedAccount)) {
+      const targetAdapter = effectiveLookupProvider ?? normalizeProviderAlias(parentSession.adapterId);
+      chosenProvider = catalogs.find((c) => c.adapterId === targetAdapter);
+      if (!chosenProvider || !chosenProvider.available) {
+        throw new Error(
+          `Provider "${targetAdapter}" is not configured or authenticated. Available: ${formatCatalogHint(catalogs)}`,
+        );
+      }
+      if (chosenProvider.adapterId === "claude-code") {
+        const acc = findMatchingClaudeProfile();
+        if (acc) {
+          resolvedAccount = acc.id;
+          const accModels = acc.models ?? chosenProvider.models;
+          const defId = acc.defaultModel ?? accModels[0]?.id ?? chosenProvider.defaultModel;
+          chosenModel = accModels.find((m) => m.id === defId) ??
+            accModels[0] ??
+            (defId ? { id: defId, label: defId, thinkingLevels: [] } : undefined);
+        }
+      }
+      if (!chosenModel) {
+        const defId = chosenProvider.defaultModel ?? chosenProvider.models[0]?.id;
+        if (!defId) {
+          throw new Error(`Provider "${chosenProvider.adapterId}" has no models available.`);
+        }
+        chosenModel = chosenProvider.models.find((m) => m.id === defId) ?? {
+          id: defId,
+          label: defId,
+          thinkingLevels: [],
+        };
+      }
     } else if (requestedModel) {
       const needle = requestedModel.toLowerCase();
-      const matches: Array<{ provider: SubagentProviderCatalog; model: SubagentModelOption }> = [];
+      const matches: Array<{
+        provider: SubagentProviderCatalog;
+        model: SubagentModelOption;
+        accountId?: string;
+      }> = [];
       for (const p of catalogs) {
         if (!p.available) continue;
+        if (p.adapterId === "claude-code") {
+          const claudeHasRequestedAccount = Boolean(
+            requestedAccount && p.accounts?.some((a) => a.id === requestedAccount),
+          );
+          if (requestedAccount && !claudeHasRequestedAccount && requestedAdapter !== "claude-code") {
+            continue;
+          }
+          const acc = findMatchingClaudeProfile();
+          if (acc) {
+            const m = (acc.models ?? p.models).find((x) => x.id.toLowerCase() === needle);
+            if (m) matches.push({ provider: p, model: m, accountId: acc.id });
+          }
+          continue;
+        }
         const m = p.models.find((x) => x.id.toLowerCase() === needle);
         if (m) matches.push({ provider: p, model: m });
       }
 
       if (matches.length === 0) {
         throw new Error(
-          `Invalid model "${requestedModel}"${requestedAdapter ? ` for provider ${requestedAdapter}` : ""}. Valid models: ${formatCatalogHint(catalogs)}`,
+          `Invalid model "${requestedModel}"${requestedAdapter ? ` for provider ${requestedAdapter}` : ""}${requestedAccount ? ` (profile ${requestedAccount})` : ""}. Valid models: ${formatCatalogHint(catalogs)}`,
         );
       }
       if (matches.length === 1) {
         chosenProvider = matches[0]!.provider;
         chosenModel = matches[0]!.model;
+        if (matches[0]!.accountId) resolvedAccount = matches[0]!.accountId;
       } else {
         const sameAsParent = matches.find((m) => m.provider.adapterId === parentSession.adapterId);
         if (!sameAsParent) {
@@ -650,11 +780,23 @@ export class SubagentManager {
         }
         chosenProvider = sameAsParent.provider;
         chosenModel = sameAsParent.model;
+        if (sameAsParent.accountId) resolvedAccount = sameAsParent.accountId;
       }
     }
 
     if (!chosenProvider || !chosenModel) {
       throw new Error("Could not resolve target provider and model.");
+    }
+
+    if (!resolvedAccount) {
+      if (chosenProvider.adapterId === parentSession.adapterId && parentSession.accountId) {
+        resolvedAccount = parentSession.accountId;
+      } else {
+        resolvedAccount =
+          chosenProvider.accounts?.find((a) => a.isDefault && a.authenticated)?.id ??
+          chosenProvider.accounts?.find((a) => a.authenticated)?.id ??
+          null;
+      }
     }
 
     const supportsThinking =
@@ -673,23 +815,21 @@ export class SubagentManager {
           );
         }
         resolvedThinking = matchedEffort;
+      } else if (chosenProvider.adapterId === "claude-code") {
+        throw new Error(
+          `Model "${chosenModel.id}" does not support reasoning effort (thinkingLevel).`,
+        );
       } else {
         resolvedThinking = requestedThinking;
       }
-    } else if (supportsThinking && chosenProvider.adapterId === parentSession.adapterId && chosenModel.id === parentSession.model) {
+    } else if (
+      supportsThinking &&
+      (chosenProvider.adapterId !== "claude-code" || chosenModel.thinkingLevels.length > 0) &&
+      chosenProvider.adapterId === parentSession.adapterId &&
+      chosenModel.id === parentSession.model &&
+      resolvedAccount === (parentSession.accountId ?? resolvedAccount)
+    ) {
       resolvedThinking = parentSession.thinkingLevel ?? null;
-    }
-
-    let resolvedAccount: string | null = requestedAccount ?? null;
-    if (!resolvedAccount) {
-      if (chosenProvider.adapterId === parentSession.adapterId && parentSession.accountId) {
-        resolvedAccount = parentSession.accountId;
-      } else {
-        resolvedAccount =
-          chosenProvider.accounts?.find((a) => a.isDefault && a.authenticated)?.id ??
-          chosenProvider.accounts?.find((a) => a.authenticated)?.id ??
-          null;
-      }
     }
 
     return {
@@ -807,7 +947,7 @@ export class SubagentManager {
       const defaults = this.sessionHost.getRuntimeDefaultsSafe();
       if (
         resolvedSpec.adapterId === "claude-code" &&
-        !this.claudeCodeService?.isConfigured()
+        !this.claudeCodeService?.isConfigured(resolvedSpec.accountId ?? undefined)
       ) {
         this.repo.deleteSession(subId);
         throw new Error(
@@ -932,7 +1072,7 @@ export class SubagentManager {
 
     if (
       sub.adapterId === "claude-code" &&
-      !this.claudeCodeService?.isConfigured()
+      !this.claudeCodeService?.isConfigured(sub.accountId ?? undefined)
     ) {
       throw new Error(
         "Claude Code is not configured (missing Base URL or Auth Token). Configure it in Settings → Runtime first.",
@@ -979,7 +1119,9 @@ export class SubagentManager {
       sessionId: sub.id,
       prompt: args.message,
       adapterId: sub.adapterId,
+      accountId: sub.accountId ?? null,
       model: sub.model,
+      thinkingLevel: sub.thinkingLevel ?? null,
       permissionMode: effectivePermissionMode,
       trigger,
     });

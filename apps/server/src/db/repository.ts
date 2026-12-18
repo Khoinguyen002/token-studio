@@ -263,7 +263,9 @@ interface RawQueuedMessageRow {
   prompt: string;
   attached_context_json: string | null;
   adapter_id: AdapterId;
+  account_id?: string | null;
   model: string;
+  thinking_level?: string | null;
   permission_mode: PermissionMode;
   created_at: number;
 }
@@ -285,7 +287,11 @@ function mapQueuedMessageRow(row: RawQueuedMessageRow): QueuedMessage {
     prompt: String(row.prompt),
     attachedContext,
     adapterId: row.adapter_id as AdapterId,
+    ...(row.account_id ? { accountId: String(row.account_id) } : { accountId: null }),
     model: String(row.model),
+    ...(row.thinking_level
+      ? { thinkingLevel: String(row.thinking_level) }
+      : { thinkingLevel: null }),
     permissionMode: row.permission_mode as PermissionMode,
     createdAt: Number(row.created_at),
   };
@@ -1198,20 +1204,29 @@ export class StudioRepository {
         : nextAdapterId !== current.adapterId
           ? null
           : (current.accountId ?? null);
-    const nextExternalSessionAdapterId = !nextExternalSessionId
-      ? null
-      : patch.externalSessionAdapterId !== undefined
-        ? patch.externalSessionAdapterId
-        : patch.externalSessionId !== undefined
-          ? nextAdapterId
-          : (current.externalSessionAdapterId ?? null);
-    const nextExternalSessionAccountId = !nextExternalSessionId
-      ? null
-      : patch.externalSessionAccountId !== undefined
-        ? patch.externalSessionAccountId
-        : patch.externalSessionId !== undefined
-          ? nextAccountId
-          : (current.externalSessionAccountId ?? null);
+    const keepInvalidatedAccountOwner =
+      !nextExternalSessionId &&
+      patch.externalSessionId === undefined &&
+      patch.externalSessionAccountId === undefined &&
+      Boolean(current.externalSessionAccountId?.startsWith("__invalidated__:"));
+    const nextExternalSessionAdapterId = keepInvalidatedAccountOwner
+      ? (current.externalSessionAdapterId ?? null)
+      : !nextExternalSessionId
+        ? null
+        : patch.externalSessionAdapterId !== undefined
+          ? patch.externalSessionAdapterId
+          : patch.externalSessionId !== undefined
+            ? nextAdapterId
+            : (current.externalSessionAdapterId ?? null);
+    const nextExternalSessionAccountId = keepInvalidatedAccountOwner
+      ? (current.externalSessionAccountId ?? null)
+      : !nextExternalSessionId
+        ? null
+        : patch.externalSessionAccountId !== undefined
+          ? patch.externalSessionAccountId
+          : patch.externalSessionId !== undefined
+            ? nextAccountId
+            : (current.externalSessionAccountId ?? null);
 
     this.db
       .prepare(
@@ -1328,6 +1343,42 @@ export class StudioRepository {
     this.db
       .prepare(`UPDATE sessions SET compacted_summary = NULL, handover_kind = NULL, updated_at = ? WHERE id = ?`)
       .run(Date.now(), id);
+  }
+
+  /**
+   * Invalidates native external sessions owned by `adapterId`/`accountId` (e.g. when a
+   * profile's gateway origin changes or the profile is removed). Clears `external_session_id`
+   * immediately while tagging `external_session_account_id` with `__invalidated__:<accountId>`
+   * so the next turn triggers proactive transcript handover instead of dropping history.
+   */
+  invalidateExternalSessionsForAccount(adapterId: AdapterId, accountId: string): number {
+    const info = this.db
+      .prepare(
+        `UPDATE sessions
+         SET external_session_id = NULL,
+             external_session_adapter_id = ?,
+             external_session_account_id = ?,
+             updated_at = ?
+         WHERE external_session_id IS NOT NULL
+           AND (
+             external_session_account_id = ?
+             OR (external_session_account_id IS NULL AND ? = 'default')
+           )
+           AND (
+             external_session_adapter_id = ?
+             OR (external_session_adapter_id IS NULL AND adapter_id = ?)
+           )`,
+      )
+      .run(
+        adapterId,
+        `__invalidated__:${accountId}`,
+        Date.now(),
+        accountId,
+        accountId,
+        adapterId,
+        adapterId,
+      );
+    return Number(info.changes ?? 0);
   }
 
   deleteSession(id: string): boolean {
@@ -1839,7 +1890,9 @@ export class StudioRepository {
     prompt: string;
     attachedContext?: AttachedContext[];
     adapterId: AdapterId;
+    accountId?: string | null;
     model: string;
+    thinkingLevel?: string | null;
     permissionMode: PermissionMode;
     createdAt: number;
   }): QueuedMessage {
@@ -1847,8 +1900,8 @@ export class StudioRepository {
       .prepare(
         `INSERT INTO queued_messages (
            id, session_id, trigger, prompt, attached_context_json,
-           adapter_id, model, permission_mode, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           adapter_id, account_id, model, thinking_level, permission_mode, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -1859,7 +1912,9 @@ export class StudioRepository {
           ? JSON.stringify(input.attachedContext)
           : null,
         input.adapterId,
+        input.accountId ?? null,
         input.model,
+        input.thinkingLevel ?? null,
         input.permissionMode,
         input.createdAt,
       );

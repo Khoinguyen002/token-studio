@@ -110,7 +110,7 @@ export const TerminalClientMessageSchema = z.discriminatedUnion("type", [
 
 export const NodeConfigOverrideSchema = z.object({
   defaultAdapter: AdapterIdSchema.nullable().optional(),
-  defaultModel: z.string().trim().min(1).max(120).nullable().optional(),
+  defaultModel: z.string().trim().min(1).max(200).nullable().optional(),
   defaultThinkingLevel: z.string().trim().min(1).max(60).nullable().optional(),
   systemPrompt: z.string().max(32_000).nullable().optional(),
   /** true (default) = append after inherited layers; false = replace them. */
@@ -175,7 +175,7 @@ export const DEFAULT_PROVIDER_ENABLED_MODELS: ResolvedProviderEnabledModels = {
 
 export const UpdateSettingsSchema = z.object({
   defaultAdapter: AdapterIdSchema.optional(),
-  defaultModel: z.string().trim().min(1).max(120).optional(),
+  defaultModel: z.string().trim().min(1).max(200).optional(),
   defaultThinkingLevel: z.string().trim().min(1).max(60).nullable().optional(),
   systemPrompt: z.string().max(32_000).optional(),
   maxConcurrentAgents: z.number().int().min(1).max(16).optional(),

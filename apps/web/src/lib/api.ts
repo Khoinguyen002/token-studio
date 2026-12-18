@@ -16,6 +16,7 @@ import type {
   ClaudeCodeStatus,
   ClaudeCodeTestResult,
   CompactSessionResult,
+  CreateClaudeCodeProfileBody,
   CreateWakeRelayResult,
   DiscoveredRule,
   DiscoveredSkill,
@@ -61,6 +62,7 @@ import type {
   SessionKind,
   SessionSummary,
   SessionTurnsPage,
+  SetDefaultClaudeCodeProfileBody,
   SlashCommandItem,
   SubagentSummary,
   CodexOpenAiLoginState,
@@ -71,6 +73,7 @@ import type {
   TokenPlanModel,
   TurnTraceResponse,
   UpdateClaudeCodeConfigBody,
+  UpdateClaudeCodeProfileBody,
   WakeRelaySummary,
   WakeupPausedState,
 } from "@studio/protocol";
@@ -454,7 +457,9 @@ export const api = {
       prompt: string;
       attachedContext?: AttachedContext[];
       adapterId: AdapterId;
+      accountId?: string | null;
       model: string;
+      thinkingLevel?: string | null;
       permissionMode: PermissionMode;
     },
   ) =>
@@ -1287,14 +1292,42 @@ export const api = {
       body: JSON.stringify(accountId ? { accountId } : {}),
     }),
 
-  // Claude Code (Anthropic / Custom API Endpoint)
-  getClaudeCodeStatus: (refresh = false) =>
-    requestJson<{ status: ClaudeCodeStatus }>(
-      `/api/claude-code/status${refresh ? "?refresh=1" : ""}`,
-    ),
+  // Claude Code (Anthropic / Gateway Profiles)
+  getClaudeCodeStatus: (refresh = false, profileId?: string | null) => {
+    const qs = new URLSearchParams();
+    if (refresh) qs.set("refresh", "1");
+    if (profileId) qs.set("profileId", profileId);
+    const q = qs.toString();
+    return requestJson<{ status: ClaudeCodeStatus }>(
+      `/api/claude-code/status${q ? `?${q}` : ""}`,
+    );
+  },
   updateClaudeCodeConfig: (body: UpdateClaudeCodeConfigBody) =>
     requestJson<{ status: ClaudeCodeStatus }>("/api/claude-code/config", {
       method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  createClaudeCodeProfile: (body: CreateClaudeCodeProfileBody) =>
+    requestJson<{ status: ClaudeCodeStatus }>("/api/claude-code/profiles", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateClaudeCodeProfile: (profileId: string, body: UpdateClaudeCodeProfileBody) =>
+    requestJson<{ status: ClaudeCodeStatus }>(
+      `/api/claude-code/profiles/${encodeURIComponent(profileId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(body),
+      },
+    ),
+  deleteClaudeCodeProfile: (profileId: string) =>
+    requestJson<{ status: ClaudeCodeStatus }>(
+      `/api/claude-code/profiles/${encodeURIComponent(profileId)}`,
+      { method: "DELETE" },
+    ),
+  setDefaultClaudeCodeProfile: (body: SetDefaultClaudeCodeProfileBody) =>
+    requestJson<{ status: ClaudeCodeStatus }>("/api/claude-code/profiles/default", {
+      method: "POST",
       body: JSON.stringify(body),
     }),
   testClaudeCodeConnection: (body: TestClaudeCodeBody = {}) =>
@@ -1307,10 +1340,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  getClaudeCodeQuota: (refresh = false) =>
-    requestJson<{ quota: ClaudeCodeQuota }>(
-      `/api/claude-code/quota${refresh ? "?refresh=1" : ""}`,
-    ),
+  getClaudeCodeQuota: (
+    refresh = false,
+    opts?: { profileId?: string | null; all?: boolean },
+  ) => {
+    const qs = new URLSearchParams();
+    if (refresh) qs.set("refresh", "1");
+    if (opts?.profileId) qs.set("profileId", opts.profileId);
+    if (opts?.all) qs.set("all", "1");
+    const q = qs.toString();
+    return requestJson<{ quota: ClaudeCodeQuota; quotas?: Record<string, ClaudeCodeQuota> }>(
+      `/api/claude-code/quota${q ? `?${q}` : ""}`,
+    );
+  },
 
   // Smart Home (Hunonic Door)
   getHunonicStatus: () =>

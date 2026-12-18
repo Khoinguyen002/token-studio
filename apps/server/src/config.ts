@@ -11,6 +11,7 @@ import {
   type AdapterId,
   type ClaudeCodeAuthMode,
   type ClaudeCodeModelOption,
+  type ClaudeProviderId,
   type InlineCodeColor,
   type McpPrefOverride,
   type McpServerConfig,
@@ -24,7 +25,33 @@ import {
   type SkillPreference,
 } from "@studio/protocol";
 
+import {
+  detectClaudeProviderId,
+  getClaudeGatewayAdapterById,
+  resolveClaudeGatewayAdapter,
+  tryGetUrlOrigin,
+} from "./claude-code/providers/index.js";
+
+export const SAFE_CLAUDE_PROFILE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+
+export interface StoredClaudeCodeProfile {
+  id: string;
+  label: string;
+  providerId?: ClaudeProviderId;
+  baseUrl: string;
+  authToken: string;
+  authMode?: ClaudeCodeAuthMode;
+  defaultModel?: string;
+  models?: ClaudeCodeModelOption[];
+  enabledModels?: string[] | null;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
 export interface StoredClaudeCodeConfig {
+  defaultProfileId?: string;
+  profiles?: StoredClaudeCodeProfile[];
+  // Legacy v1 flat fields (read-only migration fallback)
   baseUrl?: string;
   authToken?: string;
   authMode?: ClaudeCodeAuthMode;
@@ -106,6 +133,11 @@ export interface StudioRuntimeConfig {
   egressProxySource: ApiKeySource;
   egressProxyRequired: boolean;
   claudeCode: {
+    hasExplicitProfiles?: boolean;
+    defaultProfileId?: string;
+    profiles?: StoredClaudeCodeProfile[];
+    envBaseUrl?: string;
+    envAuthToken?: string;
     baseUrl: string;
     baseUrlSource: ApiKeySource;
     authToken: string;
@@ -199,6 +231,102 @@ export function redactApiKey(key: string): string | null {
   if (!trimmed) return null;
   if (trimmed.length <= 10) return "***";
   return `${trimmed.slice(0, 8)}…${trimmed.slice(-4)}`;
+}
+
+function normalizeEnabledListPreserveEmpty(
+  raw?: string[] | null,
+): string[] | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!Array.isArray(raw)) return undefined;
+  return [...new Set(raw.map((id) => id.trim()).filter(Boolean))];
+}
+
+function resolveDefaultProfileEffective(
+  claudeCode: StudioRuntimeConfig["claudeCode"],
+): {
+  baseUrl: string;
+  baseUrlSource: ApiKeySource;
+  authToken: string;
+  authTokenSource: ApiKeySource;
+  authMode: ClaudeCodeAuthMode;
+  defaultModel: string;
+  models: ClaudeCodeModelOption[];
+} {
+  const profiles = claudeCode.profiles ?? [];
+  const active =
+    (claudeCode.defaultProfileId
+      ? profiles.find((p) => p.id === claudeCode.defaultProfileId)
+      : undefined) ?? profiles[0];
+  const envBase = normalizeClaudeBaseUrl(claudeCode.envBaseUrl ?? "");
+  const envToken = (claudeCode.envAuthToken ?? "").trim();
+
+  if (!active) {
+    return {
+      baseUrl: "",
+      baseUrlSource: "none",
+      authToken: "",
+      authTokenSource: "none",
+      authMode: "auto",
+      defaultModel: "claude-sonnet-4-6",
+      models: DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m })),
+    };
+  }
+
+  const storedBase = normalizeClaudeBaseUrl(active.baseUrl ?? "");
+  const baseUrl = storedBase || (active.id === "default" ? envBase : "");
+  const baseUrlSource: ApiKeySource = storedBase
+    ? "config"
+    : active.id === "default" && envBase
+      ? "env"
+      : "none";
+
+  const storedToken = (active.authToken ?? "").trim();
+  const baseOrigin = tryGetUrlOrigin(baseUrl);
+  const envOrigin = tryGetUrlOrigin(envBase);
+  const allowEnvToken =
+    active.id === "default" &&
+    !storedToken &&
+    Boolean(envToken) &&
+    ((!envBase && !claudeCode.hasExplicitProfiles) ||
+      (Boolean(envBase) && Boolean(baseOrigin) && baseOrigin === envOrigin));
+  const authToken = storedToken || (allowEnvToken ? envToken : "");
+  const authTokenSource: ApiKeySource = storedToken
+    ? "config"
+    : allowEnvToken
+      ? "env"
+      : "none";
+
+  const models =
+    Array.isArray(active.models) && active.models.length > 0
+      ? active.models.map((m) => ({ ...m }))
+      : DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
+  const defaultModel = active.defaultModel?.trim() || models[0]?.id || "claude-sonnet-4-6";
+  const authMode: ClaudeCodeAuthMode =
+    active.authMode ??
+    getClaudeGatewayAdapterById(resolveClaudeGatewayAdapter(baseUrl, active.providerId).id)
+      .defaultAuthMode;
+
+  return {
+    baseUrl,
+    baseUrlSource,
+    authToken,
+    authTokenSource,
+    authMode,
+    defaultModel,
+    models,
+  };
+}
+
+export function syncClaudeRuntimeMirror(claudeCode: StudioRuntimeConfig["claudeCode"]): void {
+  const mirror = resolveDefaultProfileEffective(claudeCode);
+  claudeCode.baseUrl = mirror.baseUrl;
+  claudeCode.baseUrlSource = mirror.baseUrlSource;
+  claudeCode.authToken = mirror.authToken;
+  claudeCode.authTokenSource = mirror.authTokenSource;
+  claudeCode.authMode = mirror.authMode;
+  claudeCode.defaultModel = mirror.defaultModel;
+  claudeCode.models = mirror.models;
 }
 
 export function initRuntimeConfig(): StudioRuntimeConfig {
@@ -353,32 +481,6 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     ),
   };
 
-  const storedClaudeBase = normalizeClaudeBaseUrl(stored.claudeCode?.baseUrl ?? "");
-  const envClaudeBase = normalizeClaudeBaseUrl(process.env.STUDIO_CLAUDE_BASE_URL ?? "");
-  const claudeBaseUrl = storedClaudeBase || envClaudeBase;
-  const claudeBaseUrlSource: ApiKeySource = storedClaudeBase
-    ? "config"
-    : envClaudeBase
-      ? "env"
-      : "none";
-
-  const storedClaudeToken = stored.claudeCode?.authToken?.trim() || "";
-  const envClaudeToken = process.env.STUDIO_CLAUDE_AUTH_TOKEN?.trim() || "";
-  const claudeAuthToken = storedClaudeToken || envClaudeToken;
-  const claudeAuthTokenSource: ApiKeySource = storedClaudeToken
-    ? "config"
-    : envClaudeToken
-      ? "env"
-      : "none";
-
-  const claudeAuthMode: ClaudeCodeAuthMode = stored.claudeCode?.authMode ?? "auto";
-  const claudeModels: ClaudeCodeModelOption[] =
-    Array.isArray(stored.claudeCode?.models) && stored.claudeCode.models.length > 0
-      ? stored.claudeCode.models.map((m) => ({ ...m }))
-      : DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
-  const claudeDefaultModel =
-    stored.claudeCode?.defaultModel?.trim() || claudeModels[0]?.id || "claude-sonnet-4-6";
-
   const normalizeEnabledList = (raw?: string[] | null): string[] | null => {
     if (!Array.isArray(raw)) return null;
     const cleaned = [...new Set(raw.map((id) => id.trim()).filter(Boolean))];
@@ -404,6 +506,105 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
         ? normalizeEnabledList(storedByProv["claude-code"])
         : DEFAULT_PROVIDER_ENABLED_MODELS["claude-code"],
   };
+
+  const envClaudeBase = normalizeClaudeBaseUrl(process.env.STUDIO_CLAUDE_BASE_URL ?? "");
+  const envClaudeToken = process.env.STUDIO_CLAUDE_AUTH_TOKEN?.trim() || "";
+  const hasExplicitProfiles = Array.isArray(stored.claudeCode?.profiles);
+
+  let claudeProfiles: StoredClaudeCodeProfile[] = [];
+  if (hasExplicitProfiles) {
+    const seenIds = new Set<string>();
+    for (const rawProf of stored.claudeCode!.profiles!) {
+      if (!rawProf || typeof rawProf !== "object") continue;
+      const id = String(rawProf.id ?? "").trim();
+      if (!id || !SAFE_CLAUDE_PROFILE_ID_RE.test(id) || seenIds.has(id)) continue;
+      seenIds.add(id);
+      const baseUrl = normalizeClaudeBaseUrl(String(rawProf.baseUrl ?? ""));
+      const adapter = resolveClaudeGatewayAdapter(
+        baseUrl || (id === "default" ? envClaudeBase : ""),
+        rawProf.providerId,
+      );
+      const label =
+        typeof rawProf.label === "string" && rawProf.label.trim()
+          ? rawProf.label.trim().slice(0, 80)
+          : adapter.label || (id === "default" ? "Default" : id);
+      const models =
+        Array.isArray(rawProf.models) && rawProf.models.length > 0
+          ? rawProf.models.map((m) => ({ ...m }))
+          : DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
+      const defaultModel = rawProf.defaultModel?.trim() || models[0]?.id || "claude-sonnet-4-6";
+      const enabledModels = normalizeEnabledListPreserveEmpty(rawProf.enabledModels);
+      claudeProfiles.push({
+        id,
+        label,
+        providerId: adapter.id,
+        baseUrl,
+        authToken: typeof rawProf.authToken === "string" ? rawProf.authToken.trim() : "",
+        authMode: rawProf.authMode ?? "auto",
+        defaultModel,
+        models,
+        ...(enabledModels !== undefined ? { enabledModels } : {}),
+        ...(typeof rawProf.createdAt === "number" ? { createdAt: rawProf.createdAt } : {}),
+        ...(typeof rawProf.updatedAt === "number" ? { updatedAt: rawProf.updatedAt } : {}),
+      });
+    }
+  } else {
+    const storedClaudeBase = normalizeClaudeBaseUrl(stored.claudeCode?.baseUrl ?? "");
+    const storedClaudeToken = stored.claudeCode?.authToken?.trim() || "";
+    const legacyModels = stored.claudeCode?.models;
+    const hasLegacy = Boolean(
+      storedClaudeBase ||
+        storedClaudeToken ||
+        (Array.isArray(legacyModels) && legacyModels.length > 0) ||
+        envClaudeBase ||
+        envClaudeToken,
+    );
+    if (hasLegacy) {
+      const effBase = storedClaudeBase || envClaudeBase;
+      const providerId = detectClaudeProviderId(effBase);
+      const adapter = getClaudeGatewayAdapterById(providerId);
+      const models =
+        Array.isArray(legacyModels) && legacyModels.length > 0
+          ? legacyModels.map((m) => ({ ...m }))
+          : DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m }));
+      const defaultModel = stored.claudeCode?.defaultModel?.trim() || models[0]?.id || "claude-sonnet-4-6";
+      claudeProfiles = [
+        {
+          id: "default",
+          label: providerId !== "custom" ? adapter.label : "Default",
+          providerId,
+          baseUrl: storedClaudeBase,
+          authToken: storedClaudeToken,
+          authMode: stored.claudeCode?.authMode ?? "auto",
+          defaultModel,
+          models,
+          enabledModels: enabledModelsByProvider["claude-code"] ?? null,
+        },
+      ];
+    }
+  }
+
+  const storedDefaultProfileId = stored.claudeCode?.defaultProfileId?.trim();
+  const claudeDefaultProfileId =
+    storedDefaultProfileId && claudeProfiles.some((p) => p.id === storedDefaultProfileId)
+      ? storedDefaultProfileId
+      : claudeProfiles[0]?.id;
+
+  const claudeCodeState: StudioRuntimeConfig["claudeCode"] = {
+    hasExplicitProfiles,
+    defaultProfileId: claudeDefaultProfileId,
+    profiles: claudeProfiles,
+    envBaseUrl: envClaudeBase,
+    envAuthToken: envClaudeToken,
+    baseUrl: "",
+    baseUrlSource: "none",
+    authToken: "",
+    authTokenSource: "none",
+    authMode: "auto",
+    defaultModel: "claude-sonnet-4-6",
+    models: DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m })),
+  };
+  syncClaudeRuntimeMirror(claudeCodeState);
 
   return {
     port,
@@ -438,15 +639,7 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     egressProxyUrl,
     egressProxySource,
     egressProxyRequired,
-    claudeCode: {
-      baseUrl: claudeBaseUrl,
-      baseUrlSource: claudeBaseUrlSource,
-      authToken: claudeAuthToken,
-      authTokenSource: claudeAuthTokenSource,
-      authMode: claudeAuthMode,
-      defaultModel: claudeDefaultModel,
-      models: claudeModels,
-    },
+    claudeCode: claudeCodeState,
     sfHub: {
       url: envSfUrl || fallbackSfUrl || "http://127.0.0.1:8090",
       token: envSfToken || fallbackSfToken,
@@ -489,23 +682,38 @@ export function refreshRuntimeSecretsFromEnv(config: StudioRuntimeConfig): void 
         ? false
         : Boolean(stored.egressProxyRequired);
 
-  const storedClaudeBase = normalizeClaudeBaseUrl(stored.claudeCode?.baseUrl ?? "");
   const envClaudeBase = normalizeClaudeBaseUrl(process.env.STUDIO_CLAUDE_BASE_URL ?? "");
-  config.claudeCode.baseUrl = storedClaudeBase || envClaudeBase;
-  config.claudeCode.baseUrlSource = storedClaudeBase
-    ? "config"
-    : envClaudeBase
-      ? "env"
-      : "none";
-
-  const storedClaudeToken = stored.claudeCode?.authToken?.trim() || "";
   const envClaudeToken = process.env.STUDIO_CLAUDE_AUTH_TOKEN?.trim() || "";
-  config.claudeCode.authToken = storedClaudeToken || envClaudeToken;
-  config.claudeCode.authTokenSource = storedClaudeToken
-    ? "config"
-    : envClaudeToken
-      ? "env"
-      : "none";
+  config.claudeCode.envBaseUrl = envClaudeBase;
+  config.claudeCode.envAuthToken = envClaudeToken;
+  if (
+    !config.claudeCode.hasExplicitProfiles &&
+    (!config.claudeCode.profiles || config.claudeCode.profiles.length === 0) &&
+    (envClaudeBase || envClaudeToken)
+  ) {
+    const providerId = detectClaudeProviderId(envClaudeBase);
+    const adapter = getClaudeGatewayAdapterById(providerId);
+    config.claudeCode.profiles = [
+      {
+        id: "default",
+        label: providerId !== "custom" ? adapter.label : "Default",
+        providerId,
+        baseUrl: normalizeClaudeBaseUrl(stored.claudeCode?.baseUrl ?? ""),
+        authToken: stored.claudeCode?.authToken?.trim() || "",
+        authMode: stored.claudeCode?.authMode ?? "auto",
+        defaultModel:
+          stored.claudeCode?.defaultModel?.trim() ||
+          DEFAULT_CLAUDE_CODE_MODELS[0]?.id ||
+          "claude-sonnet-4-6",
+        models:
+          Array.isArray(stored.claudeCode?.models) && stored.claudeCode.models.length > 0
+            ? stored.claudeCode.models.map((m) => ({ ...m }))
+            : DEFAULT_CLAUDE_CODE_MODELS.map((m) => ({ ...m })),
+      },
+    ];
+    config.claudeCode.defaultProfileId = "default";
+  }
+  syncClaudeRuntimeMirror(config.claudeCode);
 
   const envSfUrl = process.env.SF_HUB_URL?.trim().replace(/\/+$/, "");
   const envSfToken = process.env.SF_HUB_TOKEN?.trim();

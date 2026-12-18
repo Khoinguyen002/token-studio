@@ -1093,7 +1093,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
                   normalizeDefaultAdapter(s.externalSessionAdapterId);
               const switchedCodexAccount =
                 !switchedProvider &&
-                s.adapterId === "codex-openai" &&
+                (s.adapterId === "codex-openai" || s.adapterId === "claude-code") &&
                 s.externalSessionAccountId &&
                 s.accountId &&
                 s.externalSessionAccountId !== s.accountId;
@@ -1306,7 +1306,8 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             const switchedCodexAccount = Boolean(
               !switchedProvider &&
                 finishedTurn &&
-                finishedTurn.adapterId === "codex-openai" &&
+                (finishedTurn.adapterId === "codex-openai" ||
+                  finishedTurn.adapterId === "claude-code") &&
                 prevOwnerAccount &&
                 finishedTurn.accountId &&
                 finishedTurn.accountId !== prevOwnerAccount,
@@ -1807,7 +1808,9 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             prompt: effectivePrompt,
             attachedContext: merged.length > 0 ? merged : undefined,
             adapterId: opts.adapterId,
+            accountId: opts.accountId ?? null,
             model: opts.model,
+            thinkingLevel: opts.thinkingLevel ?? null,
             permissionMode: opts.permissionMode,
           });
           trace.finish("queued");

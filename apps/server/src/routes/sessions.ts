@@ -108,16 +108,40 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         ? deps.codexOpenAiService?.getDefaultAccountId()
         : adapterId === "agy-acp"
           ? deps.agyManager?.getDefaultHubAccountId()
-          : undefined) ??
+          : adapterId === "claude-code"
+            ? deps.claudeCodeService?.getDefaultProfileId()
+            : undefined) ??
       null;
+
+    if (
+      adapterId === "claude-code" &&
+      opts.accountId &&
+      deps.claudeCodeService &&
+      !deps.claudeCodeService.hasProfile(opts.accountId)
+    ) {
+      throw new Error(`Claude Code profile "${opts.accountId}" does not exist.`);
+    }
 
     const sameFamily = adapterFamilyOf(adapterId) === adapterFamilyOf(configured.adapterId);
     const supportsThinking =
       adapterId === "agy-acp" || adapterId === "codex-openai" || adapterId === "claude-code";
 
+    const claudeProfileModels =
+      adapterId === "claude-code"
+        ? (deps.claudeCodeService?.getModels(accountId ?? undefined) ?? [])
+        : [];
+    const canReuseConfiguredClaudeModel =
+      sameFamily &&
+      (accountId === deps.claudeCodeService?.getDefaultProfileId() ||
+        claudeProfileModels.some((m) => m.id === configured.model));
+
     let model: string;
     if (opts.model) {
       model = opts.model;
+    } else if (adapterId === "claude-code") {
+      model = canReuseConfiguredClaudeModel
+        ? configured.model
+        : (deps.claudeCodeService?.getDefaultModel(accountId ?? undefined) ?? "claude-sonnet-4-6");
     } else if (sameFamily) {
       model = configured.model;
     } else if (adapterId === "codex-openai") {
@@ -126,8 +150,6 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       model =
         deps.agyManager?.getCachedDefaultModel(opts.nodeId, accountId) ??
         "gemini-2.5-pro";
-    } else if (adapterId === "claude-code") {
-      model = deps.claudeCodeService?.getDefaultModel() ?? "claude-sonnet-4-6";
     } else {
       model =
         !config.defaultAdapter || adapterFamilyOf(config.defaultAdapter) === "token-plan"
@@ -135,7 +157,13 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           : "glm-5.3";
     }
 
-    const thinkingLevel = supportsThinking
+    const claudeModelMeta =
+      adapterId === "claude-code"
+        ? claudeProfileModels.find((m) => m.id === model)
+        : undefined;
+    const modelSupportsThinking =
+      supportsThinking && !(adapterId === "claude-code" && claudeModelMeta?.supportsEffort === false);
+    const thinkingLevel = modelSupportsThinking
       ? (opts.thinkingLevel ??
           (sameFamily && model === configured.model ? configured.thinkingLevel : null))
       : null;
@@ -469,6 +497,15 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
               ? "claude-code"
               : "token-plan";
       const nextAdapterId = d.adapterId ?? current.adapterId;
+      if (
+        nextAdapterId === "claude-code" &&
+        d.accountId !== undefined &&
+        d.accountId !== null &&
+        deps.claudeCodeService &&
+        !deps.claudeCodeService.hasProfile(d.accountId)
+      ) {
+        return c.json({ error: `Claude Code profile "${d.accountId}" does not exist.` }, 400);
+      }
       const switchingFamily =
         d.adapterId !== undefined && familyOf(current.adapterId) !== familyOf(d.adapterId);
       const switchingCodexAccount =
@@ -476,8 +513,13 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         nextAdapterId === "codex-openai" &&
         d.accountId !== undefined &&
         (d.accountId ?? undefined) !== current.accountId;
+      const switchingClaudeAccount =
+        !switchingFamily &&
+        nextAdapterId === "claude-code" &&
+        d.accountId !== undefined &&
+        (d.accountId ?? undefined) !== current.accountId;
       if (
-        (switchingFamily || switchingCodexAccount) &&
+        (switchingFamily || switchingCodexAccount || switchingClaudeAccount) &&
         (sessionManager.isSessionActive(sessionId) ||
           sessionManager.isSessionCompacting?.(sessionId))
       ) {
@@ -485,7 +527,9 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           {
             error: switchingCodexAccount
               ? "Cannot switch Codex account while a turn or compaction is running."
-              : "Cannot switch AI provider while a turn or compaction is running.",
+              : switchingClaudeAccount
+                ? "Cannot switch Claude Code profile while a turn or compaction is running."
+                : "Cannot switch AI provider while a turn or compaction is running.",
           },
           409,
         );
@@ -498,10 +542,23 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         (effectivePerm === "default" || effectivePerm === "auto" || effectivePerm === "dontAsk")
           ? "acceptEdits"
           : d.permissionMode;
+      const nextClaudeModelId = d.model ?? current.model;
+      const nextClaudeAccountId =
+        d.accountId !== undefined ? (d.accountId ?? undefined) : current.accountId;
+      const nextClaudeModelMeta =
+        nextAdapterId === "claude-code"
+          ? deps.claudeCodeService
+              ?.getModels(nextClaudeAccountId)
+              .find((m) => m.id === nextClaudeModelId)
+          : undefined;
+      const clearEffortForModel =
+        nextAdapterId === "claude-code" && nextClaudeModelMeta?.supportsEffort === false;
       const normalizedThinkingLevel =
         d.thinkingLevel !== undefined
-          ? d.thinkingLevel
-          : switchingFamily
+          ? clearEffortForModel
+            ? null
+            : d.thinkingLevel
+          : switchingFamily || switchingClaudeAccount || clearEffortForModel
             ? null
             : undefined;
 
