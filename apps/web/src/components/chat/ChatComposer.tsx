@@ -67,7 +67,7 @@ import {
   formatClaudeQuotaAmount,
   formatClaudeQuotaExpiry,
   formatClaudeQuotaHeadline,
-  getClaudeProviderBadgeStyle,
+  getClaudeProviderSolidBadgeStyle,
 } from "../../lib/claudeCodeUi";
 import {
   applyEnabledModelOrder,
@@ -2115,10 +2115,21 @@ export const ChatComposer = memo(function ChatComposer({
                     }
                   }}
                   className={cn(
-                    "max-w-full gap-1.5 font-medium sm:px-2.5 bg-white/[0.09] text-zinc-200 hover:bg-white/[0.12] hover:text-zinc-100",
+                    "relative max-w-full gap-1.5 font-medium sm:px-2.5 bg-white/[0.09] text-zinc-200 hover:bg-white/[0.12] hover:text-zinc-100",
                     openMenu === "model" && "text-zinc-100 ring-2 ring-agy-accent/40",
                   )}
                 >
+                  {isClaudeCode && activeClaudeProfile && (
+                    <span
+                      className={cn(
+                        "pointer-events-none absolute -top-2 right-2 z-10 px-1.5 py-[1px] rounded-full text-[9px] leading-[12px] font-semibold shadow-sm ring-1 ring-black/40 max-w-[92px] truncate",
+                        getClaudeProviderSolidBadgeStyle(activeClaudeProfile.providerId),
+                      )}
+                      title={`${activeClaudeProfile.label} (${activeClaudeProfile.providerLabel})`}
+                    >
+                      {activeClaudeProfile.label}
+                    </span>
+                  )}
                   <ProviderLogo
                     src={
                       isCodexOpenAi
@@ -2132,17 +2143,6 @@ export const ChatComposer = memo(function ChatComposer({
                     className="size-4 shrink-0"
                   />
                   <span className="truncate">{activeModelLabel}</span>
-                  {isClaudeCode && activeClaudeProfile && (
-                    <span
-                      className={cn(
-                        "px-1.5 py-px rounded border text-[10px] font-medium shrink-0 max-w-[90px] truncate",
-                        getClaudeProviderBadgeStyle(activeClaudeProfile.providerId),
-                      )}
-                      title={`${activeClaudeProfile.label} (${activeClaudeProfile.providerLabel})`}
-                    >
-                      {activeClaudeProfile.label}
-                    </span>
-                  )}
                   {(isAgyAcp || isCodexOpenAi || isClaudeCode) && activeThinkingLabel && (
                     <span className="text-[11px] font-normal text-coastal-300/90 shrink-0">
                       {activeThinkingLabel}
@@ -2645,8 +2645,8 @@ export const ChatComposer = memo(function ChatComposer({
                             {activeClaudeProfile && (
                               <span
                                 className={cn(
-                                  "px-1.5 py-px rounded border text-[9px] font-medium normal-case shrink-0",
-                                  getClaudeProviderBadgeStyle(activeClaudeProfile.providerId),
+                                  "px-1.5 py-px rounded-full text-[9px] font-semibold normal-case shrink-0",
+                                  getClaudeProviderSolidBadgeStyle(activeClaudeProfile.providerId),
                                 )}
                               >
                                 {activeClaudeProfile.providerLabel}
@@ -2984,8 +2984,8 @@ export const ChatComposer = memo(function ChatComposer({
                                       <span className="truncate">{p.label}</span>
                                       <span
                                         className={cn(
-                                          "text-[9px] px-1 rounded border shrink-0",
-                                          getClaudeProviderBadgeStyle(p.providerId),
+                                          "text-[9px] leading-[13px] px-1.5 py-px rounded-full font-semibold shrink-0",
+                                          getClaudeProviderSolidBadgeStyle(p.providerId),
                                         )}
                                       >
                                         {p.providerLabel}

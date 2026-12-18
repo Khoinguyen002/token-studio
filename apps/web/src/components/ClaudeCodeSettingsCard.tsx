@@ -40,7 +40,7 @@ import {
   formatClaudeQuotaAmount,
   formatClaudeQuotaExpiry,
   formatClaudeQuotaHeadline,
-  getClaudeProviderBadgeStyle,
+  getClaudeProviderSolidBadgeStyle,
   tryGetClaudeBaseOrigin,
 } from "../lib/claudeCodeUi";
 import { cn } from "../lib/cn";
@@ -756,8 +756,8 @@ function ClaudeProfileEditor({
           </span>
           <span
             className={cn(
-              "px-1.5 py-px rounded border text-[10px] font-mono",
-              getClaudeProviderBadgeStyle(providerId),
+              "px-1.5 py-px rounded-full text-[10px] font-mono font-semibold",
+              getClaudeProviderSolidBadgeStyle(providerId),
             )}
           >
             {activePreset?.label ?? providerId}
@@ -815,10 +815,10 @@ function ClaudeProfileEditor({
                 title={tooltip}
                 onClick={() => applyPreset(preset)}
                 className={cn(
-                  "px-2.5 py-0.5 rounded-full border transition-colors",
+                  "px-2.5 py-0.5 rounded-full transition-colors",
                   active
-                    ? getClaudeProviderBadgeStyle(preset.id)
-                    : "bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-zinc-300",
+                    ? cn("font-semibold", getClaudeProviderSolidBadgeStyle(preset.id))
+                    : "border bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-zinc-300",
                 )}
               >
                 {preset.label}
@@ -1554,8 +1554,8 @@ export function ClaudeCodeSettingsCard({
                         </span>
                         <span
                           className={cn(
-                            "px-1.5 py-px rounded border text-[10px] font-mono shrink-0",
-                            getClaudeProviderBadgeStyle(p.providerId),
+                            "px-1.5 py-px rounded-full text-[10px] font-mono font-semibold shrink-0",
+                            getClaudeProviderSolidBadgeStyle(p.providerId),
                           )}
                         >
                           {p.providerLabel}

@@ -138,6 +138,23 @@ export function getClaudeProviderBadgeStyle(providerId?: ClaudeProviderId | stri
   }
 }
 
+export function getClaudeProviderSolidBadgeStyle(
+  providerId?: ClaudeProviderId | string,
+): string {
+  switch (providerId) {
+    case "openrouter":
+      return "bg-sky-500 text-zinc-950";
+    case "stali":
+      return "bg-emerald-500 text-zinc-950";
+    case "gamikey":
+      return "bg-amber-400 text-zinc-950";
+    case "anthropic":
+      return "bg-violet-500 text-white";
+    default:
+      return "bg-zinc-600 text-zinc-100";
+  }
+}
+
 export function formatClaudeQuotaAmount(
   val: number | null | undefined,
   quota?: Pick<ClaudeCodeQuota, "currencySymbol" | "unit"> | null,
