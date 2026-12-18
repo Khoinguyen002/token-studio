@@ -1992,18 +1992,21 @@ export function NodesModal({
                           <label className="block text-[10.5px] text-zinc-400 mb-1">
                             ESP32 Wake Relay
                           </label>
-                          <select
-                            value={wolRelayId}
-                            onChange={(e) => setWolRelayId(e.target.value)}
-                            className="w-full h-8 px-2 rounded-lg bg-agy-surface border border-white/[0.09] text-xs text-zinc-100 outline-none focus:border-agy-accent/50"
-                          >
-                            <option value="">-- Select relay --</option>
-                            {wakeRelays.map((r) => (
-                              <option key={r.id} value={r.id}>
-                                {r.name} ({r.online ? "online" : "offline"})
-                              </option>
-                            ))}
-                          </select>
+                          <div className="relative">
+                            <select
+                              value={wolRelayId}
+                              onChange={(e) => setWolRelayId(e.target.value)}
+                              className="w-full h-8 appearance-none pl-2.5 pr-8 rounded-lg bg-agy-surface border border-white/[0.09] text-xs text-zinc-100 cursor-pointer outline-none focus:border-agy-accent/50 [color-scheme:dark]"
+                            >
+                              <option value="">-- Select relay --</option>
+                              {wakeRelays.map((r) => (
+                                <option key={r.id} value={r.id}>
+                                  {r.name} ({r.online ? "online" : "offline"})
+                                </option>
+                              ))}
+                            </select>
+                            <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                          </div>
                         </div>
                       </div>
                       {selectedNode.macAddrs && selectedNode.macAddrs.length > 0 && (

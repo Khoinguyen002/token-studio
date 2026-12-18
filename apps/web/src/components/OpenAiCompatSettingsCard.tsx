@@ -1149,18 +1149,21 @@ export function OpenAiCompatSettingsCard({
             <label className="space-y-1 block">
               <span className="text-[11px] text-zinc-400">Default Model (tuỳ chọn)</span>
               {candidateModels.length > 0 ? (
-                <select
-                  value={defaultModel}
-                  onChange={(e) => setDefaultModel(e.target.value)}
-                  className="w-full rounded-lg bg-agy-surface border border-white/[0.09] px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-emerald-400/45 [color-scheme:dark]"
-                >
-                  <option value="">Tự động theo catalog</option>
-                  {candidateModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label} ({m.id})
-                    </option>
-                  ))}
-                </select>
+                <div className="relative">
+                  <select
+                    value={defaultModel}
+                    onChange={(e) => setDefaultModel(e.target.value)}
+                    className="w-full appearance-none rounded-lg bg-agy-surface border border-white/[0.09] pl-2.5 pr-8 py-1.5 text-base sm:text-xs font-mono text-zinc-100 cursor-pointer focus:outline-none focus:border-emerald-400/45 [color-scheme:dark]"
+                  >
+                    <option value="">Tự động theo catalog</option>
+                    {candidateModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label} ({m.id})
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                </div>
               ) : (
                 <input
                   type="text"

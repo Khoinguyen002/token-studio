@@ -1117,37 +1117,43 @@ export function LogInspectorModal({
         {tab === "events" && (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <div className="px-3 sm:px-4 py-2 border-b border-white/[0.08] flex flex-wrap items-center gap-2 bg-agy-sidebar/70 shrink-0">
-              <select
-                value={filterSub}
-                onChange={(e) => setFilterSub(e.target.value)}
-                className="min-h-9 sm:min-h-0 bg-agy-code border border-white/[0.08] rounded px-2 py-1.5 sm:py-1 text-base sm:text-xs text-zinc-300"
-              >
-                <option value="">All subsystems</option>
-                {SUBSYSTEMS.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
+              <div className="relative">
+                <select
+                  value={filterSub}
+                  onChange={(e) => setFilterSub(e.target.value)}
+                  className="min-h-9 sm:min-h-0 appearance-none bg-agy-code border border-white/[0.08] rounded-lg pl-2.5 pr-7 py-1.5 sm:py-1 text-base sm:text-xs text-zinc-200 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                >
+                  <option value="">All subsystems</option>
+                  {SUBSYSTEMS.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-500" />
+              </div>
 
-              <select
-                value={filterLvl}
-                onChange={(e) => setFilterLvl(e.target.value)}
-                className="min-h-9 sm:min-h-0 bg-agy-code border border-white/[0.08] rounded px-2 py-1.5 sm:py-1 text-base sm:text-xs text-zinc-300"
-              >
-                <option value="">All levels</option>
-                {LEVELS.map((l) => (
-                  <option key={l} value={l}>
-                    {l}
-                  </option>
-                ))}
-              </select>
+              <div className="relative">
+                <select
+                  value={filterLvl}
+                  onChange={(e) => setFilterLvl(e.target.value)}
+                  className="min-h-9 sm:min-h-0 appearance-none bg-agy-code border border-white/[0.08] rounded-lg pl-2.5 pr-7 py-1.5 sm:py-1 text-base sm:text-xs text-zinc-200 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                >
+                  <option value="">All levels</option>
+                  {LEVELS.map((l) => (
+                    <option key={l} value={l}>
+                      {l}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-500" />
+              </div>
 
               <input
                 value={searchQ}
                 onChange={(e) => setSearchQ(e.target.value)}
                 placeholder="Filter event, summary, or trace/turn/llm/session ID..."
-                className="min-h-9 sm:min-h-0 flex-1 min-w-48 bg-agy-code border border-white/[0.08] rounded px-2.5 py-1.5 sm:py-1 text-base sm:text-xs text-zinc-200 focus:outline-none focus:border-amber-400/50"
+                className="min-h-9 sm:min-h-0 flex-1 min-w-48 bg-agy-code border border-white/[0.08] rounded-lg px-2.5 py-1.5 sm:py-1 text-base sm:text-xs text-zinc-200 focus:outline-none focus:border-amber-400/50"
               />
 
               {corrFilter && (

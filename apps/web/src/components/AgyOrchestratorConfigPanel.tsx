@@ -163,7 +163,7 @@ export function AgyOrchestratorConfigPanel({
                 disabled={isLocked}
                 value={selectModelValue}
                 onChange={(e) => handleModelChange(e.target.value)}
-                className="w-full appearance-none rounded-lg border border-white/[0.09] bg-agy-surface/90 pl-2 pr-5 h-[26px] text-[11px] font-medium text-zinc-200 truncate cursor-pointer hover:border-white/[0.16] focus:outline-none focus:border-agy-accent/50 [color-scheme:dark] disabled:opacity-50 disabled:cursor-not-allowed"
+                className="w-full appearance-none rounded-lg border border-white/[0.09] bg-agy-surface/90 pl-2 pr-5 h-[26px] text-[11px] font-medium text-zinc-200 truncate cursor-pointer hover:border-white/[0.16] focus:outline-none focus:border-amber-400/50 [color-scheme:dark] disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <option value="" className="bg-agy-surface text-zinc-300">
                   Mặc định
@@ -197,7 +197,7 @@ export function AgyOrchestratorConfigPanel({
                   disabled={isLocked}
                   value={activeEffort}
                   onChange={(e) => handleEffortChange(e.target.value)}
-                  className="appearance-none rounded-lg border border-white/[0.09] bg-white/[0.05] pl-2 pr-5 h-[26px] text-[11px] font-medium text-coastal-300 cursor-pointer hover:bg-white/[0.09] hover:border-white/[0.16] focus:outline-none focus:border-agy-accent/50 [color-scheme:dark] disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="appearance-none rounded-lg border border-white/[0.09] bg-agy-surface/90 pl-2 pr-5 h-[26px] text-[11px] font-medium text-coastal-300 cursor-pointer hover:border-white/[0.16] focus:outline-none focus:border-amber-400/50 [color-scheme:dark] disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {levels.map((lvl) => (
                     <option

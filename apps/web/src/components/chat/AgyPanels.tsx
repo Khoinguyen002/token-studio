@@ -239,19 +239,22 @@ export function AgyElicitationCard({
                   <span>Bật</span>
                 </label>
               ) : f.type === "enum" && f.enumValues ? (
-                <select
-                  value={String(values[f.name] ?? "")}
-                  onChange={(e) =>
-                    setValues((prev) => ({ ...prev, [f.name]: e.target.value }))
-                  }
-                  className="w-full rounded-lg bg-agy-canvas border border-white/[0.10] px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
-                >
-                  {f.enumValues.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {opt}
-                    </option>
-                  ))}
-                </select>
+                <div className="relative">
+                  <select
+                    value={String(values[f.name] ?? "")}
+                    onChange={(e) =>
+                      setValues((prev) => ({ ...prev, [f.name]: e.target.value }))
+                    }
+                    className="w-full appearance-none rounded-lg bg-agy-canvas border border-white/[0.10] pl-2.5 pr-8 py-1.5 text-xs text-zinc-100 cursor-pointer focus:outline-none focus:ring-2 focus:ring-agy-accent/40 [color-scheme:dark]"
+                  >
+                    {f.enumValues.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                </div>
               ) : (
                 <input
                   type={f.type === "number" ? "number" : "text"}

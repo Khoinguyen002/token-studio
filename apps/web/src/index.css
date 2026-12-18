@@ -153,6 +153,17 @@ select:disabled {
   cursor: not-allowed;
 }
 
+/* Native select popup follows Obsidian dark tokens on every platform */
+select {
+  color-scheme: dark;
+}
+
+select option,
+select optgroup {
+  background-color: var(--color-agy-surface);
+  color: #f4f4f6;
+}
+
 /* Keyboard focus ring on controls, never double-outlining borderless embedded inputs */
 button:focus-visible,
 a:focus-visible,

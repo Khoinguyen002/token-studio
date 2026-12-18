@@ -17,6 +17,7 @@ import {
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
   ChevronRight,
   Eye,
   EyeOff,
@@ -939,26 +940,29 @@ function ClaudeProfileEditor({
               <label htmlFor="claude-auth-mode" className="text-[11px] font-medium text-zinc-300">
                 Auth Header
               </label>
-              <select
-                id="claude-auth-mode"
-                value={authMode}
-                onChange={(e) => {
-                  setAuthMode(e.target.value as ClaudeCodeAuthMode);
-                  setDirty(true);
-                  setTestResult(null);
-                }}
-                className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-2.5 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
-              >
-                <option value="auto" className="bg-agy-surface">
-                  Auto (Host-based)
-                </option>
-                <option value="auth-token" className="bg-agy-surface">
-                  Bearer (AUTH_TOKEN)
-                </option>
-                <option value="api-key" className="bg-agy-surface">
-                  x-api-key (API_KEY)
-                </option>
-              </select>
+              <div className="relative">
+                <select
+                  id="claude-auth-mode"
+                  value={authMode}
+                  onChange={(e) => {
+                    setAuthMode(e.target.value as ClaudeCodeAuthMode);
+                    setDirty(true);
+                    setTestResult(null);
+                  }}
+                  className="w-full appearance-none bg-agy-code border border-white/[0.09] rounded-xl pl-2.5 pr-8 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                >
+                  <option value="auto" className="bg-agy-surface">
+                    Auto (Host-based)
+                  </option>
+                  <option value="auth-token" className="bg-agy-surface">
+                    Bearer (AUTH_TOKEN)
+                  </option>
+                  <option value="api-key" className="bg-agy-surface">
+                    x-api-key (API_KEY)
+                  </option>
+                </select>
+                <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+              </div>
             </div>
           </div>
         </div>
@@ -1299,15 +1303,18 @@ function ClaudeProfileEditor({
             placeholder="Tên hiển thị (tuỳ chọn)"
             className="sm:col-span-3 bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
           />
-          <select
-            aria-label="Context window"
-            value={newModelCtx}
-            onChange={(e) => setNewModelCtx(e.target.value as "200k" | "1m")}
-            className="sm:col-span-2 bg-agy-code border border-white/[0.09] rounded-lg px-2 py-1.5 text-base sm:text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
-          >
-            <option value="200k" className="bg-agy-surface">200k</option>
-            <option value="1m" className="bg-agy-surface">1M</option>
-          </select>
+          <div className="relative sm:col-span-2">
+            <select
+              aria-label="Context window"
+              value={newModelCtx}
+              onChange={(e) => setNewModelCtx(e.target.value as "200k" | "1m")}
+              className="w-full appearance-none bg-agy-code border border-white/[0.09] rounded-lg pl-2 pr-7 py-1.5 text-base sm:text-[11px] font-mono text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+            >
+              <option value="200k" className="bg-agy-surface">200k</option>
+              <option value="1m" className="bg-agy-surface">1M</option>
+            </select>
+            <ChevronDown className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+          </div>
           <div className="sm:col-span-2 flex items-center justify-between gap-2">
             <label className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400 cursor-pointer select-none">
               <input

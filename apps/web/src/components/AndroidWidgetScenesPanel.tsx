@@ -3,6 +3,7 @@ import {
   ArrowUp,
   Bell,
   Camera,
+  ChevronDown,
   Clock,
   DoorOpen,
   ExternalLink,
@@ -430,22 +431,25 @@ function AppPickerField({
           placeholder="Tìm tên app hoặc package..."
           className="w-full px-2.5 py-1.5 rounded-lg bg-agy-canvas border border-white/[0.1] text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-agy-accent/50"
         />
-        <select
-          value={apps.some((a) => a.packageName === packageName) ? packageName : ""}
-          onChange={(e) => {
-            const pkg = e.target.value;
-            const found = apps.find((a) => a.packageName === pkg);
-            if (found) onSelect(found.packageName, found.label);
-          }}
-          className="w-full px-2.5 py-1.5 rounded-lg bg-agy-canvas border border-white/[0.1] text-xs text-zinc-100 focus:outline-none focus:border-agy-accent/50"
-        >
-          <option value="">-- Chọn app ({apps.length}) --</option>
-          {filtered.map((a) => (
-            <option key={a.packageName} value={a.packageName}>
-              {a.label} ({a.packageName})
-            </option>
-          ))}
-        </select>
+        <div className="relative">
+          <select
+            value={apps.some((a) => a.packageName === packageName) ? packageName : ""}
+            onChange={(e) => {
+              const pkg = e.target.value;
+              const found = apps.find((a) => a.packageName === pkg);
+              if (found) onSelect(found.packageName, found.label);
+            }}
+            className="w-full appearance-none pl-2.5 pr-8 py-1.5 rounded-lg bg-agy-canvas border border-white/[0.1] text-xs text-zinc-100 cursor-pointer focus:outline-none focus:border-agy-accent/50 [color-scheme:dark]"
+          >
+            <option value="">-- Chọn app ({apps.length}) --</option>
+            {filtered.map((a) => (
+              <option key={a.packageName} value={a.packageName}>
+                {a.label} ({a.packageName})
+              </option>
+            ))}
+          </select>
+          <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+        </div>
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
         <input
@@ -1165,25 +1169,28 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
 
                   {step.type === "door" && (
                     <div className="flex flex-wrap items-center gap-2">
-                      <select
-                        value={step.action}
-                        onChange={(e) => {
-                          const action = e.target.value as DoorAction;
-                          updateStep({
-                            type: "door",
-                            action,
-                            percent: action === "percent" ? (step.percent ?? 40) : undefined,
-                            durationSec: action === "open_timed" ? (step.durationSec ?? 10) : undefined,
-                          });
-                        }}
-                        className="px-2.5 py-1.5 rounded-lg bg-agy-canvas border border-white/[0.1] text-xs text-zinc-100"
-                      >
-                        {(Object.keys(DOOR_ACTION_LABELS) as DoorAction[]).map((act) => (
-                          <option key={act} value={act}>
-                            {DOOR_ACTION_LABELS[act]}
-                          </option>
-                        ))}
-                      </select>
+                      <div className="relative">
+                        <select
+                          value={step.action}
+                          onChange={(e) => {
+                            const action = e.target.value as DoorAction;
+                            updateStep({
+                              type: "door",
+                              action,
+                              percent: action === "percent" ? (step.percent ?? 40) : undefined,
+                              durationSec: action === "open_timed" ? (step.durationSec ?? 10) : undefined,
+                            });
+                          }}
+                          className="appearance-none pl-2.5 pr-8 py-1.5 rounded-lg bg-agy-canvas border border-white/[0.1] text-xs text-zinc-100 cursor-pointer focus:outline-none focus:border-agy-accent/50 [color-scheme:dark]"
+                        >
+                          {(Object.keys(DOOR_ACTION_LABELS) as DoorAction[]).map((act) => (
+                            <option key={act} value={act}>
+                              {DOOR_ACTION_LABELS[act]}
+                            </option>
+                          ))}
+                        </select>
+                        <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                      </div>
                       {step.action === "percent" && (
                         <label className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
                           <span>Mức %:</span>
@@ -1355,49 +1362,52 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
                                   placeholder="Nhãn nút"
                                   className="w-32 px-2 py-1 rounded bg-agy-surface border border-white/[0.1] text-xs text-zinc-100"
                                 />
-                                <select
-                                  value={btn.target.type}
-                                  onChange={(e) => {
-                                    const t = e.target.value as NotifyTarget["type"];
-                                    if (t === "door") {
-                                      updateBtn({ ...btn, target: { type: "door", action: "close" } });
-                                    } else if (t === "run_scene") {
-                                      const fallbackScene = config.scenes.find((s) => s.id !== draft.id) ?? draft;
-                                      updateBtn({
-                                        ...btn,
-                                        target: { type: "run_scene", sceneId: fallbackScene.id },
-                                      });
-                                    } else if (t === "open_app") {
-                                      const first = installedApps[0];
-                                      updateBtn({
-                                        ...btn,
-                                        target: {
-                                          type: "open_app",
-                                          packageName: first?.packageName ?? "",
-                                          appLabel: first?.label ?? "",
-                                        },
-                                      });
-                                    } else if (t === "open_kstudio") {
-                                      updateBtn({
-                                        ...btn,
-                                        target: {
-                                          type: "open_kstudio",
-                                          path: "/smart-home?tab=camera",
-                                          label: "Camera Smart Home",
-                                        },
-                                      });
-                                    } else {
-                                      updateBtn({ ...btn, target: { type: "dismiss" } });
-                                    }
-                                  }}
-                                  className="flex-1 min-w-[140px] px-2 py-1 rounded bg-agy-surface border border-white/[0.1] text-xs text-zinc-100"
-                                >
-                                  <option value="door">Chạy lệnh cửa</option>
-                                  <option value="open_kstudio">Mở tab K Studio</option>
-                                  <option value="run_scene">Chạy ngữ cảnh khác</option>
-                                  <option value="open_app">Mở App khác</option>
-                                  <option value="dismiss">Bỏ qua / Đóng noti</option>
-                                </select>
+                                <div className="relative flex-1 min-w-[140px]">
+                                  <select
+                                    value={btn.target.type}
+                                    onChange={(e) => {
+                                      const t = e.target.value as NotifyTarget["type"];
+                                      if (t === "door") {
+                                        updateBtn({ ...btn, target: { type: "door", action: "close" } });
+                                      } else if (t === "run_scene") {
+                                        const fallbackScene = config.scenes.find((s) => s.id !== draft.id) ?? draft;
+                                        updateBtn({
+                                          ...btn,
+                                          target: { type: "run_scene", sceneId: fallbackScene.id },
+                                        });
+                                      } else if (t === "open_app") {
+                                        const first = installedApps[0];
+                                        updateBtn({
+                                          ...btn,
+                                          target: {
+                                            type: "open_app",
+                                            packageName: first?.packageName ?? "",
+                                            appLabel: first?.label ?? "",
+                                          },
+                                        });
+                                      } else if (t === "open_kstudio") {
+                                        updateBtn({
+                                          ...btn,
+                                          target: {
+                                            type: "open_kstudio",
+                                            path: "/smart-home?tab=camera",
+                                            label: "Camera Smart Home",
+                                          },
+                                        });
+                                      } else {
+                                        updateBtn({ ...btn, target: { type: "dismiss" } });
+                                      }
+                                    }}
+                                    className="w-full appearance-none pl-2.5 pr-8 py-1.5 rounded-lg bg-agy-surface border border-white/[0.1] text-xs text-zinc-100 cursor-pointer focus:outline-none focus:border-agy-accent/50 [color-scheme:dark]"
+                                  >
+                                    <option value="door">Chạy lệnh cửa</option>
+                                    <option value="open_kstudio">Mở tab K Studio</option>
+                                    <option value="run_scene">Chạy ngữ cảnh khác</option>
+                                    <option value="open_app">Mở App khác</option>
+                                    <option value="dismiss">Bỏ qua / Đóng noti</option>
+                                  </select>
+                                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                                </div>
                                 <button
                                   type="button"
                                   onClick={removeBtn}
@@ -1409,28 +1419,31 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
 
                               {btn.target.type === "door" && (
                                 <div className="flex items-center gap-2 flex-wrap">
-                                  <select
-                                    value={btn.target.action}
-                                    onChange={(e) => {
-                                      const action = e.target.value as DoorAction;
-                                      updateBtn({
-                                        ...btn,
-                                        target: {
-                                          type: "door",
-                                          action,
-                                          percent: action === "percent" ? 40 : undefined,
-                                          durationSec: action === "open_timed" ? 10 : undefined,
-                                        },
-                                      });
-                                    }}
-                                    className="px-2 py-1 rounded bg-agy-surface border border-white/[0.1] text-xs text-zinc-100"
-                                  >
-                                    {(Object.keys(DOOR_ACTION_LABELS) as DoorAction[]).map((act) => (
-                                      <option key={act} value={act}>
-                                        {DOOR_ACTION_LABELS[act]}
-                                      </option>
-                                    ))}
-                                  </select>
+                                  <div className="relative">
+                                    <select
+                                      value={btn.target.action}
+                                      onChange={(e) => {
+                                        const action = e.target.value as DoorAction;
+                                        updateBtn({
+                                          ...btn,
+                                          target: {
+                                            type: "door",
+                                            action,
+                                            percent: action === "percent" ? 40 : undefined,
+                                            durationSec: action === "open_timed" ? 10 : undefined,
+                                          },
+                                        });
+                                      }}
+                                      className="appearance-none pl-2.5 pr-8 py-1.5 rounded-lg bg-agy-surface border border-white/[0.1] text-xs text-zinc-100 cursor-pointer focus:outline-none focus:border-agy-accent/50 [color-scheme:dark]"
+                                    >
+                                      {(Object.keys(DOOR_ACTION_LABELS) as DoorAction[]).map((act) => (
+                                        <option key={act} value={act}>
+                                          {DOOR_ACTION_LABELS[act]}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                                  </div>
                                   {btn.target.action === "percent" && (
                                     <input
                                       type="number"
@@ -1473,25 +1486,28 @@ export function AndroidWidgetScenesPanel({ defaultPresetPercent, onToast }: Prop
                               )}
 
                               {btn.target.type === "run_scene" && (
-                                <select
-                                  value={btn.target.sceneId}
-                                  onChange={(e) =>
-                                    updateBtn({
-                                      ...btn,
-                                      target: { type: "run_scene", sceneId: e.target.value },
-                                    })
-                                  }
-                                  className="w-full px-2 py-1 rounded bg-agy-surface border border-white/[0.1] text-xs text-zinc-100"
-                                >
-                                  {(config.scenes.some((s) => s.id === draft.id)
-                                    ? config.scenes
-                                    : [...config.scenes, draft]
-                                  ).map((s) => (
-                                    <option key={s.id} value={s.id}>
-                                      {s.name}
-                                    </option>
-                                  ))}
-                                </select>
+                                <div className="relative w-full">
+                                  <select
+                                    value={btn.target.sceneId}
+                                    onChange={(e) =>
+                                      updateBtn({
+                                        ...btn,
+                                        target: { type: "run_scene", sceneId: e.target.value },
+                                      })
+                                    }
+                                    className="w-full appearance-none pl-2.5 pr-8 py-1.5 rounded-lg bg-agy-surface border border-white/[0.1] text-xs text-zinc-100 cursor-pointer focus:outline-none focus:border-agy-accent/50 [color-scheme:dark]"
+                                  >
+                                    {(config.scenes.some((s) => s.id === draft.id)
+                                      ? config.scenes
+                                      : [...config.scenes, draft]
+                                    ).map((s) => (
+                                      <option key={s.id} value={s.id}>
+                                        {s.name}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                                </div>
                               )}
 
                               {btn.target.type === "open_app" && (

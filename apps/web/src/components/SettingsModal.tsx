@@ -21,6 +21,7 @@ import {
 import {
   Bell,
   BookOpen,
+  ChevronDown,
   Cpu,
   FolderGit2,
   Globe,
@@ -971,31 +972,34 @@ export function SettingsModal({
                     <label className="text-xs font-medium text-zinc-200">
                       Inline Code Color (chat)
                     </label>
-                    <select
-                      value={inlineCodeColor}
-                      onChange={(e) =>
-                        setInlineCodeColor(
-                          e.target.value as "coastal" | "amber" | "zinc" | "accent" | "custom",
-                        )
-                      }
-                      className="w-full bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                    >
-                      <option value="amber" className="bg-agy-surface">
-                        Champagne amber
-                      </option>
-                      <option value="accent" className="bg-agy-surface">
-                        Accent champagne (chữ màu nút Save)
-                      </option>
-                      <option value="coastal" className="bg-agy-surface">
-                        Coastal teal
-                      </option>
-                      <option value="zinc" className="bg-agy-surface">
-                        Zinc bright (neutral)
-                      </option>
-                      <option value="custom" className="bg-agy-surface">
-                        Custom… (tự chọn màu chữ)
-                      </option>
-                    </select>
+                    <div className="relative">
+                      <select
+                        value={inlineCodeColor}
+                        onChange={(e) =>
+                          setInlineCodeColor(
+                            e.target.value as "coastal" | "amber" | "zinc" | "accent" | "custom",
+                          )
+                        }
+                        className="w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-xl pl-3 pr-9 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                      >
+                        <option value="amber" className="bg-agy-surface">
+                          Champagne amber
+                        </option>
+                        <option value="accent" className="bg-agy-surface">
+                          Accent champagne (chữ màu nút Save)
+                        </option>
+                        <option value="coastal" className="bg-agy-surface">
+                          Coastal teal
+                        </option>
+                        <option value="zinc" className="bg-agy-surface">
+                          Zinc bright (neutral)
+                        </option>
+                        <option value="custom" className="bg-agy-surface">
+                          Custom… (tự chọn màu chữ)
+                        </option>
+                      </select>
+                      <ChevronDown className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-400" />
+                    </div>
                     {inlineCodeColor === "custom" && (
                       <div className="flex items-center gap-2">
                         <input
@@ -1267,19 +1271,22 @@ export function SettingsModal({
                 <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <div className="inline-flex items-center gap-2 min-w-0">
                     <FolderGit2 className="w-4 h-4 text-amber-400 shrink-0" />
-                    <select
-                      aria-label="Project"
-                      value={selectedProject?.id ?? ""}
-                      onChange={(e) => setSelectedProjectId(e.target.value)}
-                      title={selectedProject?.path}
-                      className="min-w-0 max-w-64 sm:max-w-72 bg-agy-surface border border-white/[0.09] rounded-full px-3 py-1.5 text-base sm:text-xs font-medium text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                    >
-                      {projects.map((p) => (
-                        <option key={p.id} value={p.id} className="bg-agy-surface">
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
+                    <div className="relative inline-flex min-w-0">
+                      <select
+                        aria-label="Project"
+                        value={selectedProject?.id ?? ""}
+                        onChange={(e) => setSelectedProjectId(e.target.value)}
+                        title={selectedProject?.path}
+                        className="min-w-0 max-w-64 sm:max-w-72 appearance-none bg-agy-surface border border-white/[0.09] rounded-full pl-3 pr-8 py-1.5 text-base sm:text-xs font-medium text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                      >
+                        {projects.map((p) => (
+                          <option key={p.id} value={p.id} className="bg-agy-surface">
+                            {p.name}
+                          </option>
+                        ))}
+                      </select>
+                      <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                    </div>
                   </div>
 
                   {selectedProject && (
@@ -1519,18 +1526,22 @@ export function SettingsModal({
               <div className="flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-xl bg-agy-surface/70 border border-white/[0.07] min-w-0 flex-1">
                 <Server className="w-4 h-4 text-amber-400 shrink-0" />
                 <span className="text-xs font-medium text-zinc-300 shrink-0">Node</span>
-                <select
-                  value={selectedNode?.id ?? ""}
-                  onChange={(e) => setSelectedNodeId(e.target.value)}
-                  className="min-w-0 flex-1 sm:max-w-72 bg-agy-canvas border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-medium text-zinc-100 focus:outline-none focus:border-amber-400/50"
-                >
-                  {nodes.map((n) => (
-                    <option key={n.id} value={n.id} className="bg-agy-surface">
-                      {n.name}
-                      {n.online ? "" : " (offline)"}
-                    </option>
-                  ))}
-                </select>
+                <div className="relative flex-1 min-w-0 sm:max-w-72">
+                  <select
+                    aria-label="Node"
+                    value={selectedNode?.id ?? ""}
+                    onChange={(e) => setSelectedNodeId(e.target.value)}
+                    className="w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-full pl-3 pr-8 py-1.5 text-base sm:text-xs font-medium text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                  >
+                    {nodes.map((n) => (
+                      <option key={n.id} value={n.id} className="bg-agy-surface">
+                        {n.name}
+                        {n.online ? "" : " (offline)"}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+                </div>
                 {selectedNode && (
                   <span className="hidden sm:inline-flex items-center gap-1.5 ml-auto text-[11px] font-mono text-zinc-500 shrink-0">
                     <span
