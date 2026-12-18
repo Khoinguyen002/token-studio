@@ -23,6 +23,7 @@ import {
   Cpu,
   FolderGit2,
   Globe,
+  KeyRound,
   ListChecks,
   Plug,
   RefreshCw,
@@ -62,7 +63,15 @@ const LogInspectorModal = lazyWithRetry(() =>
   import("./LogInspectorModal").then((m) => ({ default: m.LogInspectorModal })),
 );
 
-export type SettingsDomainSubTab = "general" | "runtime" | "skills" | "rules" | "mcp";
+export type RuntimeProviderTab = "agy-acp" | "codex-openai" | "claude-code" | "codex";
+
+export type SettingsDomainSubTab =
+  | "general"
+  | "providers"
+  | "runtime"
+  | "skills"
+  | "rules"
+  | "mcp";
 
 export type SettingsTab =
   | "global"
@@ -76,6 +85,7 @@ interface SettingsModalProps {
   open: boolean;
   initialTab?: SettingsTab;
   initialSubTab?: SettingsDomainSubTab;
+  initialProvider?: RuntimeProviderTab | null;
   initialProjectId?: string | null;
   projects: ProjectRecord[];
   activeProjectId?: string | null;
@@ -132,7 +142,12 @@ function DomainSubTabs({
     badge?: string;
   }> = [
     { id: "general", label: "General", icon: SlidersHorizontal },
-    ...(showRuntime ? [{ id: "runtime" as const, label: "Runtime", icon: Cpu }] : []),
+    ...(showRuntime
+      ? [
+          { id: "providers" as const, label: "Providers", icon: KeyRound },
+          { id: "runtime" as const, label: "Runtime", icon: Cpu },
+        ]
+      : []),
     ...(showSkillsRules
       ? [
           {
@@ -206,6 +221,7 @@ export function SettingsModal({
   open,
   initialTab = "global",
   initialSubTab = "general",
+  initialProvider = null,
   initialProjectId = null,
   projects,
   activeProjectId = null,
@@ -243,19 +259,27 @@ export function SettingsModal({
   const [globalSubTab, setGlobalSubTab] = useState<SettingsDomainSubTab>(
     initialTab === "global" ? initialSubTab : "general",
   );
+  const [focusedProvider, setFocusedProvider] = useState<RuntimeProviderTab>(
+    initialProvider ?? "agy-acp",
+  );
   const [nodeSubTab, setNodeSubTab] = useState<SettingsDomainSubTab>(
     initialTab === "nodes" && initialSubTab === "mcp" ? "mcp" : "general",
   );
   const [projectSubTab, setProjectSubTab] = useState<SettingsDomainSubTab>(
-    initialTab === "projects" && initialSubTab !== "runtime" ? initialSubTab : "general",
+    initialTab === "projects" && initialSubTab !== "runtime" && initialSubTab !== "providers"
+      ? initialSubTab
+      : "general",
   );
   if (open && !prevOpen) {
     setPrevOpen(true);
     setActiveTab(initialTab);
     setGlobalSubTab(initialTab === "global" ? initialSubTab : "general");
+    setFocusedProvider(initialProvider ?? "agy-acp");
     setNodeSubTab(initialTab === "nodes" && initialSubTab === "mcp" ? "mcp" : "general");
     setProjectSubTab(
-      initialTab === "projects" && initialSubTab !== "runtime" ? initialSubTab : "general",
+      initialTab === "projects" && initialSubTab !== "runtime" && initialSubTab !== "providers"
+        ? initialSubTab
+        : "general",
     );
   } else if (!open && prevOpen) {
     setPrevOpen(false);
@@ -1129,8 +1153,11 @@ export function SettingsModal({
               </div>
             )}
 
-            {globalSubTab === "runtime" && (
+            {(globalSubTab === "providers" || globalSubTab === "runtime") && (
               <RuntimeSettingsTab
+                view={globalSubTab === "providers" ? "providers" : "runtime"}
+                activeProvider={focusedProvider}
+                onActiveProviderChange={setFocusedProvider}
                 settings={settings}
                 onSettingsChange={setSettings}
                 adapters={adapters}
@@ -1725,10 +1752,12 @@ export function SettingsModal({
               ? nodeSubTab === "general"
                 ? `Đang chỉnh sửa cấp Node: ${selectedNode.name}`
                 : "Thay đổi ở Node MCP được lưu ngay lập tức"
-              : activeTab === "global" && globalSubTab === "runtime"
-                ? "Thay đổi ở Runtime được lưu ngay lập tức"
-                : activeTab === "global" && globalSubTab !== "general"
-                  ? "Thay đổi ở Global Extensions & MCP được lưu ngay lập tức"
+              : activeTab === "global" && globalSubTab === "providers"
+                ? "Thay đổi ở Providers & Tài khoản được lưu ngay lập tức"
+                : activeTab === "global" && globalSubTab === "runtime"
+                  ? "Thay đổi ở Runtime & Model hiển thị được lưu ngay lập tức"
+                  : activeTab === "global" && globalSubTab !== "general"
+                    ? "Thay đổi ở Global Extensions & MCP được lưu ngay lập tức"
                 : activeTab === "observability"
                   ? "Observability & LLM wire — chỉ đọc"
                   : activeTab === "notifications" || activeTab === "mobile"

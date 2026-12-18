@@ -91,7 +91,7 @@ import {
   AgyNativeMenuSection,
 } from "./chat/AgyPanels";
 import { ChatComposer, SANDBOX_MODES } from "./chat/ChatComposer";
-import type { SettingsDomainSubTab, SettingsTab } from "./SettingsModal";
+import type { RuntimeProviderTab, SettingsDomainSubTab, SettingsTab } from "./SettingsModal";
 import {
   formatBytes,
   formatCompactTokens,
@@ -196,7 +196,11 @@ interface ChatCanvasProps {
   ) => void;
   onCreateConversation: () => Promise<void>;
   onOpenAddProject: () => void;
-  onOpenSettings: (tab?: SettingsTab, subTab?: SettingsDomainSubTab) => void;
+  onOpenSettings: (
+    tab?: SettingsTab,
+    subTab?: SettingsDomainSubTab,
+    provider?: RuntimeProviderTab,
+  ) => void;
   onOpenExtensionsSettings?: () => void;
   slashCommands?: SlashCommandItem[];
   slashCommandsLoading?: boolean;

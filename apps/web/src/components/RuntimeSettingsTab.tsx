@@ -1,5 +1,6 @@
 import alibabaLogo from "@lobehub/icons-static-svg/icons/alibabacloud-color.svg";
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
+import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import type {
   AdapterStatus,
@@ -38,10 +39,14 @@ import { cn } from "../lib/cn";
 import { AgyOrchestratorConfigPanel } from "./AgyOrchestratorConfigPanel";
 import { ClaudeCodeSettingsCard } from "./ClaudeCodeSettingsCard";
 import { ProviderModelsPickerSection } from "./ProviderModelsPickerSection";
+import type { RuntimeProviderTab } from "./SettingsModal";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
 
 export interface RuntimeSettingsTabProps {
+  view?: "providers" | "runtime";
+  activeProvider?: RuntimeProviderTab;
+  onActiveProviderChange?: (next: RuntimeProviderTab) => void;
   settings: SettingsResponse | null;
   onSettingsChange: (updater: (prev: SettingsResponse | null) => SettingsResponse | null) => void;
   adapters: AdapterStatus[];
@@ -218,6 +223,9 @@ function shortAgyBucketLabel(bucket: { id: string; name: string; window?: string
 }
 
 export function RuntimeSettingsTab({
+  view = "providers",
+  activeProvider,
+  onActiveProviderChange,
   settings,
   onSettingsChange,
   adapters,
@@ -243,6 +251,10 @@ export function RuntimeSettingsTab({
   onSaved,
   onToast,
 }: RuntimeSettingsTabProps) {
+  const [localProvider, setLocalProvider] = useState<RuntimeProviderTab>("agy-acp");
+  const selectedProvider = activeProvider ?? localProvider;
+  const selectProvider = onActiveProviderChange ?? setLocalProvider;
+
   // Antigravity Hub state
   const [agyHubStatus, setAgyHubStatus] = useState<AgyNodeStatus | null>(null);
   const [agyHubQuota, setAgyHubQuota] = useState<AgyNodeQuota | null>(null);
@@ -922,14 +934,109 @@ export function RuntimeSettingsTab({
         ? "config.json"
         : "Chưa cấu hình";
 
+  const claudeProfiles = claudeCodeStatus?.profiles ?? [];
+  const configuredClaudeCount = claudeProfiles.filter((p) => p.configured).length;
+  const providerTiles: Array<{
+    id: RuntimeProviderTab;
+    label: string;
+    logo: string;
+    ready: boolean;
+    subtext: string;
+  }> = [
+    {
+      id: "agy-acp",
+      label: "Antigravity",
+      logo: antigravityLogo,
+      ready: Boolean(agyHubStatus?.authenticated || agyAccountRows.length > 0),
+      subtext:
+        agyAccountRows.length > 0
+          ? `${agyAccountRows.length} tài khoản`
+          : agyHubStatus?.installed === false
+            ? "CLI chưa cài"
+            : "Chưa đăng nhập",
+    },
+    {
+      id: "codex-openai",
+      label: "Codex",
+      logo: chatGptLogo,
+      ready: Boolean(codexOpenAiStatus?.authenticated || codexAccountRows.length > 0),
+      subtext:
+        codexAccountRows.length > 0
+          ? `${codexAccountRows.length} tài khoản`
+          : codexOpenAiStatus?.installed === false
+            ? "CLI chưa cài"
+            : "Chưa đăng nhập",
+    },
+    {
+      id: "claude-code",
+      label: "Claude Code",
+      logo: claudeLogo,
+      ready: configuredClaudeCount > 0,
+      subtext:
+        claudeProfiles.length > 0
+          ? `${configuredClaudeCount}/${claudeProfiles.length} profile`
+          : claudeCodeStatus?.installed === false
+            ? "CLI chưa cài"
+            : "Chưa cấu hình",
+    },
+    {
+      id: "codex",
+      label: "Alibaba",
+      logo: alibabaLogo,
+      ready: Boolean(settings?.apiKeyConfigured),
+      subtext: alibabaSourceLabel,
+    },
+  ];
+
   return (
     <div className="space-y-5">
       {/* SECTION 1: PROVIDERS & ACCOUNTS */}
-      <div className="space-y-2.5">
-        <SectionLabel>Providers & Tài khoản</SectionLabel>
+      {view === "providers" && (
+        <div className="space-y-3">
+          <div
+            role="tablist"
+            aria-label="Providers"
+            className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+          >
+            {providerTiles.map((tile) => {
+              const active = selectedProvider === tile.id;
+              return (
+                <button
+                  key={tile.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => selectProvider(tile.id)}
+                  className={cn(
+                    "px-3 py-2.5 rounded-xl border text-left transition-all flex items-center gap-2.5 min-w-0",
+                    active
+                      ? "bg-agy-surface border-amber-400/40 ring-1 ring-amber-400/20 text-zinc-100"
+                      : "bg-agy-surface/40 border-white/[0.07] hover:bg-agy-surface/70 text-zinc-400 hover:text-zinc-200",
+                  )}
+                >
+                  <ProviderLogo src={tile.logo} className="w-4 h-4 shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-semibold truncate">{tile.label}</span>
+                      <span
+                        className={cn(
+                          "w-1.5 h-1.5 rounded-full shrink-0",
+                          tile.ready ? "bg-emerald-400" : "bg-zinc-500",
+                        )}
+                      />
+                    </div>
+                    <div className="text-[10.5px] font-mono text-zinc-500 truncate mt-0.5">
+                      {tile.subtext}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
 
-        {/* 1A. Antigravity (Hub) */}
-        <div className="rounded-xl bg-agy-surface/70 border border-white/[0.08] overflow-hidden">
+          {/* 1A. Antigravity (Hub) */}
+          {selectedProvider === "agy-acp" && (
+            <div className="rounded-xl bg-agy-surface/70 border border-white/[0.08] overflow-hidden">
           <div className="px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
               <ProviderLogo src={antigravityLogo} className="w-4 h-4 shrink-0" />
@@ -1181,10 +1288,12 @@ export function RuntimeSettingsTab({
                 onUpdate={handleUpdateAgyOrchestrator}
               />
             )}
-        </div>
+            </div>
+          )}
 
-        {/* 1B. Codex (ChatGPT) */}
-        <div className="rounded-xl bg-agy-surface/70 border border-white/[0.08] overflow-hidden">
+          {/* 1B. Codex (ChatGPT) */}
+          {selectedProvider === "codex-openai" && (
+            <div className="rounded-xl bg-agy-surface/70 border border-white/[0.08] overflow-hidden">
           <div className="px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
               <ProviderLogo src={chatGptLogo} className="w-4 h-4 shrink-0" />
@@ -1462,52 +1571,60 @@ export function RuntimeSettingsTab({
               ))}
             </div>
           )}
-        </div>
+            </div>
+          )}
 
-        {/* 1C. Claude Code (Anthropic / Gateway Profiles) */}
-        <ClaudeCodeSettingsCard
-          status={claudeCodeStatus}
-          loading={claudeCodeLoading}
-          quotaLoading={claudeCodeQuotaLoading}
-          onRefresh={onRefreshClaudeCode}
-          onRefreshQuota={onRefreshClaudeCodeQuota}
-          onStatusChange={onClaudeCodeStatusChange}
-          onSaved={onSaved}
-          onToast={onToast}
-        />
+          {/* 1C. Claude Code (Anthropic / Gateway Profiles) */}
+          {selectedProvider === "claude-code" && (
+            <ClaudeCodeSettingsCard
+              status={claudeCodeStatus}
+              loading={claudeCodeLoading}
+              quotaLoading={claudeCodeQuotaLoading}
+              onRefresh={onRefreshClaudeCode}
+              onRefreshQuota={onRefreshClaudeCodeQuota}
+              onStatusChange={onClaudeCodeStatusChange}
+              onSaved={onSaved}
+              onToast={onToast}
+            />
+          )}
 
-        {/* 1D. Alibaba Token Plan (compact single-row card) */}
-        <div className="rounded-xl bg-agy-surface/70 border border-white/[0.08] px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <ProviderLogo src={alibabaLogo} className="w-4 h-4 shrink-0" />
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-xs font-semibold text-zinc-100">Alibaba Token Plan</span>
-                {settings && (
-                  <StatusPill
-                    tone={settings.apiKeyConfigured ? "emerald" : "rose"}
-                    label={alibabaSourceLabel}
-                  />
-                )}
-              </div>
-              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10.5px] text-zinc-500 mt-0.5">
-                <span className="font-mono">env: TOKEN_PLAN_API_KEY</span>
-                <span className="inline-flex items-center gap-1">
-                  <ShieldCheck className="w-3 h-3 text-zinc-400" />
-                  <span>
-                    {settings?.authMode === "cf-access"
-                      ? "Cloudflare Access"
-                      : "Local Studio Token"}
-                  </span>
-                </span>
+          {/* 1D. Alibaba Token Plan (compact single-row card) */}
+          {selectedProvider === "codex" && (
+            <div className="rounded-xl bg-agy-surface/70 border border-white/[0.08] px-3.5 py-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <ProviderLogo src={alibabaLogo} className="w-4 h-4 shrink-0" />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-semibold text-zinc-100">Alibaba Token Plan</span>
+                    {settings && (
+                      <StatusPill
+                        tone={settings.apiKeyConfigured ? "emerald" : "rose"}
+                        label={alibabaSourceLabel}
+                      />
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10.5px] text-zinc-500 mt-0.5">
+                    <span className="font-mono">env: TOKEN_PLAN_API_KEY</span>
+                    <span className="inline-flex items-center gap-1">
+                      <ShieldCheck className="w-3 h-3 text-zinc-400" />
+                      <span>
+                        {settings?.authMode === "cf-access"
+                          ? "Cloudflare Access"
+                          : "Local Studio Token"}
+                      </span>
+                    </span>
+                  </div>
+                </div>
               </div>
             </div>
-          </div>
+          )}
         </div>
-      </div>
+      )}
 
-      {/* SECTION 2: VISIBLE MODELS IN CHAT & SUBAGENTS (ALL 4 PROVIDERS) */}
-      <ProviderModelsPickerSection
+      {view === "runtime" && (
+        <>
+          {/* SECTION 1: VISIBLE MODELS IN CHAT & SUBAGENTS (ALL 4 PROVIDERS) */}
+          <ProviderModelsPickerSection
         settings={settings}
         onSettingsChange={onSettingsChange}
         models={models}
@@ -1900,6 +2017,8 @@ export function RuntimeSettingsTab({
           </div>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 }

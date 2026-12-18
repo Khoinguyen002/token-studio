@@ -93,7 +93,7 @@ import {
 import { isAndroidApp } from "../../lib/notifications";
 import { AgyOrchestratorConfigPanel } from "../AgyOrchestratorConfigPanel";
 import { ModalShell } from "../ModalShell";
-import type { SettingsDomainSubTab, SettingsTab } from "../SettingsModal";
+import type { RuntimeProviderTab, SettingsDomainSubTab, SettingsTab } from "../SettingsModal";
 import type { NotifyFn } from "../ToastViewport";
 import { Button, TOOLBAR_BTN } from "../ui/Button";
 import { OverflowTooltip } from "../ui/OverflowTooltip";
@@ -165,7 +165,11 @@ export interface ChatComposerProps {
   ) => void;
   onAbort: () => void;
   onOpenAddProject: () => void;
-  onOpenSettings: (tab?: SettingsTab, subTab?: SettingsDomainSubTab) => void;
+  onOpenSettings: (
+    tab?: SettingsTab,
+    subTab?: SettingsDomainSubTab,
+    provider?: RuntimeProviderTab,
+  ) => void;
   onOpenExtensionsSettings?: () => void;
   slashCommands?: SlashCommandItem[];
   slashCommandsLoading?: boolean;
@@ -2380,7 +2384,7 @@ export const ChatComposer = memo(function ChatComposer({
                               size="sm"
                               onClick={() => {
                                 setOpenMenu(null);
-                                onOpenSettings("global", "runtime");
+                                onOpenSettings("global", "providers", "codex-openai");
                               }}
                               className="w-full justify-center text-[11px] py-1"
                             >
@@ -2687,7 +2691,7 @@ export const ChatComposer = memo(function ChatComposer({
                               size="sm"
                               onClick={() => {
                                 setOpenMenu(null);
-                                onOpenSettings("global", "runtime");
+                                onOpenSettings("global", "providers", "claude-code");
                               }}
                               className="w-full justify-center text-[11px] py-1"
                             >
@@ -2706,7 +2710,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   type="button"
                                   onClick={() => {
                                     setOpenMenu(null);
-                                    onOpenSettings("global", "runtime");
+                                    onOpenSettings("global", "providers", "claude-code");
                                   }}
                                   className="underline underline-offset-2 shrink-0 hover:text-amber-100"
                                 >
@@ -2935,7 +2939,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   setOpenMenu(null);
-                                  onOpenSettings("global", "runtime");
+                                  onOpenSettings("global", "providers", "claude-code");
                                 }}
                                 title="Thêm hoặc quản lý Claude Code profile"
                                 className="inline-flex items-center gap-0.5 text-[10px] text-coastal-300 hover:text-coastal-200"
@@ -3168,7 +3172,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   setOpenMenu(null);
-                                  onOpenSettings("global", "runtime");
+                                  onOpenSettings("global", "providers", "codex-openai");
                                 }}
                                 title="Thêm hoặc quản lý tài khoản ChatGPT"
                                 className="inline-flex items-center gap-0.5 text-[10px] text-coastal-300 hover:text-coastal-200"
@@ -3392,7 +3396,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   setOpenMenu(null);
-                                  onOpenSettings("global", "runtime");
+                                  onOpenSettings("global", "providers", "agy-acp");
                                 }}
                                 title="Thêm hoặc quản lý tài khoản Antigravity"
                                 className="inline-flex items-center gap-0.5 text-[10px] text-agy-accent hover:text-amber-200"

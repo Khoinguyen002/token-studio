@@ -16,6 +16,7 @@ import {
 import {
   AlertTriangle,
   Check,
+  ChevronRight,
   Eye,
   EyeOff,
   Loader2,
@@ -28,6 +29,7 @@ import {
   Sparkles,
   Star,
   Trash2,
+  X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
@@ -92,6 +94,12 @@ function defaultModelForPreset(presetId: ClaudeProviderId): string {
 
 function formatHostBadge(baseUrl: string): string {
   return baseUrl.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+}
+
+function formatAuthModeLabel(authMode: ClaudeCodeAuthMode): string {
+  if (authMode === "auth-token") return "Bearer (AUTH_TOKEN)";
+  if (authMode === "api-key") return "x-api-key (API_KEY)";
+  return "Auto (Host-based)";
 }
 
 function QuotaBanner({ quota, compact = false }: { quota: ClaudeCodeQuota; compact?: boolean }) {
@@ -199,19 +207,28 @@ interface ClaudeProfileEditorProps {
   presets: ClaudeProviderPreset[];
   hasExistingProfiles: boolean;
   existingIds: Set<string>;
+  existingProviderIds: Set<ClaudeProviderId>;
   onStatusChange?: (status: ClaudeCodeStatus) => void;
   onRefreshQuota?: (force?: boolean, profileId?: string) => void;
   onSaved?: () => Promise<void>;
   onCreatedProfile?: (profileId: string) => void;
-  onCancelCreate?: () => void;
+  onStartCreate?: () => void;
+  onClose?: () => void;
   onToast: NotifyFn;
 }
 
 function pickInitialCreatePreset(
   presets: ClaudeProviderPreset[],
   existingIds: Set<string>,
+  existingProviderIds: Set<ClaudeProviderId>,
 ): ClaudeProviderPreset {
   const preferredOrder: ClaudeProviderId[] = ["openrouter", "stali", "gamikey", "anthropic", "custom"];
+  for (const id of preferredOrder) {
+    if (!existingProviderIds.has(id) && !existingIds.has(id)) {
+      const found = presets.find((p) => p.id === id);
+      if (found) return found;
+    }
+  }
   for (const id of preferredOrder) {
     if (!existingIds.has(id)) {
       const found = presets.find((p) => p.id === id);
@@ -227,15 +244,17 @@ function ClaudeProfileEditor({
   presets,
   hasExistingProfiles,
   existingIds,
+  existingProviderIds,
   onStatusChange,
   onRefreshQuota,
   onSaved,
   onCreatedProfile,
-  onCancelCreate,
+  onStartCreate,
+  onClose,
   onToast,
 }: ClaudeProfileEditorProps) {
   const initialPreset = useMemo(
-    () => pickInitialCreatePreset(presets, existingIds),
+    () => pickInitialCreatePreset(presets, existingIds, existingProviderIds),
     // Computed once per keyed editor mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
@@ -285,6 +304,10 @@ function ClaudeProfileEditor({
 
   const [busy, setBusy] = useState<"test" | "fetch" | "save" | "clear" | null>(null);
   const [testResult, setTestResult] = useState<ClaudeCodeTestResult | null>(null);
+  const [advancedEndpointOpen, setAdvancedEndpointOpen] = useState(
+    (mode === "edit" && profile ? profile.providerId : initialPreset.id) === "custom",
+  );
+  const [modelsExpanded, setModelsExpanded] = useState(false);
   const tokenInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -326,6 +349,7 @@ function ClaudeProfileEditor({
     setDirty(true);
     setTestResult(null);
     setProviderId(preset.id);
+    setAdvancedEndpointOpen(preset.id === "custom");
     if (preset.defaultBaseUrl) {
       setBaseUrl(preset.defaultBaseUrl);
     } else if (mode === "create") {
@@ -722,45 +746,65 @@ function ClaudeProfileEditor({
           )}
         </div>
 
-        {mode === "create" && hasExistingProfiles && onCancelCreate && (
-          <button
-            type="button"
-            onClick={onCancelCreate}
-            className="text-[11px] text-zinc-400 hover:text-zinc-200 underline underline-offset-2"
-          >
-            Huỷ tạo mới
-          </button>
-        )}
-      </div>
-
-      {/* Presets (data-driven from status.presets) */}
-      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-        <span className="text-zinc-500">Preset nhanh:</span>
-        {presets.map((preset) => {
-          const active = providerId === preset.id;
-          return (
+        <div className="flex items-center gap-2 shrink-0">
+          {mode === "edit" && onStartCreate && (
             <button
-              key={preset.id}
               type="button"
-              title={preset.description}
-              onClick={() => applyPreset(preset)}
-              className={cn(
-                "px-2 py-0.5 rounded-full border transition-colors",
-                active
-                  ? getClaudeProviderBadgeStyle(preset.id)
-                  : "bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-zinc-300",
-              )}
+              onClick={onStartCreate}
+              className="inline-flex items-center gap-1 text-[11px] text-coastal-300 hover:text-coastal-200 transition-colors"
             >
-              {preset.label}
-              {preset.defaultBaseUrl ? ` (${formatHostBadge(preset.defaultBaseUrl)})` : ""}
+              <Plus className="w-3 h-3" />
+              <span>Thêm platform khác</span>
             </button>
-          );
-        })}
+          )}
+          {onClose && (mode === "edit" || hasExistingProfiles) && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 transition-colors"
+            >
+              <X className="w-3 h-3" />
+              <span>{mode === "create" ? "Huỷ" : "Đóng"}</span>
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Label + Optional Custom ID (create) + Default toggle */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-        <div className={cn("space-y-1", mode === "create" ? "sm:col-span-2" : "sm:col-span-2")}>
+      {/* Platform selector (create mode only — keeps edit safe from accidental cross-platform overwrites) */}
+      {mode === "create" && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span className="text-zinc-400 font-medium mr-0.5">Platform:</span>
+          {presets.map((preset) => {
+            const active = providerId === preset.id;
+            const tooltip = [
+              preset.defaultBaseUrl ? formatHostBadge(preset.defaultBaseUrl) : null,
+              preset.description || null,
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                title={tooltip}
+                onClick={() => applyPreset(preset)}
+                className={cn(
+                  "px-2.5 py-0.5 rounded-full border transition-colors",
+                  active
+                    ? getClaudeProviderBadgeStyle(preset.id)
+                    : "bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-zinc-300",
+                )}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Label (+ Optional Custom ID in create mode) */}
+      <div className={cn("grid grid-cols-1 gap-2.5", mode === "create" && "sm:grid-cols-3")}>
+        <div className={cn("space-y-1", mode === "create" && "sm:col-span-2")}>
           <label htmlFor="claude-profile-label" className="text-[11px] font-medium text-zinc-300">
             Tên Profile
           </label>
@@ -778,125 +822,119 @@ function ClaudeProfileEditor({
           />
         </div>
 
-        <div className="space-y-1">
-          <label htmlFor="claude-provider-id" className="text-[11px] font-medium text-zinc-300">
-            Gateway Adapter
-          </label>
-          <select
-            id="claude-provider-id"
-            value={providerId}
-            onChange={(e) => {
-              setProviderId(e.target.value as ClaudeProviderId);
-              setDirty(true);
-              setTestResult(null);
-            }}
-            className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-2.5 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
-          >
-            {presets.map((p) => (
-              <option key={p.id} value={p.id} className="bg-agy-surface">
-                {p.label} ({p.id})
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      {mode === "create" && (
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
-          <div className="sm:col-span-2 space-y-1">
-            <div className="flex items-center justify-between gap-2">
-              <label htmlFor="claude-profile-id" className="text-[11px] font-medium text-zinc-300">
-                Profile ID (tuỳ chọn)
-              </label>
-              <span className="text-[10px] text-zinc-500">Để trống để tự tạo slug</span>
-            </div>
+        {mode === "create" && (
+          <div className="space-y-1">
+            <label htmlFor="claude-profile-id" className="text-[11px] font-medium text-zinc-300">
+              Profile ID (tuỳ chọn)
+            </label>
             <input
               id="claude-profile-id"
               type="text"
               value={customId}
               onChange={(e) => setCustomId(e.target.value)}
-              placeholder={`vd: ${providerId} (chỉ gồm chữ, số, -, _)`}
+              placeholder={`tự tạo slug (${providerId})`}
               className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
             />
           </div>
+        )}
+      </div>
 
-          <label className="inline-flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none pb-1.5">
-            <input
-              type="checkbox"
-              checked={setAsDefault}
-              onChange={(e) => setSetAsDefault(e.target.checked)}
-              className="accent-agy-accent"
-            />
-            <span>Đặt làm profile mặc định</span>
-          </label>
+      {/* Base URL + Auth Header (expanded for Custom Proxy or when toggled) */}
+      {providerId === "custom" || advancedEndpointOpen || isOriginChanged ? (
+        <div className="space-y-2">
+          {providerId !== "custom" && !isOriginChanged && (
+            <div className="flex items-center justify-end">
+              <button
+                type="button"
+                onClick={() => setAdvancedEndpointOpen(false)}
+                className="text-[10.5px] text-zinc-400 hover:text-zinc-200 underline underline-offset-2"
+              >
+                Thu gọn URL / Header
+              </button>
+            </div>
+          )}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="sm:col-span-2 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="claude-base-url" className="text-[11px] font-medium text-zinc-300">
+                  Base URL
+                </label>
+                <span className="text-[10px] text-zinc-500">
+                  {providerId === "openrouter"
+                    ? "OpenRouter tự chuẩn hoá thành /api"
+                    : "Không cần /v1 (tự chuẩn hoá)"}
+                </span>
+              </div>
+              <input
+                id="claude-base-url"
+                type="text"
+                value={baseUrl}
+                onChange={(e) => {
+                  const nextUrl = e.target.value;
+                  const prevOrigin = tryGetClaudeBaseOrigin(baseUrl);
+                  const nextOrigin = tryGetClaudeBaseOrigin(nextUrl);
+                  setBaseUrl(nextUrl);
+                  const detected = detectClientClaudeProviderId(nextUrl);
+                  if (
+                    detected &&
+                    (detected !== "custom" ||
+                      (prevOrigin !== null && nextOrigin !== null && nextOrigin !== prevOrigin))
+                  ) {
+                    setProviderId(detected);
+                  }
+                  setDirty(true);
+                  setTestResult(null);
+                }}
+                placeholder="https://openrouter.ai/api hoặc https://api.stali.vn"
+                autoComplete="off"
+                className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="claude-auth-mode" className="text-[11px] font-medium text-zinc-300">
+                Auth Header
+              </label>
+              <select
+                id="claude-auth-mode"
+                value={authMode}
+                onChange={(e) => {
+                  setAuthMode(e.target.value as ClaudeCodeAuthMode);
+                  setDirty(true);
+                  setTestResult(null);
+                }}
+                className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-2.5 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+              >
+                <option value="auto" className="bg-agy-surface">
+                  Auto (Host-based)
+                </option>
+                <option value="auth-token" className="bg-agy-surface">
+                  Bearer (AUTH_TOKEN)
+                </option>
+                <option value="api-key" className="bg-agy-surface">
+                  x-api-key (API_KEY)
+                </option>
+              </select>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="px-3 py-2 rounded-xl bg-agy-code/50 border border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0 font-mono text-zinc-300">
+            <span className="text-zinc-500 font-sans">Endpoint:</span>
+            <span className="truncate">{baseUrl || activePreset?.defaultBaseUrl || "—"}</span>
+            <span className="text-zinc-600">·</span>
+            <span className="text-zinc-400">{formatAuthModeLabel(authMode)}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setAdvancedEndpointOpen(true)}
+            className="text-[10.5px] text-zinc-400 hover:text-zinc-200 underline underline-offset-2 shrink-0"
+          >
+            Tuỳ chỉnh URL / Header
+          </button>
         </div>
       )}
-
-      {/* Base URL + Auth Header */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-        <div className="sm:col-span-2 space-y-1">
-          <div className="flex items-center justify-between gap-2">
-            <label htmlFor="claude-base-url" className="text-[11px] font-medium text-zinc-300">
-              Base URL
-            </label>
-            <span className="text-[10px] text-zinc-500">
-              {providerId === "openrouter"
-                ? "OpenRouter tự chuẩn hoá thành /api"
-                : "Không cần /v1 (tự chuẩn hoá)"}
-            </span>
-          </div>
-          <input
-            id="claude-base-url"
-            type="text"
-            value={baseUrl}
-            onChange={(e) => {
-              const nextUrl = e.target.value;
-              const prevOrigin = tryGetClaudeBaseOrigin(baseUrl);
-              const nextOrigin = tryGetClaudeBaseOrigin(nextUrl);
-              setBaseUrl(nextUrl);
-              const detected = detectClientClaudeProviderId(nextUrl);
-              if (
-                detected &&
-                (detected !== "custom" ||
-                  (prevOrigin !== null && nextOrigin !== null && nextOrigin !== prevOrigin))
-              ) {
-                setProviderId(detected);
-              }
-              setDirty(true);
-              setTestResult(null);
-            }}
-            placeholder="https://openrouter.ai/api hoặc https://api.stali.vn"
-            autoComplete="off"
-            className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
-          />
-        </div>
-
-        <div className="space-y-1">
-          <label htmlFor="claude-auth-mode" className="text-[11px] font-medium text-zinc-300">
-            Auth Header
-          </label>
-          <select
-            id="claude-auth-mode"
-            value={authMode}
-            onChange={(e) => {
-              setAuthMode(e.target.value as ClaudeCodeAuthMode);
-              setDirty(true);
-              setTestResult(null);
-            }}
-            className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-2.5 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
-          >
-            <option value="auto" className="bg-agy-surface">
-              Auto (Host-based)
-            </option>
-            <option value="auth-token" className="bg-agy-surface">
-              Bearer (AUTH_TOKEN)
-            </option>
-            <option value="api-key" className="bg-agy-surface">
-              x-api-key (API_KEY)
-            </option>
-          </select>
-        </div>
-      </div>
 
       {isOriginChanged && (
         <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-200 flex items-start gap-2 leading-snug">
@@ -959,6 +997,18 @@ function ClaudeProfileEditor({
             {showToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
           </button>
         </div>
+
+        {mode === "create" && hasExistingProfiles && (
+          <label className="inline-flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer select-none pt-1">
+            <input
+              type="checkbox"
+              checked={setAsDefault}
+              onChange={(e) => setSetAsDefault(e.target.checked)}
+              className="accent-agy-accent"
+            />
+            <span>Đặt làm profile mặc định</span>
+          </label>
+        )}
       </div>
 
       {/* Actions */}
@@ -1035,26 +1085,51 @@ function ClaudeProfileEditor({
         <QuotaBanner quota={profile.quota} />
       )}
 
-      {/* Flexible Model List */}
-      <div className="pt-2.5 border-t border-white/[0.06] space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[11px] font-medium text-zinc-300">
-            Danh sách Model của Profile (
-            {modelFilter.trim() ? `${filteredModels.length}/${models.length}` : models.length})
+      {/* Collapsible Model List */}
+      <div className="pt-2 border-t border-white/[0.06] space-y-2.5">
+        <button
+          type="button"
+          onClick={() => setModelsExpanded((v) => !v)}
+          aria-expanded={modelsExpanded}
+          className="w-full flex items-center justify-between gap-2 text-left py-1 rounded-lg hover:bg-white/[0.03] px-1 transition-colors"
+        >
+          <div className="flex items-center gap-1.5 min-w-0">
+            <ChevronRight
+              className={cn(
+                "w-3.5 h-3.5 text-zinc-400 transition-transform duration-150 shrink-0",
+                modelsExpanded && "rotate-90",
+              )}
+            />
+            <span className="text-[11px] font-medium text-zinc-300 truncate">
+              Danh sách Model của Profile ({models.length})
+            </span>
+          </div>
+          <span className="text-[10.5px] font-mono text-zinc-400 truncate max-w-[48%]">
+            Mặc định: {defaultModel}
           </span>
-          <button
-            type="button"
-            onClick={() => {
-              setModels(starterModelsForPreset(providerId));
-              setDefaultModel(defaultModelForPreset(providerId));
-              setDirty(true);
-            }}
-            className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400 hover:text-zinc-200 transition-colors"
-          >
-            <RotateCcw className="w-3 h-3" />
-            <span>Khôi phục mặc định</span>
-          </button>
-        </div>
+        </button>
+
+        {modelsExpanded && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10.5px] text-zinc-500">
+                {modelFilter.trim()
+                  ? `Hiển thị ${filteredModels.length}/${models.length} model`
+                  : "Chọn model mặc định, bật/tắt Effort hoặc thêm model riêng."}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setModels(starterModelsForPreset(providerId));
+                  setDefaultModel(defaultModelForPreset(providerId));
+                  setDirty(true);
+                }}
+                className="inline-flex items-center gap-1 text-[10.5px] text-zinc-400 hover:text-zinc-200 transition-colors shrink-0"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Khôi phục mặc định</span>
+              </button>
+            </div>
 
         {models.length > 8 && (
           <div className="relative flex items-center">
@@ -1211,6 +1286,8 @@ function ClaudeProfileEditor({
             </Button>
           </div>
         </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -1229,10 +1306,14 @@ export function ClaudeCodeSettingsCard({
   const profiles = status?.profiles ?? [];
   const presets = status?.presets && status.presets.length > 0 ? status.presets : FALLBACK_CLAUDE_PRESETS;
   const existingIds = useMemo(() => new Set(profiles.map((p) => p.id)), [profiles]);
+  const existingProviderIds = useMemo(
+    () => new Set<ClaudeProviderId>(profiles.map((p) => p.providerId)),
+    [profiles],
+  );
 
-  const [editingKey, setEditingKey] = useState<string | "new">(() => {
-    if (!status || status.profiles.length === 0) return "new";
-    return status.defaultProfileId ?? status.profileId ?? status.profiles[0]!.id;
+  const [editingKey, setEditingKey] = useState<string | "new" | null>(() => {
+    if (status && status.profiles.length === 0) return "new";
+    return null;
   });
   const [rowBusyId, setRowBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -1243,13 +1324,15 @@ export function ClaudeCodeSettingsCard({
       if (editingKey !== "new") setEditingKey("new");
       return;
     }
-    if (editingKey !== "new" && !status.profiles.some((p) => p.id === editingKey)) {
-      setEditingKey(status.defaultProfileId ?? status.profileId ?? status.profiles[0]!.id);
+    if (editingKey && editingKey !== "new" && !status.profiles.some((p) => p.id === editingKey)) {
+      setEditingKey(null);
     }
   }, [status, editingKey]);
 
   const editingProfile =
-    editingKey === "new" ? null : (profiles.find((p) => p.id === editingKey) ?? null);
+    editingKey === "new" || editingKey === null
+      ? null
+      : (profiles.find((p) => p.id === editingKey) ?? null);
   const editorMode: "create" | "edit" = editingProfile ? "edit" : "create";
   const editorRenderKey = editingProfile ? `edit:${editingProfile.id}` : "create:new";
 
@@ -1304,9 +1387,7 @@ export function ClaudeCodeSettingsCard({
       onStatusChange?.(res.status);
       await onSaved?.();
       if (editingKey === profile.id) {
-        const nextProfile =
-          res.status.profiles.find((p) => p.isDefault) ?? res.status.profiles[0];
-        setEditingKey(nextProfile ? nextProfile.id : "new");
+        setEditingKey(res.status.profiles.length === 0 ? "new" : null);
       }
       onToast(`Đã xoá profile "${profile.label}".`, "success");
     } catch (err) {
@@ -1408,8 +1489,9 @@ export function ClaudeCodeSettingsCard({
                         type="button"
                         onClick={() => {
                           setConfirmDeleteId(null);
-                          setEditingKey(p.id);
+                          setEditingKey((prev) => (prev === p.id ? null : p.id));
                         }}
+                        title={`Bấm để chỉnh sửa ${p.label}`}
                         className="flex flex-wrap items-center gap-1.5 min-w-0 text-left group"
                       >
                         <span
@@ -1471,7 +1553,7 @@ export function ClaudeCodeSettingsCard({
                           disabled={rowBusyId !== null}
                           onClick={() => {
                             setConfirmDeleteId(null);
-                            setEditingKey(p.id);
+                            setEditingKey((prev) => (prev === p.id ? null : p.id));
                           }}
                           title={`Chỉnh sửa ${p.label}`}
                           aria-label={`Chỉnh sửa ${p.label}`}
@@ -1542,24 +1624,25 @@ export function ClaudeCodeSettingsCard({
           </div>
         )}
 
-        {/* Keyed Profile Editor (isolated draft/token state per profile ID or "new") */}
-        <ClaudeProfileEditor
-          key={editorRenderKey}
-          mode={editorMode}
-          profile={editingProfile}
-          presets={presets}
-          hasExistingProfiles={profiles.length > 0}
-          existingIds={existingIds}
-          onStatusChange={onStatusChange}
-          onRefreshQuota={onRefreshQuota}
-          onSaved={onSaved}
-          onCreatedProfile={(newId) => setEditingKey(newId)}
-          onCancelCreate={() => {
-            const first = profiles.find((p) => p.isDefault) ?? profiles[0];
-            if (first) setEditingKey(first.id);
-          }}
-          onToast={onToast}
-        />
+        {/* Keyed Profile Editor (only shown when creating or editing a specific profile) */}
+        {editingKey !== null && (
+          <ClaudeProfileEditor
+            key={editorRenderKey}
+            mode={editorMode}
+            profile={editingProfile}
+            presets={presets}
+            hasExistingProfiles={profiles.length > 0}
+            existingIds={existingIds}
+            existingProviderIds={existingProviderIds}
+            onStatusChange={onStatusChange}
+            onRefreshQuota={onRefreshQuota}
+            onSaved={onSaved}
+            onCreatedProfile={() => setEditingKey(null)}
+            onStartCreate={() => setEditingKey("new")}
+            onClose={() => setEditingKey(null)}
+            onToast={onToast}
+          />
+        )}
       </div>
     </div>
   );
