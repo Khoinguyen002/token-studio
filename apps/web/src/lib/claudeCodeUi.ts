@@ -1,5 +1,6 @@
 import {
   normalizeClaudeBaseUrl,
+  TOKEN_PLAN_ENDPOINTS,
   type ClaudeCodeQuota,
   type ClaudeProviderId,
   type ClaudeProviderPreset,
@@ -19,6 +20,22 @@ export const FALLBACK_CLAUDE_PRESETS: ClaudeProviderPreset[] = [
       webPricing: false,
       balanceQuota: false,
       webSearch: true,
+      customHeaders: false,
+    },
+  },
+  {
+    id: "alibaba",
+    label: "Alibaba Token Plan",
+    description: "Alibaba Cloud Model Studio Token Plan (/apps/anthropic, Qwen/GLM/DeepSeek)",
+    defaultBaseUrl: TOKEN_PLAN_ENDPOINTS.anthropicBaseUrl,
+    defaultAuthMode: "auth-token",
+    tokenPlaceholder: "sk-sp-...",
+    capabilities: {
+      modelsApi: true,
+      inlinePricing: false,
+      webPricing: false,
+      balanceQuota: false,
+      webSearch: false,
       customHeaders: false,
     },
   },
@@ -114,6 +131,17 @@ export function detectClientClaudeProviderId(rawUrl: string): ClaudeProviderId |
   try {
     const host = new URL(origin).hostname.toLowerCase();
     if (host === "api.anthropic.com" || host.endsWith(".anthropic.com")) return "anthropic";
+    if (
+      host === "maas.aliyuncs.com" ||
+      host.endsWith(".maas.aliyuncs.com") ||
+      host === "dashscope.aliyuncs.com" ||
+      host.endsWith(".dashscope.aliyuncs.com") ||
+      host.endsWith(".dashscope-intl.aliyuncs.com") ||
+      host === "dashscope-intl.aliyuncs.com" ||
+      host === "coding-intl.dashscope.aliyuncs.com"
+    ) {
+      return "alibaba";
+    }
     if (host === "openrouter.ai" || host.endsWith(".openrouter.ai")) return "openrouter";
     if (host === "stali.vn" || host.endsWith(".stali.vn")) return "stali";
     if (host === "gamikey.com" || host.endsWith(".gamikey.com")) return "gamikey";
@@ -125,6 +153,8 @@ export function detectClientClaudeProviderId(rawUrl: string): ClaudeProviderId |
 
 export function getClaudeProviderBadgeStyle(providerId?: ClaudeProviderId | string): string {
   switch (providerId) {
+    case "alibaba":
+      return "bg-orange-500/12 border-orange-400/25 text-orange-300";
     case "openrouter":
       return "bg-sky-500/12 border-sky-400/25 text-sky-300";
     case "stali":
@@ -142,6 +172,8 @@ export function getClaudeProviderSolidBadgeStyle(
   providerId?: ClaudeProviderId | string,
 ): string {
   switch (providerId) {
+    case "alibaba":
+      return "bg-orange-500 text-white";
     case "openrouter":
       return "bg-sky-500 text-zinc-950";
     case "stali":

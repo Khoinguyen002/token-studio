@@ -21,6 +21,10 @@ test("OpenAI Compat gateway registry, detection, presets, and aliases behave con
     detectOpenAiCompatProviderId("https://coding-intl.dashscope.aliyuncs.com/v1"),
     "alibaba",
   );
+  assert.equal(
+    detectOpenAiCompatProviderId("https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"),
+    "alibaba",
+  );
   assert.equal(detectOpenAiCompatProviderId("https://openrouter.ai/api/v1"), "openrouter");
   assert.equal(detectOpenAiCompatProviderId("https://api.openai.com/v1"), "openai");
   assert.equal(detectOpenAiCompatProviderId("https://evilopenrouter.ai/v1"), "custom");
@@ -267,6 +271,10 @@ test("alibabaAdapter, openaiAdapter, customAdapter, and security validators work
       }),
   });
   assert.equal(aliFetch.ok, true);
+  assert.equal(
+    alibaba.normalizeBaseUrl?.("https://token-plan.ap-southeast-1.maas.aliyuncs.com"),
+    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+  );
   assert.ok(aliFetch.models.some((m) => m.id === "deepseek-v4.1-flash"));
   assert.ok(aliFetch.models.some((m) => m.id === "custom-qwen"));
 

@@ -8,6 +8,7 @@ export type ClaudeCodeAuthHeaderMode = z.infer<typeof ClaudeCodeAuthHeaderModeSc
 
 export const ClaudeProviderIdSchema = z.enum([
   "anthropic",
+  "alibaba",
   "openrouter",
   "stali",
   "gamikey",

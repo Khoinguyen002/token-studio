@@ -1,4 +1,5 @@
 import type { ClaudeProviderId, ClaudeProviderPreset } from "@studio/protocol";
+import { alibabaAdapter } from "./alibaba.js";
 import { anthropicAdapter } from "./anthropic.js";
 import { customAdapter } from "./custom.js";
 import { gamikeyAdapter, parseGamikeyPricingHtml } from "./gamikey.js";
@@ -47,6 +48,7 @@ export {
 
 export const CLAUDE_GATEWAY_ADAPTERS: readonly ClaudeGatewayAdapter[] = [
   anthropicAdapter,
+  alibabaAdapter,
   openrouterAdapter,
   staliAdapter,
   gamikeyAdapter,

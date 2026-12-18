@@ -1794,7 +1794,12 @@ export class ClaudeCodeService {
 
       // Some gateways do not expose GET /v1/models and return 404/405/501.
       if (modelsRes.status === 404 || modelsRes.status === 405 || modelsRes.status === 501) {
-        const probeModel = opts?.model?.trim() || this.getDefaultModel(creds.profileId);
+        const probeModel =
+          opts?.model?.trim() ||
+          (this.findProfile(creds.profileId)
+            ? this.getDefaultModel(creds.profileId)
+            : (creds.adapter.getStarterModels?.()[0]?.id ||
+              this.getDefaultModel(creds.profileId)));
         const msgRes = await fetchNoRedirect(this.fetchImpl, `${creds.baseUrl}/v1/messages`, {
           method: "POST",
           headers: {

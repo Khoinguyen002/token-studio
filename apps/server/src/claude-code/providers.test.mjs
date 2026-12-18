@@ -14,9 +14,18 @@ import {
 
 test("Claude gateway registry, detection, presets, and aliases behave consistently", () => {
   const ids = CLAUDE_GATEWAY_ADAPTERS.map((a) => a.id);
-  assert.deepEqual(ids, ["anthropic", "openrouter", "stali", "gamikey", "custom"]);
+  assert.deepEqual(ids, ["anthropic", "alibaba", "openrouter", "stali", "gamikey", "custom"]);
 
   assert.equal(detectClaudeProviderId("https://api.anthropic.com"), "anthropic");
+  assert.equal(
+    detectClaudeProviderId("https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic"),
+    "alibaba",
+  );
+  assert.equal(
+    detectClaudeProviderId("https://coding-intl.dashscope.aliyuncs.com/apps/anthropic"),
+    "alibaba",
+  );
+  assert.equal(detectClaudeProviderId("https://evilmaas.aliyuncs.com"), "custom");
   assert.equal(detectClaudeProviderId("https://openrouter.ai/api"), "openrouter");
   assert.equal(detectClaudeProviderId("https://api.stali.vn"), "stali");
   assert.equal(detectClaudeProviderId("https://ai.gamikey.com"), "gamikey");
@@ -29,7 +38,16 @@ test("Claude gateway registry, detection, presets, and aliases behave consistent
   assert.equal(resolveClaudeGatewayAdapter("http://127.0.0.1:4000").id, "custom");
 
   const presets = getClaudeProviderPresets();
-  assert.equal(presets.length, 5);
+  assert.equal(presets.length, 6);
+  const alibabaPreset = presets.find((p) => p.id === "alibaba");
+  assert.equal(
+    alibabaPreset?.defaultBaseUrl,
+    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic",
+  );
+  assert.equal(alibabaPreset?.defaultAuthMode, "auth-token");
+  assert.equal(alibabaPreset?.capabilities.modelsApi, true);
+  assert.equal(alibabaPreset?.capabilities.webSearch, false);
+
   const orPreset = presets.find((p) => p.id === "openrouter");
   assert.equal(orPreset?.defaultBaseUrl, "https://openrouter.ai/api");
   assert.equal(orPreset?.capabilities.inlinePricing, true);
@@ -37,6 +55,10 @@ test("Claude gateway registry, detection, presets, and aliases behave consistent
   assert.equal(orPreset?.capabilities.customHeaders, true);
 
   const aliases = getClaudeProviderAliases();
+  assert.equal(aliases.get("alibaba-anthropic"), "alibaba");
+  assert.equal(aliases.get("alibaba-claude"), "alibaba");
+  assert.equal(aliases.get("dashscope-anthropic"), "alibaba");
+  assert.equal(aliases.get("alibaba"), undefined);
   assert.equal(aliases.get("openrouter"), "openrouter");
   assert.equal(aliases.get("stali"), "stali");
   assert.equal(aliases.get("gamikey"), "gamikey");
@@ -286,4 +308,129 @@ test("anthropicAdapter skips quota probe cleanly and security helpers block SSRF
   assert.throws(() => sanitizeExtraHeaders({ "x-api-key": "spoof" }));
   assert.throws(() => sanitizeExtraHeaders({ Host: "evil.com" }));
   assert.throws(() => sanitizeExtraHeaders({ "x-title": "bad\r\nInjected: 1" }));
+});
+
+test("alibabaAdapter (Anthropic Compat) normalizes baseUrl, provides starter models, fetches models with same-origin fallback, skips balance, and picks fast title model", async () => {
+  const alibaba = getClaudeGatewayAdapterById("alibaba");
+  assert.equal(alibaba.defaultAuthMode, "auth-token");
+  assert.equal(
+    alibaba.normalizeBaseUrl?.("https://token-plan.ap-southeast-1.maas.aliyuncs.com"),
+    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic",
+  );
+  assert.equal(
+    alibaba.normalizeBaseUrl?.("https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/"),
+    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic",
+  );
+  assert.equal(
+    alibaba.normalizeBaseUrl?.("https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic/v1/"),
+    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic",
+  );
+  assert.equal(
+    alibaba.normalizeBaseUrl?.("https://coding-intl.dashscope.aliyuncs.com"),
+    "https://coding-intl.dashscope.aliyuncs.com/apps/anthropic",
+  );
+
+  const starters = alibaba.getStarterModels?.() ?? [];
+  assert.ok(starters.length > 0);
+  assert.equal(starters[0]?.id, "qwen4-max-preview");
+  assert.ok(starters.every((m) => m.supportsEffort === false && (m.thinkingLevels?.length ?? 0) === 0));
+
+  // Primary /apps/anthropic/v1/models path
+  const primaryCalls = [];
+  const primaryRes = await alibaba.fetchModels?.({
+    baseUrl: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic",
+    authToken: "sk-sp-test",
+    authHeaderMode: "bearer",
+    extraHeaders: {},
+    fetchImpl: async (url, init) => {
+      primaryCalls.push({ url: String(url), headers: init?.headers });
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: "wan-t2v-plus" },
+            { id: "qwen4-max-preview" },
+            { id: "deepseek-v4.1-flash" },
+          ],
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(primaryRes?.ok, true);
+  assert.deepEqual(primaryCalls.map((c) => c.url), [
+    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic/v1/models",
+  ]);
+  assert.equal(primaryRes?.models.some((m) => m.id === "wan-t2v-plus"), false);
+  assert.equal(primaryRes?.models.some((m) => m.id === "qwen4-max-preview"), true);
+  assert.equal(primaryRes?.models.some((m) => m.id === "deepseek-v4.1-flash"), true);
+
+  // 404 fallback to same-origin OpenAI models path (maas -> /compatible-mode/v1/models, coding-intl -> /v1/models)
+  const fallbackUrls = [];
+  const fallbackRes = await alibaba.fetchModels?.({
+    baseUrl: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic",
+    authToken: "sk-sp-test",
+    authHeaderMode: "bearer",
+    extraHeaders: {},
+    fetchImpl: async (url) => {
+      const u = String(url);
+      fallbackUrls.push(u);
+      if (u.endsWith("/apps/anthropic/v1/models")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      return new Response(
+        JSON.stringify({ data: [{ id: "glm-5.4" }, { id: "qwen3.8-flash" }] }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(fallbackRes?.ok, true);
+  assert.deepEqual(fallbackUrls, [
+    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic/v1/models",
+    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/models",
+  ]);
+
+  const dashUrls = [];
+  const dashRes = await alibaba.fetchModels?.({
+    baseUrl: "https://coding-intl.dashscope.aliyuncs.com/apps/anthropic",
+    authToken: "sk-sp-test",
+    authHeaderMode: "bearer",
+    extraHeaders: {},
+    fetchImpl: async (url) => {
+      const u = String(url);
+      dashUrls.push(u);
+      if (u.endsWith("/apps/anthropic/v1/models")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      return new Response(JSON.stringify({ data: [{ id: "qwen4-max-preview" }] }), { status: 200 });
+    },
+  });
+  assert.equal(dashRes?.ok, true);
+  assert.deepEqual(dashUrls, [
+    "https://coding-intl.dashscope.aliyuncs.com/apps/anthropic/v1/models",
+    "https://coding-intl.dashscope.aliyuncs.com/v1/models",
+  ]);
+
+  const bal = await alibaba.fetchBalance?.({
+    baseUrl: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic",
+    authToken: "sk-sp-test",
+    authHeaderMode: "bearer",
+    extraHeaders: {},
+    fetchImpl: async () => {
+      throw new Error("Should not be called");
+    },
+  });
+  assert.equal(bal?.available, false);
+  assert.equal(bal?.unsupported, true);
+
+  assert.equal(
+    alibaba.pickTitleModel?.(
+      [
+        { id: "qwen4-max-preview", label: "Qwen4 Max Preview", supportsEffort: false },
+        { id: "qwen3.8-flash", label: "Qwen3.8 Flash", supportsEffort: false },
+        { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash", supportsEffort: false },
+      ],
+      "qwen4-max-preview",
+    ),
+    "deepseek-v4.1-flash",
+  );
 });

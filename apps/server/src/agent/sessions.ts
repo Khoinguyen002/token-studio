@@ -2682,6 +2682,7 @@ export class AgentSessionManager {
               upstreamBaseUrl: claudeCreds.baseUrl,
               authHeaderMode: claudeCreds.authHeaderMode,
               extraHeaders: claudeCreds.extraHeaders,
+              nightDiscountEnabled: claudeCreds.providerId === "alibaba",
               turnAbortSignal: abortController.signal,
             })
           : undefined;

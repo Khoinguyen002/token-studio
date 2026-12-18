@@ -1143,7 +1143,8 @@ export class LlmProxyManager {
         streaming,
         startedAt,
         nightDiscountActive:
-          entry.adapterId === "codex" && entry.nightDiscountEnabled !== false
+          (entry.adapterId === "codex" && entry.nightDiscountEnabled !== false) ||
+          (entry.adapterId === "claude-code" && entry.nightDiscountEnabled === true)
             ? isNightDiscountActive()
             : false,
         requestHeaders: redactValue(redactedCapturedHeaders, this.redactContext),

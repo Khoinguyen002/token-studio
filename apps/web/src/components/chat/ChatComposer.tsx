@@ -2922,7 +2922,7 @@ export const ChatComposer = memo(function ChatComposer({
                             <div>
                               {!claudeCodeStatus.installed
                                 ? "Cài `@anthropic-ai/claude-code` trên Hub host rồi cấu hình Base URL & Auth Token để dùng Anthropic Compat."
-                                : "Thêm profile OpenRouter / Stali / Gamikey / Anthropic trong Settings để dùng Anthropic Compat."}
+                                : "Thêm profile OpenRouter / Alibaba Token Plan / Stali / Gamikey / Anthropic trong Settings để dùng Anthropic Compat."}
                             </div>
                             <Button
                               variant="coastal"

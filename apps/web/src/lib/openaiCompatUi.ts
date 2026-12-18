@@ -95,6 +95,8 @@ export function detectClientOpenAiCompatProviderId(
   try {
     const host = new URL(origin).hostname.toLowerCase();
     if (
+      host === "maas.aliyuncs.com" ||
+      host.endsWith(".maas.aliyuncs.com") ||
       host === "dashscope.aliyuncs.com" ||
       host.endsWith(".dashscope.aliyuncs.com") ||
       host === "dashscope-intl.aliyuncs.com" ||

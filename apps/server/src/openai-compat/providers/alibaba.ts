@@ -106,6 +106,7 @@ export const alibabaAdapter: OpenAiCompatGatewayAdapter = {
   description: "Alibaba Cloud Model Studio Coding Plan (Responses API + Night Discount)",
   defaultBaseUrl: TOKEN_PLAN_ENDPOINTS.openaiBaseUrl,
   domains: [
+    "maas.aliyuncs.com",
     "dashscope.aliyuncs.com",
     "dashscope-intl.aliyuncs.com",
     "coding-intl.dashscope.aliyuncs.com",
@@ -130,7 +131,9 @@ export const alibabaAdapter: OpenAiCompatGatewayAdapter = {
       const parsed = new URL(base);
       const host = parsed.hostname.toLowerCase();
       if (domainMatchesHost(this.domains, host) && (parsed.pathname === "" || parsed.pathname === "/")) {
-        return `${parsed.origin}/v1`;
+        return domainMatchesHost(["maas.aliyuncs.com"], host)
+          ? `${parsed.origin}/compatible-mode/v1`
+          : `${parsed.origin}/v1`;
       }
     } catch {
       // validator handles invalid URL

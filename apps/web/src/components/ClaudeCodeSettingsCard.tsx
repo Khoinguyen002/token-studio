@@ -235,7 +235,14 @@ function pickInitialCreatePreset(
   existingIds: Set<string>,
   existingProviderIds: Set<ClaudeProviderId>,
 ): ClaudeProviderPreset {
-  const preferredOrder: ClaudeProviderId[] = ["openrouter", "stali", "gamikey", "anthropic", "custom"];
+  const preferredOrder: ClaudeProviderId[] = [
+    "openrouter",
+    "alibaba",
+    "stali",
+    "gamikey",
+    "anthropic",
+    "custom",
+  ];
   for (const id of preferredOrder) {
     if (!existingProviderIds.has(id) && !existingIds.has(id)) {
       const found = presets.find((p) => p.id === id);
@@ -360,6 +367,12 @@ function ClaudeProfileEditor({
   }, [models, modelFilter]);
 
   const applyPreset = (preset: ClaudeProviderPreset) => {
+    const prevOrigin = tryGetClaudeBaseOrigin(baseUrl);
+    const nextUrl = preset.defaultBaseUrl || (mode === "create" ? "" : baseUrl);
+    const nextOrigin = tryGetClaudeBaseOrigin(nextUrl);
+    if (prevOrigin && (!nextOrigin || prevOrigin !== nextOrigin)) {
+      setAuthTokenInput("");
+    }
     setDirty(true);
     setTestResult(null);
     setProviderId(preset.id);
@@ -484,7 +497,9 @@ function ClaudeProfileEditor({
         baseUrl: baseUrl.trim(),
         ...(authTokenInput.trim() ? { authToken: authTokenInput.trim() } : {}),
         authMode,
-        model: defaultModel || undefined,
+        ...(mode === "edit" || modelsCustomized || providerId === "custom"
+          ? { model: defaultModel || undefined }
+          : {}),
       });
       setTestResult(res);
     } catch (err) {
@@ -843,7 +858,7 @@ function ClaudeProfileEditor({
               setLabelManuallyEdited(true);
               setDirty(true);
             }}
-            placeholder="vd: OpenRouter, Stali, Anthropic Official..."
+            placeholder="vd: OpenRouter, Alibaba Token Plan, Stali, Anthropic Official..."
             className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
           />
         </div>
@@ -909,7 +924,7 @@ function ClaudeProfileEditor({
                   setDirty(true);
                   setTestResult(null);
                 }}
-                placeholder="https://openrouter.ai/api hoặc https://api.stali.vn"
+                placeholder="https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic hoặc https://openrouter.ai/api"
                 autoComplete="off"
                 className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
               />
@@ -1471,7 +1486,7 @@ export function ClaudeCodeSettingsCard({
               )}
             </div>
             <p className="text-[10.5px] text-zinc-500 mt-0.5">
-              Claude Code CLI · Đa profile (Anthropic, OpenRouter, Stali, Gamikey, Custom Proxy)
+              Claude Code CLI · Đa profile (Anthropic, Alibaba Token Plan, OpenRouter, Stali, Gamikey, Custom Proxy)
             </p>
           </div>
         </div>
