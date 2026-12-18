@@ -192,11 +192,10 @@ function QuotaBanner({ quota, compact = false }: { quota: ClaudeCodeQuota; compa
           </span>
           {showSpentSuffix && (
             <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
-              (đã dùng {formatClaudeQuotaAmount(quota.spentUsd, quota)}
+              đã dùng {formatClaudeQuotaAmount(quota.spentUsd, quota)}
               {keyClampedByAccount
                 ? ` · key còn ${formatClaudeQuotaAmount(quota.keyRemainingUsd, quota)}`
                 : ""}
-              )
             </span>
           )}
         </div>

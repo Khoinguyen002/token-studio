@@ -183,11 +183,10 @@ function OpenAiCompatQuotaBanner({
               {formatOpenAiCompatQuotaHeadline(quota)}
               {typeof quota.remainingUsd === "number" && typeof quota.spentUsd === "number" && (
                 <span className="text-[10.5px] text-zinc-400 font-normal ml-1.5">
-                  (đã dùng {formatOpenAiCompatQuotaAmount(quota.spentUsd, quota)}
+                  đã dùng {formatOpenAiCompatQuotaAmount(quota.spentUsd, quota)}
                   {keyClampedByAccount
                     ? ` · key còn ${formatOpenAiCompatQuotaAmount(quota.keyRemainingUsd, quota)}`
                     : ""}
-                  )
                 </span>
               )}
             </span>

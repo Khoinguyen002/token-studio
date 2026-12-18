@@ -229,7 +229,7 @@ export function formatClaudeQuotaAccountSummary(quota: ClaudeCodeQuota): string 
   ) {
     return null;
   }
-  return `Account: ${formatClaudeQuotaAmount(quota.accountRemainingUsd, quota)}`;
+  return `Balance: ${formatClaudeQuotaAmount(quota.accountRemainingUsd, quota)}`;
 }
 
 export function formatClaudeQuotaReset(

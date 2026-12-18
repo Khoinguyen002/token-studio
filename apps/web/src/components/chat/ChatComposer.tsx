@@ -3497,11 +3497,10 @@ export const ChatComposer = memo(function ChatComposer({
                                           {formatClaudeQuotaHeadline(q)}
                                           {hasRemAndSpent && (
                                             <span className="text-[10px] text-zinc-500 ml-1">
-                                              (đã dùng {formatClaudeQuotaAmount(q.spentUsd, q)}
+                                              đã dùng {formatClaudeQuotaAmount(q.spentUsd, q)}
                                               {keyClampedByAccount
                                                 ? ` · key còn ${formatClaudeQuotaAmount(q.keyRemainingUsd, q)}`
                                                 : ""}
-                                              )
                                             </span>
                                           )}
                                         </span>
@@ -3759,12 +3758,11 @@ export const ChatComposer = memo(function ChatComposer({
                                           {formatOpenAiCompatQuotaHeadline(q)}
                                           {hasRemAndSpent && (
                                             <span className="text-[10px] text-zinc-500 ml-1">
-                                              (đã dùng{" "}
+                                              đã dùng{" "}
                                               {formatOpenAiCompatQuotaAmount(q.spentUsd, q)}
                                               {keyClampedByAccount
                                                 ? ` · key còn ${formatOpenAiCompatQuotaAmount(q.keyRemainingUsd, q)}`
                                                 : ""}
-                                              )
                                             </span>
                                           )}
                                         </span>
