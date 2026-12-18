@@ -11,6 +11,7 @@ export function useVisualViewport(): void {
     const root = document.documentElement;
     let rafId = 0;
     let resetTimerId = 0;
+    let focusResetTimerIds: number[] = [];
 
     // Mobile browsers can auto-scroll an overflow-hidden app shell horizontally when a
     // focused input/textarea sits near the edge (e.g. composer on Android). That leaves
@@ -22,14 +23,22 @@ export function useVisualViewport(): void {
         document.documentElement,
         document.body,
         document.getElementById("root"),
-        document.querySelector(".app-viewport-fixed"),
+        ...Array.from(document.querySelectorAll<HTMLElement>(".app-viewport-fixed")),
       ].filter((node): node is HTMLElement => Boolean(node));
 
     const resetHorizontalOffset = () => {
+      const vv = window.visualViewport;
+      // Never fight an intentional pinch-zoom.
+      if (vv && vv.scale > 1.02) return;
       if (window.scrollX !== 0) window.scrollTo(0, window.scrollY);
       for (const node of getShellNodes()) {
         if (node.scrollLeft !== 0) node.scrollLeft = 0;
       }
+    };
+
+    const clearFocusResetTimers = () => {
+      for (const id of focusResetTimerIds) window.clearTimeout(id);
+      focusResetTimerIds = [];
     };
 
     const applyMetrics = () => {
@@ -61,7 +70,8 @@ export function useVisualViewport(): void {
           active instanceof HTMLTextAreaElement ||
           active instanceof HTMLSelectElement ||
           (active instanceof HTMLElement && active.isContentEditable);
-        if (!isFormControl && (window.scrollY !== 0 || window.scrollX !== 0)) {
+        const zoomed = Boolean(window.visualViewport && window.visualViewport.scale > 1.02);
+        if (!isFormControl && !zoomed && (window.scrollY !== 0 || window.scrollX !== 0)) {
           window.scrollTo(0, 0);
         }
         resetHorizontalOffset();
@@ -72,22 +82,28 @@ export function useVisualViewport(): void {
     applyMetrics();
 
     const handleScroll = () => {
-      const vv = window.visualViewport;
-      if (!vv || vv.scale <= 1.02) {
-        resetHorizontalOffset();
-      }
+      resetHorizontalOffset();
       scheduleUpdate();
     };
 
     const handleShellScroll = () => {
-      const vv = window.visualViewport;
-      if (!vv || vv.scale <= 1.02) resetHorizontalOffset();
+      resetHorizontalOffset();
+    };
+
+    const handleCaptureScroll = (event: Event) => {
+      const target = event.target;
+      if (target instanceof HTMLElement && target.classList.contains("app-viewport-fixed")) {
+        resetHorizontalOffset();
+      }
     };
 
     const handleFocusIn = () => {
       // Keyboard open animation can shift the shell after focus; reset a couple of frames later.
-      window.setTimeout(resetHorizontalOffset, 80);
-      window.setTimeout(resetHorizontalOffset, 300);
+      clearFocusResetTimers();
+      focusResetTimerIds = [
+        window.setTimeout(resetHorizontalOffset, 80),
+        window.setTimeout(resetHorizontalOffset, 300),
+      ];
     };
 
     const shellNodes = getShellNodes();
@@ -99,6 +115,7 @@ export function useVisualViewport(): void {
     window.addEventListener("focusout", handleFocusOut);
     window.addEventListener("focusin", handleFocusIn, true);
     window.addEventListener("scroll", handleScroll, { passive: true });
+    document.addEventListener("scroll", handleCaptureScroll, true);
     for (const node of shellNodes) {
       node.addEventListener("scroll", handleShellScroll, { passive: true });
     }
@@ -106,6 +123,7 @@ export function useVisualViewport(): void {
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
       if (resetTimerId) window.clearTimeout(resetTimerId);
+      clearFocusResetTimers();
       vv?.removeEventListener("resize", scheduleUpdate);
       vv?.removeEventListener("scroll", scheduleUpdate);
       window.removeEventListener("resize", scheduleUpdate);
@@ -113,6 +131,7 @@ export function useVisualViewport(): void {
       window.removeEventListener("focusout", handleFocusOut);
       window.removeEventListener("focusin", handleFocusIn, true);
       window.removeEventListener("scroll", handleScroll);
+      document.removeEventListener("scroll", handleCaptureScroll, true);
       for (const node of shellNodes) {
         node.removeEventListener("scroll", handleShellScroll);
       }

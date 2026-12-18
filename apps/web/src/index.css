@@ -126,7 +126,7 @@ body,
 }
 
 /* Mobile Safari/Chrome auto-zoom on focus when form controls render below 16px.\n   The 14.5px mobile root makes text-base = 14.5px, so enforce 16px on controls. */
-@media (max-width: 767px) {
+@media (max-width: 767px), (pointer: coarse) {
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
   textarea,
   select,
