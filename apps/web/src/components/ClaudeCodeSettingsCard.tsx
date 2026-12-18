@@ -1,3 +1,4 @@
+import { describeClaudePricing } from "@studio/protocol";
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import {
   DEFAULT_CLAUDE_CODE_MODELS,
@@ -49,34 +50,14 @@ function formatContextShort(tokens?: number): string {
   return `${Math.round(tokens / 1_000)}k`;
 }
 
-function formatPriceUsd(val: number): string {
-  if (val === 0) return "$0";
-  if (Number.isInteger(val)) return `$${val}`;
-  const str = Number(val.toFixed(6)).toString();
-  const dotIdx = str.indexOf(".");
-  if (dotIdx >= 0 && str.length - dotIdx - 1 === 1) {
-    return `$${val.toFixed(2)}`;
-  }
-  return `$${str}`;
+function formatPricingLine(pricing?: ClaudeCodeModelPricing): string | null {
+  return describeClaudePricing(pricing)?.full ?? null;
 }
 
-function formatPricingLine(pricing?: ClaudeCodeModelPricing): string | null {
-  if (!pricing) return null;
-  const parts: string[] = [];
-  if (pricing.inputPerMillion !== undefined) {
-    parts.push(`In ${formatPriceUsd(pricing.inputPerMillion)}`);
-  }
-  if (pricing.outputPerMillion !== undefined) {
-    parts.push(`Out ${formatPriceUsd(pricing.outputPerMillion)}`);
-  }
-  if (pricing.cacheReadPerMillion !== undefined) {
-    parts.push(`Cache ${formatPriceUsd(pricing.cacheReadPerMillion)}`);
-  }
-  if (pricing.cacheWritePerMillion !== undefined) {
-    parts.push(`Write ${formatPriceUsd(pricing.cacheWritePerMillion)}`);
-  }
-  return parts.length > 0 ? `${parts.join(" · ")} /1M` : null;
-}
+const PRICING_SOURCE_LABELS: Record<string, string> = {
+  "gamikey-web": " từ Gamikey",
+  "stali-web": " từ Stali",
+};
 
 function formatQuotaMoney(val?: number | null): string {
   if (typeof val !== "number" || !Number.isFinite(val)) return "—";
@@ -236,11 +217,14 @@ export function ClaudeCodeSettingsCard({
     setDefaultModel(status.defaultModel || status.models[0]?.id || "claude-sonnet-4-6");
   }, [status, dirty]);
 
-  const applyPreset = (preset: "gamikey" | "anthropic") => {
+  const applyPreset = (preset: "gamikey" | "stali" | "anthropic") => {
     setDirty(true);
     setTestResult(null);
     if (preset === "gamikey") {
       setBaseUrl("https://ai.gamikey.com");
+      setAuthMode("auth-token");
+    } else if (preset === "stali") {
+      setBaseUrl("https://api.stali.vn");
       setAuthMode("auth-token");
     } else {
       setBaseUrl("https://api.anthropic.com");
@@ -406,7 +390,7 @@ export function ClaudeCodeSettingsCard({
       }
       const pricedNote =
         typeof res.pricedModelsCount === "number" && res.pricedModelsCount > 0
-          ? ` (${res.pricedModelsCount} model có giá${res.pricingSource === "gamikey-web" ? " từ Gamikey" : ""})`
+          ? ` (${res.pricedModelsCount} model có giá${(res.pricingSource && PRICING_SOURCE_LABELS[res.pricingSource]) || ""})`
           : "";
       onToast(
         addedCount > 0 || updatedCount > 0
@@ -526,7 +510,7 @@ export function ClaudeCodeSettingsCard({
               )}
             </div>
             <p className="text-[10.5px] text-zinc-500 mt-0.5">
-              Claude Code CLI + Anthropic / Gamikey API token + Hub MCP &amp; Log Inspector
+              Claude Code CLI + Anthropic / Gamikey / Stali API token + Hub MCP &amp; Log Inspector
             </p>
           </div>
         </div>
@@ -566,6 +550,13 @@ export function ClaudeCodeSettingsCard({
           </button>
           <button
             type="button"
+            onClick={() => applyPreset("stali")}
+            className="px-2 py-0.5 rounded-full bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-emerald-200 transition-colors"
+          >
+            Stali (api.stali.vn)
+          </button>
+          <button
+            type="button"
             onClick={() => applyPreset("anthropic")}
             className="px-2 py-0.5 rounded-full bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-zinc-300 transition-colors"
           >
@@ -591,7 +582,7 @@ export function ClaudeCodeSettingsCard({
                 setDirty(true);
                 setTestResult(null);
               }}
-              placeholder="https://ai.gamikey.com"
+              placeholder="https://api.stali.vn"
               autoComplete="off"
               className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
             />

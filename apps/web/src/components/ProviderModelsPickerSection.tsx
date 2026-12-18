@@ -1,3 +1,4 @@
+import { describeClaudePricing } from "@studio/protocol";
 import alibabaLogo from "@lobehub/icons-static-svg/icons/alibabacloud-color.svg";
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
@@ -112,33 +113,8 @@ function formatContextShort(tokens?: number): string | undefined {
   return `${Math.round(tokens / 1_000)}k`;
 }
 
-function formatPriceUsd(val: number): string {
-  if (val === 0) return "$0";
-  if (Number.isInteger(val)) return `$${val}`;
-  const str = Number(val.toFixed(6)).toString();
-  const dotIdx = str.indexOf(".");
-  if (dotIdx >= 0 && str.length - dotIdx - 1 === 1) {
-    return `$${val.toFixed(2)}`;
-  }
-  return `$${str}`;
-}
-
 function formatCompactPricing(pricing?: ClaudeCodeModelPricing): string | undefined {
-  if (!pricing) return undefined;
-  const parts: string[] = [];
-  if (pricing.inputPerMillion !== undefined) {
-    parts.push(`In ${formatPriceUsd(pricing.inputPerMillion)}`);
-  }
-  if (pricing.outputPerMillion !== undefined) {
-    parts.push(`Out ${formatPriceUsd(pricing.outputPerMillion)}`);
-  }
-  if (pricing.cacheReadPerMillion !== undefined) {
-    parts.push(`Cache ${formatPriceUsd(pricing.cacheReadPerMillion)}`);
-  }
-  if (pricing.cacheWritePerMillion !== undefined) {
-    parts.push(`Write ${formatPriceUsd(pricing.cacheWritePerMillion)}`);
-  }
-  return parts.length > 0 ? parts.join(" · ") : undefined;
+  return describeClaudePricing(pricing)?.full ?? undefined;
 }
 
 const EMPTY_DIRTY: Record<ConcurrencyProviderKey, boolean> = {

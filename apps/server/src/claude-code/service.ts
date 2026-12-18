@@ -51,6 +51,7 @@ const TITLE_TIMEOUT_MS = 15_000;
 const TITLE_MAX_TOKENS = 512;
 const TITLE_LIGHTWEIGHT_RE = /haiku|fast|lite|flash/i;
 const GAMIKEY_PRICING_URL = "https://gamikey.com/ai-api/bang-gia";
+const STALI_PRICING_URL = "https://api.stali.vn/vi/pricing";
 
 const IMAGE_EXT_MIMES: Record<string, string> = {
   ".png": "image/png",
@@ -148,18 +149,24 @@ export function sanitizeClaudePricing(
   const outputPerMillion = finiteNonNegative(raw.outputPerMillion);
   const cacheReadPerMillion = finiteNonNegative(raw.cacheReadPerMillion);
   const cacheWritePerMillion = finiteNonNegative(raw.cacheWritePerMillion);
+  const perRequest = finiteNonNegative(raw.perRequest);
+  const minChargePerCall = finiteNonNegative(raw.minChargePerCall);
   if (
     inputPerMillion === undefined &&
     outputPerMillion === undefined &&
     cacheReadPerMillion === undefined &&
-    cacheWritePerMillion === undefined
+    cacheWritePerMillion === undefined &&
+    perRequest === undefined
   ) {
     return undefined;
   }
   const currency =
     typeof raw.currency === "string" && raw.currency.trim() ? raw.currency.trim() : "USD";
   const source =
-    raw.source === "api" || raw.source === "gamikey-web" || raw.source === "manual"
+    raw.source === "api" ||
+    raw.source === "gamikey-web" ||
+    raw.source === "stali-web" ||
+    raw.source === "manual"
       ? raw.source
       : undefined;
   return {
@@ -167,6 +174,8 @@ export function sanitizeClaudePricing(
     ...(outputPerMillion !== undefined ? { outputPerMillion } : {}),
     ...(cacheReadPerMillion !== undefined ? { cacheReadPerMillion } : {}),
     ...(cacheWritePerMillion !== undefined ? { cacheWritePerMillion } : {}),
+    ...(perRequest !== undefined ? { perRequest } : {}),
+    ...(minChargePerCall !== undefined ? { minChargePerCall } : {}),
     currency,
     ...(source ? { source } : {}),
   };
@@ -255,6 +264,102 @@ export function parseGamikeyPricingHtml(
     });
   }
   return out;
+}
+
+type ClaudePricingEntry = { pricing: ClaudeCodeModelPricing; contextWindow?: number };
+
+function stripHtmlTags(raw: string): string {
+  return decodeHtmlEntities(raw.replace(/<[^>]*>/g, " ").replace(/\s+/g, " "));
+}
+
+/** Stali amounts use Vietnamese thousands separators: "37.700 ST/1M tok", "1.200 ST/req", "400 ST". */
+export function parseStaliAmount(raw: string): number | undefined {
+  const m = /\d[\d.,]*/.exec(raw);
+  if (!m) return undefined;
+  const n = Number(m[0].replace(/\./g, "").replace(",", "."));
+  return Number.isFinite(n) && n >= 0 ? roundPrice(n) : undefined;
+}
+
+/**
+ * Parses the server-rendered table on https://api.stali.vn/vi/pricing.
+ * Columns: Model ID | Tên hiển thị | Họ model | Đơn vị | Đơn giá (ST) | Sàn tối thiểu | Context | API.
+ * Stali charges ONE flat price per 1M tokens (input/output/cache combined), so it is mirrored into
+ * all four per-million fields. `req/*` rows are priced per call. 1 ST = 1 VND.
+ */
+export function parseStaliPricingHtml(html: string): Map<string, ClaudePricingEntry> {
+  const out = new Map<string, ClaudePricingEntry>();
+  if (!html) return out;
+  const rowRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  const cellRe = /<td\b[^>]*>([\s\S]*?)<\/td>/gi;
+  for (const row of html.matchAll(rowRe)) {
+    const cells = [...(row[1] ?? "").matchAll(cellRe)].map((c) => stripHtmlTags(c[1] ?? ""));
+    if (cells.length < 7) continue;
+    const [id, , , unit = "", priceRaw = "", minRaw = "", ctxRaw = ""] = cells;
+    if (!id || !/^[a-z0-9][\w./:-]*$/i.test(id)) continue;
+    const price = parseStaliAmount(priceRaw);
+    if (price === undefined) continue;
+    const isPerRequest = /lượt|\/\s*req/i.test(`${unit} ${priceRaw}`);
+    const minCharge = parseStaliAmount(minRaw);
+    const pricing = sanitizeClaudePricing(
+      isPerRequest
+        ? { perRequest: price, currency: "VND", source: "stali-web" }
+        : {
+            inputPerMillion: price,
+            outputPerMillion: price,
+            cacheReadPerMillion: price,
+            cacheWritePerMillion: price,
+            ...(minCharge !== undefined ? { minChargePerCall: minCharge } : {}),
+            currency: "VND",
+            source: "stali-web",
+          },
+    );
+    if (!pricing) continue;
+    const contextWindow = parseContextLabel(ctxRaw);
+    out.set(id, { pricing, ...(contextWindow ? { contextWindow } : {}) });
+  }
+  return out;
+}
+
+export interface ClaudeProviderAdapter {
+  id: "gamikey" | "stali";
+  label: string;
+  /** Root domains; subdomains match too. */
+  domains: string[];
+  pricingUrl: string;
+  parsePricingHtml: (html: string) => Map<string, ClaudePricingEntry>;
+  /** "none" = no balance API (Stali only signals HTTP 402 when credit runs out). */
+  balance: "gamikey" | "none";
+}
+
+export const CLAUDE_PROVIDER_ADAPTERS: readonly ClaudeProviderAdapter[] = [
+  {
+    id: "gamikey",
+    label: "Gamikey",
+    domains: ["gamikey.com"],
+    pricingUrl: GAMIKEY_PRICING_URL,
+    parsePricingHtml: parseGamikeyPricingHtml,
+    balance: "gamikey",
+  },
+  {
+    id: "stali",
+    label: "Stali",
+    domains: ["stali.vn"],
+    pricingUrl: STALI_PRICING_URL,
+    parsePricingHtml: parseStaliPricingHtml,
+    balance: "none",
+  },
+];
+
+export function resolveClaudeProviderAdapter(baseUrl: string): ClaudeProviderAdapter | undefined {
+  let host: string;
+  try {
+    host = new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+  return CLAUDE_PROVIDER_ADAPTERS.find((a) =>
+    a.domains.some((d) => host === d || host.endsWith(`.${d}`)),
+  );
 }
 
 function assertValidHttpBaseUrl(raw: string): string {
@@ -536,7 +641,7 @@ export class ClaudeCodeService {
     version?: string;
     checkedAt: number;
   };
-  private cachedGamikeyPricing?: {
+  private cachedProviderPricing?: {
     fetchedAt: number;
     url: string;
     byLowerId: Map<string, { pricing: ClaudeCodeModelPricing; contextWindow?: number }>;
@@ -560,13 +665,11 @@ export class ClaudeCodeService {
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
-  private isGamikeyHost(baseUrl: string): boolean {
-    try {
-      const host = new URL(baseUrl).hostname.toLowerCase();
-      return host === "ai.gamikey.com" || host.endsWith(".gamikey.com");
-    } catch {
-      return false;
-    }
+  /** Host-matched provider; a pricing-page override (tests) falls back to the Gamikey parser. */
+  private pricingAdapterFor(baseUrl: string): ClaudeProviderAdapter | undefined {
+    const adapter = resolveClaudeProviderAdapter(baseUrl);
+    if (adapter) return adapter;
+    return this.pricingPageUrlOverride ? CLAUDE_PROVIDER_ADAPTERS[0] : undefined;
   }
 
   private isAnthropicOfficialHost(baseUrl: string): boolean {
@@ -593,16 +696,16 @@ export class ClaudeCodeService {
     return this.computeFingerprint(creds.baseUrl, creds.authToken, creds.authHeaderMode);
   }
 
-  private async loadGamikeyPricingMap(): Promise<
-    Map<string, { pricing: ClaudeCodeModelPricing; contextWindow?: number }>
-  > {
-    const url = this.pricingPageUrlOverride || GAMIKEY_PRICING_URL;
+  private async loadProviderPricingMap(
+    adapter: ClaudeProviderAdapter,
+  ): Promise<Map<string, ClaudePricingEntry>> {
+    const url = this.pricingPageUrlOverride || adapter.pricingUrl;
     if (
-      this.cachedGamikeyPricing &&
-      this.cachedGamikeyPricing.url === url &&
-      Date.now() - this.cachedGamikeyPricing.fetchedAt < PRICING_CACHE_TTL_MS
+      this.cachedProviderPricing &&
+      this.cachedProviderPricing.url === url &&
+      Date.now() - this.cachedProviderPricing.fetchedAt < PRICING_CACHE_TTL_MS
     ) {
-      return this.cachedGamikeyPricing.byLowerId;
+      return this.cachedProviderPricing.byLowerId;
     }
     try {
       const res = await this.fetchImpl(url, {
@@ -611,16 +714,16 @@ export class ClaudeCodeService {
         signal: AbortSignal.timeout(PRICING_TIMEOUT_MS),
       });
       if (!res.ok) {
-        return this.cachedGamikeyPricing?.url === url ? this.cachedGamikeyPricing.byLowerId : new Map();
+        return this.cachedProviderPricing?.url === url ? this.cachedProviderPricing.byLowerId : new Map();
       }
       const html = await res.text();
-      const parsed = parseGamikeyPricingHtml(html);
+      const parsed = adapter.parsePricingHtml(html);
       const byLowerId = new Map<string, { pricing: ClaudeCodeModelPricing; contextWindow?: number }>();
       for (const [id, entry] of parsed) {
         byLowerId.set(id.toLowerCase(), entry);
       }
       if (byLowerId.size > 0) {
-        this.cachedGamikeyPricing = {
+        this.cachedProviderPricing = {
           fetchedAt: Date.now(),
           url,
           byLowerId,
@@ -628,7 +731,7 @@ export class ClaudeCodeService {
       }
       return byLowerId;
     } catch {
-      return this.cachedGamikeyPricing?.url === url ? this.cachedGamikeyPricing.byLowerId : new Map();
+      return this.cachedProviderPricing?.url === url ? this.cachedProviderPricing.byLowerId : new Map();
     }
   }
 
@@ -714,12 +817,13 @@ export class ClaudeCodeService {
       ...(m.pricing ? { pricing: { ...m.pricing } } : {}),
     }));
 
+    const statusPricingAdapter = this.pricingAdapterFor(cc.baseUrl);
     if (
       this.isConfigured() &&
-      (this.isGamikeyHost(cc.baseUrl) || Boolean(this.pricingPageUrlOverride)) &&
+      statusPricingAdapter &&
       models.some((m) => !m.pricing)
     ) {
-      const pricingMap = await this.loadGamikeyPricingMap();
+      const pricingMap = await this.loadProviderPricingMap(statusPricingAdapter);
       if (pricingMap.size > 0) {
         let enrichedAny = false;
         for (const m of models) {
@@ -936,8 +1040,9 @@ export class ClaudeCodeService {
         };
       }
 
-      if (this.isGamikeyHost(creds.baseUrl) || Boolean(this.pricingPageUrlOverride)) {
-        const pricingMap = await this.loadGamikeyPricingMap();
+      const pricingAdapter = this.pricingAdapterFor(creds.baseUrl);
+      if (pricingAdapter) {
+        const pricingMap = await this.loadProviderPricingMap(pricingAdapter);
         if (pricingMap.size > 0) {
           for (const model of models) {
             const match = pricingMap.get(model.id.toLowerCase());
@@ -953,22 +1058,22 @@ export class ClaudeCodeService {
       }
 
       let hasApiPricing = false;
-      let hasWebPricing = false;
+      const webPricingSources = new Set<"gamikey-web" | "stali-web">();
       let pricedModelsCount = 0;
       for (const model of models) {
         if (!model.pricing) continue;
         pricedModelsCount += 1;
-        if (model.pricing.source === "api") hasApiPricing = true;
-        else if (model.pricing.source === "gamikey-web") hasWebPricing = true;
+        const src = model.pricing.source;
+        if (src === "api") hasApiPricing = true;
+        else if (src === "gamikey-web" || src === "stali-web") webPricingSources.add(src);
       }
+      const [onlyWebSource] = [...webPricingSources];
       const pricingSource: ClaudeCodeFetchModelsResult["pricingSource"] =
-        hasApiPricing && hasWebPricing
+        (hasApiPricing && webPricingSources.size > 0) || webPricingSources.size > 1
           ? "mixed"
           : hasApiPricing
             ? "api"
-            : hasWebPricing
-              ? "gamikey-web"
-              : null;
+            : (onlyWebSource ?? null);
 
       return {
         ok: true,
@@ -1033,6 +1138,15 @@ export class ClaudeCodeService {
 
     const promise = (async (): Promise<ClaudeCodeQuota> => {
       if (this.isAnthropicOfficialHost(creds.baseUrl)) {
+        return cacheIfCurrent({
+          available: false,
+          unsupported: true,
+          fetchedAt: Date.now(),
+        });
+      }
+
+      if (resolveClaudeProviderAdapter(creds.baseUrl)?.balance === "none") {
+        // e.g. Stali: no balance API — running out of credit only surfaces as HTTP 402 on requests.
         return cacheIfCurrent({
           available: false,
           unsupported: true,

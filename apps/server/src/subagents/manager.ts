@@ -121,7 +121,8 @@ function normalizeProviderAlias(
     s === "claude_code" ||
     s === "claude" ||
     s === "anthropic" ||
-    s === "gamikey"
+    s === "gamikey" ||
+    s === "stali"
   ) {
     return "claude-code";
   }

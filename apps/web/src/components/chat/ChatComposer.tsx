@@ -1,3 +1,4 @@
+import { describeClaudePricing } from "@studio/protocol";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
@@ -2543,7 +2544,7 @@ export const ChatComposer = memo(function ChatComposer({
                             <div>
                               {!claudeCodeStatus.installed
                                 ? "Cài `@anthropic-ai/claude-code` trên Hub host rồi cấu hình Base URL & Auth Token để dùng Claude Code."
-                                : "Nhập Base URL (vd: https://ai.gamikey.com) & Auth Token trong Settings để dùng Claude Code."}
+                                : "Nhập Base URL (vd: https://api.stali.vn hoặc https://ai.gamikey.com) & Auth Token trong Settings để dùng Claude Code."}
                             </div>
                             <Button
                               variant="coastal"
@@ -2657,36 +2658,17 @@ export const ChatComposer = memo(function ChatComposer({
                                   ? `${Number((m.contextWindow / 1_000_000).toFixed(2))}M`
                                   : `${Math.round(m.contextWindow / 1_000)}k`
                                 : "200k";
-                              const pricingParts = m.pricing
-                                ? [
-                                    m.pricing.inputPerMillion !== undefined
-                                      ? `In $${m.pricing.inputPerMillion}`
-                                      : null,
-                                    m.pricing.outputPerMillion !== undefined
-                                      ? `Out $${m.pricing.outputPerMillion}`
-                                      : null,
-                                    m.pricing.cacheReadPerMillion !== undefined
-                                      ? `Cache $${m.pricing.cacheReadPerMillion}`
-                                      : null,
-                                    m.pricing.cacheWritePerMillion !== undefined
-                                      ? `Write $${m.pricing.cacheWritePerMillion}`
-                                      : null,
-                                  ].filter(Boolean)
-                                : [];
+                              const pricingDesc = describeClaudePricing(m.pricing);
                               const titleText = disabled
                                 ? "Đang chạy turn — chờ hoàn tất để chuyển sang Claude Code"
                                 : [
                                     m.description || m.id,
                                     `Context ${ctxShort}`,
-                                    pricingParts.length > 0 ? `${pricingParts.join(" · ")} /1M` : null,
+                                    pricingDesc?.full ?? null,
                                   ]
                                     .filter(Boolean)
                                     .join(" · ");
-                              const shortPrice =
-                                m.pricing?.inputPerMillion !== undefined &&
-                                m.pricing?.outputPerMillion !== undefined
-                                  ? `$${Number(m.pricing.inputPerMillion.toFixed(2))}/$${Number(m.pricing.outputPerMillion.toFixed(2))}`
-                                  : null;
+                              const shortPrice = pricingDesc?.short ?? null;
                               return (
                                 <div
                                   key={`claude-code:${m.id}`}

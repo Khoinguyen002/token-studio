@@ -31,10 +31,60 @@ export const ClaudeCodeModelPricingSchema = z.object({
   outputPerMillion: z.number().min(0).optional(),
   cacheReadPerMillion: z.number().min(0).optional(),
   cacheWritePerMillion: z.number().min(0).optional(),
+  /** Flat price per call (Stali `req/*` lane). */
+  perRequest: z.number().min(0).optional(),
+  /** Minimum charge per call (Stali "Sàn tối thiểu"). */
+  minChargePerCall: z.number().min(0).optional(),
   currency: z.string().trim().min(1).max(20).optional(),
-  source: z.enum(["api", "gamikey-web", "manual"]).optional(),
+  source: z.enum(["api", "gamikey-web", "stali-web", "manual"]).optional(),
 });
 export type ClaudeCodeModelPricing = z.infer<typeof ClaudeCodeModelPricingSchema>;
+
+/** Formats one price amount. VND/ST (Stali: 1 ST = 1 VND) renders as "7.700 ST", USD as "$3". */
+export function formatClaudePriceAmount(val: number, currency?: string): string {
+  const cur = (currency || "USD").trim().toUpperCase();
+  if (cur === "VND" || cur === "ST") {
+    return `${Math.round(val).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".")} ST`;
+  }
+  if (val === 0) return "$0";
+  if (Number.isInteger(val)) return `$${val}`;
+  const str = Number(val.toFixed(6)).toString();
+  const dotIdx = str.indexOf(".");
+  if (dotIdx >= 0 && str.length - dotIdx - 1 === 1) return `$${val.toFixed(2)}`;
+  return `$${str}`;
+}
+
+/**
+ * Human-readable pricing for model pickers.
+ * - `full`: tooltip / settings line ("In $3 · Out $15 /1M", "7.700 ST /1M (gộp in/out/cache) · sàn 100 ST", "1.200 ST/req").
+ * - `short`: compact chip ("$3/$15", "7.700 ST/1M", "1.200 ST/req").
+ */
+export function describeClaudePricing(
+  pricing?: ClaudeCodeModelPricing | null,
+): { full: string; short: string | null } | null {
+  if (!pricing) return null;
+  const fmt = (v: number) => formatClaudePriceAmount(v, pricing.currency);
+  const minNote =
+    pricing.minChargePerCall !== undefined && pricing.minChargePerCall > 0
+      ? ` · sàn ${fmt(pricing.minChargePerCall)}`
+      : "";
+  if (pricing.perRequest !== undefined) {
+    const s = `${fmt(pricing.perRequest)}/req`;
+    return { full: s, short: s };
+  }
+  const { inputPerMillion: i, outputPerMillion: o, cacheReadPerMillion: cr, cacheWritePerMillion: cw } = pricing;
+  if (i !== undefined && i === o && i === cr && i === cw) {
+    return { full: `${fmt(i)} /1M (gộp in/out/cache)${minNote}`, short: `${fmt(i)}/1M` };
+  }
+  const parts: string[] = [];
+  if (i !== undefined) parts.push(`In ${fmt(i)}`);
+  if (o !== undefined) parts.push(`Out ${fmt(o)}`);
+  if (cr !== undefined) parts.push(`Cache ${fmt(cr)}`);
+  if (cw !== undefined) parts.push(`Write ${fmt(cw)}`);
+  if (parts.length === 0) return null;
+  const short = i !== undefined && o !== undefined ? `${fmt(Number(i.toFixed(2)))}/${fmt(Number(o.toFixed(2)))}` : null;
+  return { full: `${parts.join(" · ")} /1M${minNote}`, short };
+}
 
 export const ClaudeCodeModelOptionSchema = z.object({
   id: z.string().trim().min(1).max(200),
@@ -155,7 +205,7 @@ export interface ClaudeCodeFetchModelsResult {
   models: ClaudeCodeModelOption[];
   latencyMs: number;
   httpStatus?: number;
-  pricingSource?: "api" | "gamikey-web" | "mixed" | null;
+  pricingSource?: "api" | "gamikey-web" | "stali-web" | "mixed" | null;
   pricedModelsCount?: number;
   error?: string;
 }
@@ -176,7 +226,7 @@ export function normalizeClaudeBaseUrl(raw: string): string {
 
 /**
  * Resolves the upstream authentication header mode based on `authMode` and hostname.
- * Official Anthropic endpoints use `x-api-key`, whereas third-party gateways (such as Gamikey)
+ * Official Anthropic endpoints use `x-api-key`, whereas third-party gateways (such as Gamikey / Stali)
  * expect `Authorization: Bearer <token>` via `ANTHROPIC_AUTH_TOKEN`.
  */
 export function resolveClaudeAuthHeaderMode(
