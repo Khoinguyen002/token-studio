@@ -31,19 +31,24 @@ test("formatClaudeQuotaAccountSummary shows OpenRouter account credits only when
   assert.equal(formatClaudeQuotaAccountSummary({ ...base, source: "stali" }), null);
 });
 
-test("formatClaudeQuotaReset formats OpenRouter reset interval and timestamp", () => {
-  assert.equal(formatClaudeQuotaReset({ limitReset: "weekly" }), "Reset weekly");
+test("formatClaudeQuotaReset formats compact relative reset countdown", () => {
+  assert.equal(formatClaudeQuotaReset({ limitReset: "weekly" }), null);
   assert.equal(formatClaudeQuotaReset({}), null);
-  const future = formatClaudeQuotaReset({
-    limitReset: "weekly",
-    resetsAt: new Date(Date.now() + 2 * 86_400_000).toISOString(),
-  });
-  assert.ok(future?.startsWith("Reset weekly: "));
-  assert.ok(future?.includes("còn 2 ngày"));
-  const past = formatClaudeQuotaReset({
-    limitReset: "weekly",
-    resetsAt: "2020-01-01T00:00:00.000Z",
-  });
-  assert.ok(past?.startsWith("Reset weekly: "));
-  assert.ok(past?.includes("đã reset"));
+  assert.equal(
+    formatClaudeQuotaReset({ resetsAt: new Date(Date.now() + 3 * 86_400_000 + 60_000).toISOString() }),
+    "Reset in 3d",
+  );
+  assert.equal(
+    formatClaudeQuotaReset({ resetsAt: new Date(Date.now() + 2 * 86_400_000 + 3 * 3_600_000 + 60_000).toISOString() }),
+    "Reset in 2d 3h",
+  );
+  assert.match(
+    formatClaudeQuotaReset({ resetsAt: new Date(Date.now() + 3_600_000 + 60_000).toISOString() }),
+    /^Reset in \d+h/,
+  );
+  assert.match(
+    formatClaudeQuotaReset({ resetsAt: new Date(Date.now() + 5 * 60_000).toISOString() }),
+    /^Reset in \d+m$/,
+  );
+  assert.equal(formatClaudeQuotaReset({ resetsAt: "2020-01-01T00:00:00.000Z" }), "Reset now");
 });

@@ -242,27 +242,20 @@ export function formatClaudeQuotaAccountSummary(quota: ClaudeCodeQuota): string 
 export function formatClaudeQuotaReset(
   quota: Pick<ClaudeCodeQuota, "limitReset" | "resetsAt">,
 ): string | null {
-  const interval = (quota.limitReset ?? "").trim().toLowerCase();
   const ms = quota.resetsAt ? Date.parse(quota.resetsAt) : NaN;
-  if (!interval && !Number.isFinite(ms)) return null;
-  const intervalLabel = interval ? ` ${interval}` : "";
-  if (!Number.isFinite(ms)) return `Reset${intervalLabel}`;
-  const d = new Date(ms);
+  if (!Number.isFinite(ms)) return null;
   const diffMs = ms - Date.now();
-  const dd = String(d.getDate()).padStart(2, "0");
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const yyyy = d.getFullYear();
-  const hh = String(d.getHours()).padStart(2, "0");
-  const min = String(d.getMinutes()).padStart(2, "0");
-  const diffMins = Math.ceil(diffMs / 60_000);
-  const diffDays = Math.ceil(diffMs / 86_400_000);
-  const suffix =
-    diffMs > 0
-      ? diffDays >= 1
-        ? ` (còn ${diffDays} ngày)`
-        : ` (còn ${Math.max(1, diffMins)} phút)`
-      : " (đã reset)";
-  return `Reset${intervalLabel}: ${hh}:${min} ${dd}/${mm}/${yyyy}${suffix}`;
+  if (diffMs <= 0) return "Reset now";
+  const totalMins = Math.max(1, Math.ceil(diffMs / 60_000));
+  if (totalMins < 60) return `Reset in ${totalMins}m`;
+  const days = Math.floor(diffMs / 86_400_000);
+  if (days >= 1) {
+    const hours = Math.floor((diffMs % 86_400_000) / 3_600_000);
+    return hours > 0 ? `Reset in ${days}d ${hours}h` : `Reset in ${days}d`;
+  }
+  const hours = Math.floor(diffMs / 3_600_000);
+  const mins = Math.floor((diffMs % 3_600_000) / 60_000);
+  return mins > 0 ? `Reset in ${hours}h ${mins}m` : `Reset in ${hours}h`;
 }
 
 export function formatClaudeQuotaExpiry(iso?: string | null): string | null {
