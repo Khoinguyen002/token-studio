@@ -1146,10 +1146,25 @@ export class ClaudeCodeService {
       this.bumpProfileRevision(profileId);
       this.persistProfilesToDisk();
 
+      const createdOrigin = tryGetUrlOrigin(baseUrl);
       this.loggerBus?.info(
         "agent",
         "claude_code.profile_created",
-        `Created Claude Code profile ${profileId} (${adapter.id}, baseUrl=${baseUrl})`,
+        `Created Claude Code profile ${profileId} (${adapter.id}, baseUrl=${createdOrigin ?? "(none)"})`,
+        {
+          adapterId: "claude-code",
+          data: {
+            profileId,
+            providerId: adapter.id,
+            label: created.label,
+            baseUrl: createdOrigin,
+            authMode: created.authMode ?? "auto",
+            authHeaderMode: dummyCreds.authHeaderMode,
+            defaultModel: created.defaultModel,
+            modelsCount: effectiveModels.length,
+            isDefault: this.config.claudeCode.defaultProfileId === profileId,
+          },
+        },
       );
       return this.getStatus({ profileId });
     });
@@ -1295,10 +1310,27 @@ export class ClaudeCodeService {
 
       this.persistProfilesToDisk();
 
+      const nextOrigin = tryGetUrlOrigin(nextCreds.baseUrl);
       this.loggerBus?.info(
         "agent",
         "claude_code.profile_updated",
-        `Updated Claude Code profile ${id} (provider=${nextCreds.providerId}, baseUrl=${nextCreds.baseUrl || "(none)"}, models=${existing.models.length}, defaultModel=${existing.defaultModel})`,
+        `Updated Claude Code profile ${id} (provider=${nextCreds.providerId}, baseUrl=${nextOrigin ?? "(none)"}, models=${existing.models.length}, defaultModel=${existing.defaultModel})`,
+        {
+          adapterId: "claude-code",
+          data: {
+            profileId: id,
+            providerId: nextCreds.providerId,
+            label: existing.label,
+            baseUrl: nextOrigin,
+            authMode: existing.authMode ?? "auto",
+            authHeaderMode: nextCreds.authHeaderMode,
+            modelsCount: existing.models.length,
+            defaultModel: existing.defaultModel,
+            baseUrlChanged: prevCreds.baseUrl !== nextCreds.baseUrl,
+            originChanged,
+            tokenChanged,
+          },
+        },
       );
       return this.getStatus({ profileId: id });
     });
@@ -1331,6 +1363,8 @@ export class ClaudeCodeService {
         );
       }
 
+      const removed = profiles[idx]!;
+      const wasDefault = this.config.claudeCode.defaultProfileId === id;
       profiles.splice(idx, 1);
       this.bumpProfileRevision(id);
       this.clearProfileQuotaCache(id);
@@ -1365,7 +1399,17 @@ export class ClaudeCodeService {
         }
       }
 
-      this.loggerBus?.info("agent", "claude_code.profile_deleted", `Deleted Claude Code profile ${id}`);
+      this.loggerBus?.info("agent", "claude_code.profile_deleted", `Deleted Claude Code profile ${id}`, {
+        adapterId: "claude-code",
+        data: {
+          profileId: id,
+          providerId: removed.providerId,
+          label: removed.label,
+          baseUrl: tryGetUrlOrigin(removed.baseUrl),
+          wasDefault,
+          nextDefaultProfileId: this.config.claudeCode.defaultProfileId ?? null,
+        },
+      });
       return this.getStatus();
     });
   }
@@ -1374,7 +1418,8 @@ export class ClaudeCodeService {
     return this.runSerializedMutation(async () => {
       const id = assertValidProfileId(profileId);
       const profiles = this.getStoredProfiles();
-      if (!profiles.some((p) => p.id === id)) {
+      const target = profiles.find((p) => p.id === id);
+      if (!target) {
         throw new ClaudeCodeServiceError(`Không tìm thấy Claude Code profile "${id}".`, 404);
       }
       this.config.claudeCode.defaultProfileId = id;
@@ -1383,6 +1428,15 @@ export class ClaudeCodeService {
         "agent",
         "claude_code.default_profile_changed",
         `Set default Claude Code profile to ${id}`,
+        {
+          adapterId: "claude-code",
+          data: {
+            profileId: id,
+            providerId: target.providerId,
+            label: target.label,
+            baseUrl: tryGetUrlOrigin(target.baseUrl),
+          },
+        },
       );
       return this.getStatus({ profileId: id });
     });
@@ -1549,6 +1603,20 @@ export class ClaudeCodeService {
         "agent",
         "claude_code.models_synced",
         `Synced ${nextModels.length} Claude Code models for ${id} (+${addedCount}/~${updatedCount}/-${removedCount})`,
+        {
+          adapterId: "claude-code",
+          data: {
+            profileId: id,
+            providerId: profile.providerId,
+            baseUrl: tryGetUrlOrigin(profile.baseUrl),
+            modelsCount: nextModels.length,
+            addedCount,
+            updatedCount,
+            removedCount,
+            defaultModel: nextDefaultModel,
+            pricingSource: fetchResult.pricingSource ?? null,
+          },
+        },
       );
 
       return {

@@ -435,6 +435,8 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
       traceId: "tr-oai-1",
       adapterId: "codex",
       realApiKey: "sk-or-test-key",
+      providerId: "openrouter",
+      profileId: "openrouter-prof",
       upstreamBaseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
       extraHeaders: {
         "http-referer": "https://token-studio.local",
@@ -458,6 +460,12 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
     assert.equal(captured[0].headers["http-referer"], "https://token-studio.local");
     assert.equal(captured[0].headers["x-title"], "K Studio");
     assert.equal(captured[0].headers.authorization, "Bearer sk-or-test-key");
+    const oaiLogs = store.listLlmRequests({ turnId: "t-oai-1", limit: 5 });
+    assert.equal(oaiLogs.length, 1);
+    assert.equal(oaiLogs[0].providerId, "openrouter");
+    assert.equal(oaiLogs[0].profileId, "openrouter-prof");
+    assert.equal(oaiLogs[0].upstreamOrigin, `http://127.0.0.1:${upstreamPort}`);
+    assert.equal(oaiLogs[0].authHeaderMode, undefined);
 
     // 2. CodexAdapter isolates CODEX_HOME, strips Hub/provider env secrets, and writes config.toml
     process.env.PATH = `${binDir}${path.delimiter}${prevPath ?? ""}`;

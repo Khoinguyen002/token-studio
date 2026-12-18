@@ -90,6 +90,8 @@ interface EphemeralTokenEntry {
   traceId: string;
   adapterId: AdapterId;
   realApiKey: string;
+  providerId?: string;
+  profileId?: string;
   upstreamBaseUrl?: string;
   authHeaderMode?: ClaudeCodeAuthHeaderMode;
   extraHeaders?: Record<string, string>;
@@ -886,6 +888,8 @@ export class LlmProxyManager {
     traceId: string;
     adapterId: AdapterId;
     realApiKey: string;
+    providerId?: string;
+    profileId?: string;
     upstreamBaseUrl?: string;
     authHeaderMode?: ClaudeCodeAuthHeaderMode;
     extraHeaders?: Record<string, string>;
@@ -902,6 +906,8 @@ export class LlmProxyManager {
       traceId: params.traceId,
       adapterId: params.adapterId,
       realApiKey: params.realApiKey,
+      ...(params.providerId ? { providerId: params.providerId } : {}),
+      ...(params.profileId ? { profileId: params.profileId } : {}),
       ...(params.upstreamBaseUrl ? { upstreamBaseUrl: params.upstreamBaseUrl } : {}),
       ...(params.authHeaderMode ? { authHeaderMode: params.authHeaderMode } : {}),
       ...(safeExtraHeaders ? { extraHeaders: safeExtraHeaders } : {}),
@@ -1059,9 +1065,12 @@ export class LlmProxyManager {
       }
     }
 
+    let gatewayNormalized = false;
+    let retriedWithoutReasoning = false;
     if (inference && provider === "openai" && parsedReqJson) {
       const normalized = normalizeOpenAiReasoningRequest(parsedReqJson);
       if (normalized.mutated) {
+        gatewayNormalized = true;
         parsedReqJson = normalized.body;
         rawBody = Buffer.from(JSON.stringify(parsedReqJson), "utf8");
         outgoingHeaders["content-length"] = String(rawBody.length);
@@ -1076,6 +1085,7 @@ export class LlmProxyManager {
     ) {
       const normalized = normalizeAnthropicGatewayRequest(parsedReqJson);
       if (normalized.mutated) {
+        gatewayNormalized = true;
         parsedReqJson = normalized.body;
         rawBody = Buffer.from(JSON.stringify(parsedReqJson), "utf8");
         outgoingHeaders["content-length"] = String(rawBody.length);
@@ -1129,6 +1139,12 @@ export class LlmProxyManager {
         turnId: entry.turnId,
       });
 
+      const nightDiscountActive =
+        (entry.adapterId === "codex" && entry.nightDiscountEnabled !== false) ||
+        (entry.adapterId === "claude-code" && entry.nightDiscountEnabled === true)
+          ? isNightDiscountActive()
+          : false;
+      const upstreamOrigin = upstreamUrl.origin;
       this.store.createLlmRequest({
         id: llmRequestId,
         traceId: entry.traceId,
@@ -1138,15 +1154,15 @@ export class LlmProxyManager {
         adapterId: entry.adapterId,
         source: "wire_proxy",
         provider,
+        providerId: entry.providerId,
+        profileId: entry.profileId,
+        upstreamOrigin,
+        authHeaderMode: entry.authHeaderMode,
         endpoint,
         requestedModel,
         streaming,
         startedAt,
-        nightDiscountActive:
-          (entry.adapterId === "codex" && entry.nightDiscountEnabled !== false) ||
-          (entry.adapterId === "claude-code" && entry.nightDiscountEnabled === true)
-            ? isNightDiscountActive()
-            : false,
+        nightDiscountActive,
         requestHeaders: redactValue(redactedCapturedHeaders, this.redactContext),
         params,
         systemPrompt,
@@ -1164,6 +1180,19 @@ export class LlmProxyManager {
           turnId: entry.turnId,
           llmRequestId,
           adapterId: entry.adapterId,
+          data: {
+            provider,
+            providerId: entry.providerId ?? null,
+            profileId: entry.profileId ?? null,
+            upstreamOrigin,
+            authHeaderMode: entry.authHeaderMode ?? null,
+            endpoint,
+            requestedModel: requestedModel ?? null,
+            streaming,
+            nightDiscountActive,
+            nightDiscountEnabled: entry.nightDiscountEnabled ?? null,
+            gatewayNormalized,
+          },
         },
       );
     } else {
@@ -1172,6 +1201,13 @@ export class LlmProxyManager {
         sessionId: entry.sessionId,
         turnId: entry.turnId,
         adapterId: entry.adapterId,
+        data: {
+          provider,
+          providerId: entry.providerId ?? null,
+          profileId: entry.profileId ?? null,
+          upstreamOrigin: upstreamUrl.origin,
+          authHeaderMode: entry.authHeaderMode ?? null,
+        },
       });
     }
 
@@ -1278,6 +1314,11 @@ export class LlmProxyManager {
                 llmRequestId,
                 adapterId: entry.adapterId,
                 data: {
+                  provider,
+                  providerId: entry.providerId ?? null,
+                  profileId: entry.profileId ?? null,
+                  upstreamOrigin: upstreamUrl.origin,
+                  authHeaderMode: entry.authHeaderMode ?? null,
                   requestedModel: requestedModel ?? null,
                   reason: errText.slice(0, 300),
                 },
@@ -1288,6 +1329,7 @@ export class LlmProxyManager {
               ...outgoingHeaders,
               "content-length": String(retryBody.length),
             };
+            retriedWithoutReasoning = true;
             opened = await sendUpstreamRequest(retryBody, retryHeaders);
           } else {
             preBufferedErrorBody = errBuf;
@@ -1323,6 +1365,17 @@ export class LlmProxyManager {
           adapterId: entry.adapterId,
           durationMs,
           summary: aborted ? `LLM request aborted (${durationMs}ms)` : `LLM upstream error: ${msg}`,
+          data: {
+            provider,
+            providerId: entry.providerId ?? null,
+            profileId: entry.profileId ?? null,
+            upstreamOrigin: upstreamUrl.origin,
+            authHeaderMode: entry.authHeaderMode ?? null,
+            endpoint,
+            phase: "pre_response",
+            gatewayNormalized,
+            retriedWithoutReasoning,
+          },
         });
       }
 
@@ -1463,6 +1516,11 @@ export class LlmProxyManager {
         durationMs,
         summary: `${provider} ${endpoint} -> HTTP ${httpStatus} (${acc.actualModel ?? "model"}, ${durationMs}ms${ttftMs ? `, TTFT ${ttftMs}ms` : ""}${stallNote})`,
         data: {
+          provider,
+          providerId: entry.providerId ?? null,
+          profileId: entry.profileId ?? null,
+          upstreamOrigin: upstreamUrl.origin,
+          authHeaderMode: entry.authHeaderMode ?? null,
           httpStatus,
           actualModel: acc.actualModel,
           ttftMs,
@@ -1470,6 +1528,8 @@ export class LlmProxyManager {
           streamMetrics,
           stopReason: acc.stopReason,
           upstreamRequestId,
+          gatewayNormalized,
+          retriedWithoutReasoning,
         },
       });
     };

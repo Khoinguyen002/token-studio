@@ -2664,6 +2664,8 @@ export class AgentSessionManager {
             realApiKey: effectiveTokenPlanKey,
             ...(openAiCompatCreds
               ? {
+                  providerId: openAiCompatCreds.providerId,
+                  profileId: openAiCompatCreds.profileId,
                   upstreamBaseUrl: openAiCompatCreds.baseUrl,
                   extraHeaders: openAiCompatCreds.extraHeaders,
                   nightDiscountEnabled: openAiCompatCreds.providerId === "alibaba",
@@ -2679,6 +2681,8 @@ export class AgentSessionManager {
               traceId,
               adapterId: params.adapterId,
               realApiKey: claudeCreds.authToken,
+              providerId: claudeCreds.providerId,
+              profileId: claudeCreds.profileId,
               upstreamBaseUrl: claudeCreds.baseUrl,
               authHeaderMode: claudeCreds.authHeaderMode,
               extraHeaders: claudeCreds.extraHeaders,
@@ -3397,6 +3401,32 @@ export class AgentSessionManager {
             const existingProxyReqs = this.obs.store.listLlmRequests({ turnId, limit: 1 });
             if (existingProxyReqs.length === 0) {
               const fallbackId = crypto.randomUUID();
+              const fallbackProviderId =
+                params.adapterId === "codex"
+                  ? openAiCompatCreds?.providerId
+                  : params.adapterId === "claude-code"
+                    ? claudeCreds?.providerId
+                    : undefined;
+              const fallbackProfileId =
+                params.adapterId === "codex"
+                  ? openAiCompatCreds?.profileId
+                  : params.adapterId === "claude-code"
+                    ? claudeCreds?.profileId
+                    : undefined;
+              const fallbackBaseUrl =
+                params.adapterId === "codex"
+                  ? openAiCompatCreds?.baseUrl
+                  : params.adapterId === "claude-code"
+                    ? claudeCreds?.baseUrl
+                    : undefined;
+              let fallbackUpstreamOrigin: string | undefined;
+              if (fallbackBaseUrl) {
+                try {
+                  fallbackUpstreamOrigin = new URL(fallbackBaseUrl).origin;
+                } catch {
+                  // ignore invalid URL
+                }
+              }
               this.obs.store.createLlmRequest({
                 id: fallbackId,
                 traceId,
@@ -3406,13 +3436,19 @@ export class AgentSessionManager {
                 adapterId: params.adapterId,
                 source: "adapter_events",
                 provider: "unknown",
+                providerId: fallbackProviderId,
+                profileId: fallbackProfileId,
+                upstreamOrigin: fallbackUpstreamOrigin,
+                authHeaderMode: claudeCreds?.authHeaderMode,
                 endpoint: `adapter://${params.adapterId}`,
                 requestedModel: params.model,
                 streaming: true,
                 startedAt,
                 nightDiscountActive:
-                  params.adapterId === "codex" &&
-                  (!openAiCompatCreds || openAiCompatCreds.providerId === "alibaba")
+                  (params.adapterId === "codex" &&
+                    (!openAiCompatCreds || openAiCompatCreds.providerId === "alibaba")) ||
+                  (params.adapterId === "claude-code" &&
+                    claudeCreds?.providerId === "alibaba")
                     ? isNightDiscountActive()
                     : false,
                 messages: [{ role: "user", content: params.prompt }],

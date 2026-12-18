@@ -852,10 +852,23 @@ export class OpenAiCompatService {
       this.bumpProfileRevision(profileId);
       this.persistProfilesToDisk();
 
+      const createdOrigin = tryGetOpenAiCompatUrlOrigin(baseUrl);
       this.loggerBus?.info(
         "agent",
         "openai_compat.profile_created",
-        `Created OpenAI Compat profile ${profileId} (${adapter.id}, baseUrl=${baseUrl})`,
+        `Created OpenAI Compat profile ${profileId} (${adapter.id}, baseUrl=${createdOrigin ?? "(none)"})`,
+        {
+          adapterId: "codex",
+          data: {
+            profileId,
+            providerId: adapter.id,
+            label: created.label,
+            baseUrl: createdOrigin,
+            defaultModel: created.defaultModel,
+            modelsCount: effectiveModels.length,
+            isDefault: oc.defaultProfileId === profileId,
+          },
+        },
       );
       return this.getStatus({ profileId });
     });
@@ -1009,10 +1022,26 @@ export class OpenAiCompatService {
 
       this.persistProfilesToDisk();
 
+      const nextOrigin = tryGetOpenAiCompatUrlOrigin(nextCreds.baseUrl);
       this.loggerBus?.info(
         "agent",
         "openai_compat.profile_updated",
-        `Updated OpenAI Compat profile ${id} (provider=${nextCreds.providerId}, baseUrl=${nextCreds.baseUrl || "(none)"}, models=${models.length}, defaultModel=${existing.defaultModel})`,
+        `Updated OpenAI Compat profile ${id} (provider=${nextCreds.providerId}, baseUrl=${nextOrigin ?? "(none)"}, models=${models.length}, defaultModel=${existing.defaultModel})`,
+        {
+          adapterId: "codex",
+          data: {
+            profileId: id,
+            providerId: nextCreds.providerId,
+            label: existing.label,
+            baseUrl: nextOrigin,
+            modelsCount: models.length,
+            defaultModel: existing.defaultModel,
+            baseUrlChanged: prevCreds.baseUrl !== nextCreds.baseUrl,
+            originChanged,
+            credentialsChanged: prevFp !== nextFp,
+            apiKeyCleared: Boolean(patch.clearApiKey),
+          },
+        },
       );
       return this.getStatus({ profileId: id });
     });
@@ -1033,6 +1062,8 @@ export class OpenAiCompatService {
         );
       }
 
+      const removed = profiles[idx]!;
+      const wasDefault = this.ensureStateContainer().defaultProfileId === id;
       profiles.splice(idx, 1);
       this.bumpProfileRevision(id);
       this.clearProfileQuotaCache(id);
@@ -1072,6 +1103,17 @@ export class OpenAiCompatService {
         "agent",
         "openai_compat.profile_deleted",
         `Deleted OpenAI Compat profile ${id}`,
+        {
+          adapterId: "codex",
+          data: {
+            profileId: id,
+            providerId: removed.providerId,
+            label: removed.label,
+            baseUrl: tryGetOpenAiCompatUrlOrigin(removed.baseUrl),
+            wasDefault,
+            nextDefaultProfileId: oc.defaultProfileId ?? null,
+          },
+        },
       );
       return this.getStatus();
     });
@@ -1081,7 +1123,8 @@ export class OpenAiCompatService {
     return this.runSerializedMutation(async () => {
       const id = assertValidProfileId(profileId);
       const profiles = this.getStoredProfiles();
-      if (!profiles.some((p) => p.id === id)) {
+      const target = profiles.find((p) => p.id === id);
+      if (!target) {
         throw new OpenAiCompatServiceError(`Không tìm thấy OpenAI Compat profile "${id}".`, 404);
       }
       this.ensureStateContainer().defaultProfileId = id;
@@ -1090,6 +1133,15 @@ export class OpenAiCompatService {
         "agent",
         "openai_compat.default_profile_changed",
         `Set default OpenAI Compat profile to ${id}`,
+        {
+          adapterId: "codex",
+          data: {
+            profileId: id,
+            providerId: target.providerId,
+            label: target.label,
+            baseUrl: tryGetOpenAiCompatUrlOrigin(target.baseUrl),
+          },
+        },
       );
       return this.getStatus({ profileId: id });
     });
@@ -1277,6 +1329,20 @@ export class OpenAiCompatService {
         "agent",
         "openai_compat.models_synced",
         `Synced ${nextModels.length} OpenAI Compat models for ${id} (+${addedCount}/~${updatedCount}/-${removedCount})`,
+        {
+          adapterId: "codex",
+          data: {
+            profileId: id,
+            providerId: profile.providerId,
+            baseUrl: tryGetOpenAiCompatUrlOrigin(profile.baseUrl),
+            modelsCount: nextModels.length,
+            addedCount,
+            updatedCount,
+            removedCount,
+            defaultModel: nextDefaultModel,
+            pricingSource: fetchResult.pricingSource ?? null,
+          },
+        },
       );
 
       return {

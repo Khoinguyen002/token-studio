@@ -4,6 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { getRequestListener } from "@hono/node-server";
 import { CodexAdapter } from "@studio/adapters";
@@ -761,5 +762,65 @@ test("CodexAdapter.runTurn sends reasoning.effort=high for glm-5.4 and suppresse
     fs.rmSync(cfgDir, { recursive: true, force: true });
     fs.rmSync(workDir, { recursive: true, force: true });
     await new Promise((resolve) => directServer.close(resolve));
+  }
+});
+
+test("LogStore migrates legacy llm_requests schema with compatible-platform columns and round-trips metadata", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ts-logstore-migrate-"));
+  const redactContext = { getExactSecrets: () => [] };
+  try {
+    const first = new LogStore({ logsDir: tmp, redactContext });
+    first.close();
+
+    // Simulate an existing logs.db created before provider metadata columns existed.
+    const raw = new DatabaseSync(path.join(tmp, "logs.db"));
+    raw.exec(`
+      ALTER TABLE llm_requests DROP COLUMN provider_id;
+      ALTER TABLE llm_requests DROP COLUMN profile_id;
+      ALTER TABLE llm_requests DROP COLUMN upstream_origin;
+      ALTER TABLE llm_requests DROP COLUMN auth_header_mode;
+    `);
+    raw.close();
+
+    // Re-open twice to prove the ALTER guards are idempotent.
+    const migrated = new LogStore({ logsDir: tmp, redactContext });
+    migrated.close();
+    const store = new LogStore({ logsDir: tmp, redactContext });
+    try {
+      store.createLlmRequest({
+        id: "req-compat",
+        traceId: "tr-compat",
+        sessionId: "sess-compat",
+        turnId: "turn-compat",
+        stepIndex: 1,
+        adapterId: "claude-code",
+        source: "wire_proxy",
+        provider: "anthropic",
+        providerId: "alibaba",
+        profileId: "alibaba-2",
+        upstreamOrigin: "https://token-plan.ap-southeast-1.maas.aliyuncs.com",
+        authHeaderMode: "bearer",
+        endpoint: "/v1/messages",
+        requestedModel: "qwen4-max-preview",
+        streaming: true,
+        startedAt: Date.now(),
+        nightDiscountActive: true,
+      });
+      store.finishLlmRequest("req-compat", {
+        status: "completed",
+        finishedAt: Date.now(),
+        durationMs: 1,
+      });
+      const detail = await store.getLlmRequestDetail("req-compat");
+      assert.equal(detail?.providerId, "alibaba");
+      assert.equal(detail?.profileId, "alibaba-2");
+      assert.equal(detail?.upstreamOrigin, "https://token-plan.ap-southeast-1.maas.aliyuncs.com");
+      assert.equal(detail?.authHeaderMode, "bearer");
+      assert.equal(detail?.nightDiscountActive, true);
+    } finally {
+      store.close();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

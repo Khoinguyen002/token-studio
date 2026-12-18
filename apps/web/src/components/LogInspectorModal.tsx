@@ -983,6 +983,20 @@ export function LogInspectorModal({
                           <div>Upstream Request ID: {selectedDetail.upstreamRequestId ?? "—"}</div>
                           <div>Turn ID: {selectedDetail.turnId ?? "—"}</div>
                           <div>Endpoint: {selectedDetail.provider} {selectedDetail.endpoint}</div>
+                          {(selectedDetail.providerId || selectedDetail.profileId) && (
+                            <div>
+                              Gateway: {selectedDetail.providerId ?? "—"}
+                              {selectedDetail.profileId ? ` · profile ${selectedDetail.profileId}` : ""}
+                            </div>
+                          )}
+                          {selectedDetail.upstreamOrigin && (
+                            <div>
+                              Upstream: {selectedDetail.upstreamOrigin}
+                              {selectedDetail.authHeaderMode
+                                ? ` (${selectedDetail.authHeaderMode})`
+                                : ""}
+                            </div>
+                          )}
                           {selectedDetail.error && (
                             <div className="text-rose-300 pt-1">Error: {selectedDetail.error}</div>
                           )}

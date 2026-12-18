@@ -337,6 +337,8 @@ test("LlmProxyManager routes dynamic claude-code upstreamBaseUrl & authHeaderMod
       traceId: "trace-c1",
       adapterId: "claude-code",
       realApiKey: "sk-gamikey-secret-abc",
+      providerId: "gamikey",
+      profileId: "gamikey-prof",
       upstreamBaseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
       authHeaderMode: "bearer",
       turnAbortSignal: ac1.signal,
@@ -361,6 +363,10 @@ test("LlmProxyManager routes dynamic claude-code upstreamBaseUrl & authHeaderMod
     const logs = store.listLlmRequests({ turnId: "turn-c1", limit: 5 });
     assert.equal(logs.length, 1);
     assert.equal(logs[0].adapterId, "claude-code");
+    assert.equal(logs[0].providerId, "gamikey");
+    assert.equal(logs[0].profileId, "gamikey-prof");
+    assert.equal(logs[0].upstreamOrigin, `http://127.0.0.1:${upstreamPort}`);
+    assert.equal(logs[0].authHeaderMode, "bearer");
     assert.equal(logs[0].nightDiscountActive, false);
     assert.equal(logs[0].usage?.inputTokens, 970); // 120 + 800 + 50
     assert.equal(logs[0].usage?.cachedTokens, 800);

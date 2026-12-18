@@ -1,3 +1,4 @@
+import type { ClaudeCodeAuthHeaderMode } from "./claude-code.js";
 import type { AdapterId } from "./events.js";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
@@ -65,6 +66,14 @@ export interface LlmRequestSummary {
   adapterId?: AdapterId;
   source: LlmRequestSource;
   provider: LlmProvider;
+  /** Compat platform/provider id (e.g. alibaba, openrouter, stali, gamikey, custom) when known. */
+  providerId?: string;
+  /** Compat profile id used for the turn (e.g. default or a named profile). */
+  profileId?: string;
+  /** Origin of the resolved upstream gateway (protocol + host + port, no path/credentials). */
+  upstreamOrigin?: string;
+  /** Auth header mode used when sending credentials to the upstream gateway. */
+  authHeaderMode?: ClaudeCodeAuthHeaderMode;
   endpoint: string;
   requestedModel?: string;
   actualModel?: string;

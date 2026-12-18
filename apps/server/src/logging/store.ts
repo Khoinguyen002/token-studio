@@ -156,6 +156,10 @@ export class LogStore {
               adapter_id TEXT,
               source TEXT NOT NULL CHECK(source IN ('wire_proxy', 'adapter_events')),
               provider TEXT NOT NULL CHECK(provider IN ('anthropic', 'openai', 'unknown')),
+              provider_id TEXT,
+              profile_id TEXT,
+              upstream_origin TEXT,
+              auth_header_mode TEXT,
               endpoint TEXT NOT NULL,
               requested_model TEXT,
               actual_model TEXT,
@@ -233,6 +237,18 @@ export class LogStore {
     }
     if (!llmColNames.has("context_window_tokens")) {
       db.exec("ALTER TABLE llm_requests ADD COLUMN context_window_tokens INTEGER;");
+    }
+    if (!llmColNames.has("provider_id")) {
+      db.exec("ALTER TABLE llm_requests ADD COLUMN provider_id TEXT;");
+    }
+    if (!llmColNames.has("profile_id")) {
+      db.exec("ALTER TABLE llm_requests ADD COLUMN profile_id TEXT;");
+    }
+    if (!llmColNames.has("upstream_origin")) {
+      db.exec("ALTER TABLE llm_requests ADD COLUMN upstream_origin TEXT;");
+    }
+    if (!llmColNames.has("auth_header_mode")) {
+      db.exec("ALTER TABLE llm_requests ADD COLUMN auth_header_mode TEXT;");
     }
 
     tightenPermissions(this.dbPath);
@@ -515,6 +531,10 @@ export class LogStore {
     adapterId?: AdapterId;
     source: LlmRequestSource;
     provider: LlmProvider;
+    providerId?: string;
+    profileId?: string;
+    upstreamOrigin?: string;
+    authHeaderMode?: string;
     endpoint: string;
     requestedModel?: string;
     streaming: boolean;
@@ -548,10 +568,11 @@ export class LogStore {
       .prepare(
         `INSERT INTO llm_requests (
            id, trace_id, session_id, turn_id, step_index, adapter_id,
-           source, provider, endpoint, requested_model, streaming,
+           source, provider, provider_id, profile_id, upstream_origin, auth_header_mode,
+           endpoint, requested_model, streaming,
            status, started_at, night_discount_active,
            meta_blob_hash, system_hash, tools_hash, message_hashes_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -562,6 +583,10 @@ export class LogStore {
         input.adapterId ?? null,
         input.source,
         input.provider,
+        input.providerId ?? null,
+        input.profileId ?? null,
+        input.upstreamOrigin ?? null,
+        input.authHeaderMode ?? null,
         input.endpoint,
         input.requestedModel ?? null,
         input.streaming ? 1 : 0,
@@ -665,6 +690,12 @@ export class LogStore {
       adapterId: r.adapter_id ? (String(r.adapter_id) as AdapterId) : undefined,
       source: String(r.source) as LlmRequestSource,
       provider: String(r.provider) as LlmProvider,
+      providerId: r.provider_id ? String(r.provider_id) : undefined,
+      profileId: r.profile_id ? String(r.profile_id) : undefined,
+      upstreamOrigin: r.upstream_origin ? String(r.upstream_origin) : undefined,
+      authHeaderMode: r.auth_header_mode
+        ? (String(r.auth_header_mode) as LlmRequestSummary["authHeaderMode"])
+        : undefined,
       endpoint: String(r.endpoint),
       requestedModel: r.requested_model ? String(r.requested_model) : undefined,
       actualModel: r.actual_model ? String(r.actual_model) : undefined,
