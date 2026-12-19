@@ -122,6 +122,7 @@ function nodeWorkPromptBlock(
   nodeName: string,
   projectPath: string,
   platform?: string | null,
+  adapterId?: AdapterId,
 ): string {
   const scopeDesc = projectPath
     ? `project directory "${projectPath}" on the node (paths passed to node_* tools and default node_exec / run_background_command cwd are relative to that project directory)`
@@ -134,7 +135,9 @@ function nodeWorkPromptBlock(
     `- Working scope: ${scopeDesc}.`,
     `- Use node_tree / node_glob / node_grep / node_list / node_read / node_git_status / node_git_diff / node_git_log instead of shell commands for reading, searching, and inspecting git state (all read-only git tools work in plan mode too).`,
     `- Tool efficiency: batch independent node_read / node_grep / node_glob / node_list calls in parallel in one step instead of calling them one by one.`,
-    `- Editing efficiency: use \`node_edit\` for one replacement and \`node_edit_batch\` for multiple changes in one file (1–50 sequential {oldString,newString} objects in edits[]); pass \`expectedHash\` when available.`,
+    adapterId === "agy-acp"
+      ? `- Editing efficiency: prefer sequential \`node_edit\` calls (pass \`expectedHash\` when available); avoid \`node_edit_batch\` because nested \`edits[]\` objects can fail serialization on this adapter.`
+      : `- Editing efficiency: use \`node_edit\` for one replacement and \`node_edit_batch\` for multiple changes in one file (1–50 sequential {oldString,newString} objects in edits[]); pass \`expectedHash\` when available.`,
     `- Images & screenshots: use \`node_read_image\` to read PNG/JPEG/WebP/GIF images on the node and embed its returned \`markdown\` (\`![caption](/api/sessions/.../attachments/...)\`) verbatim in your reply so images render inline in chat.`,
     `- Chat attachments → node: use \`node_push_attachment\` to push files/images uploaded in chat (up to 10 MB) from the hub to the remote node (e.g. \`/tmp/studio-attachments/<name>\` on Linux/macOS or a relative/drive path on Windows; call with \`list: true\` to see all session attachments).`,
     `- Node → chat attachments: use \`node_pull_attachment\` to transfer any file (HTML, PDF, XLSX, ZIP, CSV, logs, etc., up to 10 MB) from the remote node into session attachments and embed its returned \`markdown\` link (\`[name](/api/sessions/.../attachments/...)\`) verbatim in your reply so the user can download it directly in chat.`,
@@ -2950,7 +2953,14 @@ export class AgentSessionManager {
       const effectiveSystemPrompt = [
         baseSystemPrompt,
         taskMcp ? backgroundTasksPromptBlock(Boolean(session.nodeId)) : "",
-        nodeMcp ? nodeWorkPromptBlock(nodeMcp.nodeName, nodeProjectPath, nodeRecord?.platform) : "",
+        nodeMcp
+          ? nodeWorkPromptBlock(
+              nodeMcp.nodeName,
+              nodeProjectPath,
+              nodeRecord?.platform,
+              params.adapterId,
+            )
+          : "",
         conversationsMcp ? conversationsPromptBlock() : "",
         subagentMcp ? subagentPromptBlock(session) : "",
         resolvedExt.systemPromptAddition.trim(),
