@@ -36,6 +36,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 export interface SlashTokenInputHandle {
   focus: () => void;
+  blur: () => void;
   setCaretOffset: (offset: number) => void;
   focusAndSetCaret: (offset: number) => void;
   containsNode: (node: Node | null) => boolean;
@@ -634,6 +635,9 @@ export const SlashTokenInput = forwardRef<SlashTokenInputHandle, SlashTokenInput
       () => ({
         focus: () => {
           editorRef.current?.focus();
+        },
+        blur: () => {
+          editorRef.current?.blur();
         },
         setCaretOffset: (offset: number) => {
           desiredCaretRef.current = offset;
