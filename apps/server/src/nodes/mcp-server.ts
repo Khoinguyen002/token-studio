@@ -53,6 +53,7 @@ function combineSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefin
 }
 
 const PathArgs = z.object({ path: z.string().max(4096) });
+const OptionalPathArgs = z.object({ path: z.string().max(4096).optional() });
 const TreeArgs = z.object({
   path: z.string().max(4096).optional(),
   maxEntries: z.number().int().min(1).max(2000).optional(),
@@ -557,10 +558,9 @@ export class NodeMcpServer {
               type: "string",
               description: isWindows && !ctx.projectPath
                 ? 'Relative path or Windows drive path ("" lists drives like C:, D:; e.g. "D:/Projects")'
-                : `Relative directory path${posixTmpHint} ("" for scope root)`,
+                : `Relative directory path${posixTmpHint} (default scope root)`,
             },
           },
-          required: ["path"],
         },
       },
       {
@@ -941,9 +941,9 @@ export class NodeMcpServer {
     const a = (args ?? {}) as Record<string, unknown>;
     switch (name) {
       case "node_list": {
-        const parsed = PathArgs.safeParse(a);
-        if (!parsed.success) return mcpToolErr("Invalid args: path required");
-        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path, true, { allowTmp: true });
+        const parsed = OptionalPathArgs.safeParse(a);
+        if (!parsed.success) return mcpToolErr("Invalid args for node_list");
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.path ?? "", true, { allowTmp: true });
         if (!scoped.ok) return mcpToolErr(scoped.error);
         const r = await this.runFs(ctx, { op: "list", path: scoped.nodePath }, reqSignal);
         if ("isError" in r) return r;

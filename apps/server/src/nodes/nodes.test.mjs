@@ -732,6 +732,10 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     assert.doesNotMatch(JSON.stringify(editEvents), /secret-path|private|\/secret\/key/);
 
     // node_list & node_tree
+    const listRootRes = await callTool(editToken.bearerToken, "node_list", {});
+    assert.equal(listRootRes.isError, false);
+    assert.ok(listRootRes.data.entries.some((e) => e.name === "apps" && e.type === "directory"));
+
     const listRes = await callTool(editToken.bearerToken, "node_list", { path: "apps" });
     assert.equal(listRes.isError, false);
     assert.ok(listRes.data.entries.some((e) => e.name === "index.ts" && e.path === "apps/index.ts"));
@@ -3156,6 +3160,58 @@ test("NodeMcpServer node_grep defaults to RE2 regex and falls back to literal on
     assert.equal(recordedReqs.length - beforeNonRegexErr, 1);
     assert.equal(nonRegexErrRes.isError, true);
     assert.match(nonRegexErrRes.text, /no such file/i);
+  } finally {
+    nodeMcp.disposeAll();
+    srv.closeAllConnections?.();
+    await new Promise((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test("NodeMcpServer node_list defaults omitted path to scope root", async () => {
+  const recorded = [];
+  const fakeSf = {
+    getNode: () => ({ id: "n-list", name: "ListBox", platform: "linux/amd64", online: true }),
+    fsRequest: async (_nodeId, req) => {
+      recorded.push(req);
+      return { ok: true, entries: [{ name: "apps", type: "directory", size: 0, mtime_ms: 1 }] };
+    },
+    exec: async () => ({ exitCode: 1, output: "unused" }),
+  };
+  let mcpPort = 0;
+  const nodeMcp = new NodeMcpServer({ portProvider: () => mcpPort, sf: fakeSf });
+  const app = new Hono();
+  app.all("/internal/node-mcp", (c) => nodeMcp.handleRequest(c));
+  const srv = http.createServer(getRequestListener(app.fetch));
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  mcpPort = srv.address().port;
+  try {
+    const tok = nodeMcp.registerTurnToken({
+      sessionId: "sess-list",
+      turnId: "t-list-1",
+      nodeId: "n-list",
+      nodeName: "ListBox",
+      nodePlatform: "linux/amd64",
+      projectPath: "proj",
+      permissionMode: "plan",
+    });
+    const call = async (method, params) => {
+      const res = await fetch(`http://127.0.0.1:${mcpPort}/internal/node-mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok.bearerToken}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      assert.equal(res.status, 200);
+      return await res.json();
+    };
+    const listed = await call("tools/list");
+    const listSchema = listed.result.tools.find((t) => t.name === "node_list").inputSchema;
+    assert.equal(listSchema.required, undefined);
+    const res = await call("tools/call", { name: "node_list", arguments: {} });
+    assert.equal(Boolean(res.result?.isError), false);
+    const data = JSON.parse(res.result.content[0].text);
+    assert.equal(data.entries[0].name, "apps");
+    assert.equal(recorded[0].op, "list");
+    assert.equal(recorded[0].path, "proj");
   } finally {
     nodeMcp.disposeAll();
     srv.closeAllConnections?.();

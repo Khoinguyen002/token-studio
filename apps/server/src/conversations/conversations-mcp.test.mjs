@@ -273,6 +273,16 @@ test("ConversationsMcpServer searches, resolves ID prefixes, paginates turns/too
     const turn2 = JSON.parse(readPage2.body.result.content[0].text);
     assert.ok(turn2.text.includes("TAIL_MARKER_END"));
 
+    // Out-of-range maxChars / toolOutputMaxChars should clamp instead of failing validation
+    const clampedRes = await callMcp(app, callerCfg.bearerToken, "tools/call", {
+      name: "read_conversation_turn",
+      arguments: { sessionId: s1.id, seq: 1, maxChars: 100, toolOutputMaxChars: 20_000, toolLimit: 1 },
+    });
+    assert.equal(clampedRes.body.result.isError, false);
+    const clampedTurn = JSON.parse(clampedRes.body.result.content[0].text);
+    assert.equal(clampedTurn.nextOffset, 500);
+    assert.equal(clampedTurn.tools.length, 1);
+
     convServer.revokeTurnToken(callerCfg.bearerToken);
   } finally {
     convServer.disposeAll();

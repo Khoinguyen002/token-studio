@@ -54,11 +54,19 @@ const ReadConversationTurnArgsSchema = z.object({
   includeTools: z.boolean().optional(),
   includeThinking: z.boolean().optional(),
   includeLlmTrace: z.boolean().optional(),
-  maxChars: z.number().int().min(500).max(40_000).optional(),
+  maxChars: z
+    .number()
+    .int()
+    .transform((n) => Math.min(40_000, Math.max(500, n)))
+    .optional(),
   offset: z.number().int().min(0).optional(),
   toolOffset: z.number().int().min(0).optional(),
   toolLimit: z.number().int().min(1).max(60).optional(),
-  toolOutputMaxChars: z.number().int().min(200).max(4000).optional(),
+  toolOutputMaxChars: z
+    .number()
+    .int()
+    .transform((n) => Math.min(4000, Math.max(200, n)))
+    .optional(),
 });
 
 function jsonRpcResult(id: string | number | null, result: unknown) {
