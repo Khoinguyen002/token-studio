@@ -3253,11 +3253,6 @@ export const ChatComposer = memo(function ChatComposer({
                                 {activeClaudeProfile.providerLabel}
                               </span>
                             )}
-                            {(activeClaudeProfile?.baseUrl ?? claudeCodeStatus?.baseUrl) && (
-                              <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[9px] font-mono normal-case truncate max-w-[120px]">
-                                {(activeClaudeProfile?.baseUrl ?? claudeCodeStatus?.baseUrl ?? "").replace(/^https?:\/\//, "")}
-                              </span>
-                            )}
                           </span>
                           {onRefreshClaudeCodeStatus && (
                             <button
@@ -3472,13 +3467,6 @@ export const ChatComposer = memo(function ChatComposer({
                                 )}
                               >
                                 {activeOpenAiCompatProfile.providerLabel}
-                              </span>
-                            )}
-                            {(activeOpenAiCompatProfile?.baseUrl ?? openAiCompatStatus?.baseUrl) && (
-                              <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[9px] font-mono normal-case truncate max-w-[120px]">
-                                {(activeOpenAiCompatProfile?.baseUrl ??
-                                  openAiCompatStatus?.baseUrl ??
-                                  "").replace(/^https?:\/\//, "")}
                               </span>
                             )}
                           </span>
