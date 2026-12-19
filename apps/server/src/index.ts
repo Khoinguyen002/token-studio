@@ -328,6 +328,11 @@ const wakeupDispatcher = new WakeupDispatcher({
     clearQueuePaused: (sid) => sessionManager.clearQueuePaused(sid),
     hasQueuedMessages: (sid) => sessionManager.hasQueuedMessages(sid),
     getRuntimeDefaultsSafe: () => sessionManager.getRuntimeDefaultsSafe(),
+    requiresGlobalApiKey: (adapterId, accountId) =>
+      adapterId !== "codex-openai" &&
+      adapterId !== "agy-acp" &&
+      adapterId !== "claude-code" &&
+      !(adapterId === "codex" && openAiCompatService.isConfigured(accountId ?? undefined)),
     runWakeupTurn: (p) => sessionManager.runTurn(p),
     broadcast: (ev) => sessionManager.broadcastEvent(ev),
   },

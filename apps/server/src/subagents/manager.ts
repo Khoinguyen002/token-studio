@@ -5,6 +5,7 @@ import {
   TOKEN_PLAN_MODELS,
   toEffectiveEffortSpecFromModel,
   type AdapterId,
+  type AgyNodeQuota,
   type PermissionMode,
   type QueuedMessage,
   type SessionDetail,
@@ -57,8 +58,92 @@ export interface SubagentProviderCatalog {
     authenticated: boolean;
     defaultModel?: string;
     models?: SubagentModelOption[];
+    quota?: AgyNodeQuota | null;
+    quotaExhaustedUntil?: number;
   }>;
   models: SubagentModelOption[];
+}
+
+type SubagentAccountCatalogItem = NonNullable<SubagentProviderCatalog["accounts"]>[number];
+
+function pickAgyQuotaGroup(quota: AgyNodeQuota, modelId?: string) {
+  const groups = quota.groups ?? [];
+  if (groups.length === 0) return undefined;
+  const lower = modelId?.trim().toLowerCase() ?? "";
+  if (lower.startsWith("claude-") || lower.startsWith("gpt-")) {
+    return (
+      groups.find((g) => /claude|gpt/i.test(g.name)) ??
+      groups.find((g) => g.buckets.some((b) => b.id.toLowerCase().startsWith("3p"))) ??
+      groups[0]
+    );
+  }
+  return groups.find((g) => /gemini/i.test(g.name)) ?? groups[0];
+}
+
+function getAgyAccountQuotaState(
+  acct: SubagentAccountCatalogItem,
+  modelId?: string,
+  nowMs = Date.now(),
+): { exhausted: boolean; minRemainingFraction?: number } {
+  if (acct.quotaExhaustedUntil && acct.quotaExhaustedUntil > nowMs) {
+    return { exhausted: true, minRemainingFraction: 0 };
+  }
+  const quota = acct.quota;
+  if (!quota || !quota.available) return { exhausted: false };
+  const group = pickAgyQuotaGroup(quota, modelId);
+  if (!group) return { exhausted: false };
+  let minFrac: number | undefined;
+  for (const b of group.buckets) {
+    if (b.disabled) continue;
+    if (typeof b.remainingFraction === "number" && Number.isFinite(b.remainingFraction)) {
+      minFrac = minFrac === undefined ? b.remainingFraction : Math.min(minFrac, b.remainingFraction);
+    }
+  }
+  if (minFrac === undefined) return { exhausted: false };
+  return { exhausted: minFrac <= 0, minRemainingFraction: minFrac };
+}
+
+function chooseBestAgyAccount(
+  accounts: SubagentAccountCatalogItem[],
+  opts: { requestedModel?: string; parentAccountId?: string | null },
+): SubagentAccountCatalogItem | undefined {
+  const authed = accounts.filter((a) => a.authenticated);
+  if (authed.length === 0) return undefined;
+
+  let modelPool = authed;
+  if (opts.requestedModel) {
+    const needle = opts.requestedModel.toLowerCase();
+    const withModel = authed.filter((a) =>
+      a.models?.some((m) => m.id.toLowerCase() === needle),
+    );
+    if (withModel.length > 0) {
+      modelPool = withModel;
+    }
+  }
+
+  const nowMs = Date.now();
+  const withQuota = modelPool.map((acct, index) => ({
+    acct,
+    index,
+    ...getAgyAccountQuotaState(acct, opts.requestedModel, nowMs),
+  }));
+  const healthy = withQuota.filter((entry) => !entry.exhausted);
+  const candidates = healthy.length > 0 ? healthy : withQuota;
+
+  if (opts.parentAccountId) {
+    const parentHit = candidates.find((c) => c.acct.id === opts.parentAccountId);
+    if (parentHit) return parentHit.acct;
+  }
+  const defaultHit = candidates.find((c) => c.acct.isDefault);
+  if (defaultHit) return defaultHit.acct;
+
+  candidates.sort((a, b) => {
+    const fa = a.minRemainingFraction ?? 0.5;
+    const fb = b.minRemainingFraction ?? 0.5;
+    if (fb !== fa) return fb - fa;
+    return a.index - b.index;
+  });
+  return candidates[0]?.acct;
 }
 
 export interface SubagentSessionHost {
@@ -407,19 +492,20 @@ export class SubagentManager {
         accounts.find((a) => a.isDefault && a.authenticated) ??
         accounts.find((a) => a.authenticated);
       const mergedModels = new Map<string, SubagentModelOption>();
+      const agyAccountModelsById = new Map<string, SubagentModelOption[]>();
       const orderedAccts = defaultAcct
         ? [defaultAcct, ...accounts.filter((a) => a.id !== defaultAcct.id)]
         : accounts;
       for (const acct of orderedAccts) {
         if (!acct.authenticated) continue;
         const acctEfforts = (acct.thinkingLevels ?? []).map((t) => t.value);
+        const acctModelOpts: SubagentModelOption[] = [];
         for (const m of acct.models) {
-          if (mergedModels.has(m.id)) continue;
           const mEfforts =
             m.thinkingLevels && m.thinkingLevels.length > 0
               ? m.thinkingLevels.map((t) => t.value)
               : acctEfforts;
-          mergedModels.set(m.id, {
+          const opt: SubagentModelOption = {
             id: m.id,
             label: m.label,
             thinkingLevels: mEfforts,
@@ -427,8 +513,13 @@ export class SubagentManager {
               ? { defaultThinkingLevel: m.defaultThinkingLevel ?? acct.defaultThinkingLevel }
               : {}),
             ...(m.description ? { description: m.description } : {}),
-          });
+          };
+          acctModelOpts.push(opt);
+          if (!mergedModels.has(m.id)) {
+            mergedModels.set(m.id, opt);
+          }
         }
+        agyAccountModelsById.set(acct.id, acctModelOpts);
       }
       const agyFiltered = applyEnabledFilter(
         [...mergedModels.values()],
@@ -444,14 +535,21 @@ export class SubagentManager {
         label: "Antigravity ACP",
         available: accounts.some((a) => a.authenticated),
         defaultModel: agyDefault,
-        accounts: accounts.map((a) => ({
-          id: a.id,
-          ...(a.label ? { label: a.label } : {}),
-          ...(a.email ? { email: a.email } : {}),
-          isDefault: a.isDefault,
-          authenticated: a.authenticated,
-          ...(a.defaultModel ? { defaultModel: a.defaultModel } : {}),
-        })),
+        accounts: accounts.map((a) => {
+          const cooldownUntil = this.agyManager?.getHubAccountQuotaCooldownUntil?.(a.id);
+          const acctModels = agyAccountModelsById.get(a.id);
+          return {
+            id: a.id,
+            ...(a.label ? { label: a.label } : {}),
+            ...(a.email ? { email: a.email } : {}),
+            isDefault: a.isDefault,
+            authenticated: a.authenticated,
+            ...(a.defaultModel ? { defaultModel: a.defaultModel } : {}),
+            ...(acctModels && acctModels.length > 0 ? { models: acctModels } : {}),
+            quota: a.quota ?? null,
+            ...(cooldownUntil ? { quotaExhaustedUntil: cooldownUntil } : {}),
+          };
+        }),
         models: agyFiltered,
       });
     }
@@ -922,6 +1020,34 @@ export class SubagentManager {
           }
           continue;
         }
+        if (p.adapterId === "agy-acp" && p.accounts && p.accounts.length > 0) {
+          if (requestedAccount) {
+            const explicitAcct = p.accounts.find((a) => a.id === requestedAccount && a.authenticated);
+            if (explicitAcct) {
+              const explicitModels =
+                explicitAcct.models && explicitAcct.models.length > 0 ? explicitAcct.models : p.models;
+              const m = explicitModels.find((x) => x.id.toLowerCase() === needle);
+              if (m) matches.push({ provider: p, model: m, accountId: explicitAcct.id });
+            }
+            continue;
+          }
+          const matchedModel = p.models.find((x) => x.id.toLowerCase() === needle);
+          if (matchedModel) {
+            const picked = chooseBestAgyAccount(p.accounts, {
+              requestedModel: matchedModel.id,
+              parentAccountId:
+                parentSession.adapterId === "agy-acp" ? parentSession.accountId : null,
+            });
+            const pickedModel =
+              picked?.models?.find((x) => x.id.toLowerCase() === needle) ?? matchedModel;
+            matches.push({
+              provider: p,
+              model: pickedModel,
+              ...(picked ? { accountId: picked.id } : {}),
+            });
+          }
+          continue;
+        }
         const m = p.models.find((x) => x.id.toLowerCase() === needle);
         if (m) matches.push({ provider: p, model: m });
       }
@@ -953,7 +1079,14 @@ export class SubagentManager {
     }
 
     if (!resolvedAccount) {
-      if (chosenProvider.adapterId === parentSession.adapterId && parentSession.accountId) {
+      if (chosenProvider.adapterId === "agy-acp" && chosenProvider.accounts?.length) {
+        resolvedAccount =
+          chooseBestAgyAccount(chosenProvider.accounts, {
+            requestedModel: chosenModel.id,
+            parentAccountId:
+              parentSession.adapterId === "agy-acp" ? parentSession.accountId : null,
+          })?.id ?? null;
+      } else if (chosenProvider.adapterId === parentSession.adapterId && parentSession.accountId) {
         resolvedAccount = parentSession.accountId;
       } else {
         resolvedAccount =

@@ -1708,6 +1708,7 @@ test("AgyAcpRuntimeManager: quota warning banner recycles all idle slots on node
       emit: () => {},
       signal: new AbortController().signal,
     });
+    const quotaEvents = [];
     await mgr.runTurn({
       sessionId: "s-main",
       turnId: "t-main-1",
@@ -1719,9 +1720,16 @@ test("AgyAcpRuntimeManager: quota warning banner recycles all idle slots on node
       onExternalSessionId: (id) => {
         mainExtId = id;
       },
-      emit: () => {},
+      emit: (ev) => {
+        quotaEvents.push(ev);
+      },
       signal: new AbortController().signal,
     });
+
+    const quotaErr = quotaEvents.find((ev) => ev.type === "error");
+    assert.ok(quotaErr, "quota warning banner must emit an error event so parent/UI see failure status");
+    assert.equal(quotaErr.code, "QUOTA_EXHAUSTED");
+    assert.match(quotaErr.message, /Individual quota reached\. Resets in 2h39m27s\./i);
 
     // Both s-main AND idle s-other must have been closed right after quota banner
     assert.equal(mgr.getRuntimeState("s-main"), null);

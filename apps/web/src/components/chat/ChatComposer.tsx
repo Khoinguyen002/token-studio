@@ -42,6 +42,7 @@ import type {
 import {
   ArrowRight,
   ArrowUp,
+  Bot,
   Check,
   ChevronDown,
   FileCode2,
@@ -211,6 +212,36 @@ function normalizeComposerAdapter(id: AdapterId): AdapterId {
   if (id === "codex-openai") return "codex-openai";
   if (id === "claude-code") return "claude-code";
   return "codex";
+}
+
+interface SubagentModelTarget {
+  adapterId: "agy-acp" | "codex-openai" | "claude-code" | "codex";
+  accountId?: string;
+  accountLabel?: string;
+  model: string;
+  modelLabel: string;
+  thinkingLevel?: string | null;
+}
+
+function isSubagentSlashItem(item: SlashCommandItem): boolean {
+  const cmd = item.command.toLowerCase();
+  return (
+    cmd === "/subagent" ||
+    cmd === "/sub" ||
+    (item.aliases ?? []).some((a) => a.toLowerCase() === "subagent")
+  );
+}
+
+function hasSubagentSlashToken(text: string): boolean {
+  return /(?:^|\s)\/(?:subagent|sub)(?=\s|$|[.,!?;:])/i.test(text);
+}
+
+function formatSubagentTargetDirective(target: SubagentModelTarget): string {
+  const parts = [`adapterId="${target.adapterId}"`];
+  if (target.accountId) parts.push(`accountId="${target.accountId}"`);
+  parts.push(`model="${target.model}"`);
+  if (target.thinkingLevel) parts.push(`thinkingLevel="${target.thinkingLevel}"`);
+  return `[Subagent target selected in UI: ${parts.join(", ")} — pass these exact values to studio_subagent:spawn_subagent]`;
 }
 
 export const SANDBOX_MODES: Array<{
@@ -449,27 +480,54 @@ export const ChatComposer = memo(function ChatComposer({
   const [model, setModel] = useState<string>(session.model);
   const [thinkingLevel, setThinkingLevel] = useState<string | undefined>(session.thinkingLevel);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(session.permissionMode);
-  const [openMenu, setOpenMenu] = useState<"model" | "mode" | "project" | "attach" | null>(null);
+  const [openMenu, setOpenMenu] = useState<
+    "model" | "subagent-model" | "mode" | "project" | "attach" | null
+  >(null);
+  const isSubagentPicker = openMenu === "subagent-model";
+  const isModelModalOpen = openMenu === "model" || openMenu === "subagent-model";
   const [modelTab, setModelTab] = useState<AdapterId>("codex");
+  const [subagentTarget, setSubagentTarget] = useState<SubagentModelTarget | null>(null);
+  const [subagentCodexAccountId, setSubagentCodexAccountId] = useState<string | undefined>(undefined);
+  const [subagentAgyAccountId, setSubagentAgyAccountId] = useState<string | undefined>(undefined);
+  const [subagentClaudeProfileId, setSubagentClaudeProfileId] = useState<string | undefined>(
+    undefined,
+  );
+  const [subagentOpenAiCompatProfileId, setSubagentOpenAiCompatProfileId] = useState<
+    string | undefined
+  >(undefined);
   const [orchestratorConfigOpen, setOrchestratorConfigOpen] = useState(false);
   const [claudeSearch, setClaudeSearch] = useState("");
   const [openAiCompatSearch, setOpenAiCompatSearch] = useState("");
 
   useEffect(() => {
-    if (openMenu !== "model") {
+    if (!isModelModalOpen) {
       setOrchestratorConfigOpen(false);
       setClaudeSearch("");
       setOpenAiCompatSearch("");
     }
-  }, [openMenu]);
+  }, [isModelModalOpen]);
 
   const [pickerNowMs, setPickerNowMs] = useState(() => Date.now());
   useEffect(() => {
-    if (openMenu !== "model") return;
+    if (!isModelModalOpen) return;
     setPickerNowMs(Date.now());
     const timer = window.setInterval(() => setPickerNowMs(Date.now()), 30_000);
     return () => window.clearInterval(timer);
-  }, [openMenu]);
+  }, [isModelModalOpen]);
+
+  useEffect(() => {
+    setSubagentTarget(null);
+    setSubagentCodexAccountId(undefined);
+    setSubagentAgyAccountId(undefined);
+    setSubagentClaudeProfileId(undefined);
+    setSubagentOpenAiCompatProfileId(undefined);
+  }, [session.id]);
+
+  useEffect(() => {
+    if (subagentTarget && !hasSubagentSlashToken(draft)) {
+      setSubagentTarget(null);
+    }
+  }, [draft, subagentTarget]);
   const [dragActive, setDragActive] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -531,7 +589,7 @@ export const ChatComposer = memo(function ChatComposer({
 
   // Close custom popovers on outside click (including elsewhere inside composer) or Escape
   useEffect(() => {
-    if (!openMenu || openMenu === "model") return;
+    if (!openMenu || isModelModalOpen) return;
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       const activeContainer =
@@ -588,22 +646,34 @@ export const ChatComposer = memo(function ChatComposer({
 
   const codexAccounts: CodexOpenAiAccountSummary[] = codexOpenAiStatus?.accounts ?? [];
   const agyAccounts: AgyAccountSummary[] = agyNodeStatus?.accounts ?? [];
-  const activeCodexAccountId =
+  const sessionCodexAccountId =
     (isCodexOpenAi && accountId && codexAccounts.some((a) => a.id === accountId)
       ? accountId
       : undefined) ??
     codexOpenAiStatus?.defaultAccountId ??
     codexOpenAiStatus?.accountId ??
     codexAccounts[0]?.id;
+  const activeCodexAccountId =
+    isSubagentPicker &&
+    subagentCodexAccountId &&
+    codexAccounts.some((a) => a.id === subagentCodexAccountId)
+      ? subagentCodexAccountId
+      : sessionCodexAccountId;
   const activeCodexAccount =
     codexAccounts.find((a) => a.id === activeCodexAccountId) ?? codexAccounts[0] ?? null;
-  const activeAgyAccountId =
+  const sessionAgyAccountId =
     (isAgyAcp && accountId && agyAccounts.some((a) => a.id === accountId)
       ? accountId
       : undefined) ??
     agyNodeStatus?.defaultAccountId ??
     agyNodeStatus?.accountId ??
     agyAccounts[0]?.id;
+  const activeAgyAccountId =
+    isSubagentPicker &&
+    subagentAgyAccountId &&
+    agyAccounts.some((a) => a.id === subagentAgyAccountId)
+      ? subagentAgyAccountId
+      : sessionAgyAccountId;
   const activeAgyAccount =
     agyAccounts.find((a) => a.id === activeAgyAccountId) ?? agyAccounts[0] ?? null;
 
@@ -640,13 +710,20 @@ export const ChatComposer = memo(function ChatComposer({
     [codexOpenAiModels, enabledModelsByProvider],
   );
   const claudeProfiles: ClaudeCodeProfileSummary[] = claudeCodeStatus?.profiles ?? [];
-  const activeClaudeProfileId =
+  const sessionClaudeProfileId =
     (isClaudeCode && accountId && claudeProfiles.some((p) => p.id === accountId)
       ? accountId
       : undefined) ??
     claudeCodeStatus?.defaultProfileId ??
     claudeCodeStatus?.profileId ??
     claudeProfiles[0]?.id;
+  const activeClaudeProfileId =
+    isSubagentPicker &&
+    subagentClaudeProfileId &&
+    claudeProfiles.some((p) => p.id === subagentClaudeProfileId)
+      ? subagentClaudeProfileId
+      : sessionClaudeProfileId;
+  const sessionClaudeProfile = resolveClaudeProfile(claudeCodeStatus, sessionClaudeProfileId);
   const activeClaudeProfile = resolveClaudeProfile(claudeCodeStatus, activeClaudeProfileId);
   const displayedClaudeQuota: ClaudeCodeQuota | null =
     activeClaudeProfile?.quota ??
@@ -673,13 +750,23 @@ export const ChatComposer = memo(function ChatComposer({
   }, [visibleClaudeCodeModels, claudeSearch]);
 
   const openAiCompatProfiles: OpenAiCompatProfileSummary[] = openAiCompatStatus?.profiles ?? [];
-  const activeOpenAiCompatProfileId =
+  const sessionOpenAiCompatProfileId =
     (isOpenAiCompat && accountId && openAiCompatProfiles.some((p) => p.id === accountId)
       ? accountId
       : undefined) ??
     openAiCompatStatus?.defaultProfileId ??
     openAiCompatStatus?.profileId ??
     openAiCompatProfiles[0]?.id;
+  const activeOpenAiCompatProfileId =
+    isSubagentPicker &&
+    subagentOpenAiCompatProfileId &&
+    openAiCompatProfiles.some((p) => p.id === subagentOpenAiCompatProfileId)
+      ? subagentOpenAiCompatProfileId
+      : sessionOpenAiCompatProfileId;
+  const sessionOpenAiCompatProfile = resolveOpenAiCompatProfile(
+    openAiCompatStatus,
+    sessionOpenAiCompatProfileId,
+  );
   const activeOpenAiCompatProfile = resolveOpenAiCompatProfile(
     openAiCompatStatus,
     activeOpenAiCompatProfileId,
@@ -881,6 +968,20 @@ export const ChatComposer = memo(function ChatComposer({
                    levels.find((l) => l.value === "high")?.value ??
                    levels[0]?.value))) ?? null;
     const nextAccountId = overrideAccountId ?? activeAgyAccountId;
+    if (isSubagentPicker) {
+      const targetAcc = agyAccounts.find((a) => a.id === nextAccountId) ?? activeAgyAccount;
+      setSubagentTarget({
+        adapterId: "agy-acp",
+        ...(nextAccountId ? { accountId: nextAccountId } : {}),
+        ...(targetAcc ? { accountLabel: shortAccountLabel(targetAcc.label, targetAcc.email, targetAcc.id) } : {}),
+        model: targetModel.id,
+        modelLabel: targetModel.label,
+        thinkingLevel: nextThinking,
+      });
+      setOpenMenu(null);
+      window.requestAnimationFrame(() => editorRef.current?.focus());
+      return;
+    }
     setAdapterId("agy-acp");
     setAccountId(nextAccountId);
     setModel(targetModel.id);
@@ -912,7 +1013,7 @@ export const ChatComposer = memo(function ChatComposer({
         setModel(target.id);
         commitPrefsUpdate({
           adapterId: "agy-acp",
-          accountId: activeAgyAccountId ?? null,
+          accountId: sessionAgyAccountId ?? null,
           model: target.id,
           thinkingLevel: null,
         });
@@ -921,6 +1022,17 @@ export const ChatComposer = memo(function ChatComposer({
   };
 
   const switchAgyAccount = (acc: AgyAccountSummary) => {
+    if (isSubagentPicker) {
+      setSubagentAgyAccountId(acc.id);
+      if (
+        !acc.quota ||
+        !acc.quota.available ||
+        Date.now() - acc.quota.fetchedAt >= 5 * 60_000
+      ) {
+        onRefreshAgyQuota?.(false, acc.id);
+      }
+      return;
+    }
     const accModels = acc.models.length > 0 ? acc.models : agyModels;
     const keptModel =
       isAgyAcp && accModels.some((m) => m.id === model)
@@ -979,6 +1091,22 @@ export const ChatComposer = memo(function ChatComposer({
         ? "acceptEdits"
         : undefined;
     const nextAccountId = overrideAccountId ?? activeCodexAccountId;
+    if (isSubagentPicker) {
+      const targetAcc = codexAccounts.find((a) => a.id === nextAccountId) ?? activeCodexAccount;
+      setSubagentTarget({
+        adapterId: "codex-openai",
+        ...(nextAccountId ? { accountId: nextAccountId } : {}),
+        ...(targetAcc
+          ? { accountLabel: shortAccountLabel(targetAcc.label, targetAcc.account?.email, targetAcc.id) }
+          : {}),
+        model: targetModel.id,
+        modelLabel: targetModel.label,
+        thinkingLevel: nextThinking,
+      });
+      setOpenMenu(null);
+      window.requestAnimationFrame(() => editorRef.current?.focus());
+      return;
+    }
     setAdapterId("codex-openai");
     setAccountId(nextAccountId);
     setModel(targetModel.id);
@@ -995,6 +1123,13 @@ export const ChatComposer = memo(function ChatComposer({
   };
 
   const switchCodexAccount = (acc: CodexOpenAiAccountSummary) => {
+    if (isSubagentPicker) {
+      setSubagentCodexAccountId(acc.id);
+      if (!acc.quota || !acc.quota.available) {
+        onRefreshCodexOpenAiQuota?.(false, acc.id);
+      }
+      return;
+    }
     const accModels = acc.models.length > 0 ? acc.models : codexOpenAiModels;
     const keptModel =
       isCodexOpenAi && accModels.some((m) => m.id === model)
@@ -1065,6 +1200,19 @@ export const ChatComposer = memo(function ChatComposer({
       permissionMode === "dontAsk"
         ? "acceptEdits"
         : undefined;
+    if (isSubagentPicker) {
+      setSubagentTarget({
+        adapterId: "claude-code",
+        ...(nextAccountId ? { accountId: nextAccountId } : {}),
+        ...(targetProfile?.label ? { accountLabel: targetProfile.label } : {}),
+        model: targetModel.id,
+        modelLabel: targetModel.label,
+        thinkingLevel: nextThinking,
+      });
+      setOpenMenu(null);
+      window.requestAnimationFrame(() => editorRef.current?.focus());
+      return;
+    }
     setAdapterId("claude-code");
     setAccountId(nextAccountId ?? undefined);
     setModel(targetModel.id);
@@ -1081,6 +1229,13 @@ export const ChatComposer = memo(function ChatComposer({
   };
 
   const switchClaudeProfile = (profile: ClaudeCodeProfileSummary) => {
+    if (isSubagentPicker) {
+      setSubagentClaudeProfileId(profile.id);
+      if (profile.configured && (!profile.quota || (!profile.quota.available && !profile.quota.unsupported))) {
+        onRefreshClaudeCodeQuota?.(false, profile.id);
+      }
+      return;
+    }
     const profModels = profile.models ?? [];
     const keptModel =
       isClaudeCode && profModels.some((m) => m.id === model)
@@ -1157,6 +1312,19 @@ export const ChatComposer = memo(function ChatComposer({
       permissionMode === "dontAsk"
         ? "acceptEdits"
         : undefined;
+    if (isSubagentPicker) {
+      setSubagentTarget({
+        adapterId: "codex",
+        ...(nextAccountId ? { accountId: nextAccountId } : {}),
+        ...(targetProfile?.label ? { accountLabel: targetProfile.label } : {}),
+        model: targetModel.id,
+        modelLabel: targetModel.label,
+        thinkingLevel: nextThinking,
+      });
+      setOpenMenu(null);
+      window.requestAnimationFrame(() => editorRef.current?.focus());
+      return;
+    }
     setAdapterId("codex");
     setAccountId(nextAccountId ?? undefined);
     setModel(targetModel.id);
@@ -1173,6 +1341,13 @@ export const ChatComposer = memo(function ChatComposer({
   };
 
   const switchOpenAiCompatProfile = (profile: OpenAiCompatProfileSummary) => {
+    if (isSubagentPicker) {
+      setSubagentOpenAiCompatProfileId(profile.id);
+      if (profile.configured && (!profile.quota || (!profile.quota.available && !profile.quota.unsupported))) {
+        onRefreshOpenAiCompatQuota?.(false, profile.id);
+      }
+      return;
+    }
     const profModels = profile.models ?? [];
     const keptModel =
       isOpenAiCompat && profModels.some((m) => m.id === model)
@@ -1303,8 +1478,8 @@ export const ChatComposer = memo(function ChatComposer({
       );
       return;
     }
-    const activeClaudeReady = activeClaudeProfile
-      ? activeClaudeProfile.configured
+    const activeClaudeReady = sessionClaudeProfile
+      ? sessionClaudeProfile.configured
       : Boolean(claudeCodeStatus?.configured);
     if (
       isClaudeCode &&
@@ -1314,15 +1489,15 @@ export const ChatComposer = memo(function ChatComposer({
       onNotify(
         !claudeCodeStatus.installed
           ? "Claude Code CLI (`claude`) chưa được cài trên Hub server."
-          : activeClaudeProfile
-            ? `Profile Anthropic Compat "${activeClaudeProfile.label}" chưa cấu hình Base URL hoặc Auth Token. Mở Settings → Global → Runtime để cài đặt.`
+          : sessionClaudeProfile
+            ? `Profile Anthropic Compat "${sessionClaudeProfile.label}" chưa cấu hình Base URL hoặc Auth Token. Mở Settings → Global → Runtime để cài đặt.`
             : "Anthropic Compat chưa cấu hình Base URL hoặc Auth Token. Mở Settings → Global → Runtime để cài đặt.",
         "error",
       );
       return;
     }
-    const activeOpenAiCompatReady = activeOpenAiCompatProfile
-      ? activeOpenAiCompatProfile.configured
+    const activeOpenAiCompatReady = sessionOpenAiCompatProfile
+      ? sessionOpenAiCompatProfile.configured
       : Boolean(openAiCompatStatus?.configured);
     if (
       isOpenAiCompat &&
@@ -1332,27 +1507,32 @@ export const ChatComposer = memo(function ChatComposer({
       onNotify(
         !openAiCompatStatus.installed
           ? "Codex CLI (`codex`) chưa được cài trên Hub server."
-          : activeOpenAiCompatProfile
-            ? `Profile OpenAI Compat "${activeOpenAiCompatProfile.label}" chưa cấu hình Base URL hoặc API Key. Mở Settings → Global → Runtime để cài đặt.`
+          : sessionOpenAiCompatProfile
+            ? `Profile OpenAI Compat "${sessionOpenAiCompatProfile.label}" chưa cấu hình Base URL hoặc API Key. Mở Settings → Global → Runtime để cài đặt.`
             : "OpenAI Compat chưa cấu hình Base URL hoặc API Key. Mở Settings → Global → Runtime để cài đặt.",
         "error",
       );
       return;
     }
+    const promptToSend =
+      subagentTarget && hasSubagentSlashToken(trimmed)
+        ? `${trimmed}\n\n${formatSubagentTargetDirective(subagentTarget)}`
+        : trimmed;
+    setSubagentTarget(null);
     setOpenMenu(null);
     historyCursorRef.current = null;
     historyStashRef.current = "";
     editorRef.current?.resetHistory("");
-    onSend(trimmed, {
+    onSend(promptToSend, {
       adapterId,
       accountId: isAgyAcp
-        ? activeAgyAccountId
+        ? sessionAgyAccountId
         : isCodexOpenAi
-          ? activeCodexAccountId
+          ? sessionCodexAccountId
           : isClaudeCode
-            ? activeClaudeProfileId
+            ? sessionClaudeProfileId
             : isOpenAiCompat
-              ? activeOpenAiCompatProfileId
+              ? sessionOpenAiCompatProfileId
               : undefined,
       model,
       thinkingLevel:
@@ -1462,6 +1642,69 @@ export const ChatComposer = memo(function ChatComposer({
     return () => window.removeEventListener("pointerdown", onPointerDown, true);
   }, [slashMenuOpen]);
 
+  const refreshPickerQuotas = () => {
+    if (
+      codexOpenAiStatus?.installed &&
+      codexOpenAiStatus?.authenticated &&
+      !codexOpenAiQuotaLoading &&
+      (!displayedCodexQuota ||
+        !displayedCodexQuota.available ||
+        Date.now() - displayedCodexQuota.fetchedAt >= 5 * 60_000)
+    ) {
+      onRefreshCodexOpenAiQuota?.(false, activeCodexAccountId);
+    }
+    if (agyNodeStatus?.installed && agyNodeStatus?.authenticated) {
+      onSyncCachedAgyQuotas?.();
+      if (
+        !agyQuotaLoading &&
+        (!displayedAgyQuota ||
+          !displayedAgyQuota.available ||
+          Date.now() - displayedAgyQuota.fetchedAt >= 5 * 60_000)
+      ) {
+        onRefreshAgyQuota?.(false, activeAgyAccountId);
+      }
+    }
+    if (
+      claudeCodeStatus?.installed &&
+      (activeClaudeProfile?.configured || claudeCodeStatus.configured) &&
+      !claudeCodeQuotaLoading &&
+      (!displayedClaudeQuota ||
+        (!displayedClaudeQuota.available && !displayedClaudeQuota.unsupported) ||
+        Date.now() - displayedClaudeQuota.fetchedAt >= 5 * 60_000)
+    ) {
+      onRefreshClaudeCodeQuota?.(false, activeClaudeProfileId);
+    }
+    if (
+      openAiCompatStatus?.installed &&
+      (activeOpenAiCompatProfile?.configured || openAiCompatStatus.configured) &&
+      !openAiCompatQuotaLoading &&
+      (!displayedOpenAiCompatQuota ||
+        (!displayedOpenAiCompatQuota.available && !displayedOpenAiCompatQuota.unsupported) ||
+        Date.now() - displayedOpenAiCompatQuota.fetchedAt >= 5 * 60_000)
+    ) {
+      onRefreshOpenAiCompatQuota?.(false, activeOpenAiCompatProfileId);
+    }
+  };
+
+  const openSubagentModelPicker = () => {
+    const initialAdapter: AdapterId = subagentTarget?.adapterId ?? adapterId;
+    setModelTab(initialAdapter);
+    setSubagentCodexAccountId(
+      subagentTarget?.adapterId === "codex-openai" ? subagentTarget.accountId : sessionCodexAccountId,
+    );
+    setSubagentAgyAccountId(
+      subagentTarget?.adapterId === "agy-acp" ? subagentTarget.accountId : sessionAgyAccountId,
+    );
+    setSubagentClaudeProfileId(
+      subagentTarget?.adapterId === "claude-code" ? subagentTarget.accountId : sessionClaudeProfileId,
+    );
+    setSubagentOpenAiCompatProfileId(
+      subagentTarget?.adapterId === "codex" ? subagentTarget.accountId : sessionOpenAiCompatProfileId,
+    );
+    setOpenMenu("subagent-model");
+    refreshPickerQuotas();
+  };
+
   const applySlashCommand = (item: SlashCommandItem) => {
     if (!slashTrigger) return;
     const before = draft.slice(0, slashTrigger.start);
@@ -1472,6 +1715,9 @@ export const ChatComposer = memo(function ChatComposer({
     const nextPos = before.length + inserted.length;
     setSlashDismissed(false);
     editorRef.current?.setValueWithHistory(nextDraft, nextPos, "chip");
+    if (isSubagentSlashItem(item)) {
+      openSubagentModelPicker();
+    }
   };
 
   return (
@@ -2150,6 +2396,55 @@ export const ChatComposer = memo(function ChatComposer({
             }}
           />
 
+          {subagentTarget && (
+            <div className="px-3 pt-1.5 pb-1.5 border-b border-white/[0.06] bg-white/[0.02] flex flex-wrap items-center gap-1.5">
+              <div className="inline-flex items-center rounded-full bg-agy-elevated border border-white/[0.10] overflow-hidden max-w-full">
+                <button
+                  type="button"
+                  onClick={openSubagentModelPicker}
+                  title="Đổi model cho subagent"
+                  className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 min-h-[30px] md:min-h-[26px] text-[11px] font-medium text-zinc-200 hover:bg-white/[0.05] hover:text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-agy-accent/40 transition-colors min-w-0"
+                >
+                  <Bot className="w-3.5 h-3.5 text-agy-accent shrink-0" />
+                  <ProviderLogo
+                    src={
+                      subagentTarget.adapterId === "codex-openai" ||
+                      subagentTarget.adapterId === "codex"
+                        ? chatGptLogo
+                        : subagentTarget.adapterId === "agy-acp"
+                          ? antigravityLogo
+                          : claudeLogo
+                    }
+                    className={cn(
+                      "size-3.5 shrink-0",
+                      subagentTarget.adapterId === "codex" && "text-emerald-300",
+                    )}
+                  />
+                  <span className="truncate">Subagent: {subagentTarget.modelLabel}</span>
+                  {subagentTarget.thinkingLevel && (
+                    <span className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[9.5px] font-medium shrink-0">
+                      {subagentTarget.thinkingLevel}
+                    </span>
+                  )}
+                  {subagentTarget.accountLabel && (
+                    <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[9.5px] font-medium max-w-[110px] truncate shrink-0">
+                      {subagentTarget.accountLabel}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSubagentTarget(null)}
+                  title="Bỏ chọn model (kế thừa session chính)"
+                  aria-label="Bỏ chọn model subagent"
+                  className="inline-flex items-center justify-center px-2 py-1 min-h-[30px] md:min-h-[26px] border-l border-white/[0.08] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-agy-accent/40 transition-colors shrink-0"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+          )}
+
           <SlashTokenInput
             ref={editorRef}
             value={draft}
@@ -2331,51 +2626,7 @@ export const ChatComposer = memo(function ChatComposer({
                               ? "claude-code"
                               : "codex",
                       );
-                      if (
-                        codexOpenAiStatus?.installed &&
-                        codexOpenAiStatus?.authenticated &&
-                        !codexOpenAiQuotaLoading &&
-                        (!displayedCodexQuota ||
-                          !displayedCodexQuota.available ||
-                          Date.now() - displayedCodexQuota.fetchedAt >= 5 * 60_000)
-                      ) {
-                        onRefreshCodexOpenAiQuota?.(false, activeCodexAccountId);
-                      }
-                      if (
-                        agyNodeStatus?.installed &&
-                        agyNodeStatus?.authenticated
-                      ) {
-                        onSyncCachedAgyQuotas?.();
-                        if (
-                          !agyQuotaLoading &&
-                          (!displayedAgyQuota ||
-                            !displayedAgyQuota.available ||
-                            Date.now() - displayedAgyQuota.fetchedAt >= 5 * 60_000)
-                        ) {
-                          onRefreshAgyQuota?.(false, activeAgyAccountId);
-                        }
-                      }
-                      if (
-                        claudeCodeStatus?.installed &&
-                        (activeClaudeProfile?.configured || claudeCodeStatus.configured) &&
-                        !claudeCodeQuotaLoading &&
-                        (!displayedClaudeQuota ||
-                          (!displayedClaudeQuota.available && !displayedClaudeQuota.unsupported) ||
-                          Date.now() - displayedClaudeQuota.fetchedAt >= 5 * 60_000)
-                      ) {
-                        onRefreshClaudeCodeQuota?.(false, activeClaudeProfileId);
-                      }
-                      if (
-                        openAiCompatStatus?.installed &&
-                        (activeOpenAiCompatProfile?.configured || openAiCompatStatus.configured) &&
-                        !openAiCompatQuotaLoading &&
-                        (!displayedOpenAiCompatQuota ||
-                          (!displayedOpenAiCompatQuota.available &&
-                            !displayedOpenAiCompatQuota.unsupported) ||
-                          Date.now() - displayedOpenAiCompatQuota.fetchedAt >= 5 * 60_000)
-                      ) {
-                        onRefreshOpenAiCompatQuota?.(false, activeOpenAiCompatProfileId);
-                      }
+                      refreshPickerQuotas();
                     }
                   }}
                   className={cn(
@@ -2383,26 +2634,26 @@ export const ChatComposer = memo(function ChatComposer({
                     openMenu === "model" && "text-zinc-100 ring-2 ring-agy-accent/40",
                   )}
                 >
-                  {((isClaudeCode && activeClaudeProfile) ||
-                    (isOpenAiCompat && activeOpenAiCompatProfile)) && (
+                  {((isClaudeCode && sessionClaudeProfile) ||
+                    (isOpenAiCompat && sessionOpenAiCompatProfile)) && (
                     <span
                       className={cn(
                         "pointer-events-none absolute -top-2 right-2 z-10 px-1.5 py-[1px] rounded-full text-[9px] leading-[12px] font-semibold shadow-sm ring-1 ring-black/40 max-w-[92px] truncate",
-                        isClaudeCode && activeClaudeProfile
-                          ? getClaudeProviderSolidBadgeStyle(activeClaudeProfile.providerId)
+                        isClaudeCode && sessionClaudeProfile
+                          ? getClaudeProviderSolidBadgeStyle(sessionClaudeProfile.providerId)
                           : getOpenAiCompatProviderSolidBadgeStyle(
-                              activeOpenAiCompatProfile!.providerId,
+                              sessionOpenAiCompatProfile!.providerId,
                             ),
                       )}
                       title={
-                        isClaudeCode && activeClaudeProfile
-                          ? `${activeClaudeProfile.label} (${activeClaudeProfile.providerLabel})`
-                          : `${activeOpenAiCompatProfile!.label} (${activeOpenAiCompatProfile!.providerLabel})`
+                        isClaudeCode && sessionClaudeProfile
+                          ? `${sessionClaudeProfile.label} (${sessionClaudeProfile.providerLabel})`
+                          : `${sessionOpenAiCompatProfile!.label} (${sessionOpenAiCompatProfile!.providerLabel})`
                       }
                     >
-                      {isClaudeCode && activeClaudeProfile
-                        ? activeClaudeProfile.label
-                        : activeOpenAiCompatProfile!.label}
+                      {isClaudeCode && sessionClaudeProfile
+                        ? sessionClaudeProfile.label
+                        : sessionOpenAiCompatProfile!.label}
                     </span>
                   )}
                   <ProviderLogo
@@ -2447,22 +2698,26 @@ export const ChatComposer = memo(function ChatComposer({
                 </Button>
 
                 <ModalShell
-                  open={openMenu === "model"}
+                  open={isModelModalOpen}
                   onClose={() => setOpenMenu(null)}
-                  ariaLabel="Chọn model"
+                  ariaLabel={isSubagentPicker ? "Chọn model cho subagent" : "Chọn model"}
                   mobileSize="full"
                   panelClassName="sm:max-w-md sm:h-[min(660px,86vh)] bg-agy-canvas border border-white/[0.09] shadow-[0_24px_64px_rgba(0,0,0,0.55)] flex flex-col overflow-hidden"
                 >
                   <div className="px-4 sm:px-5 pt-1 sm:pt-3.5 pb-3 border-b border-white/[0.06] space-y-2.5 shrink-0">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-                        <Sparkles className="w-4 h-4 text-amber-400" />
-                        <span>Chọn model</span>
+                        {isSubagentPicker ? (
+                          <Bot className="w-4 h-4 text-agy-accent" />
+                        ) : (
+                          <Sparkles className="w-4 h-4 text-amber-400" />
+                        )}
+                        <span>{isSubagentPicker ? "Chọn model cho subagent" : "Chọn model"}</span>
                       </div>
                       <Button
                         size="icon-md"
                         onClick={() => setOpenMenu(null)}
-                        aria-label="Đóng chọn model"
+                        aria-label={isSubagentPicker ? "Đóng chọn model subagent" : "Đóng chọn model"}
                       >
                         <X className="w-5 h-5 sm:w-4 sm:h-4" />
                       </Button>
@@ -2499,7 +2754,7 @@ export const ChatComposer = memo(function ChatComposer({
                     </div>
                   </div>
                   <div className="flex-1 min-h-0 flex flex-col overflow-hidden px-3 sm:px-4 py-2.5">
-                    {viewingOtherProviderWithHistory ? (
+                    {!isSubagentPicker && (viewingOtherProviderWithHistory ? (
                       <div className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-agy-secondary-surface/55 border border-agy-secondary/25 text-[10.5px] text-coastal-200/95 leading-snug shrink-0">
                         {engineSwitchBlocked
                           ? "Đang chạy turn — chờ hoàn tất để đổi provider."
@@ -2528,7 +2783,7 @@ export const ChatComposer = memo(function ChatComposer({
                               : "Đổi tài khoản Codex sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."}
                         </div>
                       )
-                    )}
+                    ))}
                     <div key={modelTab} className="flex min-h-0 flex-1 flex-col overflow-hidden">
                       {modelTab === "codex-openai" && (
                         <>
@@ -2586,8 +2841,12 @@ export const ChatComposer = memo(function ChatComposer({
                                 </Button>
                               )}
                             {visibleCodexOpenAiModels.map((m) => {
-                              const selected = isCodexOpenAi && m.id === model;
-                              const disabled = engineSwitchBlocked && !isCodexOpenAi;
+                              const selected = isSubagentPicker
+                                ? subagentTarget?.adapterId === "codex-openai" &&
+                                  subagentTarget.model === m.id &&
+                                  (subagentTarget.accountId ?? activeCodexAccountId) === activeCodexAccountId
+                                : isCodexOpenAi && m.id === model;
+                              const disabled = !isSubagentPicker && engineSwitchBlocked && !isCodexOpenAi;
                               const levels = m.thinkingLevels ?? [];
                               const rowEffortValue =
                                 levels.length > 0
@@ -2749,7 +3008,11 @@ export const ChatComposer = memo(function ChatComposer({
                               const canConfigOrchestrator = Boolean(
                                 onUpdateAgyOrchestrator && agyNodeStatus?.hubMode !== false,
                               );
-                              const orchSelected = isAgyAcp && isAgyOrchestratorModel(model);
+                              const orchSelected = isSubagentPicker
+                                ? subagentTarget?.adapterId === "agy-acp" &&
+                                  isAgyOrchestratorModel(subagentTarget.model) &&
+                                  (subagentTarget.accountId ?? activeAgyAccountId) === activeAgyAccountId
+                                : isAgyAcp && isAgyOrchestratorModel(model);
                               const showOrchestratorConfig =
                                 canConfigOrchestrator && orchestratorConfigOpen;
                               const hasCustomOrchestrator = Boolean(
@@ -2770,7 +3033,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 const m = entry.model;
                                 if (entry.kind === "orchestrator") {
                                   const selected = orchSelected;
-                                  const disabled = engineSwitchBlocked && !isAgyAcp;
+                                  const disabled = !isSubagentPicker && engineSwitchBlocked && !isAgyAcp;
                                   return (
                                     <div key="agy:orchestrator">
                                       <div
@@ -2838,8 +3101,12 @@ export const ChatComposer = memo(function ChatComposer({
                                   );
                                 }
 
-                                const selected = isAgyAcp && m.id === model;
-                                const disabled = engineSwitchBlocked && !isAgyAcp;
+                                const selected = isSubagentPicker
+                                  ? subagentTarget?.adapterId === "agy-acp" &&
+                                    subagentTarget.model === m.id &&
+                                    (subagentTarget.accountId ?? activeAgyAccountId) === activeAgyAccountId
+                                  : isAgyAcp && m.id === model;
+                                const disabled = !isSubagentPicker && engineSwitchBlocked && !isAgyAcp;
                                 const levels = getModelThinkingLevels(m);
                                 const rowEffortValue =
                                   levels.length > 0
@@ -3046,8 +3313,12 @@ export const ChatComposer = memo(function ChatComposer({
                               </div>
                             ) : (
                               filteredVisibleClaudeModels.map((m) => {
-                                const selected = isClaudeCode && m.id === model;
-                                const disabled = engineSwitchBlocked && !isClaudeCode;
+                                const selected = isSubagentPicker
+                                  ? subagentTarget?.adapterId === "claude-code" &&
+                                    subagentTarget.model === m.id &&
+                                    (subagentTarget.accountId ?? activeClaudeProfileId) === activeClaudeProfileId
+                                  : isClaudeCode && m.id === model;
+                                const disabled = !isSubagentPicker && engineSwitchBlocked && !isClaudeCode;
                                 const rowSpec = toEffectiveEffortSpecFromModel(m, {
                                   engine: "claude-code",
                                   providerId:
@@ -3266,8 +3537,12 @@ export const ChatComposer = memo(function ChatComposer({
                               </div>
                             ) : (
                               filteredVisibleOpenAiCompatModels.map((m) => {
-                                const selected = isOpenAiCompat && m.id === model;
-                                const disabled = engineSwitchBlocked && !isOpenAiCompat;
+                                const selected = isSubagentPicker
+                                  ? subagentTarget?.adapterId === "codex" &&
+                                    subagentTarget.model === m.id &&
+                                    (subagentTarget.accountId ?? activeOpenAiCompatProfileId) === activeOpenAiCompatProfileId
+                                  : isOpenAiCompat && m.id === model;
+                                const disabled = !isSubagentPicker && engineSwitchBlocked && !isOpenAiCompat;
                                 const rowSpec = toEffectiveEffortSpecFromModel(m, {
                                   engine: "codex",
                                   providerId:
@@ -4365,20 +4640,43 @@ export const ChatComposer = memo(function ChatComposer({
                     )}
                   </div>
                   <div className="px-3 sm:px-4 py-2 border-t border-white/[0.06] shrink-0">
-                    <Button
-                      align="start"
-                      variant="ghost"
-                      size="sm"
-                      fullWidth
-                      onClick={() => {
-                        setOpenMenu(null);
-                        onOpenSettings("global", "runtime");
-                      }}
-                      className="gap-2"
-                    >
-                      <SlidersHorizontal className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                      <span>Quản lý model hiển thị</span>
-                    </Button>
+                    {isSubagentPicker ? (
+                      <Button
+                        align="between"
+                        variant="ghost"
+                        size="sm"
+                        fullWidth
+                        onClick={() => {
+                          setSubagentTarget(null);
+                          setOpenMenu(null);
+                          window.requestAnimationFrame(() => editorRef.current?.focus());
+                        }}
+                        className="gap-2 text-zinc-300"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Bot className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-zinc-400" />
+                          <span>Kế thừa session chính ({activeModelLabel})</span>
+                        </span>
+                        {!subagentTarget && (
+                          <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        )}
+                      </Button>
+                    ) : (
+                      <Button
+                        align="start"
+                        variant="ghost"
+                        size="sm"
+                        fullWidth
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenSettings("global", "runtime");
+                        }}
+                        className="gap-2"
+                      >
+                        <SlidersHorizontal className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                        <span>Quản lý model hiển thị</span>
+                      </Button>
+                    )}
                   </div>
                 </ModalShell>
               </div>

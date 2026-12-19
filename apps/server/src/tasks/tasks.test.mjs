@@ -1507,3 +1507,113 @@ test("Late pattern after kill guard, MCP/HTTP kill consume, and negative paths p
     await h.cleanup();
   }
 });
+
+test("WakeupDispatcher allows claude-code and configured OpenAI Compat codex auto-wakeup without global Alibaba apiKey", async () => {
+  const { repo, root, cleanup } = createTestEnv();
+  const sm = new ScheduleManager({ repo });
+  const fired = [];
+  const wd = new WakeupDispatcher({
+    repo,
+    scheduleManager: sm,
+    coalesceMs: 20,
+    host: {
+      isSessionBusy: () => false,
+      isQueuePaused: () => false,
+      clearQueuePaused: () => {},
+      hasQueuedMessages: () => false,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      requiresGlobalApiKey: (adapterId, accountId) =>
+        adapterId !== "codex-openai" &&
+        adapterId !== "agy-acp" &&
+        adapterId !== "claude-code" &&
+        !(adapterId === "codex" && accountId === "oai-compat-1"),
+      runWakeupTurn: async (p) => {
+        fired.push(p);
+      },
+      broadcast: () => {},
+    },
+  });
+  try {
+    const claudeParent = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Claude Parent",
+      adapterId: "claude-code",
+      accountId: "alibaba",
+      model: "deepseek-v4.1-flash-1214",
+      permissionMode: "acceptEdits",
+    });
+    const oaiCompatParent = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "OpenAI Compat Parent",
+      adapterId: "codex",
+      accountId: "oai-compat-1",
+      model: "gpt-4.1",
+      permissionMode: "acceptEdits",
+    });
+    const legacyCodexParent = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Legacy Codex Parent",
+      adapterId: "codex",
+      model: "qwen3-coder-plus",
+      permissionMode: "acceptEdits",
+    });
+
+    const mkSub = (parentSessionId, title) =>
+      repo.createSession({
+        kind: "conversation",
+        projectId: null,
+        workDir: root,
+        isScratch: true,
+        nodeId: "node-1",
+        title,
+        adapterId: "agy-acp",
+        model: "gemini-helium",
+        permissionMode: "plan",
+        sessionType: "sub",
+        parentSessionId,
+      });
+
+    const subC = mkSub(claudeParent.id, "Sub C");
+    const subO = mkSub(oaiCompatParent.id, "Sub O");
+    const subL = mkSub(legacyCodexParent.id, "Sub L");
+
+    const mkSubFinished = (parentSessionId, subagentId) => ({
+      parentSessionId,
+      subagentId,
+      role: "Reviewer",
+      title: "Review",
+      adapterId: "agy-acp",
+      model: "gemini-helium",
+      turnSeq: 1,
+      status: "completed",
+      text: "done",
+      durationMs: 100,
+    });
+
+    wd.enqueueSubagentFinished(mkSubFinished(claudeParent.id, subC.id));
+    wd.enqueueSubagentFinished(mkSubFinished(oaiCompatParent.id, subO.id));
+    wd.enqueueSubagentFinished(mkSubFinished(legacyCodexParent.id, subL.id));
+    await waitUntil(() => fired.length === 2, 2000);
+    assert.deepEqual(
+      fired.map((f) => f.sessionId).sort(),
+      [claudeParent.id, oaiCompatParent.id].sort(),
+    );
+    assert.ok(wd.getPausedState(legacyCodexParent.id));
+  } finally {
+    wd.disposeAll();
+    sm.shutdownAll();
+    cleanup();
+  }
+});

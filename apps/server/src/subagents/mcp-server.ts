@@ -423,7 +423,34 @@ export class SubagentMcpServer {
         if (!parsed.success) {
           return mcpToolErr(`Invalid arguments: ${parsed.error.issues.map((i) => i.message).join("; ")}`);
         }
-        const providers = await this.manager.listValidModels(parsed.data);
+        const rawProviders = await this.manager.listValidModels(parsed.data);
+        const nowMs = Date.now();
+        const providers = rawProviders.map((p) => ({
+          ...p,
+          ...(p.accounts
+            ? {
+                accounts: p.accounts.map(({ quota, quotaExhaustedUntil, models: acctModels, ...rest }) => {
+                  const cooldownActive = Boolean(quotaExhaustedUntil && quotaExhaustedUntil > nowMs);
+                  const activeFracs = (quota?.available ? quota.groups : [])
+                    .flatMap((g) => g.buckets)
+                    .filter((b) => !b.disabled && typeof b.remainingFraction === "number")
+                    .map((b) => b.remainingFraction as number);
+                  const quotaExhausted =
+                    cooldownActive || (activeFracs.length > 0 && activeFracs.some((f) => f <= 0));
+                  return {
+                    ...rest,
+                    ...(quotaExhausted ? { quotaExhausted: true } : {}),
+                    ...(cooldownActive ? { quotaExhaustedUntil } : {}),
+                    ...(p.adapterId === "agy-acp" && acctModels
+                      ? { modelIds: acctModels.map((m) => m.id) }
+                      : acctModels
+                        ? { models: acctModels }
+                        : {}),
+                  };
+                }),
+              }
+            : {}),
+        }));
         return mcpToolOk({ providers });
       }
 

@@ -1258,3 +1258,168 @@ test("Subagent lifecycle: read_subagent includePrompt/ack, sendToSubagent stale 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("SubagentManager skips exhausted default agy-acp account (quota=0 and runtime cooldown) and routes to healthy owning account", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ts-subagent-quota-"));
+  const db = openStudioDatabase(path.join(root, "studio.db"));
+  const repo = new StudioRepository(db);
+  const spawned = [];
+  const fakeAgy = {
+    id: "agy-acp",
+    displayName: "Fake AGY",
+    supportsResume: true,
+    isAvailable: async () => ({ id: "agy-acp", displayName: "Fake AGY", available: true, supportsResume: true }),
+    runTurn: async (params, emit) => {
+      spawned.push({ sessionId: params.sessionId, model: params.model, accountId: params.accountId });
+      emit({ type: "text_delta", sessionId: params.sessionId, turnId: params.turnId, delta: "ok" });
+      return { aborted: false };
+    },
+  };
+  const registry = makeMockRegistry([fakeAgy]);
+  const agyManager = {
+    getHubModelCatalog: async () => ({
+      defaultAccountId: "acc_exhausted_default",
+      accounts: [
+        {
+          id: "acc_exhausted_default",
+          email: "default@example.com",
+          isDefault: true,
+          authenticated: true,
+          defaultModel: "gemini-helium",
+          models: [{ id: "gemini-helium", label: "Gemini Helium", thinkingLevels: [{ value: "high", name: "High" }] }],
+          quota: {
+            nodeId: "__hub__",
+            available: true,
+            fetchedAt: Date.now(),
+            groups: [
+              { name: "Gemini Models", buckets: [{ id: "gemini-weekly", name: "Weekly", remainingFraction: 0 }] },
+            ],
+          },
+        },
+        {
+          id: "acc_cooldown",
+          email: "cool@example.com",
+          isDefault: false,
+          authenticated: true,
+          defaultModel: "gemini-helium",
+          models: [{ id: "gemini-helium", label: "Gemini Helium", thinkingLevels: [{ value: "high", name: "High" }] }],
+          quota: {
+            nodeId: "__hub__",
+            available: true,
+            fetchedAt: Date.now(),
+            groups: [
+              { name: "Gemini Models", buckets: [{ id: "gemini-weekly", name: "Weekly", remainingFraction: 0.006 }] },
+            ],
+          },
+        },
+        {
+          id: "acc_healthy",
+          email: "healthy@example.com",
+          isDefault: false,
+          authenticated: true,
+          defaultModel: "gemini-helium",
+          models: [
+            { id: "gemini-helium", label: "Gemini Helium", thinkingLevels: [{ value: "high", name: "High" }] },
+            { id: "claude-opus-5-5", label: "Claude Opus", thinkingLevels: [] },
+          ],
+          quota: {
+            nodeId: "__hub__",
+            available: true,
+            fetchedAt: Date.now(),
+            groups: [
+              { name: "Gemini Models", buckets: [{ id: "gemini-weekly", name: "Weekly", remainingFraction: 0.8 }] },
+              { name: "Claude and GPT models", buckets: [{ id: "3p-weekly", name: "Weekly", remainingFraction: 0.9 }] },
+            ],
+          },
+        },
+      ],
+    }),
+    getHubAccountQuotaCooldownUntil: (id) => (id === "acc_cooldown" ? Date.now() + 600_000 : undefined),
+    closeSession: async () => {},
+    forgetSession: () => {},
+  };
+  const scheduleManager = new ScheduleManager({ repo });
+  const taskManager = new BackgroundTaskManager({ repo, tasksDir: path.join(root, "tasks") });
+  const wakeupDispatcher = new WakeupDispatcher({
+    repo,
+    scheduleManager,
+    coalesceMs: 30,
+    host: {
+      isSessionBusy: () => false,
+      isQueuePaused: () => false,
+      clearQueuePaused: () => {},
+      hasQueuedMessages: () => false,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      runWakeupTurn: async () => {},
+      broadcast: () => {},
+    },
+  });
+  const subagentManager = new SubagentManager({
+    repo,
+    sessionHost: {
+      isSessionActive: () => false,
+      getSessionWithLiveState: () => null,
+      runTurn: async (p) => {
+        spawned.push({ sessionId: p.sessionId, model: p.model, accountId: p.accountId });
+      },
+      abortTurn: () => false,
+      abortAndWait: async () => {},
+      enqueueMessage: () => {
+        throw new Error("unused");
+      },
+      sendQueuedNow: async () => ({ ok: false, state: "sent", abortedActive: false, waitingTools: [] }),
+      getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      broadcast: () => {},
+    },
+    wakeupDispatcher,
+    registry,
+    agyManager,
+    taskManager,
+    scheduleManager,
+    config: {
+      defaultAdapter: "claude-code",
+      defaultModel: "deepseek-v4.1-flash-1214",
+      maxConcurrentAgents: 2,
+      tokenPlanApiKey: "",
+      apiKeySource: "none",
+      nodeOverrides: {},
+      allowedHosts: new Set(["127.0.0.1"]),
+      sfHub: { url: "", token: "" },
+      cfAccess: { teamDomain: "", aud: "" },
+      port: 4100,
+    },
+  });
+  try {
+    const parent = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Parent",
+      adapterId: "claude-code",
+      model: "deepseek-v4.1-flash-1214",
+      permissionMode: "acceptEdits",
+    });
+
+    const res1 = await subagentManager.spawnSubagent(
+      { sessionId: parent.id, turnId: "t-1", permissionMode: "acceptEdits" },
+      { role: "Reviewer", prompt: "review", adapterId: "agy-acp", model: "gemini-helium", thinkingLevel: "high" },
+    );
+    assert.equal(res1.accountId, "acc_healthy");
+
+    const res2 = await subagentManager.spawnSubagent(
+      { sessionId: parent.id, turnId: "t-2", permissionMode: "acceptEdits" },
+      { role: "Architect", prompt: "plan", adapterId: "agy-acp", model: "claude-opus-5-5" },
+    );
+    assert.equal(res2.accountId, "acc_healthy");
+    await waitUntil(() => spawned.length === 2, 2000);
+    assert.equal(spawned.every((s) => s.accountId === "acc_healthy"), true);
+  } finally {
+    wakeupDispatcher.disposeAll();
+    scheduleManager.shutdownAll();
+    await taskManager.shutdownAll(500);
+    closeStudioDatabase(db);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

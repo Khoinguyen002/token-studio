@@ -131,6 +131,50 @@ const STAGE_ATTACHMENT_TIMEOUT_MS = 45_000;
 
 const AGY_QUOTA_OR_AUTH_WARNING_RE =
   /⚠[^\n]*(?:quota\s+(?:reached|exceeded|limit)|individual quota|resource_exhausted|not logged in|authentication required|sign in|unauthorized)/i;
+const DEFAULT_QUOTA_COOLDOWN_MS = 15 * 60_000;
+const MAX_QUOTA_COOLDOWN_MS = 14 * 24 * 60 * 60_000;
+
+interface AgyQuotaOrAuthWarningInfo {
+  kind: "quota" | "auth";
+  message: string;
+  resetAfterMs?: number;
+}
+
+function parseQuotaResetDurationMs(text: string): number | undefined {
+  const m = /resets?\s+in\s+((?:\d+\s*[dhms]\s*)+)/i.exec(text);
+  if (!m?.[1]) return undefined;
+  let totalMs = 0;
+  let matched = false;
+  for (const part of m[1].matchAll(/(\d+)\s*([dhms])/gi)) {
+    const val = Number(part[1]);
+    const unit = (part[2] ?? "").toLowerCase();
+    if (!Number.isFinite(val) || val < 0) continue;
+    matched = true;
+    if (unit === "d") totalMs += val * 86_400_000;
+    else if (unit === "h") totalMs += val * 3_600_000;
+    else if (unit === "m") totalMs += val * 60_000;
+    else if (unit === "s") totalMs += val * 1_000;
+  }
+  if (!matched || totalMs <= 0) return undefined;
+  return Math.min(totalMs, MAX_QUOTA_COOLDOWN_MS);
+}
+
+function extractQuotaOrAuthWarning(text: string): AgyQuotaOrAuthWarningInfo | null {
+  const match = AGY_QUOTA_OR_AUTH_WARNING_RE.exec(text);
+  if (!match) return null;
+  const start = match.index;
+  const lineEnd = text.indexOf("\n", start);
+  const line = (lineEnd === -1 ? text.slice(start) : text.slice(start, lineEnd)).trim();
+  if (!line) return null;
+  const kind: "quota" | "auth" =
+    /not logged in|authentication required|sign in|unauthorized/i.test(line) ? "auth" : "quota";
+  const resetAfterMs = kind === "quota" ? parseQuotaResetDurationMs(line) : undefined;
+  return {
+    kind,
+    message: line,
+    ...(resetAfterMs !== undefined ? { resetAfterMs } : {}),
+  };
+}
 
 interface PendingPermissionEntry {
   requestId: string;
@@ -188,6 +232,7 @@ interface AgySessionSlot {
     aborted: boolean;
     recentTextTail: string;
     hitQuotaOrAuthWarning: boolean;
+    quotaOrAuthWarning: AgyQuotaOrAuthWarningInfo | null;
   } | null;
   autonomousWakeupActive: boolean;
   autonomousOpenTools: Set<string>;
@@ -324,6 +369,8 @@ export class AgyAcpRuntimeManager {
   private readonly discoveredEmail = new Map<string, string>();
   /** Monotonic epoch per node; bumped whenever slots should be recycled (account switch / refresh / quota exhaustion). */
   private readonly nodeAuthGeneration = new Map<string, number>();
+  /** Runtime cooldown timestamp (epoch ms) when an account/node hits quota exhaustion mid-turn. */
+  private readonly accountQuotaCooldownUntil = new Map<string, number>();
   private readonly idleSweepTimer: NodeJS.Timeout;
 
   // Hub centralized OAuth login state (`agy login --no-browser`)
@@ -742,6 +789,18 @@ export class AgyAcpRuntimeManager {
 
   resolveHubAccountId(accountId?: string | null): string {
     return this.profileStore.resolveAccountId(accountId);
+  }
+
+  getHubAccountQuotaCooldownUntil(accountId?: string | null): number | undefined {
+    if (!this.hubMode) return undefined;
+    const key = this.hubCacheKey(accountId);
+    const until = this.accountQuotaCooldownUntil.get(key);
+    if (!until) return undefined;
+    if (until <= Date.now()) {
+      this.accountQuotaCooldownUntil.delete(key);
+      return undefined;
+    }
+    return until;
   }
 
   private getNodeAuthGeneration(nodeId: string): number {
@@ -2392,6 +2451,7 @@ export class AgyAcpRuntimeManager {
       aborted: false,
       recentTextTail: "",
       hitQuotaOrAuthWarning: false,
+      quotaOrAuthWarning: null,
     };
     slot.lastActivityAt = Date.now();
     this.markAccountUsed(slot.accountId);
@@ -2488,6 +2548,27 @@ export class AgyAcpRuntimeManager {
       const aborted = Boolean(slot.activeTurn?.aborted || stopReason === "cancelled");
       turnAborted = aborted;
 
+      if (!aborted && slot.activeTurn?.hitQuotaOrAuthWarning) {
+        const refinedWarning = extractQuotaOrAuthWarning(slot.activeTurn.recentTextTail);
+        const warning =
+          refinedWarning &&
+          (!slot.activeTurn.quotaOrAuthWarning ||
+            refinedWarning.message.length >= slot.activeTurn.quotaOrAuthWarning.message.length)
+            ? refinedWarning
+            : slot.activeTurn.quotaOrAuthWarning;
+        if (warning) {
+          slot.activeTurn.quotaOrAuthWarning = warning;
+          turnQuotaOrAuthError = warning.kind;
+          params.emit({
+            type: "error",
+            sessionId: params.sessionId,
+            turnId: params.turnId,
+            code: warning.kind === "auth" ? "AUTH_REQUIRED" : "QUOTA_EXHAUSTED",
+            message: warning.message,
+          });
+        }
+      }
+
       return {
         externalSessionId: slot.externalSessionId,
         aborted,
@@ -2515,6 +2596,7 @@ export class AgyAcpRuntimeManager {
       }
       params.signal.removeEventListener("abort", onAbort);
       const hitWarning = Boolean(slot.activeTurn?.hitQuotaOrAuthWarning);
+      const quotaWarningInfo = slot.activeTurn?.quotaOrAuthWarning ?? null;
       slot.activeTurn = null;
       slot.lastActivityAt = Date.now();
       this.syncSlotSubagentsFromTranscript(slot, false);
@@ -2536,6 +2618,10 @@ export class AgyAcpRuntimeManager {
         this.persistCache();
         await this.recycleNodeSlots(cacheKey, "turn_auth_error");
       } else if (turnQuotaOrAuthError === "quota" || hitWarning) {
+        if (turnQuotaOrAuthError === "quota" || quotaWarningInfo?.kind === "quota") {
+          const resetMs = quotaWarningInfo?.resetAfterMs ?? DEFAULT_QUOTA_COOLDOWN_MS;
+          this.accountQuotaCooldownUntil.set(cacheKey, Date.now() + resetMs);
+        }
         // Recycle all idle ACP processes so switching accounts
         // immediately takes effect on the next turn and old processes cannot
         // refresh & overwrite credentials.
@@ -2544,6 +2630,9 @@ export class AgyAcpRuntimeManager {
           hitWarning ? "turn_quota_warning" : "turn_quota_error",
         );
       } else if (slot.hubMode) {
+        if (!turnAborted && !turnErrored) {
+          this.accountQuotaCooldownUntil.delete(cacheKey);
+        }
         // Close Hub slot after turn completes so per-turn MCP bearer tokens can be cleanly revoked
         // and the next turn resumes via `session/resume` with fresh MCP credentials.
         await this.closeSession(params.sessionId);
@@ -2552,7 +2641,12 @@ export class AgyAcpRuntimeManager {
         slot.conn.isClosed ||
         (slot.recycleWhenIdle && !this.slotHasActiveWork(slot))
       ) {
+        if (!turnAborted && !turnErrored) {
+          this.accountQuotaCooldownUntil.delete(cacheKey);
+        }
         await this.closeSession(params.sessionId);
+      } else if (!turnAborted && !turnErrored) {
+        this.accountQuotaCooldownUntil.delete(cacheKey);
       }
 
       if (this.slots.get(params.sessionId) === slot) {
@@ -2918,11 +3012,15 @@ export class AgyAcpRuntimeManager {
           nextTail.length > RECENT_TEXT_TAIL_MAX_CHARS
             ? nextTail.slice(-RECENT_TEXT_TAIL_MAX_CHARS)
             : nextTail;
-        if (
-          !slot.activeTurn.hitQuotaOrAuthWarning &&
-          AGY_QUOTA_OR_AUTH_WARNING_RE.test(slot.activeTurn.recentTextTail)
-        ) {
+        const warnInfo = extractQuotaOrAuthWarning(slot.activeTurn.recentTextTail);
+        if (warnInfo) {
           slot.activeTurn.hitQuotaOrAuthWarning = true;
+          if (
+            !slot.activeTurn.quotaOrAuthWarning ||
+            warnInfo.message.length >= slot.activeTurn.quotaOrAuthWarning.message.length
+          ) {
+            slot.activeTurn.quotaOrAuthWarning = warnInfo;
+          }
         }
         if (slot.activeTurn.recentTextTail.includes("file://")) {
           // Only match delimited `file://` links during streaming so a URL split across

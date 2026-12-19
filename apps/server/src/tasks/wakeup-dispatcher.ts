@@ -63,6 +63,7 @@ export interface WakeupHost {
   clearQueuePaused(sessionId: string): void;
   hasQueuedMessages(sessionId: string): boolean;
   getRuntimeDefaultsSafe(): { apiKey: string; globalSystemPrompt?: string } | undefined;
+  requiresGlobalApiKey?: (adapterId: AdapterId, accountId?: string | null) => boolean;
   runWakeupTurn(params: {
     sessionId: string;
     prompt: string;
@@ -609,7 +610,11 @@ export class WakeupDispatcher {
     }
 
     const defaults = this.host.getRuntimeDefaultsSafe();
-    const requiresApiKey = session.adapterId !== "codex-openai" && session.adapterId !== "agy-acp";
+    const requiresApiKey = this.host.requiresGlobalApiKey
+      ? this.host.requiresGlobalApiKey(session.adapterId, session.accountId)
+      : session.adapterId !== "codex-openai" &&
+        session.adapterId !== "agy-acp" &&
+        session.adapterId !== "claude-code";
     if (requiresApiKey && !defaults?.apiKey) {
       this.bus?.warn("agent", "wakeup.no_api_key", "Skipped auto-wakeup: API key is not configured", {
         sessionId,
