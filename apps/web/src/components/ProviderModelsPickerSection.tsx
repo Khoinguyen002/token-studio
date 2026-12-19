@@ -1,4 +1,10 @@
-import { describeClaudePricing, describeOpenAiCompatPricing } from "@studio/protocol";
+import {
+  describeClaudePricing,
+  describeOpenAiCompatPricing,
+  resolveEffortSpec,
+  toEffectiveEffortSpecFromModel,
+  toEffortOptions,
+} from "@studio/protocol";
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
@@ -11,6 +17,7 @@ import type {
   ConcurrencyProviderKey,
   OpenAiCompatModelOption,
   OpenAiCompatStatus,
+  ProviderDefaultThinkingByProvider,
   ProviderEnabledModels,
   TokenPlanModel,
 } from "@studio/protocol";
@@ -18,6 +25,7 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  ChevronDown,
   GripVertical,
   Loader2,
   Plus,
@@ -83,6 +91,8 @@ interface PickerModelItem {
   pricingShort?: string;
   tier?: string;
   nightDiscountPercent?: number;
+  thinkingLevels: Array<{ value: string; name: string; description?: string }>;
+  defaultThinkingLevel?: string;
 }
 
 interface DragPayload {
@@ -124,26 +134,54 @@ function ProviderLogo({ src, className }: { src: string; className?: string }) {
   return <img src={src} alt="" className={className} />;
 }
 
-function toClaudePickerItems(list: ClaudeCodeModelOption[]): PickerModelItem[] {
-  return list.map((m) => ({
-    id: m.id,
-    label: m.label,
-    searchText: `${m.label} ${m.id}`.toLowerCase(),
-    contextShort: formatClaudeContextShort(m.contextWindow),
-    pricingShort: formatCompactPricing(m.pricing),
-  }));
+function toClaudePickerItems(
+  list: ClaudeCodeModelOption[],
+  providerId?: string,
+  overrideMap?: Record<string, string>,
+): PickerModelItem[] {
+  return list.map((m) => {
+    const spec = toEffectiveEffortSpecFromModel(m, { engine: "claude-code", providerId });
+    const levels = spec.supported ? toEffortOptions(spec.levels) : [];
+    const override = overrideMap?.[m.id]?.trim().toLowerCase();
+    const overrideMatch = override
+      ? levels.find((l) => l.value.toLowerCase() === override)?.value
+      : undefined;
+    return {
+      id: m.id,
+      label: m.label,
+      searchText: `${m.label} ${m.id}`.toLowerCase(),
+      contextShort: formatClaudeContextShort(m.contextWindow),
+      pricingShort: formatCompactPricing(m.pricing),
+      thinkingLevels: levels,
+      defaultThinkingLevel: overrideMatch ?? (spec.supported ? spec.defaultLevel : undefined),
+    };
+  });
 }
 
-function toOpenAiCompatPickerItems(list: OpenAiCompatModelOption[]): PickerModelItem[] {
-  return list.map((m) => ({
-    id: m.id,
-    label: m.label,
-    searchText: `${m.label} ${m.id} ${m.vendor ?? ""}`.toLowerCase(),
-    contextShort: formatOpenAiCompatContextShort(m.contextWindow),
-    pricingShort: describeOpenAiCompatPricing(m.pricing)?.full ?? undefined,
-    tier: m.tier,
-    nightDiscountPercent: m.nightDiscountPercent,
-  }));
+function toOpenAiCompatPickerItems(
+  list: OpenAiCompatModelOption[],
+  providerId?: string,
+  overrideMap?: Record<string, string>,
+): PickerModelItem[] {
+  return list.map((m) => {
+    const spec = toEffectiveEffortSpecFromModel(m, { engine: "codex", providerId });
+    const levels = spec.supported ? toEffortOptions(spec.levels) : [];
+    const override = overrideMap?.[m.id]?.trim().toLowerCase();
+    const overrideMatch = override
+      ? levels.find((l) => l.value.toLowerCase() === override)?.value
+      : undefined;
+    return {
+      id: m.id,
+      label: m.label,
+      searchText: `${m.label} ${m.id} ${m.vendor ?? ""}`.toLowerCase(),
+      contextShort: formatOpenAiCompatContextShort(m.contextWindow),
+      pricingShort: describeOpenAiCompatPricing(m.pricing)?.full ?? undefined,
+      tier: m.tier,
+      nightDiscountPercent: m.nightDiscountPercent,
+      thinkingLevels: levels,
+      defaultThinkingLevel: overrideMatch ?? (spec.supported ? spec.defaultLevel : undefined),
+    };
+  });
 }
 
 function formatCompactPricing(pricing?: ClaudeCodeModelPricing): string | undefined {
@@ -209,6 +247,9 @@ export function ProviderModelsPickerSection({
     Record<string, string[]>
   >({});
   const [claudeDirtyByProfile, setClaudeDirtyByProfile] = useState<Record<string, boolean>>({});
+  const [claudeEffortDraftByProfile, setClaudeEffortDraftByProfile] = useState<
+    Record<string, Record<string, string>>
+  >({});
   const openAiCompatProfiles = openAiCompatStatus?.profiles ?? [];
   const hasOpenAiCompatProfiles = openAiCompatProfiles.length > 0;
   const openAiCompatDefaultProfileId =
@@ -227,6 +268,12 @@ export function ProviderModelsPickerSection({
   >({});
   const [openAiCompatDirtyByProfile, setOpenAiCompatDirtyByProfile] = useState<
     Record<string, boolean>
+  >({});
+  const [openAiCompatEffortDraftByProfile, setOpenAiCompatEffortDraftByProfile] = useState<
+    Record<string, Record<string, string>>
+  >({});
+  const [providerEffortDraftByProvider, setProviderEffortDraftByProvider] = useState<
+    Partial<Record<ConcurrencyProviderKey, Record<string, string>>>
   >({});
   const [leftSearch, setLeftSearch] = useState("");
   const [saving, setSaving] = useState(false);
@@ -302,7 +349,7 @@ export function ProviderModelsPickerSection({
   const claudeItemsByProfileId = useMemo<Record<string, PickerModelItem[]>>(() => {
     const out: Record<string, PickerModelItem[]> = {};
     for (const p of claudeProfiles) {
-      out[p.id] = toClaudePickerItems(p.models ?? []);
+      out[p.id] = toClaudePickerItems(p.models ?? [], p.providerId);
     }
     return out;
   }, [claudeProfiles]);
@@ -310,42 +357,107 @@ export function ProviderModelsPickerSection({
   const openAiCompatItemsByProfileId = useMemo<Record<string, PickerModelItem[]>>(() => {
     const out: Record<string, PickerModelItem[]> = {};
     for (const p of openAiCompatProfiles) {
-      out[p.id] = toOpenAiCompatPickerItems(p.models ?? []);
+      out[p.id] = toOpenAiCompatPickerItems(p.models ?? [], p.providerId);
     }
     return out;
   }, [openAiCompatProfiles]);
 
   const allItemsByProvider = useMemo<Record<ConcurrencyProviderKey, PickerModelItem[]>>(() => {
+    const thinkingOverrides = settings?.defaultThinkingByProvider;
     const claudeItems: PickerModelItem[] = activeClaudeProfile
       ? (claudeItemsByProfileId[activeClaudeProfile.id] ?? [])
-      : toClaudePickerItems(collectClaudeCodeModels(claudeCodeStatus));
+      : toClaudePickerItems(
+          collectClaudeCodeModels(claudeCodeStatus),
+          claudeCodeStatus?.providerId,
+          thinkingOverrides?.["claude-code"],
+        );
 
-    const agyItems: PickerModelItem[] = collectAgyModels(agyStatus).map((m) => ({
-      id: m.id,
-      label: m.label,
-      searchText: `${m.label} ${m.id}`.toLowerCase(),
-    }));
-
-    const codexOpenAiItems: PickerModelItem[] = collectCodexOpenAiModels(codexOpenAiStatus).map(
-      (m) => ({
+    const agyItems: PickerModelItem[] = collectAgyModels(agyStatus).map((m) => {
+      const levels = (m.thinkingLevels ?? []).map((l) => ({
+        value: l.value,
+        name: l.name,
+        description: l.description,
+      }));
+      const override = thinkingOverrides?.["agy-acp"]?.[m.id]?.trim().toLowerCase();
+      const overrideMatch = override
+        ? levels.find((l) => l.value.toLowerCase() === override)?.value
+        : undefined;
+      const desiredDefault = overrideMatch ?? m.defaultThinkingLevel;
+      const defaultThinkingLevel =
+        desiredDefault && levels.some((l) => l.value === desiredDefault)
+          ? desiredDefault
+          : levels[0]?.value;
+      return {
         id: m.id,
         label: m.label,
         searchText: `${m.label} ${m.id}`.toLowerCase(),
-      }),
+        thinkingLevels: levels,
+        defaultThinkingLevel,
+      };
+    });
+
+    const codexOpenAiItems: PickerModelItem[] = collectCodexOpenAiModels(codexOpenAiStatus).map(
+      (m) => {
+        const levels = (m.thinkingLevels ?? []).map((l) => ({
+          value: l.value,
+          name: l.name,
+          description: l.description,
+        }));
+        const override = thinkingOverrides?.["codex-openai"]?.[m.id]?.trim().toLowerCase();
+        const overrideMatch = override
+          ? levels.find((l) => l.value.toLowerCase() === override)?.value
+          : undefined;
+        const desiredDefault = overrideMatch ?? m.defaultThinkingLevel;
+        const defaultThinkingLevel =
+          desiredDefault && levels.some((l) => l.value === desiredDefault)
+            ? desiredDefault
+            : levels[0]?.value;
+        return {
+          id: m.id,
+          label: m.label,
+          searchText: `${m.label} ${m.id}`.toLowerCase(),
+          thinkingLevels: levels,
+          defaultThinkingLevel,
+        };
+      },
     );
 
     const compatCollected = collectOpenAiCompatModels(openAiCompatStatus);
     const tokenPlanItems: PickerModelItem[] = activeOpenAiCompatProfile
       ? (openAiCompatItemsByProfileId[activeOpenAiCompatProfile.id] ?? [])
       : compatCollected.length > 0
-        ? toOpenAiCompatPickerItems(compatCollected)
-        : models.map((m) => ({
-            id: m.id,
-            label: m.label,
-            searchText: `${m.label} ${m.id} ${m.vendor}`.toLowerCase(),
-            tier: m.tier,
-            nightDiscountPercent: m.nightDiscountPercent,
-          }));
+        ? toOpenAiCompatPickerItems(
+            compatCollected,
+            openAiCompatStatus?.providerId,
+            thinkingOverrides?.codex,
+          )
+        : models.map((m) => {
+            const spec = resolveEffortSpec({
+              modelId: m.id,
+              engine: "codex",
+              providerId: "alibaba",
+            });
+            const levels = spec.supported ? toEffortOptions(spec.levels) : [];
+            const override = thinkingOverrides?.codex?.[m.id]?.trim().toLowerCase();
+            const overrideMatch = override
+              ? levels.find((l) => l.value.toLowerCase() === override)?.value
+              : undefined;
+            const desiredDefault =
+              overrideMatch ?? (spec.supported ? spec.defaultLevel : undefined);
+            const defaultThinkingLevel =
+              desiredDefault && levels.some((l) => l.value === desiredDefault)
+                ? desiredDefault
+                : levels[0]?.value;
+            return {
+              id: m.id,
+              label: m.label,
+              searchText: `${m.label} ${m.id} ${m.vendor}`.toLowerCase(),
+              tier: m.tier,
+              nightDiscountPercent: m.nightDiscountPercent,
+              thinkingLevels: levels,
+              defaultThinkingLevel,
+            };
+          });
 
     return {
       "claude-code": claudeItems,
@@ -363,6 +475,7 @@ export function ProviderModelsPickerSection({
     agyStatus,
     codexOpenAiStatus,
     models,
+    settings?.defaultThinkingByProvider,
   ]);
 
   // Keep untouched providers & Claude/OpenAI Compat profiles synced with server settings & live catalogs
@@ -482,6 +595,29 @@ export function ProviderModelsPickerSection({
     openAiCompatDirtyByProfile,
   ]);
 
+  useEffect(() => {
+    const validClaudeIds = new Set(claudeProfiles.map((p) => p.id));
+    setClaudeEffortDraftByProfile((prev) => {
+      const next: Record<string, Record<string, string>> = {};
+      let changed = false;
+      for (const [id, map] of Object.entries(prev)) {
+        if (validClaudeIds.has(id)) next[id] = map;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    const validCompatIds = new Set(openAiCompatProfiles.map((p) => p.id));
+    setOpenAiCompatEffortDraftByProfile((prev) => {
+      const next: Record<string, Record<string, string>> = {};
+      let changed = false;
+      for (const [id, map] of Object.entries(prev)) {
+        if (validCompatIds.has(id)) next[id] = map;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [claudeProfiles, openAiCompatProfiles]);
+
   const activeItems =
     activeProvider === "claude-code" && activeClaudeProfile
       ? (claudeItemsByProfileId[activeClaudeProfile.id] ?? [])
@@ -494,7 +630,6 @@ export function ProviderModelsPickerSection({
       : activeProvider === "codex" && activeOpenAiCompatProfile
         ? (openAiCompatDraftIdsByProfile[activeOpenAiCompatProfile.id] ?? [])
         : draftIdsByProvider[activeProvider];
-
   const activeById = useMemo(
     () => new Map(activeItems.map((m) => [m.id, m])),
     [activeItems],
@@ -611,6 +746,55 @@ export function ProviderModelsPickerSection({
     setDraggingId(null);
     setDropIndicator(null);
     setOverZone(null);
+  };
+
+  const setModelDefaultEffort = (modelId: string, value: string) => {
+    if (!value) return;
+    if (activeProvider === "claude-code" && activeClaudeProfile) {
+      const profileId = activeClaudeProfile.id;
+      setClaudeEffortDraftByProfile((prev) => ({
+        ...prev,
+        [profileId]: { ...(prev[profileId] ?? {}), [modelId]: value },
+      }));
+      setClaudeDirtyByProfile((prev) =>
+        prev[profileId] ? prev : { ...prev, [profileId]: true },
+      );
+      return;
+    }
+    if (activeProvider === "codex" && activeOpenAiCompatProfile) {
+      const profileId = activeOpenAiCompatProfile.id;
+      setOpenAiCompatEffortDraftByProfile((prev) => ({
+        ...prev,
+        [profileId]: { ...(prev[profileId] ?? {}), [modelId]: value },
+      }));
+      setOpenAiCompatDirtyByProfile((prev) =>
+        prev[profileId] ? prev : { ...prev, [profileId]: true },
+      );
+      return;
+    }
+    setProviderEffortDraftByProvider((prev) => ({
+      ...prev,
+      [activeProvider]: { ...(prev[activeProvider] ?? {}), [modelId]: value },
+    }));
+    setDirtyByProvider((prev) =>
+      prev[activeProvider] ? prev : { ...prev, [activeProvider]: true },
+    );
+  };
+
+  const getModelDefaultEffort = (m: PickerModelItem): string | undefined => {
+    if (activeProvider === "claude-code" && activeClaudeProfile) {
+      return (
+        claudeEffortDraftByProfile[activeClaudeProfile.id]?.[m.id] ??
+        m.defaultThinkingLevel
+      );
+    }
+    if (activeProvider === "codex" && activeOpenAiCompatProfile) {
+      return (
+        openAiCompatEffortDraftByProfile[activeOpenAiCompatProfile.id]?.[m.id] ??
+        m.defaultThinkingLevel
+      );
+    }
+    return providerEffortDraftByProvider[activeProvider]?.[m.id] ?? m.defaultThinkingLevel;
   };
 
   const handleSetDefaultClaudeProfile = async (profileId: string) => {
@@ -747,7 +931,11 @@ export function ProviderModelsPickerSection({
   const handleSaveVisibleModels = async () => {
     if (!isAnyDirty || saving) return;
 
-    const claudeUpdates: Array<{ profileId: string; enabledModels: string[] | null }> = [];
+    const claudeUpdates: Array<{
+      profileId: string;
+      enabledModels: string[] | null;
+      models?: ClaudeCodeModelOption[];
+    }> = [];
     if (hasClaudeProfiles) {
       for (const p of claudeProfiles) {
         if (!claudeDirtyByProfile[p.id]) continue;
@@ -763,17 +951,39 @@ export function ProviderModelsPickerSection({
           );
           return;
         }
+        const effortDrafts = claudeEffortDraftByProfile[p.id] ?? {};
+        let nextModels: ClaudeCodeModelOption[] | undefined;
+        if (Object.keys(effortDrafts).length > 0) {
+          const levelSets = new Map(
+            catalog.map((m) => [m.id, new Set(m.thinkingLevels.map((l) => l.value))]),
+          );
+          let modelChanged = false;
+          const updatedModels = (p.models ?? []).map((m) => {
+            const draft = effortDrafts[m.id];
+            if (!draft || !levelSets.get(m.id)?.has(draft) || draft === m.defaultThinkingLevel) {
+              return m;
+            }
+            modelChanged = true;
+            return { ...m, defaultThinkingLevel: draft };
+          });
+          if (modelChanged) nextModels = updatedModels;
+        }
         const isDefaultAllOrder =
           chosen.length === catalog.length &&
           catalog.every((m, idx) => chosen[idx] === m.id);
         claudeUpdates.push({
           profileId: p.id,
           enabledModels: isDefaultAllOrder ? null : chosen,
+          ...(nextModels ? { models: nextModels } : {}),
         });
       }
     }
 
-    const openAiCompatUpdates: Array<{ profileId: string; enabledModels: string[] | null }> = [];
+    const openAiCompatUpdates: Array<{
+      profileId: string;
+      enabledModels: string[] | null;
+      models?: OpenAiCompatModelOption[];
+    }> = [];
     if (hasOpenAiCompatProfiles) {
       for (const p of openAiCompatProfiles) {
         if (!openAiCompatDirtyByProfile[p.id]) continue;
@@ -789,18 +999,37 @@ export function ProviderModelsPickerSection({
           );
           return;
         }
+        const effortDrafts = openAiCompatEffortDraftByProfile[p.id] ?? {};
+        let nextModels: OpenAiCompatModelOption[] | undefined;
+        if (Object.keys(effortDrafts).length > 0) {
+          const levelSets = new Map(
+            catalog.map((m) => [m.id, new Set(m.thinkingLevels.map((l) => l.value))]),
+          );
+          let modelChanged = false;
+          const updatedModels = (p.models ?? []).map((m) => {
+            const draft = effortDrafts[m.id];
+            if (!draft || !levelSets.get(m.id)?.has(draft) || draft === m.defaultThinkingLevel) {
+              return m;
+            }
+            modelChanged = true;
+            return { ...m, defaultThinkingLevel: draft };
+          });
+          if (modelChanged) nextModels = updatedModels;
+        }
         const isDefaultAllOrder =
           chosen.length === catalog.length &&
           catalog.every((m, idx) => chosen[idx] === m.id);
         openAiCompatUpdates.push({
           profileId: p.id,
           enabledModels: isDefaultAllOrder ? null : chosen,
+          ...(nextModels ? { models: nextModels } : {}),
         });
       }
     }
 
     const patch: ProviderEnabledModels = {};
     const savedKeys: ConcurrencyProviderKey[] = [];
+    const thinkingPatch: ProviderDefaultThinkingByProvider = {};
 
     for (const { key, label } of PROVIDER_TABS) {
       if (key === "claude-code" && hasClaudeProfiles) continue;
@@ -822,42 +1051,77 @@ export function ProviderModelsPickerSection({
         catalog.every((m, idx) => chosen[idx] === m.id);
       patch[key] = isDefaultAllOrder ? null : chosen;
       savedKeys.push(key);
+      const effortDrafts = providerEffortDraftByProvider[key];
+      if (effortDrafts && Object.keys(effortDrafts).length > 0) {
+        const nextMap: Record<string, string> = {
+          ...(settings?.defaultThinkingByProvider?.[key] ?? {}),
+        };
+        let changed = false;
+        for (const m of catalog) {
+          const draft = effortDrafts[m.id];
+          if (!draft) continue;
+          const matchedLevel = m.thinkingLevels.find(
+            (l) => l.value.toLowerCase() === draft.toLowerCase(),
+          );
+          if (!matchedLevel) continue;
+          if (nextMap[m.id]?.toLowerCase() === matchedLevel.value.toLowerCase()) continue;
+          nextMap[m.id] = matchedLevel.value;
+          changed = true;
+        }
+        if (changed) thinkingPatch[key] = nextMap;
+      }
     }
 
-    if (claudeUpdates.length === 0 && openAiCompatUpdates.length === 0 && savedKeys.length === 0) return;
+    const hasThinkingPatch = Object.keys(thinkingPatch).length > 0;
+    if (
+      claudeUpdates.length === 0 &&
+      openAiCompatUpdates.length === 0 &&
+      savedKeys.length === 0 &&
+      !hasThinkingPatch
+    )
+      return;
 
     setSaving(true);
     try {
       if (claudeUpdates.length > 0) {
-        let latestStatus: ClaudeCodeStatus | null = null;
         for (const item of claudeUpdates) {
           const res = await api.updateClaudeCodeProfile(item.profileId, {
             enabledModels: item.enabledModels,
+            ...(item.models ? { models: item.models } : {}),
           });
-          latestStatus = res.status;
+          onClaudeCodeStatusChange?.(res.status);
           setClaudeDirtyByProfile((prev) => ({ ...prev, [item.profileId]: false }));
-        }
-        if (latestStatus) {
-          onClaudeCodeStatusChange?.(latestStatus);
+          setClaudeEffortDraftByProfile((prev) => {
+            if (!(item.profileId in prev)) return prev;
+            const next = { ...prev };
+            delete next[item.profileId];
+            return next;
+          });
         }
       }
 
       if (openAiCompatUpdates.length > 0) {
-        let latestStatus: OpenAiCompatStatus | null = null;
         for (const item of openAiCompatUpdates) {
           const res = await api.updateOpenAiCompatProfile(item.profileId, {
             enabledModels: item.enabledModels,
+            ...(item.models ? { models: item.models } : {}),
           });
-          latestStatus = res.status;
+          onOpenAiCompatStatusChange?.(res.status);
           setOpenAiCompatDirtyByProfile((prev) => ({ ...prev, [item.profileId]: false }));
-        }
-        if (latestStatus) {
-          onOpenAiCompatStatusChange?.(latestStatus);
+          setOpenAiCompatEffortDraftByProfile((prev) => {
+            if (!(item.profileId in prev)) return prev;
+            const next = { ...prev };
+            delete next[item.profileId];
+            return next;
+          });
         }
       }
 
-      if (savedKeys.length > 0) {
-        const updated = await api.updateSettings({ enabledModelsByProvider: patch });
+      if (savedKeys.length > 0 || hasThinkingPatch) {
+        const updated = await api.updateSettings({
+          enabledModelsByProvider: patch,
+          ...(hasThinkingPatch ? { defaultThinkingByProvider: thinkingPatch } : {}),
+        });
         onSettingsChange((prev) =>
           prev
             ? {
@@ -866,12 +1130,19 @@ export function ProviderModelsPickerSection({
                   updated.enabledModels !== undefined ? updated.enabledModels : prev.enabledModels,
                 enabledModelsByProvider:
                   updated.enabledModelsByProvider ?? prev.enabledModelsByProvider,
+                defaultThinkingByProvider:
+                  updated.defaultThinkingByProvider ?? prev.defaultThinkingByProvider,
               }
             : prev,
         );
         setDirtyByProvider((prev) => {
           const next = { ...prev };
           for (const k of savedKeys) next[k] = false;
+          return next;
+        });
+        setProviderEffortDraftByProvider((prev) => {
+          const next = { ...prev };
+          for (const k of savedKeys) delete next[k];
           return next;
         });
       }
@@ -1223,6 +1494,8 @@ export function ProviderModelsPickerSection({
                 (activeProvider === "codex" &&
                   openAiCompatProfiles.some((p) => p.id !== openAiCompatDefaultProfileId))) &&
                 " Bấm ☆ trên profile để đặt profile mặc định dùng cho Chat mới."}
+              {selectedModels.some((m) => m.thinkingLevels.length > 0) &&
+                " Chọn effort trên model ở cột Selected để đặt default thinking effort."}
             </p>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -1420,6 +1693,14 @@ export function ProviderModelsPickerSection({
                     dropIndicator?.targetId === m.id && dropIndicator.position === "before";
                   const showAfter =
                     dropIndicator?.targetId === m.id && dropIndicator.position === "after";
+                  const effortLevels = m.thinkingLevels;
+                  const effortDraft = getModelDefaultEffort(m);
+                  const effortValue =
+                    effortDraft && effortLevels.some((l) => l.value === effortDraft)
+                      ? effortDraft
+                      : (effortLevels.find((l) => l.value === m.defaultThinkingLevel)?.value ??
+                        effortLevels[0]?.value ??
+                        "");
                   return (
                     <div
                       key={m.id}
@@ -1475,7 +1756,37 @@ export function ProviderModelsPickerSection({
                           )}
                         </div>
                       </div>
-                      <div className="flex items-center gap-0.5 shrink-0">
+                      <div className="flex flex-wrap items-center justify-end gap-0.5 shrink-0 max-w-[58%] sm:max-w-none">
+                        {effortLevels.length > 0 && (
+                          <div
+                            className="relative inline-flex items-center rounded-full border border-white/[0.09] bg-agy-code/70 text-coastal-300 mr-0.5 focus-within:border-agy-accent/50 focus-within:ring-2 focus-within:ring-agy-accent/40"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onDragStart={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }}
+                          >
+                            <select
+                              aria-label={`Effort mặc định cho ${m.label}`}
+                              title={`Effort mặc định khi chọn ${m.label} trong Chat`}
+                              value={effortValue}
+                              onChange={(e) => setModelDefaultEffort(m.id, e.target.value)}
+                              className="appearance-none bg-transparent pl-2 pr-5 h-7 md:h-[22px] text-[11px] font-medium text-current cursor-pointer focus:outline-none [color-scheme:dark]"
+                            >
+                              {effortLevels.map((level) => (
+                                <option
+                                  key={level.value}
+                                  value={level.value}
+                                  title={level.description}
+                                  className="bg-agy-surface text-zinc-100"
+                                >
+                                  {level.name}
+                                </option>
+                              ))}
+                            </select>
+                            <ChevronDown className="w-3 h-3 pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 opacity-70" />
+                          </div>
+                        )}
                         {renderRowBadges(m)}
                         <Button
                           variant="bare"

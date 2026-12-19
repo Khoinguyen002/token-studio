@@ -55,6 +55,7 @@ import type {
   PermissionMode,
   ProjectRecord,
   ProviderConcurrencyLimits,
+  ProviderDefaultThinkingByProvider,
   ProviderEnabledModels,
   PublicMcpSecretEntry,
   PublicMcpServerConfig,
@@ -63,6 +64,7 @@ import type {
   RemoteNodeExecResult,
   RemoteNodeSummary,
   ResolvedProviderConcurrencyLimits,
+  ResolvedProviderDefaultThinkingByProvider,
   ResolvedProviderEnabledModels,
   RevertSessionResult,
   ScheduledJobSummary,
@@ -205,6 +207,7 @@ export interface HealthResponse {
   defaultAdapter?: AdapterId;
   defaultModel?: string;
   defaultThinkingLevel?: string | null;
+  defaultThinkingByProvider?: ResolvedProviderDefaultThinkingByProvider;
   claudeCodeConfigured?: boolean;
   openAiCompatConfigured?: boolean;
   nodeOverrides?: Record<string, NodeConfigOverride>;
@@ -240,6 +243,7 @@ export interface SettingsResponse {
   defaultAdapter?: AdapterId;
   defaultModel: string;
   defaultThinkingLevel?: string | null;
+  defaultThinkingByProvider?: ResolvedProviderDefaultThinkingByProvider;
   claudeCodeConfigured?: boolean;
   openAiCompatConfigured?: boolean;
   systemPrompt: string;
@@ -323,6 +327,7 @@ export const api = {
     acpArgs?: string;
     enabledModels?: string[] | null;
     enabledModelsByProvider?: ProviderEnabledModels;
+    defaultThinkingByProvider?: ProviderDefaultThinkingByProvider;
     nodeOverrides?: Record<string, NodeConfigOverride>;
     inlineCodeColor?: "coastal" | "amber" | "zinc" | "accent" | "custom";
     inlineCodeCustomColor?: string;

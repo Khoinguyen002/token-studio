@@ -18,6 +18,7 @@ import {
   type PermissionMode,
   type ProjectRecord,
   type QueuedMessage,
+  type ResolvedProviderDefaultThinkingByProvider,
   type ResolvedProviderEnabledModels,
   type ScheduledJobSummary,
   type SendNowPendingState,
@@ -143,6 +144,7 @@ interface ChatCanvasProps {
   adapters: AdapterStatus[];
   models: TokenPlanModel[];
   enabledModelsByProvider?: ResolvedProviderEnabledModels | null;
+  defaultThinkingByProvider?: ResolvedProviderDefaultThinkingByProvider | null;
   agyNodeStatus?: AgyNodeStatus | null;
   agyNodeStatusLoading?: boolean;
   onRefreshAgyStatus?: () => void;
@@ -324,6 +326,7 @@ export function ChatCanvas({
   adapters,
   models,
   enabledModelsByProvider = null,
+  defaultThinkingByProvider = null,
   agyNodeStatus,
   agyNodeStatusLoading = false,
   onRefreshAgyStatus,
@@ -2721,6 +2724,7 @@ export function ChatCanvas({
         adapters={adapters}
         models={models}
         enabledModelsByProvider={enabledModelsByProvider}
+        defaultThinkingByProvider={defaultThinkingByProvider}
         agyNodeStatus={agyNodeStatus}
         agyNodeStatusLoading={agyNodeStatusLoading}
         onRefreshAgyStatus={onRefreshAgyStatus}

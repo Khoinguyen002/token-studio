@@ -33,6 +33,7 @@ import type {
   PermissionMode,
   ProjectRecord,
   QueuedMessage,
+  ResolvedProviderDefaultThinkingByProvider,
   ResolvedProviderEnabledModels,
   SendNowPendingState,
   SessionDetail,
@@ -133,6 +134,7 @@ export interface ChatComposerProps {
   adapters: AdapterStatus[];
   models: TokenPlanModel[];
   enabledModelsByProvider?: ResolvedProviderEnabledModels | null;
+  defaultThinkingByProvider?: ResolvedProviderDefaultThinkingByProvider | null;
   agyNodeStatus?: AgyNodeStatus | null;
   agyNodeStatusLoading?: boolean;
   onRefreshAgyStatus?: () => void;
@@ -426,6 +428,7 @@ export const ChatComposer = memo(function ChatComposer({
   adapters,
   models,
   enabledModelsByProvider = null,
+  defaultThinkingByProvider = null,
   agyNodeStatus,
   agyNodeStatusLoading = false,
   onRefreshAgyStatus,
@@ -723,10 +726,22 @@ export const ChatComposer = memo(function ChatComposer({
     return fallbackId === "default" || !fallbackId ? "Default" : fallbackId;
   };
 
-  const codexOpenAiModels: CodexOpenAiModelOption[] =
-    activeCodexAccount && activeCodexAccount.models.length > 0
-      ? activeCodexAccount.models
-      : (codexOpenAiStatus?.models ?? []);
+  const codexOpenAiModels: CodexOpenAiModelOption[] = useMemo(() => {
+    const raw =
+      activeCodexAccount && activeCodexAccount.models.length > 0
+        ? activeCodexAccount.models
+        : (codexOpenAiStatus?.models ?? []);
+    const overrides = defaultThinkingByProvider?.["codex-openai"];
+    if (!overrides) return raw;
+    return raw.map((m) => {
+      const override = overrides[m.id]?.trim().toLowerCase();
+      if (!override) return m;
+      const levels = m.thinkingLevels ?? [];
+      const matched = levels.find((l) => l.value.toLowerCase() === override);
+      if (!matched) return m;
+      return { ...m, defaultThinkingLevel: matched.value };
+    });
+  }, [activeCodexAccount, codexOpenAiStatus?.models, defaultThinkingByProvider]);
   const visibleCodexOpenAiModels = useMemo(
     () =>
       applyEnabledModelOrder(
@@ -863,6 +878,7 @@ export const ChatComposer = memo(function ChatComposer({
       : (agyNodeStatus?.models ?? []);
   const agyModels: AgyNodeModelOption[] = useMemo(() => {
     const statusById = new Map(agyAccountModelsSource.map((m) => [m.id, m]));
+    const overrides = defaultThinkingByProvider?.["agy-acp"];
     const liveModelOpt = useLiveAgyRuntime
       ? agyRuntime?.configOptions.find(
           (o) => o.category === "model" || o.id.toLowerCase() === "model",
@@ -882,23 +898,46 @@ export const ChatComposer = memo(function ChatComposer({
           agyRuntime?.activeModel === o.value &&
           liveThoughtOpt?.options &&
           liveThoughtOpt.options.length > 0;
+        const levels = isLiveActive
+          ? liveThoughtOpt!.options!
+          : (statusMeta?.thinkingLevels ?? agyNodeStatus?.thinkingLevels ?? []);
+        const baseDefault = isLiveActive
+          ? (typeof liveThoughtOpt?.currentValue === "string"
+              ? liveThoughtOpt.currentValue
+              : statusMeta?.defaultThinkingLevel)
+          : statusMeta?.defaultThinkingLevel;
+        const override = overrides?.[o.value]?.trim().toLowerCase();
+        const overrideMatch = override
+          ? levels.find((l) => l.value.toLowerCase() === override)?.value
+          : undefined;
+        const resolvedDefault = overrideMatch ?? baseDefault;
         return {
           id: o.value,
           label: o.name,
           description: o.description ?? statusMeta?.description,
-          thinkingLevels: isLiveActive
-            ? liveThoughtOpt!.options!
-            : statusMeta?.thinkingLevels,
-          defaultThinkingLevel: isLiveActive
-            ? (typeof liveThoughtOpt?.currentValue === "string"
-                ? liveThoughtOpt.currentValue
-                : statusMeta?.defaultThinkingLevel)
-            : statusMeta?.defaultThinkingLevel,
+          thinkingLevels: levels,
+          defaultThinkingLevel: resolvedDefault,
         };
       });
     }
-    return agyAccountModelsSource;
-  }, [useLiveAgyRuntime, agyRuntime?.configOptions, agyRuntime?.activeModel, agyAccountModelsSource]);
+    return agyAccountModelsSource.map((m) => {
+      const override = overrides?.[m.id]?.trim().toLowerCase();
+      if (!override) return m;
+      const levels = Array.isArray(m.thinkingLevels)
+        ? m.thinkingLevels
+        : (agyNodeStatus?.thinkingLevels ?? []);
+      const matched = levels.find((l) => l.value.toLowerCase() === override);
+      if (!matched) return m;
+      return { ...m, defaultThinkingLevel: matched.value };
+    });
+  }, [
+    useLiveAgyRuntime,
+    agyRuntime?.configOptions,
+    agyRuntime?.activeModel,
+    agyAccountModelsSource,
+    defaultThinkingByProvider,
+    agyNodeStatus?.thinkingLevels,
+  ]);
 
   const visibleAgyModels = useMemo(
     () => applyEnabledModelOrder(agyModels, enabledModelsByProvider?.["agy-acp"]),
@@ -909,6 +948,23 @@ export const ChatComposer = memo(function ChatComposer({
     if (!m) return [];
     if (Array.isArray(m.thinkingLevels)) return m.thinkingLevels;
     return agyNodeStatus?.thinkingLevels ?? [];
+  };
+
+  const resolveConfiguredThinking = (
+    adapterKey: "codex" | "codex-openai" | "agy-acp" | "claude-code",
+    modelId: string,
+    levels: Array<{ value: string }>,
+    fallback?: string,
+    useGlobalOverride = true,
+  ): string | undefined => {
+    const override = useGlobalOverride
+      ? defaultThinkingByProvider?.[adapterKey]?.[modelId]?.trim().toLowerCase()
+      : undefined;
+    if (override) {
+      const matched = levels.find((l) => l.value.toLowerCase() === override);
+      if (matched) return matched.value;
+    }
+    return fallback;
   };
 
   const activeAgyModelMeta = agyModels.find((m) => m.id === model);
@@ -939,37 +995,70 @@ export const ChatComposer = memo(function ChatComposer({
                 ? toEffortOptions(activeOpenAiCompatEffortSpec.levels)
                 : [])
             : [];
+  const activeConfiguredDefaultThinking = isAgyAcp
+    ? resolveConfiguredThinking(
+        "agy-acp",
+        model,
+        activeModelThinkingLevels,
+        activeAgyModelMeta?.defaultThinkingLevel,
+      )
+    : isCodexOpenAi
+      ? resolveConfiguredThinking(
+          "codex-openai",
+          model,
+          activeModelThinkingLevels,
+          activeCodexOpenAiModelMeta?.defaultThinkingLevel,
+        )
+      : isClaudeCode
+        ? resolveConfiguredThinking(
+            "claude-code",
+            model,
+            activeModelThinkingLevels,
+            activeClaudeEffortSpec?.defaultLevel,
+            claudeProfiles.length === 0,
+          )
+        : isOpenAiCompat
+          ? resolveConfiguredThinking(
+              "codex",
+              model,
+              activeModelThinkingLevels,
+              activeOpenAiCompatEffortSpec?.defaultLevel,
+              openAiCompatProfiles.length === 0,
+            )
+          : undefined;
+  const agyOverrideNeedle = defaultThinkingByProvider?.["agy-acp"]?.[model]
+    ?.trim()
+    .toLowerCase();
+  const agyHasConfiguredOverride = Boolean(
+    isAgyAcp &&
+      agyOverrideNeedle &&
+      activeModelThinkingLevels.some((l) => l.value.toLowerCase() === agyOverrideNeedle),
+  );
   const rawThinkingValue = isAgyAcp
     ? (thinkingLevel ??
-      (useLiveAgyRuntime && agyRuntime?.activeModel === model
+      (useLiveAgyRuntime && agyRuntime?.activeModel === model && !agyHasConfiguredOverride
         ? agyRuntime?.activeThinkingLevel
         : undefined) ??
-      activeAgyModelMeta?.defaultThinkingLevel ??
+      activeConfiguredDefaultThinking ??
       agyNodeStatus?.defaultThinkingLevel ??
       activeModelThinkingLevels[0]?.value)
     : isCodexOpenAi
       ? (thinkingLevel ??
-        activeCodexOpenAiModelMeta?.defaultThinkingLevel ??
+        activeConfiguredDefaultThinking ??
         activeModelThinkingLevels[0]?.value)
       : isClaudeCode
         ? (thinkingLevel ??
-          activeClaudeEffortSpec?.defaultLevel ??
+          activeConfiguredDefaultThinking ??
           activeModelThinkingLevels[0]?.value)
         : isOpenAiCompat
           ? (thinkingLevel ??
-            activeOpenAiCompatEffortSpec?.defaultLevel ??
+            activeConfiguredDefaultThinking ??
             activeModelThinkingLevels[0]?.value)
           : undefined;
   const activeThinkingValue =
     activeModelThinkingLevels.length > 0
       ? (activeModelThinkingLevels.find((t) => t.value === rawThinkingValue)?.value ??
-         (isCodexOpenAi
-           ? activeCodexOpenAiModelMeta?.defaultThinkingLevel
-           : isClaudeCode
-             ? activeClaudeEffortSpec?.defaultLevel
-             : isOpenAiCompat
-               ? activeOpenAiCompatEffortSpec?.defaultLevel
-               : activeAgyModelMeta?.defaultThinkingLevel) ??
+         activeConfiguredDefaultThinking ??
          activeModelThinkingLevels[0]?.value)
       : undefined;
   const activeThinkingLabel = activeThinkingValue
@@ -983,16 +1072,27 @@ export const ChatComposer = memo(function ChatComposer({
     overrideAccountId?: string,
   ) => {
     const levels = getModelThinkingLevels(targetModel);
+    const defaultEffort = resolveConfiguredThinking(
+      "agy-acp",
+      targetModel.id,
+      levels,
+      targetModel.defaultThinkingLevel,
+    );
+    const switchingModel = !isAgyAcp || targetModel.id !== model;
     const nextThinking =
       levels.length === 0
         ? null
         : (chosenThinking && levels.some((l) => l.value === chosenThinking)
             ? chosenThinking
-            : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
+            : switchingModel
+              ? (defaultEffort ??
+                 levels.find((l) => l.value === "high")?.value ??
+                 levels[0]?.value)
+              : thinkingLevel && levels.some((l) => l.value === thinkingLevel)
                 ? thinkingLevel
-                : (targetModel.defaultThinkingLevel ??
+                : (defaultEffort ??
                    levels.find((l) => l.value === "high")?.value ??
-                   levels[0]?.value))) ?? null;
+                   levels[0]?.value)) ?? null;
     const nextAccountId = overrideAccountId ?? activeAgyAccountId;
     if (isSubagentPicker) {
       const targetAcc = agyAccounts.find((a) => a.id === nextAccountId) ?? activeAgyAccount;
@@ -1059,20 +1159,43 @@ export const ChatComposer = memo(function ChatComposer({
       }
       return;
     }
-    const accModels = acc.models.length > 0 ? acc.models : agyModels;
+    const rawAccModels = acc.models.length > 0 ? acc.models : agyModels;
+    const agyOverrides = defaultThinkingByProvider?.["agy-acp"];
+    const accModels = rawAccModels.map((m) => {
+      const override = agyOverrides?.[m.id]?.trim().toLowerCase();
+      if (!override) return m;
+      const levels = Array.isArray(m.thinkingLevels)
+        ? m.thinkingLevels
+        : (acc.thinkingLevels ?? agyNodeStatus?.thinkingLevels ?? []);
+      const matched = levels.find((l) => l.value.toLowerCase() === override);
+      if (!matched) return m;
+      return { ...m, defaultThinkingLevel: matched.value };
+    });
     const keptModel =
       isAgyAcp && accModels.some((m) => m.id === model)
         ? accModels.find((m) => m.id === model)
         : (accModels.find((m) => m.id === acc.defaultModel) ?? accModels[0]);
     const nextModelId = keptModel?.id ?? model;
-    const levels = keptModel ? getModelThinkingLevels(keptModel) : [];
+    const levels = keptModel
+      ? Array.isArray(keptModel.thinkingLevels)
+        ? keptModel.thinkingLevels
+        : (acc.thinkingLevels ?? agyNodeStatus?.thinkingLevels ?? [])
+      : [];
+    const defaultEffort = resolveConfiguredThinking(
+      "agy-acp",
+      nextModelId,
+      levels,
+      keptModel?.defaultThinkingLevel ?? acc.defaultThinkingLevel,
+    );
     const nextThinking =
       levels.length === 0
         ? null
-        : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
+        : (isAgyAcp &&
+          nextModelId === model &&
+          thinkingLevel &&
+          levels.some((l) => l.value === thinkingLevel)
             ? thinkingLevel
-            : (keptModel?.defaultThinkingLevel ??
-               acc.defaultThinkingLevel ??
+            : (defaultEffort ??
                levels.find((l) => l.value === "high")?.value ??
                levels[0]?.value)) ?? null;
     setAdapterId("agy-acp");
@@ -1100,16 +1223,27 @@ export const ChatComposer = memo(function ChatComposer({
     overrideAccountId?: string,
   ) => {
     const levels = targetModel.thinkingLevels ?? [];
+    const defaultEffort = resolveConfiguredThinking(
+      "codex-openai",
+      targetModel.id,
+      levels,
+      targetModel.defaultThinkingLevel,
+    );
+    const switchingModel = !isCodexOpenAi || targetModel.id !== model;
     const nextThinking =
       levels.length === 0
         ? null
         : (chosenEffort && levels.some((l) => l.value === chosenEffort)
             ? chosenEffort
-            : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
+            : switchingModel
+              ? (defaultEffort ??
+                 levels.find((l) => l.value === "medium")?.value ??
+                 levels[0]?.value)
+              : thinkingLevel && levels.some((l) => l.value === thinkingLevel)
                 ? thinkingLevel
-                : (targetModel.defaultThinkingLevel ??
+                : (defaultEffort ??
                    levels.find((l) => l.value === "medium")?.value ??
-                   levels[0]?.value))) ?? null;
+                   levels[0]?.value)) ?? null;
     const nextPerm =
       permissionMode === "default" ||
       permissionMode === "auto" ||
@@ -1156,7 +1290,16 @@ export const ChatComposer = memo(function ChatComposer({
       }
       return;
     }
-    const accModels = acc.models.length > 0 ? acc.models : codexOpenAiModels;
+    const rawAccModels = acc.models.length > 0 ? acc.models : codexOpenAiModels;
+    const codexOverrides = defaultThinkingByProvider?.["codex-openai"];
+    const accModels = rawAccModels.map((m) => {
+      const override = codexOverrides?.[m.id]?.trim().toLowerCase();
+      if (!override) return m;
+      const levels = m.thinkingLevels ?? [];
+      const matched = levels.find((l) => l.value.toLowerCase() === override);
+      if (!matched) return m;
+      return { ...m, defaultThinkingLevel: matched.value };
+    });
     const keptModel =
       isCodexOpenAi && accModels.some((m) => m.id === model)
         ? accModels.find((m) => m.id === model)
@@ -1165,12 +1308,21 @@ export const ChatComposer = memo(function ChatComposer({
            accModels[0]);
     const nextModelId = keptModel?.id ?? model;
     const levels = keptModel?.thinkingLevels ?? [];
+    const defaultEffort = resolveConfiguredThinking(
+      "codex-openai",
+      nextModelId,
+      levels,
+      keptModel?.defaultThinkingLevel,
+    );
     const nextThinking =
       levels.length === 0
         ? null
-        : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
+        : (isCodexOpenAi &&
+          nextModelId === model &&
+          thinkingLevel &&
+          levels.some((l) => l.value === thinkingLevel)
             ? thinkingLevel
-            : (keptModel?.defaultThinkingLevel ??
+            : (defaultEffort ??
                levels.find((l) => l.value === "medium")?.value ??
                levels[0]?.value)) ?? null;
     const nextPerm =
@@ -1210,16 +1362,28 @@ export const ChatComposer = memo(function ChatComposer({
       providerId: targetProfile?.providerId ?? claudeCodeStatus?.providerId,
     });
     const levels = effortSpec.supported ? toEffortOptions(effortSpec.levels) : [];
+    const defaultEffort = resolveConfiguredThinking(
+      "claude-code",
+      targetModel.id,
+      levels,
+      effortSpec.defaultLevel,
+      claudeProfiles.length === 0,
+    );
+    const switchingModel = !isClaudeCode || targetModel.id !== model;
     const nextThinking =
       levels.length === 0
         ? null
         : (chosenEffort && levels.some((l) => l.value === chosenEffort)
             ? chosenEffort
-            : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
+            : switchingModel
+              ? (defaultEffort ??
+                 levels.find((l) => l.value === "medium")?.value ??
+                 levels[0]?.value)
+              : thinkingLevel && levels.some((l) => l.value === thinkingLevel)
                 ? thinkingLevel
-                : (effortSpec.defaultLevel ??
+                : (defaultEffort ??
                    levels.find((l) => l.value === "medium")?.value ??
-                   levels[0]?.value))) ?? null;
+                   levels[0]?.value)) ?? null;
     const nextPerm =
       permissionMode === "default" ||
       permissionMode === "auto" ||
@@ -1277,12 +1441,22 @@ export const ChatComposer = memo(function ChatComposer({
         })
       : null;
     const levels = effortSpec?.supported ? toEffortOptions(effortSpec.levels) : [];
+    const defaultEffort = resolveConfiguredThinking(
+      "claude-code",
+      nextModelId,
+      levels,
+      effortSpec?.defaultLevel,
+      claudeProfiles.length === 0,
+    );
     const nextThinking =
       levels.length === 0
         ? null
-        : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
+        : (isClaudeCode &&
+          nextModelId === model &&
+          thinkingLevel &&
+          levels.some((l) => l.value === thinkingLevel)
             ? thinkingLevel
-            : (effortSpec?.defaultLevel ??
+            : (defaultEffort ??
                levels.find((l) => l.value === "medium")?.value ??
                levels[0]?.value)) ?? null;
     const nextPerm =
@@ -1322,16 +1496,28 @@ export const ChatComposer = memo(function ChatComposer({
       providerId: targetProfile?.providerId ?? openAiCompatStatus?.providerId,
     });
     const levels = effortSpec.supported ? toEffortOptions(effortSpec.levels) : [];
+    const defaultEffort = resolveConfiguredThinking(
+      "codex",
+      targetModel.id,
+      levels,
+      effortSpec.defaultLevel,
+      openAiCompatProfiles.length === 0,
+    );
+    const switchingModel = !isOpenAiCompat || targetModel.id !== model;
     const nextThinking =
       levels.length === 0
         ? null
         : (chosenEffort && levels.some((l) => l.value === chosenEffort)
             ? chosenEffort
-            : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
+            : switchingModel
+              ? (defaultEffort ??
+                 levels.find((l) => l.value === "medium")?.value ??
+                 levels[0]?.value)
+              : thinkingLevel && levels.some((l) => l.value === thinkingLevel)
                 ? thinkingLevel
-                : (effortSpec.defaultLevel ??
+                : (defaultEffort ??
                    levels.find((l) => l.value === "medium")?.value ??
-                   levels[0]?.value))) ?? null;
+                   levels[0]?.value)) ?? null;
     const nextPerm =
       permissionMode === "default" ||
       permissionMode === "auto" ||
@@ -1389,12 +1575,22 @@ export const ChatComposer = memo(function ChatComposer({
         })
       : null;
     const levels = effortSpec?.supported ? toEffortOptions(effortSpec.levels) : [];
+    const defaultEffort = resolveConfiguredThinking(
+      "codex",
+      nextModelId,
+      levels,
+      effortSpec?.defaultLevel,
+      openAiCompatProfiles.length === 0,
+    );
     const nextThinking =
       levels.length === 0
         ? null
-        : (thinkingLevel && levels.some((l) => l.value === thinkingLevel)
+        : (isOpenAiCompat &&
+          nextModelId === model &&
+          thinkingLevel &&
+          levels.some((l) => l.value === thinkingLevel)
             ? thinkingLevel
-            : (effortSpec?.defaultLevel ??
+            : (defaultEffort ??
                levels.find((l) => l.value === "medium")?.value ??
                levels[0]?.value)) ?? null;
     const nextPerm =

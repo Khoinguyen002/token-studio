@@ -5,6 +5,7 @@ import {
   type AdapterId,
   type EffectiveEffortSpec,
   type EffortEngine,
+  type ResolvedProviderDefaultThinkingByProvider,
 } from "@studio/protocol";
 import type { ClaudeCodeService } from "../claude-code/service.js";
 import type { OpenAiCompatService } from "../openai-compat/service.js";
@@ -118,4 +119,22 @@ export function coerceThinkingLevelForSpec(
   const trimmed = requested?.trim();
   if (!trimmed) return undefined;
   return normalizeEffort(trimmed, spec, ctx);
+}
+
+export function lookupProviderDefaultThinking(
+  map: ResolvedProviderDefaultThinkingByProvider | null | undefined,
+  adapterId: string,
+  modelId: string,
+): string | undefined {
+  if (!map || !modelId) return undefined;
+  const bucket =
+    adapterId === "codex" ||
+    adapterId === "codex-openai" ||
+    adapterId === "agy-acp" ||
+    adapterId === "claude-code"
+      ? map[adapterId]
+      : undefined;
+  const raw = bucket?.[modelId];
+  const trimmed = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return trimmed || undefined;
 }

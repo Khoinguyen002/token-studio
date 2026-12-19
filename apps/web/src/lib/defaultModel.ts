@@ -14,6 +14,7 @@ import {
   type OpenAiCompatProfileSummary,
   type OpenAiCompatStatus,
   type PermissionMode,
+  type ResolvedProviderDefaultThinkingByProvider,
   type TokenPlanModel,
 } from "@studio/protocol";
 
@@ -254,24 +255,55 @@ export function buildProviderModelsCatalog(params: {
   agyStatus?: AgyNodeStatus | null;
   claudeCodeStatus?: ClaudeCodeStatus | null;
   openAiCompatStatus?: OpenAiCompatStatus | null;
+  defaultThinkingByProvider?: ResolvedProviderDefaultThinkingByProvider | null;
 }): ProviderModelsCatalog {
+  const defaultThinkingMap = params.defaultThinkingByProvider;
+  const pickConfiguredThinking = (
+    adapterId: "codex" | "codex-openai" | "agy-acp" | "claude-code",
+    modelId: string,
+    levels: readonly string[] | undefined,
+    fallback?: string,
+    allowOverride = true,
+  ): string | undefined => {
+    if (!allowOverride) return fallback;
+    const override = defaultThinkingMap?.[adapterId]?.[modelId]?.trim().toLowerCase();
+    if (!override || !levels) return fallback;
+    const matched = levels.find((value) => value.toLowerCase() === override);
+    return matched ?? fallback;
+  };
   const codexOpenAi: UnifiedModelOption[] = collectCodexOpenAiModels(
     params.codexOpenAiStatus,
-  ).map((m) => ({
-    adapterId: "codex-openai",
-    id: m.id,
-    label: m.label,
-    thinkingLevels: m.thinkingLevels ?? [],
-    defaultThinkingLevel: m.defaultThinkingLevel,
-  }));
+  ).map((m) => {
+    const levels = m.thinkingLevels ?? [];
+    return {
+      adapterId: "codex-openai",
+      id: m.id,
+      label: m.label,
+      thinkingLevels: levels,
+      defaultThinkingLevel: pickConfiguredThinking(
+        "codex-openai",
+        m.id,
+        levels.map((l) => l.value),
+        m.defaultThinkingLevel,
+      ),
+    };
+  });
 
-  const agy: UnifiedModelOption[] = collectAgyModels(params.agyStatus).map((m) => ({
-    adapterId: "agy-acp",
-    id: m.id,
-    label: m.label,
-    thinkingLevels: m.thinkingLevels ?? [],
-    defaultThinkingLevel: m.defaultThinkingLevel,
-  }));
+  const agy: UnifiedModelOption[] = collectAgyModels(params.agyStatus).map((m) => {
+    const levels = m.thinkingLevels ?? [];
+    return {
+      adapterId: "agy-acp",
+      id: m.id,
+      label: m.label,
+      thinkingLevels: levels,
+      defaultThinkingLevel: pickConfiguredThinking(
+        "agy-acp",
+        m.id,
+        levels.map((l) => l.value),
+        m.defaultThinkingLevel,
+      ),
+    };
+  });
 
   const claudeProfiles = params.claudeCodeStatus?.profiles ?? [];
   const defaultClaudeProfile =
@@ -290,12 +322,19 @@ export function buildProviderModelsCatalog(params: {
       engine: "claude-code",
       providerId: owner?.providerId ?? params.claudeCodeStatus?.providerId,
     });
+    const defaultThinkingLevel = pickConfiguredThinking(
+      "claude-code",
+      m.id,
+      spec.supported ? spec.levels : [],
+      spec.supported ? spec.defaultLevel : undefined,
+      claudeProfiles.length === 0,
+    );
     return {
       adapterId: "claude-code",
       id: m.id,
       label: m.label,
       thinkingLevels: spec.supported ? toEffortOptions(spec.levels) : [],
-      ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+      ...(defaultThinkingLevel ? { defaultThinkingLevel } : {}),
     };
   });
 
@@ -317,13 +356,20 @@ export function buildProviderModelsCatalog(params: {
             engine: "codex",
             providerId: owner?.providerId ?? params.openAiCompatStatus?.providerId,
           });
+          const defaultThinkingLevel = pickConfiguredThinking(
+            "codex",
+            m.id,
+            spec.supported ? spec.levels : [],
+            spec.supported ? spec.defaultLevel : undefined,
+            compatProfiles.length === 0,
+          );
           return {
             adapterId: "codex",
             id: m.id,
             label: m.label,
             suffix: m.tier,
             thinkingLevels: spec.supported ? toEffortOptions(spec.levels) : [],
-            ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+            ...(defaultThinkingLevel ? { defaultThinkingLevel } : {}),
           };
         })
       : params.tokenPlanModels.map((m) => {
@@ -332,13 +378,19 @@ export function buildProviderModelsCatalog(params: {
             engine: "codex",
             providerId: "alibaba",
           });
+          const defaultThinkingLevel = pickConfiguredThinking(
+            "codex",
+            m.id,
+            spec.supported ? spec.levels : [],
+            spec.supported ? spec.defaultLevel : undefined,
+          );
           return {
             adapterId: "codex",
             id: m.id,
             label: m.label,
             suffix: m.tier,
             thinkingLevels: spec.supported ? toEffortOptions(spec.levels) : [],
-            ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+            ...(defaultThinkingLevel ? { defaultThinkingLevel } : {}),
           };
         });
 

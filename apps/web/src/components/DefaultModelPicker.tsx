@@ -110,7 +110,7 @@ export function DefaultModelPicker({
     const meta = findUnifiedModel(catalog, adapterId, modelId);
     const nextThinking = resolveThinkingForUnifiedModel(
       meta,
-      adapterId === value.adapterId ? value.thinkingLevel : null,
+      adapterId === value.adapterId && modelId === value.model ? value.thinkingLevel : null,
     );
     onChange({
       adapterId,

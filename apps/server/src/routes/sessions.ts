@@ -11,7 +11,11 @@ import {
   type ProjectRecord,
 } from "@studio/protocol";
 import type { Hono } from "hono";
-import { coerceThinkingLevelForSpec, resolveCompatModelEffort } from "../agent/effort.js";
+import {
+  coerceThinkingLevelForSpec,
+  lookupProviderDefaultThinking,
+  resolveCompatModelEffort,
+} from "../agent/effort.js";
 import {
   SessionCompactionError,
   SessionQueueError,
@@ -65,6 +69,17 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         : id === "claude-code"
           ? "claude-code"
           : "token-plan";
+
+  const allowsGlobalDefaultThinkingMap = (adapterId: AdapterId): boolean => {
+    if (adapterId === "agy-acp" || adapterId === "codex-openai") return true;
+    if (adapterId === "claude-code") {
+      return !deps.claudeCodeService || deps.claudeCodeService.getProfiles().length === 0;
+    }
+    if (adapterId === "codex") {
+      return !deps.openAiCompatService || deps.openAiCompatService.getProfiles().length === 0;
+    }
+    return false;
+  };
 
   const resolveNewSessionDefaults = (opts: {
     project?: ProjectRecord | null;
@@ -194,7 +209,7 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
     const candidateThinking =
       opts.thinkingLevel ??
       (sameFamily && model === configured.model ? configured.thinkingLevel : null);
-    const thinkingLevel = !supportsThinking
+    let thinkingLevel = !supportsThinking
       ? null
       : compatEffort
         ? (coerceThinkingLevelForSpec(candidateThinking, compatEffort.spec, {
@@ -203,6 +218,22 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
             providerId: compatEffort.providerId,
           }) ?? null)
         : candidateThinking;
+    if (thinkingLevel == null && supportsThinking && allowsGlobalDefaultThinkingMap(adapterId)) {
+      const configuredDefault = lookupProviderDefaultThinking(
+        config.defaultThinkingByProvider,
+        adapterId,
+        model,
+      );
+      if (configuredDefault) {
+        thinkingLevel = compatEffort
+          ? (coerceThinkingLevelForSpec(configuredDefault, compatEffort.spec, {
+              modelId: model,
+              engine: compatEffort.engine,
+              providerId: compatEffort.providerId,
+            }) ?? null)
+          : configuredDefault;
+      }
+    }
 
     return { adapterId, accountId, model, thinkingLevel };
   };
@@ -640,6 +671,35 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
           }) ?? null;
         if (coerced !== current.thinkingLevel) {
           normalizedThinkingLevel = coerced;
+        }
+      }
+
+      const effectiveNextThinking =
+        normalizedThinkingLevel === undefined ? current.thinkingLevel : normalizedThinkingLevel;
+      if (
+        d.thinkingLevel === undefined &&
+        effectiveNextThinking == null &&
+        !clearEffortForModel &&
+        allowsGlobalDefaultThinkingMap(nextAdapterId) &&
+        (switchingFamily ||
+          switchingClaudeAccount ||
+          switchingOpenAiCompatAccount ||
+          (d.model !== undefined && d.model !== current.model))
+      ) {
+        const configuredDefault = lookupProviderDefaultThinking(
+          config.defaultThinkingByProvider,
+          nextAdapterId,
+          nextTargetModelId,
+        );
+        if (configuredDefault) {
+          const resolved = nextCompatEffort
+            ? coerceThinkingLevelForSpec(configuredDefault, nextCompatEffort.spec, {
+                modelId: nextTargetModelId,
+                engine: nextCompatEffort.engine,
+                providerId: nextCompatEffort.providerId,
+              })
+            : configuredDefault;
+          if (resolved) normalizedThinkingLevel = resolved;
         }
       }
 

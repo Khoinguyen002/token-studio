@@ -6,6 +6,7 @@ import {
   AdapterIdSchema,
   DEFAULT_CLAUDE_CODE_MODELS,
   DEFAULT_PROVIDER_CONCURRENCY_LIMITS,
+  DEFAULT_PROVIDER_DEFAULT_THINKING_BY_PROVIDER,
   DEFAULT_PROVIDER_ENABLED_MODELS,
   getDefaultAlibabaCompatModels,
   normalizeClaudeBaseUrl,
@@ -22,8 +23,10 @@ import {
   type OpenAiCompatModelOption,
   type OpenAiCompatProviderId,
   type ProviderConcurrencyLimits,
+  type ProviderDefaultThinkingByProvider,
   type ProviderEnabledModels,
   type ResolvedProviderConcurrencyLimits,
+  type ResolvedProviderDefaultThinkingByProvider,
   type ResolvedProviderEnabledModels,
   type RulePreference,
   type SkillPreference,
@@ -98,6 +101,7 @@ export interface StoredConfig {
   acpArgs?: string;
   enabledModels?: string[] | null;
   enabledModelsByProvider?: ProviderEnabledModels;
+  defaultThinkingByProvider?: ProviderDefaultThinkingByProvider;
   nodeOverrides?: Record<string, NodeConfigOverride>;
   inlineCodeColor?: InlineCodeColor;
   inlineCodeCustomColor?: string;
@@ -151,6 +155,7 @@ export interface StudioRuntimeConfig {
   acpArgs: string;
   enabledModels: string[] | null;
   enabledModelsByProvider: ResolvedProviderEnabledModels;
+  defaultThinkingByProvider: ResolvedProviderDefaultThinkingByProvider;
   nodeOverrides: Record<string, NodeConfigOverride>;
   inlineCodeColor: InlineCodeColor;
   inlineCodeCustomColor: string;
@@ -593,6 +598,27 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
         : DEFAULT_PROVIDER_ENABLED_MODELS["claude-code"],
   };
 
+  const normalizeThinkingMap = (raw: unknown): Record<string, string> => {
+    const out: Record<string, string> = {};
+    if (!raw || typeof raw !== "object") return out;
+    for (const [modelId, level] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof modelId !== "string" || typeof level !== "string") continue;
+      const id = modelId.trim();
+      const lvl = level.trim().toLowerCase();
+      if (!id || !lvl) continue;
+      out[id] = lvl;
+    }
+    return out;
+  };
+  const storedThinkingByProv = stored.defaultThinkingByProvider;
+  const defaultThinkingByProvider: ResolvedProviderDefaultThinkingByProvider = {
+    ...DEFAULT_PROVIDER_DEFAULT_THINKING_BY_PROVIDER,
+    codex: normalizeThinkingMap(storedThinkingByProv?.codex),
+    "codex-openai": normalizeThinkingMap(storedThinkingByProv?.["codex-openai"]),
+    "agy-acp": normalizeThinkingMap(storedThinkingByProv?.["agy-acp"]),
+    "claude-code": normalizeThinkingMap(storedThinkingByProv?.["claude-code"]),
+  };
+
   const envClaudeBase = normalizeClaudeBaseUrl(process.env.STUDIO_CLAUDE_BASE_URL ?? "");
   const envClaudeToken = process.env.STUDIO_CLAUDE_AUTH_TOKEN?.trim() || "";
   const hasExplicitProfiles = Array.isArray(stored.claudeCode?.profiles);
@@ -781,6 +807,7 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     acpArgs: stored.acpArgs ?? process.env.ACP_ARGS ?? "--acp",
     enabledModels: enabledModelsByProvider.codex,
     enabledModelsByProvider,
+    defaultThinkingByProvider,
     nodeOverrides: stored.nodeOverrides ?? {},
     inlineCodeColor: stored.inlineCodeColor ?? "amber",
     inlineCodeCustomColor: stored.inlineCodeCustomColor ?? "#cabca5",

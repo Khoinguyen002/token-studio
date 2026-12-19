@@ -173,6 +173,31 @@ export const DEFAULT_PROVIDER_ENABLED_MODELS: ResolvedProviderEnabledModels = {
   "claude-code": null,
 };
 
+export const ProviderDefaultThinkingByProviderSchema = z.object({
+  codex: z.record(z.string().min(1), z.string().trim().min(1).max(60)).optional(),
+  "codex-openai": z.record(z.string().min(1), z.string().trim().min(1).max(60)).optional(),
+  "agy-acp": z.record(z.string().min(1), z.string().trim().min(1).max(60)).optional(),
+  "claude-code": z.record(z.string().min(1), z.string().trim().min(1).max(60)).optional(),
+});
+export type ProviderDefaultThinkingByProvider = z.infer<
+  typeof ProviderDefaultThinkingByProviderSchema
+>;
+
+export interface ResolvedProviderDefaultThinkingByProvider {
+  codex: Record<string, string>;
+  "codex-openai": Record<string, string>;
+  "agy-acp": Record<string, string>;
+  "claude-code": Record<string, string>;
+}
+
+export const DEFAULT_PROVIDER_DEFAULT_THINKING_BY_PROVIDER: ResolvedProviderDefaultThinkingByProvider =
+  {
+    codex: {},
+    "codex-openai": {},
+    "agy-acp": {},
+    "claude-code": {},
+  };
+
 export const UpdateSettingsSchema = z.object({
   defaultAdapter: AdapterIdSchema.optional(),
   defaultModel: z.string().trim().min(1).max(200).optional(),
@@ -185,6 +210,7 @@ export const UpdateSettingsSchema = z.object({
   acpArgs: z.string().optional(),
   enabledModels: z.array(z.string().min(1)).nullable().optional(),
   enabledModelsByProvider: ProviderEnabledModelsSchema.optional(),
+  defaultThinkingByProvider: ProviderDefaultThinkingByProviderSchema.optional(),
   /** Per-remote-node config layer: global > node > project inheritance. */
   nodeOverrides: z.record(z.string().min(1), NodeConfigOverrideSchema).optional(),
   inlineCodeColor: InlineCodeColorSchema.optional(),

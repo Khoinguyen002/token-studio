@@ -1697,8 +1697,16 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         agyStatus: activeAgyNodeStatus,
         claudeCodeStatus,
         openAiCompatStatus,
+        defaultThinkingByProvider: health?.defaultThinkingByProvider ?? null,
       }),
-    [models, codexOpenAiStatus, activeAgyNodeStatus, claudeCodeStatus, openAiCompatStatus],
+    [
+      models,
+      codexOpenAiStatus,
+      activeAgyNodeStatus,
+      claudeCodeStatus,
+      openAiCompatStatus,
+      health?.defaultThinkingByProvider,
+    ],
   );
 
   const resolveSessionModelLabel = useCallback(
@@ -2142,6 +2150,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
         adapters={adapters}
         models={visibleModels}
         enabledModelsByProvider={enabledModelsByProvider}
+        defaultThinkingByProvider={health?.defaultThinkingByProvider ?? null}
         agyNodeStatus={activeAgyNodeStatus}
         agyNodeStatusLoading={agyStatusLoading}
         onRefreshAgyStatus={() => {

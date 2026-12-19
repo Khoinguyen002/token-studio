@@ -5,6 +5,7 @@ import {
   redactProxyUrl,
 } from "@studio/adapters";
 import {
+  DEFAULT_PROVIDER_DEFAULT_THINKING_BY_PROVIDER,
   DEFAULT_PROVIDER_ENABLED_MODELS,
   isNightDiscountActive,
   McpScopeSchema,
@@ -26,6 +27,7 @@ import {
   type McpServerConfig,
   type McpTestCacheEntry,
   type PublicMcpSecretEntry,
+  type ResolvedProviderDefaultThinkingByProvider,
   type ResolvedProviderEnabledModels,
   type RulePreference,
 } from "@studio/protocol";
@@ -78,6 +80,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultAdapter: config.defaultAdapter,
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
+      defaultThinkingByProvider: config.defaultThinkingByProvider,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,
       nodeOverrides: config.nodeOverrides,
@@ -119,6 +122,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultAdapter: config.defaultAdapter,
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
+      defaultThinkingByProvider: config.defaultThinkingByProvider,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,
       systemPrompt: config.systemPrompt,
@@ -306,6 +310,33 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       toSave.enabledModels = nextByProvider.codex;
     }
 
+    if (d.defaultThinkingByProvider !== undefined) {
+      const providerKeys: ConcurrencyProviderKey[] = [
+        "codex",
+        "codex-openai",
+        "agy-acp",
+        "claude-code",
+      ];
+      const nextByProvider: ResolvedProviderDefaultThinkingByProvider = {
+        ...DEFAULT_PROVIDER_DEFAULT_THINKING_BY_PROVIDER,
+        ...(config.defaultThinkingByProvider ?? {}),
+      };
+      for (const key of providerKeys) {
+        const val: Record<string, string> | undefined = d.defaultThinkingByProvider[key];
+        if (val === undefined) continue;
+        const cleaned: Record<string, string> = {};
+        for (const [modelId, level] of Object.entries(val) as Array<[string, string]>) {
+          const id = modelId.trim();
+          const lvl = level.trim().toLowerCase();
+          if (!id || !lvl) continue;
+          cleaned[id] = lvl;
+        }
+        nextByProvider[key] = cleaned;
+      }
+      config.defaultThinkingByProvider = nextByProvider;
+      toSave.defaultThinkingByProvider = nextByProvider;
+    }
+
     if (d.nodeOverrides !== undefined) {
       config.nodeOverrides = d.nodeOverrides;
       toSave.nodeOverrides = d.nodeOverrides;
@@ -356,6 +387,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultAdapter: config.defaultAdapter,
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
+      defaultThinkingByProvider: config.defaultThinkingByProvider,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,
       systemPrompt: config.systemPrompt,

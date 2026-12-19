@@ -385,8 +385,16 @@ export function SettingsModal({
         agyStatus,
         claudeCodeStatus,
         openAiCompatStatus,
+        defaultThinkingByProvider: settings?.defaultThinkingByProvider ?? null,
       }),
-    [models, codexOpenAiStatus, agyStatus, claudeCodeStatus, openAiCompatStatus],
+    [
+      models,
+      codexOpenAiStatus,
+      agyStatus,
+      claudeCodeStatus,
+      openAiCompatStatus,
+      settings?.defaultThinkingByProvider,
+    ],
   );
 
   const loadGlobalExtensions = useCallback(async (refresh = false) => {

@@ -17,7 +17,11 @@ import {
   type TurnTrigger,
 } from "@studio/protocol";
 import type { AgyAcpRuntimeManager } from "../agy/runtime-manager.js";
-import { coerceThinkingLevelForSpec, resolveCompatModelEffort } from "../agent/effort.js";
+import {
+  coerceThinkingLevelForSpec,
+  lookupProviderDefaultThinking,
+  resolveCompatModelEffort,
+} from "../agent/effort.js";
 import type { ClaudeCodeService } from "../claude-code/service.js";
 import { getClaudeProviderAliases } from "../claude-code/providers/index.js";
 import type { CodexOpenAiService } from "../codex-openai/service.js";
@@ -65,6 +69,21 @@ export interface SubagentProviderCatalog {
 }
 
 type SubagentAccountCatalogItem = NonNullable<SubagentProviderCatalog["accounts"]>[number];
+
+function pickDefaultThinkingLevel(
+  configured: string | undefined,
+  levels: string[],
+  fallback: string | undefined,
+): string | undefined {
+  if (levels.length === 0) return undefined;
+  for (const candidate of [configured, fallback]) {
+    const trimmed = candidate?.trim().toLowerCase();
+    if (!trimmed) continue;
+    const match = levels.find((lvl) => lvl.toLowerCase() === trimmed);
+    if (match) return match;
+  }
+  return undefined;
+}
 
 function pickAgyQuotaGroup(quota: AgyNodeQuota, modelId?: string) {
   const groups = quota.groups ?? [];
@@ -283,6 +302,7 @@ export class SubagentManager {
     "enabledModels" | "defaultAdapter" | "defaultModel" | "defaultThinkingLevel"
   > & {
     enabledModelsByProvider?: StudioRuntimeConfig["enabledModelsByProvider"];
+    defaultThinkingByProvider?: StudioRuntimeConfig["defaultThinkingByProvider"];
   };
   private readonly redactContext?: RedactContext;
   private readonly bus?: LoggerBus;
@@ -308,6 +328,7 @@ export class SubagentManager {
       "enabledModels" | "defaultAdapter" | "defaultModel" | "defaultThinkingLevel"
     > & {
       enabledModelsByProvider?: StudioRuntimeConfig["enabledModelsByProvider"];
+      defaultThinkingByProvider?: StudioRuntimeConfig["defaultThinkingByProvider"];
     };
     redactContext?: RedactContext;
     bus?: LoggerBus;
@@ -505,13 +526,16 @@ export class SubagentManager {
             m.thinkingLevels && m.thinkingLevels.length > 0
               ? m.thinkingLevels.map((t) => t.value)
               : acctEfforts;
+          const resolvedDefault = pickDefaultThinkingLevel(
+            lookupProviderDefaultThinking(this.config.defaultThinkingByProvider, "agy-acp", m.id),
+            mEfforts,
+            m.defaultThinkingLevel ?? acct.defaultThinkingLevel,
+          );
           const opt: SubagentModelOption = {
             id: m.id,
             label: m.label,
             thinkingLevels: mEfforts,
-            ...(m.defaultThinkingLevel ?? acct.defaultThinkingLevel
-              ? { defaultThinkingLevel: m.defaultThinkingLevel ?? acct.defaultThinkingLevel }
-              : {}),
+            ...(resolvedDefault ? { defaultThinkingLevel: resolvedDefault } : {}),
             ...(m.description ? { description: m.description } : {}),
           };
           acctModelOpts.push(opt);
@@ -570,11 +594,21 @@ export class SubagentManager {
         if (!acct.authenticated) continue;
         for (const m of acct.models) {
           if (mergedModels.has(m.id)) continue;
+          const mLevels = (m.thinkingLevels ?? []).map((t) => t.value);
+          const resolvedDefault = pickDefaultThinkingLevel(
+            lookupProviderDefaultThinking(
+              this.config.defaultThinkingByProvider,
+              "codex-openai",
+              m.id,
+            ),
+            mLevels,
+            m.defaultThinkingLevel,
+          );
           mergedModels.set(m.id, {
             id: m.id,
             label: m.label,
-            thinkingLevels: (m.thinkingLevels ?? []).map((t) => t.value),
-            ...(m.defaultThinkingLevel ? { defaultThinkingLevel: m.defaultThinkingLevel } : {}),
+            thinkingLevels: mLevels,
+            ...(resolvedDefault ? { defaultThinkingLevel: resolvedDefault } : {}),
             ...(m.description ? { description: m.description } : {}),
           });
         }
@@ -624,11 +658,13 @@ export class SubagentManager {
             engine: "claude-code",
             providerId: prof.providerId,
           });
+          const levels = spec.supported ? [...spec.levels] : [];
+          const resolvedDefault = spec.supported ? spec.defaultLevel : undefined;
           return {
             id: m.id,
             label: m.label,
-            thinkingLevels: spec.supported ? [...spec.levels] : [],
-            ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+            thinkingLevels: levels,
+            ...(resolvedDefault ? { defaultThinkingLevel: resolvedDefault } : {}),
             ...(m.description ? { description: m.description } : {}),
           };
         });
@@ -695,11 +731,13 @@ export class SubagentManager {
               engine: "codex",
               providerId: prof.providerId,
             });
+            const levels = spec.supported ? [...spec.levels] : [];
+            const resolvedDefault = spec.supported ? spec.defaultLevel : undefined;
             return {
               id: m.id,
               label: m.label,
-              thinkingLevels: spec.supported ? [...spec.levels] : [],
-              ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+              thinkingLevels: levels,
+              ...(resolvedDefault ? { defaultThinkingLevel: resolvedDefault } : {}),
               ...(m.description ? { description: m.description } : {}),
             };
           });
@@ -762,11 +800,17 @@ export class SubagentManager {
             engine: "codex",
             providerId: "alibaba",
           });
+          const levels = spec.supported ? [...spec.levels] : [];
+          const resolvedDefault = pickDefaultThinkingLevel(
+            lookupProviderDefaultThinking(this.config.defaultThinkingByProvider, "codex", m.id),
+            levels,
+            spec.supported ? spec.defaultLevel : undefined,
+          );
           return {
             id: m.id,
             label: m.label,
-            thinkingLevels: spec.supported ? [...spec.levels] : [],
-            ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
+            thinkingLevels: levels,
+            ...(resolvedDefault ? { defaultThinkingLevel: resolvedDefault } : {}),
             ...(m.notes ? { description: m.notes } : {}),
           };
         });
@@ -1160,6 +1204,36 @@ export class SubagentManager {
         }
       } else {
         resolvedThinking = rawInherited;
+      }
+    }
+
+    if (
+      resolvedThinking == null &&
+      supportsThinking &&
+      (!strictProfileReasoning || chosenModel.thinkingLevels.length > 0)
+    ) {
+      const allowsGlobalDefaultMap =
+        chosenProvider.adapterId === "agy-acp" ||
+        chosenProvider.adapterId === "codex-openai" ||
+        (chosenProvider.adapterId === "claude-code" && !this.claudeCodeService) ||
+        (chosenProvider.adapterId === "codex" && !this.openAiCompatService);
+      const configured = allowsGlobalDefaultMap
+        ? lookupProviderDefaultThinking(
+            this.config.defaultThinkingByProvider,
+            chosenProvider.adapterId,
+            chosenModel.id,
+          )
+        : undefined;
+      const resolvedDefault = pickDefaultThinkingLevel(
+        configured,
+        chosenModel.thinkingLevels,
+        chosenModel.defaultThinkingLevel,
+      );
+      if (resolvedDefault) {
+        resolvedThinking = resolvedDefault;
+      } else if (!strictProfileReasoning && chosenModel.thinkingLevels.length === 0) {
+        const trimmed = configured?.trim().toLowerCase();
+        if (trimmed) resolvedThinking = trimmed;
       }
     }
 
