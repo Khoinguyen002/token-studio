@@ -25,6 +25,7 @@ import {
   Save,
   Search,
   Sparkles,
+  Star,
   Trash2,
   X,
 } from "lucide-react";
@@ -189,6 +190,10 @@ export function ProviderModelsPickerSection({
   const [activeProvider, setActiveProvider] = useState<ConcurrencyProviderKey>("claude-code");
   const claudeProfiles = claudeCodeStatus?.profiles ?? [];
   const hasClaudeProfiles = claudeProfiles.length > 0;
+  const claudeDefaultProfileId =
+    claudeProfiles.find((p) => p.id === claudeCodeStatus?.defaultProfileId)?.id ??
+    claudeProfiles.find((p) => p.isDefault)?.id ??
+    null;
   const [selectedClaudeProfileId, setSelectedClaudeProfileId] = useState<string | null>(
     () =>
       claudeCodeStatus?.defaultProfileId ??
@@ -206,6 +211,10 @@ export function ProviderModelsPickerSection({
   const [claudeDirtyByProfile, setClaudeDirtyByProfile] = useState<Record<string, boolean>>({});
   const openAiCompatProfiles = openAiCompatStatus?.profiles ?? [];
   const hasOpenAiCompatProfiles = openAiCompatProfiles.length > 0;
+  const openAiCompatDefaultProfileId =
+    openAiCompatProfiles.find((p) => p.id === openAiCompatStatus?.defaultProfileId)?.id ??
+    openAiCompatProfiles.find((p) => p.isDefault)?.id ??
+    null;
   const [selectedOpenAiCompatProfileId, setSelectedOpenAiCompatProfileId] = useState<string | null>(
     () =>
       openAiCompatStatus?.defaultProfileId ??
@@ -222,6 +231,12 @@ export function ProviderModelsPickerSection({
   const [leftSearch, setLeftSearch] = useState("");
   const [saving, setSaving] = useState(false);
   const [syncingProvider, setSyncingProvider] = useState<ConcurrencyProviderKey | null>(null);
+  const [settingDefaultClaudeId, setSettingDefaultClaudeId] = useState<string | null>(null);
+  const [settingDefaultOpenAiCompatId, setSettingDefaultOpenAiCompatId] = useState<string | null>(
+    null,
+  );
+  const settingDefaultClaudeRef = useRef(false);
+  const settingDefaultOpenAiCompatRef = useRef(false);
 
   const dragRef = useRef<DragPayload | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
@@ -598,6 +613,78 @@ export function ProviderModelsPickerSection({
     setOverZone(null);
   };
 
+  const handleSetDefaultClaudeProfile = async (profileId: string) => {
+    if (settingDefaultClaudeRef.current) return;
+    settingDefaultClaudeRef.current = true;
+    const target = claudeProfiles.find((p) => p.id === profileId);
+    setSettingDefaultClaudeId(profileId);
+    let nextStatus: ClaudeCodeStatus | null = null;
+    try {
+      const res = await api.setDefaultClaudeCodeProfile({ profileId });
+      nextStatus = res.status;
+    } catch (err) {
+      settingDefaultClaudeRef.current = false;
+      setSettingDefaultClaudeId(null);
+      onToast(
+        err instanceof Error ? err.message : "Không đổi được profile mặc định.",
+        "error",
+      );
+      return;
+    }
+    if (nextStatus) onClaudeCodeStatusChange?.(nextStatus);
+    setSelectedClaudeProfileId(profileId);
+    setLeftSearch("");
+    const label =
+      nextStatus?.profiles?.find((p) => p.id === profileId)?.label ??
+      target?.label ??
+      profileId;
+    onToast(`Đã đặt "${label}" làm profile mặc định cho Anthropic Compat.`, "success");
+    try {
+      await onSaved();
+    } catch {
+      onToast("Đã đổi profile mặc định nhưng chưa làm mới được dữ liệu.", "warning");
+    } finally {
+      settingDefaultClaudeRef.current = false;
+      setSettingDefaultClaudeId(null);
+    }
+  };
+
+  const handleSetDefaultOpenAiCompatProfile = async (profileId: string) => {
+    if (settingDefaultOpenAiCompatRef.current) return;
+    settingDefaultOpenAiCompatRef.current = true;
+    const target = openAiCompatProfiles.find((p) => p.id === profileId);
+    setSettingDefaultOpenAiCompatId(profileId);
+    let nextStatus: OpenAiCompatStatus | null = null;
+    try {
+      const res = await api.setDefaultOpenAiCompatProfile({ profileId });
+      nextStatus = res.status;
+    } catch (err) {
+      settingDefaultOpenAiCompatRef.current = false;
+      setSettingDefaultOpenAiCompatId(null);
+      onToast(
+        err instanceof Error ? err.message : "Không đặt được profile mặc định.",
+        "error",
+      );
+      return;
+    }
+    if (nextStatus) onOpenAiCompatStatusChange?.(nextStatus);
+    setSelectedOpenAiCompatProfileId(profileId);
+    setLeftSearch("");
+    const label =
+      nextStatus?.profiles?.find((p) => p.id === profileId)?.label ??
+      target?.label ??
+      profileId;
+    onToast(`Đã đặt "${label}" làm profile mặc định cho OpenAI Compat.`, "success");
+    try {
+      await onSaved();
+    } catch {
+      onToast("Đã đổi profile mặc định nhưng chưa làm mới được dữ liệu.", "warning");
+    } finally {
+      settingDefaultOpenAiCompatRef.current = false;
+      setSettingDefaultOpenAiCompatId(null);
+    }
+  };
+
   const handleSyncActiveProvider = async () => {
     if (syncingProvider) return;
     setSyncingProvider(activeProvider);
@@ -932,43 +1019,84 @@ export function ProviderModelsPickerSection({
             <span className="text-[10.5px] font-medium text-zinc-400 mr-1">Profile:</span>
             {claudeProfiles.map((p) => {
               const active = p.id === activeClaudeProfile?.id;
+              const isDefault = p.id === claudeDefaultProfileId;
               const items = claudeItemsByProfileId[p.id] ?? [];
               const validSet = new Set(items.map((m) => m.id));
               const chosen = (claudeDraftIdsByProfile[p.id] ?? []).filter((id) =>
                 validSet.has(id),
               ).length;
+              const settingDefault = settingDefaultClaudeId === p.id;
               return (
-                <button
+                <div
                   key={p.id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedClaudeProfileId(p.id);
-                    setLeftSearch("");
-                  }}
                   className={cn(
-                    "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors",
+                    "inline-flex items-stretch rounded-lg border overflow-hidden text-[11px] font-medium transition-colors",
                     active
                       ? getClaudeProviderBadgeStyle(p.providerId)
-                      : "bg-agy-code/60 border-white/[0.08] text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]",
+                      : "bg-agy-code/60 border-white/[0.08] text-zinc-400",
                   )}
                 >
-                  <span
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedClaudeProfileId(p.id);
+                      setLeftSearch("");
+                    }}
                     className={cn(
-                      "w-1.5 h-1.5 rounded-full shrink-0",
-                      p.configured ? "bg-emerald-400" : "bg-zinc-600",
+                      "inline-flex items-center gap-1.5 pl-2.5 py-1 min-h-[34px] md:min-h-0 transition-colors",
+                      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-agy-accent/40",
+                      isDefault ? "pr-1.5" : "pr-2.5",
+                      !active && "hover:text-zinc-200 hover:bg-white/[0.04]",
                     )}
-                  />
-                  <span>{p.label}</span>
-                  <span className="text-[10px] font-mono opacity-80">
-                    {chosen}/{items.length}
-                  </span>
-                  {claudeDirtyByProfile[p.id] && (
+                  >
                     <span
-                      title="Profile có thay đổi chưa lưu"
-                      className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                      className={cn(
+                        "w-1.5 h-1.5 rounded-full shrink-0",
+                        p.configured ? "bg-emerald-400" : "bg-zinc-600",
+                      )}
                     />
+                    <span>{p.label}</span>
+                    <span className="text-[10px] font-mono opacity-80">
+                      {chosen}/{items.length}
+                    </span>
+                    {claudeDirtyByProfile[p.id] && (
+                      <span
+                        title="Profile có thay đổi chưa lưu"
+                        className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                      />
+                    )}
+                    {isDefault && (
+                      <span
+                        title="Profile mặc định cho Anthropic Compat"
+                        className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[9.5px] font-medium shrink-0"
+                      >
+                        Mặc định
+                      </span>
+                    )}
+                  </button>
+                  {!isDefault && (
+                    <button
+                      type="button"
+                      disabled={settingDefaultClaudeId !== null}
+                      onClick={() => void handleSetDefaultClaudeProfile(p.id)}
+                      title={`Đặt "${p.label}" làm profile mặc định cho Anthropic Compat`}
+                      aria-label={`Đặt ${p.label} làm profile mặc định cho Anthropic Compat`}
+                      className={cn(
+                        "inline-flex items-center justify-center px-2.5 md:px-2 min-h-[34px] md:min-h-0 border-l border-white/[0.10] transition-colors disabled:opacity-50",
+                        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-agy-accent/40",
+                        active
+                          ? "hover:bg-white/[0.10]"
+                          : "hover:text-amber-300 hover:bg-white/[0.04]",
+                      )}
+                    >
+                      {settingDefault ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Star className="w-3.5 h-3.5" />
+                      )}
+                    </button>
                   )}
-                </button>
+                </div>
               );
             })}
           </div>
@@ -980,43 +1108,84 @@ export function ProviderModelsPickerSection({
             <span className="text-[10.5px] font-medium text-zinc-400 mr-1">Profile:</span>
             {openAiCompatProfiles.map((p) => {
               const active = p.id === activeOpenAiCompatProfile?.id;
+              const isDefault = p.id === openAiCompatDefaultProfileId;
               const items = openAiCompatItemsByProfileId[p.id] ?? [];
               const validSet = new Set(items.map((m) => m.id));
               const chosen = (openAiCompatDraftIdsByProfile[p.id] ?? []).filter((id) =>
                 validSet.has(id),
               ).length;
+              const settingDefault = settingDefaultOpenAiCompatId === p.id;
               return (
-                <button
+                <div
                   key={p.id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedOpenAiCompatProfileId(p.id);
-                    setLeftSearch("");
-                  }}
                   className={cn(
-                    "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors",
+                    "inline-flex items-stretch rounded-lg border overflow-hidden text-[11px] font-medium transition-colors",
                     active
                       ? getOpenAiCompatProviderBadgeStyle(p.providerId)
-                      : "bg-agy-code/60 border-white/[0.08] text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]",
+                      : "bg-agy-code/60 border-white/[0.08] text-zinc-400",
                   )}
                 >
-                  <span
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedOpenAiCompatProfileId(p.id);
+                      setLeftSearch("");
+                    }}
                     className={cn(
-                      "w-1.5 h-1.5 rounded-full shrink-0",
-                      p.configured ? "bg-emerald-400" : "bg-zinc-600",
+                      "inline-flex items-center gap-1.5 pl-2.5 py-1 min-h-[34px] md:min-h-0 transition-colors",
+                      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-agy-accent/40",
+                      isDefault ? "pr-1.5" : "pr-2.5",
+                      !active && "hover:text-zinc-200 hover:bg-white/[0.04]",
                     )}
-                  />
-                  <span>{p.label}</span>
-                  <span className="text-[10px] font-mono opacity-80">
-                    {chosen}/{items.length}
-                  </span>
-                  {openAiCompatDirtyByProfile[p.id] && (
+                  >
                     <span
-                      title="Profile có thay đổi chưa lưu"
-                      className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                      className={cn(
+                        "w-1.5 h-1.5 rounded-full shrink-0",
+                        p.configured ? "bg-emerald-400" : "bg-zinc-600",
+                      )}
                     />
+                    <span>{p.label}</span>
+                    <span className="text-[10px] font-mono opacity-80">
+                      {chosen}/{items.length}
+                    </span>
+                    {openAiCompatDirtyByProfile[p.id] && (
+                      <span
+                        title="Profile có thay đổi chưa lưu"
+                        className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                      />
+                    )}
+                    {isDefault && (
+                      <span
+                        title="Profile mặc định cho OpenAI Compat"
+                        className="px-1.5 py-px rounded-full bg-coastal-500 text-white text-[9.5px] font-medium shrink-0"
+                      >
+                        Mặc định
+                      </span>
+                    )}
+                  </button>
+                  {!isDefault && (
+                    <button
+                      type="button"
+                      disabled={settingDefaultOpenAiCompatId !== null}
+                      onClick={() => void handleSetDefaultOpenAiCompatProfile(p.id)}
+                      title={`Đặt "${p.label}" làm profile mặc định cho OpenAI Compat`}
+                      aria-label={`Đặt ${p.label} làm profile mặc định cho OpenAI Compat`}
+                      className={cn(
+                        "inline-flex items-center justify-center px-2.5 md:px-2 min-h-[34px] md:min-h-0 border-l border-white/[0.10] transition-colors disabled:opacity-50",
+                        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-agy-accent/40",
+                        active
+                          ? "hover:bg-white/[0.10]"
+                          : "hover:text-amber-300 hover:bg-white/[0.04]",
+                      )}
+                    >
+                      {settingDefault ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Star className="w-3.5 h-3.5" />
+                      )}
+                    </button>
                   )}
-                </button>
+                </div>
               );
             })}
           </div>
@@ -1049,6 +1218,11 @@ export function ProviderModelsPickerSection({
             </div>
             <p className="text-[11px] text-zinc-500">
               Kéo từ cột All sang Selected để hiển thị trong Chat &amp; Subagent; kéo hoặc dùng mũi tên bên Selected để đổi thứ tự.
+              {((activeProvider === "claude-code" &&
+                claudeProfiles.some((p) => p.id !== claudeDefaultProfileId)) ||
+                (activeProvider === "codex" &&
+                  openAiCompatProfiles.some((p) => p.id !== openAiCompatDefaultProfileId))) &&
+                " Bấm ☆ trên profile để đặt profile mặc định dùng cho Chat mới."}
             </p>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
