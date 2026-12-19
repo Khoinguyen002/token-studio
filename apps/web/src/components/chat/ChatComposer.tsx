@@ -964,7 +964,14 @@ export const ChatComposer = memo(function ChatComposer({
       const matched = levels.find((l) => l.value.toLowerCase() === override);
       if (matched) return matched.value;
     }
-    return fallback;
+    const fallbackNeedle = fallback?.trim().toLowerCase();
+    if (fallbackNeedle) {
+      const matchedFallback = levels.find(
+        (l) => l.value.toLowerCase() === fallbackNeedle,
+      );
+      if (matchedFallback) return matchedFallback.value;
+    }
+    return undefined;
   };
 
   const activeAgyModelMeta = agyModels.find((m) => m.id === model);
@@ -3085,20 +3092,36 @@ export const ChatComposer = memo(function ChatComposer({
                                 : isCodexOpenAi && m.id === model;
                               const disabled = !isSubagentPicker && engineSwitchBlocked && !isCodexOpenAi;
                               const levels = m.thinkingLevels ?? [];
+                              const codexRowDefault =
+                                resolveConfiguredThinking(
+                                  "codex-openai",
+                                  m.id,
+                                  levels,
+                                  m.defaultThinkingLevel,
+                                ) ??
+                                levels.find((l) => l.value === "medium")?.value ??
+                                levels[0]?.value;
+                              const switchingRowModel = !isCodexOpenAi || m.id !== model;
+                              const rowDefaultEffort =
+                                !switchingRowModel &&
+                                thinkingLevel &&
+                                levels.some((x) => x.value === thinkingLevel)
+                                  ? thinkingLevel
+                                  : codexRowDefault;
                               const rowEffortValue =
                                 levels.length > 0
                                   ? selected
-                                    ? activeThinkingValue
-                                    : (levels.find(
-                                        (l) =>
-                                          l.value ===
-                                          (thinkingLevel &&
-                                          levels.some((x) => x.value === thinkingLevel)
-                                            ? thinkingLevel
-                                            : m.defaultThinkingLevel),
-                                      )?.value ??
-                                        levels.find((l) => l.value === "medium")?.value ??
-                                        levels[0]?.value)
+                                    ? isSubagentPicker
+                                      ? (levels.find(
+                                          (l) =>
+                                            l.value ===
+                                            (subagentTarget?.mode === "explicit"
+                                              ? subagentTarget.thinkingLevel
+                                              : undefined),
+                                        )?.value ?? codexRowDefault)
+                                      : activeThinkingValue
+                                    : (levels.find((l) => l.value === rowDefaultEffort)?.value ??
+                                      codexRowDefault)
                                   : undefined;
                               const rowEffortLabel = rowEffortValue
                                 ? (levels.find((l) => l.value === rowEffortValue)?.name ??
@@ -3347,20 +3370,36 @@ export const ChatComposer = memo(function ChatComposer({
                                   : isAgyAcp && m.id === model;
                                 const disabled = !isSubagentPicker && engineSwitchBlocked && !isAgyAcp;
                                 const levels = getModelThinkingLevels(m);
+                                const agyRowDefault =
+                                  resolveConfiguredThinking(
+                                    "agy-acp",
+                                    m.id,
+                                    levels,
+                                    m.defaultThinkingLevel,
+                                  ) ??
+                                  levels.find((l) => l.value === "high")?.value ??
+                                  levels[0]?.value;
+                                const switchingRowModel = !isAgyAcp || m.id !== model;
+                                const rowDefaultEffort =
+                                  !switchingRowModel &&
+                                  thinkingLevel &&
+                                  levels.some((x) => x.value === thinkingLevel)
+                                    ? thinkingLevel
+                                    : agyRowDefault;
                                 const rowEffortValue =
                                   levels.length > 0
                                     ? selected
-                                      ? activeThinkingValue
-                                      : (levels.find(
-                                          (l) =>
-                                            l.value ===
-                                            (thinkingLevel &&
-                                            levels.some((x) => x.value === thinkingLevel)
-                                              ? thinkingLevel
-                                              : m.defaultThinkingLevel),
-                                        )?.value ??
-                                          levels.find((l) => l.value === "high")?.value ??
-                                          levels[0]?.value)
+                                      ? isSubagentPicker
+                                        ? (levels.find(
+                                            (l) =>
+                                              l.value ===
+                                              (subagentTarget?.mode === "explicit"
+                                                ? subagentTarget.thinkingLevel
+                                                : undefined),
+                                          )?.value ?? agyRowDefault)
+                                        : activeThinkingValue
+                                      : (levels.find((l) => l.value === rowDefaultEffort)?.value ??
+                                        agyRowDefault)
                                     : undefined;
                                 const rowEffortLabel = rowEffortValue
                                   ? (levels.find((l) => l.value === rowEffortValue)?.name ??
@@ -3560,20 +3599,37 @@ export const ChatComposer = memo(function ChatComposer({
                                     activeClaudeProfile?.providerId ?? claudeCodeStatus?.providerId,
                                 });
                                 const levels = rowSpec.supported ? toEffortOptions(rowSpec.levels) : [];
+                                const claudeRowDefault =
+                                  resolveConfiguredThinking(
+                                    "claude-code",
+                                    m.id,
+                                    levels,
+                                    rowSpec.defaultLevel,
+                                    claudeProfiles.length === 0,
+                                  ) ??
+                                  levels.find((l) => l.value === "medium")?.value ??
+                                  levels[0]?.value;
+                                const switchingRowModel = !isClaudeCode || m.id !== model;
+                                const rowDefaultEffort =
+                                  !switchingRowModel &&
+                                  thinkingLevel &&
+                                  levels.some((x) => x.value === thinkingLevel)
+                                    ? thinkingLevel
+                                    : claudeRowDefault;
                                 const rowEffortValue =
                                   levels.length > 0
                                     ? selected
-                                      ? activeThinkingValue
-                                      : (levels.find(
-                                          (l) =>
-                                            l.value ===
-                                            (thinkingLevel &&
-                                            levels.some((x) => x.value === thinkingLevel)
-                                              ? thinkingLevel
-                                              : rowSpec.defaultLevel),
-                                        )?.value ??
-                                          levels.find((l) => l.value === "medium")?.value ??
-                                          levels[0]?.value)
+                                      ? isSubagentPicker
+                                        ? (levels.find(
+                                            (l) =>
+                                              l.value ===
+                                              (subagentTarget?.mode === "explicit"
+                                                ? subagentTarget.thinkingLevel
+                                                : undefined),
+                                          )?.value ?? claudeRowDefault)
+                                        : activeThinkingValue
+                                      : (levels.find((l) => l.value === rowDefaultEffort)?.value ??
+                                        claudeRowDefault)
                                     : undefined;
                                 const rowEffortLabel = rowEffortValue
                                   ? (levels.find((l) => l.value === rowEffortValue)?.name ??
@@ -3779,20 +3835,37 @@ export const ChatComposer = memo(function ChatComposer({
                                     openAiCompatStatus?.providerId,
                                 });
                                 const levels = rowSpec.supported ? toEffortOptions(rowSpec.levels) : [];
+                                const compatRowDefault =
+                                  resolveConfiguredThinking(
+                                    "codex",
+                                    m.id,
+                                    levels,
+                                    rowSpec.defaultLevel,
+                                    openAiCompatProfiles.length === 0,
+                                  ) ??
+                                  levels.find((l) => l.value === "medium")?.value ??
+                                  levels[0]?.value;
+                                const switchingRowModel = !isOpenAiCompat || m.id !== model;
+                                const rowDefaultEffort =
+                                  !switchingRowModel &&
+                                  thinkingLevel &&
+                                  levels.some((x) => x.value === thinkingLevel)
+                                    ? thinkingLevel
+                                    : compatRowDefault;
                                 const rowEffortValue =
                                   levels.length > 0
                                     ? selected
-                                      ? activeThinkingValue
-                                      : (levels.find(
-                                          (l) =>
-                                            l.value ===
-                                            (thinkingLevel &&
-                                            levels.some((x) => x.value === thinkingLevel)
-                                              ? thinkingLevel
-                                              : rowSpec.defaultLevel),
-                                        )?.value ??
-                                          levels.find((l) => l.value === "medium")?.value ??
-                                          levels[0]?.value)
+                                      ? isSubagentPicker
+                                        ? (levels.find(
+                                            (l) =>
+                                              l.value ===
+                                              (subagentTarget?.mode === "explicit"
+                                                ? subagentTarget.thinkingLevel
+                                                : undefined),
+                                          )?.value ?? compatRowDefault)
+                                        : activeThinkingValue
+                                      : (levels.find((l) => l.value === rowDefaultEffort)?.value ??
+                                        compatRowDefault)
                                     : undefined;
                                 const rowEffortLabel = rowEffortValue
                                   ? (levels.find((l) => l.value === rowEffortValue)?.name ??
