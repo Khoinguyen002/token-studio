@@ -1,6 +1,7 @@
 import {
   describeClaudePricing,
   describeOpenAiCompatPricing,
+  describeOpenRouterProviderRouting,
   resolveEffortSpec,
   toEffectiveEffortSpecFromModel,
   toEffortOptions,
@@ -11,12 +12,15 @@ import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import type {
   AgyNodeStatus,
   ClaudeCodeModelOption,
+  ClaudeCodeModelOptionInput,
   ClaudeCodeModelPricing,
   ClaudeCodeStatus,
   CodexOpenAiStatus,
   ConcurrencyProviderKey,
   OpenAiCompatModelOption,
+  OpenAiCompatModelOptionInput,
   OpenAiCompatStatus,
+  OpenRouterProviderRouting,
   ProviderDefaultThinkingByProvider,
   ProviderEnabledModels,
   TokenPlanModel,
@@ -28,6 +32,7 @@ import {
   ChevronDown,
   GripVertical,
   Loader2,
+  Pin,
   Plus,
   RefreshCw,
   Save,
@@ -55,6 +60,7 @@ import {
   collectCodexOpenAiModels,
   collectOpenAiCompatModels,
 } from "../lib/defaultModel";
+import { OpenRouterProviderPinModal } from "./OpenRouterProviderPinModal";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
 import { TabRail } from "./ui/TabRail";
@@ -345,6 +351,84 @@ export function ProviderModelsPickerSection({
       null,
     [openAiCompatProfiles, selectedOpenAiCompatProfileId],
   );
+
+  const [pinningTarget, setPinningTarget] = useState<{
+    engine: "claude-code" | "codex";
+    profileId: string;
+    modelId: string;
+    modelLabel: string;
+    routing?: OpenRouterProviderRouting;
+  } | null>(null);
+
+  const activeOpenRouterContext = useMemo(() => {
+    if (activeProvider === "claude-code" && activeClaudeProfile?.providerId === "openrouter") {
+      const routingByLowerId = new Map<string, OpenRouterProviderRouting>();
+      for (const m of activeClaudeProfile.models ?? []) {
+        if (m.providerRouting) routingByLowerId.set(m.id.toLowerCase(), m.providerRouting);
+      }
+      return {
+        engine: "claude-code" as const,
+        profileId: activeClaudeProfile.id,
+        routingByLowerId,
+      };
+    }
+    if (activeProvider === "codex" && activeOpenAiCompatProfile?.providerId === "openrouter") {
+      const routingByLowerId = new Map<string, OpenRouterProviderRouting>();
+      for (const m of activeOpenAiCompatProfile.models ?? []) {
+        if (m.providerRouting) routingByLowerId.set(m.id.toLowerCase(), m.providerRouting);
+      }
+      return {
+        engine: "codex" as const,
+        profileId: activeOpenAiCompatProfile.id,
+        routingByLowerId,
+      };
+    }
+    return null;
+  }, [activeProvider, activeClaudeProfile, activeOpenAiCompatProfile]);
+
+  const handleSaveOpenRouterPin = async (nextRouting: OpenRouterProviderRouting | null) => {
+    if (!pinningTarget) return;
+    const lowerTarget = pinningTarget.modelId.toLowerCase();
+    try {
+      if (pinningTarget.engine === "claude-code") {
+        const targetProfile = claudeProfiles.find((p) => p.id === pinningTarget.profileId);
+        if (!targetProfile) return;
+        const modelsPayload: ClaudeCodeModelOptionInput[] = (targetProfile.models ?? []).map((m) =>
+          m.id.toLowerCase() === lowerTarget
+            ? { ...m, providerRouting: nextRouting ?? null }
+            : m,
+        );
+        const res = await api.updateClaudeCodeProfile(targetProfile.id, { models: modelsPayload });
+        onClaudeCodeStatusChange?.(res.status);
+      } else {
+        const targetProfile = openAiCompatProfiles.find((p) => p.id === pinningTarget.profileId);
+        if (!targetProfile) return;
+        const modelsPayload: OpenAiCompatModelOptionInput[] = (targetProfile.models ?? []).map(
+          (m) =>
+            m.id.toLowerCase() === lowerTarget
+              ? { ...m, providerRouting: nextRouting ?? null }
+              : m,
+        );
+        const res = await api.updateOpenAiCompatProfile(targetProfile.id, {
+          models: modelsPayload,
+        });
+        onOpenAiCompatStatusChange?.(res.status);
+      }
+      await onSaved();
+      onToast(
+        nextRouting
+          ? `Đã lưu pin provider cho ${pinningTarget.modelId}.`
+          : `Đã xoá pin provider cho ${pinningTarget.modelId} (Auto).`,
+        "success",
+      );
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : "Không lưu được pin provider OpenRouter.",
+        "error",
+      );
+      throw err;
+    }
+  };
 
   const claudeItemsByProfileId = useMemo<Record<string, PickerModelItem[]>>(() => {
     const out: Record<string, PickerModelItem[]> = {};
@@ -1701,6 +1785,12 @@ export function ProviderModelsPickerSection({
                       : (effortLevels.find((l) => l.value === m.defaultThinkingLevel)?.value ??
                         effortLevels[0]?.value ??
                         "");
+                  const openRouterRouting = activeOpenRouterContext?.routingByLowerId.get(
+                    m.id.toLowerCase(),
+                  );
+                  const openRouterPinSummary = activeOpenRouterContext
+                    ? describeOpenRouterProviderRouting(openRouterRouting)
+                    : null;
                   return (
                     <div
                       key={m.id}
@@ -1754,9 +1844,54 @@ export function ProviderModelsPickerSection({
                               {m.pricingShort}
                             </div>
                           )}
+                          {openRouterPinSummary && (
+                            <div className="mt-0.5">
+                              <span
+                                title={`OpenRouter provider pin: ${openRouterPinSummary}`}
+                                className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-coastal-500 text-white font-mono text-[10px] font-medium max-w-full truncate"
+                              >
+                                <Pin className="w-2.5 h-2.5 shrink-0" />
+                                <span className="truncate">{openRouterPinSummary}</span>
+                              </span>
+                            </div>
+                          )}
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center justify-end gap-0.5 shrink-0 max-w-[58%] sm:max-w-none">
+                        {activeOpenRouterContext && (
+                          <button
+                            type="button"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onDragStart={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPinningTarget({
+                                engine: activeOpenRouterContext.engine,
+                                profileId: activeOpenRouterContext.profileId,
+                                modelId: m.id,
+                                modelLabel: m.label,
+                                routing: openRouterRouting,
+                              });
+                            }}
+                            title={
+                              openRouterPinSummary
+                                ? `Đang pin provider: ${openRouterPinSummary}`
+                                : "Pin provider OpenRouter cho model này"
+                            }
+                            className={cn(
+                              "inline-flex items-center gap-1 px-2 h-7 md:h-[22px] rounded-full text-[10.5px] font-medium border mr-0.5 transition-colors cursor-pointer",
+                              openRouterPinSummary
+                                ? "bg-agy-secondary-surface border-agy-secondary/45 text-coastal-200 hover:bg-agy-secondary-deep/30"
+                                : "bg-agy-code/70 border-white/[0.09] text-zinc-300 hover:border-agy-accent/45 hover:text-agy-accent",
+                            )}
+                          >
+                            <Pin className="w-2.5 h-2.5" />
+                            <span>{openRouterPinSummary ? "Pinned" : "Pin"}</span>
+                          </button>
+                        )}
                         {effortLevels.length > 0 && (
                           <div
                             className="relative inline-flex items-center rounded-full border border-white/[0.09] bg-agy-code/70 text-coastal-300 mr-0.5 focus-within:border-agy-accent/50 focus-within:ring-2 focus-within:ring-agy-accent/40"
@@ -1826,6 +1961,26 @@ export function ProviderModelsPickerSection({
           </div>
         </div>
       </div>
+
+      <OpenRouterProviderPinModal
+        open={Boolean(pinningTarget)}
+        modelId={pinningTarget?.modelId ?? ""}
+        modelLabel={pinningTarget?.modelLabel}
+        initialRouting={pinningTarget?.routing}
+        fetchEndpoints={(refresh) =>
+          pinningTarget?.engine === "codex"
+            ? api.getOpenAiCompatOpenRouterEndpoints(pinningTarget.modelId, {
+                profileId: pinningTarget.profileId,
+                refresh,
+              })
+            : api.getClaudeCodeOpenRouterEndpoints(pinningTarget?.modelId ?? "", {
+                profileId: pinningTarget?.profileId,
+                refresh,
+              })
+        }
+        onSave={handleSaveOpenRouterPin}
+        onClose={() => setPinningTarget(null)}
+      />
     </div>
   );
 }
