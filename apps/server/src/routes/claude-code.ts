@@ -212,4 +212,19 @@ export function registerClaudeCodeRoutes(app: Hono, deps: ServerDeps): void {
     const quota = await svc.getQuota({ force, profileId });
     return c.json({ quota });
   });
+
+  app.get("/api/claude-code/openrouter/endpoints", async (c) => {
+    const svc = deps.claudeCodeService;
+    if (!svc) {
+      return c.json({ error: "Claude Code service is not initialized." }, 503);
+    }
+    const model = c.req.query("model")?.trim() ?? "";
+    if (!model) {
+      return c.json({ error: "model query parameter is required." }, 400);
+    }
+    const profileId = c.req.query("profileId")?.trim() || undefined;
+    const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const result = await svc.fetchOpenRouterEndpoints({ model, profileId, force });
+    return c.json(result, result.ok ? 200 : 400);
+  });
 }

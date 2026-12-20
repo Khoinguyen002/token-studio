@@ -5,11 +5,13 @@ import {
   ClaudeCodeQuotaStatusSchema,
   ClaudeCodeThinkingOptionSchema,
   EffortOverrideSchema,
+  OpenRouterProviderRoutingSchema,
   describeClaudePricing,
   formatClaudePriceAmount,
   type ClaudeCodeModelPricing,
   type ClaudeCodeQuota,
   type ClaudeCodeThinkingOption,
+  type OpenRouterProviderRouting,
 } from "./claude-code.js";
 import {
   resolveEffortSpec,
@@ -89,18 +91,20 @@ export const OpenAiCompatModelOptionSchema = z.object({
   effortOverride: EffortOverrideSchema.optional(),
   nightDiscountPercent: z.number().min(0).max(100).optional(),
   pricing: OpenAiCompatModelPricingSchema.optional(),
+  providerRouting: OpenRouterProviderRoutingSchema.optional(),
   source: z.enum(["live", "fallback"]).optional(),
 });
 export type OpenAiCompatModelOption = z.infer<typeof OpenAiCompatModelOptionSchema>;
 
 /**
  * Mutation input schema preserves omitted `supportsReasoningEffort` (`undefined`) vs explicit boolean
- * and accepts `effortOverride: null` to clear a manual override back to inherited policy.
+ * and accepts `effortOverride: null` / `providerRouting: null` to clear manual overrides.
  */
 export const OpenAiCompatModelOptionInputSchema = OpenAiCompatModelOptionSchema.extend({
   supportsVision: z.boolean().optional(),
   supportsReasoningEffort: z.boolean().optional(),
   effortOverride: EffortOverrideSchema.nullable().optional(),
+  providerRouting: OpenRouterProviderRoutingSchema.nullable().optional(),
 });
 export type OpenAiCompatModelOptionInput = z.infer<typeof OpenAiCompatModelOptionInputSchema>;
 
@@ -316,6 +320,7 @@ export function inferOpenAiCompatModelMeta(
     effortOverride?: EffortOverride;
     nightDiscountPercent?: number;
     pricing?: OpenAiCompatModelPricing;
+    providerRouting?: OpenRouterProviderRouting;
     source?: "live" | "fallback";
   },
 ): OpenAiCompatModelOption {
@@ -354,6 +359,7 @@ export function inferOpenAiCompatModelMeta(
         ? { nightDiscountPercent: known.nightDiscountPercent }
         : {}),
     ...(opts?.pricing ? { pricing: opts.pricing } : {}),
+    ...(opts?.providerRouting ? { providerRouting: opts.providerRouting } : {}),
     ...(opts?.source ? { source: opts.source } : {}),
   };
 }

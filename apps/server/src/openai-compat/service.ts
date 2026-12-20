@@ -9,6 +9,7 @@ import {
   mergeSyncedModelEffort,
   normalizeOpenAiCompatBaseUrl,
   resolveEffortSpec,
+  sanitizeOpenRouterProviderRouting,
   toEffortOptions,
   toEffectiveEffortSpecFromModel,
   type AttachedContext,
@@ -21,9 +22,11 @@ import {
   type OpenAiCompatStatus,
   type OpenAiCompatSyncModelsResult,
   type OpenAiCompatTestResult,
+  type OpenRouterEndpointsResult,
   type UpdateOpenAiCompatProfileBody,
 } from "@studio/protocol";
 import { requestSessionTitle } from "../agent/title.js";
+import { fetchOpenRouterModelEndpoints } from "../claude-code/providers/openrouter.js";
 import {
   loadStoredConfig,
   SAFE_OPENAI_COMPAT_PROFILE_ID_RE,
@@ -1049,6 +1052,7 @@ export class OpenAiCompatService {
             thinkingLevels: _tl,
             defaultThinkingLevel: _dtl,
             effortOverride: _eo,
+            providerRouting: _pr,
             ...rest
           }) => rest,
         );
@@ -1373,6 +1377,12 @@ export class OpenAiCompatService {
         } else {
           delete next.effortOverride;
         }
+        if (creds.providerId === "openrouter" && existing.providerRouting) {
+          const preservedRouting = sanitizeOpenRouterProviderRouting(existing.providerRouting);
+          if (preservedRouting) {
+            next.providerRouting = preservedRouting;
+          }
+        }
         if (JSON.stringify(next) !== JSON.stringify(existing)) {
           updatedCount += 1;
         }
@@ -1667,5 +1677,31 @@ export class OpenAiCompatService {
       attachedContext: params.attachedContext,
     });
     return { title, model };
+  }
+
+  async fetchOpenRouterEndpoints(opts: {
+    model: string;
+    profileId?: string;
+    force?: boolean;
+  }): Promise<OpenRouterEndpointsResult> {
+    let baseUrl = "https://openrouter.ai/api";
+    let authToken: string | undefined;
+    if (opts.profileId) {
+      try {
+        const creds = this.resolveEffectiveCredentials(opts.profileId);
+        if (creds.providerId === "openrouter") {
+          if (creds.baseUrl) baseUrl = creds.baseUrl;
+          if (creds.apiKey) authToken = creds.apiKey;
+        }
+      } catch {
+        // Fall back to default public OpenRouter endpoints URL
+      }
+    }
+    return fetchOpenRouterModelEndpoints(opts.model, {
+      baseUrl,
+      authToken,
+      force: opts.force,
+      fetchImpl: this.fetchImpl,
+    });
   }
 }

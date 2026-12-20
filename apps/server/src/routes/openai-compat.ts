@@ -194,4 +194,19 @@ export function registerOpenAiCompatRoutes(app: Hono, deps: ServerDeps): void {
     const quota = await svc.getQuota({ force, profileId });
     return c.json({ quota });
   });
+
+  app.get("/api/openai-compat/openrouter/endpoints", async (c) => {
+    const svc = deps.openAiCompatService;
+    if (!svc) {
+      return c.json({ error: "OpenAI Compat service is not initialized." }, 503);
+    }
+    const model = c.req.query("model")?.trim() ?? "";
+    if (!model) {
+      return c.json({ error: "model query parameter is required." }, 400);
+    }
+    const profileId = c.req.query("profileId")?.trim() || undefined;
+    const force = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const result = await svc.fetchOpenRouterEndpoints({ model, profileId, force });
+    return c.json(result, result.ok ? 200 : 400);
+  });
 }

@@ -2,12 +2,14 @@ import {
   inferOpenAiCompatModelMeta,
   isHardDisabledEffortModel,
   normalizeOpenAiCompatBaseUrl,
+  sanitizeOpenRouterProviderRouting,
   type EffortOverride,
   type OpenAiCompatFetchModelsResult,
   type OpenAiCompatModelOption,
   type OpenAiCompatModelOptionInput,
   type OpenAiCompatProviderId,
   type OpenAiCompatTestResult,
+  type OpenRouterProviderRouting,
 } from "@studio/protocol";
 import {
   computeRemainingPercent,
@@ -165,6 +167,16 @@ export function normalizeOpenAiCompatModelList(
 
     const hardDisabled = isHardDisabledEffortModel(id, opts?.providerId);
     const effectiveOverride = hardDisabled ? undefined : effortOverride;
+    let providerRouting: OpenRouterProviderRouting | undefined;
+    if (!opts?.providerId || opts.providerId === "openrouter") {
+      if (rec.providerRouting === null) {
+        providerRouting = undefined;
+      } else if (rec.providerRouting !== undefined) {
+        providerRouting = sanitizeOpenRouterProviderRouting(rec.providerRouting);
+      } else if (!opts?.originChanged && existing?.providerRouting) {
+        providerRouting = sanitizeOpenRouterProviderRouting(existing.providerRouting);
+      }
+    }
 
     out.push(
       inferOpenAiCompatModelMeta(id, rec.label, {
@@ -180,6 +192,7 @@ export function normalizeOpenAiCompatModelList(
         effortOverride: effectiveOverride,
         nightDiscountPercent: rec.nightDiscountPercent,
         pricing: rec.pricing,
+        providerRouting,
         source: rec.source,
       }),
     );

@@ -10,6 +10,7 @@ import {
   resolveClaudeAuthHeaderMode,
   isHardDisabledEffortModel,
   resolveEffortSpec,
+  sanitizeOpenRouterProviderRouting,
   toEffortOptions,
   type AttachedContext,
   type ClaudeCodeAuthHeaderMode,
@@ -24,6 +25,7 @@ import {
   type ClaudeCodeTestResult,
   type ClaudeProviderId,
   type CreateClaudeCodeProfileBody,
+  type OpenRouterEndpointsResult,
   type UpdateClaudeCodeConfigBody,
   type UpdateClaudeCodeProfileBody,
 } from "@studio/protocol";
@@ -47,6 +49,7 @@ import {
 } from "../config.js";
 import type { LoggerBus } from "../logging/bus.js";
 import { maskSecretValue } from "../logging/redact.js";
+import { fetchOpenRouterModelEndpoints } from "./providers/openrouter.js";
 import {
   buildAuthHeaders,
   CLAUDE_GATEWAY_ADAPTERS,
@@ -836,6 +839,7 @@ export class ClaudeCodeService {
     configDir: string;
     extraHeaders: Record<string, string>;
     webSearch: boolean;
+    models: ClaudeCodeModelOption[];
   } | null {
     const resolvedId = this.resolveProfileId(profileId);
     if (!resolvedId) return null;
@@ -851,6 +855,7 @@ export class ClaudeCodeService {
         configDir: creds.configDir,
         extraHeaders: creds.extraHeaders,
         webSearch: creds.webSearch,
+        models: this.getModels(creds.profileId),
       };
     } catch {
       return null;
@@ -1341,6 +1346,7 @@ export class ClaudeCodeService {
                       thinkingLevels: _tl,
                       defaultThinkingLevel: _dtl,
                       effortOverride: _eo,
+                      providerRouting: _pr,
                       ...rest
                     }) => rest,
                   ),
@@ -1662,6 +1668,12 @@ export class ClaudeCodeService {
           next.effortOverride = merged.effortOverride;
         } else {
           delete next.effortOverride;
+        }
+        if (creds.providerId === "openrouter" && existing.providerRouting) {
+          const preservedRouting = sanitizeOpenRouterProviderRouting(existing.providerRouting);
+          if (preservedRouting) {
+            next.providerRouting = preservedRouting;
+          }
         }
         if (JSON.stringify(next) !== JSON.stringify(existing)) {
           updatedCount += 1;
@@ -2131,6 +2143,32 @@ export class ClaudeCodeService {
       stopReason: payload.stop_reason ?? null,
       blockTypes: blocks.map((b) => b?.type ?? "unknown"),
     };
+  }
+
+  async fetchOpenRouterEndpoints(opts: {
+    model: string;
+    profileId?: string;
+    force?: boolean;
+  }): Promise<OpenRouterEndpointsResult> {
+    let baseUrl = "https://openrouter.ai/api";
+    let authToken: string | undefined;
+    if (opts.profileId) {
+      try {
+        const creds = this.resolveEffectiveCredentials(opts.profileId);
+        if (creds.providerId === "openrouter") {
+          if (creds.baseUrl) baseUrl = creds.baseUrl;
+          if (creds.authToken) authToken = creds.authToken;
+        }
+      } catch {
+        // Fall back to default public OpenRouter endpoints URL
+      }
+    }
+    return fetchOpenRouterModelEndpoints(opts.model, {
+      baseUrl,
+      authToken,
+      force: opts.force,
+      fetchImpl: this.fetchImpl,
+    });
   }
 }
 

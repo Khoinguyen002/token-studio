@@ -52,6 +52,7 @@ import type {
   OpenAiCompatSyncModelsResult,
   OpenAiCompatTestBody,
   OpenAiCompatTestResult,
+  OpenRouterEndpointsResult,
   PermissionMode,
   ProjectRecord,
   ProviderConcurrencyLimits,
@@ -1392,6 +1393,17 @@ export const api = {
       `/api/claude-code/quota${q ? `?${q}` : ""}`,
     );
   },
+  getClaudeCodeOpenRouterEndpoints: (
+    model: string,
+    opts?: { profileId?: string | null; refresh?: boolean },
+  ) => {
+    const qs = new URLSearchParams({ model });
+    if (opts?.profileId) qs.set("profileId", opts.profileId);
+    if (opts?.refresh) qs.set("refresh", "1");
+    return requestJson<OpenRouterEndpointsResult>(
+      `/api/claude-code/openrouter/endpoints?${qs.toString()}`,
+    );
+  },
 
   // OpenAI Compat (Codex CLI / OpenAI Responses API Gateway Profiles)
   getOpenAiCompatStatus: (refresh = false, profileId?: string | null) => {
@@ -1458,6 +1470,17 @@ export const api = {
     if (refresh) qs.set("refresh", "1");
     return requestJson<{ quota: OpenAiCompatQuota; quotas?: Record<string, OpenAiCompatQuota> }>(
       `/api/openai-compat/quota?${qs.toString()}`,
+    );
+  },
+  getOpenAiCompatOpenRouterEndpoints: (
+    model: string,
+    opts?: { profileId?: string | null; refresh?: boolean },
+  ) => {
+    const qs = new URLSearchParams({ model });
+    if (opts?.profileId) qs.set("profileId", opts.profileId);
+    if (opts?.refresh) qs.set("refresh", "1");
+    return requestJson<OpenRouterEndpointsResult>(
+      `/api/openai-compat/openrouter/endpoints?${qs.toString()}`,
     );
   },
 

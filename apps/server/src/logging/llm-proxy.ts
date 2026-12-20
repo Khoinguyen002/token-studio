@@ -4,10 +4,12 @@ import https from "node:https";
 import { Readable } from "node:stream";
 import zlib from "node:zlib";
 import {
+  buildOpenRouterProviderPayload,
   isNightDiscountActive,
   normalizeEffort,
   normalizeReasoningEffortForModel,
   resolveEffortSpec,
+  sanitizeOpenRouterProviderRouting,
   TOKEN_PLAN_ENDPOINTS,
   type AdapterId,
   type ClaudeCodeAuthHeaderMode,
@@ -17,6 +19,7 @@ import {
   type LlmRequestStatus,
   type LlmRequestUsage,
   type LlmStreamMetrics,
+  type OpenRouterProviderRouting,
   type ProxyConfig,
 } from "@studio/protocol";
 import type { Context } from "hono";
@@ -102,6 +105,7 @@ interface EphemeralTokenEntry {
   selectedModelId?: string;
   selectedModelEffortSpec?: EffectiveEffortSpec;
   modelEffortSpecs?: Record<string, EffectiveEffortSpec>;
+  openRouterProviderRouting?: Record<string, OpenRouterProviderRouting>;
   turnAbortSignal: AbortSignal;
   onLiveEvent?: (event: LlmProxyLiveEvent) => void;
   graceTimer?: NodeJS.Timeout;
@@ -840,6 +844,65 @@ export function isOfficialAnthropicHost(hostname: string): boolean {
   return hostname.trim().toLowerCase() === "api.anthropic.com";
 }
 
+export function isOpenRouterUpstream(providerId?: string, hostname?: string): boolean {
+  if (providerId === "openrouter") return true;
+  const host = (hostname ?? "").trim().toLowerCase();
+  return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+}
+
+function sanitizeOpenRouterRoutingMap(
+  raw?: Record<string, OpenRouterProviderRouting>,
+): Record<string, OpenRouterProviderRouting> | undefined {
+  if (!raw) return undefined;
+  const out: Record<string, OpenRouterProviderRouting> = {};
+  for (const [modelId, routing] of Object.entries(raw)) {
+    const key = modelId.trim().toLowerCase();
+    if (!key) continue;
+    const sanitized = sanitizeOpenRouterProviderRouting(routing);
+    if (sanitized) {
+      out[key] = sanitized;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Injects OpenRouter `provider` routing preferences (`order`, `only`, `ignore`,
+ * `allow_fallbacks`, `sort`) into Anthropic `/v1/messages` and OpenAI `/responses`
+ * or `/chat/completions` payloads when the active model has a pin configured.
+ */
+export function applyOpenRouterProviderRouting(
+  body: Record<string, unknown>,
+  opts: {
+    providerId?: string;
+    upstreamHostname?: string;
+    routingByModel?: Record<string, OpenRouterProviderRouting>;
+  },
+): { body: Record<string, unknown>; mutated: boolean } {
+  if (!opts.routingByModel || !isOpenRouterUpstream(opts.providerId, opts.upstreamHostname)) {
+    return { body, mutated: false };
+  }
+  if (body.provider !== undefined) {
+    return { body, mutated: false };
+  }
+  const modelId = typeof body.model === "string" ? body.model.trim().toLowerCase() : "";
+  if (!modelId) {
+    return { body, mutated: false };
+  }
+  const routing = opts.routingByModel[modelId];
+  const providerPayload = buildOpenRouterProviderPayload(routing);
+  if (!providerPayload) {
+    return { body, mutated: false };
+  }
+  return {
+    body: {
+      ...body,
+      provider: providerPayload,
+    },
+    mutated: true,
+  };
+}
+
 function toAnthropicContentBlocks(
   content: unknown,
   wrapSystemReminder: boolean,
@@ -1125,11 +1188,13 @@ export class LlmProxyManager {
     selectedModelId?: string;
     selectedModelEffortSpec?: EffectiveEffortSpec;
     modelEffortSpecs?: Record<string, EffectiveEffortSpec>;
+    openRouterProviderRouting?: Record<string, OpenRouterProviderRouting>;
     turnAbortSignal: AbortSignal;
     onLiveEvent?: (event: LlmProxyLiveEvent) => void;
   }): ProxyConfig {
     const token = `sk-studio-proxy-${crypto.randomUUID()}`;
     const safeExtraHeaders = sanitizeProxyExtraHeaders(params.extraHeaders);
+    const safeOpenRouterRouting = sanitizeOpenRouterRoutingMap(params.openRouterProviderRouting);
     this.tokens.set(token, {
       token,
       sessionId: params.sessionId,
@@ -1154,6 +1219,7 @@ export class LlmProxyManager {
       ...(params.modelEffortSpecs !== undefined
         ? { modelEffortSpecs: params.modelEffortSpecs }
         : {}),
+      ...(safeOpenRouterRouting ? { openRouterProviderRouting: safeOpenRouterRouting } : {}),
       turnAbortSignal: params.turnAbortSignal,
       onLiveEvent: params.onLiveEvent,
     });
@@ -1344,6 +1410,20 @@ export class LlmProxyManager {
         parsedReqJson = effortNorm.body;
       }
       if (gatewayNorm.mutated || effortNorm.mutated) {
+        rawBody = Buffer.from(JSON.stringify(parsedReqJson), "utf8");
+        outgoingHeaders["content-length"] = String(rawBody.length);
+      }
+    }
+
+    if (inference && parsedReqJson && entry.openRouterProviderRouting) {
+      const routingApplied = applyOpenRouterProviderRouting(parsedReqJson, {
+        providerId: entry.providerId,
+        upstreamHostname: upstreamUrl.hostname,
+        routingByModel: entry.openRouterProviderRouting,
+      });
+      if (routingApplied.mutated) {
+        gatewayNormalized = true;
+        parsedReqJson = routingApplied.body;
         rawBody = Buffer.from(JSON.stringify(parsedReqJson), "utf8");
         outgoingHeaders["content-length"] = String(rawBody.length);
       }

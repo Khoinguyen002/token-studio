@@ -5,6 +5,7 @@ import {
   isHardDisabledEffortModel,
   normalizeClaudeBaseUrl,
   resolveEffortSpec,
+  sanitizeOpenRouterProviderRouting,
   toEffortOptions,
   type ClaudeCodeAuthHeaderMode,
   type ClaudeCodeFetchModelsResult,
@@ -16,6 +17,7 @@ import {
   type ClaudeCodeThinkingOption,
   type ClaudeProviderId,
   type EffortOverride,
+  type OpenRouterProviderRouting,
 } from "@studio/protocol";
 import type { ClaudeGatewayContext, ClaudePricingEntry } from "./types.js";
 
@@ -541,6 +543,16 @@ export function normalizeClaudeModelList(
     const effectiveOverride = hardDisabled ? undefined : effortOverride;
     const pricing = sanitizeClaudePricing(item.pricing);
     const description = truncateDescription(item.description);
+    let providerRouting: OpenRouterProviderRouting | undefined;
+    if (!opts?.providerId || opts.providerId === "openrouter") {
+      if (item.providerRouting === null) {
+        providerRouting = undefined;
+      } else if (item.providerRouting !== undefined) {
+        providerRouting = sanitizeOpenRouterProviderRouting(item.providerRouting);
+      } else if (!opts?.originChanged && existing?.providerRouting) {
+        providerRouting = sanitizeOpenRouterProviderRouting(existing.providerRouting);
+      }
+    }
 
     normalized.push({
       id,
@@ -552,6 +564,7 @@ export function normalizeClaudeModelList(
       ...(spec.supported ? { defaultThinkingLevel: spec.defaultLevel } : {}),
       ...(effectiveOverride ? { effortOverride: effectiveOverride } : {}),
       ...(pricing ? { pricing } : {}),
+      ...(providerRouting ? { providerRouting } : {}),
     });
   }
   return normalized;

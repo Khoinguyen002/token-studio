@@ -10,6 +10,7 @@ import {
   isNightDiscountActive,
   mergeUsageMetrics,
   resolveEffortSpec,
+  sanitizeOpenRouterProviderRouting,
   TOKEN_PLAN_ENDPOINTS,
   TOKEN_PLAN_MODELS,
   type ActiveSessionRuntimeSummary,
@@ -19,6 +20,7 @@ import {
   type AgySessionRuntimeState,
   type AttachedContext,
   type CompactSessionResult,
+  type OpenRouterProviderRouting,
   type PermissionMode,
   type QueuedMessage,
   type RevertSessionResult,
@@ -2768,6 +2770,27 @@ export class AgentSessionManager {
       params.adapterId === "claude-code"
         ? (this.taskServices?.claudeCodeService?.getTurnCredentials(resolvedAccountId) ?? undefined)
         : undefined;
+    const buildOpenRouterRoutingMap = (
+      models?: ReadonlyArray<{ id: string; providerRouting?: OpenRouterProviderRouting }>,
+    ): Record<string, OpenRouterProviderRouting> | undefined => {
+      if (!models || models.length === 0) return undefined;
+      const out: Record<string, OpenRouterProviderRouting> = {};
+      for (const m of models) {
+        const routing = sanitizeOpenRouterProviderRouting(m.providerRouting);
+        if (routing) {
+          out[m.id.trim().toLowerCase()] = routing;
+        }
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    };
+    const openAiOpenRouterRouting =
+      openAiCompatCreds?.providerId === "openrouter"
+        ? buildOpenRouterRoutingMap(openAiCompatCreds.models)
+        : undefined;
+    const claudeOpenRouterRouting =
+      claudeCreds?.providerId === "openrouter"
+        ? buildOpenRouterRoutingMap(claudeCreds.models)
+        : undefined;
     const proxyConfig =
       requiresTokenPlanKey(params.adapterId) && this.obs && effectiveTokenPlanKey
         ? this.obs.proxy.issueTurnProxyConfig({
@@ -2783,6 +2806,9 @@ export class AgentSessionManager {
                   upstreamBaseUrl: openAiCompatCreds.baseUrl,
                   extraHeaders: openAiCompatCreds.extraHeaders,
                   nightDiscountEnabled: openAiCompatCreds.providerId === "alibaba",
+                  ...(openAiOpenRouterRouting
+                    ? { openRouterProviderRouting: openAiOpenRouterRouting }
+                    : {}),
                 }
               : compatEffort?.providerId
                 ? { providerId: compatEffort.providerId }
@@ -2810,6 +2836,9 @@ export class AgentSessionManager {
               authHeaderMode: claudeCreds.authHeaderMode,
               extraHeaders: claudeCreds.extraHeaders,
               nightDiscountEnabled: claudeCreds.providerId === "alibaba",
+              ...(claudeOpenRouterRouting
+                ? { openRouterProviderRouting: claudeOpenRouterRouting }
+                : {}),
               ...(compatEffort
                 ? {
                     selectedModelId: params.model,

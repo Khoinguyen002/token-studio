@@ -1,16 +1,19 @@
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import {
   describeOpenAiCompatPricing,
+  describeOpenRouterProviderRouting,
   mergeSyncedModelEffort,
   normalizeOpenAiCompatBaseUrl,
   type OpenAiCompatFetchModelsResult,
   type OpenAiCompatModelOption,
+  type OpenAiCompatModelOptionInput,
   type OpenAiCompatPreset,
   type OpenAiCompatProfileSummary,
   type OpenAiCompatProviderId,
   type OpenAiCompatQuota,
   type OpenAiCompatStatus,
   type OpenAiCompatTestResult,
+  type OpenRouterProviderRouting,
 } from "@studio/protocol";
 import {
   AlertTriangle,
@@ -21,6 +24,7 @@ import {
   Loader2,
   Moon,
   Pencil,
+  Pin,
   Plus,
   RefreshCw,
   Star,
@@ -42,6 +46,7 @@ import {
   getOpenAiCompatProviderSolidBadgeStyle,
   tryGetOpenAiCompatBaseOrigin,
 } from "../lib/openaiCompatUi";
+import { OpenRouterProviderPinModal } from "./OpenRouterProviderPinModal";
 import { formatRelativeAgo } from "./chat/formatters";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
@@ -306,6 +311,7 @@ export function OpenAiCompatSettingsCard({
   const [testResult, setTestResult] = useState<OpenAiCompatTestResult | null>(null);
   const [fetchResult, setFetchResult] = useState<OpenAiCompatFetchModelsResult | null>(null);
   const [modelsExpanded, setModelsExpanded] = useState(false);
+  const [pinningModel, setPinningModel] = useState<OpenAiCompatModelOption | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -540,6 +546,9 @@ export function OpenAiCompatSettingsCard({
             } else {
               delete next.effortOverride;
             }
+            if (providerId === "openrouter" && existing.providerRouting) {
+              next.providerRouting = existing.providerRouting;
+            }
             return next;
           });
         }
@@ -719,6 +728,40 @@ export function OpenAiCompatSettingsCard({
       onToast(err instanceof Error ? err.message : "Không xoá được profile.", "error");
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const handleSaveProviderPin = async (
+    targetModelId: string,
+    nextRouting: OpenRouterProviderRouting | null,
+  ) => {
+    if (!selectedProfile || selectedProfile.providerId !== "openrouter") return;
+    const lowerTarget = targetModelId.toLowerCase();
+    const modelsPayload: OpenAiCompatModelOptionInput[] = selectedProfile.models.map((m) => {
+      if (m.id.toLowerCase() !== lowerTarget) return m;
+      if (nextRouting) {
+        return { ...m, providerRouting: nextRouting };
+      }
+      return { ...m, providerRouting: null };
+    });
+    try {
+      const res = await api.updateOpenAiCompatProfile(selectedProfile.id, {
+        models: modelsPayload,
+      });
+      onStatusChange?.(res.status);
+      await onSaved?.();
+      onToast(
+        nextRouting
+          ? `Đã lưu pin provider cho ${targetModelId}.`
+          : `Đã xoá pin provider cho ${targetModelId} (Auto).`,
+        "success",
+      );
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : "Không lưu được pin provider OpenRouter.",
+        "error",
+      );
+      throw err;
     }
   };
 
@@ -1024,13 +1067,28 @@ export function OpenAiCompatSettingsCard({
               {selectedProfile.models.map((m) => {
                 const pricingDesc = describeOpenAiCompatPricing(m.pricing);
                 const ctx = formatOpenAiCompatContextShort(m.contextWindow);
+                const pinSummary =
+                  selectedProfile.providerId === "openrouter"
+                    ? describeOpenRouterProviderRouting(m.providerRouting)
+                    : null;
                 return (
                   <div
                     key={m.id}
                     className="flex items-center justify-between gap-2 py-1 px-2 rounded-lg bg-agy-surface/65 text-[11px]"
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="font-medium text-zinc-200 truncate">{m.label}</div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-medium text-zinc-200 truncate">{m.label}</span>
+                        {pinSummary && (
+                          <span
+                            title={`OpenRouter provider pin: ${pinSummary}`}
+                            className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-coastal-500 text-white font-mono text-[10px] font-medium"
+                          >
+                            <Pin className="w-2.5 h-2.5" />
+                            <span>{pinSummary}</span>
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[10px] font-mono text-zinc-500 truncate">{m.id}</div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px] text-zinc-400">
@@ -1043,6 +1101,26 @@ export function OpenAiCompatSettingsCard({
                         </span>
                       )}
                       {ctx && <span>{ctx}</span>}
+                      {selectedProfile.providerId === "openrouter" && (
+                        <button
+                          type="button"
+                          onClick={() => setPinningModel(m)}
+                          title={
+                            pinSummary
+                              ? `Đang pin provider: ${pinSummary}`
+                              : "Pin provider OpenRouter cho model này"
+                          }
+                          className={cn(
+                            "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono border transition-colors",
+                            pinSummary
+                              ? "bg-agy-secondary-surface border-agy-secondary/40 text-coastal-200 hover:bg-agy-secondary-deep/30"
+                              : "bg-white/[0.03] border-white/[0.08] text-zinc-400 hover:text-zinc-200",
+                          )}
+                        >
+                          <Pin className="w-2.5 h-2.5" />
+                          <span>{pinSummary ? "Pinned" : "Pin"}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -1330,6 +1408,23 @@ export function OpenAiCompatSettingsCard({
           </div>
         </div>
       )}
+
+      <OpenRouterProviderPinModal
+        open={Boolean(pinningModel)}
+        modelId={pinningModel?.id ?? ""}
+        modelLabel={pinningModel?.label}
+        initialRouting={pinningModel?.providerRouting}
+        fetchEndpoints={(refresh) =>
+          api.getOpenAiCompatOpenRouterEndpoints(pinningModel?.id ?? "", {
+            profileId: selectedProfile?.id,
+            refresh,
+          })
+        }
+        onSave={(nextRouting) =>
+          pinningModel ? handleSaveProviderPin(pinningModel.id, nextRouting) : undefined
+        }
+        onClose={() => setPinningModel(null)}
+      />
     </section>
   );
 }

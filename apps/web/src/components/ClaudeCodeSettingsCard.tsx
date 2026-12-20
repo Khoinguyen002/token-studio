@@ -2,6 +2,7 @@ import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import {
   DEFAULT_CLAUDE_CODE_MODELS,
   describeClaudePricing,
+  describeOpenRouterProviderRouting,
   inferClaudeModelMeta,
   isHardDisabledEffortModel,
   mergeSyncedModelEffort,
@@ -9,6 +10,7 @@ import {
   toEffortOptions,
   type ClaudeCodeAuthMode,
   type ClaudeCodeModelOption,
+  type ClaudeCodeModelOptionInput,
   type ClaudeCodeProfileSummary,
   type ClaudeCodeQuota,
   type ClaudeCodeStatus,
@@ -16,6 +18,7 @@ import {
   type ClaudeCodeTestResult,
   type ClaudeProviderId,
   type ClaudeProviderPreset,
+  type OpenRouterProviderRouting,
 } from "@studio/protocol";
 import {
   AlertTriangle,
@@ -26,6 +29,7 @@ import {
   EyeOff,
   Loader2,
   Pencil,
+  Pin,
   Plus,
   RefreshCw,
   Save,
@@ -50,6 +54,7 @@ import {
   tryGetClaudeBaseOrigin,
 } from "../lib/claudeCodeUi";
 import { cn } from "../lib/cn";
+import { OpenRouterProviderPinModal } from "./OpenRouterProviderPinModal";
 import type { NotifyFn } from "./ToastViewport";
 import { Button } from "./ui/Button";
 
@@ -359,6 +364,8 @@ function ClaudeProfileEditor({
     (mode === "edit" && profile ? profile.providerId : initialPreset.id) === "custom",
   );
   const [modelsExpanded, setModelsExpanded] = useState(false);
+  const [pinningModel, setPinningModel] = useState<ClaudeCodeModelOption | null>(null);
+  const [clearedPinIds, setClearedPinIds] = useState<Set<string>>(() => new Set());
   const tokenInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -417,6 +424,9 @@ function ClaudeProfileEditor({
         delete copy.defaultThinkingLevel;
       }
       delete copy.effortOverride;
+      if (nextProviderId !== "openrouter") {
+        delete copy.providerRouting;
+      }
       return copy;
     });
 
@@ -676,6 +686,9 @@ function ClaudeProfileEditor({
           } else {
             delete next.effortOverride;
           }
+          if (providerId === "openrouter" && existing.providerRouting) {
+            next.providerRouting = existing.providerRouting;
+          }
         }
         if (JSON.stringify(next) !== JSON.stringify(existing)) {
           updatedCount += 1;
@@ -784,6 +797,9 @@ function ClaudeProfileEditor({
       } else if (profile) {
         const shouldSendModels =
           modelsCustomized || (!isOriginChanged && providerId === profile.providerId);
+        const modelsPayload: ClaudeCodeModelOptionInput[] = models.map((m) =>
+          clearedPinIds.has(m.id.toLowerCase()) ? { ...m, providerRouting: null } : m,
+        );
         const res = await api.updateClaudeCodeProfile(profile.id, {
           label: trimmedLabel,
           providerId,
@@ -791,12 +807,13 @@ function ClaudeProfileEditor({
           ...(authTokenInput.trim() ? { authToken: authTokenInput.trim() } : {}),
           authMode,
           defaultModel: defaultModel || undefined,
-          ...(shouldSendModels ? { models } : {}),
+          ...(shouldSendModels ? { models: modelsPayload } : {}),
         });
         const updatedProfile = res.status.profiles.find((p) => p.id === profile.id);
         setAuthTokenInput("");
         setDirty(false);
         setModelsCustomized(false);
+        setClearedPinIds(new Set());
         if (updatedProfile) {
           setProviderId(updatedProfile.providerId);
           setLabel(updatedProfile.label);
@@ -817,6 +834,74 @@ function ClaudeProfileEditor({
     } finally {
       setBusy(null);
     }
+  };
+
+  const handleSaveProviderPin = async (
+    targetModelId: string,
+    nextRouting: OpenRouterProviderRouting | null,
+  ) => {
+    const lowerTarget = targetModelId.toLowerCase();
+    const nextModels: ClaudeCodeModelOption[] = models.map((m) => {
+      if (m.id.toLowerCase() !== lowerTarget) return m;
+      const copy = { ...m };
+      if (nextRouting) {
+        copy.providerRouting = nextRouting;
+      } else {
+        delete copy.providerRouting;
+      }
+      return copy;
+    });
+
+    if (mode === "edit" && profile && !isOriginChanged && !dirty && providerId === "openrouter") {
+      try {
+        const modelsPayload: ClaudeCodeModelOptionInput[] = nextModels.map((m) =>
+          m.id.toLowerCase() === lowerTarget && !nextRouting
+            ? { ...m, providerRouting: null }
+            : m,
+        );
+        const res = await api.updateClaudeCodeProfile(profile.id, { models: modelsPayload });
+        const updatedProfile = res.status.profiles.find((p) => p.id === profile.id);
+        if (updatedProfile) {
+          setModels(updatedProfile.models.length > 0 ? updatedProfile.models : nextModels);
+        } else {
+          setModels(nextModels);
+        }
+        onStatusChange?.(res.status);
+        await onSaved?.();
+        onToast(
+          nextRouting
+            ? `Đã lưu pin provider cho ${targetModelId}.`
+            : `Đã xoá pin provider cho ${targetModelId} (Auto).`,
+          "success",
+        );
+      } catch (err) {
+        onToast(
+          err instanceof Error ? err.message : "Không lưu được pin provider OpenRouter.",
+          "error",
+        );
+        throw err;
+      }
+      return;
+    }
+
+    setModels(nextModels);
+    setClearedPinIds((prev) => {
+      const next = new Set(prev);
+      if (nextRouting) {
+        next.delete(lowerTarget);
+      } else {
+        next.add(lowerTarget);
+      }
+      return next;
+    });
+    setModelsCustomized(true);
+    setDirty(true);
+    onToast(
+      nextRouting
+        ? `Đã chọn pin provider cho ${targetModelId} — bấm Lưu Profile để áp dụng.`
+        : `Đã xoá pin provider cho ${targetModelId} — bấm Lưu Profile để áp dụng.`,
+      "success",
+    );
   };
 
   const handleClearToken = async () => {
@@ -1286,6 +1371,10 @@ function ClaudeProfileEditor({
               const isDefault = m.id === defaultModel;
               const effortOn = m.supportsEffort !== false;
               const pricingLine = describeClaudePricing(m.pricing)?.full ?? null;
+              const pinSummary =
+                providerId === "openrouter"
+                  ? describeOpenRouterProviderRouting(m.providerRouting)
+                  : null;
               return (
                 <div
                   key={m.id}
@@ -1300,6 +1389,15 @@ function ClaudeProfileEditor({
                       <span className="font-mono text-[10px] text-zinc-500">
                         {formatClaudeContextShort(m.contextWindow)}
                       </span>
+                      {pinSummary && (
+                        <span
+                          title={`OpenRouter provider pin: ${pinSummary}`}
+                          className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-coastal-500 text-white font-mono text-[10px] font-medium"
+                        >
+                          <Pin className="w-2.5 h-2.5" />
+                          <span>{pinSummary}</span>
+                        </span>
+                      )}
                     </div>
                     {pricingLine && (
                       <div className="font-mono text-[10px] text-zinc-400 truncate">
@@ -1309,6 +1407,27 @@ function ClaudeProfileEditor({
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">
+                    {providerId === "openrouter" && (
+                      <button
+                        type="button"
+                        onClick={() => setPinningModel(m)}
+                        title={
+                          pinSummary
+                            ? `Đang pin provider: ${pinSummary}`
+                            : "Pin provider OpenRouter cho model này"
+                        }
+                        className={cn(
+                          "inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono border transition-colors",
+                          pinSummary
+                            ? "bg-agy-secondary-surface border-agy-secondary/40 text-coastal-200 hover:bg-agy-secondary-deep/30"
+                            : "bg-white/[0.03] border-white/[0.08] text-zinc-400 hover:text-zinc-200",
+                        )}
+                      >
+                        <Pin className="w-2.5 h-2.5" />
+                        <span>{pinSummary ? "Pinned" : "Pin"}</span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       disabled={isHardDisabledEffortModel(m.id, providerId)}
@@ -1428,6 +1547,23 @@ function ClaudeProfileEditor({
         )}
       </div>
       )}
+
+      <OpenRouterProviderPinModal
+        open={Boolean(pinningModel)}
+        modelId={pinningModel?.id ?? ""}
+        modelLabel={pinningModel?.label}
+        initialRouting={pinningModel?.providerRouting}
+        fetchEndpoints={(refresh) =>
+          api.getClaudeCodeOpenRouterEndpoints(pinningModel?.id ?? "", {
+            profileId: profile?.id,
+            refresh,
+          })
+        }
+        onSave={(nextRouting) =>
+          pinningModel ? handleSaveProviderPin(pinningModel.id, nextRouting) : undefined
+        }
+        onClose={() => setPinningModel(null)}
+      />
     </div>
   );
 }

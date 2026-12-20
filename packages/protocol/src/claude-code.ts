@@ -135,6 +135,132 @@ export function describeClaudePricing(
 
 export const EffortOverrideSchema = z.enum(["enabled", "disabled"]);
 
+export const OpenRouterProviderSortSchema = z.enum(["price", "throughput", "latency"]);
+export type OpenRouterProviderSort = z.infer<typeof OpenRouterProviderSortSchema>;
+
+export const OpenRouterProviderRoutingSchema = z.object({
+  /** Ordered list of preferred OpenRouter provider slugs/tags (maps to `provider.order`). */
+  order: z.array(z.string().trim().min(1).max(80)).max(20).optional(),
+  /** Strict allowlist of OpenRouter provider slugs/tags (maps to `provider.only`). */
+  only: z.array(z.string().trim().min(1).max(80)).max(20).optional(),
+  /** Excluded OpenRouter provider slugs/tags (maps to `provider.ignore`). */
+  ignore: z.array(z.string().trim().min(1).max(80)).max(20).optional(),
+  /** Whether OpenRouter may fall back outside `order`/`only` (maps to `provider.allow_fallbacks`). */
+  allowFallbacks: z.boolean().optional(),
+  /** Optional OpenRouter provider sort preference (`price`, `throughput`, `latency`). */
+  sort: OpenRouterProviderSortSchema.optional(),
+});
+export type OpenRouterProviderRouting = z.infer<typeof OpenRouterProviderRoutingSchema>;
+
+export const OpenRouterEndpointInfoSchema = z.object({
+  tag: z.string(),
+  name: z.string(),
+  providerName: z.string(),
+  quantization: z.string().nullable().optional(),
+  serviceTier: z.string().nullable().optional(),
+  contextLength: z.number().nullable().optional(),
+  maxCompletionTokens: z.number().nullable().optional(),
+  uptimeLast30m: z.number().nullable().optional(),
+  uptimeLast1d: z.number().nullable().optional(),
+  supportsImplicitCaching: z.boolean().optional(),
+  inputPerMillion: z.number().nullable().optional(),
+  cacheReadPerMillion: z.number().nullable().optional(),
+  cacheWritePerMillion: z.number().nullable().optional(),
+  outputPerMillion: z.number().nullable().optional(),
+  status: z.number().nullable().optional(),
+});
+export type OpenRouterEndpointInfo = z.infer<typeof OpenRouterEndpointInfoSchema>;
+
+export interface OpenRouterEndpointsResult {
+  ok: boolean;
+  model: string;
+  endpoints: OpenRouterEndpointInfo[];
+  latencyMs: number;
+  cached?: boolean;
+  error?: string;
+}
+
+const SAFE_OPENROUTER_TAG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,79}$/;
+
+function sanitizeOpenRouterTagList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || !SAFE_OPENROUTER_TAG_RE.test(trimmed)) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+    if (out.length >= 20) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+export function sanitizeOpenRouterProviderRouting(
+  raw: unknown,
+): OpenRouterProviderRouting | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const order = sanitizeOpenRouterTagList(r.order);
+  const only = sanitizeOpenRouterTagList(r.only);
+  const ignore = sanitizeOpenRouterTagList(r.ignore);
+  const allowFallbacks = typeof r.allowFallbacks === "boolean" ? r.allowFallbacks : undefined;
+  const sort =
+    r.sort === "price" || r.sort === "throughput" || r.sort === "latency" ? r.sort : undefined;
+  if (!order && !only && !ignore && allowFallbacks === undefined && !sort) {
+    return undefined;
+  }
+  return {
+    ...(order ? { order } : {}),
+    ...(only ? { only } : {}),
+    ...(ignore ? { ignore } : {}),
+    ...(allowFallbacks !== undefined ? { allowFallbacks } : {}),
+    ...(sort ? { sort } : {}),
+  };
+}
+
+/**
+ * Converts stored `OpenRouterProviderRouting` into the OpenRouter API wire `provider` payload.
+ * Works identically on `/api/v1/messages`, `/api/v1/responses`, and `/api/v1/chat/completions`.
+ */
+export function buildOpenRouterProviderPayload(
+  raw: OpenRouterProviderRouting | null | undefined,
+): Record<string, unknown> | undefined {
+  const routing = sanitizeOpenRouterProviderRouting(raw);
+  if (!routing) return undefined;
+  const payload: Record<string, unknown> = {};
+  if (routing.order && routing.order.length > 0) payload.order = routing.order;
+  if (routing.only && routing.only.length > 0) payload.only = routing.only;
+  if (routing.ignore && routing.ignore.length > 0) payload.ignore = routing.ignore;
+  if (routing.allowFallbacks !== undefined) payload.allow_fallbacks = routing.allowFallbacks;
+  if (routing.sort) payload.sort = routing.sort;
+  return Object.keys(payload).length > 0 ? payload : undefined;
+}
+
+export function describeOpenRouterProviderRouting(
+  raw: OpenRouterProviderRouting | null | undefined,
+): string | null {
+  const routing = sanitizeOpenRouterProviderRouting(raw);
+  if (!routing) return null;
+  const pinned = routing.only ?? routing.order;
+  if (pinned && pinned.length > 0) {
+    const head = pinned.slice(0, 2).join(" → ");
+    const extra = pinned.length > 2 ? ` +${pinned.length - 2}` : "";
+    const mode = routing.allowFallbacks === true ? " (fallback)" : "";
+    return `${head}${extra}${mode}`;
+  }
+  if (routing.ignore && routing.ignore.length > 0) {
+    return `ignore ${routing.ignore.length}`;
+  }
+  if (routing.sort) {
+    return `sort:${routing.sort}`;
+  }
+  return null;
+}
+
 export const ClaudeCodeModelOptionSchema = z.object({
   id: z.string().trim().min(1).max(200),
   label: z.string().trim().min(1).max(200),
@@ -145,16 +271,18 @@ export const ClaudeCodeModelOptionSchema = z.object({
   defaultThinkingLevel: z.string().trim().min(1).max(60).optional(),
   effortOverride: EffortOverrideSchema.optional(),
   pricing: ClaudeCodeModelPricingSchema.optional(),
+  providerRouting: OpenRouterProviderRoutingSchema.optional(),
 });
 export type ClaudeCodeModelOption = z.infer<typeof ClaudeCodeModelOptionSchema>;
 
 /**
  * Mutation input schema preserves omitted `supportsEffort` (`undefined`) vs explicit boolean
- * and accepts `effortOverride: null` to clear a manual override back to inherited policy.
+ * and accepts `effortOverride: null` / `providerRouting: null` to clear manual overrides.
  */
 export const ClaudeCodeModelOptionInputSchema = ClaudeCodeModelOptionSchema.extend({
   supportsEffort: z.boolean().optional(),
   effortOverride: EffortOverrideSchema.nullable().optional(),
+  providerRouting: OpenRouterProviderRoutingSchema.nullable().optional(),
 });
 export type ClaudeCodeModelOptionInput = z.infer<typeof ClaudeCodeModelOptionInputSchema>;
 

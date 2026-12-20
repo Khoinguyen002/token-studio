@@ -5,6 +5,8 @@ import {
   type ClaudeCodeFetchModelsResult,
   type ClaudeCodeModelOption,
   type ClaudeCodeQuota,
+  type OpenRouterEndpointInfo,
+  type OpenRouterEndpointsResult,
 } from "@studio/protocol";
 import {
   buildAuthHeaders,
@@ -374,3 +376,195 @@ export const openrouterAdapter: ClaudeGatewayAdapter = {
     return candidates[0]?.id || current || fallback;
   },
 };
+
+const OPENROUTER_ENDPOINTS_CACHE_TTL_MS = 2 * 60_000;
+const openRouterEndpointsCache = new Map<
+  string,
+  { fetchedAt: number; endpoints: OpenRouterEndpointInfo[] }
+>();
+
+function parseOpenRouterPerMillion(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const num = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(num) || num < 0) return null;
+  return roundPrice(num * 1_000_000);
+}
+
+export function parseOpenRouterEndpointsPayload(payload: unknown): OpenRouterEndpointInfo[] {
+  const root =
+    payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+  const data =
+    root?.data && typeof root.data === "object" ? (root.data as Record<string, unknown>) : root;
+  const rawList = Array.isArray(data?.endpoints) ? data.endpoints : [];
+  const out: OpenRouterEndpointInfo[] = [];
+
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const tag = typeof rec.tag === "string" ? rec.tag.trim() : "";
+    if (!tag) continue;
+    const pricing =
+      rec.pricing && typeof rec.pricing === "object"
+        ? (rec.pricing as Record<string, unknown>)
+        : {};
+    const providerName =
+      typeof rec.provider_name === "string" && rec.provider_name.trim()
+        ? rec.provider_name.trim()
+        : tag;
+    const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : providerName;
+    const quantization =
+      typeof rec.quantization === "string" &&
+      rec.quantization.trim() &&
+      rec.quantization.trim().toLowerCase() !== "unknown"
+        ? rec.quantization.trim()
+        : null;
+    const serviceTier =
+      typeof rec.service_tier === "string" && rec.service_tier.trim()
+        ? rec.service_tier.trim()
+        : null;
+
+    out.push({
+      tag,
+      name,
+      providerName,
+      quantization,
+      serviceTier,
+      contextLength: finiteNumberOrNull(rec.context_length),
+      maxCompletionTokens: finiteNumberOrNull(rec.max_completion_tokens),
+      uptimeLast30m: finiteNumberOrNull(rec.uptime_last_30m),
+      uptimeLast1d: finiteNumberOrNull(rec.uptime_last_1d),
+      ...(typeof rec.supports_implicit_caching === "boolean"
+        ? { supportsImplicitCaching: rec.supports_implicit_caching }
+        : {}),
+      inputPerMillion: parseOpenRouterPerMillion(pricing.prompt),
+      cacheReadPerMillion: parseOpenRouterPerMillion(pricing.input_cache_read),
+      cacheWritePerMillion: parseOpenRouterPerMillion(pricing.input_cache_write),
+      outputPerMillion: parseOpenRouterPerMillion(pricing.completion),
+      status: finiteNumberOrNull(rec.status),
+    });
+  }
+
+  out.sort((a, b) => {
+    const aCache = a.cacheReadPerMillion ?? a.inputPerMillion ?? Number.POSITIVE_INFINITY;
+    const bCache = b.cacheReadPerMillion ?? b.inputPerMillion ?? Number.POSITIVE_INFINITY;
+    if (aCache !== bCache) return aCache - bCache;
+    const aOut = a.outputPerMillion ?? Number.POSITIVE_INFINITY;
+    const bOut = b.outputPerMillion ?? Number.POSITIVE_INFINITY;
+    if (aOut !== bOut) return aOut - bOut;
+    const aIn = a.inputPerMillion ?? Number.POSITIVE_INFINITY;
+    const bIn = b.inputPerMillion ?? Number.POSITIVE_INFINITY;
+    if (aIn !== bIn) return aIn - bIn;
+    return a.tag.localeCompare(b.tag);
+  });
+
+  return out;
+}
+
+export async function fetchOpenRouterModelEndpoints(
+  modelId: string,
+  opts?: {
+    baseUrl?: string;
+    authToken?: string;
+    force?: boolean;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<OpenRouterEndpointsResult> {
+  const startedAt = Date.now();
+  const trimmedModel = modelId.trim();
+  const slashIdx = trimmedModel.indexOf("/");
+  if (
+    !trimmedModel ||
+    trimmedModel.length > 200 ||
+    slashIdx <= 0 ||
+    slashIdx === trimmedModel.length - 1 ||
+    trimmedModel.includes("..") ||
+    trimmedModel.includes("?") ||
+    trimmedModel.includes("#")
+  ) {
+    return {
+      ok: false,
+      model: trimmedModel,
+      endpoints: [],
+      latencyMs: 0,
+      error: "Model ID OpenRouter phải có dạng author/model (vd: deepseek/deepseek-v4.1-flash-1214).",
+    };
+  }
+
+  const author = trimmedModel.slice(0, slashIdx);
+  const slug = trimmedModel.slice(slashIdx + 1);
+  if (!author || !slug || slug.includes("/")) {
+    return {
+      ok: false,
+      model: trimmedModel,
+      endpoints: [],
+      latencyMs: 0,
+      error: "Model ID OpenRouter không hợp lệ.",
+    };
+  }
+
+  const normalizedBase = normalizeClaudeBaseUrl(opts?.baseUrl || "https://openrouter.ai/api");
+  const baseForEndpoints = normalizedBase || "https://openrouter.ai/api";
+  const endpointUrl = `${baseForEndpoints}/v1/models/${encodeURIComponent(author)}/${encodeURIComponent(slug)}/endpoints`;
+  const cacheKey = `${baseForEndpoints}|${trimmedModel.toLowerCase()}`;
+
+  if (!opts?.force) {
+    const cached = openRouterEndpointsCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < OPENROUTER_ENDPOINTS_CACHE_TTL_MS) {
+      return {
+        ok: true,
+        model: trimmedModel,
+        endpoints: cached.endpoints,
+        latencyMs: 0,
+        cached: true,
+      };
+    }
+  }
+
+  const headers: Record<string, string> = {
+    accept: "application/json",
+    "http-referer": "https://token-studio.local",
+    "x-title": "K Studio",
+  };
+  if (opts?.authToken?.trim()) {
+    headers.authorization = `Bearer ${opts.authToken.trim()}`;
+  }
+
+  try {
+    const res = await fetchNoRedirect(opts?.fetchImpl ?? fetch, endpointUrl, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(CLAUDE_HTTP_TIMEOUT_MS),
+    });
+    const latencyMs = Date.now() - startedAt;
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      return {
+        ok: false,
+        model: trimmedModel,
+        endpoints: [],
+        latencyMs,
+        error: extractApiErrorMessage(errBody, res.status),
+      };
+    }
+    const payload = (await res.json()) as unknown;
+    const endpoints = parseOpenRouterEndpointsPayload(payload);
+    if (endpoints.length > 0) {
+      openRouterEndpointsCache.set(cacheKey, { fetchedAt: Date.now(), endpoints });
+    }
+    return {
+      ok: true,
+      model: trimmedModel,
+      endpoints,
+      latencyMs,
+      cached: false,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      model: trimmedModel,
+      endpoints: [],
+      latencyMs: Date.now() - startedAt,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
