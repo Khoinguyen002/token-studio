@@ -348,6 +348,8 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   const hydratingSessionIdRef = useRef<string | null>(null);
   const hydrationBufferRef = useRef<StudioEvent[]>([]);
   const pendingDeltaRef = useRef<PendingDeltaBatch | null>(null);
+  const pendingOptimisticRef = useRef<Map<string, StoredTurn>>(new Map());
+  const forceWsReconnectRef = useRef<() => void>(() => {});
   const rafRef = useRef<number | null>(null);
 
   activeSessionIdRef.current = activeSessionId;
@@ -531,6 +533,20 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
               ),
             };
           }
+        }
+
+        // Preserve any locally submitted optimistic turns that have not yet been
+        // acknowledged by the server (prevents WS-reconnect hydration from wiping them).
+        const pendingForSession = [...pendingOptimisticRef.current.values()].filter(
+          (t) => t.sessionId === sessionId && !hydrated.turns.some((h) => h.id === t.id),
+        );
+        if (pendingForSession.length > 0) {
+          hydrated = {
+            ...hydrated,
+            activeStatus: hydrated.activeStatus ?? "running",
+            activeTurnId: hydrated.activeTurnId ?? pendingForSession[pendingForSession.length - 1]!.id,
+            turns: [...hydrated.turns, ...pendingForSession],
+          };
         }
 
         setActiveSession(hydrated);
@@ -717,13 +733,21 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     };
   }, [refreshLists, loadSessionDetail, onToast, storageKey]);
 
-  // Multiplexed Agent WebSocket with auto-reconnect + zero-loss hydration
+  // Multiplexed Agent WebSocket with auto-reconnect + app-level heartbeat + zero-loss hydration
   useEffect(() => {
     let closed = false;
     let reconnectTimer: number | null = null;
     let disconnectToastTimer: number | null = null;
+    let heartbeatTimer: number | null = null;
+    let pongTimeoutTimer: number | null = null;
+    let lastServerActivityAt = Date.now();
     let attempt = 0;
     let hadConnected = false;
+
+    const HEARTBEAT_INTERVAL_MS = 20_000;
+    const HEARTBEAT_PONG_TIMEOUT_MS = 8_000;
+    const WAKE_STALE_THRESHOLD_MS = 15_000;
+    const WAKE_PONG_TIMEOUT_MS = 5_000;
 
     const clearDisconnectToast = () => {
       if (disconnectToastTimer !== null) {
@@ -732,18 +756,109 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
       }
     };
 
+    const clearPongTimeout = () => {
+      if (pongTimeoutTimer !== null) {
+        window.clearTimeout(pongTimeoutTimer);
+        pongTimeoutTimer = null;
+      }
+    };
+
+    const clearHeartbeat = () => {
+      if (heartbeatTimer !== null) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      clearPongTimeout();
+    };
+
+    const dropAndReconnect = (ws: WebSocket, reason: string) => {
+      clearHeartbeat();
+      if (wsRef.current !== ws) return;
+      reportClientLog({
+        level: "warn",
+        event: "ui.ws.heartbeat_timeout",
+        summary: `Agent WS stale (${reason}) — reconnecting`,
+        data: { idleMs: Date.now() - lastServerActivityAt, attempt },
+      });
+      try {
+        ws.close();
+      } catch {
+        // ignore close errors on dead socket
+      }
+      if (wsRef.current === ws) wsRef.current = null;
+      setWsConnected(false);
+      setClientTelemetryContext({ wsConnected: false });
+      if (!closed) {
+        if (reconnectTimer !== null) {
+          window.clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = null;
+          connect();
+        }, 250);
+      }
+    };
+
+    const sendAppPing = (timeoutMs: number, reason: string) => {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (pongTimeoutTimer !== null) return;
+      try {
+        ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+      } catch {
+        dropAndReconnect(ws, `${reason}_send_error`);
+        return;
+      }
+      pongTimeoutTimer = window.setTimeout(() => {
+        pongTimeoutTimer = null;
+        if (closed) return;
+        dropAndReconnect(ws, reason);
+      }, timeoutMs);
+    };
+
+    const scheduleReconnectNow = () => {
+      if (closed) return;
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.CONNECTING) return;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        if (Date.now() - lastServerActivityAt > WAKE_STALE_THRESHOLD_MS) {
+          sendAppPing(WAKE_PONG_TIMEOUT_MS, "wake_stale");
+        }
+        return;
+      }
+      attempt = 0;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      connect();
+    };
+
     const connect = () => {
       if (closed) return;
+      clearHeartbeat();
       const ws = new WebSocket(buildWsUrl("/ws/agent"));
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (wsRef.current !== ws || closed) {
+          ws.close();
+          return;
+        }
         const wasReconnect = hadConnected;
         hadConnected = true;
         attempt = 0;
+        lastServerActivityAt = Date.now();
         clearDisconnectToast();
         setWsConnected(true);
         setClientTelemetryContext({ wsConnected: true });
+        heartbeatTimer = window.setInterval(() => {
+          if (closed || wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return;
+          if (Date.now() - lastServerActivityAt >= HEARTBEAT_INTERVAL_MS - 1_000) {
+            sendAppPing(HEARTBEAT_PONG_TIMEOUT_MS, "heartbeat_timeout");
+          }
+        }, HEARTBEAT_INTERVAL_MS);
         if (wasReconnect) {
           // Reconnects are routine (idle proxy timeouts, mobile network blips):
           // resync silently instead of toasting "connected" every time.
@@ -756,6 +871,9 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
       };
 
       ws.onclose = (ev) => {
+        if (wsRef.current !== ws) return;
+        clearHeartbeat();
+        wsRef.current = null;
         setWsConnected(false);
         setClientTelemetryContext({ wsConnected: false });
         if (closed) return;
@@ -779,13 +897,18 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         }
         const delay = Math.min(8000, 600 * Math.pow(1.6, attempt));
         attempt += 1;
-        reconnectTimer = window.setTimeout(connect, delay);
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = null;
+          connect();
+        }, delay);
       };
 
       ws.onmessage = (raw) => {
-        let event: StudioEvent;
+        lastServerActivityAt = Date.now();
+        clearPongTimeout();
+        let event: StudioEvent | { type: "pong" };
         try {
-          event = JSON.parse(String(raw.data)) as StudioEvent;
+          event = JSON.parse(String(raw.data)) as StudioEvent | { type: "pong" };
         } catch (err) {
           reportClientLog({
             level: "warn",
@@ -795,6 +918,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           });
           return;
         }
+        if (event.type === "pong") return;
 
         for (const listener of rawSubscribersRef.current) {
           try {
@@ -805,6 +929,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         }
 
         if (event.type === "turn_start" && event.clientTurnId) {
+          pendingOptimisticRef.current.delete(event.clientTurnId);
           sendTracer.ack(event.clientTurnId, event.turnId);
         }
 
@@ -1360,12 +1485,29 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
       };
     };
 
+    forceWsReconnectRef.current = scheduleReconnectNow;
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        scheduleReconnectNow();
+      }
+    };
+    const handleOnline = () => {
+      scheduleReconnectNow();
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("online", handleOnline);
+
     connect();
 
     return () => {
       closed = true;
+      forceWsReconnectRef.current = () => {};
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("online", handleOnline);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       clearDisconnectToast();
+      clearHeartbeat();
       if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
       wsRef.current?.close();
       wsRef.current = null;
@@ -1772,13 +1914,6 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     ): Promise<boolean> => {
       const pendingFiles = pendingFilesRef.current[sessionId] ?? [];
       const trace = sendTracer.start(sessionId, pendingFiles.map((f) => f.file));
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        trace.stage("ws_offline");
-        trace.finish("failed");
-        onToast("WebSocket đang mất kết nối — đang tự động kết nối lại...", "warning");
-        return false;
-      }
       if (creatingDraftRef.current || submittingSessionId === sessionId) {
         trace.stage("busy");
         trace.finish("failed");
@@ -1817,7 +1952,10 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             permissionMode: opts.permissionMode,
           });
           trace.finish("queued");
-          setDrafts((prev) => ({ ...prev, [sessionId]: "" }));
+          setDrafts((prev) => ({
+            ...prev,
+            [sessionId]: (prev[sessionId] ?? "") === promptText ? "" : (prev[sessionId] ?? ""),
+          }));
           setAttachedBySession((prev) => ({ ...prev, [sessionId]: [] }));
           clearPendingFilesFor(sessionId);
           onToast("Đã xếp hàng — tin nhắn sẽ tự gửi khi turn hiện tại xong.", "success");
@@ -1833,7 +1971,18 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
 
       let targetSessionId = sessionId;
       let createdSession: SessionSummary | null = null;
+      let optimisticInserted = false;
+      let uploadedAttachments: AttachedContext[] = [];
       const isDraft = sessionId === DRAFT_SESSION_ID;
+      const clientTurnId = trace.traceId;
+      const attachedSnapshot = opts.attachedContext ?? [];
+
+      // Wake a stale/disconnected WS in the background so streaming arrives promptly,
+      // but never block message submission on WS health (HTTP POST is authoritative).
+      const currentWs = wsRef.current;
+      if (!currentWs || currentWs.readyState !== WebSocket.OPEN) {
+        forceWsReconnectRef.current();
+      }
 
       setSubmittingSessionId(sessionId);
       if (isDraft) creatingDraftRef.current = true;
@@ -1870,6 +2019,36 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           createdSession = session;
           targetSessionId = session.id;
 
+          // Migrate draft/attachments/pendingFiles to the real session ID without
+          // revoking preview URLs or clearing them, so a subsequent failure keeps them.
+          setDrafts((prev) => {
+            const next = { ...prev };
+            if (next[DRAFT_SESSION_ID] !== undefined && next[targetSessionId] === undefined) {
+              next[targetSessionId] = next[DRAFT_SESSION_ID]!;
+            }
+            delete next[DRAFT_SESSION_ID];
+            return next;
+          });
+          setAttachedBySession((prev) => {
+            const next = { ...prev };
+            if (next[DRAFT_SESSION_ID] !== undefined && next[targetSessionId] === undefined) {
+              next[targetSessionId] = next[DRAFT_SESSION_ID]!;
+            }
+            delete next[DRAFT_SESSION_ID];
+            return next;
+          });
+          if (pendingFiles.length > 0) {
+            setPendingFilesBySession((prev) => {
+              const moved = prev[DRAFT_SESSION_ID];
+              if (!moved) return prev;
+              const next = { ...prev };
+              next[targetSessionId] = [...(next[targetSessionId] ?? []), ...moved];
+              delete next[DRAFT_SESSION_ID];
+              pendingFilesRef.current = next;
+              return next;
+            });
+          }
+
           setAllSessions((prev) => [session, ...prev]);
           if (session.projectId) {
             setAllProjects((prev) =>
@@ -1883,7 +2062,6 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           setActiveSessionId(session.id);
         }
 
-        let uploadedAttachments: AttachedContext[] = [];
         if (pendingFiles.length > 0) {
           trace.stage("upload_start");
           const uploadRes = await api.uploadAttachments(
@@ -1894,12 +2072,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           uploadedAttachments = uploadRes.attachments;
         }
 
-        const mergedContext: AttachedContext[] = [
-          ...(opts.attachedContext ?? []),
-          ...uploadedAttachments,
-        ];
-
-        const clientTurnId = trace.traceId;
+        const mergedContext: AttachedContext[] = [...attachedSnapshot, ...uploadedAttachments];
         const now = Date.now();
 
         const optimistic: StoredTurn = {
@@ -1920,6 +2093,10 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           status: "running",
           startedAt: now,
         };
+
+        // Track optimistic turn until server acknowledges via HTTP or WS turn_start.
+        pendingOptimisticRef.current.set(clientTurnId, optimistic);
+        optimisticInserted = true;
 
         if (createdSession) {
           const freshDetail: SessionDetail = {
@@ -1942,38 +2119,132 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           });
         }
 
-        setDrafts((prev) => {
-          const next = { ...prev, [targetSessionId]: "" };
-          if (isDraft) delete next[DRAFT_SESSION_ID];
-          return next;
-        });
-        setAttachedBySession((prev) => {
-          const next = { ...prev, [targetSessionId]: [] };
-          if (isDraft) delete next[DRAFT_SESSION_ID];
-          return next;
-        });
-        clearPendingFilesFor(sessionId);
+        const submitPayload = {
+          clientTurnId,
+          prompt: effectivePrompt,
+          adapterId: opts.adapterId,
+          accountId: opts.accountId,
+          model: opts.model,
+          thinkingLevel: opts.thinkingLevel,
+          permissionMode: opts.permissionMode,
+          attachedContext: mergedContext.length > 0 ? mergedContext : undefined,
+        };
+
+        const postWithTimeout = async () => {
+          const ac = new AbortController();
+          const timer = window.setTimeout(() => ac.abort(), 25_000);
+          try {
+            return await api.startTurn(targetSessionId, submitPayload, ac.signal);
+          } finally {
+            window.clearTimeout(timer);
+          }
+        };
+
+        const isTransientError = (err: unknown): boolean => {
+          if (!err || typeof err !== "object") return true;
+          const e = err as { status?: number; name?: string };
+          if (e.name === "AbortError" || e.name === "TypeError") return true;
+          if (typeof e.status === "number") {
+            return e.status === 502 || e.status === 503 || e.status === 504;
+          }
+          return true;
+        };
 
         trace.stage("ws_send");
-        ws.send(
-          JSON.stringify({
-            type: "run_turn",
-            sessionId: targetSessionId,
-            clientTurnId,
-            prompt: effectivePrompt,
-            adapterId: opts.adapterId,
-            accountId: opts.accountId,
-            model: opts.model,
-            thinkingLevel: opts.thinkingLevel,
-            permissionMode: opts.permissionMode,
-            attachedContext: mergedContext.length > 0 ? mergedContext : undefined,
-          }),
-        );
+        let startRes;
+        try {
+          startRes = await postWithTimeout();
+        } catch (firstErr) {
+          if (!isTransientError(firstErr)) throw firstErr;
+          // Safe to retry with the exact same clientTurnId: server deduplicates.
+          await new Promise((resolve) => window.setTimeout(resolve, 800));
+          startRes = await postWithTimeout();
+        }
         trace.sent();
+        pendingOptimisticRef.current.delete(clientTurnId);
+        sendTracer.ack(clientTurnId, startRes.turnId);
+
+        // Reconcile optimistic turn immediately if WS turn_start hasn't landed yet.
+        setActiveSession((prev) => {
+          if (!prev || prev.id !== targetSessionId) return prev;
+          if (prev.turns.some((t) => t.id === startRes.turnId)) return prev;
+          const optIdx = prev.turns.findIndex((t) => t.id === clientTurnId);
+          if (optIdx === -1) return prev;
+          const updatedTurns = [...prev.turns];
+          updatedTurns[optIdx] = {
+            ...updatedTurns[optIdx]!,
+            id: startRes.turnId,
+            seq: startRes.seq,
+            status: startRes.status,
+          };
+          return {
+            ...prev,
+            activeStatus: prev.activeStatus ?? startRes.status,
+            activeTurnId: prev.activeTurnId === clientTurnId ? startRes.turnId : prev.activeTurnId,
+            turns: updatedTurns,
+          };
+        });
+
+        // Clear composer ONLY after server confirmed acceptance.
+        // Preserve any new text the user typed while the request was in flight.
+        setDrafts((prev) => {
+          const cur = prev[targetSessionId] ?? "";
+          if (cur === promptText || (isDraft && cur === "")) {
+            return { ...prev, [targetSessionId]: "" };
+          }
+          return prev;
+        });
+        setAttachedBySession((prev) => ({ ...prev, [targetSessionId]: [] }));
+        clearPendingFilesFor(targetSessionId);
+        if (isDraft) clearPendingFilesFor(DRAFT_SESSION_ID);
+
+        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+          forceWsReconnectRef.current();
+        }
         return true;
       } catch (err) {
         trace.finish("failed");
-        onToast(err instanceof Error ? err.message : "Không thể gửi tin nhắn / tải tệp lên.", "error");
+        pendingOptimisticRef.current.delete(clientTurnId);
+
+        if (optimisticInserted) {
+          setActiveSession((prev) => {
+            if (!prev || prev.id !== targetSessionId) return prev;
+            const filtered = prev.turns.filter((t) => t.id !== clientTurnId);
+            if (filtered.length === prev.turns.length) return prev;
+            return {
+              ...prev,
+              activeStatus: prev.activeTurnId === clientTurnId ? undefined : prev.activeStatus,
+              activeTurnId: prev.activeTurnId === clientTurnId ? undefined : prev.activeTurnId,
+              turns: filtered,
+            };
+          });
+        } else if (createdSession) {
+          setActiveSession((prev) =>
+            prev && prev.id === targetSessionId
+              ? prev
+              : { ...createdSession!, turns: [] },
+          );
+        }
+
+        // If attachments already uploaded before startTurn failed, promote them to
+        // attachedContext so retrying doesn't re-upload duplicates or lose them.
+        if (uploadedAttachments.length > 0) {
+          setAttachedBySession((prev) => {
+            const cur = prev[targetSessionId] ?? [];
+            const add = uploadedAttachments.filter((a) => !cur.some((c) => c.path === a.path));
+            return { ...prev, [targetSessionId]: [...cur, ...add] };
+          });
+          clearPendingFilesFor(targetSessionId);
+          if (isDraft) clearPendingFilesFor(DRAFT_SESSION_ID);
+        }
+
+        const msg =
+          (err as Error)?.name === "AbortError"
+            ? "Gửi tin nhắn quá thời gian chờ — nội dung vẫn được giữ lại, thử gửi lại nhé."
+            : err instanceof Error
+              ? err.message
+              : "Không thể gửi tin nhắn / tải tệp lên.";
+        onToast(msg, "error");
         return false;
       } finally {
         if (isDraft) creatingDraftRef.current = false;

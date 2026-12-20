@@ -73,6 +73,7 @@ import type {
   SessionKind,
   SessionSummary,
   SessionTurnsPage,
+  StartTurnResult,
   SetDefaultClaudeCodeProfileBody,
   SetDefaultOpenAiCompatProfileBody,
   SlashCommandItem,
@@ -453,6 +454,25 @@ export const api = {
   abortSession: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/abort`, {
       method: "POST",
+    }),
+  startTurn: (
+    id: string,
+    payload: {
+      clientTurnId?: string;
+      prompt: string;
+      adapterId: AdapterId;
+      accountId?: string | null;
+      model: string;
+      thinkingLevel?: string | null;
+      permissionMode: PermissionMode;
+      attachedContext?: AttachedContext[];
+    },
+    signal?: AbortSignal,
+  ) =>
+    requestJson<StartTurnResult>(`/api/sessions/${encodeURIComponent(id)}/turns`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
     }),
   getSessionContextStats: (id: string) =>
     requestJson<{ stats: SessionContextStats }>(

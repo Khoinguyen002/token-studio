@@ -5,6 +5,7 @@ import {
   CreateSessionSchema,
   EnqueueMessageSchema,
   RevertSessionSchema,
+  StartTurnSchema,
   UpdateSessionSchema,
   type AdapterId,
   type AttachedContext,
@@ -20,6 +21,7 @@ import {
   SessionCompactionError,
   SessionQueueError,
   SessionRevertError,
+  SessionRunError,
 } from "../agent/sessions.js";
 import { assertSafeNodeId } from "../nodes/paths.js";
 import { PathSecurityError, parseByteRange } from "../workspace/fs.js";
@@ -752,6 +754,42 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       return c.json({ error: "Session not found" }, 404);
     }
     return c.json({ ok: true });
+  });
+
+  app.post("/api/sessions/:id/turns", async (c) => {
+    const sessionId = c.req.param("id");
+    const body = await c.req.json().catch(() => null);
+    const parsed = StartTurnSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: "Invalid turn payload", issues: parsed.error.issues.slice(0, 5) },
+        400,
+      );
+    }
+    try {
+      const result = await sessionManager.startTurnHttp({
+        sessionId,
+        clientTurnId: parsed.data.clientTurnId,
+        prompt: parsed.data.prompt,
+        adapterId: parsed.data.adapterId,
+        accountId: parsed.data.accountId,
+        model: parsed.data.model,
+        thinkingLevel: parsed.data.thinkingLevel,
+        permissionMode: parsed.data.permissionMode,
+        apiKey: "",
+        globalSystemPrompt: config.systemPrompt,
+        attachedContext: parsed.data.attachedContext,
+      });
+      return c.json(result, result.deduplicated ? 200 : 202);
+    } catch (err) {
+      if (err instanceof SessionRunError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 503,
+        );
+      }
+      throw err;
+    }
   });
 
   app.post("/api/sessions/:id/abort", (c) => {

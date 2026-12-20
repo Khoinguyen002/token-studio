@@ -727,6 +727,19 @@ export function attachWebSocketHandler(
                 return;
               }
 
+              if (parsed.data.type === "ping") {
+                if (ws.readyState === ws.OPEN) {
+                  ws.send(
+                    JSON.stringify({
+                      type: "pong",
+                      ts: parsed.data.ts ?? Date.now(),
+                      serverTs: Date.now(),
+                    }),
+                  );
+                }
+                return;
+              }
+
               if (parsed.data.type === "abort_turn") {
                 sessionManager.abortTurn(parsed.data.sessionId);
                 return;

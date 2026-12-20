@@ -24,6 +24,7 @@ import {
   type RevertSessionResult,
   type SessionDetail,
   type SessionSummary,
+  type StartTurnResult,
   type StoredPermissionEvent,
   type StoredToolTrace,
   type StoredTurn,
@@ -220,6 +221,21 @@ export class SessionRevertError extends Error {
     this.status = status;
   }
 }
+
+export class SessionRunError extends Error {
+  readonly code: string;
+  readonly status: number;
+
+  constructor(message: string, code: string, status = 400) {
+    super(message);
+    this.name = "SessionRunError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+const CLIENT_TURN_TTL_MS = 10 * 60_000;
+const CLIENT_TURN_MAX_ENTRIES = 2_000;
 
 function formatArchiveMarkdown(session: SessionDetail): string {
   const lines: string[] = [
@@ -471,6 +487,10 @@ interface ActiveTurnRuntime {
 export class AgentSessionManager {
   private readonly activeTurns = new Map<string, ActiveTurnRuntime>();
   private readonly autonomousTurns = new Map<string, ActiveTurnRuntime>();
+  private readonly clientTurnMap = new Map<
+    string,
+    { turnId: string; seq: number; status: "queued" | "running"; createdAt: number }
+  >();
   private readonly compactingSessions = new Set<string>();
   private readonly titlingSessions = new Set<string>();
   private readonly codexTitleQueues = new Map<string, Promise<void>>();
@@ -1651,6 +1671,78 @@ export class AgentSessionManager {
     }
   }
 
+  private lookupClientTurn(sessionId: string, clientTurnId?: string) {
+    if (!clientTurnId) return undefined;
+    const key = `${sessionId}:${clientTurnId}`;
+    const entry = this.clientTurnMap.get(key);
+    if (!entry) return undefined;
+    if (Date.now() - entry.createdAt > CLIENT_TURN_TTL_MS) {
+      this.clientTurnMap.delete(key);
+      return undefined;
+    }
+    return entry;
+  }
+
+  private rememberClientTurn(
+    sessionId: string,
+    clientTurnId: string | undefined,
+    entry: { turnId: string; seq: number; status: "queued" | "running"; createdAt: number },
+  ): void {
+    if (!clientTurnId) return;
+    if (this.clientTurnMap.size >= CLIENT_TURN_MAX_ENTRIES) {
+      const cutoff = Date.now() - CLIENT_TURN_TTL_MS;
+      for (const [k, v] of this.clientTurnMap) {
+        if (v.createdAt < cutoff) this.clientTurnMap.delete(k);
+      }
+      if (this.clientTurnMap.size >= CLIENT_TURN_MAX_ENTRIES) {
+        const oldestKey = this.clientTurnMap.keys().next().value;
+        if (oldestKey) this.clientTurnMap.delete(oldestKey);
+      }
+    }
+    this.clientTurnMap.set(`${sessionId}:${clientTurnId}`, entry);
+  }
+
+  startTurnHttp(params: {
+    sessionId: string;
+    clientTurnId?: string;
+    trigger?: TurnTrigger;
+    prompt: string;
+    adapterId: AdapterId;
+    accountId?: string | null;
+    model: string;
+    thinkingLevel?: string | null;
+    permissionMode: PermissionMode;
+    apiKey: string;
+    globalSystemPrompt?: string;
+    attachedContext?: AttachedContext[];
+  }): Promise<StartTurnResult> {
+    return new Promise<StartTurnResult>((resolve, reject) => {
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        fn();
+      };
+      void this.runTurn(params, {
+        onAccepted: (info) =>
+          done(() =>
+            resolve({
+              ok: true,
+              turnId: info.turnId,
+              seq: info.seq,
+              status: info.status,
+              ...(info.deduplicated ? { deduplicated: true } : {}),
+              ...(params.clientTurnId ? { clientTurnId: params.clientTurnId } : {}),
+            }),
+          ),
+        onRejected: (err) => done(() => reject(new SessionRunError(err.message, err.code, err.status))),
+      }).catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        done(() => reject(new SessionRunError(message, "INTERNAL_ERROR", 500)));
+      });
+    });
+  }
+
   async runTurn(params: {
     sessionId: string;
     clientTurnId?: string;
@@ -1664,7 +1756,29 @@ export class AgentSessionManager {
     apiKey: string;
     globalSystemPrompt?: string;
     attachedContext?: AttachedContext[];
-  }, opts?: { fromQueue?: boolean }): Promise<void> {
+  }, opts?: {
+    fromQueue?: boolean;
+    onAccepted?: (info: {
+      turnId: string;
+      seq: number;
+      status: "queued" | "running";
+      deduplicated?: boolean;
+    }) => void;
+    onRejected?: (err: { code: string; message: string; status: number }) => void;
+  }): Promise<void> {
+    const rejectTurn = (turnId: string, code: string, message: string, status: number) => {
+      if (opts?.onRejected) {
+        opts.onRejected({ code, message, status });
+        return;
+      }
+      this.broadcast({
+        type: "error",
+        sessionId: params.sessionId,
+        turnId,
+        code,
+        message,
+      });
+    };
     const trigger: TurnTrigger = params.trigger ?? "user";
     const isAgyAcp = params.adapterId === "agy-acp";
     const isHubAgyAcp = isAgyAcp && Boolean(this.taskServices?.agyManager?.isHubMode());
@@ -1672,58 +1786,51 @@ export class AgentSessionManager {
     // An explicit send (user or Send-now) resumes queue auto-drain after a manual Stop.
     if (trigger === "user" && !opts?.fromQueue) this.queuePaused.delete(params.sessionId);
     if (this.shuttingDown) {
-      this.broadcast({
-        type: "error",
-        sessionId: params.sessionId,
-        turnId: "shutdown",
-        code: "SERVER_SHUTTING_DOWN",
-        message: "Server is shutting down.",
-      });
+      rejectTurn("shutdown", "SERVER_SHUTTING_DOWN", "Server is shutting down.", 503);
       return;
     }
 
     if (this.deletingSessions.has(params.sessionId)) {
-      this.broadcast({
-        type: "error",
-        sessionId: params.sessionId,
-        turnId: "deleting",
-        code: "SESSION_DELETING",
-        message: "Session is being deleted.",
-      });
+      rejectTurn("deleting", "SESSION_DELETING", "Session is being deleted.", 409);
       return;
     }
 
     const session = this.repo.getSession(params.sessionId);
     if (!session) {
-      this.broadcast({
-        type: "error",
-        sessionId: params.sessionId,
-        turnId: "missing",
-        code: "SESSION_NOT_FOUND",
-        message: "Session not found.",
+      rejectTurn("missing", "SESSION_NOT_FOUND", "Session not found.", 404);
+      return;
+    }
+
+    // Idempotent retry protection: if this clientTurnId was already accepted
+    // (e.g. HTTP response dropped after DB insert), return the original turn.
+    const existingClientTurn = this.lookupClientTurn(session.id, params.clientTurnId);
+    if (existingClientTurn) {
+      opts?.onAccepted?.({
+        turnId: existingClientTurn.turnId,
+        seq: existingClientTurn.seq,
+        status: existingClientTurn.status,
+        deduplicated: true,
       });
       return;
     }
 
     if (this.activeTurns.has(params.sessionId)) {
-      this.broadcast({
-        type: "error",
-        sessionId: params.sessionId,
-        turnId: "busy",
-        code: "SESSION_BUSY",
-        message: "This session already has an active turn running. Abort it first.",
-      });
+      rejectTurn(
+        "busy",
+        "SESSION_BUSY",
+        "This session already has an active turn running. Abort it first.",
+        409,
+      );
       return;
     }
 
     if (!session.nodeId) {
-      this.broadcast({
-        type: "error",
-        sessionId: params.sessionId,
-        turnId: "local-disabled",
-        code: "LOCAL_WORKSPACE_DISABLED",
-        message: "Local VPS sessions are disabled in Pure Hub mode. Migrate this session to a remote node.",
-      });
+      rejectTurn(
+        "local-disabled",
+        "LOCAL_WORKSPACE_DISABLED",
+        "Local VPS sessions are disabled in Pure Hub mode. Migrate this session to a remote node.",
+        400,
+      );
       return;
     }
 
@@ -1733,25 +1840,22 @@ export class AgentSessionManager {
       params.adapterId !== "agy-acp" &&
       params.adapterId !== "claude-code"
     ) {
-      this.broadcast({
-        type: "error",
-        sessionId: params.sessionId,
-        turnId: "unsupported-adapter",
-        code: "NODE_ADAPTER_UNSUPPORTED",
-        message: `Remote node workspaces support Codex, Codex Official, Claude Code, or Antigravity ACP (selected: ${params.adapterId}).`,
-      });
+      rejectTurn(
+        "unsupported-adapter",
+        "NODE_ADAPTER_UNSUPPORTED",
+        `Remote node workspaces support Codex, Codex Official, Claude Code, or Antigravity ACP (selected: ${params.adapterId}).`,
+        400,
+      );
       return;
     }
 
     if (isNodeThinClientAgy && trigger !== "user") {
-      this.broadcast({
-        type: "error",
-        sessionId: params.sessionId,
-        turnId: "thin-client-only",
-        code: "THIN_CLIENT_INTERACTIVE_ONLY",
-        message:
-          "Antigravity ACP (Strict Thin Client) only runs interactive human-typed prompts.",
-      });
+      rejectTurn(
+        "thin-client-only",
+        "THIN_CLIENT_INTERACTIVE_ONLY",
+        "Antigravity ACP (Strict Thin Client) only runs interactive human-typed prompts.",
+        400,
+      );
       return;
     }
 
@@ -1771,34 +1875,30 @@ export class AgentSessionManager {
       const claudeSvc = this.taskServices?.claudeCodeService;
       if (requestedClaudeAccountPre) {
         if (!claudeSvc?.hasProfile(requestedClaudeAccountPre)) {
-          this.broadcast({
-            type: "error",
-            sessionId: params.sessionId,
-            turnId: "claude-profile-missing",
-            code: "CLAUDE_CODE_PROFILE_NOT_FOUND",
-            message: `Claude Code profile "${requestedClaudeAccountPre}" không còn tồn tại. Vui lòng chọn profile khác.`,
-          });
+          rejectTurn(
+            "claude-profile-missing",
+            "CLAUDE_CODE_PROFILE_NOT_FOUND",
+            `Claude Code profile "${requestedClaudeAccountPre}" không còn tồn tại. Vui lòng chọn profile khác.`,
+            400,
+          );
           return;
         }
         if (!claudeSvc.isConfigured(requestedClaudeAccountPre)) {
-          this.broadcast({
-            type: "error",
-            sessionId: params.sessionId,
-            turnId: "claude-unconfigured",
-            code: "CLAUDE_CODE_NOT_CONFIGURED",
-            message: `Claude Code profile "${requestedClaudeAccountPre}" chưa cấu hình Base URL hoặc Auth Token.`,
-          });
+          rejectTurn(
+            "claude-unconfigured",
+            "CLAUDE_CODE_NOT_CONFIGURED",
+            `Claude Code profile "${requestedClaudeAccountPre}" chưa cấu hình Base URL hoặc Auth Token.`,
+            400,
+          );
           return;
         }
       } else if (!claudeSvc?.isConfigured()) {
-        this.broadcast({
-          type: "error",
-          sessionId: params.sessionId,
-          turnId: "claude-unconfigured",
-          code: "CLAUDE_CODE_NOT_CONFIGURED",
-          message:
-            "Anthropic Compat chưa được cấu hình Base URL hoặc Auth Token. Mở Settings → Providers để cài đặt.",
-        });
+        rejectTurn(
+          "claude-unconfigured",
+          "CLAUDE_CODE_NOT_CONFIGURED",
+          "Anthropic Compat chưa được cấu hình Base URL hoặc Auth Token. Mở Settings → Providers để cài đặt.",
+          400,
+        );
         return;
       }
     }
@@ -1818,34 +1918,30 @@ export class AgentSessionManager {
       const openAiSvc = this.taskServices.openAiCompatService;
       if (requestedOpenAiCompatAccountPre) {
         if (!openAiSvc.hasProfile(requestedOpenAiCompatAccountPre)) {
-          this.broadcast({
-            type: "error",
-            sessionId: params.sessionId,
-            turnId: "openai-compat-profile-missing",
-            code: "OPENAI_COMPAT_PROFILE_NOT_FOUND",
-            message: `OpenAI Compat profile "${requestedOpenAiCompatAccountPre}" không còn tồn tại. Vui lòng chọn profile khác.`,
-          });
+          rejectTurn(
+            "openai-compat-profile-missing",
+            "OPENAI_COMPAT_PROFILE_NOT_FOUND",
+            `OpenAI Compat profile "${requestedOpenAiCompatAccountPre}" không còn tồn tại. Vui lòng chọn profile khác.`,
+            400,
+          );
           return;
         }
         if (!openAiSvc.isConfigured(requestedOpenAiCompatAccountPre)) {
-          this.broadcast({
-            type: "error",
-            sessionId: params.sessionId,
-            turnId: "openai-compat-unconfigured",
-            code: "OPENAI_COMPAT_NOT_CONFIGURED",
-            message: `OpenAI Compat profile "${requestedOpenAiCompatAccountPre}" chưa cấu hình Base URL hoặc API Key.`,
-          });
+          rejectTurn(
+            "openai-compat-unconfigured",
+            "OPENAI_COMPAT_NOT_CONFIGURED",
+            `OpenAI Compat profile "${requestedOpenAiCompatAccountPre}" chưa cấu hình Base URL hoặc API Key.`,
+            400,
+          );
           return;
         }
       } else if (!openAiSvc.isConfigured()) {
-        this.broadcast({
-          type: "error",
-          sessionId: params.sessionId,
-          turnId: "openai-compat-unconfigured",
-          code: "OPENAI_COMPAT_NOT_CONFIGURED",
-          message:
-            "OpenAI Compat chưa được cấu hình Base URL hoặc API Key. Mở Settings → Providers để cài đặt.",
-        });
+        rejectTurn(
+          "openai-compat-unconfigured",
+          "OPENAI_COMPAT_NOT_CONFIGURED",
+          "OpenAI Compat chưa được cấu hình Base URL hoặc API Key. Mở Settings → Providers để cài đặt.",
+          400,
+        );
         return;
       }
     }
@@ -1866,13 +1962,12 @@ export class AgentSessionManager {
       workDir = ensureScratchDir(session.id);
     }
     if (!fs.existsSync(workDir) || !fs.statSync(workDir).isDirectory()) {
-      this.broadcast({
-        type: "error",
-        sessionId: params.sessionId,
-        turnId: "invalid-workdir",
-        code: "WORKDIR_MISSING",
-        message: `Working directory no longer exists on disk: ${workDir}`,
-      });
+      rejectTurn(
+        "invalid-workdir",
+        "WORKDIR_MISSING",
+        `Working directory no longer exists on disk: ${workDir}`,
+        400,
+      );
       return;
     }
 
@@ -2236,6 +2331,12 @@ export class AgentSessionManager {
     };
 
     this.activeTurns.set(session.id, rt);
+    this.rememberClientTurn(session.id, params.clientTurnId, {
+      turnId,
+      seq: storedTurn.seq,
+      status: initialStatus,
+      createdAt: startedAt,
+    });
     const traceId = `trace-${turnId}`;
     const editTrace: EditTrace | undefined = this.obs ? (stage, data) => {
       const { toolCallId, ...details } = data;
@@ -2468,6 +2569,11 @@ export class AgentSessionManager {
       permissionMode: params.permissionMode,
       status: initialStatus,
       timestamp: startedAt,
+    });
+    opts?.onAccepted?.({
+      turnId,
+      seq: storedTurn.seq,
+      status: initialStatus,
     });
     if (session.sessionType === "sub") {
       this.taskServices?.subagentManager?.onSubagentStateChanged(session);

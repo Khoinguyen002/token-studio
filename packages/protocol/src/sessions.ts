@@ -339,6 +339,26 @@ export const EnqueueMessageSchema = z.object({
   permissionMode: PermissionModeSchema.default("acceptEdits"),
 });
 
+export const StartTurnSchema = z.object({
+  clientTurnId: z.string().trim().min(1).max(128).optional(),
+  prompt: z.string(),
+  adapterId: AdapterIdSchema,
+  accountId: z.string().trim().min(1).max(64).nullable().optional(),
+  model: z.string().min(1),
+  thinkingLevel: z.string().trim().min(1).max(60).nullable().optional(),
+  permissionMode: PermissionModeSchema.default("acceptEdits"),
+  attachedContext: z.array(AttachedContextSchema).optional(),
+});
+
+export interface StartTurnResult {
+  ok: true;
+  turnId: string;
+  seq: number;
+  status: "queued" | "running";
+  deduplicated?: boolean;
+  clientTurnId?: string;
+}
+
 export const RevertSessionSchema = z.object({
   turnId: z.string().min(1),
 });

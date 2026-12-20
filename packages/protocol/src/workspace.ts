@@ -92,11 +92,17 @@ export const AgentElicitationResponseSchema = z.object({
   content: z.record(z.string(), z.unknown()).optional(),
 });
 
+export const AgentPingMessageSchema = z.object({
+  type: z.literal("ping"),
+  ts: z.number().optional(),
+});
+
 export const AgentClientMessageSchema = z.discriminatedUnion("type", [
   AgentPromptRequestSchema,
   AgentAbortRequestSchema,
   AgentPermissionResponseSchema,
   AgentElicitationResponseSchema,
+  AgentPingMessageSchema,
 ]);
 
 export const TerminalClientMessageSchema = z.discriminatedUnion("type", [
