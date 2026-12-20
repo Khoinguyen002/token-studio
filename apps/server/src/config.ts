@@ -30,6 +30,7 @@ import {
   type ResolvedProviderEnabledModels,
   type RulePreference,
   type SkillPreference,
+  type TtsProviderId,
 } from "@studio/protocol";
 
 import {
@@ -89,6 +90,19 @@ export interface StoredClaudeCodeConfig {
   models?: ClaudeCodeModelOption[];
 }
 
+export interface StoredTtsConfig {
+  enabled?: boolean;
+  provider?: TtsProviderId;
+  googleCloudApiKey?: string;
+  geminiApiKey?: string;
+  voice?: string;
+  speakingRate?: number;
+  geminiModel?: string;
+  monthlyCharLimit?: number | null;
+  autoFallbackToNeural2?: boolean;
+  stripCodeBlocks?: boolean;
+}
+
 export interface StoredConfig {
   defaultAdapter?: AdapterId;
   defaultModel?: string;
@@ -117,6 +131,7 @@ export interface StoredConfig {
   egressProxyRequired?: boolean;
   claudeCode?: StoredClaudeCodeConfig;
   openAiCompat?: StoredOpenAiCompatConfig;
+  tts?: StoredTtsConfig;
 }
 
 export type StudioAuthMode = "token" | "cf-access";

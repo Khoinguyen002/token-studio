@@ -53,6 +53,8 @@ import { registerCameraRoutes } from "./routes/cameras.js";
 import { CameraGatewayService } from "./cameras/service.js";
 import { registerHunonicRoutes } from "./routes/hunonic.js";
 import { HunonicService } from "./hunonic/service.js";
+import { registerTtsRoutes } from "./routes/tts.js";
+import { TtsService } from "./tts/service.js";
 import { registerNotificationRoutes } from "./routes/notifications.js";
 import { registerNodeRoutes } from "./routes/nodes.js";
 import { registerProjectRoutes } from "./routes/projects.js";
@@ -156,6 +158,7 @@ let extMcpRef: ExtMcpProxy | null = null;
 let convMcpRef: ConversationsMcpServer | null = null;
 let subagentMcpRef: SubagentMcpServer | null = null;
 let hunonicServiceRef: HunonicService | null = null;
+let ttsServiceRef: TtsService | null = null;
 const redactContext: RedactContext = {
   getExactSecrets: () => {
     const out: Array<{ value: string; mask: string }> = [];
@@ -230,6 +233,13 @@ const redactContext: RedactContext = {
     }
     if (hunonicServiceRef) {
       for (const secretVal of hunonicServiceRef.getSecretsForRedaction()) {
+        if (secretVal.length >= 8) {
+          out.push({ value: secretVal, mask: maskSecretValue(secretVal) });
+        }
+      }
+    }
+    if (ttsServiceRef) {
+      for (const secretVal of ttsServiceRef.getSecretsForRedaction()) {
         if (secretVal.length >= 8) {
           out.push({ value: secretVal, mask: maskSecretValue(secretVal) });
         }
@@ -510,6 +520,13 @@ const hunonicService = new HunonicService({
 });
 hunonicServiceRef = hunonicService;
 
+const ttsService = new TtsService({
+  db,
+  cacheDir: path.join(STUDIO_CONFIG_DIR, "cache", "tts"),
+  loggerBus,
+});
+ttsServiceRef = ttsService;
+
 const deps: ServerDeps = {
   config,
   repo,
@@ -539,6 +556,7 @@ const deps: ServerDeps = {
   androidReleases,
   cameraService,
   hunonicService,
+  ttsService,
   allowedHostSet,
 };
 
@@ -560,6 +578,7 @@ registerAndroidRoutes(app, deps);
 registerLogRoutes(app, deps);
 registerHunonicRoutes(app, deps);
 registerCameraRoutes(app, deps);
+registerTtsRoutes(app, deps);
 
 // ---- Local Transparent LLM Wire Proxy & Loopback MCP Bridges (MUST be registered BEFORE static fallback `*`) ----
 app.all("/llm-proxy/*", (c) => llmProxy.handleProxyRequest(c));

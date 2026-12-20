@@ -966,6 +966,13 @@ export class StudioRepository {
     return row ? mapTurnRow(row) : null;
   }
 
+  getTurnById(sessionId: string, turnId: string): StoredTurn | null {
+    const row = this.db
+      .prepare(`SELECT * FROM turns WHERE session_id = ? AND id = ? LIMIT 1`)
+      .get(sessionId, turnId) as unknown as RawTurnRow | undefined;
+    return row ? mapTurnRow(row) : null;
+  }
+
   countSessionTurns(sessionId: string, excludeTurnId?: string): number {
     const row = excludeTurnId
       ? (this.db

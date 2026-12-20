@@ -26,6 +26,7 @@ import type { OpenAiCompatService } from "../openai-compat/service.js";
 import type { ExtMcpProxy } from "../extensions/mcp-proxy.js";
 import type { CameraGatewayService } from "../cameras/service.js";
 import type { HunonicService } from "../hunonic/service.js";
+import type { TtsService } from "../tts/service.js";
 import type { InfisicalSecretManager } from "../vault/infisical.js";
 import type { NotificationService } from "../notifications/service.js";
 import type { SfClient } from "../nodes/sf-client.js";
@@ -70,6 +71,7 @@ export interface ServerDeps {
   androidReleases: AndroidReleaseService;
   cameraService: CameraGatewayService;
   hunonicService: HunonicService;
+  ttsService: TtsService;
   allowedHostSet: ReadonlySet<string>;
 }
 

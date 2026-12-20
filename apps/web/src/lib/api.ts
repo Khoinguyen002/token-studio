@@ -84,11 +84,18 @@ import type {
   CodexOpenAiStatus,
   SystemLogEntry,
   TestClaudeCodeBody,
+  TestTtsBody,
   TokenPlanModel,
+  TtsCacheStats,
+  TtsProviderId,
+  TtsStatusResponse,
+  TtsVoiceOption,
   TurnTraceResponse,
+  SynthesizeTtsBody,
   UpdateClaudeCodeConfigBody,
   UpdateClaudeCodeProfileBody,
   UpdateOpenAiCompatProfileBody,
+  UpdateTtsConfigBody,
   WakeRelaySummary,
   WakeupPausedState,
 } from "@studio/protocol";
@@ -1518,4 +1525,67 @@ export const api = {
 
   // Cameras (go2rtc MSE gateway)
   getCameras: () => requestJson<CamerasStatusSnapshot>("/api/cameras"),
+
+  // Text-to-Speech (Google Cloud TTS / Gemini TTS)
+  getTtsConfig: () => requestJson<TtsStatusResponse>("/api/tts/config"),
+  updateTtsConfig: (body: UpdateTtsConfigBody) =>
+    requestJson<TtsStatusResponse>("/api/tts/config", {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  listTtsVoices: (provider?: TtsProviderId) => {
+    const q = provider ? `?provider=${encodeURIComponent(provider)}` : "";
+    return requestJson<{ voices: TtsVoiceOption[] }>(`/api/tts/voices${q}`);
+  },
+  testTtsVoice: (body: TestTtsBody) => requestTtsAudio("/api/tts/test", body),
+  synthesizeTts: (body: SynthesizeTtsBody) => requestTtsAudio("/api/tts/synthesize", body),
+  clearTtsCache: () =>
+    requestJson<{ ok: boolean; cache: TtsCacheStats }>("/api/tts/cache", {
+      method: "DELETE",
+    }),
 };
+
+export interface TtsAudioResult {
+  blob: Blob;
+  provider: string;
+  voice: string;
+  tier: string;
+  chars: number;
+  cached: boolean;
+  fallbackFrom?: string;
+  latencyMs: number;
+}
+
+async function requestTtsAudio(url: string, body: unknown): Promise<TtsAudioResult> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: getHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    let message = `TTS error (${res.status})`;
+    let code: string | undefined;
+    try {
+      const parsed = (await res.json()) as { error?: string; code?: string };
+      if (parsed.error) message = parsed.error;
+      if (parsed.code) code = parsed.code;
+    } catch {
+      // ignore non-json
+    }
+    const err = new Error(message) as Error & { status?: number; code?: string };
+    err.status = res.status;
+    err.code = code;
+    throw err;
+  }
+  const blob = await res.blob();
+  return {
+    blob,
+    provider: res.headers.get("X-TTS-Provider") ?? "",
+    voice: res.headers.get("X-TTS-Voice") ?? "",
+    tier: res.headers.get("X-TTS-Tier") ?? "",
+    chars: Number(res.headers.get("X-TTS-Chars") ?? 0),
+    cached: res.headers.get("X-TTS-Cached") === "1",
+    fallbackFrom: res.headers.get("X-TTS-Fallback-From") ?? undefined,
+    latencyMs: Number(res.headers.get("X-TTS-Latency-Ms") ?? 0),
+  };
+}
