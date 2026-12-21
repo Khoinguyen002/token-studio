@@ -71,7 +71,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../../hooks/useStudioSessions";
 import {
   formatClaudeContextShort,
@@ -517,12 +517,13 @@ export const ChatComposer = memo(function ChatComposer({
     }
   };
 
-  const closeSubagentPickerAndRefocus = () => {
-    const caret = subagentReturnCaretRef.current ?? draft.length;
+  // Restore after the picker closes and the model chip has been committed.
+  useLayoutEffect(() => {
+    if (isSubagentPicker || subagentReturnCaretRef.current === null) return;
+    const caret = subagentReturnCaretRef.current;
     subagentReturnCaretRef.current = null;
-    setOpenMenu(null);
     editorRef.current?.focusAndSetCaret(caret);
-  };
+  }, [isSubagentPicker]);
 
   useEffect(() => {
     if (!isModelModalOpen) {
@@ -1111,7 +1112,7 @@ export const ChatComposer = memo(function ChatComposer({
         modelLabel: targetModel.label,
         thinkingLevel: nextThinking,
       });
-      closeSubagentPickerAndRefocus();
+      setOpenMenu(null);
       return;
     }
     setAdapterId("agy-acp");
@@ -1265,7 +1266,7 @@ export const ChatComposer = memo(function ChatComposer({
         modelLabel: targetModel.label,
         thinkingLevel: nextThinking,
       });
-      closeSubagentPickerAndRefocus();
+      setOpenMenu(null);
       return;
     }
     setAdapterId("codex-openai");
@@ -1401,7 +1402,7 @@ export const ChatComposer = memo(function ChatComposer({
         modelLabel: targetModel.label,
         thinkingLevel: nextThinking,
       });
-      closeSubagentPickerAndRefocus();
+      setOpenMenu(null);
       return;
     }
     setAdapterId("claude-code");
@@ -1535,7 +1536,7 @@ export const ChatComposer = memo(function ChatComposer({
         modelLabel: targetModel.label,
         thinkingLevel: nextThinking,
       });
-      closeSubagentPickerAndRefocus();
+      setOpenMenu(null);
       return;
     }
     setAdapterId("codex");
@@ -1938,7 +1939,8 @@ export const ChatComposer = memo(function ChatComposer({
     const spacer = after.startsWith(" ") ? "" : " ";
     const inserted = `${item.command}${spacer}`;
     const nextDraft = `${before}${inserted}${after}`;
-    const nextPos = before.length + inserted.length;
+    // Skip the separator even when it was already in the draft.
+    const nextPos = before.length + item.command.length + 1;
     setSlashDismissed(false);
     editorRef.current?.setValueWithHistory(nextDraft, nextPos, "chip");
     if (isSubagentSlashItem(item)) {
@@ -4900,7 +4902,7 @@ export const ChatComposer = memo(function ChatComposer({
                         fullWidth
                         onClick={() => {
                           setSubagentTarget({ mode: "inherit" });
-                          closeSubagentPickerAndRefocus();
+                          setOpenMenu(null);
                         }}
                         className="gap-2 text-zinc-300"
                       >

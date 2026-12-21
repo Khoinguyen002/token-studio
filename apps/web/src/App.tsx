@@ -2281,33 +2281,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           setSettingsInitialProjectId(projId);
           setSettingsOpen(true);
         }}
-        slashCommands={(() => {
-          if (activeSession?.adapterId !== "agy-acp") return slashCommands;
-          const nativeCmds = (
-            (activeSession.id !== DRAFT_SESSION_ID
-              ? studio.agyRuntimeBySession[activeSession.id]?.availableCommands
-              : undefined) ?? []
-          ).map((cmd) => {
-            const normalized = cmd.name.startsWith("/") ? cmd.name : `/${cmd.name}`;
-            return {
-              id: `agy:${cmd.name}`,
-              command: normalized,
-              label: normalized,
-              kind: "skill" as const,
-              description:
-                cmd.description ||
-                (cmd.inputHint ? `Input: ${cmd.inputHint}` : "Antigravity native command"),
-              source: "node" as const,
-              loadMode: "on-demand" as const,
-            };
-          });
-          if (nativeCmds.length === 0) return slashCommands;
-          const seen = new Set(slashCommands.map((c) => c.command.toLowerCase()));
-          return [
-            ...slashCommands,
-            ...nativeCmds.filter((c) => !seen.has(c.command.toLowerCase())),
-          ];
-        })()}
+        slashCommands={slashCommands}
         slashCommandsLoading={slashCommandsLoading}
         slashCommandsError={slashCommandsError}
         onSlashPaletteOpen={handleSlashPaletteOpen}
