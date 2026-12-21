@@ -1,5 +1,6 @@
 import { execFile, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -34,9 +35,31 @@ export function findBinary(name: string): string | undefined {
   return undefined;
 }
 
-export async function getBinaryVersion(binaryPath: string): Promise<string | undefined> {
+// Enabled by the Linux Hub at boot. Compat adapters never call this launcher.
+let nativeHubPort: number | undefined;
+export function enableNativeVpnIsolation(port: number): void {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid Hub port");
+  nativeHubPort = port;
+}
+
+export function nativeCommand(binary: string, args: string[], env?: NodeJS.ProcessEnv): [string, string[]] {
+  if (!nativeHubPort) return [binary, args];
+  const gate = parseEgressProxyUrl(env?.ALL_PROXY ?? "");
+  if (gate.host !== "127.0.0.1" || gate.port === nativeHubPort) {
+    throw new Error("Native VPN requires a separate 127.0.0.1 tunnel");
+  }
+  const launcher = fileURLToPath(new URL("../../../scripts/native-vpn.py", import.meta.url));
+  return ["/usr/bin/python3", ["-I", launcher, String(gate.port), String(nativeHubPort), binary, ...args]];
+}
+
+export async function getBinaryVersion(binaryPath: string, nativeProxy?: () => { url: string }): Promise<string | undefined> {
   try {
-    const { stdout } = await execFileAsync(binaryPath, ["--version"], {
+    const env = nativeProxy ? { ...process.env, ...buildEgressProxyEnv(nativeProxy().url) } : undefined;
+    const command: [string, string[]] = env
+      ? nativeCommand(binaryPath, ["--version"], env)
+      : [binaryPath, ["--version"]];
+    const { stdout } = await execFileAsync(...command, {
+      env,
       timeout: 3000,
     });
     return stdout.trim().split("\n")[0];

@@ -782,7 +782,7 @@ export class CodexOpenAiAdapter implements AgentEngine {
       };
     }
 
-    const version = await getBinaryVersion(binaryPath);
+    const version = await getBinaryVersion(binaryPath, this.options.getEgressProxy);
     return {
       id: this.id,
       label: this.label,

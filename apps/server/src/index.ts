@@ -3,7 +3,8 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getRequestListener } from "@hono/node-server";
-import { AdapterRegistry } from "@studio/adapters";
+import { AdapterRegistry, enableNativeVpnIsolation } from "@studio/adapters";
+import { nativeProxy } from "./native-vpn.js";
 import { Hono } from "hono";
 import { AgentSessionManager } from "./agent/sessions.js";
 import { AgyAcpRuntimeManager } from "./agy/runtime-manager.js";
@@ -125,6 +126,8 @@ const getEgressProxy = () => ({
   url: config.egressProxyUrl,
   required: config.egressProxyRequired,
 });
+if (process.platform === "linux") enableNativeVpnIsolation(config.port);
+const getNativeProxy = () => nativeProxy(config.egressProxyUrl);
 const registry = new AdapterRegistry({
   maxConcurrentAgents: config.maxConcurrentAgents,
   providerConcurrencyLimits: config.providerConcurrencyLimits,
@@ -142,7 +145,7 @@ const registry = new AdapterRegistry({
     onRateLimitsUpdated: (snap, accountId) => codexOpenAiRef?.applyLiveRateLimits(snap, accountId),
     getModelSupportsVision: (id) => codexOpenAiRef?.getModelSupportsVision(id) ?? true,
     getAccountType: () => codexOpenAiRef?.getCachedAccountType(),
-    getEgressProxy,
+    getEgressProxy: getNativeProxy,
     getSessionAttachmentsDir: ensureAttachmentsDir,
   },
   claudeCode: {
@@ -388,7 +391,7 @@ const agyManager = new AgyAcpRuntimeManager({
   loggerBus,
   hubMode: true,
   agyHome: path.join(STUDIO_CONFIG_DIR, "agy-home"),
-  getEgressProxy,
+  getEgressProxy: getNativeProxy,
   cacheFilePath: path.join(STUDIO_CONFIG_DIR, "agy-cache.json"),
   getRecentAccountIds: (sinceMs) => repo.listRecentAgyAccountIds(sinceMs),
   getNodeBinary: (nodeId) => config.nodeOverrides[nodeId]?.agyAcpBinary ?? undefined,
@@ -397,7 +400,7 @@ const agyManager = new AgyAcpRuntimeManager({
 const codexOpenAiService = new CodexOpenAiService({
   cacheFilePath: path.join(STUDIO_CONFIG_DIR, "codex-openai-cache.json"),
   loggerBus,
-  getEgressProxy,
+  getEgressProxy: getNativeProxy,
 });
 codexOpenAiRef = codexOpenAiService;
 

@@ -10,6 +10,7 @@ import {
   findBinary,
   getBinaryVersion,
   killProcessTree,
+  nativeCommand,
 } from "@studio/adapters";
 import {
   AgyNodeQuotaSchema,
@@ -1007,7 +1008,7 @@ export class AgyAcpRuntimeManager {
       const version =
         this.hubBinaryPathOverride && !fs.existsSync(bin)
           ? undefined
-          : await getBinaryVersion(bin);
+          : await getBinaryVersion(bin, this.getEgressProxy);
       this.discoveredBinary.set(HUB_CACHE_KEY, bin);
       return { installed: true, version, binaryPath: bin };
     }
@@ -1098,11 +1099,12 @@ export class AgyAcpRuntimeManager {
     }
 
     let connRef: JsonRpcAcpConnection | null = null;
+    const [command, argv] = this.hubMode ? nativeCommand(binary, args, env) : [binary, args];
     const stream = await this.spawner(
       {
         nodeId,
-        command: binary,
-        args,
+        command,
+        args: argv,
         dir,
         ...(env ? { env } : {}),
       },
@@ -1629,8 +1631,8 @@ export class AgyAcpRuntimeManager {
         );
         try {
           const { stdout, stderr } = await execFileAsync(
-            binary,
-            ["-p", "/usage", "--output-format", "json", "--print-timeout", "15s", "--log-file", tmpLog],
+            ...nativeCommand(binary,
+              ["-p", "/usage", "--output-format", "json", "--print-timeout", "15s", "--log-file", tmpLog], env),
             {
               cwd: agyHome,
               env,
@@ -3813,7 +3815,7 @@ export class AgyAcpRuntimeManager {
     this.activeHubLoginLabel = opts?.label?.trim() || undefined;
     this.activeHubLoginIsNew = isNew;
 
-    const child = spawn(binary, ["login", "--no-browser"], {
+    const child = spawn(...nativeCommand(binary, ["login", "--no-browser"], env), {
       cwd: agyHome,
       env,
       detached: true,
@@ -4094,7 +4096,7 @@ export class AgyAcpRuntimeManager {
     if (binary && this.hubMode) {
       try {
         const { agyHome, env } = await this.prepareHubExecEnv(targetId);
-        await execFileAsync(binary, ["logout"], {
+        await execFileAsync(...nativeCommand(binary, ["logout"], env), {
           cwd: agyHome,
           env,
           timeout: 15_000,

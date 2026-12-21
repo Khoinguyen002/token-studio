@@ -488,7 +488,7 @@ export class CodexOpenAiService {
     }
 
     const version =
-      this.spawner && !this.binaryPathOverride ? undefined : await getBinaryVersion(binaryPath);
+      this.spawner && !this.binaryPathOverride ? undefined : await getBinaryVersion(binaryPath, this.getEgressProxy);
 
     const preparedHome = ensureCodexOpenAiHomeConfig(this.profileStore.prepareProfileHome(accountId));
     let client: CodexAppServerClient | null = null;

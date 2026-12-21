@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { withNativeRoute } from "../native-vpn.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { AdapterRegistry } from "@studio/adapters";
@@ -1854,6 +1855,14 @@ export class AgentSessionManager {
     }) => void;
     onRejected?: (err: { code: string; message: string; status: number }) => void;
   }): Promise<void> {
+    const native = params.adapterId === "codex-openai" || params.adapterId === "agy-acp";
+    const nodeId = native ? this.repo.getSession(params.sessionId)?.nodeId : undefined;
+    return withNativeRoute(nodeId, this.taskServices?.sfClient, () => this.runRoutedTurn(params, opts));
+  }
+
+  private async runRoutedTurn(
+    ...[params, opts]: Parameters<AgentSessionManager["runTurn"]>
+  ): Promise<void> {
     const rejectTurn = (turnId: string, code: string, message: string, status: number) => {
       if (opts?.onRejected) {
         opts.onRejected({ code, message, status });

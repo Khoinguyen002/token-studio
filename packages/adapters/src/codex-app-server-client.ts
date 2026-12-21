@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { killProcessTree, LineBuffer, RingBuffer } from "./process-utils.js";
+import { nativeCommand, killProcessTree, LineBuffer, RingBuffer } from "./process-utils.js";
 
 export interface CodexAppServerProcess {
   writeLine(line: string): void;
@@ -35,7 +35,7 @@ export function defaultCodexAppServerSpawner(opts: {
   cwd: string;
   env: NodeJS.ProcessEnv;
 }): CodexAppServerProcess {
-  const child = spawn(opts.binaryPath, opts.args, {
+  const child = spawn(...nativeCommand(opts.binaryPath, opts.args, opts.env), {
     cwd: opts.cwd,
     env: opts.env,
     detached: true,
