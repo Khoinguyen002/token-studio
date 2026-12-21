@@ -134,18 +134,60 @@ export const UpdateTtsConfigBodySchema = z.object({
 });
 export type UpdateTtsConfigBody = z.infer<typeof UpdateTtsConfigBodySchema>;
 
+const TtsTextSourceFields = {
+  turnId: z.string().min(1).max(120).optional(),
+  sessionId: z.string().min(1).max(120).optional(),
+  text: z.string().min(1).max(40_000).optional(),
+  voice: z.string().min(1).max(120).optional(),
+  speakingRate: z.number().min(0.5).max(2.0).optional(),
+};
+
+function hasTtsTextSource(v: { text?: string; turnId?: string; sessionId?: string }): boolean {
+  return Boolean(v.text || (v.turnId && v.sessionId));
+}
+
+export const PlanTtsBodySchema = z.object(TtsTextSourceFields).refine(hasTtsTextSource, {
+  message: "Provide either `text` or both `sessionId` and `turnId`.",
+});
+export type PlanTtsBody = z.infer<typeof PlanTtsBodySchema>;
+
 export const SynthesizeTtsBodySchema = z
   .object({
-    turnId: z.string().min(1).max(120).optional(),
-    sessionId: z.string().min(1).max(120).optional(),
-    text: z.string().min(1).max(40_000).optional(),
-    voice: z.string().min(1).max(120).optional(),
-    speakingRate: z.number().min(0.5).max(2.0).optional(),
+    ...TtsTextSourceFields,
+    planId: z.string().min(1).max(120).optional(),
+    chunkIndex: z.number().int().min(0).max(500).optional(),
   })
-  .refine((v) => Boolean(v.text || (v.turnId && v.sessionId)), {
-    message: "Provide either `text` or both `sessionId` and `turnId`.",
-  });
+  .refine(
+    (v) => {
+      const hasPlanId = v.planId !== undefined;
+      const hasChunkIndex = v.chunkIndex !== undefined;
+      if (hasPlanId !== hasChunkIndex) return false;
+      if (hasPlanId) return true;
+      return hasTtsTextSource(v);
+    },
+    {
+      message: "Provide either `planId` + `chunkIndex`, `text`, or both `sessionId` and `turnId`.",
+    },
+  );
 export type SynthesizeTtsBody = z.infer<typeof SynthesizeTtsBodySchema>;
+
+export interface TtsPlanChunk {
+  index: number;
+  text: string;
+  chars: number;
+  cached: boolean;
+}
+
+export interface TtsPlanResponse {
+  planId: string;
+  provider: TtsProviderId;
+  voice: string;
+  tier: TtsVoiceTier;
+  speakingRate: number;
+  totalChars: number;
+  fallbackFrom?: string;
+  chunks: TtsPlanChunk[];
+}
 
 export const TestTtsBodySchema = z.object({
   provider: TtsProviderIdSchema.optional(),

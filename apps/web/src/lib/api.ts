@@ -67,6 +67,7 @@ import type {
   ResolvedProviderConcurrencyLimits,
   ResolvedProviderDefaultThinkingByProvider,
   ResolvedProviderEnabledModels,
+  PlanTtsBody,
   RevertSessionResult,
   ScheduledJobSummary,
   SessionContextStats,
@@ -89,6 +90,7 @@ import type {
   TtsCacheStats,
   TtsProviderId,
   TtsStatusResponse,
+  TtsPlanResponse,
   TtsVoiceOption,
   TurnTraceResponse,
   SynthesizeTtsBody,
@@ -1538,7 +1540,14 @@ export const api = {
     return requestJson<{ voices: TtsVoiceOption[] }>(`/api/tts/voices${q}`);
   },
   testTtsVoice: (body: TestTtsBody) => requestTtsAudio("/api/tts/test", body),
-  synthesizeTts: (body: SynthesizeTtsBody) => requestTtsAudio("/api/tts/synthesize", body),
+  planTts: (body: PlanTtsBody, signal?: AbortSignal) =>
+    requestJson<TtsPlanResponse>("/api/tts/plan", {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal,
+    }),
+  synthesizeTts: (body: SynthesizeTtsBody, signal?: AbortSignal) =>
+    requestTtsAudio("/api/tts/synthesize", body, signal),
   clearTtsCache: () =>
     requestJson<{ ok: boolean; cache: TtsCacheStats }>("/api/tts/cache", {
       method: "DELETE",
@@ -1556,11 +1565,16 @@ export interface TtsAudioResult {
   latencyMs: number;
 }
 
-async function requestTtsAudio(url: string, body: unknown): Promise<TtsAudioResult> {
+async function requestTtsAudio(
+  url: string,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<TtsAudioResult> {
   const res = await fetch(url, {
     method: "POST",
     headers: getHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(body),
+    signal,
   });
   if (!res.ok) {
     let message = `TTS error (${res.status})`;

@@ -16,6 +16,8 @@ import {
   type TtsCacheStats,
   type TtsConfigPublic,
   type TtsMonthlyUsage,
+  type TtsPlanChunk,
+  type TtsPlanResponse,
   type TtsProviderId,
   type TtsStatusResponse,
   type TtsTierUsage,
@@ -33,12 +35,15 @@ import type { LoggerBus } from "../logging/bus.js";
 import {
   cleanMarkdownForSpeech,
   countTtsCharacters,
+  splitTextForStreamingPlayback,
   splitTextIntoUtf8Chunks,
 } from "./markdown-to-speech.js";
 
 const MAX_CACHE_FILES = 250;
 const MAX_CACHE_BYTES = 120 * 1024 * 1024; // 120 MB
 const TTS_FETCH_TIMEOUT_MS = 45_000;
+const PLAN_TTL_MS = 15 * 60_000;
+const MAX_STORED_PLANS = 100;
 const DEFAULT_TEST_TEXT =
   "Xin chào! Giọng đọc K Studio đã sẵn sàng để đọc phản hồi của agent cho mày.";
 
@@ -78,6 +83,25 @@ interface ResolvedTtsConfig {
   monthlyCharLimit: number | null;
   autoFallbackToNeural2: boolean;
   stripCodeBlocks: boolean;
+}
+
+interface StoredPlanChunk {
+  text: string;
+  chars: number;
+  cacheKey: string;
+}
+
+interface StoredPlan {
+  planId: string;
+  configRevision: number;
+  provider: TtsProviderId;
+  voice: string;
+  tier: TtsVoiceTier;
+  speakingRate: number;
+  geminiModel: string;
+  fallbackFrom?: string;
+  chunks: StoredPlanChunk[];
+  createdAt: number;
 }
 
 function currentUtcMonth(): string {
@@ -144,6 +168,9 @@ export class TtsService {
   private readonly loggerBus?: LoggerBus;
   private readonly fetchImpl: typeof fetch;
   private readonly inflight = new Map<string, Promise<SynthesizeResult>>();
+  private configRevision = 0;
+  private readonly reservedChars = new Map<string, number>();
+  private readonly plans = new Map<string, StoredPlan>();
 
   constructor(opts: {
     db: DatabaseSync;
@@ -294,7 +321,23 @@ export class TtsService {
       next.stripCodeBlocks = body.stripCodeBlocks;
     }
 
+    const revisionFields: Array<keyof StoredTtsConfig> = [
+      "enabled",
+      "provider",
+      "googleCloudApiKey",
+      "geminiApiKey",
+      "voice",
+      "speakingRate",
+      "geminiModel",
+      "monthlyCharLimit",
+      "autoFallbackToNeural2",
+      "stripCodeBlocks",
+    ];
+    const changed = revisionFields.some((field) => current[field] !== next[field]);
     saveStoredConfig({ tts: next });
+    if (changed) {
+      this.configRevision += 1;
+    }
     return this.getStatus();
   }
 
@@ -362,8 +405,12 @@ export class TtsService {
     return Number(row?.chars ?? 0);
   }
 
-  private recordUsage(provider: TtsProviderId, tier: TtsVoiceTier, chars: number): void {
-    const month = currentUtcMonth();
+  private recordUsage(
+    provider: TtsProviderId,
+    tier: TtsVoiceTier,
+    chars: number,
+    month = currentUtcMonth(),
+  ): void {
     const now = Date.now();
     this.db
       .prepare(
@@ -375,6 +422,125 @@ export class TtsService {
            updated_at = excluded.updated_at`,
       )
       .run(month, provider, tier, chars, now);
+  }
+
+  private reservationKey(month: string, provider: TtsProviderId, tier: TtsVoiceTier): string {
+    return `${month}:${provider}:${tier}`;
+  }
+
+  private getCommittedPlusReserved(
+    month: string,
+    provider: TtsProviderId,
+    tier: TtsVoiceTier,
+  ): number {
+    const reserved = this.reservedChars.get(this.reservationKey(month, provider, tier)) ?? 0;
+    return this.getTierCharsForMonth(provider, tier, month) + reserved;
+  }
+
+  /**
+   * Synchronously reserve quota for an in-flight synthesis. Must not contain
+   * any `await`; returns an idempotent release callback, or null if over limit.
+   */
+  private tryReserveQuota(
+    month: string,
+    provider: TtsProviderId,
+    tier: TtsVoiceTier,
+    chars: number,
+    limit: number,
+  ): (() => void) | null {
+    const key = this.reservationKey(month, provider, tier);
+    const reserved = this.reservedChars.get(key) ?? 0;
+    const committed = this.getTierCharsForMonth(provider, tier, month);
+    if (committed + reserved + chars > limit) return null;
+    this.reservedChars.set(key, reserved + chars);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = (this.reservedChars.get(key) ?? 0) - chars;
+      if (remaining > 0) this.reservedChars.set(key, remaining);
+      else this.reservedChars.delete(key);
+    };
+  }
+
+  private prunePlans(now = Date.now()): void {
+    for (const [planId, plan] of this.plans) {
+      if (now - plan.createdAt > PLAN_TTL_MS) {
+        this.plans.delete(planId);
+      }
+    }
+  }
+
+  private storePlan(plan: StoredPlan): void {
+    this.prunePlans();
+    while (this.plans.size >= MAX_STORED_PLANS) {
+      const oldest = this.plans.keys().next().value;
+      if (!oldest) break;
+      this.plans.delete(oldest);
+    }
+    this.plans.set(plan.planId, plan);
+  }
+
+  private getStoredPlan(planId: string): StoredPlan | undefined {
+    const now = Date.now();
+    this.prunePlans(now);
+    const plan = this.plans.get(planId);
+    if (!plan) return undefined;
+    if (now - plan.createdAt > PLAN_TTL_MS) {
+      this.plans.delete(planId);
+      return undefined;
+    }
+    return plan;
+  }
+
+  private readCachedAudio(
+    cachePath: string,
+    meta: {
+      contentType: "audio/mpeg" | "audio/wav";
+      voice: string;
+      provider: TtsProviderId;
+      tier: TtsVoiceTier;
+      chars: number;
+      fallbackFrom?: string;
+    },
+  ): SynthesizeResult | null {
+    try {
+      const st = fs.statSync(cachePath);
+      if (!st.isFile() || st.size <= 0) return null;
+      const t0 = Date.now();
+      const audio = fs.readFileSync(cachePath);
+      if (audio.length === 0) return null;
+      const now = new Date();
+      try {
+        fs.utimesSync(cachePath, now, now);
+      } catch {
+        // ignore
+      }
+      return {
+        audio,
+        contentType: meta.contentType,
+        voice: meta.voice,
+        provider: meta.provider,
+        tier: meta.tier,
+        chars: meta.chars,
+        cached: true,
+        ...(meta.fallbackFrom ? { fallbackFrom: meta.fallbackFrom } : {}),
+        latencyMs: Date.now() - t0,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private writeCachedAudio(cachePath: string, audio: Buffer): void {
+    try {
+      const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmpPath, audio, { mode: 0o600 });
+      fs.renameSync(tmpPath, cachePath);
+      this.pruneCache();
+    } catch {
+      // non-fatal cache write error
+    }
   }
 
   getCacheStats(): TtsCacheStats {
@@ -530,6 +696,197 @@ export class TtsService {
     }
   }
 
+  private cacheKeyFor(
+    provider: TtsProviderId,
+    modelKey: string,
+    voice: string,
+    speakingRate: number,
+    text: string,
+  ): string {
+    return crypto
+      .createHash("sha256")
+      .update(`${provider}|${modelKey}|${voice}|${speakingRate}|${text}`)
+      .digest("hex");
+  }
+
+  private cachePathFor(key: string, ext: string): string {
+    return path.join(this.cacheDir, `${key}.${ext}`);
+  }
+
+  private cacheFileHasAudio(filePath: string): boolean {
+    try {
+      const st = fs.statSync(filePath);
+      return st.isFile() && st.size > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  planPlayback(opts: {
+    rawText: string;
+    voice?: string;
+    speakingRate?: number;
+  }): TtsPlanResponse {
+    const cfg = this.resolveConfig();
+    if (!cfg.enabled) {
+      throw new TtsServiceError(
+        "TTS đang tắt. Bật trong Settings → Voice / TTS.",
+        412,
+        "TTS_DISABLED",
+      );
+    }
+    if (!cfg.apiKey) {
+      throw new TtsServiceError(
+        "Chưa cấu hình API key TTS. Vào Settings → Voice / TTS để nhập key.",
+        412,
+        "TTS_NOT_CONFIGURED",
+      );
+    }
+
+    const cleaned = cleanMarkdownForSpeech(opts.rawText, {
+      stripCodeBlocks: cfg.stripCodeBlocks,
+    });
+    if (!cleaned) {
+      throw new TtsServiceError(
+        "Nội dung không có chữ để đọc (chỉ có code hoặc ký tự định dạng).",
+        422,
+        "TTS_EMPTY_TEXT",
+      );
+    }
+
+    const requestedVoice = opts.voice?.trim() || cfg.voice;
+    const speakingRate =
+      opts.speakingRate !== undefined ? clampSpeakingRate(opts.speakingRate) : cfg.speakingRate;
+    const ext = cfg.provider === "gemini" ? "wav" : "mp3";
+    const modelKey = cfg.provider === "gemini" ? cfg.geminiModel : "";
+
+    // Gemini stays a single chunk to avoid burning AI Studio RPM/RPD.
+    const chunkTexts =
+      cfg.provider === "gemini" ? [cleaned] : splitTextForStreamingPlayback(cleaned);
+    if (chunkTexts.length === 0) {
+      throw new TtsServiceError(
+        "Nội dung không có chữ để đọc (chỉ có code hoặc ký tự định dạng).",
+        422,
+        "TTS_EMPTY_TEXT",
+      );
+    }
+
+    const chunkChars = chunkTexts.map((t) => countTtsCharacters(t));
+    const totalChars = chunkChars.reduce((sum, n) => sum + n, 0);
+    const month = currentUtcMonth();
+
+    // Resolve effective voice / fallback consistently for ALL chunks up front.
+    let effectiveVoice = requestedVoice;
+    let effectiveTier: TtsVoiceTier =
+      cfg.provider === "gemini" ? "gemini" : inferGoogleCloudVoiceTier(effectiveVoice);
+    let fallbackFrom: string | undefined;
+
+    const requestedKeys = chunkTexts.map((text) =>
+      this.cacheKeyFor(cfg.provider, modelKey, requestedVoice, speakingRate, text),
+    );
+    const requestedPaths = requestedKeys.map((key) => this.cachePathFor(key, ext));
+
+    if (cfg.provider === "google-cloud" && cfg.monthlyCharLimit !== null) {
+      // Identical chunks share a cache key and will only be synthesized once.
+      const seenUncached = new Set<string>();
+      let uncachedChars = 0;
+      chunkTexts.forEach((_text, idx) => {
+        if (this.cacheFileHasAudio(requestedPaths[idx]!)) return;
+        const key = requestedKeys[idx]!;
+        // In-flight chunks are already counted via reservedChars.
+        if (this.inflight.has(key)) return;
+        if (seenUncached.has(key)) return;
+        seenUncached.add(key);
+        uncachedChars += chunkChars[idx]!;
+      });
+      const used = this.getCommittedPlusReserved(month, "google-cloud", effectiveTier);
+      // Cached chunks never consume quota, so replaying a fully cached turn works at cap.
+      const exceedsCap = uncachedChars > 0 && used + uncachedChars > cfg.monthlyCharLimit;
+      if (exceedsCap) {
+        if (effectiveTier === "chirp3-hd" && cfg.autoFallbackToNeural2) {
+          const neuralVoice = pickNeural2FallbackVoice(effectiveVoice);
+          const neuralKeys = chunkTexts.map((text) =>
+            this.cacheKeyFor(cfg.provider, modelKey, neuralVoice, speakingRate, text),
+          );
+          const seenNeuralUncached = new Set<string>();
+          let neuralUncachedChars = 0;
+          chunkTexts.forEach((_text, idx) => {
+            const key = neuralKeys[idx]!;
+            if (this.cacheFileHasAudio(this.cachePathFor(key, ext))) return;
+            // In-flight chunks are already counted via reservedChars.
+            if (this.inflight.has(key)) return;
+            if (seenNeuralUncached.has(key)) return;
+            seenNeuralUncached.add(key);
+            neuralUncachedChars += chunkChars[idx]!;
+          });
+          const neuralUsed = this.getCommittedPlusReserved(month, "google-cloud", "neural2");
+          const neuralExceedsCap =
+            neuralUncachedChars > 0 && neuralUsed + neuralUncachedChars > cfg.monthlyCharLimit;
+          if (!neuralExceedsCap) {
+            fallbackFrom = effectiveVoice;
+            effectiveVoice = neuralVoice;
+            effectiveTier = "neural2";
+          } else {
+            throw new TtsServiceError(
+              `Đã chạm ngưỡng an toàn tháng (${cfg.monthlyCharLimit.toLocaleString("en-US")} ký tự) cho cả Chirp 3 HD và Neural2. Điều chỉnh giới hạn trong Settings → Voice / TTS nếu muốn tiếp tục.`,
+              429,
+              "TTS_MONTHLY_LIMIT",
+            );
+          }
+        } else {
+          throw new TtsServiceError(
+            `Đã chạm ngưỡng an toàn tháng (${cfg.monthlyCharLimit.toLocaleString("en-US")} ký tự) cho tier ${effectiveTier}. Điều chỉnh giới hạn trong Settings → Voice / TTS nếu muốn tiếp tục.`,
+            429,
+            "TTS_MONTHLY_LIMIT",
+          );
+        }
+      }
+    }
+
+    const effectiveKeys =
+      fallbackFrom !== undefined
+        ? chunkTexts.map((text) =>
+            this.cacheKeyFor(cfg.provider, modelKey, effectiveVoice, speakingRate, text),
+          )
+        : requestedKeys;
+
+    const chunks: TtsPlanChunk[] = chunkTexts.map((text, index) => ({
+      index,
+      text,
+      chars: chunkChars[index]!,
+      cached: this.cacheFileHasAudio(this.cachePathFor(effectiveKeys[index]!, ext)),
+    }));
+
+    const planId = crypto.randomUUID();
+    this.storePlan({
+      planId,
+      configRevision: this.configRevision,
+      provider: cfg.provider,
+      voice: effectiveVoice,
+      tier: effectiveTier,
+      speakingRate,
+      geminiModel: cfg.geminiModel,
+      fallbackFrom,
+      chunks: chunkTexts.map((text, index) => ({
+        text,
+        chars: chunkChars[index]!,
+        cacheKey: effectiveKeys[index]!,
+      })),
+      createdAt: Date.now(),
+    });
+
+    return {
+      planId,
+      provider: cfg.provider,
+      voice: effectiveVoice,
+      tier: effectiveTier,
+      speakingRate,
+      totalChars,
+      ...(fallbackFrom ? { fallbackFrom } : {}),
+      chunks,
+    };
+  }
+
   async synthesize(opts: {
     rawText: string;
     voice?: string;
@@ -578,79 +935,68 @@ export class TtsService {
     const ext = cfg.provider === "gemini" ? "wav" : "mp3";
     const contentType: "audio/mpeg" | "audio/wav" =
       cfg.provider === "gemini" ? "audio/wav" : "audio/mpeg";
-    const cacheKey = crypto
-      .createHash("sha256")
-      .update(
-        `${cfg.provider}|${cfg.provider === "gemini" ? cfg.geminiModel : ""}|${effectiveVoice}|${speakingRate}|${cleaned}`,
-      )
-      .digest("hex");
-    const cachePath = path.join(this.cacheDir, `${cacheKey}.${ext}`);
+    const modelKey = cfg.provider === "gemini" ? cfg.geminiModel : "";
+    const cacheKey = this.cacheKeyFor(
+      cfg.provider,
+      modelKey,
+      effectiveVoice,
+      speakingRate,
+      cleaned,
+    );
+    const cachePath = this.cachePathFor(cacheKey, ext);
 
     if (!opts.skipCache && fs.existsSync(cachePath)) {
-      const t0 = Date.now();
-      try {
-        const audio = fs.readFileSync(cachePath);
-        if (audio.length > 0) {
-          // Touch mtime for LRU
-          const now = new Date();
-          try {
-            fs.utimesSync(cachePath, now, now);
-          } catch {
-            // ignore
-          }
-          return {
-            audio,
-            contentType,
-            voice: effectiveVoice,
-            provider: cfg.provider,
-            tier: effectiveTier,
-            chars,
-            cached: true,
-            latencyMs: Date.now() - t0,
-          };
-        }
-      } catch {
-        // fall through to regenerate
-      }
+      const cached = this.readCachedAudio(cachePath, {
+        contentType,
+        voice: effectiveVoice,
+        provider: cfg.provider,
+        tier: effectiveTier,
+        chars,
+      });
+      if (cached) return cached;
     }
 
-    // Deduplicate concurrent identical synthesis requests
+    // Deduplicate concurrent identical synthesis requests (requested voice fast path).
     const inflightExisting = this.inflight.get(cacheKey);
     if (inflightExisting && !opts.skipCache) {
       return inflightExisting;
     }
 
-    // Enforce monthly char cap on Google Cloud TTS (protect free tier)
+    // Resolve fallback first, then dedupe against the effective voice's cache key.
+    const month = currentUtcMonth();
     if (cfg.provider === "google-cloud" && cfg.monthlyCharLimit !== null) {
-      const used = this.getTierCharsForMonth("google-cloud", effectiveTier);
+      const used = this.getCommittedPlusReserved(month, "google-cloud", effectiveTier);
       if (used + chars > cfg.monthlyCharLimit) {
         if (effectiveTier === "chirp3-hd" && cfg.autoFallbackToNeural2) {
-          const neural2Used = this.getTierCharsForMonth("google-cloud", "neural2");
+          const neural2Voice = pickNeural2FallbackVoice(effectiveVoice);
+          const fbKey = this.cacheKeyFor(
+            cfg.provider,
+            modelKey,
+            neural2Voice,
+            speakingRate,
+            cleaned,
+          );
+          const fbPath = this.cachePathFor(fbKey, ext);
+          if (!opts.skipCache) {
+            const fbCached = this.readCachedAudio(fbPath, {
+              contentType,
+              voice: neural2Voice,
+              provider: cfg.provider,
+              tier: "neural2",
+              chars,
+              fallbackFrom: effectiveVoice,
+            });
+            if (fbCached) return fbCached;
+            const fbInflight = this.inflight.get(fbKey);
+            if (fbInflight) {
+              return fbInflight;
+            }
+          }
+          const neural2Used = this.getCommittedPlusReserved(month, "google-cloud", "neural2");
           if (neural2Used + chars <= cfg.monthlyCharLimit) {
             fallbackFrom = effectiveVoice;
-            effectiveVoice = pickNeural2FallbackVoice(effectiveVoice);
+            effectiveVoice = neural2Voice;
             effectiveTier = "neural2";
-            const fbKey = crypto
-              .createHash("sha256")
-              .update(`${cfg.provider}||${effectiveVoice}|${speakingRate}|${cleaned}`)
-              .digest("hex");
-            const fbPath = path.join(this.cacheDir, `${fbKey}.${ext}`);
-            if (!opts.skipCache && fs.existsSync(fbPath)) {
-              const fbAudio = fs.readFileSync(fbPath);
-              if (fbAudio.length > 0) {
-                return {
-                  audio: fbAudio,
-                  contentType,
-                  voice: effectiveVoice,
-                  provider: cfg.provider,
-                  tier: effectiveTier,
-                  chars,
-                  cached: true,
-                  fallbackFrom,
-                  latencyMs: 0,
-                };
-              }
-            }
           } else {
             throw new TtsServiceError(
               `Đã chạm ngưỡng an toàn tháng (${cfg.monthlyCharLimit.toLocaleString("en-US")} ký tự) cho cả Chirp 3 HD và Neural2. Điều chỉnh giới hạn trong Settings → Voice / TTS nếu muốn tiếp tục.`,
@@ -668,77 +1014,254 @@ export class TtsService {
       }
     }
 
-    const work = (async (): Promise<SynthesizeResult> => {
-      const t0 = Date.now();
-      const audio =
-        cfg.provider === "gemini"
-          ? await this.callGeminiTts({
-              apiKey: cfg.apiKey,
-              model: cfg.geminiModel,
-              voice: effectiveVoice,
-              text: cleaned,
-            })
-          : await this.callGoogleCloudTts({
-              apiKey: cfg.apiKey,
-              voice: effectiveVoice,
-              speakingRate,
-              text: cleaned,
-            });
-      const latencyMs = Date.now() - t0;
+    const effectiveCacheKey = this.cacheKeyFor(
+      cfg.provider,
+      modelKey,
+      effectiveVoice,
+      speakingRate,
+      cleaned,
+    );
+    const effectiveInflight = this.inflight.get(effectiveCacheKey);
+    if (effectiveInflight && !opts.skipCache) {
+      return effectiveInflight;
+    }
 
-      this.recordUsage(cfg.provider, effectiveTier, chars);
-
-      // Write cache atomically
-      const finalCacheKey = fallbackFrom
-        ? crypto
-            .createHash("sha256")
-            .update(`${cfg.provider}||${effectiveVoice}|${speakingRate}|${cleaned}`)
-            .digest("hex")
-        : cacheKey;
-      const finalCachePath = path.join(this.cacheDir, `${finalCacheKey}.${ext}`);
-      try {
-        const tmpPath = `${finalCachePath}.${process.pid}.${Date.now()}.tmp`;
-        fs.writeFileSync(tmpPath, audio, { mode: 0o600 });
-        fs.renameSync(tmpPath, finalCachePath);
-        this.pruneCache();
-      } catch {
-        // non-fatal cache write error
+    let releaseReservation: (() => void) | null = null;
+    if (cfg.provider === "google-cloud" && cfg.monthlyCharLimit !== null) {
+      releaseReservation = this.tryReserveQuota(
+        month,
+        "google-cloud",
+        effectiveTier,
+        chars,
+        cfg.monthlyCharLimit,
+      );
+      if (!releaseReservation) {
+        throw new TtsServiceError(
+          `Đã chạm ngưỡng an toàn tháng (${cfg.monthlyCharLimit.toLocaleString("en-US")} ký tự) cho tier ${effectiveTier}. Điều chỉnh giới hạn trong Settings → Voice / TTS nếu muốn tiếp tục.`,
+          429,
+          "TTS_MONTHLY_LIMIT",
+        );
       }
+    }
 
-      this.loggerBus?.log({
-        level: "info",
-        subsystem: "http",
-        event: "tts.synthesized",
-        durationMs: latencyMs,
-        summary: `TTS ${cfg.provider}/${effectiveVoice} (${chars} chars, ${audio.length}B, ${latencyMs}ms)`,
-        data: {
-          provider: cfg.provider,
+    const work = (async (): Promise<SynthesizeResult> => {
+      try {
+        const t0 = Date.now();
+        const audio =
+          cfg.provider === "gemini"
+            ? await this.callGeminiTts({
+                apiKey: cfg.apiKey,
+                model: cfg.geminiModel,
+                voice: effectiveVoice,
+                text: cleaned,
+              })
+            : await this.callGoogleCloudTts({
+                apiKey: cfg.apiKey,
+                voice: effectiveVoice,
+                speakingRate,
+                text: cleaned,
+              });
+        const latencyMs = Date.now() - t0;
+
+        // Commit usage and release the reservation synchronously in the same tick.
+        this.recordUsage(cfg.provider, effectiveTier, chars, month);
+        releaseReservation?.();
+
+        // Write cache atomically under the effective voice's key.
+        this.writeCachedAudio(this.cachePathFor(effectiveCacheKey, ext), audio);
+
+        this.loggerBus?.log({
+          level: "info",
+          subsystem: "http",
+          event: "tts.synthesized",
+          durationMs: latencyMs,
+          summary: `TTS ${cfg.provider}/${effectiveVoice} (${chars} chars, ${audio.length}B, ${latencyMs}ms)`,
+          data: {
+            provider: cfg.provider,
+            voice: effectiveVoice,
+            tier: effectiveTier,
+            chars,
+            bytes: audio.length,
+            ...(fallbackFrom ? { fallbackFrom } : {}),
+          },
+        });
+
+        return {
+          audio,
+          contentType,
           voice: effectiveVoice,
+          provider: cfg.provider,
           tier: effectiveTier,
           chars,
-          bytes: audio.length,
-          ...(fallbackFrom ? { fallbackFrom } : {}),
-        },
-      });
-
-      return {
-        audio,
-        contentType,
-        voice: effectiveVoice,
-        provider: cfg.provider,
-        tier: effectiveTier,
-        chars,
-        cached: false,
-        fallbackFrom,
-        latencyMs,
-      };
+          cached: false,
+          fallbackFrom,
+          latencyMs,
+        };
+      } finally {
+        releaseReservation?.();
+      }
     })();
 
-    this.inflight.set(cacheKey, work);
+    this.inflight.set(effectiveCacheKey, work);
     try {
       return await work;
     } finally {
-      this.inflight.delete(cacheKey);
+      this.inflight.delete(effectiveCacheKey);
+    }
+  }
+
+  async synthesizePlanChunk(opts: { planId: string; chunkIndex: number }): Promise<SynthesizeResult> {
+    const cfg = this.resolveConfig();
+    if (!cfg.enabled) {
+      throw new TtsServiceError(
+        "TTS đang tắt. Bật trong Settings → Voice / TTS.",
+        412,
+        "TTS_DISABLED",
+      );
+    }
+    if (!cfg.apiKey) {
+      throw new TtsServiceError(
+        "Chưa cấu hình API key TTS. Vào Settings → Voice / TTS để nhập key.",
+        412,
+        "TTS_NOT_CONFIGURED",
+      );
+    }
+
+    const plan = this.getStoredPlan(opts.planId);
+    if (!plan) {
+      throw new TtsServiceError(
+        "Kế hoạch đọc đã hết hạn hoặc không tồn tại. Hãy tạo lại kế hoạch.",
+        409,
+        "TTS_PLAN_STALE",
+      );
+    }
+    if (plan.configRevision !== this.configRevision || plan.provider !== cfg.provider) {
+      throw new TtsServiceError(
+        "Cấu hình TTS đã thay đổi sau khi tạo kế hoạch. Hãy tạo lại kế hoạch.",
+        409,
+        "TTS_PLAN_STALE",
+      );
+    }
+
+    const chunkIndex = opts.chunkIndex;
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= plan.chunks.length) {
+      throw new TtsServiceError("Chỉ số đoạn TTS không hợp lệ.", 400, "TTS_INVALID_CHUNK");
+    }
+    const chunk = plan.chunks[chunkIndex]!;
+
+    // Everything below is locked by the plan: provider, voice, tier, rate, model, text.
+    const provider = plan.provider;
+    const voice = plan.voice;
+    const tier = plan.tier;
+    const speakingRate = plan.speakingRate;
+    const geminiModel = plan.geminiModel;
+    const fallbackFrom = plan.fallbackFrom;
+    const ext = provider === "gemini" ? "wav" : "mp3";
+    const contentType: "audio/mpeg" | "audio/wav" =
+      provider === "gemini" ? "audio/wav" : "audio/mpeg";
+    const cachePath = this.cachePathFor(chunk.cacheKey, ext);
+
+    // Cache hits bypass quota and never switch voice mid-plan.
+    if (fs.existsSync(cachePath)) {
+      const cached = this.readCachedAudio(cachePath, {
+        contentType,
+        voice,
+        provider,
+        tier,
+        chars: chunk.chars,
+        fallbackFrom,
+      });
+      if (cached) return cached;
+    }
+
+    const inflightExisting = this.inflight.get(chunk.cacheKey);
+    if (inflightExisting) {
+      return inflightExisting;
+    }
+
+    const month = currentUtcMonth();
+    let releaseReservation: (() => void) | null = null;
+    if (provider === "google-cloud" && cfg.monthlyCharLimit !== null) {
+      releaseReservation = this.tryReserveQuota(
+        month,
+        provider,
+        tier,
+        chunk.chars,
+        cfg.monthlyCharLimit,
+      );
+      if (!releaseReservation) {
+        throw new TtsServiceError(
+          `Đã chạm ngưỡng an toàn tháng (${cfg.monthlyCharLimit.toLocaleString("en-US")} ký tự) cho tier ${tier}. Điều chỉnh giới hạn trong Settings → Voice / TTS nếu muốn tiếp tục.`,
+          429,
+          "TTS_MONTHLY_LIMIT",
+        );
+      }
+    }
+
+    const work = (async (): Promise<SynthesizeResult> => {
+      try {
+        const t0 = Date.now();
+        const audio =
+          provider === "gemini"
+            ? await this.callGeminiTts({
+                apiKey: cfg.apiKey,
+                model: geminiModel,
+                voice,
+                text: chunk.text,
+              })
+            : await this.callGoogleCloudTts({
+                apiKey: cfg.apiKey,
+                voice,
+                speakingRate,
+                text: chunk.text,
+              });
+        const latencyMs = Date.now() - t0;
+
+        // Commit usage and release the reservation synchronously in the same tick.
+        this.recordUsage(provider, tier, chunk.chars, month);
+        releaseReservation?.();
+
+        this.writeCachedAudio(cachePath, audio);
+
+        this.loggerBus?.log({
+          level: "info",
+          subsystem: "http",
+          event: "tts.synthesized",
+          durationMs: latencyMs,
+          summary: `TTS ${provider}/${voice} (${chunk.chars} chars, ${audio.length}B, ${latencyMs}ms)`,
+          data: {
+            provider,
+            voice,
+            tier,
+            chars: chunk.chars,
+            bytes: audio.length,
+            planId: plan.planId,
+            chunkIndex,
+            ...(fallbackFrom ? { fallbackFrom } : {}),
+          },
+        });
+
+        return {
+          audio,
+          contentType,
+          voice,
+          provider,
+          tier,
+          chars: chunk.chars,
+          cached: false,
+          fallbackFrom,
+          latencyMs,
+        };
+      } finally {
+        releaseReservation?.();
+      }
+    })();
+
+    this.inflight.set(chunk.cacheKey, work);
+    try {
+      return await work;
+    } finally {
+      this.inflight.delete(chunk.cacheKey);
     }
   }
 
@@ -773,25 +1296,49 @@ export class TtsService {
     const tier: TtsVoiceTier =
       provider === "gemini" ? "gemini" : inferGoogleCloudVoiceTier(voice);
 
-    const t0 = Date.now();
-    const audio =
-      provider === "gemini"
-        ? await this.callGeminiTts({ apiKey, model: geminiModel, voice, text })
-        : await this.callGoogleCloudTts({ apiKey, voice, speakingRate, text });
-    const latencyMs = Date.now() - t0;
+    const month = currentUtcMonth();
+    let releaseReservation: (() => void) | null = null;
+    if (provider === "google-cloud" && cfg.monthlyCharLimit !== null) {
+      releaseReservation = this.tryReserveQuota(
+        month,
+        provider,
+        tier,
+        chars,
+        cfg.monthlyCharLimit,
+      );
+      if (!releaseReservation) {
+        throw new TtsServiceError(
+          `Đã chạm ngưỡng an toàn tháng (${cfg.monthlyCharLimit.toLocaleString("en-US")} ký tự) cho tier ${tier}. Điều chỉnh giới hạn trong Settings → Voice / TTS nếu muốn tiếp tục.`,
+          429,
+          "TTS_MONTHLY_LIMIT",
+        );
+      }
+    }
 
-    this.recordUsage(provider, tier, chars);
+    try {
+      const t0 = Date.now();
+      const audio =
+        provider === "gemini"
+          ? await this.callGeminiTts({ apiKey, model: geminiModel, voice, text })
+          : await this.callGoogleCloudTts({ apiKey, voice, speakingRate, text });
+      const latencyMs = Date.now() - t0;
 
-    return {
-      audio,
-      contentType: provider === "gemini" ? "audio/wav" : "audio/mpeg",
-      voice,
-      provider,
-      tier,
-      chars,
-      cached: false,
-      latencyMs,
-    };
+      this.recordUsage(provider, tier, chars, month);
+      releaseReservation?.();
+
+      return {
+        audio,
+        contentType: provider === "gemini" ? "audio/wav" : "audio/mpeg",
+        voice,
+        provider,
+        tier,
+        chars,
+        cached: false,
+        latencyMs,
+      };
+    } finally {
+      releaseReservation?.();
+    }
   }
 
   private async callGoogleCloudTts(params: {

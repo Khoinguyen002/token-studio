@@ -1,11 +1,12 @@
 import type { Hono } from "hono";
 import {
+  PlanTtsBodySchema,
   SynthesizeTtsBodySchema,
   TestTtsBodySchema,
   TtsProviderIdSchema,
   UpdateTtsConfigBodySchema,
 } from "@studio/protocol";
-import { TtsServiceError } from "../tts/service.js";
+import { TtsServiceError, type SynthesizeResult } from "../tts/service.js";
 import type { ServerDeps } from "./deps.js";
 
 function handleTtsError(err: unknown): { status: number; body: { error: string; code?: string } } {
@@ -88,9 +89,9 @@ export function registerTtsRoutes(app: Hono, deps: ServerDeps): void {
     }
   });
 
-  app.post("/api/tts/synthesize", async (c) => {
+  app.post("/api/tts/plan", async (c) => {
     const raw = await c.req.json().catch(() => null);
-    const parsed = SynthesizeTtsBodySchema.safeParse(raw);
+    const parsed = PlanTtsBodySchema.safeParse(raw);
     if (!parsed.success) {
       return c.json(
         { error: parsed.error.issues[0]?.message || "Thiếu nội dung cần đọc." },
@@ -108,11 +109,50 @@ export function registerTtsRoutes(app: Hono, deps: ServerDeps): void {
     }
 
     try {
-      const result = await ttsService.synthesize({
+      const plan = ttsService.planPlayback({
         rawText,
         voice: parsed.data.voice,
         speakingRate: parsed.data.speakingRate,
       });
+      return c.json(plan);
+    } catch (err) {
+      const { status, body } = handleTtsError(err);
+      return c.json(body, status as 400);
+    }
+  });
+
+  app.post("/api/tts/synthesize", async (c) => {
+    const raw = await c.req.json().catch(() => null);
+    const parsed = SynthesizeTtsBodySchema.safeParse(raw);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message || "Thiếu nội dung cần đọc." },
+        400,
+      );
+    }
+
+    try {
+      let result: SynthesizeResult;
+      if (parsed.data.planId !== undefined && parsed.data.chunkIndex !== undefined) {
+        result = await ttsService.synthesizePlanChunk({
+          planId: parsed.data.planId,
+          chunkIndex: parsed.data.chunkIndex,
+        });
+      } else {
+        let rawText = parsed.data.text ?? "";
+        if (!rawText && parsed.data.sessionId && parsed.data.turnId) {
+          const turn = repo.getTurnById(parsed.data.sessionId, parsed.data.turnId);
+          if (!turn) {
+            return c.json({ error: "Không tìm thấy turn cần đọc.", code: "TURN_NOT_FOUND" }, 404);
+          }
+          rawText = turn.text ?? "";
+        }
+        result = await ttsService.synthesize({
+          rawText,
+          voice: parsed.data.voice,
+          speakingRate: parsed.data.speakingRate,
+        });
+      }
       const headers: Record<string, string> = {
         "Content-Type": result.contentType,
         "Content-Length": String(result.audio.length),
