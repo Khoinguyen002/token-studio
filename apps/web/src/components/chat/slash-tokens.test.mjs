@@ -131,44 +131,15 @@ test("joinSerializedParts maintains valid whitespace around inline chips without
   );
 });
 
-test("findChipForBackspace matches chip edge and single auto-trailing space for 1-keypress deletion", () => {
-  const commands = [
-    {
-      id: "skill:sprint-release",
-      command: "/sprint-release",
-      label: "sprint-release",
-      kind: "skill",
-      description: "Sprint release audit",
-      source: "project",
-      loadMode: "on-demand",
-    },
-  ];
-  const lookup = buildSlashCommandLookup(commands);
-
-  const onlyBadge = "/sprint-release ";
-  const segs1 = tokenizeDraftWithSlashCommands(onlyBadge, lookup, null);
-  assert.equal(findChipForBackspace(15, onlyBadge, segs1)?.text, "/sprint-release");
-  const hit1 = findChipForBackspace(16, onlyBadge, segs1);
-  assert.equal(hit1?.text, "/sprint-release");
-  assert.deepEqual(removeSlashTokenRange(onlyBadge, hit1.start, hit1.end), {
-    nextDraft: "",
-    nextCaret: 0,
-  });
-
-  const withBody = "/sprint-release hello";
-  const segs2 = tokenizeDraftWithSlashCommands(withBody, lookup, null);
-  const hit2 = findChipForBackspace(16, withBody, segs2);
-  assert.equal(hit2?.text, "/sprint-release");
-  assert.deepEqual(removeSlashTokenRange(withBody, hit2.start, hit2.end), {
-    nextDraft: "hello",
-    nextCaret: 0,
-  });
-
-  const twoSpaces = "/sprint-release  ";
-  const segs3 = tokenizeDraftWithSlashCommands(twoSpaces, lookup, null);
-  assert.equal(findChipForBackspace(17, twoSpaces, segs3), undefined);
-
-  const afterText = "/sprint-release a";
-  const segs4 = tokenizeDraftWithSlashCommands(afterText, lookup, null);
-  assert.equal(findChipForBackspace(17, afterText, segs4), undefined);
+test("Backspace deletes a chip only at its edge, never across a separator", () => {
+  const command = "/subagent";
+  const lookup = buildSlashCommandLookup([{ ...SAMPLE_COMMANDS[0], command }]);
+  for (const suffix of [" ", "  ", " hello", " đ"]) {
+    const draft = command + suffix;
+    const segments = tokenizeDraftWithSlashCommands(draft, lookup, null);
+    assert.equal(findChipForBackspace(command.length, draft, segments)?.text, command);
+    for (let pos = command.length + 1; pos <= draft.length; pos++) {
+      assert.equal(findChipForBackspace(pos, draft, segments), undefined);
+    }
+  }
 });

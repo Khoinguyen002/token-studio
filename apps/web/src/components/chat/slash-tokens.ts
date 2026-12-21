@@ -141,10 +141,11 @@ export function findChipForBackspace(
   draft: string,
   segments: DraftSegment[],
 ): Extract<DraftSegment, { type: "chip" }> | undefined {
+  // IMEs can send Backspace while replacing text. Let the browser delete
+  // the separator normally until the caret is directly against the chip.
   return segments.find(
     (s): s is Extract<DraftSegment, { type: "chip" }> =>
-      s.type === "chip" &&
-      (s.end === caretOffset || (s.end + 1 === caretOffset && draft[s.end] === " ")),
+      s.type === "chip" && s.end === caretOffset && draft.slice(s.start, s.end) === s.text,
   );
 }
 
