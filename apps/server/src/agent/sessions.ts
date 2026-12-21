@@ -1130,16 +1130,25 @@ export class AgentSessionManager {
     const defaults = this.getRuntimeDefaults?.();
     const peek = this.repo.listQueuedMessages(sessionId)[0];
     if (!peek) return;
-    if (peek.adapterId === "codex" && this.taskServices?.openAiCompatService) {
-      if (!peek.accountId && !this.taskServices.openAiCompatService.isConfigured()) {
+    // User-queued messages follow the session's CURRENT provider/model selection:
+    // the picker can be switched while a turn is running, and that choice applies
+    // to the next turn (including a queued one). Non-user triggers (subagent/wakeup)
+    // keep the snapshot captured when they were enqueued.
+    const peekFollowsSession = !peek.trigger || peek.trigger === "user";
+    const peekAdapterId = peekFollowsSession ? session.adapterId : peek.adapterId;
+    const peekAccountId = peekFollowsSession
+      ? (session.accountId ?? null)
+      : (peek.accountId ?? null);
+    if (peekAdapterId === "codex" && this.taskServices?.openAiCompatService) {
+      if (!peekAccountId && !this.taskServices.openAiCompatService.isConfigured()) {
         return;
       }
-    } else if (requiresTokenPlanKey(peek.adapterId) && !defaults?.apiKey) {
+    } else if (requiresTokenPlanKey(peekAdapterId) && !defaults?.apiKey) {
       return;
     }
     if (
-      peek.adapterId === "claude-code" &&
-      !peek.accountId &&
+      peekAdapterId === "claude-code" &&
+      !peekAccountId &&
       !this.taskServices?.claudeCodeService?.isConfigured()
     ) {
       return;
@@ -1147,8 +1156,16 @@ export class AgentSessionManager {
     const next = this.repo.popNextQueuedMessage(sessionId);
     if (!next) return;
     this.broadcastQueueUpdated(sessionId);
-    const resolvedQueuedThinking =
-      next.thinkingLevel !== undefined
+    const followsSession = !next.trigger || next.trigger === "user";
+    const nextAdapterId = followsSession ? session.adapterId : next.adapterId;
+    const nextAccountId = followsSession
+      ? (session.accountId ?? undefined)
+      : (next.accountId ?? undefined);
+    const nextModel = followsSession ? session.model : next.model;
+    const nextPermissionMode = followsSession ? session.permissionMode : next.permissionMode;
+    const resolvedQueuedThinking = followsSession
+      ? (session.thinkingLevel ?? undefined)
+      : next.thinkingLevel !== undefined
         ? (next.thinkingLevel ?? undefined)
         : engineFamily(next.adapterId) === engineFamily(session.adapterId)
           ? session.thinkingLevel
@@ -1157,11 +1174,11 @@ export class AgentSessionManager {
       {
         sessionId,
         prompt: next.prompt,
-        adapterId: next.adapterId,
-        accountId: next.accountId ?? undefined,
-        model: next.model,
+        adapterId: nextAdapterId,
+        accountId: nextAccountId,
+        model: nextModel,
         thinkingLevel: resolvedQueuedThinking,
-        permissionMode: next.permissionMode,
+        permissionMode: nextPermissionMode,
         trigger: next.trigger ?? "user",
         apiKey: defaults?.apiKey ?? "",
         globalSystemPrompt: defaults?.globalSystemPrompt,
@@ -3811,17 +3828,24 @@ export class AgentSessionManager {
           this.broadcastQueueUpdated(session.id);
           const defaults = this.getRuntimeDefaults?.();
           const latestSession = this.repo.getSession(session.id) ?? session;
+          const followsSession = !taken.trigger || taken.trigger === "user";
           void this.runTurn(
             {
               sessionId: session.id,
               prompt: taken.prompt,
-              adapterId: taken.adapterId,
-              model: taken.model,
-              thinkingLevel:
-                engineFamily(taken.adapterId) === engineFamily(latestSession.adapterId)
+              adapterId: followsSession ? latestSession.adapterId : taken.adapterId,
+              accountId: followsSession
+                ? (latestSession.accountId ?? undefined)
+                : (taken.accountId ?? undefined),
+              model: followsSession ? latestSession.model : taken.model,
+              thinkingLevel: followsSession
+                ? (latestSession.thinkingLevel ?? undefined)
+                : engineFamily(taken.adapterId) === engineFamily(latestSession.adapterId)
                   ? latestSession.thinkingLevel
                   : undefined,
-              permissionMode: taken.permissionMode,
+              permissionMode: followsSession
+                ? latestSession.permissionMode
+                : taken.permissionMode,
               trigger: taken.trigger ?? "user",
               apiKey: defaults?.apiKey ?? "",
               globalSystemPrompt: defaults?.globalSystemPrompt,

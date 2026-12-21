@@ -620,7 +620,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", session_id: "c1
   }
 });
 
-test("DB v21 migration, legacy Claude handover ('default'), queue profile snapshot, PATCH 409, and subagent multi-profile resolution", async () => {
+test("DB v21 migration, legacy Claude handover ('default'), mid-turn PATCH switch + queue follows session prefs, and subagent multi-profile resolution", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ts-claude-e2e-"));
   const prevConfigDir = process.env.STUDIO_CONFIG_DIR;
   process.env.STUDIO_CONFIG_DIR = root;
@@ -858,7 +858,7 @@ test("DB v21 migration, legacy Claude handover ('default'), queue profile snapsh
     assert.equal(afterUpdate?.externalSessionId, undefined);
     assert.equal(afterUpdate?.externalSessionAccountId, "__invalidated__:openrouter");
 
-    // 3. Queue snapshots accountId & thinkingLevel across active turn + PATCH 409 lock
+    // 3. Queue follows current session prefs; mid-turn PATCH switch applies to the next (queued) turn
     const activeSess = repo.createSession({
       kind: "conversation",
       projectId: null,
@@ -898,24 +898,32 @@ test("DB v21 migration, legacy Claude handover ('default'), queue profile snapsh
       permissionMode: "acceptEdits",
     });
 
-    // PATCH switching Claude account while active must fail 409
-    const patch409 = await app.request(`/api/sessions/${activeSess.id}`, {
+    // PATCH switching Claude account while active succeeds (applies to the next turn;
+    // the in-flight turn keeps its own Stali + high snapshot)
+    const patchActive = await app.request(`/api/sessions/${activeSess.id}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ accountId: "openrouter" }),
     });
-    assert.equal(patch409.status, 409);
+    assert.equal(patchActive.status, 200);
+    const patchActiveBody = await patchActive.json();
+    assert.equal(patchActiveBody.session.accountId, "openrouter");
+    assert.equal(patchActiveBody.session.thinkingLevel, undefined);
 
-    // Release active turn -> queued turn runs with snapshotted Stali + high
+    // Release active turn -> active turn ran Stali + high, queued turn uses the NEW selection (OpenRouter)
     releaseFirstTurn();
     await activeTurnPromise;
-    await waitUntil(() => adapterCalls.some((c) => c.prompt === "queued-for-stali"));
+    await waitUntil(() => adapterCalls.some((c) => c.prompt.includes("queued-for-stali")));
     await waitUntil(() => !sessionManager.isSessionActive(activeSess.id));
-    const queuedCall = adapterCalls.find((c) => c.prompt === "queued-for-stali");
-    assert.equal(queuedCall?.claudeProfileId, "stali");
-    assert.equal(queuedCall?.thinkingLevel, "high");
+    const activeCall = adapterCalls.find((c) => c.prompt === "hold-active");
+    assert.equal(activeCall?.claudeProfileId, "stali");
+    assert.equal(activeCall?.thinkingLevel, "high");
+    const queuedCall = adapterCalls.find((c) => c.prompt.includes("queued-for-stali"));
+    assert.equal(queuedCall?.claudeProfileId, "openrouter");
+    assert.equal(queuedCall?.thinkingLevel, undefined);
 
-    // Enqueue referencing deleted/missing profile -> fails explicitly instead of silently falling back
+    // Non-user triggers keep their snapshot: enqueue referencing a deleted/missing profile
+    // fails explicitly instead of silently falling back
     sessionManager.enqueueMessage({
       sessionId: activeSess.id,
       prompt: "missing-profile-msg",
@@ -923,6 +931,7 @@ test("DB v21 migration, legacy Claude handover ('default'), queue profile snapsh
       accountId: "deleted-profile",
       model: "claude-sonnet-4-6",
       permissionMode: "acceptEdits",
+      trigger: "subagent",
     });
     await waitUntil(() => errors.some((e) => e.code === "CLAUDE_CODE_PROFILE_NOT_FOUND"));
 

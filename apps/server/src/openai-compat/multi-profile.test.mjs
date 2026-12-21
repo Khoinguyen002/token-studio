@@ -563,7 +563,7 @@ console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, 
   }
 });
 
-test("DB v22 migration, legacy Codex handover ('default'), queue profile snapshot, PATCH 409, post-abort suppression, and subagent resolution", async () => {
+test("DB v22 migration, legacy Codex handover ('default'), mid-turn PATCH switch + queue follows session prefs, post-abort suppression, and subagent resolution", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ts-oai-integ-"));
   const dbPath = path.join(root, "studio.db");
   const prevConfigDir = process.env.STUDIO_CONFIG_DIR;
@@ -834,7 +834,7 @@ test("DB v22 migration, legacy Codex handover ('default'), queue profile snapsho
     assert.equal(adapterCalls[0].openaiCompatProfileId, "openrouter");
     assert.ok(adapterCalls[0].prompt.includes("Original codex request"));
 
-    // 3. Queue snapshots accountId + thinkingLevel across active turn + PATCH 409 lock
+    // 3. Queue follows current session prefs; mid-turn PATCH switch applies to the next (queued) turn
     const activeSess = repo.createSession({
       kind: "conversation",
       projectId: null,
@@ -873,22 +873,31 @@ test("DB v22 migration, legacy Codex handover ('default'), queue profile snapsho
       permissionMode: "acceptEdits",
     });
 
-    const patch409 = await app.request(`/api/sessions/${activeSess.id}`, {
+    // PATCH switching OpenAI Compat profile while active succeeds (applies to the next turn;
+    // the in-flight turn keeps its own Alibaba + high snapshot)
+    const patchActive = await app.request(`/api/sessions/${activeSess.id}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ accountId: "openrouter" }),
     });
-    assert.equal(patch409.status, 409);
+    assert.equal(patchActive.status, 200);
+    const patchActiveBody = await patchActive.json();
+    assert.equal(patchActiveBody.session.accountId, "openrouter");
+    assert.equal(patchActiveBody.session.thinkingLevel, undefined);
 
     releaseFirstTurn();
     await activeTurnPromise;
-    await waitUntil(() => adapterCalls.some((c) => c.prompt === "queued-for-alibaba"));
+    await waitUntil(() => adapterCalls.some((c) => c.prompt.includes("queued-for-alibaba")));
     await waitUntil(() => !sessionManager.isSessionActive(activeSess.id));
-    const queuedCall = adapterCalls.find((c) => c.prompt === "queued-for-alibaba");
-    assert.equal(queuedCall?.openaiCompatProfileId, "alibaba");
-    assert.equal(queuedCall?.thinkingLevel, "high");
+    const activeCall = adapterCalls.find((c) => c.prompt === "hold-active");
+    assert.equal(activeCall?.openaiCompatProfileId, "alibaba");
+    assert.equal(activeCall?.thinkingLevel, "high");
+    const queuedCall = adapterCalls.find((c) => c.prompt.includes("queued-for-alibaba"));
+    assert.equal(queuedCall?.openaiCompatProfileId, "openrouter");
+    assert.equal(queuedCall?.thinkingLevel, undefined);
 
-    // Missing profile enqueue fails explicitly with OPENAI_COMPAT_PROFILE_NOT_FOUND
+    // Non-user triggers keep their snapshot: missing profile enqueue fails explicitly
+    // with OPENAI_COMPAT_PROFILE_NOT_FOUND
     sessionManager.enqueueMessage({
       sessionId: activeSess.id,
       prompt: "missing-profile-msg",
@@ -896,6 +905,7 @@ test("DB v22 migration, legacy Codex handover ('default'), queue profile snapsho
       accountId: "deleted-profile",
       model: "qwen4-max-preview",
       permissionMode: "acceptEdits",
+      trigger: "subagent",
     });
     await waitUntil(() => errors.some((e) => e.code === "OPENAI_COMPAT_PROFILE_NOT_FOUND"));
 

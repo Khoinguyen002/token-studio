@@ -382,7 +382,7 @@ test("cross-provider switch hands over transcript, supports codex-openai cross-a
   }
 });
 
-test("PATCH /api/sessions/:id allows cross-provider switch when idle and rejects with 409 while active", async () => {
+test("PATCH /api/sessions/:id allows cross-provider/account switch while a turn is active (applies to next turn) and rejects with 409 during compaction", async () => {
   const env = createTestHarness();
   try {
     // Seed a completed turn on agy-acp with permissionMode=default and thinkingLevel=high
@@ -412,6 +412,7 @@ test("PATCH /api/sessions/:id allows cross-provider switch when idle and rejects
     });
 
     let active = false;
+    let compacting = false;
     const app = new Hono();
     registerSessionRoutes(app, {
       config: {
@@ -422,6 +423,7 @@ test("PATCH /api/sessions/:id allows cross-provider switch when idle and rejects
       sfClient: { getNode: async () => ({ id: "test-node", name: "test-node" }) },
       sessionManager: {
         isSessionActive: () => active,
+        isSessionCompacting: () => compacting,
         enrichSessionSummary: (s) => s,
         broadcastEvent: () => {},
       },
@@ -429,16 +431,26 @@ test("PATCH /api/sessions/:id allows cross-provider switch when idle and rejects
       modelCatalog: { list: () => [] },
     });
 
-    // While active -> 409
+    // While a turn is active -> 200; prefs switch immediately for the NEXT turn,
+    // active turn keeps its own snapshot. permissionMode/thinkingLevel normalized,
+    // lazy handover leaves externalSessionId owned by agy-acp until a turn runs.
     active = true;
-    const res409 = await app.request(`/api/sessions/${env.session.id}`, {
+    const resActive = await app.request(`/api/sessions/${env.session.id}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ adapterId: "codex", model: "glm-5.3" }),
     });
-    assert.equal(res409.status, 409);
+    assert.equal(resActive.status, 200);
+    const activeBody = await resActive.json();
+    assert.equal(activeBody.session.adapterId, "codex");
+    assert.equal(activeBody.session.model, "glm-5.3");
+    assert.equal(activeBody.session.permissionMode, "acceptEdits");
+    assert.equal(activeBody.session.thinkingLevel, undefined);
+    assert.equal(activeBody.session.accountId, undefined);
+    assert.equal(activeBody.session.externalSessionId, "agy-ext-seed");
+    assert.equal(activeBody.session.externalSessionAdapterId, "agy-acp");
 
-    // While idle -> 200, normalizes permissionMode & thinkingLevel, preserves externalSessionId
+    // While idle -> 200, same normalization & lazy handover behavior
     active = false;
     const res200 = await app.request(`/api/sessions/${env.session.id}`, {
       method: "PATCH",
@@ -456,14 +468,26 @@ test("PATCH /api/sessions/:id allows cross-provider switch when idle and rejects
     assert.equal(body.session.externalSessionId, "agy-ext-seed");
     assert.equal(body.session.externalSessionAdapterId, "agy-acp");
 
-    // Codex account switch while active -> 409
+    // Codex account switch while active -> 200 (applies to next turn)
     active = true;
-    const resAcc409 = await app.request(`/api/sessions/${env.session.id}`, {
+    const resAccActive = await app.request(`/api/sessions/${env.session.id}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ accountId: "codex-acc-2" }),
     });
-    assert.equal(resAcc409.status, 409);
+    assert.equal(resAccActive.status, 200);
+    const accBody = await resAccActive.json();
+    assert.equal(accBody.session.accountId, "codex-acc-2");
+
+    // While compacting -> 409
+    active = false;
+    compacting = true;
+    const resCompact409 = await app.request(`/api/sessions/${env.session.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ adapterId: "codex", model: "glm-5.3" }),
+    });
+    assert.equal(resCompact409.status, 409);
   } finally {
     await env.cleanup();
   }

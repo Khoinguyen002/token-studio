@@ -375,14 +375,14 @@ function InlineEffortSelect({
   value,
   options,
   selected,
-  disabled,
+  disabled = false,
   ariaLabel,
   onChange,
 }: {
   value: string;
   options: Array<{ value: string; name: string; description?: string }>;
   selected: boolean;
-  disabled: boolean;
+  disabled?: boolean;
   ariaLabel: string;
   onChange: (nextValue: string) => void;
 }) {
@@ -648,7 +648,6 @@ export const ChatComposer = memo(function ChatComposer({
   const isClaudeCode = adapterId === "claude-code";
   const isTokenPlan = !isAgyAcp && !isCodexOpenAi && !isClaudeCode;
   const isOpenAiCompat = isTokenPlan;
-  const engineSwitchBlocked = isRunning;
   const lastTurn =
     session.turns.length > 0 ? session.turns[session.turns.length - 1] : undefined;
   const threadOwnerAdapter = normalizeComposerAdapter(
@@ -1131,12 +1130,7 @@ export const ChatComposer = memo(function ChatComposer({
   const handleComposerUpdateOrchestrator = async (patch: AgyOrchestratorUpdateBody) => {
     if (!onUpdateAgyOrchestrator) return;
     await onUpdateAgyOrchestrator(patch);
-    if (
-      isAgyAcp &&
-      isAgyOrchestratorModel(model) &&
-      !engineSwitchBlocked &&
-      patch.planner !== undefined
-    ) {
+    if (isAgyAcp && isAgyOrchestratorModel(model) && patch.planner !== undefined) {
       const nextConfig = {
         planner: patch.planner,
         executor: patch.executor ?? agyNodeStatus?.orchestrator?.executor ?? "",
@@ -2999,9 +2993,7 @@ export const ChatComposer = memo(function ChatComposer({
                   <div className="flex-1 min-h-0 flex flex-col overflow-hidden px-3 sm:px-4 py-2.5">
                     {!isSubagentPicker && (viewingOtherProviderWithHistory ? (
                       <div className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-agy-secondary-surface/55 border border-agy-secondary/25 text-[10.5px] text-coastal-200/95 leading-snug shrink-0">
-                        {engineSwitchBlocked
-                          ? "Đang chạy turn — chờ hoàn tất để đổi provider."
-                          : "Đổi provider sẽ tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới."}
+                        Đổi provider sẽ áp dụng từ turn sau và tự động chuyển tiếp ngữ cảnh các turn trước sang luồng mới.
                       </div>
                     ) : (
                       session.turnCount > 0 &&
@@ -3090,7 +3082,6 @@ export const ChatComposer = memo(function ChatComposer({
                                   subagentTarget.model === m.id &&
                                   (subagentTarget.accountId ?? activeCodexAccountId) === activeCodexAccountId
                                 : isCodexOpenAi && m.id === model;
-                              const disabled = !isSubagentPicker && engineSwitchBlocked && !isCodexOpenAi;
                               const levels = m.thinkingLevels ?? [];
                               const codexRowDefault =
                                 resolveConfiguredThinking(
@@ -3135,17 +3126,11 @@ export const ChatComposer = memo(function ChatComposer({
                                     selected
                                       ? "bg-white/[0.08] text-zinc-50 font-medium"
                                       : "text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100",
-                                    disabled && "opacity-45",
                                   )}
                                 >
                                   <button
                                     type="button"
-                                    disabled={disabled}
-                                    title={
-                                      disabled
-                                        ? "Đang chạy turn — chờ hoàn tất để chuyển sang Codex"
-                                        : m.description
-                                    }
+                                    title={m.description}
                                     onClick={() => selectCodexOpenAiModel(m)}
                                     className="flex-1 min-w-0 h-full inline-flex items-center pl-[12px] pr-1 text-left text-[12px] font-medium truncate outline-none rounded-l-full focus-visible:ring-2 focus-visible:ring-agy-accent/40 disabled:pointer-events-none"
                                   >
@@ -3157,7 +3142,6 @@ export const ChatComposer = memo(function ChatComposer({
                                         value={rowEffortValue}
                                         options={levels}
                                         selected={selected}
-                                        disabled={disabled}
                                         ariaLabel={`Reasoning effort cho ${m.label}`}
                                         onChange={(val) => selectCodexOpenAiModel(m, val)}
                                       />
@@ -3294,7 +3278,6 @@ export const ChatComposer = memo(function ChatComposer({
                                 const m = entry.model;
                                 if (entry.kind === "orchestrator") {
                                   const selected = orchSelected;
-                                  const disabled = !isSubagentPicker && engineSwitchBlocked && !isAgyAcp;
                                   return (
                                     <div key="agy:orchestrator">
                                       <div
@@ -3303,18 +3286,14 @@ export const ChatComposer = memo(function ChatComposer({
                                           selected
                                             ? "bg-white/[0.08] text-zinc-50 font-medium"
                                             : "text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100",
-                                          disabled && "opacity-45",
                                         )}
                                       >
                                         <button
                                           type="button"
-                                          disabled={disabled}
                                           title={
-                                            disabled
-                                              ? "Đang chạy turn — chờ hoàn tất để chuyển sang Antigravity"
-                                              : orchSummary
-                                                ? `Orchestrator (${orchSummary})`
-                                                : (m.description ?? "Orchestrator")
+                                            orchSummary
+                                              ? `Orchestrator (${orchSummary})`
+                                              : (m.description ?? "Orchestrator")
                                           }
                                           onClick={() => selectAgyModel(m)}
                                           className="flex-1 min-w-0 h-full inline-flex items-center pl-[12px] pr-1 text-left text-[12px] font-medium truncate outline-none rounded-l-full focus-visible:ring-2 focus-visible:ring-agy-accent/40 disabled:pointer-events-none"
@@ -3368,7 +3347,6 @@ export const ChatComposer = memo(function ChatComposer({
                                     subagentTarget.model === m.id &&
                                     (subagentTarget.accountId ?? activeAgyAccountId) === activeAgyAccountId
                                   : isAgyAcp && m.id === model;
-                                const disabled = !isSubagentPicker && engineSwitchBlocked && !isAgyAcp;
                                 const levels = getModelThinkingLevels(m);
                                 const agyRowDefault =
                                   resolveConfiguredThinking(
@@ -3413,17 +3391,11 @@ export const ChatComposer = memo(function ChatComposer({
                                       selected
                                         ? "bg-white/[0.08] text-zinc-50 font-medium"
                                         : "text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100",
-                                      disabled && "opacity-45",
                                     )}
                                   >
                                     <button
                                       type="button"
-                                      disabled={disabled}
-                                      title={
-                                        disabled
-                                          ? "Đang chạy turn — chờ hoàn tất để chuyển sang Antigravity"
-                                          : m.description
-                                      }
+                                      title={m.description}
                                       onClick={() => selectAgyModel(m)}
                                       className="flex-1 min-w-0 h-full inline-flex items-center pl-[12px] pr-1 text-left text-[12px] font-medium truncate outline-none rounded-l-full focus-visible:ring-2 focus-visible:ring-agy-accent/40 disabled:pointer-events-none"
                                     >
@@ -3435,7 +3407,6 @@ export const ChatComposer = memo(function ChatComposer({
                                           value={rowEffortValue}
                                           options={levels}
                                           selected={selected}
-                                          disabled={disabled}
                                           ariaLabel={`Thinking level cho ${m.label}`}
                                           onChange={(val) => selectAgyModel(m, val)}
                                         />
@@ -3592,7 +3563,6 @@ export const ChatComposer = memo(function ChatComposer({
                                     subagentTarget.model === m.id &&
                                     (subagentTarget.accountId ?? activeClaudeProfileId) === activeClaudeProfileId
                                   : isClaudeCode && m.id === model;
-                                const disabled = !isSubagentPicker && engineSwitchBlocked && !isClaudeCode;
                                 const rowSpec = toEffectiveEffortSpecFromModel(m, {
                                   engine: "claude-code",
                                   providerId:
@@ -3637,15 +3607,13 @@ export const ChatComposer = memo(function ChatComposer({
                                   : null;
                                 const ctxShort = formatClaudeContextShort(m.contextWindow);
                                 const pricingDesc = describeClaudePricing(m.pricing);
-                                const titleText = disabled
-                                  ? "Đang chạy turn — chờ hoàn tất để chuyển sang Anthropic Compat"
-                                  : [
-                                      m.description || m.id,
-                                      `Context ${ctxShort}`,
-                                      pricingDesc?.full ?? null,
-                                    ]
-                                      .filter(Boolean)
-                                      .join(" · ");
+                                const titleText = [
+                                  m.description || m.id,
+                                  `Context ${ctxShort}`,
+                                  pricingDesc?.full ?? null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ");
                                 const shortPrice = pricingDesc?.short ?? null;
                                 return (
                                   <div
@@ -3655,12 +3623,10 @@ export const ChatComposer = memo(function ChatComposer({
                                       selected
                                         ? "bg-white/[0.08] text-zinc-50 font-medium"
                                         : "text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100",
-                                      disabled && "opacity-45",
                                     )}
                                   >
                                     <button
                                       type="button"
-                                      disabled={disabled}
                                       title={titleText}
                                       onClick={() => selectClaudeCodeModel(m)}
                                       className="flex-1 min-w-0 h-full inline-flex items-center pl-[12px] pr-1 text-left text-[12px] font-medium truncate outline-none rounded-l-full focus-visible:ring-2 focus-visible:ring-agy-accent/40 disabled:pointer-events-none"
@@ -3678,7 +3644,6 @@ export const ChatComposer = memo(function ChatComposer({
                                           value={rowEffortValue}
                                           options={levels}
                                           selected={selected}
-                                          disabled={disabled}
                                           ariaLabel={`Effort cho ${m.label}`}
                                           onChange={(val) => selectClaudeCodeModel(m, val)}
                                         />
@@ -3827,7 +3792,6 @@ export const ChatComposer = memo(function ChatComposer({
                                     subagentTarget.model === m.id &&
                                     (subagentTarget.accountId ?? activeOpenAiCompatProfileId) === activeOpenAiCompatProfileId
                                   : isOpenAiCompat && m.id === model;
-                                const disabled = !isSubagentPicker && engineSwitchBlocked && !isOpenAiCompat;
                                 const rowSpec = toEffectiveEffortSpecFromModel(m, {
                                   engine: "codex",
                                   providerId:
@@ -3878,15 +3842,13 @@ export const ChatComposer = memo(function ChatComposer({
                                   Boolean(m.nightDiscountPercent) &&
                                   (!activeOpenAiCompatProfile ||
                                     activeOpenAiCompatProfile.capabilities.nightDiscount);
-                                const titleText = disabled
-                                  ? "Đang chạy turn — chờ hoàn tất để chuyển sang OpenAI Compat"
-                                  : [
-                                      m.description || m.id,
-                                      ctxShort ? `Context ${ctxShort}` : null,
-                                      pricingDesc?.full ?? null,
-                                    ]
-                                      .filter(Boolean)
-                                      .join(" · ");
+                                const titleText = [
+                                  m.description || m.id,
+                                  ctxShort ? `Context ${ctxShort}` : null,
+                                  pricingDesc?.full ?? null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ");
                                 const shortPrice = pricingDesc?.short ?? null;
                                 return (
                                   <div
@@ -3896,12 +3858,10 @@ export const ChatComposer = memo(function ChatComposer({
                                       selected
                                         ? "bg-white/[0.08] text-zinc-50 font-medium"
                                         : "text-zinc-300 hover:bg-white/[0.06] hover:text-zinc-100",
-                                      disabled && "opacity-45",
                                     )}
                                   >
                                     <button
                                       type="button"
-                                      disabled={disabled}
                                       title={titleText}
                                       onClick={() => selectOpenAiCompatModel(m)}
                                       className="flex-1 min-w-0 h-full inline-flex items-center pl-[12px] pr-1 text-left text-[12px] font-medium truncate outline-none rounded-l-full focus-visible:ring-2 focus-visible:ring-agy-accent/40 disabled:pointer-events-none"
@@ -3924,7 +3884,6 @@ export const ChatComposer = memo(function ChatComposer({
                                           value={rowEffortValue}
                                           options={levels}
                                           selected={selected}
-                                          disabled={disabled}
                                           ariaLabel={`Reasoning effort cho ${m.label}`}
                                           onChange={(val) => selectOpenAiCompatModel(m, val)}
                                         />
@@ -3975,7 +3934,6 @@ export const ChatComposer = memo(function ChatComposer({
                             <div className="min-h-0 overflow-y-auto overscroll-contain space-y-0.5">
                               {claudeProfiles.map((p) => {
                                 const isSel = p.id === activeClaudeProfileId;
-                                const disabled = engineSwitchBlocked && (!isClaudeCode || !isSel);
                                 const syncedAt =
                                   p.quota?.available && typeof p.quota.fetchedAt === "number"
                                     ? p.quota.fetchedAt
@@ -3985,7 +3943,6 @@ export const ChatComposer = memo(function ChatComposer({
                                   <button
                                     key={p.id}
                                     type="button"
-                                    disabled={disabled}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       switchClaudeProfile(p);
@@ -4228,8 +4185,6 @@ export const ChatComposer = memo(function ChatComposer({
                             <div className="min-h-0 overflow-y-auto overscroll-contain space-y-0.5">
                               {openAiCompatProfiles.map((p) => {
                                 const isSel = p.id === activeOpenAiCompatProfileId;
-                                const disabled =
-                                  engineSwitchBlocked && (!isOpenAiCompat || !isSel);
                                 const syncedAt =
                                   p.quota?.available && typeof p.quota.fetchedAt === "number"
                                     ? p.quota.fetchedAt
@@ -4239,7 +4194,6 @@ export const ChatComposer = memo(function ChatComposer({
                                   <button
                                     key={p.id}
                                     type="button"
-                                    disabled={disabled}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       switchOpenAiCompatProfile(p);
@@ -4493,7 +4447,6 @@ export const ChatComposer = memo(function ChatComposer({
                             <div className="min-h-0 overflow-y-auto overscroll-contain space-y-0.5">
                               {codexAccounts.map((acc) => {
                                 const isSel = acc.id === activeCodexAccountId;
-                                const disabled = engineSwitchBlocked && (!isCodexOpenAi || !isSel);
                                 const accQuota =
                                   acc.quota ??
                                   (codexAccounts.length <= 1 || acc.id === codexOpenAiStatus?.accountId
@@ -4508,7 +4461,6 @@ export const ChatComposer = memo(function ChatComposer({
                                   <button
                                     key={acc.id}
                                     type="button"
-                                    disabled={disabled}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       switchCodexAccount(acc);
@@ -4717,7 +4669,6 @@ export const ChatComposer = memo(function ChatComposer({
                             <div className="min-h-0 overflow-y-auto overscroll-contain space-y-0.5">
                               {agyAccounts.map((acc) => {
                                 const isSel = acc.id === activeAgyAccountId;
-                                const disabled = engineSwitchBlocked && !isAgyAcp;
                                 const accQuota =
                                   acc.quota ??
                                   (agyAccounts.length <= 1 || acc.id === agyNodeStatus?.accountId
@@ -4732,7 +4683,6 @@ export const ChatComposer = memo(function ChatComposer({
                                   <button
                                     key={acc.id}
                                     type="button"
-                                    disabled={disabled}
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       switchAgyAccount(acc);

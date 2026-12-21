@@ -601,23 +601,25 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         nextAdapterId === "codex" &&
         d.accountId !== undefined &&
         (d.accountId ?? undefined) !== current.accountId;
+      // Provider/account switches are allowed while a turn is running: the active
+      // turn keeps its own adapter/model snapshot (stored on the turn row), so the
+      // new selection only applies to the next turn. Only block during compaction.
       if (
         (switchingFamily ||
           switchingCodexAccount ||
           switchingClaudeAccount ||
           switchingOpenAiCompatAccount) &&
-        (sessionManager.isSessionActive(sessionId) ||
-          sessionManager.isSessionCompacting?.(sessionId))
+        sessionManager.isSessionCompacting?.(sessionId)
       ) {
         return c.json(
           {
             error: switchingCodexAccount
-              ? "Cannot switch Codex account while a turn or compaction is running."
+              ? "Cannot switch Codex account while compaction is running."
               : switchingClaudeAccount
-                ? "Cannot switch Anthropic Compat profile while a turn or compaction is running."
+                ? "Cannot switch Anthropic Compat profile while compaction is running."
                 : switchingOpenAiCompatAccount
-                  ? "Cannot switch OpenAI Compat profile while a turn or compaction is running."
-                  : "Cannot switch AI provider while a turn or compaction is running.",
+                  ? "Cannot switch OpenAI Compat profile while compaction is running."
+                  : "Cannot switch AI provider while compaction is running.",
           },
           409,
         );
