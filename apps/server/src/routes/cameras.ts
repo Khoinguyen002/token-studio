@@ -7,27 +7,37 @@ import type { ServerDeps } from "./deps.js";
 const PtzTokenSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,32}$/, "Preset token không hợp lệ");
 
 const PtzMoveBodySchema = z.union([
-  z.object({
-    direction: z.enum(["left", "right", "up", "down"]),
-    step: z.number().finite().min(0.03).max(0.25).optional(),
-  }),
-  z.object({
-    action: z.enum(["stop", "center"]),
-  }),
+  z
+    .object({
+      direction: z.enum(["left", "right", "up", "down"]),
+      step: z.number().finite().min(0.03).max(0.25).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.enum(["stop", "center"]),
+    })
+    .strict(),
 ]);
 
-const PtzPresetGotoBodySchema = z.object({
-  token: PtzTokenSchema,
-});
+const PtzPresetGotoBodySchema = z
+  .object({
+    token: PtzTokenSchema,
+  })
+  .strict();
 
-const PtzPresetSaveBodySchema = z.object({
-  name: z.string().trim().min(1, "Tên góc lưu không được trống").max(24, "Tên góc lưu tối đa 24 ký tự"),
-  token: PtzTokenSchema.optional(),
-});
+const PtzPresetSaveBodySchema = z
+  .object({
+    name: z.string().trim().min(1, "Tên góc lưu không được trống").max(24, "Tên góc lưu tối đa 24 ký tự"),
+    token: PtzTokenSchema.optional(),
+  })
+  .strict();
 
-const PtzPresetDeleteBodySchema = z.object({
-  token: PtzTokenSchema,
-});
+const PtzPresetDeleteBodySchema = z
+  .object({
+    token: PtzTokenSchema,
+  })
+  .strict();
 
 function handlePtzError(err: unknown): { status: ContentfulStatusCode; message: string } {
   if (err instanceof CameraGatewayError) {

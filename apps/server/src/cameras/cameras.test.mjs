@@ -352,3 +352,79 @@ test("PTZ routes validate payloads, forward commands, and propagate cooldown 429
 
   assert.equal(calls.length, 8);
 });
+
+test("PTZ routes reject mixed/extra fields and out-of-range steps, and propagate 400/503", async () => {
+  const forwarded = [];
+  let forcedStatus = 200;
+  let forcedBody = { ok: true, position: null };
+  const svc = new CameraGatewayService({
+    gatewayUrl: "http://127.0.0.1:1984",
+    fetchImpl: async (url, init) => {
+      forwarded.push({ url: String(url), init });
+      return new Response(JSON.stringify(forcedBody), {
+        status: forcedStatus,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const app = new Hono();
+  registerCameraRoutes(app, { cameraService: svc });
+
+  const mixed = await app.request("/api/cameras/tapo_door/ptz/move", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ direction: "left", action: "stop" }),
+  });
+  assert.equal(mixed.status, 400);
+
+  const extraStop = await app.request("/api/cameras/tapo_door/ptz/move", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "stop", extra: true }),
+  });
+  assert.equal(extraStop.status, 400);
+
+  const extraSave = await app.request("/api/cameras/tapo_door/ptz/presets/save", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Test", extra: 1 }),
+  });
+  assert.equal(extraSave.status, 400);
+
+  const stepLow = await app.request("/api/cameras/tapo_door/ptz/move", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ direction: "up", step: 0.01 }),
+  });
+  assert.equal(stepLow.status, 400);
+
+  const stepHigh = await app.request("/api/cameras/tapo_door/ptz/move", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ direction: "down", step: 0.9 }),
+  });
+  assert.equal(stepHigh.status, 400);
+
+  assert.equal(forwarded.length, 0);
+
+  forcedStatus = 503;
+  forcedBody = { error: "Camera đang tạm ngưng xác thực (30s) để tránh bị khóa." };
+  const breakerRes = await app.request("/api/cameras/tapo_door/ptz/move", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ direction: "left", step: 0.1 }),
+  });
+  assert.equal(breakerRes.status, 503);
+  assert.deepEqual(await breakerRes.json(), forcedBody);
+  assert.equal(forwarded[0].init?.redirect, "error");
+
+  forcedStatus = 400;
+  forcedBody = { error: "Backend Tapo không hỗ trợ ghi đè góc lưu sẵn; hãy xóa góc cũ rồi lưu góc mới." };
+  const overwriteRes = await app.request("/api/cameras/tapo_door/ptz/presets/save", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: "Cửa", token: "1" }),
+  });
+  assert.equal(overwriteRes.status, 400);
+  assert.deepEqual(await overwriteRes.json(), forcedBody);
+});

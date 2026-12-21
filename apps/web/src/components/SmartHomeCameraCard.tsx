@@ -352,7 +352,9 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Xoay camera thất bại.";
-        const isCooldown = msg.toLowerCase().includes("quá nhanh");
+        const status = (err as { status?: number })?.status;
+        const lower = msg.toLowerCase();
+        const isCooldown = status === 429 || lower.includes("quá nhanh") || lower.includes("chờ chút");
         onToastRef.current(msg, isCooldown ? "warning" : "error");
       } finally {
         ptzInFlightRef.current = false;
@@ -370,6 +372,7 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
   useEffect(() => {
     if (!expanded || !activeCamera?.ptz) return;
     const onArrowKey = (e: KeyboardEvent) => {
+      if (e.repeat) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -405,7 +408,9 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
         onToastRef.current(`Đã xoay tới góc "${name}".`, "info");
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Không xoay tới góc lưu sẵn.";
-        const isCooldown = msg.toLowerCase().includes("quá nhanh");
+        const status = (err as { status?: number })?.status;
+        const lower = msg.toLowerCase();
+        const isCooldown = status === 429 || lower.includes("quá nhanh") || lower.includes("chờ chút");
         onToastRef.current(msg, isCooldown ? "warning" : "error");
       } finally {
         ptzInFlightRef.current = false;

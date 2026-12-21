@@ -156,7 +156,7 @@ function sanitizePresets(raw: unknown): CameraPtzPreset[] {
 }
 
 function mapGatewayHttpStatus(status: number): number {
-  if (status === 400 || status === 404 || status === 429) return status;
+  if (status === 400 || status === 404 || status === 429 || status === 503) return status;
   return 502;
 }
 
@@ -203,6 +203,7 @@ export class CameraGatewayService {
     try {
       const res = await this.fetchImpl(`${this.gatewayUrl}/api/ptz/cameras`, {
         signal: AbortSignal.timeout(PTZ_CAMERAS_TIMEOUT_MS),
+        redirect: "error",
       });
       if (!res.ok) return {};
       const raw = (await res.json()) as unknown;
@@ -222,6 +223,7 @@ export class CameraGatewayService {
       res = await this.fetchImpl(`${this.gatewayUrl}${path}`, {
         ...init,
         signal: AbortSignal.timeout(PTZ_TIMEOUT_MS),
+        redirect: "error",
       });
     } catch {
       throw new CameraGatewayError("Không kết nối được camera gateway (tvbox)", 502);
@@ -235,7 +237,9 @@ export class CameraGatewayService {
           ? "Camera không hỗ trợ điều khiển góc quay (PTZ)."
           : mappedStatus === 429
             ? "Thao tác xoay quá nhanh, chờ chút..."
-            : `Lỗi camera gateway (HTTP ${res.status}).`;
+            : mappedStatus === 503
+              ? "Camera gateway đang bận hoặc tạm ngưng xác thực, chờ chút..."
+              : `Lỗi camera gateway (HTTP ${res.status}).`;
       throw new CameraGatewayError(extractErrorMessage(body, fallback), mappedStatus);
     }
 
@@ -250,6 +254,7 @@ export class CameraGatewayService {
       const [streamsRes, ptzMap] = await Promise.all([
         this.fetchImpl(`${this.gatewayUrl}/api/streams`, {
           signal: AbortSignal.timeout(GATEWAY_TIMEOUT_MS),
+          redirect: "error",
         }),
         this.fetchPtzCamerasMap(),
       ]);
