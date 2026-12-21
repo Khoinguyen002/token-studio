@@ -5041,7 +5041,7 @@ export const ChatComposer = memo(function ChatComposer({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              {isRunning && hasDraftToSend && (
+              {isRunning && (hasDraftToSend || isSubmitting) && (
                 <Button
                   variant="primary"
                   size="icon-md"

@@ -335,6 +335,8 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   const allSessionsRef = useRef<SessionSummary[]>(allSessions);
   const projectsRef = useRef<ProjectRecord[]>(projects);
   const pendingFilesRef = useRef<Record<string, PendingUploadFile[]>>(pendingFilesBySession);
+  const draftsRef = useRef<Record<string, string>>(drafts);
+  const sendingSessionIdsRef = useRef<Set<string>>(new Set());
   const subagentsBySessionRef = useRef<Record<string, SubagentSummary[]>>(subagentsBySession);
   const subagentsLoadedRef = useRef<Set<string>>(new Set());
   const subagentsReqSeqRef = useRef<Record<string, number>>({});
@@ -357,6 +359,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   allSessionsRef.current = allSessions;
   projectsRef.current = allProjects;
   pendingFilesRef.current = pendingFilesBySession;
+  draftsRef.current = drafts;
   subagentsBySessionRef.current = subagentsBySession;
 
   // Workspace scoping: Pure Hub shows only the active remote node's sessions.
@@ -1783,18 +1786,30 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     [refreshLists],
   );
 
-  const clearPendingFilesFor = useCallback((sessionId: string) => {
-    setPendingFilesBySession((prev) => {
-      const existing = prev[sessionId];
-      if (!existing || existing.length === 0) return prev;
-      for (const item of existing) {
-        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+  const clearPendingFilesFor = useCallback(
+    (sessionId: string, options?: { revoke?: boolean }): PendingUploadFile[] => {
+      const detached = pendingFilesRef.current[sessionId] ?? [];
+      if (sessionId in pendingFilesRef.current) {
+        const nextRef = { ...pendingFilesRef.current };
+        delete nextRef[sessionId];
+        pendingFilesRef.current = nextRef;
       }
-      const next = { ...prev };
-      delete next[sessionId];
-      return next;
-    });
-  }, []);
+      if (options?.revoke !== false) {
+        for (const item of detached) {
+          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+      setPendingFilesBySession((prev) => {
+        const existing = prev[sessionId];
+        if (!existing || existing.length === 0) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+      return detached;
+    },
+    [],
+  );
 
   const addPendingFiles = useCallback(
     (sessionId: string, incoming: File[]) => {
@@ -1914,7 +1929,11 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     ): Promise<boolean> => {
       const pendingFiles = pendingFilesRef.current[sessionId] ?? [];
       const trace = sendTracer.start(sessionId, pendingFiles.map((f) => f.file));
-      if (creatingDraftRef.current || submittingSessionId === sessionId) {
+      if (
+        creatingDraftRef.current ||
+        submittingSessionId === sessionId ||
+        sendingSessionIdsRef.current.has(sessionId)
+      ) {
         trace.stage("busy");
         trace.finish("failed");
         return false;
@@ -1929,9 +1948,85 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         return false;
       }
 
+      // Snapshot composer state and clear it synchronously in the submit frame
+      // (before any await or optimistic turn render). The turn must never appear
+      // in the conversation while the old text is still sitting in the input.
+      const draftSnapshot = draftsRef.current[sessionId] ?? "";
+      const trimmedDraftSnapshot = draftSnapshot.trim();
+      const promptTrimmed = promptText.trim();
+      const clearsDraft =
+        trimmedDraftSnapshot.length > 0
+          ? effectivePrompt === trimmedDraftSnapshot ||
+            promptTrimmed.startsWith(`${trimmedDraftSnapshot}\n`)
+          : draftSnapshot.length > 0 && promptTrimmed === "" && pendingFiles.length > 0;
+      const draftToRestore = clearsDraft ? draftSnapshot : "";
+      const attachedSnapshot = opts.attachedContext ?? [];
+      const pendingFilesSnapshot = pendingFiles;
+      // Draft value left in the input right after the synchronous clear — anything
+      // different (and non-empty) is a new message the user typed while in flight.
+      const clearedDraftBaseline = clearsDraft ? "" : draftSnapshot;
+      const draftBaselineTrimmed = clearedDraftBaseline.trim();
+      const hasUserTypedNewDraft = (key: string): boolean => {
+        const cur = (draftsRef.current[key] ?? "").trim();
+        return cur.length > 0 && cur !== draftBaselineTrimmed;
+      };
+
+      const revokePendingFiles = (files: PendingUploadFile[]) => {
+        for (const item of files) {
+          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+        }
+      };
+
+      const restoreComposerOnFailure = (key: string) => {
+        // Only roll back when the user has not typed a new message meanwhile.
+        if (hasUserTypedNewDraft(key)) {
+          revokePendingFiles(pendingFilesSnapshot);
+          return;
+        }
+        const curDraft = draftsRef.current[key] ?? "";
+        if (draftToRestore && curDraft !== draftToRestore) {
+          draftsRef.current = { ...draftsRef.current, [key]: draftToRestore };
+          setDrafts((prev) =>
+            (prev[key] ?? "").trim().length > 0 ? prev : { ...prev, [key]: draftToRestore },
+          );
+        }
+        if (pendingFilesSnapshot.length > 0) {
+          const curFiles = pendingFilesRef.current[key] ?? [];
+          if (curFiles.length > 0) {
+            revokePendingFiles(pendingFilesSnapshot);
+          } else {
+            pendingFilesRef.current = { ...pendingFilesRef.current, [key]: pendingFilesSnapshot };
+            setPendingFilesBySession((prev) =>
+              (prev[key]?.length ?? 0) > 0 ? prev : { ...prev, [key]: pendingFilesSnapshot },
+            );
+          }
+        }
+        if (attachedSnapshot.length > 0) {
+          setAttachedBySession((prev) =>
+            (prev[key]?.length ?? 0) > 0 ? prev : { ...prev, [key]: attachedSnapshot },
+          );
+        }
+      };
+
+      sendingSessionIdsRef.current.add(sessionId);
+      setSubmittingSessionId(sessionId);
+
+      if (clearsDraft) {
+        draftsRef.current = { ...draftsRef.current, [sessionId]: "" };
+        setDrafts((prev) => ((prev[sessionId] ?? "") === "" ? prev : { ...prev, [sessionId]: "" }));
+      }
+      if (attachedSnapshot.length > 0) {
+        setAttachedBySession((prev) =>
+          (prev[sessionId]?.length ?? 0) === 0 ? prev : { ...prev, [sessionId]: [] },
+        );
+      }
+      if (pendingFilesSnapshot.length > 0) {
+        // Detach now (input clears instantly) but keep blob URLs alive for rollback.
+        clearPendingFilesFor(sessionId, { revoke: false });
+      }
+
       // Session busy -> queue the message (auto-sends when the active turn ends).
       if (runningMap[sessionId]) {
-        setSubmittingSessionId(sessionId);
         try {
           let uploaded: AttachedContext[] = [];
           if (pendingFiles.length > 0) {
@@ -1940,7 +2035,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             trace.stage("upload_done");
             uploaded = up.attachments;
           }
-          const merged = [...(opts.attachedContext ?? []), ...uploaded];
+          const merged = [...attachedSnapshot, ...uploaded];
           trace.stage("queue_start");
           await api.enqueueMessage(sessionId, {
             prompt: effectivePrompt,
@@ -1952,20 +2047,17 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             permissionMode: opts.permissionMode,
           });
           trace.finish("queued");
-          setDrafts((prev) => ({
-            ...prev,
-            [sessionId]: (prev[sessionId] ?? "") === promptText ? "" : (prev[sessionId] ?? ""),
-          }));
-          setAttachedBySession((prev) => ({ ...prev, [sessionId]: [] }));
-          clearPendingFilesFor(sessionId);
+          revokePendingFiles(pendingFilesSnapshot);
           onToast("Đã xếp hàng — tin nhắn sẽ tự gửi khi turn hiện tại xong.", "success");
           return true;
         } catch (err) {
           trace.finish("failed");
+          restoreComposerOnFailure(sessionId);
           onToast(err instanceof Error ? err.message : "Không thể xếp hàng tin nhắn.", "error");
           return false;
         } finally {
-          setSubmittingSessionId(null);
+          sendingSessionIdsRef.current.delete(sessionId);
+          setSubmittingSessionId((prev) => (prev === sessionId ? null : prev));
         }
       }
 
@@ -1975,7 +2067,6 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
       let uploadedAttachments: AttachedContext[] = [];
       const isDraft = sessionId === DRAFT_SESSION_ID;
       const clientTurnId = trace.traceId;
-      const attachedSnapshot = opts.attachedContext ?? [];
 
       // Wake a stale/disconnected WS in the background so streaming arrives promptly,
       // but never block message submission on WS health (HTTP POST is authoritative).
@@ -1984,7 +2075,6 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         forceWsReconnectRef.current();
       }
 
-      setSubmittingSessionId(sessionId);
       if (isDraft) creatingDraftRef.current = true;
 
       try {
@@ -2019,8 +2109,16 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           createdSession = session;
           targetSessionId = session.id;
 
-          // Migrate draft/attachments/pendingFiles to the real session ID without
-          // revoking preview URLs or clearing them, so a subsequent failure keeps them.
+          // Migrate anything the user typed/attached while the session was being
+          // created to the real session ID (the submitted snapshot was already
+          // cleared synchronously above, so this is usually a no-op).
+          const draftAfterCreate = draftsRef.current[DRAFT_SESSION_ID] ?? "";
+          const nextDraftRef = { ...draftsRef.current };
+          if (nextDraftRef[targetSessionId] === undefined) {
+            nextDraftRef[targetSessionId] = draftAfterCreate;
+          }
+          delete nextDraftRef[DRAFT_SESSION_ID];
+          draftsRef.current = nextDraftRef;
           setDrafts((prev) => {
             const next = { ...prev };
             if (next[DRAFT_SESSION_ID] !== undefined && next[targetSessionId] === undefined) {
@@ -2037,16 +2135,22 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
             delete next[DRAFT_SESSION_ID];
             return next;
           });
-          if (pendingFiles.length > 0) {
-            setPendingFilesBySession((prev) => {
-              const moved = prev[DRAFT_SESSION_ID];
-              if (!moved) return prev;
-              const next = { ...prev };
-              next[targetSessionId] = [...(next[targetSessionId] ?? []), ...moved];
-              delete next[DRAFT_SESSION_ID];
-              pendingFilesRef.current = next;
-              return next;
-            });
+          {
+            const movedNow = pendingFilesRef.current[DRAFT_SESSION_ID];
+            if (movedNow && movedNow.length > 0) {
+              const nextFilesRef = { ...pendingFilesRef.current };
+              nextFilesRef[targetSessionId] = [...(nextFilesRef[targetSessionId] ?? []), ...movedNow];
+              delete nextFilesRef[DRAFT_SESSION_ID];
+              pendingFilesRef.current = nextFilesRef;
+              setPendingFilesBySession((prev) => {
+                const moved = prev[DRAFT_SESSION_ID];
+                if (!moved || moved.length === 0) return prev;
+                const next = { ...prev };
+                next[targetSessionId] = [...(next[targetSessionId] ?? []), ...moved];
+                delete next[DRAFT_SESSION_ID];
+                return next;
+              });
+            }
           }
 
           setAllSessions((prev) => [session, ...prev]);
@@ -2185,18 +2289,9 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           };
         });
 
-        // Clear composer ONLY after server confirmed acceptance.
-        // Preserve any new text the user typed while the request was in flight.
-        setDrafts((prev) => {
-          const cur = prev[targetSessionId] ?? "";
-          if (cur === promptText || (isDraft && cur === "")) {
-            return { ...prev, [targetSessionId]: "" };
-          }
-          return prev;
-        });
-        setAttachedBySession((prev) => ({ ...prev, [targetSessionId]: [] }));
-        clearPendingFilesFor(targetSessionId);
-        if (isDraft) clearPendingFilesFor(DRAFT_SESSION_ID);
+        // Composer state was already cleared synchronously at submit time — the
+        // snapshot's blob previews can be released once the server accepted.
+        revokePendingFiles(pendingFilesSnapshot);
 
         if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
           forceWsReconnectRef.current();
@@ -2226,16 +2321,52 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           );
         }
 
+        const rollbackKey = createdSession ? targetSessionId : sessionId;
+        if (createdSession && sessionId !== rollbackKey) {
+          const leftoverDraft = draftsRef.current[sessionId] ?? "";
+          const targetDraft = draftsRef.current[rollbackKey] ?? "";
+          if (leftoverDraft.trim().length > 0 && targetDraft.trim().length === 0) {
+            // User kept typing into the draft composer while the session was being
+            // created — keep that new text on the created session instead of dropping it.
+            draftsRef.current = { ...draftsRef.current, [rollbackKey]: leftoverDraft, [sessionId]: "" };
+            setDrafts((prev) => ({
+              ...prev,
+              [rollbackKey]:
+                (prev[rollbackKey] ?? "").trim().length > 0 ? prev[rollbackKey]! : leftoverDraft,
+              [sessionId]: "",
+            }));
+          }
+        }
+        const userTypedNewContent =
+          hasUserTypedNewDraft(rollbackKey) ||
+          (rollbackKey !== sessionId && hasUserTypedNewDraft(sessionId));
+
         // If attachments already uploaded before startTurn failed, promote them to
         // attachedContext so retrying doesn't re-upload duplicates or lose them.
         if (uploadedAttachments.length > 0) {
+          const canRestoreDraft = !userTypedNewContent;
+          if (canRestoreDraft && draftToRestore) {
+            draftsRef.current = { ...draftsRef.current, [rollbackKey]: draftToRestore };
+            setDrafts((prev) =>
+              (prev[rollbackKey] ?? "").trim().length > 0
+                ? prev
+                : { ...prev, [rollbackKey]: draftToRestore },
+            );
+          }
           setAttachedBySession((prev) => {
-            const cur = prev[targetSessionId] ?? [];
-            const add = uploadedAttachments.filter((a) => !cur.some((c) => c.path === a.path));
-            return { ...prev, [targetSessionId]: [...cur, ...add] };
+            const cur = prev[rollbackKey] ?? [];
+            const merged = [...(canRestoreDraft ? attachedSnapshot : cur)];
+            for (const item of cur) {
+              if (!merged.some((c) => c.path === item.path)) merged.push(item);
+            }
+            for (const add of uploadedAttachments) {
+              if (!merged.some((c) => c.path === add.path)) merged.push(add);
+            }
+            return { ...prev, [rollbackKey]: merged };
           });
-          clearPendingFilesFor(targetSessionId);
-          if (isDraft) clearPendingFilesFor(DRAFT_SESSION_ID);
+          revokePendingFiles(pendingFilesSnapshot);
+        } else {
+          restoreComposerOnFailure(rollbackKey);
         }
 
         const msg =
@@ -2248,7 +2379,8 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         return false;
       } finally {
         if (isDraft) creatingDraftRef.current = false;
-        setSubmittingSessionId(null);
+        sendingSessionIdsRef.current.delete(sessionId);
+        setSubmittingSessionId((prev) => (prev === sessionId ? null : prev));
       }
     },
     [runningMap, submittingSessionId, onToast, clearPendingFilesFor, workspaceNodeId, storageKey],
@@ -2469,6 +2601,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   );
 
   const setDraft = useCallback((sessionId: string, value: string) => {
+    draftsRef.current = { ...draftsRef.current, [sessionId]: value };
     setDrafts((prev) => ({ ...prev, [sessionId]: value }));
   }, []);
 

@@ -71,6 +71,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import { DRAFT_SESSION_ID, type PendingUploadFile } from "../hooks/useStudioSessions";
 import { api, buildApiAssetUrl } from "../lib/api";
@@ -125,6 +126,7 @@ import {
 } from "./chat/chat-scroll";
 import { TurnItem } from "./chat/TurnItem";
 import { TurnNavDots } from "./chat/TurnNavDots";
+import { resolveLiveEnterTurnIds, type TurnEnterTrackerState } from "./chat/turn-enter";
 import { ModalShell } from "./ModalShell";
 import { PullToRefresh } from "./PullToRefresh";
 import type { NotifyFn } from "./ToastViewport";
@@ -310,6 +312,40 @@ function ChatTurnsSkeleton() {
           <div className="h-3.5 w-3/5 rounded bg-white/[0.045]" />
         </div>
       </div>
+    </div>
+  );
+}
+
+function TurnEnterRow({
+  turnId,
+  animate,
+  className,
+  children,
+}: {
+  turnId: string;
+  animate: boolean;
+  className?: string;
+  children: ReactNode;
+}) {
+  // `animate` is only true on the render where the turn is first appended live.
+  const [entering, setEntering] = useState(animate);
+
+  useEffect(() => {
+    if (!entering) return;
+    // Fallback when animationend never fires (reduced motion, hidden tab).
+    const timer = window.setTimeout(() => setEntering(false), 420);
+    return () => window.clearTimeout(timer);
+  }, [entering]);
+
+  return (
+    <div
+      data-turn-id={turnId}
+      className={cn(className, entering && "turn-enter")}
+      onAnimationEnd={(event) => {
+        if (event.target === event.currentTarget) setEntering(false);
+      }}
+    >
+      <div className={cn("space-y-3", entering && "turn-enter-clip")}>{children}</div>
     </div>
   );
 }
@@ -855,6 +891,7 @@ export function ChatCanvas({
   const isNearBottomRef = useRef(true);
   const prevScrollTopRef = useRef(0);
   const prevDistanceFromBottomRef = useRef(0);
+  const turnEnterTrackerRef = useRef<TurnEnterTrackerState>({ sessionId: null, turnIds: [] });
   const touchStartYRef = useRef<number | null>(null);
   const scrollCaretTimerRef = useRef<number | null>(null);
   const prependAnchorRef = useRef<{
@@ -1061,6 +1098,27 @@ export function ChatCanvas({
   useLayoutEffect(() => {
     pinToBottom();
   }, [scrollSignal, pinToBottom]);
+
+  // Snapshot the turn ids that were rendered last commit. `resolveLiveEnterTurnIds`
+  // reads this during render (before the effect updates it) so only newly appended
+  // live turns receive the expand animation on their very first render.
+  const currentTurnIds = session ? session.turns.map((turn) => turn.id) : [];
+  const liveEnterTurnIdList = session
+    ? resolveLiveEnterTurnIds(
+        turnEnterTrackerRef.current,
+        { sessionId: session.id, turnIds: currentTurnIds },
+        DRAFT_SESSION_ID,
+      )
+    : [];
+  const liveEnterTurnIds =
+    liveEnterTurnIdList.length > 0 ? new Set(liveEnterTurnIdList) : null;
+
+  useLayoutEffect(() => {
+    turnEnterTrackerRef.current = {
+      sessionId: session?.id ?? null,
+      turnIds: session ? session.turns.map((turn) => turn.id) : [],
+    };
+  }, [session?.id, session?.turns]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -2641,11 +2699,12 @@ export function ChatCanvas({
                   (turn.status === "aborted" || turn.status === "error");
 
                 return (
-                  <div
+                  <TurnEnterRow
                     key={turn.id}
-                    data-turn-id={turn.id}
+                    turnId={turn.id}
+                    animate={Boolean(liveEnterTurnIds?.has(turn.id))}
                     className={cn(
-                      "space-y-3 scroll-mt-3",
+                      "scroll-mt-3",
                       isLastTurn && hasLiveTurn && "[overflow-anchor:none]",
                     )}
                   >
@@ -2698,7 +2757,7 @@ export function ChatCanvas({
                         revertDisabled={isRunning || isCompacting}
                       />
                     </div>
-                  </div>
+                  </TurnEnterRow>
                 );
               })}
             </>
