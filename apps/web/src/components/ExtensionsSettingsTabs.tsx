@@ -1106,6 +1106,7 @@ interface McpFormState {
   headerEntries: Array<{ key: string; value: string; masked?: boolean }>;
   bearerTokenEnvVar: string;
   alias: string;
+  description: string;
   instructions: string;
 }
 
@@ -1125,6 +1126,7 @@ function createEmptyMcpForm(): McpFormState {
     headerEntries: [],
     bearerTokenEnvVar: "",
     alias: "",
+    description: "",
     instructions: "",
   };
 }
@@ -1353,6 +1355,7 @@ export function McpSettingsTab({
       headerEntries: (srv.headerEntries ?? []).map((e) => ({ ...e })),
       bearerTokenEnvVar: srv.bearerTokenEnvVar ?? "",
       alias: srv.alias ?? "",
+      description: srv.description ?? "",
       instructions: srv.instructions ?? "",
     });
   };
@@ -1375,6 +1378,7 @@ export function McpSettingsTab({
         loadMode: form.loadMode,
         runOn: form.runOn === "auto" ? undefined : form.runOn,
         alias: form.alias.trim() || undefined,
+        description: form.description.trim() || undefined,
         instructions: form.instructions.trim() || undefined,
         command: form.transport === "stdio" ? form.command.trim() : undefined,
         args: form.transport === "stdio" ? splitArgsString(form.argsText) : undefined,
@@ -1453,6 +1457,7 @@ export function McpSettingsTab({
           headerEntries: (srv.headerEntries ?? []).map((e) => ({ key: e.key, value: e.value })),
           bearerTokenEnvVar: srv.bearerTokenEnvVar,
           alias: patch.alias !== undefined ? (patch.alias?.trim() || undefined) : srv.alias,
+          description: srv.description,
           instructions: srv.instructions,
         });
       } else {
@@ -2397,16 +2402,29 @@ export function McpSettingsTab({
               )}
 
               <div className="space-y-3 pt-2 border-t border-white/[0.06]">
-                <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-zinc-300">
-                    Slash Alias (optional)
-                  </label>
-                  <input
-                    value={form.alias}
-                    onChange={(e) => setForm({ ...form, alias: e.target.value })}
-                    placeholder="pw (để trống nếu không muốn hiện trong menu /)"
-                    className="w-full sm:w-72 bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
-                  />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-zinc-300">
+                      Slash Alias (optional)
+                    </label>
+                    <input
+                      value={form.alias}
+                      onChange={(e) => setForm({ ...form, alias: e.target.value })}
+                      placeholder="pw (để trống nếu không muốn hiện trong menu /)"
+                      className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-zinc-300">
+                      Description (short, optional)
+                    </label>
+                    <input
+                      value={form.description}
+                      onChange={(e) => setForm({ ...form, description: e.target.value })}
+                      placeholder="Mô tả ngắn cho agent khi ở chế độ On-demand..."
+                      className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                    />
+                  </div>
                 </div>
                 <div className="space-y-1">
                   <label className="text-[11px] font-medium text-zinc-300">
@@ -2416,7 +2434,7 @@ export function McpSettingsTab({
                     value={form.instructions}
                     onChange={(e) => setForm({ ...form, instructions: e.target.value })}
                     rows={3}
-                    placeholder="Hướng dẫn/quy tắc đi kèm khi người dùng gọi /<alias>..."
+                    placeholder="Hướng dẫn/quy tắc đi kèm khi agent gọi mcp_get_server_info hoặc người dùng gọi /<alias>..."
                     className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45 resize-y"
                   />
                 </div>

@@ -920,6 +920,7 @@ export const api = {
     headerEntries?: Array<{ key: string; value: string }>;
     bearerTokenEnvVar?: string;
     alias?: string;
+    description?: string;
     instructions?: string;
   }) =>
     requestJson<{ ok: boolean; server?: PublicMcpServerConfig }>("/api/extensions/mcp", {

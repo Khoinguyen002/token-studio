@@ -2817,6 +2817,10 @@ export class AgentSessionManager {
     let extMcp: import("@studio/protocol").ExtMcpTurnConfig | undefined;
     let conversationsMcp: import("@studio/protocol").ConversationsMcpConfig | undefined;
     let subagentMcp: import("@studio/protocol").SubagentMcpConfig | undefined;
+    let lazyTaskMcp: import("@studio/protocol").TaskMcpConfig | undefined;
+    let lazyNodeMcp: import("@studio/protocol").NodeMcpConfig | undefined;
+    let lazyConversationsMcp: import("@studio/protocol").ConversationsMcpConfig | undefined;
+    let lazySubagentMcp: import("@studio/protocol").SubagentMcpConfig | undefined;
     const claudeCreds =
       params.adapterId === "claude-code"
         ? (this.taskServices?.claudeCodeService?.getTurnCredentials(resolvedAccountId) ?? undefined)
@@ -3049,6 +3053,20 @@ export class AgentSessionManager {
               ? { kind: "local", workDir, projectId: project?.id }
               : undefined;
 
+      const availableBuiltins: string[] = [];
+      if (useHubMcp && this.taskServices?.mcpServer) availableBuiltins.push("studio_tasks");
+      if (useHubMcp && session.nodeId && this.taskServices?.nodeMcpServer) {
+        availableBuiltins.push("studio_node");
+      }
+      if (useHubMcp && this.taskServices?.conversationsMcpServer) {
+        availableBuiltins.push("studio_conversations");
+      }
+      if (useHubMcp && this.taskServices?.subagentMcpServer) {
+        availableBuiltins.push("studio_subagent");
+      }
+      const forceEagerBuiltins: string[] =
+        session.sessionType === "sub" ? ["studio_subagent"] : [];
+
       const resolvedExt = await resolveTurnExtensions({
         prompt: params.prompt,
         projectTarget,
@@ -3056,109 +3074,173 @@ export class AgentSessionManager {
         stored: loadStoredConfig(),
         sfClient: this.taskServices?.sfClient,
         signal: rt.abortController.signal,
+        availableBuiltins,
+        forceEagerBuiltins,
+        lazyBridgeAvailable: Boolean(useHubMcp && this.taskServices?.extMcpProxy),
       });
 
+      const hasLazyBridge = Boolean(useHubMcp && this.taskServices?.extMcpProxy);
       const isBuiltinActive = (name: string) => resolvedExt.activeBuiltinMcps.includes(name);
       const isBuiltinDisabled = (name: string) => resolvedExt.disabledBuiltinMcps.includes(name);
+      const lazyBuiltinMeta = new Map(resolvedExt.lazyBuiltinMcps.map((b) => [b.name, b]));
+      const lazyBuiltins: import("@studio/protocol").McpServerRuntimeConfig[] = [];
+      const pushLazyBuiltin = (name: string, url: string, bearerToken: string) => {
+        const meta = lazyBuiltinMeta.get(name);
+        if (!meta) return;
+        lazyBuiltins.push({
+          name: meta.name,
+          transport: "http",
+          enabledForTurn: false,
+          runOn: "hub",
+          scope: "global",
+          source: "builtin",
+          alias: meta.alias,
+          description: meta.description,
+          instructions: meta.instructions,
+          url,
+          headers: { Authorization: `Bearer ${bearerToken}` },
+          cachedTools: meta.cachedTools,
+        });
+      };
 
-      taskMcp =
-        useHubMcp && this.taskServices?.mcpServer && isBuiltinActive("studio_tasks")
-          ? this.taskServices.mcpServer.registerTurnToken({
-              sessionId: session.id,
-              turnId,
-              workDir,
-              permissionMode: params.permissionMode,
-              nodeId: session.nodeId,
-              nodeName: resolvedNodeName,
-              nodePlatform: resolvedNodePlatform,
-              nodeProjectPath,
-              turnGate: rt.toolGate,
-            })
-          : undefined;
+      if (useHubMcp && this.taskServices?.mcpServer && !isBuiltinDisabled("studio_tasks")) {
+        const canEager = isBuiltinActive("studio_tasks");
+        const canLazy = hasLazyBridge && lazyBuiltinMeta.has("studio_tasks");
+        if (canEager || canLazy) {
+          const taskCfg = this.taskServices.mcpServer.registerTurnToken({
+            sessionId: session.id,
+            turnId,
+            workDir,
+            permissionMode: params.permissionMode,
+            nodeId: session.nodeId,
+            nodeName: resolvedNodeName,
+            nodePlatform: resolvedNodePlatform,
+            nodeProjectPath,
+            turnGate: rt.toolGate,
+          });
+          if (canEager) {
+            taskMcp = taskCfg;
+          } else {
+            lazyTaskMcp = taskCfg;
+            pushLazyBuiltin("studio_tasks", taskCfg.url, taskCfg.bearerToken);
+          }
+        }
+      }
 
       if (
         session.nodeId &&
         useHubMcp &&
         this.taskServices?.nodeMcpServer &&
-        isBuiltinActive("studio_node")
+        !isBuiltinDisabled("studio_node")
       ) {
-        let modelSupportsVision = true;
-        if (params.adapterId === "codex-openai") {
-          modelSupportsVision =
-            this.taskServices.codexOpenAiService?.getModelSupportsVision(
-              params.model,
-              resolvedAccountId,
-            ) ?? true;
-        } else if (params.adapterId === "agy-acp" || params.adapterId === "claude-code") {
-          modelSupportsVision = true;
-        } else {
-          const catalogModel = TOKEN_PLAN_MODELS.find((m) => m.id === params.model);
-          modelSupportsVision = catalogModel
-            ? catalogModel.capabilities.includes("vision")
-            : true;
+        const canEager = isBuiltinActive("studio_node");
+        const canLazy = hasLazyBridge && lazyBuiltinMeta.has("studio_node");
+        if (canEager || canLazy) {
+          let modelSupportsVision = true;
+          if (params.adapterId === "codex-openai") {
+            modelSupportsVision =
+              this.taskServices.codexOpenAiService?.getModelSupportsVision(
+                params.model,
+                resolvedAccountId,
+              ) ?? true;
+          } else if (params.adapterId === "agy-acp" || params.adapterId === "claude-code") {
+            modelSupportsVision = true;
+          } else {
+            const catalogModel = TOKEN_PLAN_MODELS.find((m) => m.id === params.model);
+            modelSupportsVision = catalogModel
+              ? catalogModel.capabilities.includes("vision")
+              : true;
+          }
+          const nodeCfg = this.taskServices.nodeMcpServer.registerTurnToken({
+            editTrace,
+            sessionId: session.id,
+            turnId,
+            nodeId: session.nodeId,
+            nodeName: resolvedNodeName ?? session.nodeId,
+            nodePlatform: resolvedNodePlatform,
+            projectPath: nodeProjectPath,
+            permissionMode: params.permissionMode,
+            modelSupportsVision,
+            abortSignal: rt.mcpAbortController.signal,
+            turnGate: rt.toolGate,
+          });
+          if (canEager) {
+            nodeMcp = nodeCfg;
+          } else {
+            lazyNodeMcp = nodeCfg;
+            pushLazyBuiltin("studio_node", nodeCfg.url, nodeCfg.bearerToken);
+          }
         }
-        nodeMcp = this.taskServices.nodeMcpServer.registerTurnToken({
-          editTrace,
-          sessionId: session.id,
-          turnId,
-          nodeId: session.nodeId,
-          nodeName: resolvedNodeName ?? session.nodeId,
-          nodePlatform: resolvedNodePlatform,
-          projectPath: nodeProjectPath,
-          permissionMode: params.permissionMode,
-          modelSupportsVision,
-          abortSignal: rt.mcpAbortController.signal,
-          turnGate: rt.toolGate,
-        });
-      }
-
-      if (useHubMcp && this.taskServices?.extMcpProxy) {
-        extMcp = this.taskServices.extMcpProxy.registerTurnToken({
-          sessionId: session.id,
-          turnId,
-          workDir,
-          servers: resolvedExt.mcpServers,
-          abortSignal: rt.mcpAbortController.signal,
-          turnGate: rt.toolGate,
-        });
       }
 
       if (
         useHubMcp &&
         this.taskServices?.conversationsMcpServer &&
-        isBuiltinActive("studio_conversations")
+        !isBuiltinDisabled("studio_conversations")
       ) {
-        conversationsMcp = this.taskServices.conversationsMcpServer.registerTurnToken({
-          sessionId: session.id,
-          turnId,
-          turnGate: rt.toolGate,
-        });
+        const canEager = isBuiltinActive("studio_conversations");
+        const canLazy = hasLazyBridge && lazyBuiltinMeta.has("studio_conversations");
+        if (canEager || canLazy) {
+          const convCfg = this.taskServices.conversationsMcpServer.registerTurnToken({
+            sessionId: session.id,
+            turnId,
+            turnGate: rt.toolGate,
+          });
+          if (canEager) {
+            conversationsMcp = convCfg;
+          } else {
+            lazyConversationsMcp = convCfg;
+            pushLazyBuiltin("studio_conversations", convCfg.url, convCfg.bearerToken);
+          }
+        }
       }
 
       if (
         useHubMcp &&
         this.taskServices?.subagentMcpServer &&
-        (isBuiltinActive("studio_subagent") ||
-          (session.sessionType === "sub" && !isBuiltinDisabled("studio_subagent")))
+        !isBuiltinDisabled("studio_subagent")
       ) {
-        subagentMcp = this.taskServices.subagentMcpServer.registerTurnToken({
+        const canEager = isBuiltinActive("studio_subagent") || session.sessionType === "sub";
+        const canLazy = !canEager && hasLazyBridge && lazyBuiltinMeta.has("studio_subagent");
+        if (canEager || canLazy) {
+          const subCfg = this.taskServices.subagentMcpServer.registerTurnToken({
+            sessionId: session.id,
+            turnId,
+            sessionType: session.sessionType ?? "main",
+            parentSessionId: session.parentSessionId ?? null,
+            subagentRole: session.subagentRole ?? null,
+            permissionMode: params.permissionMode,
+            abortSignal: rt.mcpAbortController.signal,
+            turnGate: rt.toolGate,
+          });
+          if (canEager) {
+            subagentMcp = subCfg;
+          } else {
+            lazySubagentMcp = subCfg;
+            pushLazyBuiltin("studio_subagent", subCfg.url, subCfg.bearerToken);
+          }
+        }
+      }
+
+      if (hasLazyBridge && this.taskServices?.extMcpProxy) {
+        extMcp = this.taskServices.extMcpProxy.registerTurnToken({
           sessionId: session.id,
           turnId,
-          sessionType: session.sessionType ?? "main",
-          parentSessionId: session.parentSessionId ?? null,
-          subagentRole: session.subagentRole ?? null,
-          permissionMode: params.permissionMode,
+          workDir,
+          servers: resolvedExt.mcpServers,
+          lazyBuiltins,
           abortSignal: rt.mcpAbortController.signal,
           turnGate: rt.toolGate,
         });
       }
 
+      const effectiveNodeMcp = nodeMcp ?? lazyNodeMcp;
       const effectiveSystemPrompt = [
         baseSystemPrompt,
         taskMcp ? backgroundTasksPromptBlock(Boolean(session.nodeId)) : "",
-        nodeMcp
+        effectiveNodeMcp
           ? nodeWorkPromptBlock(
-              nodeMcp.nodeName,
+              effectiveNodeMcp.nodeName,
               nodeProjectPath,
               nodeRecord?.platform,
               params.adapterId,
@@ -3282,7 +3364,7 @@ export class AgentSessionManager {
       }
 
       let turnAttachedContext = params.attachedContext;
-      if (nodeMcp && turnAttachedContext && turnAttachedContext.length > 0 && this.taskServices?.sfClient) {
+      if (effectiveNodeMcp && turnAttachedContext && turnAttachedContext.length > 0 && this.taskServices?.sfClient) {
         const sf = this.taskServices.sfClient;
         const targetNodeId = session.nodeId!;
         const targetNodeName = nodeRecord?.name ?? targetNodeId;
@@ -3562,20 +3644,32 @@ export class AgentSessionManager {
       if (proxyConfig && this.obs) {
         this.obs.proxy.releaseTurnProxyConfig(proxyConfig.ephemeralToken);
       }
+      if (extMcp && this.taskServices?.extMcpProxy) {
+        this.taskServices.extMcpProxy.revokeTurnToken(extMcp.bearerToken);
+      }
       if (taskMcp && this.taskServices?.mcpServer) {
         this.taskServices.mcpServer.revokeTurnToken(taskMcp.bearerToken);
+      }
+      if (lazyTaskMcp && this.taskServices?.mcpServer) {
+        this.taskServices.mcpServer.revokeTurnToken(lazyTaskMcp.bearerToken);
       }
       if (nodeMcp && this.taskServices?.nodeMcpServer) {
         this.taskServices.nodeMcpServer.revokeTurnToken(nodeMcp.bearerToken);
       }
-      if (extMcp && this.taskServices?.extMcpProxy) {
-        this.taskServices.extMcpProxy.revokeTurnToken(extMcp.bearerToken);
+      if (lazyNodeMcp && this.taskServices?.nodeMcpServer) {
+        this.taskServices.nodeMcpServer.revokeTurnToken(lazyNodeMcp.bearerToken);
       }
       if (conversationsMcp && this.taskServices?.conversationsMcpServer) {
         this.taskServices.conversationsMcpServer.revokeTurnToken(conversationsMcp.bearerToken);
       }
+      if (lazyConversationsMcp && this.taskServices?.conversationsMcpServer) {
+        this.taskServices.conversationsMcpServer.revokeTurnToken(lazyConversationsMcp.bearerToken);
+      }
       if (subagentMcp && this.taskServices?.subagentMcpServer) {
         this.taskServices.subagentMcpServer.revokeTurnToken(subagentMcp.bearerToken);
+      }
+      if (lazySubagentMcp && this.taskServices?.subagentMcpServer) {
+        this.taskServices.subagentMcpServer.revokeTurnToken(lazySubagentMcp.bearerToken);
       }
       if (rt.flushTimer) {
         clearTimeout(rt.flushTimer);

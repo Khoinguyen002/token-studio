@@ -146,6 +146,7 @@ export const McpServerConfigSchema = z.object({
   loadMode: ExtensionLoadModeSchema.default("on-demand"),
   runOn: McpRunOnSchema.optional(),
   alias: McpAliasSchema.optional(),
+  description: z.string().trim().max(500).optional(),
   instructions: z.string().max(32_000).optional(),
   // stdio fields
   command: z.string().trim().min(1).optional(),
@@ -211,6 +212,7 @@ export interface McpServerRuntimeConfig {
   scope: McpScope;
   source: McpSourceKind;
   alias?: string;
+  description?: string;
   instructions?: string;
   command?: string;
   args?: string[];
@@ -299,6 +301,7 @@ export const UpsertMcpServerBodySchema = z
     loadMode: ExtensionLoadModeSchema.default("on-demand"),
     runOn: McpRunOnSchema.optional(),
     alias: McpAliasSchema.optional(),
+    description: z.string().trim().max(500).optional(),
     instructions: z.string().max(32_000).optional(),
     command: z.string().trim().optional(),
     args: z.array(z.string()).optional(),

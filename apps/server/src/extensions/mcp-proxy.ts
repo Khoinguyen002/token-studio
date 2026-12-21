@@ -25,9 +25,9 @@ const RESERVED_MCP_NAMES = new Set([
   "studio_subagent",
 ]);
 const LAZY_BRIDGE_NAME = "studio_mcp";
-const LAZY_BRIDGE_TOOLS = ["mcp_get_tool_schema", "mcp_call_tool"] as const;
+const LAZY_BRIDGE_TOOLS = ["mcp_get_server_info", "mcp_get_tool_schema", "mcp_call_tool"] as const;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
-const DEFAULT_CALL_TIMEOUT_MS = 120_000;
+const DEFAULT_CALL_TIMEOUT_MS = 150_000;
 const DEFAULT_TEST_TIMEOUT_MS = 15_000;
 const MAX_STDERR_BYTES = 4096;
 
@@ -460,6 +460,7 @@ interface ExtMcpTurnContext {
   httpSessionIds: Map<string, string>;
   lazyInitPromises: Map<string, Promise<void>>;
   lazyToolsCache: Map<string, Array<Record<string, unknown>>>;
+  lazyServerInstructions: Map<string, string>;
   abortSignal?: AbortSignal;
   turnGate?: TurnToolGate;
   abortHandler?: () => void;
@@ -487,6 +488,7 @@ export class ExtMcpProxy {
     turnId: string;
     workDir: string;
     servers: McpServerRuntimeConfig[];
+    lazyBuiltins?: McpServerRuntimeConfig[];
     abortSignal?: AbortSignal;
     turnGate?: TurnToolGate;
   }): ExtMcpTurnConfig | undefined {
@@ -494,9 +496,12 @@ export class ExtMcpProxy {
       (s) => !RESERVED_MCP_NAMES.has(s.name.toLowerCase()),
     );
     const eager = valid.filter((s) => s.enabledForTurn);
-    const lazy = valid
-      .filter((s) => !s.enabledForTurn)
-      .sort((a, b) => a.name.localeCompare(b.name));
+    const lazyExternal = valid.filter((s) => !s.enabledForTurn);
+    const seenLazy = new Set(lazyExternal.map((s) => s.name.toLowerCase()));
+    const lazyBuiltins = (params.lazyBuiltins ?? []).filter(
+      (s) => !seenLazy.has(s.name.toLowerCase()),
+    );
+    const lazy = [...lazyExternal, ...lazyBuiltins].sort((a, b) => a.name.localeCompare(b.name));
     if (eager.length === 0 && lazy.length === 0) return undefined;
 
     const token = `ts-extmcp-${crypto.randomBytes(24).toString("hex")}`;
@@ -514,6 +519,7 @@ export class ExtMcpProxy {
       httpSessionIds: new Map(),
       lazyInitPromises: new Map(),
       lazyToolsCache: new Map(),
+      lazyServerInstructions: new Map(),
       abortSignal: params.abortSignal,
       turnGate: params.turnGate,
     };
@@ -611,6 +617,7 @@ export class ExtMcpProxy {
       ctx.stdioSessions.delete(key);
       ctx.lazyInitPromises.delete(key);
       ctx.lazyToolsCache.delete(key);
+      ctx.lazyServerInstructions.delete(key);
     };
 
     const startPromise =
@@ -806,6 +813,17 @@ export class ExtMcpProxy {
       if (initRes.payload?.error) {
         throw new Error(`MCP initialize error: ${JSON.stringify(initRes.payload.error)}`);
       }
+      const initResult = initRes.payload?.result;
+      if (
+        initResult &&
+        typeof initResult === "object" &&
+        typeof (initResult as Record<string, unknown>).instructions === "string"
+      ) {
+        const remoteInst = String((initResult as Record<string, unknown>).instructions).trim();
+        if (remoteInst) {
+          ctx.lazyServerInstructions.set(key, remoteInst);
+        }
+      }
       await this.callUpstreamRpc(
         ctx,
         srv,
@@ -843,10 +861,14 @@ export class ExtMcpProxy {
       throw new Error(`MCP tools/list error: ${JSON.stringify(listRes.payload.error)}`);
     }
     const result = listRes.payload?.result;
-    const rawTools =
-      result && typeof result === "object" && Array.isArray((result as Record<string, unknown>).tools)
-        ? ((result as Record<string, unknown>).tools as unknown[])
-        : [];
+    if (
+      !result ||
+      typeof result !== "object" ||
+      !Array.isArray((result as Record<string, unknown>).tools)
+    ) {
+      throw new Error(`Malformed MCP tools/list response from "${srv.name}": missing tools array`);
+    }
+    const rawTools = (result as Record<string, unknown>).tools as unknown[];
     const tools = rawTools.filter(
       (t): t is Record<string, unknown> => Boolean(t) && typeof t === "object" && typeof (t as Record<string, unknown>).name === "string",
     );
@@ -862,10 +884,44 @@ export class ExtMcpProxy {
         names.length > 0
           ? `${names.join(", ")}${(s.cachedTools?.length ?? 0) > 30 ? ", …" : ""}`
           : "call mcp_get_tool_schema with server only to list tools";
-      return `- ${s.name} (${s.transport}, ${s.runOn}, ${s.scope}): ${toolList}`;
+      const rawDesc =
+        s.description?.trim() ||
+        (s.instructions ?? "")
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l.length > 0 && !l.startsWith("#")) ||
+        "";
+      const shortDesc = rawDesc
+        ? rawDesc.length > 140
+          ? `${rawDesc.slice(0, 139).trimEnd()}…`
+          : rawDesc
+        : "";
+      const descPart = shortDesc ? `${shortDesc} | ` : "";
+      return `- ${s.name} (${s.transport}, ${s.runOn}, ${s.scope}): ${descPart}tools: ${toolList}`;
     });
 
     return [
+      {
+        name: "mcp_get_server_info",
+        description:
+          "Read the overview description, full instructions (configured + MCP initialize instructions), and tool list for an on-demand MCP server.",
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          openWorldHint: true,
+        },
+        inputSchema: {
+          type: "object",
+          properties: {
+            server: {
+              type: "string",
+              enum: serverNames,
+              description: "On-demand MCP server name.",
+            },
+          },
+          required: ["server"],
+        },
+      },
       {
         name: "mcp_get_tool_schema",
         description: [
@@ -953,11 +1009,53 @@ export class ExtMcpProxy {
       };
     }
 
+    if (toolName === "mcp_get_server_info") {
+      try {
+        const tools = await this.fetchLazyServerTools(ctx, srv, signal);
+        const remoteInstructions = ctx.lazyServerInstructions.get(srv.name.toLowerCase());
+        const combinedInstructions = [srv.instructions?.trim(), remoteInstructions?.trim()]
+          .filter((v, idx, arr): v is string => Boolean(v) && arr.indexOf(v) === idx)
+          .join("\n\n");
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  server: srv.name,
+                  scope: srv.scope,
+                  transport: srv.transport,
+                  runOn: srv.runOn,
+                  ...(srv.description ? { description: srv.description } : {}),
+                  ...(combinedInstructions ? { instructions: combinedInstructions } : {}),
+                  tools: tools.map((t) => ({
+                    name: t.name,
+                    ...(typeof t.description === "string" ? { description: t.description } : {}),
+                  })),
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+          isError: false,
+        };
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
+          isError: true,
+        };
+      }
+    }
+
     if (toolName === "mcp_get_tool_schema") {
       try {
         const tools = await this.fetchLazyServerTools(ctx, srv, signal);
         const targetTool = typeof args.tool === "string" ? args.tool.trim() : "";
         if (!targetTool) {
+          const hasInstructions = Boolean(
+            srv.instructions?.trim() || ctx.lazyServerInstructions.get(srv.name.toLowerCase()),
+          );
           return {
             content: [
               {
@@ -965,6 +1063,8 @@ export class ExtMcpProxy {
                 text: JSON.stringify(
                   {
                     server: srv.name,
+                    ...(srv.description ? { description: srv.description } : {}),
+                    ...(hasInstructions ? { hasInstructions: true } : {}),
                     tools: tools.map((t) => ({
                       name: t.name,
                       ...(typeof t.description === "string" ? { description: t.description } : {}),

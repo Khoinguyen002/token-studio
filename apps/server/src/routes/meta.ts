@@ -807,6 +807,8 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       existing.url !== (d.transport === "http" ? d.url : undefined);
 
     const nextAlias = d.alias && d.alias.trim() ? d.alias.trim() : undefined;
+    const nextDescription =
+      d.description && d.description.trim() ? d.description.trim() : undefined;
     const nextInstructions =
       d.instructions && d.instructions.trim() ? d.instructions.trim() : undefined;
 
@@ -817,6 +819,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       loadMode: d.loadMode,
       ...(d.runOn ? { runOn: d.runOn } : {}),
       ...(nextAlias ? { alias: nextAlias } : {}),
+      ...(nextDescription ? { description: nextDescription } : {}),
       ...(nextInstructions ? { instructions: nextInstructions } : {}),
       command: d.transport === "stdio" ? d.command : undefined,
       args: nextArgs && nextArgs.length > 0 ? nextArgs : undefined,

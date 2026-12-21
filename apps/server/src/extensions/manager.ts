@@ -563,6 +563,7 @@ export function toPublicMcpServer(
     missingVars: meta?.missingVars ?? [],
     editable: meta?.editable ?? true,
     ...(cfg.alias ? { alias: cfg.alias } : {}),
+    ...(cfg.description ? { description: cfg.description } : {}),
     ...(cfg.instructions ? { instructions: cfg.instructions } : {}),
     command: cfg.command,
     args: cfg.args ?? [],
@@ -734,6 +735,23 @@ export function parseRawMcpConfigJson(
       }
     }
 
+    let description: string | undefined;
+    if (rawEntry.description !== undefined) {
+      if (typeof rawEntry.description !== "string") {
+        throw new ExtensionCrudError(`MCP "${name}": "description" must be a string`, 400);
+      }
+      const cleanDesc = rawEntry.description.trim();
+      if (cleanDesc) {
+        if (cleanDesc.length > 500) {
+          throw new ExtensionCrudError(
+            `MCP "${name}": "description" exceeds 500 characters`,
+            400,
+          );
+        }
+        description = cleanDesc;
+      }
+    }
+
     let instructions: string | undefined;
     if (rawEntry.instructions !== undefined) {
       if (typeof rawEntry.instructions !== "string") {
@@ -769,6 +787,7 @@ export function parseRawMcpConfigJson(
         loadMode,
         ...(runOn ? { runOn } : {}),
         ...(alias ? { alias } : {}),
+        ...(description ? { description } : {}),
         ...(instructions ? { instructions } : {}),
         command,
         ...(args && args.length > 0 ? { args } : {}),
@@ -804,6 +823,7 @@ export function parseRawMcpConfigJson(
         loadMode,
         ...(runOn ? { runOn } : {}),
         ...(alias ? { alias } : {}),
+        ...(description ? { description } : {}),
         ...(instructions ? { instructions } : {}),
         url: urlVal,
         ...(headers ? { headers } : {}),
@@ -850,6 +870,7 @@ export function formatRawMcpConfigJson(
     }
     if (srv.runOn) entry.runOn = srv.runOn;
     if (srv.alias) entry.alias = srv.alias;
+    if (srv.description) entry.description = srv.description;
     if (srv.instructions) entry.instructions = srv.instructions;
     if (srv.loadMode === "always") entry.loadMode = "always";
     if (!srv.enabled) entry.disabled = true;
@@ -1233,6 +1254,7 @@ export async function resolveScopedMcpServers(params: {
         scope: item.definedScope,
         source: item.source,
         ...(cfg.alias ? { alias: cfg.alias } : {}),
+        ...(cfg.description ? { description: cfg.description } : {}),
         ...(cfg.instructions ? { instructions: cfg.instructions } : {}),
         command: resolvedVars.command,
         args: resolvedVars.args,
@@ -3065,6 +3087,7 @@ export interface ResolvedTurnExtensions {
   activatedMcpServers: string[];
   lazyMcpServers: string[];
   activeBuiltinMcps: string[];
+  lazyBuiltinMcps: PublicMcpServerConfig[];
   disabledBuiltinMcps: string[];
   requestedMcpTools: string[];
   projectSkillsError?: string;
@@ -3080,6 +3103,12 @@ export async function resolveTurnExtensions(params: {
   stored: StoredConfig;
   sfClient?: RemoteSkillFsClient;
   signal?: AbortSignal;
+  /** Built-in MCP names actually available in this session (omit to assume all). */
+  availableBuiltins?: readonly string[];
+  /** Built-in MCP names forced eager for this session (e.g. studio_subagent on child sub-sessions). */
+  forceEagerBuiltins?: readonly string[];
+  /** Whether the lazy studio_mcp bridge (ExtMcpProxy) is available to serve on-demand MCPs. */
+  lazyBridgeAvailable?: boolean;
 }): Promise<ResolvedTurnExtensions> {
   const target: SkillProjectTarget | undefined =
     params.projectTarget ??
@@ -3140,6 +3169,7 @@ export async function resolveTurnExtensions(params: {
       scope: "global",
       source: "builtin",
       alias: sfMeta?.alias,
+      description: sfMeta?.description,
       url: sfEndpoint.url,
       headers: sfEndpoint.headers,
       instructions: sfMeta?.instructions,
@@ -3313,10 +3343,73 @@ export async function resolveTurnExtensions(params: {
     );
   }
 
+  const availableBuiltinSet = params.availableBuiltins
+    ? new Set(params.availableBuiltins)
+    : null;
+  const forceEagerSet = new Set(params.forceEagerBuiltins ?? []);
+  const lazyBridgeAvailable = params.lazyBridgeAvailable ?? true;
+
+  const activeBuiltinMcps: string[] = [];
+  const lazyBuiltinMcps: PublicMcpServerConfig[] = [];
+  const disabledBuiltinMcps: string[] = [];
+  for (const b of builtinPublicServers) {
+    if (!b.enabled) {
+      disabledBuiltinMcps.push(b.name);
+      continue;
+    }
+    if (b.name !== "studio_sf" && availableBuiltinSet && !availableBuiltinSet.has(b.name)) {
+      continue;
+    }
+    if (
+      b.loadMode === "always" ||
+      forceEagerSet.has(b.name) ||
+      requestedMcpNames.has(b.name) ||
+      seenActivatedMcp.has(b.name)
+    ) {
+      activeBuiltinMcps.push(b.name);
+    } else if (b.name !== "studio_sf" && lazyBridgeAvailable) {
+      lazyBuiltinMcps.push(b);
+    }
+  }
+
+  const formatLazyMcpLine = (item: {
+    name: string;
+    transport: string;
+    runOn: string;
+    scope: string;
+    description?: string;
+    instructions?: string;
+    cachedTools?: McpToolSummary[];
+  }): string => {
+    const cachedNames = (item.cachedTools ?? []).map((t) => t.name).slice(0, 25);
+    const toolsNote =
+      cachedNames.length > 0
+        ? `tools: ${cachedNames.join(", ")}${(item.cachedTools?.length ?? 0) > 25 ? ", …" : ""}`
+        : "call mcp_get_tool_schema to inspect tools";
+    const rawDesc =
+      item.description?.trim() ||
+      (item.instructions ?? "")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.length > 0 && !l.startsWith("#")) ||
+      "";
+    const shortDesc = rawDesc ? formatShortIndexDescription(rawDesc, 140) : "";
+    const descPart = shortDesc ? `${shortDesc} | ` : "";
+    return `- ${item.name} (${item.transport}, ${item.runOn}, ${item.scope}): ${descPart}${toolsNote}`;
+  };
+
   const mcpServers: McpServerRuntimeConfig[] = [];
   const activatedMcpServers: string[] = [];
   const lazyMcpServers: string[] = [];
-  const lazySummaryLines: string[] = [];
+  const lazyEntriesForSummary: Array<{
+    name: string;
+    transport: string;
+    runOn: string;
+    scope: string;
+    description?: string;
+    instructions?: string;
+    cachedTools?: McpToolSummary[];
+  }> = [];
 
   const sortedRuntimeServers = [...enabledRuntimeServers].sort((a, b) =>
     a.name.localeCompare(b.name),
@@ -3328,12 +3421,15 @@ export async function resolveTurnExtensions(params: {
       activatedMcpServers.push(srv.name);
     } else {
       lazyMcpServers.push(srv.name);
-      const cachedNames = (srv.cachedTools ?? []).map((t) => t.name).slice(0, 25);
-      const toolsNote =
-        cachedNames.length > 0
-          ? `tools: ${cachedNames.join(", ")}${(srv.cachedTools?.length ?? 0) > 25 ? ", …" : ""}`
-          : "call mcp_get_tool_schema to inspect tools";
-      lazySummaryLines.push(`- ${srv.name} (${srv.transport}, ${srv.runOn}, ${srv.scope}): ${toolsNote}`);
+      lazyEntriesForSummary.push({
+        name: srv.name,
+        transport: srv.transport,
+        runOn: srv.runOn,
+        scope: srv.scope,
+        description: srv.description ?? pub?.description,
+        instructions: srv.instructions ?? pub?.instructions,
+        cachedTools: srv.cachedTools,
+      });
     }
     mcpServers.push({
       ...srv,
@@ -3341,12 +3437,28 @@ export async function resolveTurnExtensions(params: {
     });
   }
 
-  if (lazySummaryLines.length > 0) {
+  for (const lb of lazyBuiltinMcps) {
+    lazyMcpServers.push(lb.name);
+    lazyEntriesForSummary.push({
+      name: lb.name,
+      transport: lb.transport,
+      runOn: lb.runOn,
+      scope: lb.scope,
+      description: lb.description,
+      instructions: lb.instructions,
+      cachedTools: lb.cachedTools,
+    });
+  }
+
+  lazyEntriesForSummary.sort((a, b) => a.name.localeCompare(b.name));
+  const lazySummaryLines = lazyEntriesForSummary.map(formatLazyMcpLine);
+
+  if (lazyBridgeAvailable && lazySummaryLines.length > 0) {
     systemSections.push(
       [
         "[ON-DEMAND MCP SERVERS (studio_mcp)]",
-        "The following on-demand MCP servers are available via `studio_mcp` (`mcp_get_tool_schema` + `mcp_call_tool`) without needing `/mcp:...`.",
-        "When relevant to the user's request, call `studio_mcp:mcp_get_tool_schema` to fetch a tool's `inputSchema`, then execute it with `studio_mcp:mcp_call_tool`.",
+        "The following on-demand MCP servers are available via `studio_mcp` (`mcp_get_server_info`, `mcp_get_tool_schema`, `mcp_call_tool`) without needing a slash command.",
+        "Call `studio_mcp:mcp_get_server_info` to read a server's full instructions/overview, `studio_mcp:mcp_get_tool_schema` for a tool's `inputSchema`, then execute it with `studio_mcp:mcp_call_tool`.",
         "",
         ...lazySummaryLines,
       ].join("\n"),
@@ -3420,22 +3532,6 @@ export async function resolveTurnExtensions(params: {
     .filter(Boolean)
     .join("\n\n");
 
-  const activeBuiltinMcps: string[] = [];
-  const disabledBuiltinMcps: string[] = [];
-  for (const b of builtinPublicServers) {
-    if (!b.enabled) {
-      disabledBuiltinMcps.push(b.name);
-      continue;
-    }
-    if (
-      b.loadMode === "always" ||
-      requestedMcpNames.has(b.name) ||
-      seenActivatedMcp.has(b.name)
-    ) {
-      activeBuiltinMcps.push(b.name);
-    }
-  }
-
   return {
     systemPromptAddition,
     turnPromptPrefix,
@@ -3449,6 +3545,7 @@ export async function resolveTurnExtensions(params: {
     activatedMcpServers,
     lazyMcpServers,
     activeBuiltinMcps,
+    lazyBuiltinMcps,
     disabledBuiltinMcps,
     requestedMcpTools: requestedMcpTools.map((t) => `${t.server}:${t.tool}`),
     projectSkillsError: discovered.projectSkillsError,

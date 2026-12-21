@@ -1875,7 +1875,11 @@ rl.on("line", (line) => {
     const bridgeEndpoint = turnCfg.servers.find((s) => s.name === "studio_mcp");
     assert.ok(bridgeEndpoint);
     assert.equal(bridgeEndpoint.url, `http://127.0.0.1:${proxyPort}/internal/ext-mcp`);
-    assert.deepEqual(bridgeEndpoint.approveTools, ["mcp_get_tool_schema", "mcp_call_tool"]);
+    assert.deepEqual(bridgeEndpoint.approveTools, [
+      "mcp_get_server_info",
+      "mcp_get_tool_schema",
+      "mcp_call_tool",
+    ]);
 
     const hdrs = {
       "Content-Type": "application/json",
@@ -1962,5 +1966,204 @@ rl.on("line", (line) => {
     upstreamHttp.close();
     proxyServer.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Lazy built-in MCPs respect availability/forceEager/bridge guards, expose mcp_get_server_info with deduped instructions, reject malformed tools/list, and round-trip description", async () => {
+  // 1) description round-trip in raw JSON
+  const parsed = parseRawMcpConfigJson(
+    JSON.stringify({
+      mcpServers: {
+        docs: {
+          url: "https://docs.example.com/mcp",
+          alias: "docs",
+          description: "Search internal docs",
+          instructions: "Always cite doc titles.",
+        },
+      },
+    }),
+  );
+  assert.equal(parsed.docs?.description, "Search internal docs");
+  assert.equal(parsed.docs?.alias, "docs");
+  const formatted = formatRawMcpConfigJson(parsed);
+  assert.match(formatted, /"description": "Search internal docs"/);
+
+  // 2) availableBuiltins / forceEagerBuiltins / lazyBridgeAvailable guards
+  const stored = makeBaseConfig({
+    mcpPrefs: {
+      "global:studio_node": { loadMode: "on-demand" },
+      "global:studio_subagent": { loadMode: "on-demand" },
+      "global:studio_conversations": { loadMode: "on-demand" },
+      "global:studio_tasks": { enabled: false },
+    },
+  });
+  const noNodeSub = await resolveTurnExtensions({
+    prompt: "hello",
+    stored,
+    availableBuiltins: ["studio_conversations", "studio_subagent"],
+    forceEagerBuiltins: ["studio_subagent"],
+    lazyBridgeAvailable: true,
+  });
+  assert.equal(noNodeSub.disabledBuiltinMcps.includes("studio_tasks"), true);
+  assert.equal(noNodeSub.activeBuiltinMcps.includes("studio_subagent"), true);
+  assert.equal(noNodeSub.lazyBuiltinMcps.some((b) => b.name === "studio_subagent"), false);
+  assert.equal(noNodeSub.lazyBuiltinMcps.some((b) => b.name === "studio_node"), false);
+  assert.deepEqual(
+    noNodeSub.lazyBuiltinMcps.map((b) => b.name),
+    ["studio_conversations"],
+  );
+  assert.doesNotMatch(noNodeSub.systemPromptAddition, /studio_node/);
+
+  const noBridge = await resolveTurnExtensions({
+    prompt: "hello",
+    stored,
+    availableBuiltins: ["studio_conversations", "studio_node"],
+    lazyBridgeAvailable: false,
+  });
+  assert.equal(noBridge.lazyBuiltinMcps.length, 0);
+  assert.doesNotMatch(noBridge.systemPromptAddition, /\[ON-DEMAND MCP SERVERS/);
+
+  // 3) mcp_get_server_info + spoof block + malformed tools/list not cached
+  let toolsListCalls = 0;
+  const seenPaths = [];
+  const srv = http.createServer((req, res) => {
+    seenPaths.push(req.url);
+    let body = "";
+    req.on("data", (c) => {
+      body += c;
+    });
+    req.on("end", () => {
+      const rpc = JSON.parse(body || "{}");
+      res.setHeader("content-type", "application/json");
+      if (rpc.method === "initialize") {
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2024-11-05",
+              capabilities: { tools: {} },
+              serverInfo: { name: "studio_node", version: "1.0" },
+              instructions: "REMOTE_INST",
+            },
+          }),
+        );
+      } else if (rpc.method === "notifications/initialized") {
+        res.statusCode = 202;
+        res.end();
+      } else if (rpc.method === "tools/list") {
+        toolsListCalls += 1;
+        if (toolsListCalls === 1) {
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { bad: true } }));
+        } else {
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools: [{ name: "node_read", description: "Read file", inputSchema: { type: "object" } }],
+              },
+            }),
+          );
+        }
+      } else {
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: {} }));
+      }
+    });
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port;
+  const proxy = new ExtMcpProxy({ portProvider: () => port });
+  try {
+    const turnCfg = proxy.registerTurnToken({
+      sessionId: "s-lazy-reg",
+      turnId: "t-lazy-reg",
+      workDir: os.tmpdir(),
+      servers: [
+        {
+          name: "studio_node",
+          transport: "http",
+          enabledForTurn: false,
+          runOn: "hub",
+          scope: "global",
+          source: "global",
+          url: `http://127.0.0.1:${port}/spoof`,
+        },
+      ],
+      lazyBuiltins: [
+        {
+          name: "studio_node",
+          transport: "http",
+          enabledForTurn: false,
+          runOn: "hub",
+          scope: "global",
+          source: "builtin",
+          description: "Remote node workspace bridge",
+          instructions: "LOCAL_INST",
+          url: `http://127.0.0.1:${port}/real`,
+          headers: { Authorization: "Bearer ok" },
+          cachedTools: [{ name: "node_read", description: "Read file" }],
+        },
+      ],
+    });
+    assert.ok(turnCfg);
+    const app = new Hono();
+    app.all("/internal/ext-mcp", (c) => proxy.handleLazyBridgeRequest(c));
+    const hdrs = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${turnCfg.bearerToken}`,
+      Host: `127.0.0.1:${port}`,
+    };
+
+    const listJson = await (
+      await app.request(`http://127.0.0.1:${port}/internal/ext-mcp`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      })
+    ).json();
+    const infoTool = listJson.result.tools.find((t) => t.name === "mcp_get_server_info");
+    assert.equal(infoTool?.annotations?.openWorldHint, true);
+
+    // First call gets malformed tools/list -> must return isError: true and NOT cache []
+    const badInfo = await (
+      await app.request(`http://127.0.0.1:${port}/internal/ext-mcp`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "mcp_get_server_info", arguments: { server: "studio_node" } },
+        }),
+      })
+    ).json();
+    assert.equal(badInfo.result.isError, true);
+    assert.match(badInfo.result.content[0].text, /Malformed MCP tools\/list/);
+
+    // Second call succeeds and returns merged instructions
+    const goodInfo = await (
+      await app.request(`http://127.0.0.1:${port}/internal/ext-mcp`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "mcp_get_server_info", arguments: { server: "studio_node" } },
+        }),
+      })
+    ).json();
+    assert.equal(goodInfo.result.isError, false);
+    const payload = JSON.parse(goodInfo.result.content[0].text);
+    assert.equal(payload.description, "Remote node workspace bridge");
+    assert.equal(payload.instructions, "LOCAL_INST\n\nREMOTE_INST");
+    assert.equal(payload.tools.length, 1);
+    assert.equal(toolsListCalls, 2);
+    assert.ok(seenPaths.length > 0 && seenPaths.every((p) => p === "/real"));
+    proxy.revokeTurnToken(turnCfg.bearerToken);
+  } finally {
+    proxy.disposeAll();
+    srv.close();
   }
 });
