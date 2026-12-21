@@ -947,6 +947,7 @@ export const api = {
       projectId?: string;
       enabled?: boolean;
       loadMode?: ExtensionLoadMode;
+      alias?: string | null;
       approveCommandHash?: string;
       reset?: boolean;
     },

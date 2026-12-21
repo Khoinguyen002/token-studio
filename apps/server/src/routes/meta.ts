@@ -905,7 +905,8 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
   app.put("/api/extensions/mcp/:name/pref", async (c) => {
     const name = decodeURIComponent(c.req.param("name")).trim();
     if (!name) return c.json({ error: "Missing MCP server name" }, 400);
-    if (isBuiltinMcpName(name) || RESERVED_MCP_NAMES.has(name.toLowerCase())) {
+    const isBuiltin = isBuiltinMcpName(name);
+    if (!isBuiltin && RESERVED_MCP_NAMES.has(name.toLowerCase())) {
       return c.json({ error: `Built-in MCP server "${name}" is read-only.` }, 403);
     }
 
@@ -914,6 +915,12 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
     const d = parsed.data;
+    if (isBuiltin && d.scope !== "global") {
+      return c.json(
+        { error: `Built-in MCP server "${name}" preferences can only be configured at global scope.` },
+        403,
+      );
+    }
 
     try {
       const ctx = await resolveMcpRouteContext(d.scope, d.nodeId, d.projectId);
@@ -932,7 +939,12 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       };
       if (d.enabled !== undefined) nextPref.enabled = d.enabled;
       if (d.loadMode !== undefined) nextPref.loadMode = d.loadMode;
-      if (d.approveCommandHash !== undefined) nextPref.approvedCommandHash = d.approveCommandHash;
+      if (d.alias !== undefined) {
+        nextPref.alias = d.alias === null ? "" : d.alias.trim();
+      }
+      if (d.approveCommandHash !== undefined && !isBuiltin) {
+        nextPref.approvedCommandHash = d.approveCommandHash;
+      }
 
       const nextPrefs = upsertScopedPref(stored.mcpPrefs, prefKey, nextPref);
       saveStoredConfig({ mcpPrefs: nextPrefs });

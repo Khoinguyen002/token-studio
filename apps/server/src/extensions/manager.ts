@@ -239,6 +239,29 @@ export function buildMcpPrefKey(scope: McpScope, name: string, scopeId?: string)
   return `global:${name}`;
 }
 
+export function applyBuiltinMcpPrefs(
+  builtins: PublicMcpServerConfig[],
+  stored: StoredConfig,
+): PublicMcpServerConfig[] {
+  return builtins.map((srv) => {
+    const pref = findScopedPrefByKey(stored.mcpPrefs, buildMcpPrefKey("global", srv.name));
+    if (!pref) return srv;
+    const enabled = pref.enabled !== undefined ? pref.enabled : srv.enabled;
+    const loadMode = pref.loadMode !== undefined ? pref.loadMode : srv.loadMode;
+    const alias =
+      pref.alias !== undefined ? (pref.alias.trim() ? pref.alias.trim() : undefined) : srv.alias;
+    const hasPrefOverride =
+      pref.enabled !== undefined || pref.loadMode !== undefined || pref.alias !== undefined;
+    return {
+      ...srv,
+      enabled,
+      loadMode,
+      alias,
+      hasPrefOverride,
+    };
+  });
+}
+
 export function buildMcpSecretScopeKey(scope: McpScope, scopeId?: string): string {
   const id = scopeId?.trim();
   if (scope === "node" && id) return `node:${id}`;
@@ -1231,7 +1254,7 @@ export async function resolveScopedMcpServers(params: {
   }
 
   if (scope === "global") {
-    for (const builtinSrv of getBuiltinMcpServers()) {
+    for (const builtinSrv of applyBuiltinMcpPrefs(getBuiltinMcpServers(), params.stored)) {
       effectiveServers.push(builtinSrv);
     }
   }
@@ -2604,7 +2627,7 @@ export async function listSlashCommands(
     seenMcpNames.add(srv.name.toLowerCase());
     slashMcpCandidates.push(srv);
   }
-  for (const builtinSrv of getBuiltinMcpServers()) {
+  for (const builtinSrv of applyBuiltinMcpPrefs(getBuiltinMcpServers(), stored)) {
     if (!seenMcpNames.has(builtinSrv.name.toLowerCase())) {
       slashMcpCandidates.push(builtinSrv);
     }
@@ -3041,6 +3064,8 @@ export interface ResolvedTurnExtensions {
   indexedRules: string[];
   activatedMcpServers: string[];
   lazyMcpServers: string[];
+  activeBuiltinMcps: string[];
+  disabledBuiltinMcps: string[];
   requestedMcpTools: string[];
   projectSkillsError?: string;
   projectRulesError?: string;
@@ -3091,7 +3116,7 @@ export async function resolveTurnExtensions(params: {
   const effectivePublicByName = new Map(
     resolvedMcp.effectiveServers.map((s) => [s.name.toLowerCase(), s]),
   );
-  const builtinPublicServers = getBuiltinMcpServers();
+  const builtinPublicServers = applyBuiltinMcpPrefs(getBuiltinMcpServers(), params.stored);
   const enabledRuntimeServers = [...resolvedMcp.runtimeServers];
 
   const sfEndpoint = (
@@ -3101,18 +3126,20 @@ export async function resolveTurnExtensions(params: {
         })
       | undefined
   )?.getMcpEndpoint?.();
+  const sfMeta = builtinPublicServers.find((b) => b.name === "studio_sf");
   if (
     sfEndpoint &&
+    sfMeta?.enabled !== false &&
     !enabledRuntimeServers.some((s) => s.name.toLowerCase() === "studio_sf")
   ) {
-    const sfMeta = builtinPublicServers.find((b) => b.name === "studio_sf");
     enabledRuntimeServers.push({
       name: "studio_sf",
       transport: "http",
-      enabledForTurn: true,
+      enabledForTurn: sfMeta?.loadMode === "always",
       runOn: "hub",
       scope: "global",
       source: "builtin",
+      alias: sfMeta?.alias,
       url: sfEndpoint.url,
       headers: sfEndpoint.headers,
       instructions: sfMeta?.instructions,
@@ -3134,6 +3161,7 @@ export async function resolveTurnExtensions(params: {
     }
   }
   for (const builtinSrv of builtinPublicServers) {
+    if (!builtinSrv.enabled) continue;
     const alias = builtinSrv.alias?.trim().toLowerCase();
     if (alias && !mcpByAlias.has(alias)) {
       mcpByAlias.set(alias, builtinSrv);
@@ -3168,6 +3196,20 @@ export async function resolveTurnExtensions(params: {
         if (pub && !seenActivatedMcp.has(pub.name)) {
           seenActivatedMcp.add(pub.name);
           activatedInstructionMcps.push(pub);
+        }
+      } else {
+        const builtinPub = builtinPublicServers.find(
+          (b) => b.enabled && b.name.toLowerCase() === srvKey,
+        );
+        if (builtinPub) {
+          requestedMcpNames.add(builtinPub.name);
+          if (toolName) {
+            requestedMcpTools.push({ server: builtinPub.name, tool: toolName });
+          }
+          if (!seenActivatedMcp.has(builtinPub.name)) {
+            seenActivatedMcp.add(builtinPub.name);
+            activatedInstructionMcps.push(builtinPub);
+          }
         }
       }
       continue;
@@ -3378,6 +3420,22 @@ export async function resolveTurnExtensions(params: {
     .filter(Boolean)
     .join("\n\n");
 
+  const activeBuiltinMcps: string[] = [];
+  const disabledBuiltinMcps: string[] = [];
+  for (const b of builtinPublicServers) {
+    if (!b.enabled) {
+      disabledBuiltinMcps.push(b.name);
+      continue;
+    }
+    if (
+      b.loadMode === "always" ||
+      requestedMcpNames.has(b.name) ||
+      seenActivatedMcp.has(b.name)
+    ) {
+      activeBuiltinMcps.push(b.name);
+    }
+  }
+
   return {
     systemPromptAddition,
     turnPromptPrefix,
@@ -3390,6 +3448,8 @@ export async function resolveTurnExtensions(params: {
     indexedRules: onDemandRules.map((r) => r.name),
     activatedMcpServers,
     lazyMcpServers,
+    activeBuiltinMcps,
+    disabledBuiltinMcps,
     requestedMcpTools: requestedMcpTools.map((t) => `${t.server}:${t.tool}`),
     projectSkillsError: discovered.projectSkillsError,
     projectRulesError: discovered.projectRulesError,

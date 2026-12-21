@@ -185,12 +185,39 @@ test("Built-in skills & MCPs appear at Global scope read-only, exclude from node
     );
     assert.equal(testBuiltinMcp.status, 403);
 
-    const editBuiltinMcp = await app.request("http://127.0.0.1/api/extensions/mcp/studio_sf/pref", {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ enabled: false }),
-    });
-    assert.equal(editBuiltinMcp.status, 403);
+    const editBuiltinNodeScope = await app.request(
+      "http://127.0.0.1/api/extensions/mcp/studio_sf/pref",
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ scope: "node", nodeId: "n1", enabled: false }),
+      },
+    );
+    assert.equal(editBuiltinNodeScope.status, 403);
+
+    const editBuiltinGlobal = await app.request(
+      "http://127.0.0.1/api/extensions/mcp/studio_sf/pref",
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ scope: "global", enabled: false, loadMode: "on-demand", alias: "sf" }),
+      },
+    );
+    assert.equal(editBuiltinGlobal.status, 200);
+    const editJson = await editBuiltinGlobal.json();
+    assert.equal(editJson.preference.enabled, false);
+    assert.equal(editJson.preference.loadMode, "on-demand");
+    assert.equal(editJson.preference.alias, "sf");
+
+    const resetBuiltinGlobal = await app.request(
+      "http://127.0.0.1/api/extensions/mcp/studio_sf/pref",
+      {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ scope: "global", reset: true }),
+      },
+    );
+    assert.equal(resetBuiltinGlobal.status, 200);
   } finally {
     await sessionManager.abortAllAndShutdown();
     process.env.HOME = prevHome;

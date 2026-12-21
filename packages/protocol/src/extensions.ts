@@ -81,6 +81,12 @@ export type McpRunOn = z.infer<typeof McpRunOnSchema>;
 export const McpPrefOverrideSchema = z.object({
   enabled: z.boolean().optional(),
   loadMode: ExtensionLoadModeSchema.optional(),
+  alias: z
+    .string()
+    .trim()
+    .max(64)
+    .regex(/^[a-zA-Z0-9_-]*$/, "MCP alias must contain only letters, numbers, hyphens, and underscores")
+    .optional(),
   approvedCommandHash: z.string().optional(),
 });
 export type McpPrefOverride = z.infer<typeof McpPrefOverrideSchema>;
@@ -365,6 +371,13 @@ export const UpdateMcpPrefBodySchema = z
     projectId: z.string().trim().min(1).optional(),
     enabled: z.boolean().optional(),
     loadMode: ExtensionLoadModeSchema.optional(),
+    alias: z
+      .string()
+      .trim()
+      .max(64)
+      .regex(/^[a-zA-Z0-9_-]*$/, "MCP alias must contain only letters, numbers, hyphens, and underscores")
+      .nullable()
+      .optional(),
     approveCommandHash: z.string().trim().min(1).max(128).optional(),
     reset: z.boolean().optional(),
   })

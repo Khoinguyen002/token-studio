@@ -1265,6 +1265,8 @@ export function McpSettingsTab({
   const [saving, setSaving] = useState(false);
   const [testingName, setTestingName] = useState<string | null>(null);
   const [busyName, setBusyName] = useState<string | null>(null);
+  const [editingAliasName, setEditingAliasName] = useState<string | null>(null);
+  const [aliasDraft, setAliasDraft] = useState("");
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
 
   // Raw JSON editor state
@@ -1430,7 +1432,7 @@ export function McpSettingsTab({
 
   const handleQuickPatch = async (
     srv: PublicMcpServerConfig,
-    patch: { enabled?: boolean; loadMode?: ExtensionLoadMode },
+    patch: { enabled?: boolean; loadMode?: ExtensionLoadMode; alias?: string | null },
   ) => {
     setBusyName(srv.name);
     try {
@@ -1450,7 +1452,7 @@ export function McpSettingsTab({
           url: srv.url,
           headerEntries: (srv.headerEntries ?? []).map((e) => ({ key: e.key, value: e.value })),
           bearerTokenEnvVar: srv.bearerTokenEnvVar,
-          alias: srv.alias,
+          alias: patch.alias !== undefined ? (patch.alias?.trim() || undefined) : srv.alias,
           instructions: srv.instructions,
         });
       } else {
@@ -1460,6 +1462,7 @@ export function McpSettingsTab({
         });
       }
       setRawDirty(false);
+      setEditingAliasName(null);
       await onUpdated();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Failed to update MCP server", "error");
@@ -1671,11 +1674,109 @@ export function McpSettingsTab({
           </div>
 
           {isBuiltin ? (
-            <div className="flex items-center gap-1.5 shrink-0">
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-700 text-zinc-100 text-[10.5px] font-mono">
-                <Lock className="w-3 h-3" />
-                <span>Always on · View-only</span>
-              </span>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <div className="inline-flex items-center p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.07] text-[10.5px]">
+                <button
+                  type="button"
+                  disabled={busy || !srv.enabled}
+                  onClick={() => void handleQuickPatch(srv, { loadMode: "on-demand" })}
+                  title="Chỉ gắn vào turn khi gọi /<alias> hoặc /mcp:<name>"
+                  className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
+                    srv.loadMode === "on-demand"
+                      ? "bg-agy-elevated text-amber-200 font-medium"
+                      : "text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  On-demand
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || !srv.enabled}
+                  onClick={() => void handleQuickPatch(srv, { loadMode: "always" })}
+                  title="Nạp sẵn vào mọi turn"
+                  className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
+                    srv.loadMode === "always"
+                      ? "bg-agy-elevated text-zinc-100 font-medium"
+                      : "text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  Always
+                </button>
+              </div>
+
+              {editingAliasName === srv.name ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleQuickPatch(srv, { alias: aliasDraft.trim() });
+                  }}
+                  className="inline-flex items-center gap-1"
+                >
+                  <input
+                    autoFocus
+                    value={aliasDraft}
+                    onChange={(e) => setAliasDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        setEditingAliasName(null);
+                      }
+                    }}
+                    placeholder="alias (trống = ẩn)"
+                    className="w-28 bg-agy-surface border border-white/[0.12] rounded-lg px-2 py-0.5 text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    title="Lưu alias"
+                    className="p-1 rounded-lg text-amber-200 hover:bg-white/[0.08] transition-colors disabled:opacity-40"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                  </button>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setEditingAliasName(srv.name);
+                    setAliasDraft(srv.alias ?? "");
+                  }}
+                  title="Sửa slash alias (để trống để ẩn khỏi menu /)"
+                  className="px-2 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] font-mono text-zinc-200 flex items-center gap-1 transition-colors disabled:opacity-40"
+                >
+                  <Pencil className="w-3 h-3 text-zinc-400" />
+                  <span>{srv.alias ? `/${srv.alias}` : "Alias"}</span>
+                </button>
+              )}
+
+              {srv.hasPrefOverride && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleResetPref(srv)}
+                  title="Khôi phục cấu hình built-in mặc định"
+                  className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] transition-colors disabled:opacity-40"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={srv.enabled}
+                disabled={busy}
+                onClick={() => void handleQuickPatch(srv, { enabled: !srv.enabled })}
+                className={`relative w-8 h-4.5 rounded-full transition-colors ml-0.5 disabled:opacity-40 ${
+                  srv.enabled ? "bg-amber-400/85" : "bg-white/[0.12]"
+                }`}
+              >
+                <span
+                  className={`block w-3.5 h-3.5 rounded-full bg-zinc-950 transition-transform ${
+                    srv.enabled ? "translate-x-4" : "translate-x-0.5"
+                  }`}
+                />
+              </button>
             </div>
           ) : (
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">

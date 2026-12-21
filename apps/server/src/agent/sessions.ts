@@ -3034,8 +3034,35 @@ export class AgentSessionManager {
       const resolvedNodeName = nodeRecord?.name ?? session.nodeId ?? undefined;
       const resolvedNodePlatform = nodeRecord?.platform ?? nodeRecord?.os ?? null;
 
+      const projectTarget: SkillProjectTarget | undefined =
+        session.nodeId && project && project.nodeId === session.nodeId
+          ? {
+              kind: "remote",
+              nodeId: session.nodeId,
+              projectPath: nodeProjectPath,
+              nodeName: resolvedNodeName,
+              projectId: project.id,
+            }
+          : !session.nodeId && project?.path && fs.existsSync(project.path)
+            ? { kind: "local", workDir: project.path, projectId: project.id }
+            : !session.nodeId && workDir && fs.existsSync(workDir)
+              ? { kind: "local", workDir, projectId: project?.id }
+              : undefined;
+
+      const resolvedExt = await resolveTurnExtensions({
+        prompt: params.prompt,
+        projectTarget,
+        nodeId: session.nodeId ?? undefined,
+        stored: loadStoredConfig(),
+        sfClient: this.taskServices?.sfClient,
+        signal: rt.abortController.signal,
+      });
+
+      const isBuiltinActive = (name: string) => resolvedExt.activeBuiltinMcps.includes(name);
+      const isBuiltinDisabled = (name: string) => resolvedExt.disabledBuiltinMcps.includes(name);
+
       taskMcp =
-        useHubMcp && this.taskServices?.mcpServer
+        useHubMcp && this.taskServices?.mcpServer && isBuiltinActive("studio_tasks")
           ? this.taskServices.mcpServer.registerTurnToken({
               sessionId: session.id,
               turnId,
@@ -3049,7 +3076,12 @@ export class AgentSessionManager {
             })
           : undefined;
 
-      if (session.nodeId && useHubMcp && this.taskServices?.nodeMcpServer) {
+      if (
+        session.nodeId &&
+        useHubMcp &&
+        this.taskServices?.nodeMcpServer &&
+        isBuiltinActive("studio_node")
+      ) {
         let modelSupportsVision = true;
         if (params.adapterId === "codex-openai") {
           modelSupportsVision =
@@ -3080,30 +3112,6 @@ export class AgentSessionManager {
         });
       }
 
-      const projectTarget: SkillProjectTarget | undefined =
-        session.nodeId && project && project.nodeId === session.nodeId
-          ? {
-              kind: "remote",
-              nodeId: session.nodeId,
-              projectPath: nodeProjectPath,
-              nodeName: resolvedNodeName,
-              projectId: project.id,
-            }
-          : !session.nodeId && project?.path && fs.existsSync(project.path)
-            ? { kind: "local", workDir: project.path, projectId: project.id }
-            : !session.nodeId && workDir && fs.existsSync(workDir)
-              ? { kind: "local", workDir, projectId: project?.id }
-              : undefined;
-
-      const resolvedExt = await resolveTurnExtensions({
-        prompt: params.prompt,
-        projectTarget,
-        nodeId: session.nodeId ?? undefined,
-        stored: loadStoredConfig(),
-        sfClient: this.taskServices?.sfClient,
-        signal: rt.abortController.signal,
-      });
-
       if (useHubMcp && this.taskServices?.extMcpProxy) {
         extMcp = this.taskServices.extMcpProxy.registerTurnToken({
           sessionId: session.id,
@@ -3115,7 +3123,11 @@ export class AgentSessionManager {
         });
       }
 
-      if (useHubMcp && this.taskServices?.conversationsMcpServer) {
+      if (
+        useHubMcp &&
+        this.taskServices?.conversationsMcpServer &&
+        isBuiltinActive("studio_conversations")
+      ) {
         conversationsMcp = this.taskServices.conversationsMcpServer.registerTurnToken({
           sessionId: session.id,
           turnId,
@@ -3123,7 +3135,12 @@ export class AgentSessionManager {
         });
       }
 
-      if (useHubMcp && this.taskServices?.subagentMcpServer) {
+      if (
+        useHubMcp &&
+        this.taskServices?.subagentMcpServer &&
+        (isBuiltinActive("studio_subagent") ||
+          (session.sessionType === "sub" && !isBuiltinDisabled("studio_subagent")))
+      ) {
         subagentMcp = this.taskServices.subagentMcpServer.registerTurnToken({
           sessionId: session.id,
           turnId,
