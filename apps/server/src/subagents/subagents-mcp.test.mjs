@@ -104,7 +104,7 @@ test("Built-in skills & MCPs appear at Global scope read-only, exclude from node
     const builtins = ext.skills.filter((s) => s.source === "builtin");
     assert.deepEqual(
       builtins.map((s) => s.name).sort(),
-      ["check-conv", "subagent"],
+      ["check-conv", "ssh-fleet", "subagent"],
     );
     assert.equal(builtins.every((s) => s.builtin === true && s.editable === false), true);
 
@@ -655,7 +655,7 @@ test("Built-in skill alias shadowing prevention: custom global skills matching b
     const builtins = ext.skills.filter((s) => s.source === "builtin");
     assert.deepEqual(
       builtins.map((s) => s.name).sort(),
-      ["check-conv", "subagent"],
+      ["check-conv", "ssh-fleet", "subagent"],
     );
     assert.equal(
       ext.skills.some(
