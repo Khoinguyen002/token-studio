@@ -125,13 +125,18 @@ function matchesDay(parsed: ParsedCron, d: Date): boolean {
 
 /**
  * Computes the next firing timestamp (epoch ms) strictly after `fromMs`
- * using the server's local timezone. Searches up to ~4 years (handles Feb 29).
+ * using the server's local timezone. Searches up to 3000 days (~8.2 years),
+ * enough to bridge the 2096 -> 2104 leap-day century gap (2100 is not a leap year).
+ *
+ * DST policy: wall-clock times that do not exist on a spring-forward day
+ * (e.g. 02:30 in a zone jumping 02:00 -> 03:00) are skipped rather than
+ * shifted to an adjacent hour.
  */
 export function nextCronTimestamp(expr: string, fromMs = Date.now()): number {
   const parsed = parseCronExpression(expr);
   const startMinuteMs = Math.floor(fromMs / 60_000) * 60_000 + 60_000;
   const cursor = new Date(startMinuteMs);
-  const maxDays = 1466;
+  const maxDays = 3000;
 
   for (let dayOffset = 0; dayOffset <= maxDays; dayOffset++) {
     if (!matchesDay(parsed, cursor)) {
@@ -140,25 +145,35 @@ export function nextCronTimestamp(expr: string, fromMs = Date.now()): number {
       continue;
     }
 
+    const year = cursor.getFullYear();
+    const month = cursor.getMonth();
+    const day = cursor.getDate();
     const startHour = cursor.getHours();
     for (let h = startHour; h <= 23; h++) {
-      if (!parsed.hours.has(h)) {
-        cursor.setHours(h + 1, 0, 0, 0);
-        continue;
-      }
+      if (!parsed.hours.has(h)) continue;
       const startMin = h === startHour ? cursor.getMinutes() : 0;
       for (let m = startMin; m <= 59; m++) {
-        if (parsed.minutes.has(m)) {
-          cursor.setHours(h, m, 0, 0);
-          const ts = cursor.getTime();
-          if (ts > fromMs) return ts;
+        if (!parsed.minutes.has(m)) continue;
+        const candidate = new Date(year, month, day, h, m, 0, 0);
+        // Skip nonexistent wall-clock times (DST spring-forward gap) instead of
+        // letting the runtime normalize them into the next hour.
+        if (
+          candidate.getFullYear() !== year ||
+          candidate.getMonth() !== month ||
+          candidate.getDate() !== day ||
+          candidate.getHours() !== h ||
+          candidate.getMinutes() !== m
+        ) {
+          continue;
         }
+        const ts = candidate.getTime();
+        if (ts > fromMs) return ts;
       }
-      cursor.setHours(h + 1, 0, 0, 0);
     }
 
+    cursor.setDate(cursor.getDate() + 1);
     cursor.setHours(0, 0, 0, 0);
   }
 
-  throw new Error(`Cron expression "${expr}" never matches within 4 years.`);
+  throw new Error(`Cron expression "${expr}" never matches within 3000 days.`);
 }

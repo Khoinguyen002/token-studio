@@ -872,7 +872,15 @@ test("validateSafeWakePattern allows normal patterns and rejects ReDoS construct
   const ok3 = validateSafeWakePattern("^ERROR:\\s+[A-Z0-9_]+$");
   assert.ok(ok3.test("ERROR: ECONNREFUSED"));
 
-  for (const dangerous of ["(a+)+$", "(\\w*)*", "(a|aa)+", "([a-z]+){1,}", "(\\w+)\\1"]) {
+  for (const dangerous of [
+    "(a+)+$",
+    "(\\w*)*",
+    "(a|aa)+",
+    "^((a|aa))+$",
+    "((a|aa))+$",
+    "([a-z]+){1,}",
+    "(\\w+)\\1",
+  ]) {
     assert.throws(
       () => validateSafeWakePattern(dangerous),
       (err) => err && err.code === "INVALID_PATTERN",
@@ -1615,5 +1623,762 @@ test("WakeupDispatcher allows claude-code and configured OpenAI Compat codex aut
     wd.disposeAll();
     sm.shutdownAll();
     cleanup();
+  }
+});
+
+test("cron: handles the 2096->2104 leap-day century gap and skips DST spring-forward gaps", (t) => {
+  const afterLeap = new Date(2096, 1, 29, 0, 1, 0, 0).getTime();
+  const next = nextCronTimestamp("0 0 29 2 *", afterLeap);
+  const d = new Date(next);
+  assert.equal(d.getFullYear(), 2104);
+  assert.equal(d.getMonth(), 1);
+  assert.equal(d.getDate(), 29);
+  assert.equal(d.getHours(), 0);
+  assert.equal(d.getMinutes(), 0);
+
+  const cronPath = path.resolve("apps/server/dist/tasks/cron.js");
+  const script = [
+    'import { pathToFileURL } from "node:url";',
+    `const { nextCronTimestamp } = await import(pathToFileURL(${JSON.stringify(cronPath)}).href);`,
+    "const from = new Date(2026, 2, 7, 12, 0, 0).getTime();",
+    'const ts = nextCronTimestamp("30 2 * * *", from);',
+    "const d = new Date(ts);",
+    "console.log(JSON.stringify({ year: d.getFullYear(), month: d.getMonth(), day: d.getDate(), hour: d.getHours(), minute: d.getMinutes() }));",
+  ].join("\n");
+  const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    env: { ...process.env, TZ: "America/New_York" },
+    encoding: "utf8",
+  });
+  if (res.status !== 0) {
+    t.skip(`TZ-based DST check unavailable: ${res.stderr || String(res.error)}`);
+    return;
+  }
+  const parsed = JSON.parse(res.stdout.trim().split("\n").pop());
+  assert.deepEqual(parsed, { year: 2026, month: 2, day: 9, hour: 2, minute: 30 });
+});
+
+test("ScheduleManager: null update does not recurse, maxIterations is validated, and next cron tick is not skipped", () => {
+  const env = createTestEnv();
+  try {
+    const sm = new ScheduleManager({ repo: env.repo });
+    for (const bad of [0, -1, 1.5, Number.NaN]) {
+      assert.throws(
+        () =>
+          sm.createSchedule({
+            sessionId: env.session.id,
+            cronExpression: "* * * * *",
+            prompt: "bad maxIterations",
+            maxIterations: bad,
+          }),
+        (err) => err && err.code === "INVALID_ARGUMENT",
+        `maxIterations=${String(bad)} should be rejected`,
+      );
+    }
+    const valid = sm.createSchedule({
+      sessionId: env.session.id,
+      cronExpression: "0 0 * * *",
+      prompt: "valid maxIterations",
+      maxIterations: 2,
+    });
+    assert.equal(valid.maxIterations, 2);
+    sm.cancelJob(valid.id);
+
+    // updateScheduledJob returning null must return without falling back to the stale
+    // active job (whose fireAt is in the past) and recursively calling armJob/handleFire.
+    const staleFireAt = Date.now() - 5000;
+    env.repo.insertScheduledJob({
+      id: "sched_null_update",
+      sessionId: env.session.id,
+      kind: "cron",
+      prompt: "null update",
+      cronExpr: "* * * * *",
+      fireAt: staleFireAt,
+      createdAt: staleFireAt - 1000,
+    });
+    let updateCalls = 0;
+    const fakeRepo = Object.create(env.repo);
+    fakeRepo.updateScheduledJob = () => {
+      updateCalls += 1;
+      return null;
+    };
+    const smNull = new ScheduleManager({ repo: fakeRepo });
+    smNull.handleFire("sched_null_update");
+    assert.equal(updateCalls, 1);
+    smNull.shutdownAll();
+
+    // Firing at 12:00:59.5 must schedule 12:01, not skip to 12:02.
+    const boundary = new Date(2026, 5, 1, 12, 0, 0, 0).getTime();
+    env.repo.insertScheduledJob({
+      id: "sched_no_skip",
+      sessionId: env.session.id,
+      kind: "cron",
+      prompt: "no skip",
+      cronExpr: "* * * * *",
+      fireAt: boundary,
+      createdAt: boundary - 60_000,
+    });
+    const realNow = Date.now;
+    Date.now = () => boundary + 59_500;
+    try {
+      sm.handleFire("sched_no_skip");
+    } finally {
+      Date.now = realNow;
+    }
+    const updated = env.repo.getScheduledJob("sched_no_skip");
+    assert.equal(updated?.fireAt, new Date(2026, 5, 1, 12, 1, 0, 0).getTime());
+    sm.shutdownAll();
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("ScheduleManager: restoreOnBoot persists rescheduled misfire fireAt and emits onJobCancelled", () => {
+  const env = createTestEnv();
+  const updatedJobs = [];
+  const cancelledJobs = [];
+  const sm = new ScheduleManager({
+    repo: env.repo,
+    callbacks: {
+      onScheduleUpdated: (j) => updatedJobs.push(j),
+      onJobCancelled: (j) => cancelledJobs.push(j),
+    },
+  });
+  try {
+    const before = Date.now();
+    env.repo.insertScheduledJob({
+      id: "sched_boot_misfire",
+      sessionId: env.session.id,
+      kind: "timer",
+      prompt: "misfire",
+      fireAt: before - 30_000,
+      createdAt: before - 60_000,
+    });
+    const restored = sm.restoreOnBoot();
+    assert.equal(restored.misfired, 1);
+    const persisted = env.repo.getScheduledJob("sched_boot_misfire");
+    assert.ok(persisted.fireAt > before && persisted.fireAt <= Date.now() + 2000);
+    assert.ok(
+      updatedJobs.some((j) => j.id === "sched_boot_misfire" && j.fireAt === persisted.fireAt),
+      "restoreOnBoot must emit updated job after persisting fireAt",
+    );
+
+    const t1 = sm.createSchedule({ sessionId: env.session.id, durationSeconds: 30, prompt: "cancel me" });
+    sm.cancelJob(t1.id, env.session.id);
+    assert.ok(cancelledJobs.some((j) => j.id === t1.id && j.status === "cancelled"));
+
+    const t2 = sm.createSchedule({
+      sessionId: env.session.id,
+      durationSeconds: 30,
+      prompt: "match me",
+      cancelOn: "task_x",
+    });
+    assert.equal(sm.cancelMatchingTimers(env.session.id, "task_x"), 1);
+    assert.ok(cancelledJobs.some((j) => j.id === t2.id && j.status === "cancelled"));
+  } finally {
+    sm.shutdownAll();
+    env.cleanup();
+  }
+});
+
+test("BackgroundTaskManager: remote starts reserve quota and killSessionTasks cancels in-flight streams", async () => {
+  const env = createTestEnv();
+  const pending = [];
+  const fakeSfClient = {
+    openExecStream(_nodeId, opts) {
+      return new Promise((resolve) => {
+        pending.push({ opts, resolve });
+      });
+    },
+  };
+  const tm = new BackgroundTaskManager({
+    repo: env.repo,
+    tasksRoot: env.tasksRoot,
+    sfClient: fakeSfClient,
+    allowLocalExecution: false,
+  });
+  try {
+    const sid = env.session.id;
+    const starts = [];
+    for (let i = 0; i < 5; i++) {
+      starts.push(
+        tm.startCommand({
+          sessionId: sid,
+          nodeId: "node-1",
+          command: `serve-${i}`,
+          cwd: "",
+          summary: `Remote ${i}`,
+          waitMsBeforeAsync: 500,
+        }),
+      );
+    }
+    await waitUntil(() => pending.length === 5, 2000);
+    await assert.rejects(
+      () =>
+        tm.startCommand({
+          sessionId: sid,
+          nodeId: "node-1",
+          command: "serve-overflow",
+          cwd: "",
+          summary: "Remote overflow",
+          waitMsBeforeAsync: 500,
+        }),
+      (err) => err && err.code === "TASK_QUOTA_EXCEEDED",
+    );
+
+    await tm.killSessionTasks(sid);
+    let cancelledStreams = 0;
+    for (const { resolve } of pending) {
+      resolve({
+        closed: false,
+        writeStdin() {},
+        closeStdin() {},
+        cancel() {
+          cancelledStreams += 1;
+        },
+      });
+    }
+    const settled = await Promise.allSettled(starts);
+    assert.equal(settled.length, 5);
+    for (const r of settled) {
+      assert.equal(r.status, "rejected");
+      assert.equal(r.reason.code, "START_CANCELLED");
+    }
+    assert.equal(cancelledStreams, 5, "killSessionTasks must cancel streams that open after cancellation");
+    assert.equal(tm.pendingStarts.size, 0);
+    assert.equal(tm.running.size, 0);
+    const sessionDir = path.join(env.tasksRoot, sid.replace(/[^a-zA-Z0-9_-]/g, ""));
+    const leftoverLogs = fs.existsSync(sessionDir)
+      ? fs.readdirSync(sessionDir).filter((f) => f.endsWith(".log"))
+      : [];
+    assert.deepEqual(leftoverLogs, []);
+
+    // Global quota counts pending reservations across sessions too.
+    const pendingGlobal = [];
+    const tmGlobal = new BackgroundTaskManager({
+      repo: env.repo,
+      tasksRoot: env.tasksRoot,
+      sfClient: {
+        openExecStream(_nodeId, opts) {
+          return new Promise((resolve) => pendingGlobal.push({ opts, resolve }));
+        },
+      },
+      allowLocalExecution: false,
+    });
+    const makeSession = (title) =>
+      env.repo.createSession({
+        kind: "conversation",
+        projectId: null,
+        workDir: env.workDir,
+        isScratch: false,
+        title,
+        adapterId: "codex",
+        model: "qwen4-max-preview",
+        permissionMode: "acceptEdits",
+      });
+    const globalSessions = [env.session, makeSession("G1"), makeSession("G2"), makeSession("G3")];
+    const globalStarts = [];
+    for (const s of globalSessions) {
+      for (let i = 0; i < 5; i++) {
+        globalStarts.push(
+          tmGlobal.startCommand({
+            sessionId: s.id,
+            nodeId: "node-1",
+            command: "serve",
+            cwd: "",
+            summary: `Global ${i}`,
+            waitMsBeforeAsync: 500,
+          }),
+        );
+      }
+    }
+    await waitUntil(() => pendingGlobal.length === 20, 2000);
+    const overflowSession = makeSession("G-overflow");
+    await assert.rejects(
+      () =>
+        tmGlobal.startCommand({
+          sessionId: overflowSession.id,
+          nodeId: "node-1",
+          command: "serve",
+          cwd: "",
+          summary: "Global overflow",
+          waitMsBeforeAsync: 500,
+        }),
+      (err) => err && err.code === "GLOBAL_TASK_QUOTA_EXCEEDED",
+    );
+    await tmGlobal.shutdownAll(50);
+    for (const { resolve } of pendingGlobal) {
+      resolve({ closed: false, writeStdin() {}, closeStdin() {}, cancel() {} });
+    }
+    const globalSettled = await Promise.allSettled(globalStarts);
+    assert.ok(globalSettled.every((r) => r.status === "rejected"));
+  } finally {
+    await tm.shutdownAll(500);
+    env.cleanup();
+  }
+});
+
+test("BackgroundTaskManager: insertBackgroundTask failure cleans up log file and kills child process", async () => {
+  const env = createTestEnv();
+  const pidFile = path.join(env.workDir, "child.pid");
+  const fakeRepo = Object.create(env.repo);
+  fakeRepo.insertBackgroundTask = () => {
+    const deadline = Date.now() + 400;
+    while (Date.now() < deadline) {
+      // Let the spawned shell start and write its pid before failing the insert.
+    }
+    throw new Error("simulated db failure");
+  };
+  const tm = new BackgroundTaskManager({
+    repo: fakeRepo,
+    tasksRoot: env.tasksRoot,
+    allowLocalExecution: true,
+  });
+  try {
+    await assert.rejects(
+      () =>
+        tm.startCommand({
+          sessionId: env.session.id,
+          command: `echo $$ > ${JSON.stringify(pidFile)}; sleep 30`,
+          cwd: env.workDir,
+          summary: "DB insert failure",
+          waitMsBeforeAsync: 500,
+        }),
+      /simulated db failure/,
+    );
+    assert.ok(fs.existsSync(pidFile), "child should have started before insert failed");
+    const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    assert.ok(Number.isInteger(pid) && pid > 0);
+    await waitUntil(() => {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    }, 3000, 50);
+    assert.equal(tm.listTasks(env.session.id).length, 0);
+    const sessionDir = path.join(env.tasksRoot, env.session.id.replace(/[^a-zA-Z0-9_-]/g, ""));
+    const leftoverLogs = fs.existsSync(sessionDir)
+      ? fs.readdirSync(sessionDir).filter((f) => f.endsWith(".log"))
+      : [];
+    assert.deepEqual(leftoverLogs, [], "failed insert must remove the log file");
+  } finally {
+    await tm.shutdownAll(500);
+    env.cleanup();
+  }
+});
+
+test("BackgroundTaskManager: wakeOnPattern matches a complete line before >16KB chunk truncation", async () => {
+  const env = createTestEnv();
+  const scriptPath = path.join(env.workDir, "big_chunk.js");
+  fs.writeFileSync(
+    scriptPath,
+    'setTimeout(() => { process.stdout.write("MATCH_AT_HEAD\\n" + "x".repeat(200000) + "\\n"); }, 700); setTimeout(() => {}, 4000);\n',
+  );
+  const patternEvents = [];
+  const tm = new BackgroundTaskManager({
+    repo: env.repo,
+    tasksRoot: env.tasksRoot,
+    allowLocalExecution: true,
+    callbacks: {
+      onPatternMatched: (t, snippet) => patternEvents.push({ t, snippet }),
+    },
+  });
+  try {
+    const res = await tm.startCommand({
+      sessionId: env.session.id,
+      command: `node ${JSON.stringify(scriptPath)}`,
+      cwd: env.workDir,
+      summary: "Big chunk pattern",
+      waitMsBeforeAsync: 500,
+      wakeOnPattern: "MATCH_AT_HEAD",
+    });
+    assert.equal(res.backgrounded, true);
+    await waitUntil(() => patternEvents.length === 1, 4000);
+    assert.equal(patternEvents[0].t.id, res.task.id);
+    assert.match(patternEvents[0].snippet, /MATCH_AT_HEAD/);
+    await tm.killTask(res.task.id, env.session.id);
+  } finally {
+    await tm.shutdownAll(500);
+    env.cleanup();
+  }
+});
+
+test("BackgroundTaskManager: onTaskTerminal fires once per exit and cancels cancelOn timers even without wakeOnExit", async () => {
+  const env = createTestEnv();
+  const terminals = [];
+  const finishes = [];
+  const sm = new ScheduleManager({ repo: env.repo });
+  const tm = new BackgroundTaskManager({
+    repo: env.repo,
+    tasksRoot: env.tasksRoot,
+    allowLocalExecution: true,
+    callbacks: {
+      onTaskTerminal: (task) => {
+        terminals.push(task);
+        sm.cancelMatchingTimers(task.sessionId, task.id);
+      },
+      onTaskFinished: (task) => finishes.push(task),
+    },
+  });
+  try {
+    const noWake = await tm.startCommand({
+      sessionId: env.session.id,
+      command: "sleep 1.0",
+      cwd: env.workDir,
+      summary: "No-wake background task",
+      waitMsBeforeAsync: 500,
+      wakeOnExit: false,
+    });
+    assert.equal(noWake.backgrounded, true);
+    const timer = sm.createSchedule({
+      sessionId: env.session.id,
+      durationSeconds: 30,
+      prompt: "cancel on terminal",
+      cancelOn: noWake.task.id,
+    });
+    await waitUntil(() => terminals.some((t) => t.id === noWake.task.id), 4000);
+    assert.equal(env.repo.getScheduledJob(timer.id).status, "cancelled");
+    assert.equal(finishes.length, 0);
+
+    const killed = await tm.startCommand({
+      sessionId: env.session.id,
+      command: "sleep 30",
+      cwd: env.workDir,
+      summary: "Killed task",
+      waitMsBeforeAsync: 500,
+    });
+    await tm.killTask(killed.task.id, env.session.id);
+    await waitUntil(
+      () => terminals.some((t) => t.id === killed.task.id && t.status === "killed"),
+      3000,
+    );
+
+    const daemonClean = await tm.startCommand({
+      sessionId: env.session.id,
+      command: "sleep 0.7",
+      cwd: env.workDir,
+      summary: "Daemon clean exit",
+      isDaemon: true,
+      waitMsBeforeAsync: 500,
+    });
+    await waitUntil(
+      () => terminals.some((t) => t.id === daemonClean.task.id && t.status === "completed"),
+      4000,
+    );
+    for (const id of [noWake.task.id, killed.task.id, daemonClean.task.id]) {
+      assert.equal(terminals.filter((t) => t.id === id).length, 1, `terminal event once for ${id}`);
+    }
+  } finally {
+    await tm.shutdownAll(500);
+    sm.shutdownAll();
+    env.cleanup();
+  }
+});
+
+test("WakeupDispatcher: failed delivery rolls back batch/budget and deliveryPaused blocks flushes until reset", async () => {
+  const env = createTestEnv();
+  const sm = new ScheduleManager({ repo: env.repo });
+  let failNext = false;
+  let runCalls = 0;
+  const prompts = [];
+  const wd = new WakeupDispatcher({
+    repo: env.repo,
+    scheduleManager: sm,
+    coalesceMs: 20,
+    maxAutoWakeups: 10,
+    host: {
+      isSessionBusy: () => false,
+      isQueuePaused: () => false,
+      clearQueuePaused: () => {},
+      hasQueuedMessages: () => false,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "sk-sp-test-key" }),
+      runWakeupTurn: async (p) => {
+        runCalls += 1;
+        prompts.push(p.prompt);
+        if (failNext) {
+          failNext = false;
+          throw new Error("delivery failed");
+        }
+        wd.onTurnFinished(p.sessionId);
+      },
+      broadcast: () => {},
+    },
+  });
+  const mkTask = (id) => ({
+    id,
+    sessionId: env.session.id,
+    kind: "command",
+    summary: `Task ${id}`,
+    command: "echo ok",
+    cwd: env.workDir,
+    tty: false,
+    status: "completed",
+    exitCode: 0,
+    wakeOnExit: true,
+    patternMatched: false,
+    logBytes: 2,
+    startedAt: Date.now() - 100,
+    finishedAt: Date.now(),
+  });
+  try {
+    const sid = env.session.id;
+
+    wd.enqueueTaskFinished(mkTask("task_ok_0"), "ok");
+    await waitUntil(() => runCalls === 1, 3000);
+    assert.equal(wd.consecutiveCounts.get(sid), 1);
+
+    failNext = true;
+    wd.enqueueTaskFinished(mkTask("task_fail_1"), "first");
+    await waitUntil(
+      () => wd.getPausedState(sid)?.reason === "Auto-wakeup paused: delivery failed.",
+      3000,
+    );
+    assert.equal(runCalls, 2);
+    assert.equal(wd.getPausedState(sid)?.pendingCount, 1);
+    assert.equal(wd.consecutiveCounts.get(sid), 1, "failed wakeup must roll back budget consumption");
+    assert.ok(
+      wd.pendingBySession.get(sid)?.some((it) => it.kind === "task_finished" && it.task.id === "task_fail_1"),
+    );
+
+    wd.enqueueTaskFinished(mkTask("task_fail_2"), "second");
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(runCalls, 2, "deliveryPaused must block automatic flush");
+
+    wd.resumeSession(sid);
+    await waitUntil(() => runCalls === 3, 3000);
+    assert.equal(wd.getPausedState(sid), null);
+    assert.match(prompts[2], /task_fail_1/);
+    assert.match(prompts[2], /task_fail_2/);
+    assert.ok(prompts[2].indexOf("task_fail_1") < prompts[2].indexOf("task_fail_2"));
+
+    // notifyUserTurn resets deliveryPaused as well
+    failNext = true;
+    wd.enqueueTaskFinished(mkTask("task_fail_3"), "third");
+    await waitUntil(
+      () => wd.getPausedState(sid)?.reason === "Auto-wakeup paused: delivery failed.",
+      3000,
+    );
+    const merged = wd.notifyUserTurn(sid);
+    assert.ok(merged);
+    assert.match(merged, /task_fail_3/);
+    assert.equal(wd.getPausedState(sid), null);
+    assert.equal(wd.deliveryPausedSessions.has(sid), false);
+    wd.enqueueTaskFinished(mkTask("task_after_user"), "after");
+    await waitUntil(() => runCalls === 5, 3000);
+
+    // clearSession resets deliveryPaused as well
+    failNext = true;
+    wd.enqueueTaskFinished(mkTask("task_fail_4"), "fourth");
+    await waitUntil(
+      () => wd.getPausedState(sid)?.reason === "Auto-wakeup paused: delivery failed.",
+      3000,
+    );
+    wd.clearSession(sid);
+    assert.equal(wd.deliveryPausedSessions.has(sid), false);
+    wd.enqueueTaskFinished(mkTask("task_after_clear"), "after-clear");
+    await waitUntil(() => runCalls === 7, 3000);
+  } finally {
+    wd.disposeAll();
+    sm.shutdownAll();
+    env.cleanup();
+  }
+});
+
+test("WakeupDispatcher: per-session in-flight guard prevents overlap and re-schedules items arriving mid-flush", async () => {
+  const env = createTestEnv();
+  const sm = new ScheduleManager({ repo: env.repo });
+  let runCalls = 0;
+  const prompts = [];
+  let releaseFirst;
+  const hold = new Promise((resolve) => (releaseFirst = resolve));
+  const wd = new WakeupDispatcher({
+    repo: env.repo,
+    scheduleManager: sm,
+    coalesceMs: 20,
+    host: {
+      isSessionBusy: () => false,
+      isQueuePaused: () => false,
+      clearQueuePaused: () => {},
+      hasQueuedMessages: () => false,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "sk-sp-test-key" }),
+      runWakeupTurn: async (p) => {
+        runCalls += 1;
+        prompts.push(p.prompt);
+        if (runCalls === 1) {
+          await hold;
+        }
+        wd.onTurnFinished(p.sessionId);
+      },
+      broadcast: () => {},
+    },
+  });
+  const mkTask = (id) => ({
+    id,
+    sessionId: env.session.id,
+    kind: "command",
+    summary: id,
+    command: "echo ok",
+    cwd: env.workDir,
+    tty: false,
+    status: "completed",
+    exitCode: 0,
+    wakeOnExit: true,
+    patternMatched: false,
+    logBytes: 2,
+    startedAt: Date.now() - 100,
+    finishedAt: Date.now(),
+  });
+  try {
+    const sid = env.session.id;
+    wd.enqueueTaskFinished(mkTask("task_first"), "1");
+    await waitUntil(() => runCalls === 1, 3000);
+    assert.equal(await wd.flushSession(sid), false, "concurrent flush for same session must be skipped");
+
+    wd.enqueueTaskFinished(mkTask("task_second"), "2");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(runCalls, 1, "scheduled flush firing mid-flight must be ignored");
+
+    releaseFirst();
+    await waitUntil(() => runCalls === 2, 3000);
+    assert.match(prompts[1], /task_second/);
+    assert.doesNotMatch(prompts[1], /task_first/);
+  } finally {
+    wd.disposeAll();
+    sm.shutdownAll();
+    env.cleanup();
+  }
+});
+
+test("WakeupDispatcher: maxCoalesceMs bounds debounce under continuous events", async () => {
+  const env = createTestEnv();
+  const sm = new ScheduleManager({ repo: env.repo });
+  let firstRunAt = null;
+  let runCalls = 0;
+  const wd = new WakeupDispatcher({
+    repo: env.repo,
+    scheduleManager: sm,
+    coalesceMs: 200,
+    maxCoalesceMs: 500,
+    host: {
+      isSessionBusy: () => false,
+      isQueuePaused: () => false,
+      clearQueuePaused: () => {},
+      hasQueuedMessages: () => false,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "sk-sp-test-key" }),
+      runWakeupTurn: async (p) => {
+        runCalls += 1;
+        if (firstRunAt === null) firstRunAt = Date.now();
+        wd.onTurnFinished(p.sessionId);
+      },
+      broadcast: () => {},
+    },
+  });
+  const mkTask = (id) => ({
+    id,
+    sessionId: env.session.id,
+    kind: "command",
+    summary: id,
+    command: "echo ok",
+    cwd: env.workDir,
+    tty: false,
+    status: "completed",
+    exitCode: 0,
+    wakeOnExit: true,
+    patternMatched: false,
+    logBytes: 2,
+    startedAt: Date.now() - 100,
+    finishedAt: Date.now(),
+  });
+  try {
+    const start = Date.now();
+    for (let i = 0; i < 8; i++) {
+      wd.enqueueTaskFinished(mkTask(`task_stream_${i}`), "x");
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    }
+    assert.ok(firstRunAt !== null, "a flush must have occurred during the event stream");
+    const elapsed = firstRunAt - start;
+    assert.ok(elapsed < 900, `first flush must happen by maxCoalesceMs (~500ms), got ${elapsed}ms`);
+    await waitUntil(() => runCalls >= 2, 3000);
+  } finally {
+    wd.disposeAll();
+    sm.shutdownAll();
+    env.cleanup();
+  }
+});
+
+test("WakeupDispatcher: prunePendingForJob and notifyTaskTerminal clean cancelled jobs and cancelOn timers", () => {
+  const env = createTestEnv();
+  let wd;
+  const sm = new ScheduleManager({
+    repo: env.repo,
+    callbacks: {
+      onJobCancelled: (job) => wd.prunePendingForJob(job.sessionId, job.id),
+    },
+  });
+  wd = new WakeupDispatcher({
+    repo: env.repo,
+    scheduleManager: sm,
+    coalesceMs: 10_000,
+    host: {
+      isSessionBusy: () => true,
+      isQueuePaused: () => false,
+      clearQueuePaused: () => {},
+      hasQueuedMessages: () => false,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "sk-sp-test-key" }),
+      runWakeupTurn: async () => {},
+      broadcast: () => {},
+    },
+  });
+  try {
+    const sid = env.session.id;
+    const t1 = sm.createSchedule({ sessionId: sid, durationSeconds: 30, prompt: "t1" });
+    const t2 = sm.createSchedule({ sessionId: sid, durationSeconds: 30, prompt: "t2" });
+    wd.enqueueScheduleFired(t1);
+    wd.enqueueScheduleFired(t2);
+    assert.equal(wd.prunePendingForJob(sid, t1.id), 1);
+    const remaining = wd.notifyUserTurn(sid);
+    assert.ok(remaining);
+    assert.match(remaining, new RegExp(t2.id));
+    assert.doesNotMatch(remaining, new RegExp(t1.id));
+
+    const t3 = sm.createSchedule({ sessionId: sid, durationSeconds: 30, prompt: "t3" });
+    wd.enqueueScheduleFired(t3);
+    sm.cancelJob(t3.id, sid);
+    assert.equal(wd.notifyUserTurn(sid), null, "onJobCancelled must prune pending schedule wakeups");
+
+    const t4 = sm.createSchedule({
+      sessionId: sid,
+      durationSeconds: 30,
+      prompt: "t4",
+      cancelOn: "task_term",
+    });
+    const t5 = sm.createSchedule({
+      sessionId: sid,
+      durationSeconds: 30,
+      prompt: "t5",
+      cancelOn: "task_other",
+    });
+    wd.notifyTaskTerminal({
+      id: "task_term",
+      sessionId: sid,
+      kind: "command",
+      summary: "terminal",
+      command: "echo",
+      cwd: env.workDir,
+      tty: false,
+      status: "killed",
+      wakeOnExit: false,
+      patternMatched: false,
+      logBytes: 0,
+      startedAt: Date.now() - 100,
+      finishedAt: Date.now(),
+    });
+    assert.equal(env.repo.getScheduledJob(t4.id).status, "cancelled");
+    assert.equal(env.repo.getScheduledJob(t5.id).status, "active");
+  } finally {
+    wd.disposeAll();
+    sm.shutdownAll();
+    env.cleanup();
   }
 });

@@ -154,6 +154,7 @@ export class WakeupDispatcher {
   private readonly host: WakeupHost;
   private readonly bus?: LoggerBus;
   private readonly coalesceMs: number;
+  private readonly maxCoalesceMs: number;
   private readonly maxAutoWakeups: number;
 
   private readonly pendingBySession = new Map<string, PendingWakeupItem[]>();
@@ -163,6 +164,9 @@ export class WakeupDispatcher {
   >();
   private readonly acknowledgedSubagentTurnSeq = new Map<string, number>();
   private readonly flushTimers = new Map<string, NodeJS.Timeout>();
+  private readonly flushWindowFirstAt = new Map<string, number>();
+  private readonly flushingSessions = new Map<string, symbol>();
+  private readonly deliveryPausedSessions = new Set<string>();
   private readonly consecutiveCounts = new Map<string, number>();
   private readonly pausedBySession = new Map<string, WakeupPausedState>();
   private readonly activeCronJobIds = new Set<string>();
@@ -175,6 +179,7 @@ export class WakeupDispatcher {
     host: WakeupHost;
     bus?: LoggerBus;
     coalesceMs?: number;
+    maxCoalesceMs?: number;
     maxAutoWakeups?: number;
   }) {
     this.repo = opts.repo;
@@ -182,6 +187,7 @@ export class WakeupDispatcher {
     this.host = opts.host;
     this.bus = opts.bus;
     this.coalesceMs = opts.coalesceMs ?? WAKEUP_COALESCE_MS;
+    this.maxCoalesceMs = opts.maxCoalesceMs ?? 2000;
     this.maxAutoWakeups = opts.maxAutoWakeups ?? MAX_CONSECUTIVE_AUTO_WAKEUPS;
   }
 
@@ -194,6 +200,14 @@ export class WakeupDispatcher {
       task,
       tail,
     });
+  }
+
+  /**
+   * Called for EVERY terminal task transition (including killed tasks and tasks
+   * with wakeOnExit disabled) so cancelOn fallback timers are always pruned.
+   */
+  notifyTaskTerminal(task: BackgroundTaskSummary): void {
+    this.scheduleManager.cancelMatchingTimers(task.sessionId, task.id);
   }
 
   enqueueTaskPatternMatched(task: BackgroundTaskSummary, snippet: string, tail: string): void {
@@ -397,6 +411,16 @@ export class WakeupDispatcher {
     );
   }
 
+  /**
+   * Removes pending schedule wakeup items for a cancelled cron job.
+   */
+  prunePendingForJob(sessionId: string, jobId: string): number {
+    return this.prunePendingItems(
+      sessionId,
+      (item) => item.kind === "schedule" && item.job.id === jobId,
+    );
+  }
+
   private prunePendingItems(
     sessionId: string,
     shouldDrop: (item: PendingWakeupItem) => boolean,
@@ -448,14 +472,37 @@ export class WakeupDispatcher {
     this.scheduleFlush(sessionId);
   }
 
-  private scheduleFlush(sessionId: string, delayMs = this.coalesceMs): void {
+  private scheduleFlush(sessionId: string, delayMs?: number): void {
     if (this.shuttingDown) return;
+    const now = Date.now();
+    const explicitDelay = delayMs !== undefined;
+    let effectiveDelay = delayMs ?? this.coalesceMs;
+    if (!explicitDelay) {
+      // Debounce resets on every event, but never postpone past maxCoalesceMs
+      // from the first enqueued event in this window (prevents starvation).
+      const firstAt = this.flushWindowFirstAt.get(sessionId) ?? now;
+      if (!this.flushWindowFirstAt.has(sessionId)) {
+        this.flushWindowFirstAt.set(sessionId, firstAt);
+      }
+      const remaining = this.maxCoalesceMs - (now - firstAt);
+      if (effectiveDelay > remaining) {
+        effectiveDelay = Math.max(0, remaining);
+      }
+    }
     const existing = this.flushTimers.get(sessionId);
     if (existing) clearTimeout(existing);
     const t = setTimeout(() => {
       this.flushTimers.delete(sessionId);
-      void this.flushSession(sessionId);
-    }, delayMs);
+      this.flushWindowFirstAt.delete(sessionId);
+      void this.flushSession(sessionId).catch((err) => {
+        this.bus?.error(
+          "agent",
+          "wakeup.flush_error",
+          `Wakeup flush failed: ${err instanceof Error ? err.message : String(err)}`,
+          { sessionId },
+        );
+      });
+    }, effectiveDelay);
     t.unref?.();
     this.flushTimers.set(sessionId, t);
   }
@@ -467,6 +514,8 @@ export class WakeupDispatcher {
   notifyUserTurn(sessionId: string): string | null {
     this.consecutiveCounts.set(sessionId, 0);
     this.pausedBySession.delete(sessionId);
+    this.deliveryPausedSessions.delete(sessionId);
+    this.flushWindowFirstAt.delete(sessionId);
     const t = this.flushTimers.get(sessionId);
     if (t) {
       clearTimeout(t);
@@ -485,6 +534,8 @@ export class WakeupDispatcher {
   resumeSession(sessionId: string): void {
     this.consecutiveCounts.set(sessionId, 0);
     this.pausedBySession.delete(sessionId);
+    this.deliveryPausedSessions.delete(sessionId);
+    this.flushWindowFirstAt.delete(sessionId);
     this.host.clearQueuePaused(sessionId);
     const pending = this.pendingBySession.get(sessionId);
     if (pending && pending.length > 0) {
@@ -524,6 +575,9 @@ export class WakeupDispatcher {
     }
     this.consecutiveCounts.delete(sessionId);
     this.pausedBySession.delete(sessionId);
+    this.deliveryPausedSessions.delete(sessionId);
+    this.flushWindowFirstAt.delete(sessionId);
+    this.flushingSessions.delete(sessionId);
     const cronIds = this.inflightCronJobsBySession.get(sessionId);
     if (cronIds) {
       for (const id of cronIds) this.activeCronJobIds.delete(id);
@@ -535,6 +589,9 @@ export class WakeupDispatcher {
     this.shuttingDown = true;
     for (const t of this.flushTimers.values()) clearTimeout(t);
     this.flushTimers.clear();
+    this.flushWindowFirstAt.clear();
+    this.flushingSessions.clear();
+    this.deliveryPausedSessions.clear();
     this.pendingBySession.clear();
     this.passiveSubagentMessages.clear();
     this.acknowledgedSubagentTurnSeq.clear();
@@ -558,6 +615,8 @@ export class WakeupDispatcher {
 
   async flushSession(sessionId: string): Promise<boolean> {
     if (this.shuttingDown) return false;
+    if (this.deliveryPausedSessions.has(sessionId)) return false;
+    if (this.flushingSessions.has(sessionId)) return false;
     const items = this.pendingBySession.get(sessionId);
     if (!items || items.length === 0) return false;
 
@@ -623,6 +682,9 @@ export class WakeupDispatcher {
       return false;
     }
 
+    const token = Symbol(sessionId);
+    this.flushingSessions.set(sessionId, token);
+
     // Consume pending active items and coalesce any buffered non-blocking subagent messages
     this.pendingBySession.delete(sessionId);
     const passiveRaw = this.passiveSubagentMessages.get(sessionId) ?? [];
@@ -658,6 +720,7 @@ export class WakeupDispatcher {
         ? "subagent"
         : "wakeup";
 
+    let delivered = false;
     try {
       await this.host.runWakeupTurn({
         sessionId,
@@ -670,6 +733,7 @@ export class WakeupDispatcher {
         apiKey: defaults?.apiKey ?? "",
         globalSystemPrompt: defaults?.globalSystemPrompt,
       });
+      delivered = true;
       return true;
     } catch (err) {
       this.bus?.error(
@@ -678,9 +742,56 @@ export class WakeupDispatcher {
         `Wakeup turn failed: ${err instanceof Error ? err.message : String(err)}`,
         { sessionId },
       );
-      for (const id of cronJobIds) this.activeCronJobIds.delete(id);
-      this.inflightCronJobsBySession.delete(sessionId);
+      if (!this.shuttingDown && this.flushingSessions.get(sessionId) === token) {
+        for (const id of cronJobIds) this.activeCronJobIds.delete(id);
+        this.inflightCronJobsBySession.delete(sessionId);
+
+        // Restore the failed batch ahead of items that arrived during the await.
+        const keptFresh = this.filterStaleItems(sessionId, freshItems);
+        const newItems = this.pendingBySession.get(sessionId) ?? [];
+        const restoredItems = [...keptFresh, ...newItems];
+        if (restoredItems.length > 0) {
+          this.pendingBySession.set(sessionId, restoredItems);
+        }
+
+        const keptPassive = this.filterStaleItems(sessionId, freshPassive).filter(
+          (it): it is Extract<PendingWakeupItem, { kind: "subagent_message" }> =>
+            it.kind === "subagent_message",
+        );
+        const newPassive = this.passiveSubagentMessages.get(sessionId) ?? [];
+        const restoredPassive = [...keptPassive, ...newPassive].slice(-20);
+        if (restoredPassive.length > 0) {
+          this.passiveSubagentMessages.set(sessionId, restoredPassive);
+        } else {
+          this.passiveSubagentMessages.delete(sessionId);
+        }
+
+        if (this.consecutiveCounts.get(sessionId) === consecutive + 1) {
+          this.consecutiveCounts.set(sessionId, consecutive);
+        }
+        this.deliveryPausedSessions.add(sessionId);
+        this.setPaused(
+          sessionId,
+          "Auto-wakeup paused: delivery failed.",
+          this.pendingBySession.get(sessionId)?.length ?? 0,
+        );
+      }
       return false;
+    } finally {
+      const stillOwnsFlush = this.flushingSessions.get(sessionId) === token;
+      if (stillOwnsFlush) {
+        this.flushingSessions.delete(sessionId);
+      }
+      if (
+        delivered &&
+        stillOwnsFlush &&
+        !this.shuttingDown &&
+        !this.deliveryPausedSessions.has(sessionId) &&
+        !this.pausedBySession.has(sessionId) &&
+        (this.pendingBySession.get(sessionId)?.length ?? 0) > 0
+      ) {
+        this.scheduleFlush(sessionId);
+      }
     }
   }
 }

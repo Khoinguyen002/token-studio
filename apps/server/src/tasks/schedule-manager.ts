@@ -23,6 +23,7 @@ export interface CreateScheduleParams {
 export interface ScheduleManagerCallbacks {
   onScheduleUpdated?: (job: ScheduledJobSummary) => void;
   onJobFired?: (job: ScheduledJobSummary) => void;
+  onJobCancelled?: (job: ScheduledJobSummary) => void;
 }
 
 export class ScheduleError extends Error {
@@ -53,6 +54,10 @@ export class ScheduleManager {
 
   private emitUpdated(job: ScheduledJobSummary): void {
     this.callbacks.onScheduleUpdated?.(job);
+  }
+
+  private emitCancelled(job: ScheduledJobSummary): void {
+    this.callbacks.onJobCancelled?.(job);
   }
 
   private clearTimer(jobId: string): void {
@@ -103,12 +108,20 @@ export class ScheduleManager {
     const nextCount = job.firedCount + 1;
 
     if (job.kind === "timer") {
-      const updated =
-        this.repo.updateScheduledJob(job.id, {
-          status: "fired",
-          firedCount: nextCount,
-          lastFiredAt: now,
-        }) ?? job;
+      const updated = this.repo.updateScheduledJob(job.id, {
+        status: "fired",
+        firedCount: nextCount,
+        lastFiredAt: now,
+      });
+      if (!updated) {
+        this.bus?.warn(
+          "agent",
+          "schedule.update_failed",
+          `Timer ${job.id} fired but could not be updated; skipping emission.`,
+          { sessionId: job.sessionId, data: { jobId: job.id, kind: "timer" } },
+        );
+        return;
+      }
       this.emitUpdated(updated);
       this.bus?.info("agent", "schedule.fired", `Timer ${job.id} fired`, {
         sessionId: job.sessionId,
@@ -125,19 +138,29 @@ export class ScheduleManager {
 
     if (!reachedMax && job.cronExpr) {
       try {
-        nextFireAt = nextCronTimestamp(job.cronExpr, now + 1000);
+        // nextCronTimestamp is strictly-after, so anchoring at the scheduled
+        // fireAt (or now if we're already late) avoids skipping the next tick.
+        nextFireAt = nextCronTimestamp(job.cronExpr, Math.max(now, job.fireAt ?? now));
       } catch {
         nextStatus = "completed";
       }
     }
 
-    const updated =
-      this.repo.updateScheduledJob(job.id, {
-        status: nextStatus,
-        firedCount: nextCount,
-        lastFiredAt: now,
-        fireAt: nextFireAt,
-      }) ?? job;
+    const updated = this.repo.updateScheduledJob(job.id, {
+      status: nextStatus,
+      firedCount: nextCount,
+      lastFiredAt: now,
+      fireAt: nextFireAt,
+    });
+    if (!updated) {
+      this.bus?.warn(
+        "agent",
+        "schedule.update_failed",
+        `Cron ${job.id} fired but could not be updated; skipping re-arm.`,
+        { sessionId: job.sessionId, data: { jobId: job.id, kind: "cron" } },
+      );
+      return;
+    }
 
     this.emitUpdated(updated);
     this.bus?.info(
@@ -212,6 +235,12 @@ export class ScheduleManager {
       return job;
     }
 
+    if (params.maxIterations !== undefined && params.maxIterations !== null) {
+      if (!Number.isInteger(params.maxIterations) || params.maxIterations < 1) {
+        throw new ScheduleError("INVALID_ARGUMENT", "maxIterations must be an integer >= 1.");
+      }
+    }
+
     const cronExpr = params.cronExpression!.trim();
     let fireAt: number;
     try {
@@ -253,6 +282,7 @@ export class ScheduleManager {
     if (job.status !== "active") return job;
     const updated = this.repo.updateScheduledJob(jobId, { status: "cancelled" }) ?? job;
     this.emitUpdated(updated);
+    if (updated.status === "cancelled") this.emitCancelled(updated);
     return updated;
   }
 
@@ -264,7 +294,10 @@ export class ScheduleManager {
       if (job.cancelOn === "any" || job.cancelOn === completedTaskId) {
         this.clearTimer(job.id);
         const updated = this.repo.updateScheduledJob(job.id, { status: "cancelled" });
-        if (updated) this.emitUpdated(updated);
+        if (updated) {
+          this.emitUpdated(updated);
+          this.emitCancelled(updated);
+        }
         cancelled += 1;
       }
     }
@@ -278,7 +311,10 @@ export class ScheduleManager {
       if (job.status === "active" && job.kind === "timer") {
         this.clearTimer(job.id);
         const updated = this.repo.updateScheduledJob(job.id, { status: "cancelled" });
-        if (updated) this.emitUpdated(updated);
+        if (updated) {
+          this.emitUpdated(updated);
+          this.emitCancelled(updated);
+        }
         cancelled += 1;
       }
     }
@@ -290,7 +326,10 @@ export class ScheduleManager {
       this.clearTimer(job.id);
       if (job.status === "active") {
         const updated = this.repo.updateScheduledJob(job.id, { status: "cancelled" });
-        if (updated) this.emitUpdated(updated);
+        if (updated) {
+          this.emitUpdated(updated);
+          this.emitCancelled(updated);
+        }
       }
     }
   }
@@ -325,10 +364,14 @@ export class ScheduleManager {
           this.armJob(job);
           armed += 1;
         } else if (now - job.fireAt <= MISFIRE_WINDOW_MS) {
-          // Recently missed during restart: fire 2s after boot so server settles
-          const delayed: ScheduledJobSummary = { ...job, fireAt: now + 2000 };
-          this.armJob(delayed);
-          misfired += 1;
+          // Recently missed during restart: fire 2s after boot so server settles.
+          // Persist the rescheduled fireAt so a subsequent restart stays consistent.
+          const updated = this.repo.updateScheduledJob(job.id, { fireAt: now + 2000 });
+          if (updated) {
+            this.emitUpdated(updated);
+            this.armJob(updated);
+            misfired += 1;
+          }
         } else {
           this.repo.updateScheduledJob(job.id, { status: "cancelled" });
           cancelled += 1;

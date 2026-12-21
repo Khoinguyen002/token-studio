@@ -63,6 +63,12 @@ export interface ReadTaskLogResult {
   logBytes: number;
 }
 
+interface PendingStart {
+  sessionId: string;
+  cancelled: boolean;
+  cancel?: () => void;
+}
+
 interface RunningTaskHandle {
   record: BackgroundTaskRecord;
   child?: ChildProcess;
@@ -84,6 +90,7 @@ interface RunningTaskHandle {
 export interface TaskManagerCallbacks {
   onTaskUpdated?: (task: BackgroundTaskSummary) => void;
   onTaskFinished?: (task: BackgroundTaskSummary, redactedTail: string) => void;
+  onTaskTerminal?: (task: BackgroundTaskSummary) => void;
   onPatternMatched?: (
     task: BackgroundTaskSummary,
     matchedSnippet: string,
@@ -174,8 +181,9 @@ export function validateSafeWakePattern(raw: string): RegExp {
       const popped = stack.pop();
       if (popped) {
         const parent = stack[stack.length - 1];
-        if (parent && popped.hasUnbounded) {
-          parent.hasUnbounded = true;
+        if (parent) {
+          if (popped.hasUnbounded) parent.hasUnbounded = true;
+          if (popped.hasAlternation) parent.hasAlternation = true;
         }
         lastWasGroupEnd = true;
         lastGroupStats = popped;
@@ -242,6 +250,7 @@ export class BackgroundTaskManager {
   private readonly allowLocalExecution: boolean;
   private readonly callbacks: TaskManagerCallbacks;
   private readonly running = new Map<string, RunningTaskHandle>();
+  private readonly pendingStarts = new Map<string, PendingStart>();
   private shuttingDown = false;
 
   constructor(opts: {
@@ -306,11 +315,11 @@ export class BackgroundTaskManager {
       !this.shuttingDown
     ) {
       handle.lineRemainder += chunk.toString("utf8");
-      if (handle.lineRemainder.length > 16384) {
-        handle.lineRemainder = handle.lineRemainder.slice(-16384);
-      }
+      // Split complete lines BEFORE capping the partial remainder, otherwise a
+      // >16KB chunk containing a match line can be truncated away before matching.
       const lines = handle.lineRemainder.split(/\r?\n/);
-      handle.lineRemainder = lines.pop() ?? "";
+      const remainder = lines.pop() ?? "";
+      handle.lineRemainder = remainder.length > 16384 ? remainder.slice(-16384) : remainder;
 
       const candidates = handle.lineRemainder ? [...lines, handle.lineRemainder] : lines;
       for (const rawCandidate of candidates) {
@@ -354,16 +363,16 @@ export class BackgroundTaskManager {
       throw new BackgroundTaskError("INVALID_COMMAND", "Command cannot be empty.");
     }
 
-    const sessionRunning = [...this.running.values()].filter(
-      (h) => h.record.sessionId === params.sessionId,
-    ).length;
+    const sessionRunning =
+      [...this.running.values()].filter((h) => h.record.sessionId === params.sessionId).length +
+      [...this.pendingStarts.values()].filter((p) => p.sessionId === params.sessionId).length;
     if (sessionRunning >= MAX_TASKS_PER_SESSION) {
       throw new BackgroundTaskError(
         "TASK_QUOTA_EXCEEDED",
         `Session already has ${sessionRunning} running background tasks (max ${MAX_TASKS_PER_SESSION}). Kill or wait for one first.`,
       );
     }
-    if (this.running.size >= MAX_TASKS_GLOBAL) {
+    if (this.running.size + this.pendingStarts.size >= MAX_TASKS_GLOBAL) {
       throw new BackgroundTaskError(
         "GLOBAL_TASK_QUOTA_EXCEEDED",
         `Global background task limit reached (${MAX_TASKS_GLOBAL}).`,
@@ -410,6 +419,8 @@ export class BackgroundTaskManager {
     }
 
     const logFd = fs.openSync(logPath, "a", 0o600);
+    const reservation: PendingStart = { sessionId: params.sessionId, cancelled: false };
+    this.pendingStarts.set(id, reservation);
 
     let child: ChildProcess | undefined;
     let remoteStream: SfExecStream | undefined;
@@ -438,6 +449,23 @@ export class BackgroundTaskManager {
       }
     };
 
+    let record!: BackgroundTaskRecord;
+    let handle!: RunningTaskHandle;
+    let startedAt = 0;
+    let inserted = false;
+    let remoteCancelled = false;
+    const cancelRemote = () => {
+      if (remoteStream && !remoteCancelled) {
+        remoteCancelled = true;
+        try {
+          remoteStream.cancel();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    try {
     if (nodeId) {
       const pushRemoteChunk = (chunk: Buffer) => {
         if (handleRef) {
@@ -447,46 +475,28 @@ export class BackgroundTaskManager {
         }
       };
 
-      try {
-        remoteStream = await this.sfClient!.openExecStream(nodeId, {
-          command,
-          dir: params.cwd,
-          onStdout: pushRemoteChunk,
-          onStderr: pushRemoteChunk,
-          onExit: (code, error) => {
-            triggerFinalize(code, null, error ? new Error(error) : undefined);
-          },
-          onError: (err) => {
-            triggerFinalize(1, null, err);
-          },
-        });
-      } catch (err) {
-        try {
-          fs.closeSync(logFd);
-        } catch {
-          // ignore
-        }
-        try {
-          fs.rmSync(logPath, { force: true });
-        } catch {
-          // ignore
-        }
-        throw err;
-      }
+      remoteStream = await this.sfClient!.openExecStream(nodeId, {
+        command,
+        dir: params.cwd,
+        onStdout: pushRemoteChunk,
+        onStderr: pushRemoteChunk,
+        onExit: (code, error) => {
+          triggerFinalize(code, null, error ? new Error(error) : undefined);
+        },
+        onError: (err) => {
+          triggerFinalize(1, null, err);
+        },
+      });
+      reservation.cancel = cancelRemote;
 
-      if (this.shuttingDown) {
-        remoteStream.cancel();
-        try {
-          fs.closeSync(logFd);
-        } catch {
-          // ignore
-        }
-        try {
-          fs.rmSync(logPath, { force: true });
-        } catch {
-          // ignore
-        }
-        throw new BackgroundTaskError("SERVER_SHUTTING_DOWN", "Server is shutting down.");
+      if (this.shuttingDown || reservation.cancelled) {
+        cancelRemote();
+        throw new BackgroundTaskError(
+          this.shuttingDown ? "SERVER_SHUTTING_DOWN" : "START_CANCELLED",
+          this.shuttingDown
+            ? "Server is shutting down."
+            : "Task start was cancelled before it began.",
+        );
       }
     } else {
       const childEnv: NodeJS.ProcessEnv = { ...process.env };
@@ -508,8 +518,8 @@ export class BackgroundTaskManager {
       pid = child.pid ?? null;
     }
 
-    const startedAt = Date.now();
-    const record = this.repo.insertBackgroundTask({
+    startedAt = Date.now();
+    record = this.repo.insertBackgroundTask({
       id,
       sessionId: params.sessionId,
       originTurnId: params.originTurnId,
@@ -525,13 +535,14 @@ export class BackgroundTaskManager {
       logPath,
       startedAt,
     });
+    inserted = true;
 
     let resolveExitPromise!: () => void;
     const exitPromise = new Promise<void>((resolve) => {
       resolveExitPromise = resolve;
     });
 
-    const handle: RunningTaskHandle = {
+    handle = {
       record,
       child,
       remoteStream,
@@ -549,6 +560,40 @@ export class BackgroundTaskManager {
     };
 
     this.running.set(id, handle);
+    } catch (err) {
+      cancelRemote();
+      if (child) {
+        try {
+          killProcessTree(child, 1000);
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        fs.closeSync(logFd);
+      } catch {
+        // ignore
+      }
+      if (inserted) {
+        try {
+          this.repo.updateBackgroundTask(id, { status: "failed", exitCode: null, finishedAt: Date.now() });
+        } catch {
+          // ignore
+        }
+      } else {
+        try {
+          fs.rmSync(logPath, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+      throw err;
+    } finally {
+      if (this.pendingStarts.get(id) === reservation) {
+        this.pendingStarts.delete(id);
+      }
+    }
+
     this.emitUpdated(record);
 
     this.bus?.info("agent", "task.start", `Started ${kind} task ${id}: ${record.summary}`, {
@@ -594,7 +639,10 @@ export class BackgroundTaskManager {
     }, waitMs);
     waitTimer.unref?.();
 
+    let didFinalize = false;
     const finalizeExit = (exitCode: number | null, signal: string | null, spawnErr?: Error) => {
+      if (didFinalize) return;
+      didFinalize = true;
       clearTimeout(waitTimer);
       if (spawnErr) {
         this.writeLogChunk(handle, Buffer.from(`\n[exec error: ${spawnErr.message}]\n`, "utf8"));
@@ -628,6 +676,8 @@ export class BackgroundTaskManager {
       this.emitUpdated(updated);
       handle.resolveExitPromise();
 
+      const summary = toBackgroundTaskSummary(updated);
+      this.callbacks.onTaskTerminal?.(summary);
       const redactedTail = this.redact(handle.tailBuffer.toString("utf8"));
 
       this.bus?.info(
@@ -646,7 +696,7 @@ export class BackgroundTaskManager {
         resolveInitial({
           status: status === "completed" ? "completed" : "failed",
           backgrounded: false,
-          task: toBackgroundTaskSummary(updated),
+          task: summary,
           output: redactedTail,
           logBytes: handle.logBytes,
         });
@@ -658,7 +708,7 @@ export class BackgroundTaskManager {
         !this.shuttingDown &&
         (updated.wakeOnExit || (updated.kind === "daemon" && exitCode !== 0));
       if (shouldWake) {
-        this.callbacks.onTaskFinished?.(toBackgroundTaskSummary(updated), redactedTail);
+        this.callbacks.onTaskFinished?.(summary, redactedTail);
       }
     };
 
@@ -809,10 +859,17 @@ export class BackgroundTaskManager {
     } else if (handle.child) {
       killProcessTree(handle.child, 1500);
     }
-    await Promise.race([
-      handle.exitPromise,
-      new Promise<void>((resolve) => setTimeout(resolve, 2000)),
-    ]);
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        handle.exitPromise,
+        new Promise<void>((resolve) => {
+          timeout = setTimeout(resolve, 2000);
+        }),
+      ]);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
 
     const latest = this.repo.getBackgroundTask(taskId) ?? handle.record;
     return toBackgroundTaskSummary(latest);
@@ -834,6 +891,12 @@ export class BackgroundTaskManager {
   }
 
   async killSessionTasks(sessionId: string): Promise<void> {
+    for (const reservation of this.pendingStarts.values()) {
+      if (reservation.sessionId === sessionId) {
+        reservation.cancelled = true;
+        reservation.cancel?.();
+      }
+    }
     const handles = [...this.running.values()].filter((h) => h.record.sessionId === sessionId);
     if (handles.length === 0) return;
     await Promise.all(handles.map((h) => this.killTask(h.record.id, sessionId)));
@@ -841,6 +904,10 @@ export class BackgroundTaskManager {
 
   async shutdownAll(graceMs = 1500): Promise<void> {
     this.shuttingDown = true;
+    for (const reservation of this.pendingStarts.values()) {
+      reservation.cancelled = true;
+      reservation.cancel?.();
+    }
     const handles = [...this.running.values()];
     if (handles.length === 0) return;
 
@@ -853,9 +920,16 @@ export class BackgroundTaskManager {
       }
     }
 
-    await Promise.race([
-      Promise.all(handles.map((h) => h.exitPromise)),
-      new Promise<void>((resolve) => setTimeout(resolve, graceMs)),
-    ]);
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.all(handles.map((h) => h.exitPromise)),
+        new Promise<void>((resolve) => {
+          timeout = setTimeout(resolve, graceMs);
+        }),
+      ]);
+    } finally {
+      if (timeout) clearTimeout(timeout);
+    }
   }
 }

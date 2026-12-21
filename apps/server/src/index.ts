@@ -303,6 +303,9 @@ const scheduleManager = new ScheduleManager({
     onJobFired: (job) => {
       wakeupDispatcherRef?.enqueueScheduleFired(job);
     },
+    onJobCancelled: (job) => {
+      wakeupDispatcherRef?.prunePendingForJob(job.sessionId, job.id);
+    },
   },
 });
 
@@ -321,6 +324,9 @@ const taskManager = new BackgroundTaskManager({
     },
     onTaskFinished: (task, tail) => {
       wakeupDispatcherRef?.enqueueTaskFinished(task, tail);
+    },
+    onTaskTerminal: (task) => {
+      wakeupDispatcherRef?.notifyTaskTerminal(task);
     },
     onPatternMatched: (task, snippet, tail) => {
       wakeupDispatcherRef?.enqueueTaskPatternMatched(task, snippet, tail);
