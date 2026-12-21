@@ -2046,7 +2046,9 @@ export class AgyAcpRuntimeManager {
               sessionId: params.externalSessionId,
               cwd: absCwd,
               mcpServers,
-              ...systemPromptMeta,
+              // Do NOT re-send `_meta.antigravity.systemPrompt.append` on session/resume:
+              // `agy acp` persists the `session/new` append inside the session and layers
+              // a resume append on top of it, duplicating the entire system prompt.
             },
             INIT_TIMEOUT_MS,
           );

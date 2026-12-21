@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { AccountProfileStore } from "../../dist/accounts/profile-store.js";
+import { nodeWorkPromptBlock, studioContextPromptBlock } from "../../dist/agent/sessions.js";
 import {
   buildAgyHubEnv,
   buildAgyMcpServers,
@@ -284,6 +285,22 @@ test("AgyAcpRuntimeManager (Hub mode): shared probe cache across nodes, fail-clo
           ],
         },
       });
+    } else if (msg.method === "session/resume") {
+      srv.send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          sessionId: msg.params.sessionId,
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              currentValue: "gemini-3.1-pro",
+              options: [{ value: "gemini-3.1-pro", name: "Gemini 3.1 Pro" }],
+            },
+          ],
+        },
+      });
     } else if (msg.method === "session/prompt") {
       // Request 1: local VPS bash -> MUST be auto-denied in Hub mode
       srv.send({
@@ -460,6 +477,36 @@ test("AgyAcpRuntimeManager (Hub mode): shared probe cache across nodes, fail-clo
     // Slot closed after turn so per-turn MCP bearer tokens can be safely revoked
     assert.equal(manager.getRuntimeState("sess-hub-1"), null);
 
+    // 2b. Resumed Hub turn sends fresh mcpServers WITHOUT re-appending _meta.antigravity.systemPrompt
+    await manager.runTurn({
+      sessionId: "sess-hub-1",
+      turnId: "t1b",
+      nodeId: "node-win",
+      projectPath: "repo",
+      workDir: scratchDir,
+      externalSessionId: "agy-hub-sess-1",
+      systemPrompt: "Always use studio_node MCP tools.",
+      nodeMcp: {
+        url: "http://127.0.0.1:4310/internal/node-mcp",
+        bearerToken: "turn-node-tok-2",
+        envVarName: "STUDIO_NODE_MCP_TOKEN",
+        nodeName: "Windows-PC",
+      },
+      prompt: "Follow up",
+      model: "gemini-3.1-pro",
+      permissionMode: "bypassPermissions",
+      emit: () => {},
+      signal: new AbortController().signal,
+    });
+    const resumeSpawn = spawns[2];
+    assert.ok(resumeSpawn);
+    const sessionResumeReq = resumeSpawn.received.find((m) => m.method === "session/resume");
+    assert.ok(sessionResumeReq);
+    assert.equal(sessionResumeReq.params.mcpServers.length, 1);
+    assert.equal(sessionResumeReq.params.mcpServers[0].name, "studio_node");
+    assert.equal(sessionResumeReq.params._meta?.antigravity?.systemPrompt, undefined);
+    assert.equal(manager.getRuntimeState("sess-hub-1"), null);
+
     // 3. Fail-closed when Egress Proxy is unreachable
     proxyCfg = { url: `http://127.0.0.1:${closedPort}`, required: true };
     await assert.rejects(
@@ -483,6 +530,57 @@ test("AgyAcpRuntimeManager (Hub mode): shared probe cache across nodes, fail-clo
     proxySrv.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("studioContextPromptBlock + nodeWorkPromptBlock: always states K Studio & bound node without duplicating identity lines", () => {
+  const alwaysCtx = studioContextPromptBlock({
+    session: { nodeId: "node-vps" },
+    nodeName: "VPS-Khoinguyen",
+    nodePlatform: "linux/amd64",
+    nodeProjectPath: "token-studio",
+    nodeMcpMode: "always",
+    adapterId: "agy-acp",
+  });
+  const nodeGuide = nodeWorkPromptBlock("VPS-Khoinguyen", "token-studio", "linux/amd64", "agy-acp");
+  assert.match(alwaysCtx, /\[K STUDIO CONTEXT\]/);
+  assert.match(alwaysCtx, /Pure Hub/);
+  assert.match(alwaysCtx, /VPS-Khoinguyen/);
+  assert.match(alwaysCtx, /linux\/amd64/);
+  assert.match(alwaysCtx, /token-studio/);
+  assert.match(alwaysCtx, /shell: bash/);
+  assert.match(alwaysCtx, /empty scratch dir/i);
+  assert.doesNotMatch(nodeGuide, /empty scratch dir/i);
+  assert.doesNotMatch(nodeGuide, /connected via tunnel/i);
+
+  const lazyCtx = studioContextPromptBlock({
+    session: { nodeId: "node-win" },
+    nodeName: "Work-PC",
+    nodePlatform: "windows/amd64",
+    nodeProjectPath: "",
+    nodeMcpMode: "on-demand",
+    adapterId: "agy-acp",
+  });
+  assert.match(lazyCtx, /shell: powershell\.exe/);
+  assert.match(lazyCtx, /studio_mcp/);
+  assert.match(lazyCtx, /node_edit_batch/);
+
+  const disabledCtx = studioContextPromptBlock({
+    session: { nodeId: "node-vps" },
+    nodeName: "VPS-Khoinguyen",
+    nodePlatform: "linux/amd64",
+    nodeProjectPath: "",
+    nodeMcpMode: "disabled",
+  });
+  assert.match(disabledCtx, /disabled for this turn/i);
+  assert.match(disabledCtx, /VPS-Khoinguyen/);
+
+  const localCtx = studioContextPromptBlock({
+    session: { nodeId: null },
+    nodeProjectPath: "",
+    nodeMcpMode: "unavailable",
+  });
+  assert.match(localCtx, /Hub local/);
+  assert.doesNotMatch(localCtx, /empty scratch dir/i);
 });
 
 test("AccountProfileStore + AGY multi-account: legacy migration, shared conversation/brain symlinks, safe brain guard across profiles, and non-destructive profile removal", () => {

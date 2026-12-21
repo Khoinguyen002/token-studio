@@ -121,19 +121,60 @@ function backgroundTasksPromptBlock(isRemoteNode: boolean): string {
   ].join("\n");
 }
 
-function nodeWorkPromptBlock(
+export function studioContextPromptBlock(opts: {
+  session: Pick<SessionSummary, "nodeId">;
+  nodeName?: string;
+  nodePlatform?: string | null;
+  nodeProjectPath: string;
+  nodeMcpMode: "always" | "on-demand" | "disabled" | "unavailable";
+  adapterId?: AdapterId;
+}): string {
+  const { session, nodeName, nodePlatform, nodeProjectPath, nodeMcpMode, adapterId } = opts;
+  if (!session.nodeId) {
+    return [
+      "[K STUDIO CONTEXT]",
+      "You are running inside K Studio (Hub server).",
+      "- Session mode: Hub local (no remote node attached).",
+    ].join("\n");
+  }
+  const label = nodeName ? `"${nodeName}"` : `"${session.nodeId}"`;
+  const plat = nodePlatform ? ` (${nodePlatform})` : "";
+  const isWindows = /^win/i.test(nodePlatform?.trim() || "");
+  const shell = isWindows ? "powershell.exe" : "bash";
+  const scope = nodeProjectPath ? `project "${nodeProjectPath}" on the node` : "the node root";
+  const accessNote =
+    nodeMcpMode === "always"
+      ? "Use `studio_node` (`node_*`) for all file ops and shell commands on this node."
+      : nodeMcpMode === "on-demand"
+        ? `Access this node via \`studio_mcp\` (\`mcp_call_tool\` on \`studio_node\`). Call \`mcp_get_server_info\` on \`studio_node\` for tool details.${
+            adapterId === "agy-acp"
+              ? " Prefer sequential `node_edit` calls (avoid `node_edit_batch` on this adapter)."
+              : ""
+          }`
+        : nodeMcpMode === "disabled"
+          ? "`studio_node` is disabled for this turn — you have no remote file/shell access to this node."
+          : "`studio_node` is unavailable for this turn — you have no remote file/shell access to this node.";
+  return [
+    "[K STUDIO CONTEXT]",
+    "You are running inside K Studio (Pure Hub control plane; remote machines connect via ssh-fleet tunnel).",
+    `- Bound node: ${label}${plat} | scope: ${scope} | shell: ${shell}.`,
+    "- Your local working directory on the Hub is an empty scratch dir: NEVER use native local tools (Bash, Read, Edit, Write, etc.) for user files, even in resumed conversations.",
+    `- Remote access: ${accessNote}`,
+  ].join("\n");
+}
+
+export function nodeWorkPromptBlock(
   nodeName: string,
   projectPath: string,
   platform?: string | null,
   adapterId?: AdapterId,
 ): string {
   const scopeDesc = projectPath
-    ? `project directory "${projectPath}" on the node (paths passed to node_* tools and default node_exec / run_background_command cwd are relative to that project directory)`
-    : `the node root (paths passed to node_* tools and default cwd are relative to the node root)`;
+    ? `project directory "${projectPath}" on "${nodeName}" (paths passed to node_* tools and default node_exec / run_background_command cwd are relative to that project directory)`
+    : `the root of "${nodeName}" (paths passed to node_* tools and default cwd are relative to the node root)`;
   const isWindows = /^win/i.test(platform?.trim() || "");
   return [
     `[REMOTE NODE WORKSPACE (studio_node MCP)]`,
-    `This session works on the user's remote machine "${nodeName}"${platform ? ` (${platform})` : ""} (connected via tunnel).`,
     `You have MCP tools: node_list, node_tree, node_glob, node_grep, node_read, node_read_image, node_pull_attachment, node_git_status, node_git_diff, node_git_log, node_edit, node_edit_batch, node_write, node_push_attachment, node_mkdir, node_delete, node_exec.`,
     `- Working scope: ${scopeDesc}.`,
     `- Use node_tree / node_glob / node_grep / node_list / node_read / node_git_status / node_git_diff / node_git_log instead of shell commands for reading, searching, and inspecting git state (all read-only git tools work in plan mode too).`,
@@ -145,7 +186,6 @@ function nodeWorkPromptBlock(
     `- Chat attachments → node: use \`node_push_attachment\` to push files/images uploaded in chat (up to 10 MB) from the hub to the remote node (e.g. \`/tmp/studio-attachments/<name>\` on Linux/macOS or a relative/drive path on Windows; call with \`list: true\` to see all session attachments).`,
     `- Node → chat attachments: use \`node_pull_attachment\` to transfer any file (HTML, PDF, XLSX, ZIP, CSV, logs, etc., up to 10 MB) from the remote node into session attachments and embed its returned \`markdown\` link (\`[name](/api/sessions/.../attachments/...)\`) verbatim in your reply so the user can download it directly in chat.`,
     `- ALL file browsing/reading/editing goes through studio_node (node_*), and ALL shell work goes through studio_node (node_exec) or studio_tasks (run_background_command/manage_task/schedule), which execute on this remote node.`,
-    `- Your local workspace is an empty scratch dir on the hub server: NEVER use native local tools (Bash, Read, Edit, Write, etc.) for user files, even in resumed conversations.`,
     isWindows
       ? `- node_exec and remote run_background_command run powershell.exe (-NoProfile -NonInteractive -Command); UTF-8 output encoding is already enabled automatically (no need to prepend [Console]::OutputEncoding).`
       : `- node_exec and remote run_background_command run bash on Linux/macOS nodes and powershell.exe (-NoProfile -NonInteractive -Command) on Windows nodes; pick command syntax accordingly.`,
@@ -3235,14 +3275,31 @@ export class AgentSessionManager {
       }
 
       const effectiveNodeMcp = nodeMcp ?? lazyNodeMcp;
+      const nodeMcpMode: "always" | "on-demand" | "disabled" | "unavailable" = !session.nodeId
+        ? "unavailable"
+        : nodeMcp
+          ? "always"
+          : lazyNodeMcp
+            ? "on-demand"
+            : isBuiltinDisabled("studio_node")
+              ? "disabled"
+              : "unavailable";
       const effectiveSystemPrompt = [
         baseSystemPrompt,
+        studioContextPromptBlock({
+          session,
+          nodeName: effectiveNodeMcp?.nodeName ?? resolvedNodeName,
+          nodePlatform: resolvedNodePlatform,
+          nodeProjectPath,
+          nodeMcpMode,
+          adapterId: params.adapterId,
+        }),
         taskMcp ? backgroundTasksPromptBlock(Boolean(session.nodeId)) : "",
-        effectiveNodeMcp
+        nodeMcp
           ? nodeWorkPromptBlock(
-              effectiveNodeMcp.nodeName,
+              nodeMcp.nodeName,
               nodeProjectPath,
-              nodeRecord?.platform,
+              resolvedNodePlatform,
               params.adapterId,
             )
           : "",
