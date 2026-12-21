@@ -230,7 +230,7 @@ export class TaskMcpServer {
     const manageTool = {
       name: "manage_task",
       description:
-        "Inspect, interact with, or terminate background tasks and scheduled jobs in this session. Actions: 'list' (lists tasks and schedules), 'status' (reads task log from fromOffset or tailBytes), 'send_input' (writes input to a running task stdin/PTY; include \\n for Enter or \\x03 for Ctrl-C), 'kill' (stops a running task or cancels a schedule id).",
+        "Inspect, interact with, or terminate background tasks and scheduled jobs in this session. Actions: 'list' (lists tasks and schedules), 'status' (reads task log from fromOffset or tailBytes and acknowledges completion at EOF for that task only), 'send_input' (writes input to a running task stdin/PTY; include \\n for Enter or \\x03 for Ctrl-C), 'kill' (stops a running task or cancels a schedule id).",
       annotations: {
         readOnlyHint: permissionMode === "plan",
         destructiveHint: false,

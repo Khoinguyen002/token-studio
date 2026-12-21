@@ -162,6 +162,7 @@ export class WakeupDispatcher {
     string,
     Array<Extract<PendingWakeupItem, { kind: "subagent_message" }>>
   >();
+  private readonly seenTaskCompletions = new Map<string, Set<string>>();
   private readonly acknowledgedSubagentTurnSeq = new Map<string, number>();
   private readonly flushTimers = new Map<string, NodeJS.Timeout>();
   private readonly flushWindowFirstAt = new Map<string, number>();
@@ -194,6 +195,7 @@ export class WakeupDispatcher {
   enqueueTaskFinished(task: BackgroundTaskSummary, tail: string): void {
     // Atomic cancellation of matching one-shot timers BEFORE dispatching wakeup
     this.scheduleManager.cancelMatchingTimers(task.sessionId, task.id);
+    if (this.seenTaskCompletions.get(task.sessionId)?.has(task.id)) return;
     this.pushItem(task.sessionId, {
       kind: "task_finished",
       timestamp: Date.now(),
@@ -263,7 +265,11 @@ export class WakeupDispatcher {
   }
 
   private filterStaleItems(parentSessionId: string, items: PendingWakeupItem[]): PendingWakeupItem[] {
-    return items.filter((item) => !this.isSubagentItemStale(parentSessionId, item));
+    const seen = this.seenTaskCompletions.get(parentSessionId);
+    return items.filter((item) => {
+      if (item.kind === "task_finished") return !seen?.has(item.task.id);
+      return !this.isSubagentItemStale(parentSessionId, item);
+    });
   }
 
   enqueueSubagentFinished(params: {
@@ -402,6 +408,15 @@ export class WakeupDispatcher {
     const includeFinished = opts?.finished ?? true;
     const includePattern = opts?.pattern ?? true;
     if (!includeFinished && !includePattern) return 0;
+
+    // A completion may still be in flight when status reaches EOF. Keep a
+    // bounded history for delayed callbacks and batches restored after failure.
+    if (includeFinished) {
+      const seen = this.seenTaskCompletions.get(sessionId) ?? new Set<string>();
+      seen.add(taskId);
+      if (seen.size > 256) seen.delete(seen.values().next().value!);
+      this.seenTaskCompletions.set(sessionId, seen);
+    }
 
     return this.prunePendingItems(
       sessionId,
@@ -560,6 +575,7 @@ export class WakeupDispatcher {
   }
 
   clearSession(sessionId: string): void {
+    this.seenTaskCompletions.delete(sessionId);
     const t = this.flushTimers.get(sessionId);
     if (t) {
       clearTimeout(t);
@@ -594,6 +610,7 @@ export class WakeupDispatcher {
     this.deliveryPausedSessions.clear();
     this.pendingBySession.clear();
     this.passiveSubagentMessages.clear();
+    this.seenTaskCompletions.clear();
     this.acknowledgedSubagentTurnSeq.clear();
     this.activeCronJobIds.clear();
     this.inflightCronJobsBySession.clear();
@@ -769,6 +786,7 @@ export class WakeupDispatcher {
         if (this.consecutiveCounts.get(sessionId) === consecutive + 1) {
           this.consecutiveCounts.set(sessionId, consecutive);
         }
+        if (restoredItems.length === 0 && restoredPassive.length === 0) return false;
         this.deliveryPausedSessions.add(sessionId);
         this.setPaused(
           sessionId,

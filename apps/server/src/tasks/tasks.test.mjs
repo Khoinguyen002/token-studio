@@ -1099,6 +1099,38 @@ async function createTaskWakeupHarness({ coalesceMs = 80, sfClient = undefined }
   };
 }
 
+test("Terminal status suppresses late failure events, including retries after a failed flush", async () => {
+  const h = await createTaskWakeupHarness();
+  try {
+    h.state.busy = true;
+    const sid = h.env.session.id;
+    const started = await h.callMcp("run_background_command", {
+      command: "sleep 0.9; echo FAILURE; exit 1",
+      waitMsBeforeAsync: 500,
+    });
+    const taskId = started.data.taskId;
+    const readStatus = () => h.callMcp("manage_task", { action: "status", taskId });
+    assert.equal((await readStatus()).data.task.status, "running");
+    await waitUntil(() => h.tm.getTask(taskId)?.status === "failed");
+    await h.callMcp("manage_task", { action: "list" });
+    assert.equal(h.wd.pendingBySession.get(sid)?.length, 1);
+
+    h.state.busy = false;
+    h.wd.host.runWakeupTurn = async () => {
+      assert.equal((await readStatus()).data.task.status, "failed");
+      throw new Error("simulate rejected wakeup");
+    };
+    await h.wd.flushSession(sid);
+    assert.equal(h.wd.pendingBySession.get(sid)?.length ?? 0, 0);
+    assert.equal(h.wd.deliveryPausedSessions.has(sid), false);
+    h.wd.enqueueTaskFinished(h.state.finishedEvents[0].task, "late duplicate");
+    assert.equal(h.wd.pendingBySession.get(sid)?.length ?? 0, 0);
+    assert.equal(h.wd.notifyUserTurn(sid), null);
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("Background task wakeup dedup: MCP EOF status consumes stale finish wakeup vs positive control", async () => {
   const h = await createTaskWakeupHarness();
   try {
