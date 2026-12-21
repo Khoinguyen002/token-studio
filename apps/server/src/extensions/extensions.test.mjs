@@ -1722,6 +1722,8 @@ test("Lazy MCP (studio_mcp): reserve studio_mcp, emit compact index, promote /mc
   assert.deepEqual(plainTurn.activatedMcpServers, ["always_db"]);
   assert.deepEqual(plainTurn.lazyMcpServers, ["context7", "figma"]);
   assert.match(plainTurn.systemPromptAddition, /\[ON-DEMAND MCP SERVERS \(studio_mcp\)\]/);
+  assert.match(plainTurn.systemPromptAddition, /NEVER pass an on-demand server name/);
+  assert.match(plainTurn.systemPromptAddition, /ServerName="studio_mcp".*ToolName="mcp_call_tool"/);
   assert.match(plainTurn.systemPromptAddition, /figma \(http, hub, global\): tools: get_design_context, get_screenshot/);
   assert.match(plainTurn.systemPromptAddition, /context7 \(http, hub, global\): call mcp_get_tool_schema/);
 
@@ -1915,11 +1917,18 @@ rl.on("line", (line) => {
     });
     const schemaPayload = JSON.parse((await schemaCall.json()).result.content[0].text);
     assert.equal(schemaPayload.tool.inputSchema.required[0], "query");
+    assert.match(schemaPayload.invokeVia, /mcp_call_tool.*studio_mcp/);
+    assert.match(schemaPayload.invokeVia, /Do NOT call server "lazy_docs" directly/);
+    assert.deepEqual(schemaPayload.callTemplate, {
+      server: "lazy_docs",
+      tool: "lookup_docs",
+      arguments: {},
+    });
     assert.equal(httpInitCount, 1);
     assert.equal(httpToolsListCount, 1);
 
     // Second schema inspect reuses cache without calling upstream tools/list again
-    await fetch(bridgeEndpoint.url, {
+    const listSchemaCall = await fetch(bridgeEndpoint.url, {
       method: "POST",
       headers: hdrs,
       body: JSON.stringify({
@@ -1929,6 +1938,9 @@ rl.on("line", (line) => {
         params: { name: "mcp_get_tool_schema", arguments: { server: "lazy_docs" } },
       }),
     });
+    const listSchemaPayload = JSON.parse((await listSchemaCall.json()).result.content[0].text);
+    assert.match(listSchemaPayload.invokeVia, /mcp_call_tool.*studio_mcp/);
+    assert.match(listSchemaPayload.invokeVia, /Do NOT call server "lazy_docs" directly/);
     assert.equal(httpToolsListCount, 1);
 
     // 2) Call tool on lazy_docs (HTTP) and lazy_math (Hub stdio)
@@ -2158,6 +2170,8 @@ test("Lazy built-in MCPs respect availability/forceEager/bridge guards, expose m
     const payload = JSON.parse(goodInfo.result.content[0].text);
     assert.equal(payload.description, "Remote node workspace bridge");
     assert.equal(payload.instructions, "LOCAL_INST\n\nREMOTE_INST");
+    assert.match(payload.invokeVia, /mcp_call_tool.*studio_mcp/);
+    assert.match(payload.invokeVia, /Do NOT call server "studio_node" directly/);
     assert.equal(payload.tools.length, 1);
     assert.equal(toolsListCalls, 2);
     assert.ok(seenPaths.length > 0 && seenPaths.every((p) => p === "/real"));

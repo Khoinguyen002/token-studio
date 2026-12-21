@@ -954,7 +954,7 @@ export class ExtMcpProxy {
       {
         name: "mcp_call_tool",
         description:
-          "Invoke a tool on an on-demand MCP server after inspecting its schema via mcp_get_tool_schema.",
+          "Invoke a tool on an on-demand MCP server after inspecting its schema via mcp_get_tool_schema. Always call this on server \"studio_mcp\" (never pass an on-demand server name directly as ServerName).",
         annotations: {
           readOnlyHint: false,
           destructiveHint: false,
@@ -1009,6 +1009,8 @@ export class ExtMcpProxy {
       };
     }
 
+    const invokeViaSummary = `Call tool "mcp_call_tool" on server "studio_mcp" with { server: "${srv.name}", tool: "<tool_name>", arguments: { ... } }. Do NOT call server "${srv.name}" directly.`;
+
     if (toolName === "mcp_get_server_info") {
       try {
         const tools = await this.fetchLazyServerTools(ctx, srv, signal);
@@ -1026,6 +1028,7 @@ export class ExtMcpProxy {
                   scope: srv.scope,
                   transport: srv.transport,
                   runOn: srv.runOn,
+                  invokeVia: invokeViaSummary,
                   ...(srv.description ? { description: srv.description } : {}),
                   ...(combinedInstructions ? { instructions: combinedInstructions } : {}),
                   tools: tools.map((t) => ({
@@ -1063,6 +1066,7 @@ export class ExtMcpProxy {
                 text: JSON.stringify(
                   {
                     server: srv.name,
+                    invokeVia: invokeViaSummary,
                     ...(srv.description ? { description: srv.description } : {}),
                     ...(hasInstructions ? { hasInstructions: true } : {}),
                     tools: tools.map((t) => ({
@@ -1093,8 +1097,27 @@ export class ExtMcpProxy {
             isError: true,
           };
         }
+        const matchedName = String(matched.name);
         return {
-          content: [{ type: "text", text: JSON.stringify({ server: srv.name, tool: matched }, null, 2) }],
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  server: srv.name,
+                  invokeVia: `Call tool "mcp_call_tool" on server "studio_mcp" with callTemplate below (filling in arguments). Do NOT call server "${srv.name}" directly.`,
+                  callTemplate: {
+                    server: srv.name,
+                    tool: matchedName,
+                    arguments: {},
+                  },
+                  tool: matched,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
           isError: false,
         };
       } catch (err) {

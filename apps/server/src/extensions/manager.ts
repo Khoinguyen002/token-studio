@@ -3459,6 +3459,7 @@ export async function resolveTurnExtensions(params: {
         "[ON-DEMAND MCP SERVERS (studio_mcp)]",
         "The following on-demand MCP servers are available via `studio_mcp` (`mcp_get_server_info`, `mcp_get_tool_schema`, `mcp_call_tool`) without needing a slash command.",
         "Call `studio_mcp:mcp_get_server_info` to read a server's full instructions/overview, `studio_mcp:mcp_get_tool_schema` for a tool's `inputSchema`, then execute it with `studio_mcp:mcp_call_tool`.",
+        "IMPORTANT: These servers are NOT registered directly as MCP servers. NEVER pass an on-demand server name (e.g. `studio_sf`, `playwright`) directly as `ServerName` to `call_mcp_tool` — ALWAYS invoke `ServerName=\"studio_mcp\"`, `ToolName=\"mcp_call_tool\"` with `Arguments={\"server\":\"<server>\",\"tool\":\"<tool>\",\"arguments\":{...}}`.",
         "",
         ...lazySummaryLines,
       ].join("\n"),
