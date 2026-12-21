@@ -682,10 +682,10 @@ export function StudioSidebar({
 
         {((s.runningTaskCount ?? 0) > 0 || (s.activeScheduleCount ?? 0) > 0) && (
           <span
-            className="shrink-0 inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium"
+            className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-400 text-zinc-950 text-[10px] leading-none font-mono font-medium tabular-nums"
             title={`${s.runningTaskCount ?? 0} background task(s), ${s.activeScheduleCount ?? 0} schedule(s)`}
           >
-            <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+            <span className="w-1.5 h-1.5 rounded-full bg-zinc-950/65 animate-pulse" />
             {(s.runningTaskCount ?? 0) + (s.activeScheduleCount ?? 0)}
           </span>
         )}
