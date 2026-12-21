@@ -471,7 +471,7 @@ test("resolveTurnExtensions injects compact workspace index on plain prompts, fu
     assert.equal(plainRes.turnPromptPrefix, "");
     assert.deepEqual(plainRes.activatedSkills, []);
     assert.deepEqual(
-      plainRes.indexedSkills.filter((n) => !["subagent", "check-conv", "ssh-fleet"].includes(n)),
+      plainRes.indexedSkills.filter((n) => !["subagent", "check-conv"].includes(n)),
       ["my-skill", "nice-skill", "always-rule"],
     );
 
@@ -760,7 +760,7 @@ test("resolveTurnExtensions injects workspace index (name + path + short desc) a
     });
 
     assert.deepEqual(
-      resolved.indexedSkills.filter((n) => !["subagent", "check-conv", "ssh-fleet"].includes(n)),
+      resolved.indexedSkills.filter((n) => !["subagent", "check-conv"].includes(n)),
       ["proj-skill", "global-skill"],
     );
     assert.deepEqual(resolved.indexedRules, ["on-demand-rule"]);

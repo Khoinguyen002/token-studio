@@ -2,6 +2,7 @@ package hub
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -279,6 +280,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/tunnel/client-exec", s.withAuth(s.handleClientExec))
 	mux.HandleFunc("/tunnel/client-fs", s.withAdminAuth(s.handleClientFS))
 	mux.HandleFunc("/hub/ws/wake", s.handleESP32WakeTunnel)
+	mux.HandleFunc("/mcp", s.withAdminAuth(s.handleMCP))
 	mux.HandleFunc("/dl/", s.handleDownload)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -1010,6 +1012,11 @@ func (s *Server) handleNodeAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	resp, status := s.executePowerAction(nodeID, req)
+	writeJSON(w, status, resp)
+}
+
+func (s *Server) executePowerAction(nodeID string, req protocol.PowerRequest) (protocol.PowerResponse, int) {
 	s.mu.RLock()
 	node, exists := s.nodes[nodeID]
 	var nodeCopy protocol.NodeInfo
@@ -1020,12 +1027,11 @@ func (s *Server) handleNodeAction(w http.ResponseWriter, r *http.Request) {
 	s.mu.RUnlock()
 
 	if exists && nodeCopy.IsVPS && (req.Action == protocol.ActionSoftSleep || req.Action == protocol.ActionHardSleep || req.Action == protocol.ActionPowerOff) {
-		writeJSON(w, http.StatusBadRequest, protocol.PowerResponse{
+		return protocol.PowerResponse{
 			OK:     false,
 			NodeID: nodeID,
 			Error:  "refusing to sleep or power off a VPS / virtual machine (would make it unreachable without provider console reboot)",
-		})
-		return
+		}, http.StatusBadRequest
 	}
 
 	if req.Action == protocol.ActionWake {
@@ -1042,8 +1048,7 @@ func (s *Server) handleNodeAction(w http.ResponseWriter, r *http.Request) {
 			}, s.softWakeTimeout)
 			if err == nil {
 				if !ack.OK {
-					writeJSON(w, http.StatusServiceUnavailable, protocol.PowerResponse{OK: false, NodeID: nodeID, Error: ack.Error})
-					return
+					return protocol.PowerResponse{OK: false, NodeID: nodeID, Error: ack.Error}, http.StatusServiceUnavailable
 				}
 				s.updateNodePowerState(nodeID, ack.PowerState)
 				resp := protocol.PowerResponse{
@@ -1057,8 +1062,7 @@ func (s *Server) handleNodeAction(w http.ResponseWriter, r *http.Request) {
 					resp.KeyringUnlocked = uRes.OK
 					resp.KeyringError = uRes.Error
 				}
-				writeJSON(w, http.StatusOK, resp)
-				return
+				return resp, http.StatusOK
 			}
 			softWakeErr = err
 			s.evictAgent(nodeID, agent, false)
@@ -1093,12 +1097,11 @@ func (s *Server) handleNodeAction(w http.ResponseWriter, r *http.Request) {
 				status = http.StatusServiceUnavailable
 				msg = fmt.Sprintf("soft-wake failed (%v) and Wake-on-LAN is not bound", softWakeErr)
 			}
-			writeJSON(w, status, protocol.PowerResponse{
+			return protocol.PowerResponse{
 				OK:     false,
 				NodeID: nodeID,
 				Error:  msg,
-			})
-			return
+			}, status
 		}
 
 		s.mu.RLock()
@@ -1106,12 +1109,11 @@ func (s *Server) handleNodeAction(w http.ResponseWriter, r *http.Request) {
 		s.mu.RUnlock()
 
 		if espRelay == nil {
-			writeJSON(w, http.StatusServiceUnavailable, protocol.PowerResponse{
+			return protocol.PowerResponse{
 				OK:     false,
 				NodeID: nodeID,
 				Error:  fmt.Sprintf("bound wake relay %q is currently offline", relayID),
-			})
-			return
+			}, http.StatusServiceUnavailable
 		}
 
 		if req.KeyringPassword != "" {
@@ -1122,30 +1124,27 @@ func (s *Server) handleNodeAction(w http.ResponseWriter, r *http.Request) {
 			if req.KeyringPassword != "" {
 				s.clearWakeKeyringUnlock(nodeID)
 			}
-			writeJSON(w, http.StatusServiceUnavailable, protocol.PowerResponse{
+			return protocol.PowerResponse{
 				OK:     false,
 				NodeID: nodeID,
 				Error:  err.Error(),
-			})
-			return
+			}, http.StatusServiceUnavailable
 		}
-		writeJSON(w, http.StatusOK, protocol.PowerResponse{
+		return protocol.PowerResponse{
 			OK:           true,
 			NodeID:       nodeID,
 			Method:       "wol-esp32-relay",
 			Relays:       []string{relayID},
 			UnlockQueued: req.KeyringPassword != "",
-		})
-		return
+		}, http.StatusOK
 	}
 
 	if agent == nil {
-		writeJSON(w, http.StatusServiceUnavailable, protocol.PowerResponse{
+		return protocol.PowerResponse{
 			OK:     false,
 			NodeID: nodeID,
 			Error:  "target node is offline",
-		})
-		return
+		}, http.StatusServiceUnavailable
 	}
 
 	ack, err := s.sendAndWait(agent, protocol.ControlFrame{
@@ -1156,12 +1155,10 @@ func (s *Server) handleNodeAction(w http.ResponseWriter, r *http.Request) {
 		if req.Action == protocol.ActionHardSleep || req.Action == protocol.ActionPowerOff {
 			s.evictAgent(nodeID, agent, false)
 		}
-		writeJSON(w, http.StatusServiceUnavailable, protocol.PowerResponse{OK: false, NodeID: nodeID, Error: err.Error()})
-		return
+		return protocol.PowerResponse{OK: false, NodeID: nodeID, Error: err.Error()}, http.StatusServiceUnavailable
 	}
 	if !ack.OK {
-		writeJSON(w, http.StatusServiceUnavailable, protocol.PowerResponse{OK: false, NodeID: nodeID, Error: ack.Error})
-		return
+		return protocol.PowerResponse{OK: false, NodeID: nodeID, Error: ack.Error}, http.StatusServiceUnavailable
 	}
 	if req.Action == protocol.ActionHardSleep {
 		s.evictAgent(nodeID, agent, true)
@@ -1170,12 +1167,12 @@ func (s *Server) handleNodeAction(w http.ResponseWriter, r *http.Request) {
 	} else if ack.PowerState != "" {
 		s.updateNodePowerState(nodeID, ack.PowerState)
 	}
-	writeJSON(w, http.StatusOK, protocol.PowerResponse{
+	return protocol.PowerResponse{
 		OK:         true,
 		NodeID:     nodeID,
 		Method:     "direct-agent",
 		PowerState: ack.PowerState,
-	})
+	}, http.StatusOK
 }
 
 func (s *Server) selectRelayAgents(targetID string, targetInfo *protocol.NodeInfo, preferredRelay string) []*activeAgent {
@@ -1776,6 +1773,54 @@ func (s *Server) handleClientFS(w http.ResponseWriter, r *http.Request) {
 	s.handleClientTunnel(w, r, protocol.ControlFrame{Type: "open-fs-stream"}, "ssh-fleet-fs")
 }
 
+type streamOpenError struct {
+	status int
+	msg    string
+}
+
+func (e *streamOpenError) Error() string { return e.msg }
+
+func (s *Server) openInternalStream(ctx context.Context, nodeID string, frame protocol.ControlFrame) (net.Conn, error) {
+	s.mu.RLock()
+	agent := s.agents[nodeID]
+	s.mu.RUnlock()
+	if agent == nil {
+		return nil, &streamOpenError{status: http.StatusServiceUnavailable, msg: "node is offline"}
+	}
+
+	streamID := newRandomID(12)
+	ps := s.registerPendingStream(streamID, nodeID)
+	defer s.cleanupPendingStream(streamID, ps)
+
+	frame.StreamID = streamID
+	if err := agent.send(frame); err != nil {
+		return nil, &streamOpenError{status: http.StatusBadGateway, msg: "failed to reach agent"}
+	}
+
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case agentConn := <-ps.ch:
+		return agentConn, nil
+	case errMsg := <-ps.errCh:
+		return nil, &streamOpenError{status: http.StatusBadGateway, msg: errMsg}
+	case <-agent.closed:
+		select {
+		case agentConn := <-ps.ch:
+			return agentConn, nil
+		case errMsg := <-ps.errCh:
+			return nil, &streamOpenError{status: http.StatusBadGateway, msg: errMsg}
+		default:
+			return nil, &streamOpenError{status: http.StatusBadGateway, msg: "agent disconnected"}
+		}
+	case <-timer.C:
+		return nil, &streamOpenError{status: http.StatusGatewayTimeout, msg: "agent stream timeout"}
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (s *Server) handleClientTunnel(w http.ResponseWriter, r *http.Request, frame protocol.ControlFrame, proto string) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
 	if nodeID == "" {
@@ -1787,47 +1832,17 @@ func (s *Server) handleClientTunnel(w http.ResponseWriter, r *http.Request, fram
 		return
 	}
 
-	s.mu.RLock()
-	agent := s.agents[nodeID]
-	s.mu.RUnlock()
-	if agent == nil {
-		http.Error(w, "node is offline", http.StatusServiceUnavailable)
-		return
-	}
-
-	streamID := newRandomID(12)
-	ps := s.registerPendingStream(streamID, nodeID)
-	defer s.cleanupPendingStream(streamID, ps)
-
-	frame.StreamID = streamID
-	if err := agent.send(frame); err != nil {
-		http.Error(w, "failed to reach agent", http.StatusBadGateway)
-		return
-	}
-
-	timer := time.NewTimer(10 * time.Second)
-	defer timer.Stop()
-
-	var agentConn net.Conn
-	select {
-	case agentConn = <-ps.ch:
-	case errMsg := <-ps.errCh:
-		http.Error(w, errMsg, http.StatusBadGateway)
-		return
-	case <-agent.closed:
-		select {
-		case agentConn = <-ps.ch:
-		case errMsg := <-ps.errCh:
-			http.Error(w, errMsg, http.StatusBadGateway)
-			return
-		default:
-			http.Error(w, "agent disconnected", http.StatusBadGateway)
+	agentConn, err := s.openInternalStream(r.Context(), nodeID, frame)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return
 		}
-	case <-timer.C:
-		http.Error(w, "agent stream timeout", http.StatusGatewayTimeout)
-		return
-	case <-r.Context().Done():
+		var se *streamOpenError
+		if errors.As(err, &se) {
+			http.Error(w, se.msg, se.status)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 
@@ -1836,7 +1851,7 @@ func (s *Server) handleClientTunnel(w http.ResponseWriter, r *http.Request, fram
 		_ = agentConn.Close()
 		return
 	}
-	s.spliceTunnelConns(wrappedClient, agentConn, nodeID, streamID, proto)
+	s.spliceTunnelConns(wrappedClient, agentConn, nodeID, "", proto)
 }
 
 func (s *Server) handleESP32WakeTunnel(w http.ResponseWriter, r *http.Request) {

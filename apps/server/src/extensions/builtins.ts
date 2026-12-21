@@ -86,50 +86,6 @@ Always use the built-in \`studio_conversations\` MCP server when inspecting, sea
 2. Read relevant turn numbers with \`read_conversation_turn\` (set \`includeLlmTrace: true\` when diagnosing latency, wrong model routing, tool errors, or stream issues).
 3. Summarize findings with exact \`sessionId\` and turn \`#seq\` references.`,
   }),
-  buildBuiltinSkill({
-    name: "ssh-fleet",
-    aliases: ["sf"],
-    description:
-      "Discover fleet devices and run commands, Wake-on-LAN/sleep, or SSH/config checks across other connected machines via `sf` (`ssh-fleet`).",
-    content: `# ssh-fleet Cross-Device CLI (/ssh-fleet)
-
-When \`sf\` (\`ssh-fleet\`) is installed and configured on the current node, use it to reach other devices connected to the Hub relay — even when this session is bound to a different node.
-
-## 1. Discover Devices First
-\`\`\`bash
-sf list
-sf list --no-vault   # Hub devices only, skip encrypted vault unlock
-\`\`\`
-- Always use \`sf list\` to verify exact device names, OS/platform, and \`ON:active\` vs \`OFF:offline\` state.
-- Do NOT run \`sf nodes\` — unknown args trigger interactive fuzzy search.
-
-## 2. Run Commands on Another Node
-\`\`\`bash
-sf exec "<device-name>" -n -- '<command>'
-sf exec "<device-name>" -n --timeout 30 -- '<command>'
-sf exec "<device-name>" -n --cwd /path/to/dir -- '<command>'
-sf exec "<device-name>" -n --wake --wait 45 -- '<command>'
-\`\`\`
-- Always pass \`-n\` (\`--no-stdin\`) in non-interactive runs so commands cannot hang waiting on stdin.
-- Quote device names containing spaces/apostrophes (e.g. \`"My Mac"\`) and single-quote POSIX commands so the local shell does not expand variables early.
-- Match shell syntax to the target OS reported by \`sf list\` (POSIX shell on Linux/macOS; PowerShell on Windows).
-
-## 3. Power & SSH Helpers
-\`\`\`bash
-sf wake "<target>" [--unlock-keyring] [--mac MAC] [--relay NODE_ID]
-sf sleep "<target>" [--soft|--hard]
-sf poweroff "<target>"
-sf keep-awake "<target>" <on|off>
-sf unlock-keyring "<target>"
-sf ssh "<target>" [--wake]
-sf ssh-config [--write]
-\`\`\`
-
-## Safety Rules
-- Never read, print, or commit \`hub_token\`, \`~/.config/ssh-fleet/*\`, private keys (\`id_*\`), or vault secrets.
-- Back up \`~/.ssh/config\`, \`~/.ssh/known_hosts\`, or \`~/.ssh/authorized_keys\` before editing them on any node.
-- When fixing host-key mismatches, verify the server's \`/etc/ssh/ssh_host_*_key.pub\` fingerprint directly over an authenticated \`sf exec\` tunnel before updating \`known_hosts\`.`,
-  }),
 ];
 
 const BUILTIN_SKILL_BY_LOWER = new Map<string, BuiltinSkillDefinition>();
