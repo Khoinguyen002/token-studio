@@ -935,6 +935,24 @@ test("DB v21 migration, legacy Claude handover ('default'), mid-turn PATCH switc
     });
     await waitUntil(() => errors.some((e) => e.code === "CLAUDE_CODE_PROFILE_NOT_FOUND"));
 
+    // Send now validates the session's CURRENT selection, not a stale queue snapshot:
+    // a user message queued with a deleted-profile snapshot still sends with the current profile.
+    sessionManager.pauseQueue(activeSess.id);
+    const staleSnapshotMsg = sessionManager.enqueueMessage({
+      sessionId: activeSess.id,
+      prompt: "stale-snapshot-send-now",
+      adapterId: "claude-code",
+      accountId: "deleted-profile",
+      model: "claude-sonnet-4-6",
+      permissionMode: "acceptEdits",
+    });
+    const staleSendRes = await sessionManager.sendQueuedNow(activeSess.id, staleSnapshotMsg.id);
+    assert.equal(staleSendRes.state, "sent");
+    await waitUntil(() => adapterCalls.some((c) => c.prompt.includes("stale-snapshot-send-now")));
+    await waitUntil(() => !sessionManager.isSessionActive(activeSess.id));
+    const staleSendCall = adapterCalls.find((c) => c.prompt.includes("stale-snapshot-send-now"));
+    assert.equal(staleSendCall?.claudeProfileId, "openrouter");
+
     // 4. Subagent catalog + alias + conflict check + supportsEffort: false clear
     const mcpTokenCfg = subagentMcpServer.registerTurnToken({
       sessionId: activeSess.id,

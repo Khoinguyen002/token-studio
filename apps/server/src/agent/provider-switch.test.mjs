@@ -1232,3 +1232,136 @@ test("redaction before truncation, tool pagination >60 tools, history-tool exclu
     await env.cleanup();
   }
 });
+
+test("user-queued messages follow the session's current selection (auto-drain + Send now); non-user turns never overwrite session prefs", async () => {
+  const env = createTestHarness();
+  const waitFor = async (fn, label) => {
+    for (let i = 0; i < 300; i += 1) {
+      if (fn()) return;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error(`Timed out waiting for ${label}`);
+  };
+  try {
+    env.repo.updateSession(env.session.id, {
+      adapterId: "codex-openai",
+      accountId: "codex-acc-1",
+      model: "gpt-5.4",
+      permissionMode: "acceptEdits",
+    });
+
+    // Hold an active turn so the next message has to queue.
+    let markStarted;
+    let releaseActive;
+    const started = new Promise((r) => {
+      markStarted = r;
+    });
+    env.nextBehavior["codex-openai"] = async (opts, emit) => {
+      const extId = opts.externalSessionId ?? `openai-ext-${env.calls.length}`;
+      opts.onExternalSessionId?.(extId);
+      if (opts.prompt === "hold-active") {
+        markStarted();
+        await new Promise((r) => {
+          releaseActive = r;
+        });
+      }
+      emit({
+        type: "text_delta",
+        sessionId: opts.sessionId,
+        turnId: opts.turnId,
+        delta: `openai(${opts.accountId ?? "default"}) reply`,
+      });
+      return { externalSessionId: extId };
+    };
+
+    const activePromise = env.sessionManager.runTurn({
+      sessionId: env.session.id,
+      prompt: "hold-active",
+      adapterId: "codex-openai",
+      accountId: "codex-acc-1",
+      model: "gpt-5.4",
+      permissionMode: "acceptEdits",
+    });
+    await started;
+
+    // Queue a user message while the active turn is still on codex-acc-1 / gpt-5.4.
+    env.sessionManager.enqueueMessage({
+      sessionId: env.session.id,
+      prompt: "queued-follows-selection",
+      adapterId: "codex-openai",
+      accountId: "codex-acc-1",
+      model: "gpt-5.4",
+      permissionMode: "acceptEdits",
+    });
+
+    // User switches account/model while the turn is running (PATCH-equivalent).
+    env.repo.updateSession(env.session.id, {
+      adapterId: "codex-openai",
+      accountId: "codex-acc-2",
+      model: "gpt-5.4-mini",
+    });
+
+    releaseActive();
+    await activePromise;
+    await waitFor(
+      () => env.calls.some((c) => c.prompt.includes("queued-follows-selection")),
+      "queued turn",
+    );
+    const queuedCall = env.calls.find((c) => c.prompt.includes("queued-follows-selection"));
+    assert.equal(queuedCall?.adapterId, "codex-openai");
+    assert.equal(queuedCall?.accountId, "codex-acc-2");
+    assert.equal(queuedCall?.model, "gpt-5.4-mini");
+    await waitFor(() => !env.sessionManager.isSessionActive(env.session.id), "idle");
+    // The queued turn ran on the NEW selection, so session prefs must still be the new one.
+    const afterDrain = env.repo.getSession(env.session.id);
+    assert.equal(afterDrain.accountId, "codex-acc-2");
+    assert.equal(afterDrain.model, "gpt-5.4-mini");
+
+    // Send now while idle must also follow the session's CURRENT selection, not the
+    // stale snapshot captured when the message was queued.
+    env.sessionManager.pauseQueue(env.session.id);
+    const staleQueued = env.sessionManager.enqueueMessage({
+      sessionId: env.session.id,
+      prompt: "send-now-idle-follows-selection",
+      adapterId: "codex-openai",
+      accountId: "codex-acc-1",
+      model: "stale-model",
+      permissionMode: "acceptEdits",
+    });
+    env.repo.updateSession(env.session.id, {
+      adapterId: "codex-openai",
+      accountId: "codex-acc-2",
+      model: "fresh-model",
+    });
+    const sendRes = await env.sessionManager.sendQueuedNow(env.session.id, staleQueued.id);
+    assert.equal(sendRes.state, "sent");
+    await waitFor(
+      () => env.calls.some((c) => c.prompt.includes("send-now-idle-follows-selection")),
+      "send now turn",
+    );
+    const sendNowCall = env.calls.find((c) => c.prompt.includes("send-now-idle-follows-selection"));
+    assert.equal(sendNowCall?.accountId, "codex-acc-2");
+    assert.equal(sendNowCall?.model, "fresh-model");
+    await waitFor(() => !env.sessionManager.isSessionActive(env.session.id), "idle after send now");
+
+    // Non-user turns (subagent/wakeup/schedule) run on their own snapshot and must NOT
+    // overwrite the user's current picker selection on the session.
+    await env.sessionManager.runTurn({
+      sessionId: env.session.id,
+      prompt: "subagent-snapshot-turn",
+      adapterId: "codex-openai",
+      accountId: "codex-acc-1",
+      model: "snapshot-model",
+      permissionMode: "acceptEdits",
+      trigger: "subagent",
+    });
+    const afterNonUser = env.repo.getSession(env.session.id);
+    assert.equal(afterNonUser.accountId, "codex-acc-2");
+    assert.equal(afterNonUser.model, "fresh-model");
+    const nonUserCall = env.calls.find((c) => c.prompt.includes("subagent-snapshot-turn"));
+    assert.equal(nonUserCall?.accountId, "codex-acc-1");
+    assert.equal(nonUserCall?.model, "snapshot-model");
+  } finally {
+    await env.cleanup();
+  }
+});

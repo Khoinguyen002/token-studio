@@ -1449,6 +1449,13 @@ export class StudioRepository {
     id: string;
     sessionId: string;
     trigger?: TurnTrigger;
+    /**
+     * Whether this turn should also overwrite the session's picker prefs
+     * (adapter/account/model/thinking/permission). Defaults to true for backwards
+     * compatibility; non-user turns pass false so their snapshot cannot clobber the
+     * user's current selection (the turn row itself still stores the snapshot).
+     */
+    syncSessionPrefs?: boolean;
     prompt: string;
     attachedContext?: AttachedContext[];
     adapterId: AdapterId;
@@ -1492,22 +1499,30 @@ export class StudioRepository {
           input.startedAt,
         );
 
-      this.db
-        .prepare(
-          `UPDATE sessions
-           SET adapter_id = ?, account_id = COALESCE(?, account_id), model = ?, thinking_level = COALESCE(?, thinking_level), permission_mode = ?, updated_at = ?, last_message_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          input.adapterId,
-          input.accountId ?? null,
-          input.model,
-          input.thinkingLevel ?? null,
-          input.permissionMode,
-          input.startedAt,
-          input.startedAt,
-          input.sessionId,
-        );
+      if (input.syncSessionPrefs === false) {
+        // Non-user turns keep their own snapshot on the turn row and must not
+        // overwrite the user's current picker selection on the session.
+        this.db
+          .prepare(`UPDATE sessions SET updated_at = ?, last_message_at = ? WHERE id = ?`)
+          .run(input.startedAt, input.startedAt, input.sessionId);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE sessions
+             SET adapter_id = ?, account_id = COALESCE(?, account_id), model = ?, thinking_level = COALESCE(?, thinking_level), permission_mode = ?, updated_at = ?, last_message_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            input.adapterId,
+            input.accountId ?? null,
+            input.model,
+            input.thinkingLevel ?? null,
+            input.permissionMode,
+            input.startedAt,
+            input.startedAt,
+            input.sessionId,
+          );
+      }
 
       const row = this.db
         .prepare(`SELECT * FROM turns WHERE id = ?`)

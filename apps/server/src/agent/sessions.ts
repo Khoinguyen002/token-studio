@@ -486,6 +486,14 @@ interface ActiveTurnRuntime {
   maxTextDeltaGapMs: number;
 }
 
+interface QueuedTurnPrefs {
+  adapterId: AdapterId;
+  accountId: string | undefined;
+  model: string;
+  thinkingLevel: string | undefined;
+  permissionMode: PermissionMode;
+}
+
 export class AgentSessionManager {
   private readonly activeTurns = new Map<string, ActiveTurnRuntime>();
   private readonly autonomousTurns = new Map<string, ActiveTurnRuntime>();
@@ -1115,6 +1123,85 @@ export class AgentSessionManager {
     return this.openAiCompatTitleQueues.has(`codex:${profileId}`);
   }
 
+  /**
+   * Resolve the provider/model prefs a queued message should run with.
+   * User-queued messages follow the session's CURRENT selection: the picker can be
+   * switched while a turn is running, and that choice applies to the next turn
+   * (including a queued one). Non-user triggers (wakeup/schedule/subagent) keep the
+   * snapshot captured when they were enqueued.
+   */
+  private resolveQueuedTurnPrefs(
+    session: SessionSummary,
+    queued: QueuedMessage,
+  ): QueuedTurnPrefs {
+    if (!queued.trigger || queued.trigger === "user") {
+      return {
+        adapterId: session.adapterId,
+        accountId: session.accountId ?? undefined,
+        model: session.model,
+        thinkingLevel: session.thinkingLevel ?? undefined,
+        permissionMode: session.permissionMode,
+      };
+    }
+    return {
+      adapterId: queued.adapterId,
+      accountId: queued.accountId ?? undefined,
+      model: queued.model,
+      thinkingLevel:
+        queued.thinkingLevel !== undefined
+          ? (queued.thinkingLevel ?? undefined)
+          : engineFamily(queued.adapterId) === engineFamily(session.adapterId)
+            ? (session.thinkingLevel ?? undefined)
+            : undefined,
+      permissionMode: queued.permissionMode,
+    };
+  }
+
+  /** Validate provider/profile readiness for a queued turn (Send now). */
+  private assertQueuedProviderReady(input: {
+    adapterId: AdapterId;
+    accountId?: string;
+  }): void {
+    const defaults = this.getRuntimeDefaults?.();
+    if (input.adapterId === "codex" && this.taskServices?.openAiCompatService) {
+      const openAiSvc = this.taskServices.openAiCompatService;
+      if (input.accountId) {
+        if (!openAiSvc.hasProfile(input.accountId) || !openAiSvc.isConfigured(input.accountId)) {
+          throw new SessionQueueError(
+            `OpenAI Compat profile "${input.accountId}" không tồn tại hoặc chưa cấu hình Base URL / API Key.`,
+            400,
+          );
+        }
+      } else if (!openAiSvc.isConfigured()) {
+        throw new SessionQueueError(
+          "OpenAI Compat chưa được cấu hình Base URL hoặc API Key. Mở Settings → Providers để cài đặt.",
+          400,
+        );
+      }
+    } else if (requiresTokenPlanKey(input.adapterId) && !defaults?.apiKey) {
+      throw new SessionQueueError(
+        "Missing OpenAI Compat API Key. Configure a profile in Settings → Providers first.",
+        400,
+      );
+    }
+    if (input.adapterId === "claude-code") {
+      const claudeSvc = this.taskServices?.claudeCodeService;
+      if (input.accountId) {
+        if (!claudeSvc?.hasProfile(input.accountId) || !claudeSvc.isConfigured(input.accountId)) {
+          throw new SessionQueueError(
+            `Claude Code profile "${input.accountId}" không tồn tại hoặc chưa cấu hình Base URL / Auth Token.`,
+            400,
+          );
+        }
+      } else if (!claudeSvc?.isConfigured()) {
+        throw new SessionQueueError(
+          "Claude Code chưa được cấu hình Base URL hoặc Auth Token. Mở Settings → Runtime để cài đặt.",
+          400,
+        );
+      }
+    }
+  }
+
   private async maybeDrainQueue(sessionId: string): Promise<void> {
     if (this.shuttingDown || this.deletingSessions.has(sessionId)) return;
     if (this.activeTurns.has(sessionId) || this.queuePaused.has(sessionId)) return;
@@ -1130,25 +1217,17 @@ export class AgentSessionManager {
     const defaults = this.getRuntimeDefaults?.();
     const peek = this.repo.listQueuedMessages(sessionId)[0];
     if (!peek) return;
-    // User-queued messages follow the session's CURRENT provider/model selection:
-    // the picker can be switched while a turn is running, and that choice applies
-    // to the next turn (including a queued one). Non-user triggers (subagent/wakeup)
-    // keep the snapshot captured when they were enqueued.
-    const peekFollowsSession = !peek.trigger || peek.trigger === "user";
-    const peekAdapterId = peekFollowsSession ? session.adapterId : peek.adapterId;
-    const peekAccountId = peekFollowsSession
-      ? (session.accountId ?? null)
-      : (peek.accountId ?? null);
-    if (peekAdapterId === "codex" && this.taskServices?.openAiCompatService) {
-      if (!peekAccountId && !this.taskServices.openAiCompatService.isConfigured()) {
+    const peekPrefs = this.resolveQueuedTurnPrefs(session, peek);
+    if (peekPrefs.adapterId === "codex" && this.taskServices?.openAiCompatService) {
+      if (!peekPrefs.accountId && !this.taskServices.openAiCompatService.isConfigured()) {
         return;
       }
-    } else if (requiresTokenPlanKey(peekAdapterId) && !defaults?.apiKey) {
+    } else if (requiresTokenPlanKey(peekPrefs.adapterId) && !defaults?.apiKey) {
       return;
     }
     if (
-      peekAdapterId === "claude-code" &&
-      !peekAccountId &&
+      peekPrefs.adapterId === "claude-code" &&
+      !peekPrefs.accountId &&
       !this.taskServices?.claudeCodeService?.isConfigured()
     ) {
       return;
@@ -1156,29 +1235,16 @@ export class AgentSessionManager {
     const next = this.repo.popNextQueuedMessage(sessionId);
     if (!next) return;
     this.broadcastQueueUpdated(sessionId);
-    const followsSession = !next.trigger || next.trigger === "user";
-    const nextAdapterId = followsSession ? session.adapterId : next.adapterId;
-    const nextAccountId = followsSession
-      ? (session.accountId ?? undefined)
-      : (next.accountId ?? undefined);
-    const nextModel = followsSession ? session.model : next.model;
-    const nextPermissionMode = followsSession ? session.permissionMode : next.permissionMode;
-    const resolvedQueuedThinking = followsSession
-      ? (session.thinkingLevel ?? undefined)
-      : next.thinkingLevel !== undefined
-        ? (next.thinkingLevel ?? undefined)
-        : engineFamily(next.adapterId) === engineFamily(session.adapterId)
-          ? session.thinkingLevel
-          : undefined;
+    const nextPrefs = this.resolveQueuedTurnPrefs(session, next);
     await this.runTurn(
       {
         sessionId,
         prompt: next.prompt,
-        adapterId: nextAdapterId,
-        accountId: nextAccountId,
-        model: nextModel,
-        thinkingLevel: resolvedQueuedThinking,
-        permissionMode: nextPermissionMode,
+        adapterId: nextPrefs.adapterId,
+        accountId: nextPrefs.accountId,
+        model: nextPrefs.model,
+        thinkingLevel: nextPrefs.thinkingLevel,
+        permissionMode: nextPrefs.permissionMode,
         trigger: next.trigger ?? "user",
         apiKey: defaults?.apiKey ?? "",
         globalSystemPrompt: defaults?.globalSystemPrompt,
@@ -1282,41 +1348,8 @@ export class AgentSessionManager {
     if (this.compactingSessions.has(sessionId)) {
       throw new SessionQueueError("Session đang compact context — chờ xong rồi gửi ngay.", 409);
     }
-    const defaults = this.getRuntimeDefaults?.();
-    if (msg.adapterId === "codex" && this.taskServices?.openAiCompatService) {
-      const openAiSvc = this.taskServices.openAiCompatService;
-      if (msg.accountId) {
-        if (!openAiSvc.hasProfile(msg.accountId) || !openAiSvc.isConfigured(msg.accountId)) {
-          throw new SessionQueueError(
-            `OpenAI Compat profile "${msg.accountId}" không tồn tại hoặc chưa cấu hình Base URL / API Key.`,
-            400,
-          );
-        }
-      } else if (!openAiSvc.isConfigured()) {
-        throw new SessionQueueError(
-          "OpenAI Compat chưa được cấu hình Base URL hoặc API Key. Mở Settings → Providers để cài đặt.",
-          400,
-        );
-      }
-    } else if (requiresTokenPlanKey(msg.adapterId) && !defaults?.apiKey) {
-      throw new SessionQueueError("Missing OpenAI Compat API Key. Configure a profile in Settings → Providers first.", 400);
-    }
-    if (msg.adapterId === "claude-code") {
-      const claudeSvc = this.taskServices?.claudeCodeService;
-      if (msg.accountId) {
-        if (!claudeSvc?.hasProfile(msg.accountId) || !claudeSvc.isConfigured(msg.accountId)) {
-          throw new SessionQueueError(
-            `Claude Code profile "${msg.accountId}" không tồn tại hoặc chưa cấu hình Base URL / Auth Token.`,
-            400,
-          );
-        }
-      } else if (!claudeSvc?.isConfigured()) {
-        throw new SessionQueueError(
-          "Claude Code chưa được cấu hình Base URL hoặc Auth Token. Mở Settings → Runtime để cài đặt.",
-          400,
-        );
-      }
-    }
+    const requestedPrefs = this.resolveQueuedTurnPrefs(session, msg);
+    this.assertQueuedProviderReady(requestedPrefs);
 
     const activeRt = this.activeTurns.get(sessionId);
     if (activeRt) {
@@ -1408,21 +1441,17 @@ export class AgentSessionManager {
     }
     this.queuePaused.delete(sessionId);
     this.broadcastQueueUpdated(sessionId);
-    const resolvedTakenThinking =
-      taken.thinkingLevel !== undefined
-        ? (taken.thinkingLevel ?? undefined)
-        : engineFamily(taken.adapterId) === engineFamily(session.adapterId)
-          ? session.thinkingLevel
-          : undefined;
+    const takenPrefs = this.resolveQueuedTurnPrefs(session, taken);
+    const defaults = this.getRuntimeDefaults?.();
     // runTurn registers the active turn synchronously before its first await.
     void this.runTurn({
       sessionId,
       prompt: taken.prompt,
-      adapterId: taken.adapterId,
-      accountId: taken.accountId ?? undefined,
-      model: taken.model,
-      thinkingLevel: resolvedTakenThinking,
-      permissionMode: taken.permissionMode,
+      adapterId: takenPrefs.adapterId,
+      accountId: takenPrefs.accountId,
+      model: takenPrefs.model,
+      thinkingLevel: takenPrefs.thinkingLevel,
+      permissionMode: takenPrefs.permissionMode,
       trigger: taken.trigger ?? "user",
       apiKey: defaults?.apiKey ?? "",
       globalSystemPrompt: defaults?.globalSystemPrompt,
@@ -2209,14 +2238,16 @@ export class AgentSessionManager {
       });
     }
 
-    // Keep session preference columns in sync with the turn actually being run
-    // (covers direct WS sends and queued messages).
+    // Keep session preference columns in sync with user-initiated turns (direct
+    // WS/HTTP sends). Non-user turns (wakeup/schedule/subagent) run on their own
+    // snapshot and must not overwrite the user's current picker selection.
     if (
-      session.adapterId !== params.adapterId ||
-      session.accountId !== resolvedAccountId ||
-      session.model !== params.model ||
-      session.thinkingLevel !== resolvedThinkingLevel ||
-      session.permissionMode !== params.permissionMode
+      trigger === "user" &&
+      (session.adapterId !== params.adapterId ||
+        session.accountId !== resolvedAccountId ||
+        session.model !== params.model ||
+        session.thinkingLevel !== resolvedThinkingLevel ||
+        session.permissionMode !== params.permissionMode)
     ) {
       this.repo.updateSession(session.id, {
         adapterId: params.adapterId,
@@ -2240,6 +2271,9 @@ export class AgentSessionManager {
       id: turnId,
       sessionId: session.id,
       trigger,
+      // Only user turns may update the session's picker prefs; non-user turns keep
+      // their own snapshot on the turn row without clobbering the user's selection.
+      syncSessionPrefs: trigger === "user",
       prompt: params.prompt,
       attachedContext: params.attachedContext,
       adapterId: params.adapterId,
@@ -3818,34 +3852,46 @@ export class AgentSessionManager {
           messageId: null,
           phase: null,
         });
-        const taken =
+        const latestSession = this.repo.getSession(session.id) ?? session;
+        const pendingMsg =
           !this.shuttingDown && !this.deletingSessions.has(session.id)
-            ? this.repo.takeQueuedMessage(pendingSendNow.messageId)
+            ? this.repo.getQueuedMessage(pendingSendNow.messageId)
             : null;
-        if (taken) {
+        let taken: QueuedMessage | null = null;
+        let takenPrefs: QueuedTurnPrefs | null = null;
+        if (pendingMsg) {
+          const prefs = this.resolveQueuedTurnPrefs(latestSession, pendingMsg);
+          try {
+            // Re-validate against the session's CURRENT selection (it may have been
+            // switched while the active turn was draining) so an unconfigured
+            // profile never pops the message off the queue.
+            this.assertQueuedProviderReady(prefs);
+            taken = this.repo.takeQueuedMessage(pendingSendNow.messageId);
+            if (taken) takenPrefs = prefs;
+          } catch (err) {
+            this.broadcast({
+              type: "error",
+              sessionId: session.id,
+              turnId,
+              code: "QUEUE_PROVIDER_NOT_READY",
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+        if (taken && takenPrefs) {
           launchedFollowup = true;
           this.queuePaused.delete(session.id);
           this.broadcastQueueUpdated(session.id);
           const defaults = this.getRuntimeDefaults?.();
-          const latestSession = this.repo.getSession(session.id) ?? session;
-          const followsSession = !taken.trigger || taken.trigger === "user";
           void this.runTurn(
             {
               sessionId: session.id,
               prompt: taken.prompt,
-              adapterId: followsSession ? latestSession.adapterId : taken.adapterId,
-              accountId: followsSession
-                ? (latestSession.accountId ?? undefined)
-                : (taken.accountId ?? undefined),
-              model: followsSession ? latestSession.model : taken.model,
-              thinkingLevel: followsSession
-                ? (latestSession.thinkingLevel ?? undefined)
-                : engineFamily(taken.adapterId) === engineFamily(latestSession.adapterId)
-                  ? latestSession.thinkingLevel
-                  : undefined,
-              permissionMode: followsSession
-                ? latestSession.permissionMode
-                : taken.permissionMode,
+              adapterId: takenPrefs.adapterId,
+              accountId: takenPrefs.accountId,
+              model: takenPrefs.model,
+              thinkingLevel: takenPrefs.thinkingLevel,
+              permissionMode: takenPrefs.permissionMode,
               trigger: taken.trigger ?? "user",
               apiKey: defaults?.apiKey ?? "",
               globalSystemPrompt: defaults?.globalSystemPrompt,
