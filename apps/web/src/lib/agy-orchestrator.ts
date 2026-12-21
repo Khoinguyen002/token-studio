@@ -14,6 +14,7 @@ export const PLANNER_CANONICAL_IDS = [
 ] as const;
 
 export const EXECUTOR_CANONICAL_IDS = [
+  "gemini-helium",
   "gemini-4-hydrogen",
   "gemini-4-neon",
   "claude-sonnet-5-5",
@@ -33,20 +34,69 @@ export function isAgyOrchestratorModel(modelId?: string | null): boolean {
   return Boolean(modelId && /orchestrator/i.test(modelId));
 }
 
+export function mergeAgyModels(
+  ...lists: Array<readonly AgyNodeModelOption[] | undefined | null>
+): AgyNodeModelOption[] {
+  const merged: AgyNodeModelOption[] = [];
+  const indexById = new Map<string, number>();
+
+  for (const list of lists) {
+    if (!list) continue;
+    for (const m of list) {
+      const key = m.id.toLowerCase();
+      const existingIdx = indexById.get(key);
+      if (existingIdx === undefined) {
+        indexById.set(key, merged.length);
+        merged.push(m);
+        continue;
+      }
+      const existing = merged[existingIdx]!;
+      const existingHasLevels = Boolean(existing.thinkingLevels?.length);
+      const nextHasLevels = Boolean(m.thinkingLevels?.length);
+      if (!existingHasLevels && nextHasLevels) {
+        merged[existingIdx] = {
+          ...existing,
+          description: existing.description ?? m.description,
+          thinkingLevels: m.thinkingLevels,
+          defaultThinkingLevel: existing.defaultThinkingLevel ?? m.defaultThinkingLevel,
+        };
+      }
+    }
+  }
+
+  return merged;
+}
+
 export function getOrchestratorRoleModels(
   models: AgyNodeModelOption[],
   role: OrchestratorRole,
 ): AgyNodeModelOption[] {
-  const nonOrchestrator = models.filter((m) => !isAgyOrchestratorModel(m.id));
-  const canonical = role === "planner" ? PLANNER_CANONICAL_IDS : EXECUTOR_CANONICAL_IDS;
-  const byId = new Map(nonOrchestrator.map((m) => [m.id.toLowerCase(), m]));
+  const nonOrchestrator: AgyNodeModelOption[] = [];
+  const byId = new Map<string, AgyNodeModelOption>();
+  for (const m of models) {
+    if (isAgyOrchestratorModel(m.id)) continue;
+    const key = m.id.toLowerCase();
+    if (byId.has(key)) continue;
+    byId.set(key, m);
+    nonOrchestrator.push(m);
+  }
 
-  const picked: AgyNodeModelOption[] = [];
+  const canonical = role === "planner" ? PLANNER_CANONICAL_IDS : EXECUTOR_CANONICAL_IDS;
+  const ordered: AgyNodeModelOption[] = [];
+  const added = new Set<string>();
   for (const id of canonical) {
     const found = byId.get(id);
-    if (found) picked.push(found);
+    if (found) {
+      ordered.push(found);
+      added.add(id);
+    }
   }
-  return picked.length > 0 ? picked : nonOrchestrator;
+  for (const m of nonOrchestrator) {
+    if (!added.has(m.id.toLowerCase())) {
+      ordered.push(m);
+    }
+  }
+  return ordered;
 }
 
 export interface ParsedOrchestratorRole {
@@ -174,7 +224,7 @@ export function collapseAgyModelsForPicker(
 export function shortAgyModelDisplayName(label: string): string {
   return label
     .trim()
-    .replace(/^Gemini\s+4\s+/i, "")
+    .replace(/^Gemini\s+(?:4\s+)?(?=[A-Za-z])/i, "")
     .replace(/^Claude\s+/i, "");
 }
 

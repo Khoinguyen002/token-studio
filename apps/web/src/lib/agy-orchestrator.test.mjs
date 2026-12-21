@@ -4,7 +4,10 @@ import {
   collapseAgyModelsForPicker,
   formatOrchestratorButtonLabel,
   formatOrchestratorCompactSummary,
+  getOrchestratorRoleModels,
+  mergeAgyModels,
   resolveOrchestratorAcpModel,
+  shortAgyModelDisplayName,
 } from "./agy-orchestrator.ts";
 
 const sampleModels = [
@@ -141,4 +144,104 @@ test("formatOrchestratorButtonLabel and formatOrchestratorCompactSummary handle 
     ),
     "Neon Extra → Hydrogen High",
   );
+});
+
+test("getOrchestratorRoleModels returns all non-orchestrator models ordered by role preference", () => {
+  const models = [
+    { id: "gemini-5-nova", label: "Gemini Nova", thinkingLevels: [] },
+    ...sampleModels,
+    { id: "gemini-helium", label: "Gemini Helium", thinkingLevels: [] },
+    { id: "GEMINI-HELIUM", label: "Gemini Helium Dup", thinkingLevels: [] },
+  ];
+
+  assert.deepEqual(
+    getOrchestratorRoleModels(models, "planner").map((m) => m.id),
+    [
+      "gemini-4-neon",
+      "gemini-4-carbon",
+      "claude-opus-5-5",
+      "gemini-5-nova",
+      "gemini-4-hydrogen",
+      "claude-sonnet-5-5",
+      "gemini-helium",
+    ],
+  );
+
+  assert.deepEqual(
+    getOrchestratorRoleModels(models, "executor").map((m) => m.id),
+    [
+      "gemini-helium",
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
+      "claude-sonnet-5-5",
+      "gemini-5-nova",
+      "gemini-4-carbon",
+      "claude-opus-5-5",
+    ],
+  );
+});
+
+test("mergeAgyModels unions models across accounts and upgrades missing thinkingLevels", () => {
+  const merged = mergeAgyModels(
+    [
+      { id: "gemini-helium", label: "Gemini Helium", thinkingLevels: [] },
+      { id: "gemini-4-hydrogen", label: "Gemini Hydrogen" },
+    ],
+    undefined,
+    [
+      {
+        id: "gemini-4-neon",
+        label: "Gemini Neon",
+        thinkingLevels: [{ value: "high", name: "High" }],
+      },
+      {
+        id: "GEMINI-HELIUM",
+        label: "Gemini Helium Rich",
+        description: "Fast executor",
+        defaultThinkingLevel: "high",
+        thinkingLevels: [
+          { value: "low", name: "Low" },
+          { value: "high", name: "High" },
+        ],
+      },
+      {
+        id: "gemini-4-hydrogen",
+        label: "Gemini Hydrogen Rich",
+        thinkingLevels: [{ value: "medium", name: "Medium" }],
+      },
+    ],
+  );
+
+  assert.deepEqual(merged, [
+    {
+      id: "gemini-helium",
+      label: "Gemini Helium",
+      description: "Fast executor",
+      defaultThinkingLevel: "high",
+      thinkingLevels: [
+        { value: "low", name: "Low" },
+        { value: "high", name: "High" },
+      ],
+    },
+    {
+      id: "gemini-4-hydrogen",
+      label: "Gemini Hydrogen",
+      description: undefined,
+      defaultThinkingLevel: undefined,
+      thinkingLevels: [{ value: "medium", name: "Medium" }],
+    },
+    {
+      id: "gemini-4-neon",
+      label: "Gemini Neon",
+      thinkingLevels: [{ value: "high", name: "High" }],
+    },
+  ]);
+});
+
+test("shortAgyModelDisplayName strips Gemini prefix for named models without breaking numbered versions", () => {
+  assert.equal(shortAgyModelDisplayName("Gemini Neon"), "Neon");
+  assert.equal(shortAgyModelDisplayName("Gemini Helium"), "Helium");
+  assert.equal(shortAgyModelDisplayName("Gemini 4 Neon"), "Neon");
+  assert.equal(shortAgyModelDisplayName("Claude Opus 5.5"), "Opus 5.5");
+  assert.equal(shortAgyModelDisplayName("Gemini 3.8 Flash"), "Gemini 3.8 Flash");
 });

@@ -33,6 +33,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type EgressProxyProbeResponse, type SettingsResponse } from "../lib/api";
+import { mergeAgyModels } from "../lib/agy-orchestrator";
 import { mergeAgyAccountQuotas, mergeAgyQuota } from "../lib/agy-quota-merge";
 import { cn } from "../lib/cn";
 import { AgyOrchestratorConfigPanel } from "./AgyOrchestratorConfigPanel";
@@ -834,6 +835,14 @@ export function RuntimeSettingsTab({
     return [];
   }, [agyHubQuota, agyHubStatus]);
 
+  const agyOrchestratorModels = useMemo(() => {
+    if (!agyHubStatus) return [];
+    return mergeAgyModels(
+      agyHubStatus.models,
+      ...(agyHubStatus.accounts?.map((a) => a.models) ?? []),
+    );
+  }, [agyHubStatus]);
+
   // Normalize Codex accounts (multi-account or legacy single-account) into 1 list
   const codexAccountRows = useMemo<
     Array<{
@@ -1313,11 +1322,7 @@ export function RuntimeSettingsTab({
               <AgyOrchestratorConfigPanel
                 variant="settings"
                 config={agyHubStatus.orchestrator}
-                models={
-                  agyHubStatus.models.length > 0
-                    ? agyHubStatus.models
-                    : (agyHubStatus.accounts?.find((a) => a.models.length > 0)?.models ?? [])
-                }
+                models={agyOrchestratorModels}
                 busy={agyHubBusy === "refresh"}
                 onUpdate={handleUpdateAgyOrchestrator}
               />
