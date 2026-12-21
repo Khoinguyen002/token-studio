@@ -1,20 +1,32 @@
 import {
   Camera,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Compass,
+  Crosshair,
   Maximize2,
   Minimize2,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   RotateCw,
+  Square,
+  Trash2,
   Video,
   Volume2,
   VolumeX,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   api,
   buildWsUrl,
+  type CameraPtzDirection,
+  type CameraPtzMoveBody,
+  type CameraPtzStatus,
   type CameraSummary,
   type CamerasStatusSnapshot,
 } from "../lib/api";
@@ -37,9 +49,15 @@ interface LogicalCamera {
   sdSrc: string | null;
   codecs: string[];
   sdCodecs: string[];
+  ptz: boolean;
 }
 
 const QUALITY_STORAGE_KEY = "token_studio_camera_quality";
+const PTZ_STEP_OPTIONS = [
+  { label: "Nhỏ", value: 0.06 },
+  { label: "Vừa", value: 0.12 },
+  { label: "Lớn", value: 0.22 },
+] as const;
 
 function readInitialQuality(): StreamQuality {
   try {
@@ -64,6 +82,7 @@ function groupLogicalCameras(raw: CameraSummary[]): LogicalCamera[] {
       sdSrc: sdPartner ? sdPartner.id : null,
       codecs: cam.codecs,
       sdCodecs: sdPartner ? sdPartner.codecs : cam.codecs,
+      ptz: Boolean(cam.ptz),
     });
   }
   return result;
@@ -135,10 +154,22 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
     typeof document === "undefined" ? true : document.visibilityState !== "hidden",
   );
 
+  // PTZ state (on-demand only, zero background polling)
+  const [ptzStatus, setPtzStatus] = useState<CameraPtzStatus | null>(null);
+  const [ptzLoading, setPtzLoading] = useState(false);
+  const [ptzBusy, setPtzBusy] = useState<string | null>(null);
+  const [ptzStopBusy, setPtzStopBusy] = useState(false);
+  const [ptzStep, setPtzStep] = useState<number>(0.12);
+  const [showPresetInput, setShowPresetInput] = useState(false);
+  const [presetName, setPresetName] = useState("");
+  const [managingPresets, setManagingPresets] = useState(false);
+  const [showExpandedPtz, setShowExpandedPtz] = useState(false);
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const retryCountRef = useRef(0);
   const pushedHistoryRef = useRef(false);
+  const ptzInFlightRef = useRef(false);
   const onToastRef = useRef(onToast);
   onToastRef.current = onToast;
   const onPhaseChangeRef = useRef(onPhaseChange);
@@ -206,6 +237,7 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
     const collapseFromUi = () => {
       setExpanded(false);
       setRotated(false);
+      setShowExpandedPtz(false);
       setShowOverlayControls(true);
     };
     const onPopState = () => {
@@ -242,6 +274,201 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
       : activeCamera.hdSrc
     : "";
   const wantAudio = !muted && !audioUnsupported;
+
+  const fetchPtzStatus = useCallback(async (cameraId: string) => {
+    setPtzLoading(true);
+    try {
+      const status = await api.getCameraPtz(cameraId);
+      setPtzStatus(status);
+    } catch (err) {
+      setPtzStatus(null);
+      onToastRef.current(
+        err instanceof Error ? err.message : "Không tải được trạng thái PTZ.",
+        "warning",
+      );
+    } finally {
+      setPtzLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setPtzStatus(null);
+    setPtzBusy(null);
+    setShowPresetInput(false);
+    setPresetName("");
+    setManagingPresets(false);
+    setShowExpandedPtz(false);
+    if (!gateway?.available || !activeCamera?.ptz) {
+      setPtzLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setPtzLoading(true);
+    void api
+      .getCameraPtz(activeCamera.id)
+      .then((status) => {
+        if (!cancelled) setPtzStatus(status);
+      })
+      .catch(() => {
+        if (!cancelled) setPtzStatus(null);
+      })
+      .finally(() => {
+        if (!cancelled) setPtzLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [gateway?.available, activeCamera?.id, activeCamera?.ptz]);
+
+  const handlePtzMove = useCallback(
+    async (body: CameraPtzMoveBody, busyKey: string) => {
+      if (!activeCamera?.ptz) return;
+      if (busyKey === "stop") {
+        setPtzStopBusy(true);
+        try {
+          await api.moveCameraPtz(activeCamera.id, { action: "stop" });
+        } catch (err) {
+          onToastRef.current(
+            err instanceof Error ? err.message : "Không dừng được camera.",
+            "error",
+          );
+        } finally {
+          setPtzStopBusy(false);
+        }
+        return;
+      }
+
+      if (ptzInFlightRef.current) return;
+      ptzInFlightRef.current = true;
+      setPtzBusy(busyKey);
+      try {
+        const res = await api.moveCameraPtz(activeCamera.id, body);
+        if (res.position) {
+          setPtzStatus((prev) =>
+            prev
+              ? { ...prev, position: res.position }
+              : { supported: true, position: res.position, presets: [], maxPresets: 8 },
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Xoay camera thất bại.";
+        const isCooldown = msg.toLowerCase().includes("quá nhanh");
+        onToastRef.current(msg, isCooldown ? "warning" : "error");
+      } finally {
+        ptzInFlightRef.current = false;
+        setPtzBusy(null);
+      }
+    },
+    [activeCamera?.id, activeCamera?.ptz],
+  );
+
+  const ptzMoveRef = useRef(handlePtzMove);
+  ptzMoveRef.current = handlePtzMove;
+  const ptzStepRef = useRef(ptzStep);
+  ptzStepRef.current = ptzStep;
+
+  useEffect(() => {
+    if (!expanded || !activeCamera?.ptz) return;
+    const onArrowKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const dirMap: Record<string, CameraPtzDirection> = {
+        ArrowUp: "up",
+        ArrowDown: "down",
+        ArrowLeft: "left",
+        ArrowRight: "right",
+      };
+      const dir = dirMap[e.key];
+      if (!dir) return;
+      e.preventDefault();
+      void ptzMoveRef.current({ direction: dir, step: ptzStepRef.current }, dir);
+    };
+    window.addEventListener("keydown", onArrowKey);
+    return () => window.removeEventListener("keydown", onArrowKey);
+  }, [expanded, activeCamera?.ptz]);
+
+  const handleGotoPreset = useCallback(
+    async (token: string, name: string) => {
+      if (!activeCamera?.ptz || ptzInFlightRef.current) return;
+      ptzInFlightRef.current = true;
+      setPtzBusy(`preset:${token}`);
+      try {
+        await api.gotoCameraPtzPreset(activeCamera.id, token);
+        onToastRef.current(`Đã xoay tới góc "${name}".`, "info");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Không xoay tới góc lưu sẵn.";
+        const isCooldown = msg.toLowerCase().includes("quá nhanh");
+        onToastRef.current(msg, isCooldown ? "warning" : "error");
+      } finally {
+        ptzInFlightRef.current = false;
+        setPtzBusy(null);
+      }
+    },
+    [activeCamera?.id, activeCamera?.ptz],
+  );
+
+  const handleSavePreset = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (!activeCamera?.ptz || ptzInFlightRef.current) return;
+    const trimmed = presetName.trim();
+    if (!trimmed) {
+      onToastRef.current("Nhập tên góc trước khi lưu.", "warning");
+      return;
+    }
+    ptzInFlightRef.current = true;
+    setPtzBusy("preset:save");
+    try {
+      const res = await api.saveCameraPtzPreset(activeCamera.id, { name: trimmed });
+      setPtzStatus((prev) => ({
+        supported: true,
+        position: prev?.position ?? null,
+        presets: res.presets,
+        maxPresets: prev?.maxPresets ?? 8,
+      }));
+      setPresetName("");
+      setShowPresetInput(false);
+      onToastRef.current(`Đã lưu góc "${trimmed}".`, "success");
+    } catch (err) {
+      onToastRef.current(
+        err instanceof Error ? err.message : "Không lưu được góc quay.",
+        "error",
+      );
+    } finally {
+      ptzInFlightRef.current = false;
+      setPtzBusy(null);
+    }
+  };
+
+  const handleDeletePreset = async (token: string, name: string) => {
+    if (!activeCamera?.ptz || ptzInFlightRef.current) return;
+    ptzInFlightRef.current = true;
+    setPtzBusy(`preset:del:${token}`);
+    try {
+      const res = await api.deleteCameraPtzPreset(activeCamera.id, token);
+      setPtzStatus((prev) =>
+        prev
+          ? { ...prev, presets: res.presets }
+          : { supported: true, position: null, presets: res.presets, maxPresets: 8 },
+      );
+      onToastRef.current(`Đã xóa góc "${name}".`, "info");
+    } catch (err) {
+      onToastRef.current(
+        err instanceof Error ? err.message : "Không xóa được góc lưu.",
+        "error",
+      );
+    } finally {
+      ptzInFlightRef.current = false;
+      setPtzBusy(null);
+    }
+  };
 
   useEffect(() => {
     setVideoDims(null);
@@ -772,6 +999,7 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
       const next = !prev;
       if (!next) {
         setRotated(false);
+        setShowExpandedPtz(false);
       }
       setShowOverlayControls(true);
       return next;
@@ -892,12 +1120,17 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
   const resolutionLabel = videoDims
     ? `${videoDims.w}×${videoDims.h}`
     : effectiveQuality === "sd"
-      ? "768×432"
+      ? "640×360"
       : "2560×1440";
   const activeCodecs =
     effectiveQuality === "sd" ? activeCamera?.sdCodecs : activeCamera?.codecs;
   const codecSummary =
     activeCodecs && activeCodecs.length > 0 ? activeCodecs.join(" · ") : "H265";
+
+  const ptzPresets = ptzStatus?.presets ?? [];
+  const ptzMaxPresets = ptzStatus?.maxPresets ?? 8;
+  const ptzPos = ptzStatus?.position ?? null;
+  const ptzMoveDisabled = ptzBusy !== null;
 
   const qualitySwitch = activeCamera?.sdSrc ? (
     <div className="inline-flex rounded-lg bg-agy-code border border-white/[0.08] p-0.5 shrink-0">
@@ -923,6 +1156,69 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
       ))}
     </div>
   ) : null;
+
+  const renderDpad = (compact = false) => {
+    const btnSize = compact ? "icon-sm" : "icon-md";
+    const iconCls = compact ? "w-4 h-4" : "w-4 h-4";
+    return (
+      <div className={cn("grid grid-cols-3", compact ? "gap-1" : "gap-1.5")}>
+        <div />
+        <Button
+          variant="secondary"
+          size={btnSize}
+          disabled={ptzMoveDisabled}
+          onClick={() => void handlePtzMove({ direction: "up", step: ptzStep }, "up")}
+          title="Xoay lên"
+          aria-label="Xoay lên"
+        >
+          <ChevronUp className={iconCls} />
+        </Button>
+        <div />
+        <Button
+          variant="secondary"
+          size={btnSize}
+          disabled={ptzMoveDisabled}
+          onClick={() => void handlePtzMove({ direction: "left", step: ptzStep }, "left")}
+          title="Xoay trái"
+          aria-label="Xoay trái"
+        >
+          <ChevronLeft className={iconCls} />
+        </Button>
+        <Button
+          variant="subtle"
+          size={btnSize}
+          disabled={ptzMoveDisabled}
+          onClick={() => void handlePtzMove({ action: "center" }, "center")}
+          title="Về góc giữa"
+          aria-label="Về góc giữa"
+        >
+          <Crosshair className={cn("w-3.5 h-3.5", ptzBusy === "center" && "animate-pulse")} />
+        </Button>
+        <Button
+          variant="secondary"
+          size={btnSize}
+          disabled={ptzMoveDisabled}
+          onClick={() => void handlePtzMove({ direction: "right", step: ptzStep }, "right")}
+          title="Xoay phải"
+          aria-label="Xoay phải"
+        >
+          <ChevronRight className={iconCls} />
+        </Button>
+        <div />
+        <Button
+          variant="secondary"
+          size={btnSize}
+          disabled={ptzMoveDisabled}
+          onClick={() => void handlePtzMove({ direction: "down", step: ptzStep }, "down")}
+          title="Xoay xuống"
+          aria-label="Xoay xuống"
+        >
+          <ChevronDown className={iconCls} />
+        </Button>
+        <div />
+      </div>
+    );
+  };
 
   const controlsCluster = (
     <div className="flex items-center gap-1.5 flex-wrap justify-end shrink-0">
@@ -963,6 +1259,17 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
       >
         <RefreshCw className={cn("w-3.5 h-3.5", phase === "connecting" && "animate-spin")} />
       </Button>
+      {expanded && activeCamera?.ptz && (
+        <Button
+          variant={showExpandedPtz ? "coastal" : "secondary"}
+          size="icon-sm"
+          onClick={() => setShowExpandedPtz((v) => !v)}
+          title={showExpandedPtz ? "Ẩn điều khiển xoay" : "Hiện điều khiển xoay"}
+          aria-label={showExpandedPtz ? "Ẩn điều khiển xoay" : "Hiện điều khiển xoay"}
+        >
+          <Compass className="w-3.5 h-3.5" />
+        </Button>
+      )}
       {expanded && (
         <Button
           variant={rotated ? "coastal" : "secondary"}
@@ -1086,6 +1393,7 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
         onClick={(e) => {
           if (!expanded) return;
           if ((e.target as HTMLElement).closest("button")) return;
+          if ((e.target as HTMLElement).closest("[data-ptz-overlay]")) return;
           setShowOverlayControls((v) => !v);
         }}
         className={cn(
@@ -1134,6 +1442,50 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
           )}
         />
 
+        {expanded && activeCamera?.ptz && showExpandedPtz && controlsVisibleInExpanded && (
+          <>
+            {ptzPresets.length > 0 && (
+              <div
+                data-ptz-overlay
+                onClick={(e) => e.stopPropagation()}
+                className="absolute left-3 bottom-3 z-20 safe-bottom max-w-[calc(100vw-11rem)] flex items-center gap-1 overflow-x-auto rounded-full bg-agy-surface/90 backdrop-blur-md border border-white/[0.10] p-1"
+              >
+                {ptzPresets.map((preset) => (
+                  <Button
+                    key={preset.token}
+                    variant="subtle"
+                    size="sm"
+                    disabled={ptzMoveDisabled}
+                    onClick={() => void handleGotoPreset(preset.token, preset.name)}
+                    className="shrink-0"
+                  >
+                    {preset.name}
+                  </Button>
+                ))}
+              </div>
+            )}
+
+            <div
+              data-ptz-overlay
+              onClick={(e) => e.stopPropagation()}
+              className="absolute right-3 bottom-3 z-20 safe-bottom rounded-2xl bg-agy-surface/90 backdrop-blur-md border border-white/[0.10] p-2 space-y-1.5"
+            >
+              {renderDpad(true)}
+              <Button
+                variant="ghost"
+                size="sm"
+                fullWidth
+                disabled={ptzStopBusy}
+                onClick={() => void handlePtzMove({ action: "stop" }, "stop")}
+                className="border border-white/[0.08] gap-1"
+              >
+                <Square className="w-3 h-3 fill-current shrink-0" />
+                <span>Dừng</span>
+              </Button>
+            </div>
+          </>
+        )}
+
         {phase !== "live" && (
           <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2.5 bg-black/65 backdrop-blur-[2px] px-4 text-center">
             {phase === "connecting" && (
@@ -1165,6 +1517,156 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
           </div>
         )}
       </div>
+
+      {!expanded && activeCamera?.ptz && (
+        <div className="rounded-xl border border-white/[0.07] bg-agy-code/70 p-3.5 space-y-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 min-w-0">
+              <Compass className="w-3.5 h-3.5 text-agy-accent shrink-0" />
+              <span className="text-xs font-medium text-zinc-200">Điều khiển góc quay</span>
+              {ptzPos && (
+                <span className="text-[11px] font-mono text-zinc-500 tabular-nums">
+                  x={ptzPos.x.toFixed(2)} · y={ptzPos.y.toFixed(2)}
+                </span>
+              )}
+            </div>
+
+            <div className="inline-flex rounded-lg bg-agy-code border border-white/[0.08] p-0.5 shrink-0">
+              {PTZ_STEP_OPTIONS.map((opt) => (
+                <button
+                  key={opt.label}
+                  type="button"
+                  onClick={() => setPtzStep(opt.value)}
+                  className={cn(
+                    "px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors",
+                    ptzStep === opt.value
+                      ? "bg-agy-accent text-zinc-950 font-semibold"
+                      : "text-zinc-400 hover:text-zinc-200",
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-4 flex-wrap">
+            {renderDpad(false)}
+
+            <div className="flex-1 min-w-[160px] space-y-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={ptzStopBusy}
+                  onClick={() => void handlePtzMove({ action: "stop" }, "stop")}
+                  className="border border-white/[0.08] gap-1.5"
+                >
+                  <Square className="w-3 h-3 fill-current shrink-0" />
+                  <span>Dừng ngay</span>
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={ptzLoading}
+                  onClick={() => void fetchPtzStatus(activeCamera.id)}
+                  title="Đọc lại vị trí và danh sách góc lưu"
+                >
+                  <RefreshCw className={cn("w-3.5 h-3.5", ptzLoading && "animate-spin")} />
+                  <span>Đồng bộ</span>
+                </Button>
+              </div>
+              <p className="text-[11px] text-zinc-500 leading-relaxed">
+                Bước xoay giới hạn (RelativeMove) tự dừng trên camera — không spam motor.
+              </p>
+            </div>
+          </div>
+
+          <div className="pt-2.5 border-t border-white/[0.06] space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-[11px] font-medium text-zinc-400">
+                Góc lưu sẵn ({ptzPresets.length}/{ptzMaxPresets})
+              </span>
+              <div className="flex items-center gap-1.5">
+                {ptzPresets.length > 0 && (
+                  <Button
+                    variant={managingPresets ? "coastal" : "ghost"}
+                    size="sm"
+                    onClick={() => setManagingPresets((v) => !v)}
+                  >
+                    {managingPresets ? "Xong" : "Quản lý"}
+                  </Button>
+                )}
+                {ptzPresets.length < ptzMaxPresets && (
+                  <Button
+                    variant="subtle"
+                    size="sm"
+                    onClick={() => setShowPresetInput((v) => !v)}
+                    className="gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Lưu góc</span>
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            {showPresetInput && (
+              <form onSubmit={(e) => void handleSavePreset(e)} className="flex items-center gap-2">
+                <input
+                  type="text"
+                  maxLength={24}
+                  value={presetName}
+                  onChange={(e) => setPresetName(e.target.value)}
+                  placeholder="VD: Cửa chính, Bàn làm việc..."
+                  className="flex-1 min-w-0 h-8 px-3 rounded-xl bg-agy-canvas border border-white/[0.09] text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-agy-accent/50"
+                />
+                <Button
+                  variant="primary"
+                  size="sm"
+                  type="submit"
+                  disabled={ptzBusy === "preset:save"}
+                >
+                  Lưu
+                </Button>
+              </form>
+            )}
+
+            {ptzPresets.length === 0 ? (
+              <p className="text-[11px] text-zinc-500">
+                Chưa có góc lưu sẵn. Xoay tới góc mong muốn rồi bấm “Lưu góc”.
+              </p>
+            ) : (
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {ptzPresets.map((preset) => (
+                  <div key={preset.token} className="inline-flex items-center gap-0.5">
+                    <Button
+                      variant="subtle"
+                      size="sm"
+                      disabled={ptzMoveDisabled}
+                      onClick={() => void handleGotoPreset(preset.token, preset.name)}
+                    >
+                      {preset.name}
+                    </Button>
+                    {managingPresets && (
+                      <Button
+                        variant="danger"
+                        size="icon-xs"
+                        disabled={ptzBusy !== null}
+                        onClick={() => void handleDeletePreset(preset.token, preset.name)}
+                        title={`Xóa góc ${preset.name}`}
+                        aria-label={`Xóa góc ${preset.name}`}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </Button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </section>
   );
 }

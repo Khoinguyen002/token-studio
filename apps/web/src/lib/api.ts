@@ -300,7 +300,31 @@ export interface CameraSummary {
   online: boolean;
   activeViewers: number;
   codecs: string[];
+  ptz?: boolean;
 }
+
+export interface CameraPtzPosition {
+  x: number;
+  y: number;
+}
+
+export interface CameraPtzPreset {
+  token: string;
+  name: string;
+}
+
+export interface CameraPtzStatus {
+  supported: boolean;
+  position: CameraPtzPosition | null;
+  presets: CameraPtzPreset[];
+  maxPresets: number;
+}
+
+export type CameraPtzDirection = "left" | "right" | "up" | "down";
+
+export type CameraPtzMoveBody =
+  | { direction: CameraPtzDirection; step?: number }
+  | { action: "stop" | "center" };
 
 export interface CamerasStatusSnapshot {
   available: boolean;
@@ -1529,8 +1553,42 @@ export const api = {
       },
     ),
 
-  // Cameras (go2rtc MSE gateway)
+  // Cameras (go2rtc MSE gateway + ONVIF PTZ)
   getCameras: () => requestJson<CamerasStatusSnapshot>("/api/cameras"),
+  getCameraPtz: (cameraId: string) =>
+    requestJson<CameraPtzStatus>(`/api/cameras/${encodeURIComponent(cameraId)}/ptz`),
+  moveCameraPtz: (cameraId: string, body: CameraPtzMoveBody) =>
+    requestJson<{ ok: boolean; position: CameraPtzPosition | null }>(
+      `/api/cameras/${encodeURIComponent(cameraId)}/ptz/move`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
+  gotoCameraPtzPreset: (cameraId: string, token: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/cameras/${encodeURIComponent(cameraId)}/ptz/presets/goto`,
+      {
+        method: "POST",
+        body: JSON.stringify({ token }),
+      },
+    ),
+  saveCameraPtzPreset: (cameraId: string, body: { name: string; token?: string }) =>
+    requestJson<{ ok: boolean; presets: CameraPtzPreset[] }>(
+      `/api/cameras/${encodeURIComponent(cameraId)}/ptz/presets/save`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
+  deleteCameraPtzPreset: (cameraId: string, token: string) =>
+    requestJson<{ ok: boolean; presets: CameraPtzPreset[] }>(
+      `/api/cameras/${encodeURIComponent(cameraId)}/ptz/presets/delete`,
+      {
+        method: "POST",
+        body: JSON.stringify({ token }),
+      },
+    ),
 
   // Text-to-Speech (Google Cloud TTS / Gemini TTS)
   getTtsConfig: () => requestJson<TtsStatusResponse>("/api/tts/config"),
