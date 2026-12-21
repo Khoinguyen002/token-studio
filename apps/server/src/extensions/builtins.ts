@@ -34,59 +34,7 @@ function buildBuiltinSkill(def: {
   };
 }
 
-export const BUILTIN_SKILLS: readonly BuiltinSkillDefinition[] = [
-  buildBuiltinSkill({
-    name: "subagent",
-    aliases: ["sub"],
-    description:
-      "Delegate any focused task (coding, review, debugging, research, etc.) to a K Studio subagent session (live in the Subagents split panel) with optional explicit provider/model.",
-    content: `# K Studio Subagent Delegation (/subagent)
-
-Use this workflow to delegate whatever task the user specifies to a K Studio subagent session via the \`studio_subagent\` MCP server. Subagents run as normal K Studio sessions (\`sessionType: "sub"\`, hidden from the main sidebar, viewable live in the **Subagents** split panel tab).
-
-## 1. Check Valid Models Before Choosing an Explicit Model
-- Never guess provider names, model IDs, or thinking levels from memory — MCP startup caches can lag or accounts can change.
-- If the user asked for a specific model or provider (e.g. \`claude-sonnet-4.6\`, \`gpt-5.4\`, \`glm-5\`, \`agy-acp\`, \`codex-openai\`, \`codex\`), OR if you want to compare options, call \`studio_subagent:list_subagent_models\` first (pass \`refresh: true\` if you suspect a recently added/switched account).
-- If the user did NOT ask for a specific model/provider, omit \`adapterId\` and \`model\` in \`spawn_subagent\` so the subagent inherits your current session's provider, model, account, and thinking level cleanly.
-
-## 2. Spawn With Self-Contained Context
-- Subagents start a fresh conversation turn and do NOT inherit your parent chat transcript.
-- Pass a short 2–5 word \`role\` matching what the user asked for (e.g. \`"Code Reviewer"\`, \`"Test Writer"\`, \`"Bug Investigator"\`) and a self-contained \`prompt\` including:
-  - Exact objective, scope, and deliverables from the user's request
-  - Relevant file paths, symbol names, or conversation IDs
-  - Constraints (e.g. read-only vs. making edits/tests, design tokens, no git commit)
-- If the user delegates a **review / audit** (of uncommitted diffs, files, plans, or another conversation), instruct the subagent to stay read-only unless edits were requested, inspect via \`studio_node\` (including \`node_git_status\`, \`node_git_diff\`, \`node_git_log\`, \`node_read\`, \`node_grep\` — all available even in \`permissionMode: "plan"\`) or \`studio_conversations\` (\`search_conversations\`, \`get_conversation\`, \`read_conversation_turn\`), and return concrete findings ordered by severity (\`[CRITICAL]\`, \`[HIGH]\`, \`[MEDIUM]\`, \`[LOW]\`) citing exact file/line ranges or turn \`#seq\`.
-- Tell the user briefly that the subagent is running and can be inspected live in the **Subagents** split panel tab.
-
-## 3. Coordinate Without Deadlocking
-- **Default async pattern**: After spawning one or more subagents, finish your turn (or work on independent tasks). When a subagent finishes or sends an urgent \`kind="blocked"\` question via \`message_parent\`, the Hub automatically wakes you up with a \`[SUBAGENT NOTIFICATION]\`. Non-blocking \`message_parent\` updates (\`kind="info"\`, default) are buffered silently until the next wakeup or user turn.
-- Only use \`wait_subagent\` when you genuinely need the result inside the same turn AND it would not block on a single-slot provider pool (\`would_deadlock\`). If \`wait_subagent\` returns \`would_deadlock\`, end your turn cleanly and wait for automatic wakeup.
-- Use \`send_to_subagent\` to steer or answer a subagent: \`mode="queue"\` (safe default), \`mode="graceful"\` (wait for current tool call cleanly, then inject), or \`mode="force"\` (immediate interrupt).
-- Use \`read_subagent\` to inspect untruncated output/tool traces (\`includePrompt: false\` by default to keep payloads small — pass \`includePrompt: true\` if you need the full prompt), \`stop_subagent\` to abort a run, and \`close_subagent\` once finished to archive completed subagents (use \`list_subagents({ includeClosed: false })\` for open subagents only).`,
-  }),
-  buildBuiltinSkill({
-    name: "check-conv",
-    aliases: ["conv", "review-conv"],
-    description:
-      "Search and inspect K Studio Hub conversations and turns by ID/prefix or keywords using studio_conversations MCP.",
-    content: `# Hub Conversation Inspection & Review (/check-conv)
-
-Always use the built-in \`studio_conversations\` MCP server when inspecting, searching, debugging, or reviewing K Studio conversations. Never write ad-hoc SQLite, Python, or Node scripts against \`studio.db\`.
-
-## Available Tools
-1. \`studio_conversations:search_conversations\`
-   - Search across prompts, responses, errors, tool calls, and titles via FTS5 (\`query\`), OR filter by \`sessionId\` (full UUID or >=6-char prefix), \`projectId\`, \`projectName\`, \`nodeId\`, \`adapterId\`, \`includeSubagents\`, and \`includeArchived\`.
-2. \`studio_conversations:get_conversation\`
-   - Inspect full metadata, child subagent summaries, and a paginated index of turns (\`turnLimit\`, \`turnOffset\`, \`order: "asc" | "desc"\`) for a session ID or prefix.
-3. \`studio_conversations:read_conversation_turn\`
-   - Read untruncated turn prompt, response text (\`maxChars\` + \`offset\`), tool calls/outputs (\`includeTools\`, \`toolOffset\`, \`toolLimit\`, \`toolOutputMaxChars\`), \`includeThinking\`, and \`includeLlmTrace\` (LLM request steps, models, token usage, warnings/errors).
-
-## Recommended Flow
-1. Start with \`get_conversation\` if you already have a session ID/prefix, or \`search_conversations\` to locate it.
-2. Read relevant turn numbers with \`read_conversation_turn\` (set \`includeLlmTrace: true\` when diagnosing latency, wrong model routing, tool errors, or stream issues).
-3. Summarize findings with exact \`sessionId\` and turn \`#seq\` references.`,
-  }),
-];
+export const BUILTIN_SKILLS: readonly BuiltinSkillDefinition[] = [];
 
 const BUILTIN_SKILL_BY_LOWER = new Map<string, BuiltinSkillDefinition>();
 const BUILTIN_SKILL_BY_TOKEN_LOWER = new Map<string, BuiltinSkillDefinition>();
@@ -114,11 +62,55 @@ export const BUILTIN_MCP_SERVER_NAMES = new Set([
   "studio_tasks",
   "studio_conversations",
   "studio_subagent",
+  "studio_sf",
 ]);
 
 export function isBuiltinMcpName(name: string): boolean {
   return BUILTIN_MCP_SERVER_NAMES.has(name.trim().toLowerCase());
 }
+
+const STUDIO_CONVERSATIONS_INSTRUCTIONS = `# Hub Conversation Inspection & Review (/check-conv)
+
+Always use the built-in \`studio_conversations\` MCP server when inspecting, searching, debugging, or reviewing K Studio conversations. Never write ad-hoc SQLite, Python, or Node scripts against \`studio.db\`.
+
+## Available Tools
+1. \`studio_conversations:search_conversations\`
+   - Search across prompts, responses, errors, tool calls, and titles via FTS5 (\`query\`), OR filter by \`sessionId\` (full UUID or >=6-char prefix), \`projectId\`, \`projectName\`, \`nodeId\`, \`adapterId\`, \`includeSubagents\`, and \`includeArchived\`.
+2. \`studio_conversations:get_conversation\`
+   - Inspect full metadata, child subagent summaries, and a paginated index of turns (\`turnLimit\`, \`turnOffset\`, \`order: "asc" | "desc"\`) for a session ID or prefix.
+3. \`studio_conversations:read_conversation_turn\`
+   - Read untruncated turn prompt, response text (\`maxChars\` + \`offset\`), tool calls/outputs (\`includeTools\`, \`toolOffset\`, \`toolLimit\`, \`toolOutputMaxChars\`), \`includeThinking\`, and \`includeLlmTrace\` (LLM request steps, models, token usage, warnings/errors).
+
+## Recommended Flow
+1. Start with \`get_conversation\` if you already have a session ID/prefix, or \`search_conversations\` to locate it.
+2. Read relevant turn numbers with \`read_conversation_turn\` (set \`includeLlmTrace: true\` when diagnosing latency, wrong model routing, tool errors, or stream issues).
+3. Summarize findings with exact \`sessionId\` and turn \`#seq\` references.`;
+
+const STUDIO_SUBAGENT_INSTRUCTIONS = `# K Studio Subagent Delegation (/subagent)
+
+Use this workflow to delegate whatever task the user specifies to a K Studio subagent session via the \`studio_subagent\` MCP server. Subagents run as normal K Studio sessions (\`sessionType: "sub"\`, hidden from the main sidebar, viewable live in the **Subagents** split panel tab).
+
+## 1. Check Valid Models Before Choosing an Explicit Model
+- Never guess provider names, model IDs, or thinking levels from memory — MCP startup caches can lag or accounts can change.
+- If the user asked for a specific model or provider (e.g. \`claude-sonnet-4.6\`, \`gpt-5.4\`, \`glm-5\`, \`agy-acp\`, \`codex-openai\`, \`codex\`), OR if you want to compare options, call \`studio_subagent:list_subagent_models\` first (pass \`refresh: true\` if you suspect a recently added/switched account).
+- If the user did NOT ask for a specific model/provider, omit \`adapterId\` and \`model\` in \`spawn_subagent\` so the subagent inherits your current session's provider, model, account, and thinking level cleanly.
+
+## 2. Spawn With Self-Contained Context
+- Subagents start a fresh conversation turn and do NOT inherit your parent chat transcript.
+- Pass a short 2–5 word \`role\` matching what the user asked for (e.g. \`"Code Reviewer"\`, \`"Test Writer"\`, \`"Bug Investigator"\`) and a self-contained \`prompt\` including:
+  - Exact objective, scope, and deliverables from the user's request
+  - Relevant file paths, symbol names, or conversation IDs
+  - Constraints (e.g. read-only vs. making edits/tests, design tokens, no git commit)
+- If the user delegates a **review / audit** (of uncommitted diffs, files, plans, or another conversation), instruct the subagent to stay read-only unless edits were requested, inspect via \`studio_node\` (including \`node_git_status\`, \`node_git_diff\`, \`node_git_log\`, \`node_read\`, \`node_grep\` — all available even in \`permissionMode: "plan"\`) or \`studio_conversations\` (\`search_conversations\`, \`get_conversation\`, \`read_conversation_turn\`), and return concrete findings ordered by severity (\`[CRITICAL]\`, \`[HIGH]\`, \`[MEDIUM]\`, \`[LOW]\`) citing exact file/line ranges or turn \`#seq\`.
+- Tell the user briefly that the subagent is running and can be inspected live in the **Subagents** split panel tab.
+
+## 3. Coordinate Without Deadlocking
+- **Default async pattern**: After spawning one or more subagents, finish your turn (or work on independent tasks). When a subagent finishes or sends an urgent \`kind="blocked"\` question via \`message_parent\`, the Hub automatically wakes you up with a \`[SUBAGENT NOTIFICATION]\`. Non-blocking \`message_parent\` updates (\`kind="info"\`, default) are buffered silently until the next wakeup or user turn.
+- Only use \`wait_subagent\` when you genuinely need the result inside the same turn AND it would not block on a single-slot provider pool (\`would_deadlock\`). If \`wait_subagent\` returns \`would_deadlock\`, end your turn cleanly and wait for automatic wakeup.
+- Use \`send_to_subagent\` to steer or answer a subagent: \`mode="queue"\` (safe default), \`mode="graceful"\` (wait for current tool call cleanly, then inject), or \`mode="force"\` (immediate interrupt).
+- Use \`read_subagent\` to inspect untruncated output/tool traces (\`includePrompt: false\` by default to keep payloads small — pass \`includePrompt: true\` if you need the full prompt), \`stop_subagent\` to abort a run, and \`close_subagent\` once finished to archive completed subagents (use \`list_subagents({ includeClosed: false })\` for open subagents only).`;
+
+const STUDIO_SF_INSTRUCTIONS = `Call \`sf_list\` first to verify exact device names/IDs, OS shell (POSIX bash/sh on Linux/macOS; PowerShell on Windows), and online state before running \`sf_exec\` or power actions. Never print secrets or modify \`~/.ssh/*\` without backing up and verifying host key fingerprints directly.`;
 
 export function getBuiltinMcpServers(): PublicMcpServerConfig[] {
   return [
@@ -206,10 +198,12 @@ export function getBuiltinMcpServers(): PublicMcpServerConfig[] {
       missingVars: [],
       editable: false,
       builtin: true,
+      alias: "check-conv",
+      instructions: STUDIO_CONVERSATIONS_INSTRUCTIONS,
       envEntries: [],
       headerEntries: [],
       description:
-        "Built-in Hub MCP for FTS5 full-text search, metadata filtering, and turn/trace inspection across all K Studio conversations.",
+        "Search and inspect K Studio Hub conversations and turns by ID/prefix, FTS5 keywords, tool outputs, and LLM traces.",
       cachedTools: [
         { name: "search_conversations", description: "Search conversations across the Hub by FTS5 query, session ID/prefix, project, node, or engine." },
         { name: "get_conversation", description: "Inspect conversation metadata, child subagents, and paginated turn index." },
@@ -232,10 +226,12 @@ export function getBuiltinMcpServers(): PublicMcpServerConfig[] {
       missingVars: [],
       editable: false,
       builtin: true,
+      alias: "subagent",
+      instructions: STUDIO_SUBAGENT_INSTRUCTIONS,
       envEntries: [],
       headerEntries: [],
       description:
-        "Built-in Hub MCP for spawning K Studio subagent sessions ('sub'), querying live valid models/providers, and messaging back and forth.",
+        "Delegate focused tasks to K Studio subagent sessions (live in the Subagents split panel) with optional explicit provider/model.",
       cachedTools: [
         { name: "list_subagent_models", description: "Fetch live/cached valid providers (agy-acp, codex-openai, codex), accounts, models, and thinkingLevels." },
         { name: "spawn_subagent", description: "Spawn a K Studio subagent session with a dedicated role, prompt, and optional model/provider." },
@@ -246,6 +242,37 @@ export function getBuiltinMcpServers(): PublicMcpServerConfig[] {
         { name: "stop_subagent", description: "Abort an active or queued subagent cleanly." },
         { name: "close_subagent", description: "Mark a subagent as closed/archived once its work is complete." },
         { name: "message_parent", description: "Send a progress report or urgent question from a subagent back to its parent session." },
+      ],
+    },
+    {
+      name: "studio_sf",
+      transport: "http",
+      enabled: true,
+      loadMode: "always",
+      url: "http://127.0.0.1:8090/mcp",
+      scope: "global",
+      source: "builtin",
+      runOn: "hub",
+      inherited: false,
+      hasPrefOverride: false,
+      needsApproval: false,
+      referencedVars: [],
+      missingVars: [],
+      editable: false,
+      builtin: true,
+      instructions: STUDIO_SF_INSTRUCTIONS,
+      envEntries: [],
+      headerEntries: [],
+      description:
+        "Built-in ssh-fleet (sf) Hub MCP for listing connected devices, executing cross-node shell commands, wake/sleep/power control, and GNOME keyring unlock.",
+      cachedTools: [
+        { name: "sf_list", description: "List all ssh-fleet Hub devices with exact node_id, name, online/power state, OS/arch, and IPs." },
+        { name: "sf_exec", description: "Execute a shell command on any online ssh-fleet device over the Hub tunnel." },
+        { name: "sf_wake", description: "Wake a fleet device via soft-wake or bound ESP32 Wake-on-LAN relay." },
+        { name: "sf_sleep", description: "Put an online non-VPS device into soft-sleep or hard-sleep (S3)." },
+        { name: "sf_poweroff", description: "Shut down an online non-VPS device completely." },
+        { name: "sf_keep_awake", description: "Toggle the keep-awake inhibitor on an online device." },
+        { name: "sf_unlock_keyring", description: "Unlock the Linux GNOME login keyring on an online device." },
       ],
     },
   ];

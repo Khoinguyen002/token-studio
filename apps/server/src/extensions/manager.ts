@@ -166,6 +166,7 @@ export const RESERVED_MCP_NAMES = new Set([
   "studio_mcp",
   "studio_conversations",
   "studio_subagent",
+  "studio_sf",
 ]);
 const VAR_REF_REGEX = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const MAX_MCP_FILE_BYTES = 256_000;
@@ -538,6 +539,8 @@ export function toPublicMcpServer(
     referencedVars: meta?.referencedVars ?? extractMcpReferencedVars(cfg),
     missingVars: meta?.missingVars ?? [],
     editable: meta?.editable ?? true,
+    ...(cfg.alias ? { alias: cfg.alias } : {}),
+    ...(cfg.instructions ? { instructions: cfg.instructions } : {}),
     command: cfg.command,
     args: cfg.args ?? [],
     cwd: cfg.cwd,
@@ -691,6 +694,40 @@ export function parseRawMcpConfigJson(
       runOn = rawEntry.runOn;
     }
 
+    let alias: string | undefined;
+    if (rawEntry.alias !== undefined) {
+      if (typeof rawEntry.alias !== "string") {
+        throw new ExtensionCrudError(`MCP "${name}": "alias" must be a string`, 400);
+      }
+      const cleanAlias = rawEntry.alias.trim();
+      if (cleanAlias) {
+        if (!/^[a-zA-Z0-9_-]{1,64}$/.test(cleanAlias)) {
+          throw new ExtensionCrudError(
+            `MCP "${name}": "alias" must contain only letters, numbers, hyphens, and underscores`,
+            400,
+          );
+        }
+        alias = cleanAlias;
+      }
+    }
+
+    let instructions: string | undefined;
+    if (rawEntry.instructions !== undefined) {
+      if (typeof rawEntry.instructions !== "string") {
+        throw new ExtensionCrudError(`MCP "${name}": "instructions" must be a string`, 400);
+      }
+      const cleanInst = rawEntry.instructions.trim();
+      if (cleanInst) {
+        if (cleanInst.length > 32_000) {
+          throw new ExtensionCrudError(
+            `MCP "${name}": "instructions" exceeds 32,000 characters`,
+            400,
+          );
+        }
+        instructions = cleanInst;
+      }
+    }
+
     if (transport === "stdio") {
       let args: string[] | undefined;
       if (rawEntry.args !== undefined) {
@@ -708,6 +745,8 @@ export function parseRawMcpConfigJson(
         enabled,
         loadMode,
         ...(runOn ? { runOn } : {}),
+        ...(alias ? { alias } : {}),
+        ...(instructions ? { instructions } : {}),
         command,
         ...(args && args.length > 0 ? { args } : {}),
         ...(env ? { env } : {}),
@@ -741,6 +780,8 @@ export function parseRawMcpConfigJson(
         enabled,
         loadMode,
         ...(runOn ? { runOn } : {}),
+        ...(alias ? { alias } : {}),
+        ...(instructions ? { instructions } : {}),
         url: urlVal,
         ...(headers ? { headers } : {}),
         ...(bearerTokenEnvVar ? { bearerTokenEnvVar } : {}),
@@ -785,6 +826,8 @@ export function formatRawMcpConfigJson(
       if (srv.bearerTokenEnvVar) entry.bearerTokenEnvVar = srv.bearerTokenEnvVar;
     }
     if (srv.runOn) entry.runOn = srv.runOn;
+    if (srv.alias) entry.alias = srv.alias;
+    if (srv.instructions) entry.instructions = srv.instructions;
     if (srv.loadMode === "always") entry.loadMode = "always";
     if (!srv.enabled) entry.disabled = true;
     mcpServers[srv.name] = entry;
@@ -1166,6 +1209,8 @@ export async function resolveScopedMcpServers(params: {
         runOn,
         scope: item.definedScope,
         source: item.source,
+        ...(cfg.alias ? { alias: cfg.alias } : {}),
+        ...(cfg.instructions ? { instructions: cfg.instructions } : {}),
         command: resolvedVars.command,
         args: resolvedVars.args,
         env: resolvedVars.env,
@@ -2553,36 +2598,37 @@ export async function listSlashCommands(
     });
   }
 
+  const seenMcpNames = new Set<string>();
+  const slashMcpCandidates: PublicMcpServerConfig[] = [];
   for (const srv of resolvedMcp.effectiveServers) {
-    if (!srv.enabled || srv.needsApproval || srv.builtin || srv.source === "builtin") continue;
+    seenMcpNames.add(srv.name.toLowerCase());
+    slashMcpCandidates.push(srv);
+  }
+  for (const builtinSrv of getBuiltinMcpServers()) {
+    if (!seenMcpNames.has(builtinSrv.name.toLowerCase())) {
+      slashMcpCandidates.push(builtinSrv);
+    }
+  }
+
+  for (const srv of slashMcpCandidates) {
+    if (!srv.enabled || srv.needsApproval) continue;
+    const alias = srv.alias?.trim();
+    if (!alias) continue;
     const tools = srv.cachedTools ?? [];
     items.push({
       id: `mcp:${srv.name}`,
-      command: `/mcp:${srv.name}`,
-      label: `mcp:${srv.name}`,
+      command: `/${alias}`,
+      label: alias,
       kind: "mcp",
       description:
-        tools.length > 0
-          ? `MCP server (${srv.transport}, ${srv.runOn}, ${tools.length} tools)`
-          : `MCP server (${srv.transport}, ${srv.runOn})`,
-      source: srv.scope,
+        srv.description ||
+        (tools.length > 0
+          ? `MCP server ${srv.name} (${srv.transport}, ${srv.runOn}, ${tools.length} tools)`
+          : `MCP server ${srv.name} (${srv.transport}, ${srv.runOn})`),
+      source: srv.builtin ? "builtin" : srv.scope,
       loadMode: srv.loadMode,
       serverName: srv.name,
     });
-
-    for (const tool of tools) {
-      items.push({
-        id: `mcp_tool:${srv.name}:${tool.name}`,
-        command: `/mcp:${srv.name}:${tool.name}`,
-        label: `${srv.name}:${tool.name}`,
-        kind: "mcp_tool",
-        description: tool.description || `Tool ${tool.name} on MCP server ${srv.name}`,
-        source: srv.scope,
-        loadMode: srv.loadMode,
-        serverName: srv.name,
-        toolName: tool.name,
-      });
-    }
   }
 
   return { commands: items, projectSkillsError: discovered.projectSkillsError };
@@ -3045,14 +3091,62 @@ export async function resolveTurnExtensions(params: {
   const effectivePublicByName = new Map(
     resolvedMcp.effectiveServers.map((s) => [s.name.toLowerCase(), s]),
   );
-  const enabledRuntimeServers = resolvedMcp.runtimeServers;
+  const builtinPublicServers = getBuiltinMcpServers();
+  const enabledRuntimeServers = [...resolvedMcp.runtimeServers];
+
+  const sfEndpoint = (
+    params.sfClient as
+      | (RemoteSkillFsClient & {
+          getMcpEndpoint?: () => { url: string; headers: Record<string, string> } | undefined;
+        })
+      | undefined
+  )?.getMcpEndpoint?.();
+  if (
+    sfEndpoint &&
+    !enabledRuntimeServers.some((s) => s.name.toLowerCase() === "studio_sf")
+  ) {
+    const sfMeta = builtinPublicServers.find((b) => b.name === "studio_sf");
+    enabledRuntimeServers.push({
+      name: "studio_sf",
+      transport: "http",
+      enabledForTurn: true,
+      runOn: "hub",
+      scope: "global",
+      source: "builtin",
+      url: sfEndpoint.url,
+      headers: sfEndpoint.headers,
+      instructions: sfMeta?.instructions,
+      cachedTools: sfMeta?.cachedTools,
+    });
+    effectivePublicByName.set("studio_sf", {
+      ...(sfMeta as PublicMcpServerConfig),
+      url: sfEndpoint.url,
+    });
+  }
+
   const serverByName = new Map(enabledRuntimeServers.map((s) => [s.name.toLowerCase(), s]));
+  const mcpByAlias = new Map<string, PublicMcpServerConfig>();
+  for (const srv of resolvedMcp.effectiveServers) {
+    if (!srv.enabled || srv.needsApproval) continue;
+    const alias = srv.alias?.trim().toLowerCase();
+    if (alias && !mcpByAlias.has(alias)) {
+      mcpByAlias.set(alias, srv);
+    }
+  }
+  for (const builtinSrv of builtinPublicServers) {
+    const alias = builtinSrv.alias?.trim().toLowerCase();
+    if (alias && !mcpByAlias.has(alias)) {
+      mcpByAlias.set(alias, builtinSrv);
+    }
+  }
 
   const rawSkillTokens: string[] = [];
   const requestedMcpNames = new Set<string>();
   const requestedMcpTools: Array<{ server: string; tool: string }> = [];
+  const activatedInstructionMcps: PublicMcpServerConfig[] = [];
+  const seenActivatedMcp = new Set<string>();
 
-  // Match slash commands at start or after whitespace: `/skill-name`, `/mcp:server`, `/mcp:server:tool`
+  // Match slash commands at start or after whitespace: `/alias`, `/skill-name`, `/mcp:server`, `/mcp:server:tool`
   const tokenRegex = /(?:^|\s)\/([a-zA-Z0-9_.:-]+)(?=\s|$|[.,!?;:])/g;
   let match: RegExpExecArray | null;
   while ((match = tokenRegex.exec(params.prompt)) !== null) {
@@ -3070,6 +3164,23 @@ export async function resolveTurnExtensions(params: {
         if (toolName) {
           requestedMcpTools.push({ server: server.name, tool: toolName });
         }
+        const pub = effectivePublicByName.get(server.name.toLowerCase());
+        if (pub && !seenActivatedMcp.has(pub.name)) {
+          seenActivatedMcp.add(pub.name);
+          activatedInstructionMcps.push(pub);
+        }
+      }
+      continue;
+    }
+
+    const aliasedMcp = mcpByAlias.get(lower);
+    if (aliasedMcp) {
+      if (serverByName.has(aliasedMcp.name.toLowerCase())) {
+        requestedMcpNames.add(aliasedMcp.name);
+      }
+      if (!seenActivatedMcp.has(aliasedMcp.name)) {
+        seenActivatedMcp.add(aliasedMcp.name);
+        activatedInstructionMcps.push(aliasedMcp);
       }
       continue;
     }
@@ -3200,6 +3311,13 @@ export async function resolveTurnExtensions(params: {
     );
   }
 
+  const sfRuntime = mcpServers.find((s) => s.name === "studio_sf" && s.enabledForTurn);
+  if (sfRuntime?.instructions?.trim()) {
+    systemSections.push(
+      `[SSH-FLEET (studio_sf MCP)]\n${sfRuntime.instructions.trim()}`,
+    );
+  }
+
   const systemPromptAddition = systemSections.join("\n\n");
 
   const turnPrefixBlocks: string[] = [];
@@ -3216,6 +3334,27 @@ export async function resolveTurnExtensions(params: {
         headerLines.join("\n"),
         explicitSkills.map((s) => formatActivatedSkillXml(s, s.rawContent)).join("\n\n"),
       ].join("\n\n"),
+    );
+  }
+
+  const mcpInstructionBlocks = activatedInstructionMcps
+    .filter((srv) => Boolean(srv.instructions?.trim()))
+    .map(
+      (srv) =>
+        `<activated_mcp name="${escapeXmlAttr(srv.name)}"${srv.alias ? ` alias="${escapeXmlAttr(srv.alias)}"` : ""}>\n${srv.instructions!.trim()}\n</activated_mcp>`,
+    );
+  if (mcpInstructionBlocks.length > 0) {
+    const invokedLabels = activatedInstructionMcps
+      .filter((srv) => Boolean(srv.instructions?.trim()))
+      .map((srv) => (srv.alias ? `/${srv.alias}` : `/mcp:${srv.name}`));
+    turnPrefixBlocks.push(
+      [
+        "[ACTIVATED MCP — MANDATORY INSTRUCTIONS]",
+        `The user explicitly invoked: ${invokedLabels.join(", ")}.`,
+        "Follow the instructions below for this turn.",
+        "",
+        mcpInstructionBlocks.join("\n\n"),
+      ].join("\n"),
     );
   }
 

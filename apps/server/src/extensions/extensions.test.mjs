@@ -405,8 +405,17 @@ test("listSlashCommands orders project skills before global skills before MCP co
           transport: "http",
           enabled: true,
           loadMode: "on-demand",
+          alias: "notion",
           url: "https://mcp.example.com",
           cachedTools: [{ name: "search", description: "Search pages" }],
+        },
+        silent_mcp: {
+          name: "silent_mcp",
+          transport: "http",
+          enabled: true,
+          loadMode: "on-demand",
+          url: "https://silent.example.com",
+          cachedTools: [{ name: "ping", description: "Hidden without alias" }],
         },
       },
     });
@@ -419,7 +428,7 @@ test("listSlashCommands orders project skills before global skills before MCP co
 
     assert.deepEqual(
       commands.filter((c) => c.source !== "builtin").map((c) => c.command),
-      ["/alpha-display", "/b-proj", "/z-global", "/mcp:notion", "/mcp:notion:search"],
+      ["/alpha-display", "/b-proj", "/z-global", "/notion"],
     );
     const nonBuiltinCmds = commands.filter((c) => c.source !== "builtin");
     assert.deepEqual(nonBuiltinCmds[0]?.aliases, ["a-folder"]);
@@ -428,6 +437,15 @@ test("listSlashCommands orders project skills before global skills before MCP co
     assert.equal(nonBuiltinCmds[1]?.loadMode, "on-demand");
     assert.equal(nonBuiltinCmds[2]?.source, "global");
     assert.equal(nonBuiltinCmds[3]?.loadMode, "on-demand");
+    assert.equal(nonBuiltinCmds[3]?.serverName, "notion");
+    // Tool sub-entries and unaliased MCPs must never pollute the slash menu
+    assert.equal(commands.some((c) => c.kind === "mcp_tool"), false);
+    assert.equal(commands.some((c) => c.serverName === "silent_mcp"), false);
+    // Built-in MCPs with aliases show up across scopes
+    assert.deepEqual(
+      commands.filter((c) => c.source === "builtin").map((c) => c.command),
+      ["/check-conv", "/subagent"],
+    );
   });
 });
 
@@ -1236,6 +1254,7 @@ test("3-level MCP resolution: Global -> Node -> Project inheritance, pref cascad
           transport: "stdio",
           enabled: true,
           loadMode: "always",
+          alias: "pw",
           command: "npx",
           args: ["-y", "@playwright/mcp"],
         },

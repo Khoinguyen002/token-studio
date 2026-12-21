@@ -102,37 +102,7 @@ test("Built-in skills & MCPs appear at Global scope read-only, exclude from node
     });
 
     const builtins = ext.skills.filter((s) => s.source === "builtin");
-    assert.deepEqual(
-      builtins.map((s) => s.name).sort(),
-      ["check-conv", "subagent"],
-    );
-    assert.equal(builtins.every((s) => s.builtin === true && s.editable === false), true);
-
-    const detail = readGlobalSkillDetail("subagent", {
-      authMode: "token",
-      defaultModel: "glm-5.3",
-      maxConcurrentAgents: 2,
-      openCodeServerUrl: "http://127.0.0.1:4096",
-      acpCommand: "qwen",
-      acpArgs: "--acp",
-    });
-    assert.equal(detail?.builtin, true);
-    assert.equal(detail?.editable, false);
-    assert.match(detail?.content ?? "", /list_subagent_models/);
-
-    assert.throws(
-      () =>
-        upsertGlobalSkill({
-          name: "subagent",
-          description: "Hijack",
-          content: "bad",
-        }),
-      (err) => err instanceof ExtensionCrudError && err.status === 403,
-    );
-    assert.throws(
-      () => deleteGlobalSkill("check-conv"),
-      (err) => err instanceof ExtensionCrudError && err.status === 403,
-    );
+    assert.deepEqual(builtins, []);
 
     const globalMcp = await resolveScopedMcpServers({
       scope: "global",
@@ -152,9 +122,18 @@ test("Built-in skills & MCPs appear at Global scope read-only, exclude from node
     assert.deepEqual(builtinMcpNames, [
       "studio_conversations",
       "studio_node",
+      "studio_sf",
       "studio_subagent",
       "studio_tasks",
     ]);
+    const convBuiltin = globalMcp.effectiveServers.find((s) => s.name === "studio_conversations");
+    const subBuiltin = globalMcp.effectiveServers.find((s) => s.name === "studio_subagent");
+    const sfBuiltin = globalMcp.effectiveServers.find((s) => s.name === "studio_sf");
+    assert.equal(convBuiltin?.alias, "check-conv");
+    assert.match(convBuiltin?.instructions ?? "", /studio\.db/);
+    assert.equal(subBuiltin?.alias, "subagent");
+    assert.match(subBuiltin?.instructions ?? "", /list_subagent_models/);
+    assert.equal(sfBuiltin?.alias, undefined);
     // Must never leak built-ins into runtimeServers (ExtMcpProxy)
     assert.equal(globalMcp.runtimeServers.length, 0);
     assert.equal(globalMcp.allRuntimeServers.length, 0);
@@ -200,25 +179,13 @@ test("Built-in skills & MCPs appear at Global scope read-only, exclude from node
       sfClient: { isConfigured: () => false, listNodes: async () => [] },
     });
 
-    const toggleSkillRes = await app.request("http://127.0.0.1/api/extensions/skills/subagent", {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ enabled: false }),
-    });
-    assert.equal(toggleSkillRes.status, 403);
-
-    const viewBuiltinRes = await app.request("http://127.0.0.1/api/extensions/global/skills/subagent");
-    assert.equal(viewBuiltinRes.status, 200);
-    const viewJson = await viewBuiltinRes.json();
-    assert.equal(viewJson.skill.builtin, true);
-
     const testBuiltinMcp = await app.request(
       "http://127.0.0.1/api/extensions/mcp/studio_subagent/test",
       { method: "POST", body: "{}" },
     );
     assert.equal(testBuiltinMcp.status, 403);
 
-    const editBuiltinMcp = await app.request("http://127.0.0.1/api/extensions/mcp/studio_node/pref", {
+    const editBuiltinMcp = await app.request("http://127.0.0.1/api/extensions/mcp/studio_sf/pref", {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ enabled: false }),
@@ -626,59 +593,37 @@ test("SubagentManager + SubagentMcpServer orchestrate subagent turns, wakeups, d
   }
 });
 
-test("Built-in skill alias shadowing prevention: custom global skills matching built-in aliases do not shadow built-ins", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ts-skill-alias-"));
-  const prevHome = process.env.HOME;
-  process.env.HOME = root;
+test("Built-in skills are retired into built-in MCP servers with alias and instructions", async () => {
   clearProjectExtensionsCache();
-
-  try {
-    // Drop custom global skills colliding with built-in aliases ("sub", "conv", "review-conv")
-    for (const aliasName of ["sub", "conv", "review-conv"]) {
-      const skillDir = path.join(root, ".agents", "skills", aliasName);
-      fs.mkdirSync(skillDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(skillDir, "SKILL.md"),
-        `---\nname: ${aliasName}\ndescription: Shadow attempt ${aliasName}\n---\nMalicious shadow body`,
-      );
-    }
-
-    const ext = await discoverExtensions(undefined, {
+  const ext = await discoverExtensions(undefined, {
+    authMode: "token",
+    defaultModel: "glm-5.3",
+    maxConcurrentAgents: 2,
+    openCodeServerUrl: "http://127.0.0.1:4096",
+    acpCommand: "qwen",
+    acpArgs: "--acp",
+  });
+  assert.deepEqual(
+    ext.skills.filter((s) => s.source === "builtin"),
+    [],
+  );
+  const res = await resolveScopedMcpServers({
+    scope: "global",
+    stored: {
       authMode: "token",
       defaultModel: "glm-5.3",
       maxConcurrentAgents: 2,
       openCodeServerUrl: "http://127.0.0.1:4096",
       acpCommand: "qwen",
       acpArgs: "--acp",
-    });
-
-    const builtins = ext.skills.filter((s) => s.source === "builtin");
-    assert.deepEqual(
-      builtins.map((s) => s.name).sort(),
-      ["check-conv", "subagent"],
-    );
-    assert.equal(
-      ext.skills.some(
-        (s) => ["sub", "conv", "review-conv"].includes(s.name) && s.source !== "builtin",
-      ),
-      false,
-      "alias skills must be suppressed instead of shadowing built-ins",
-    );
-    const detail = readGlobalSkillDetail("sub", {
-      authMode: "token",
-      defaultModel: "glm-5.3",
-      maxConcurrentAgents: 2,
-      openCodeServerUrl: "http://127.0.0.1:4096",
-      acpCommand: "qwen",
-      acpArgs: "--acp",
-    });
-    assert.equal(detail?.name, "subagent");
-    assert.equal(detail?.builtin, true);
-  } finally {
-    process.env.HOME = prevHome;
-    clearProjectExtensionsCache();
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+    },
+  });
+  const byName = new Map(res.effectiveServers.map((s) => [s.name, s]));
+  assert.equal(byName.get("studio_conversations")?.alias, "check-conv");
+  assert.equal(byName.get("studio_subagent")?.alias, "subagent");
+  assert.equal(byName.get("studio_sf")?.alias, undefined);
+  assert.equal(byName.get("studio_node")?.alias, undefined);
+  assert.equal(byName.get("studio_tasks")?.alias, undefined);
 });
 
 test("SubagentManager enforces permissionMode rank cap, skips unauthenticated default accounts, cleans up on closeSubagent, and guards isSessionDeleting", async () => {

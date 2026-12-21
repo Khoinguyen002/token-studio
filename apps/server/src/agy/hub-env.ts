@@ -25,6 +25,7 @@ const PURE_HUB_ALLOW_RULES = [
   "mcp(studio_tasks/*)",
   "mcp(studio_conversations/*)",
   "mcp(studio_subagent/*)",
+  "mcp(studio_sf/*)",
 ] as const;
 const LEGACY_PURE_HUB_ALLOW_RULES = new Set(["mcp(studio_node)", "mcp(studio_tasks)"]);
 

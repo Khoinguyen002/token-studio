@@ -127,12 +127,20 @@ export const McpServerNameSchema = z
   .max(64)
   .regex(/^[a-zA-Z0-9_-]+$/, "MCP name must contain only letters, numbers, hyphens, and underscores");
 
+export const McpAliasSchema = z
+  .string()
+  .trim()
+  .max(64)
+  .regex(/^[a-zA-Z0-9_-]+$/, "MCP alias must contain only letters, numbers, hyphens, and underscores");
+
 export const McpServerConfigSchema = z.object({
   name: McpServerNameSchema,
   transport: z.enum(["stdio", "http"]),
   enabled: z.boolean().default(true),
   loadMode: ExtensionLoadModeSchema.default("on-demand"),
   runOn: McpRunOnSchema.optional(),
+  alias: McpAliasSchema.optional(),
+  instructions: z.string().max(32_000).optional(),
   // stdio fields
   command: z.string().trim().min(1).optional(),
   args: z.array(z.string()).optional(),
@@ -173,6 +181,8 @@ export interface PublicMcpServerConfig {
   editable: boolean;
   builtin?: boolean;
   description?: string;
+  alias?: string;
+  instructions?: string;
   command?: string;
   args?: string[];
   cwd?: string;
@@ -194,6 +204,8 @@ export interface McpServerRuntimeConfig {
   runOn: McpRunOn;
   scope: McpScope;
   source: McpSourceKind;
+  alias?: string;
+  instructions?: string;
   command?: string;
   args?: string[];
   env?: Record<string, string>;
@@ -280,6 +292,8 @@ export const UpsertMcpServerBodySchema = z
     enabled: z.boolean().default(true),
     loadMode: ExtensionLoadModeSchema.default("on-demand"),
     runOn: McpRunOnSchema.optional(),
+    alias: McpAliasSchema.optional(),
+    instructions: z.string().max(32_000).optional(),
     command: z.string().trim().optional(),
     args: z.array(z.string()).optional(),
     cwd: z.string().trim().max(1024).optional(),

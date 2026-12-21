@@ -805,6 +805,14 @@ export class SfClient {
     return Boolean(this.token);
   }
 
+  getMcpEndpoint(): { url: string; headers: Record<string, string> } | undefined {
+    if (!this.token) return undefined;
+    return {
+      url: `${this.url}/mcp`,
+      headers: this.authHeaders(),
+    };
+  }
+
   private authHeaders(extra?: Record<string, string>): Record<string, string> {
     const headers: Record<string, string> = { ...extra };
     if (this.token) {

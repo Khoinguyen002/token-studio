@@ -806,12 +806,18 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       existing.cwd !== nextCwd ||
       existing.url !== (d.transport === "http" ? d.url : undefined);
 
+    const nextAlias = d.alias && d.alias.trim() ? d.alias.trim() : undefined;
+    const nextInstructions =
+      d.instructions && d.instructions.trim() ? d.instructions.trim() : undefined;
+
     const nextServer: McpServerConfig = {
       name: d.name,
       transport: d.transport,
       enabled: d.enabled,
       loadMode: d.loadMode,
       ...(d.runOn ? { runOn: d.runOn } : {}),
+      ...(nextAlias ? { alias: nextAlias } : {}),
+      ...(nextInstructions ? { instructions: nextInstructions } : {}),
       command: d.transport === "stdio" ? d.command : undefined,
       args: nextArgs && nextArgs.length > 0 ? nextArgs : undefined,
       env: d.transport === "stdio" ? mergeMcpEnvEntries(d.envEntries, existing?.env) : undefined,

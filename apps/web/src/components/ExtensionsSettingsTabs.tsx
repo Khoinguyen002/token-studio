@@ -1105,6 +1105,8 @@ interface McpFormState {
   url: string;
   headerEntries: Array<{ key: string; value: string; masked?: boolean }>;
   bearerTokenEnvVar: string;
+  alias: string;
+  instructions: string;
 }
 
 function createEmptyMcpForm(): McpFormState {
@@ -1122,6 +1124,8 @@ function createEmptyMcpForm(): McpFormState {
     url: "",
     headerEntries: [],
     bearerTokenEnvVar: "",
+    alias: "",
+    instructions: "",
   };
 }
 
@@ -1346,6 +1350,8 @@ export function McpSettingsTab({
       url: srv.url ?? "",
       headerEntries: (srv.headerEntries ?? []).map((e) => ({ ...e })),
       bearerTokenEnvVar: srv.bearerTokenEnvVar ?? "",
+      alias: srv.alias ?? "",
+      instructions: srv.instructions ?? "",
     });
   };
 
@@ -1366,6 +1372,8 @@ export function McpSettingsTab({
         enabled: form.enabled,
         loadMode: form.loadMode,
         runOn: form.runOn === "auto" ? undefined : form.runOn,
+        alias: form.alias.trim() || undefined,
+        instructions: form.instructions.trim() || undefined,
         command: form.transport === "stdio" ? form.command.trim() : undefined,
         args: form.transport === "stdio" ? splitArgsString(form.argsText) : undefined,
         cwd: form.transport === "stdio" && form.cwd.trim() ? form.cwd.trim() : undefined,
@@ -1442,6 +1450,8 @@ export function McpSettingsTab({
           url: srv.url,
           headerEntries: (srv.headerEntries ?? []).map((e) => ({ key: e.key, value: e.value })),
           bearerTokenEnvVar: srv.bearerTokenEnvVar,
+          alias: srv.alias,
+          instructions: srv.instructions,
         });
       } else {
         await api.updateMcpPref(srv.name, {
@@ -1635,6 +1645,11 @@ export function McpSettingsTab({
               >
                 {formatSourceLabel(srv.source, srv.sourceFile)}
               </span>
+              {srv.alias && (
+                <span className="px-1.5 py-px rounded-full bg-zinc-800 text-amber-200 text-[10px] font-mono font-medium">
+                  /{srv.alias}
+                </span>
+              )}
               {srv.overridesScope && (
                 <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium">
                   Overrides {formatScopeName(srv.overridesScope)}
@@ -2279,6 +2294,32 @@ export function McpSettingsTab({
                   />
                 </div>
               )}
+
+              <div className="space-y-3 pt-2 border-t border-white/[0.06]">
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-zinc-300">
+                    Slash Alias (optional)
+                  </label>
+                  <input
+                    value={form.alias}
+                    onChange={(e) => setForm({ ...form, alias: e.target.value })}
+                    placeholder="pw (để trống nếu không muốn hiện trong menu /)"
+                    className="w-full sm:w-72 bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] font-medium text-zinc-300">
+                    Instructions (optional)
+                  </label>
+                  <textarea
+                    value={form.instructions}
+                    onChange={(e) => setForm({ ...form, instructions: e.target.value })}
+                    rows={3}
+                    placeholder="Hướng dẫn/quy tắc đi kèm khi người dùng gọi /<alias>..."
+                    className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45 resize-y"
+                  />
+                </div>
+              </div>
 
               <div className="flex items-center justify-end gap-2 pt-1">
                 <button
