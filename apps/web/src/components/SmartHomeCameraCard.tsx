@@ -670,12 +670,18 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
         const lastIdx = video.buffered.length - 1;
         const rangeStart = video.buffered.start(lastIdx);
         const rangeEnd = video.buffered.end(lastIdx);
-        if (video.currentTime < rangeStart || rangeEnd - video.currentTime > 3.5) {
+        const lag = rangeEnd - video.currentTime;
+        if (video.currentTime < rangeStart || lag > 1.2) {
           try {
-            video.currentTime = Math.max(rangeStart, rangeEnd - 0.35);
+            video.currentTime = Math.max(rangeStart, rangeEnd - 0.15);
+            if (video.playbackRate !== 1) video.playbackRate = 1;
           } catch {
             // ignore seek error before metadata ready
           }
+        } else if (lag > 0.45) {
+          if (video.playbackRate !== 1.08) video.playbackRate = 1.08;
+        } else if (lag <= 0.25 && video.playbackRate !== 1) {
+          video.playbackRate = 1;
         }
       }
       if (video.paused && !paused && video.readyState >= 2) {
@@ -942,6 +948,7 @@ export function SmartHomeCameraCard({ onToast, onPhaseChange }: Props) {
         }
       }
       video.pause();
+      video.playbackRate = 1;
       if ("srcObject" in video) {
         video.srcObject = null;
       }
