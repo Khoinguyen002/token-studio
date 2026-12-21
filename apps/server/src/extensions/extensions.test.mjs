@@ -1778,6 +1778,14 @@ test("Lazy MCP (studio_mcp): reserve studio_mcp, emit compact index, promote /mc
                     required: ["query"],
                   },
                 },
+                {
+                  name: "list_libraries",
+                  description: "List available libraries",
+                  inputSchema: {
+                    type: "object",
+                    properties: { limit: { type: "number" } },
+                  },
+                },
               ],
             },
           }),
@@ -1897,6 +1905,8 @@ rl.on("line", (line) => {
     const listJson = await listRes.json();
     const schemaTool = listJson.result.tools.find((t) => t.name === "mcp_get_tool_schema");
     assert.deepEqual(schemaTool.inputSchema.properties.server.enum, ["lazy_docs", "lazy_math"]);
+    assert.equal(schemaTool.inputSchema.properties.tools.type, "array");
+    assert.equal(schemaTool.inputSchema.properties.tools.items.type, "string");
     assert.match(schemaTool.description, /lazy_docs.*lookup_docs/);
     // Lazy servers haven't even been initialized yet!
     assert.equal(httpInitCount, 0);
@@ -1942,6 +1952,99 @@ rl.on("line", (line) => {
     assert.match(listSchemaPayload.invokeVia, /mcp_call_tool.*studio_mcp/);
     assert.match(listSchemaPayload.invokeVia, /Do NOT call server "lazy_docs" directly/);
     assert.equal(httpToolsListCount, 1);
+
+    // 1b) Batch schema lookup: hit + dedup
+    const batchHitRes = await fetch(bridgeEndpoint.url, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 30,
+        method: "tools/call",
+        params: {
+          name: "mcp_get_tool_schema",
+          arguments: { server: "lazy_docs", tools: ["lookup_docs", "list_libraries", "lookup_docs"] },
+        },
+      }),
+    });
+    const batchHitJson = await batchHitRes.json();
+    assert.equal(batchHitJson.result.isError, false);
+    const batchHitPayload = JSON.parse(batchHitJson.result.content[0].text);
+    assert.deepEqual(
+      batchHitPayload.tools.map((t) => t.name),
+      ["lookup_docs", "list_libraries"],
+    );
+    assert.equal(batchHitPayload.tools[0].inputSchema.required[0], "query");
+    assert.equal(batchHitPayload.tools[1].inputSchema.properties.limit.type, "number");
+    assert.match(batchHitPayload.invokeVia, /mcp_call_tool.*studio_mcp/);
+    assert.equal(batchHitPayload.missing, undefined);
+    assert.equal(httpToolsListCount, 1);
+
+    // 1c) Batch schema lookup: partial miss + case-insensitive match
+    const batchPartialRes = await fetch(bridgeEndpoint.url, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 31,
+        method: "tools/call",
+        params: {
+          name: "mcp_get_tool_schema",
+          arguments: { server: "lazy_docs", tools: ["LIST_LIBRARIES", "does_not_exist"] },
+        },
+      }),
+    });
+    const batchPartialJson = await batchPartialRes.json();
+    assert.equal(batchPartialJson.result.isError, false);
+    const batchPartialPayload = JSON.parse(batchPartialJson.result.content[0].text);
+    assert.deepEqual(
+      batchPartialPayload.tools.map((t) => t.name),
+      ["list_libraries"],
+    );
+    assert.deepEqual(batchPartialPayload.missing, ["does_not_exist"]);
+    assert.ok(batchPartialPayload.availableTools.includes("lookup_docs"));
+    assert.ok(batchPartialPayload.availableTools.includes("list_libraries"));
+
+    // 1d) Combined tool + tools
+    const batchCombinedRes = await fetch(bridgeEndpoint.url, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 32,
+        method: "tools/call",
+        params: {
+          name: "mcp_get_tool_schema",
+          arguments: { server: "lazy_docs", tool: "lookup_docs", tools: ["list_libraries"] },
+        },
+      }),
+    });
+    const batchCombinedJson = await batchCombinedRes.json();
+    assert.equal(batchCombinedJson.result.isError, false);
+    const batchCombinedPayload = JSON.parse(batchCombinedJson.result.content[0].text);
+    assert.deepEqual(
+      batchCombinedPayload.tools.map((t) => t.name),
+      ["lookup_docs", "list_libraries"],
+    );
+
+    // 1e) Batch schema lookup: all miss -> isError: true
+    const batchMissRes = await fetch(bridgeEndpoint.url, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 33,
+        method: "tools/call",
+        params: {
+          name: "mcp_get_tool_schema",
+          arguments: { server: "lazy_docs", tools: ["nope_1", "nope_2"] },
+        },
+      }),
+    });
+    const batchMissJson = await batchMissRes.json();
+    assert.equal(batchMissJson.result.isError, true);
+    assert.match(batchMissJson.result.content[0].text, /nope_1.*nope_2/);
+    assert.match(batchMissJson.result.content[0].text, /Available tools/);
 
     // 2) Call tool on lazy_docs (HTTP) and lazy_math (Hub stdio)
     const httpCall = await fetch(bridgeEndpoint.url, {

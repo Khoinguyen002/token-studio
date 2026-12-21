@@ -925,7 +925,7 @@ export class ExtMcpProxy {
       {
         name: "mcp_get_tool_schema",
         description: [
-          "Inspect available tools and full inputSchema for an on-demand MCP server before calling it with mcp_call_tool.",
+          "Inspect available tools and full inputSchema(s) for an on-demand MCP server before calling them with mcp_call_tool. Pass `tools: [...]` to fetch multiple tool schemas in one call, `tool` for one, or omit both to list all tools.",
           "Available on-demand MCP servers:",
           ...catalogLines,
         ].join("\n"),
@@ -945,7 +945,13 @@ export class ExtMcpProxy {
             tool: {
               type: "string",
               description:
-                "Optional tool name to fetch full inputSchema; omit to list all tools on that server.",
+                "Optional single tool name to fetch full inputSchema; omit both tool and tools to list all tools on that server.",
+            },
+            tools: {
+              type: "array",
+              items: { type: "string" },
+              description:
+                "Optional list of tool names to fetch full inputSchemas in one batch call (preferred over calling mcp_get_tool_schema repeatedly).",
             },
           },
           required: ["server"],
@@ -1055,7 +1061,13 @@ export class ExtMcpProxy {
       try {
         const tools = await this.fetchLazyServerTools(ctx, srv, signal);
         const targetTool = typeof args.tool === "string" ? args.tool.trim() : "";
-        if (!targetTool) {
+        const rawToolsList = Array.isArray(args.tools)
+          ? args.tools
+              .map((v) => (typeof v === "string" ? v.trim() : ""))
+              .filter(Boolean)
+          : [];
+
+        if (!targetTool && rawToolsList.length === 0) {
           const hasInstructions = Boolean(
             srv.instructions?.trim() || ctx.lazyServerInstructions.get(srv.name.toLowerCase()),
           );
@@ -1073,6 +1085,71 @@ export class ExtMcpProxy {
                       name: t.name,
                       ...(typeof t.description === "string" ? { description: t.description } : {}),
                     })),
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+            isError: false,
+          };
+        }
+
+        if (rawToolsList.length > 0) {
+          const combined = [...(targetTool ? [targetTool] : []), ...rawToolsList];
+          const requestedNames: string[] = [];
+          const seenRequested = new Set<string>();
+          for (const name of combined) {
+            const lower = name.toLowerCase();
+            if (seenRequested.has(lower)) continue;
+            seenRequested.add(lower);
+            requestedNames.push(name);
+          }
+
+          const matchedTools: Array<Record<string, unknown>> = [];
+          const seenMatched = new Set<string>();
+          const missingTools: string[] = [];
+          for (const name of requestedNames) {
+            const matched =
+              tools.find((t) => t.name === name) ??
+              tools.find((t) => String(t.name).toLowerCase() === name.toLowerCase());
+            if (!matched) {
+              missingTools.push(name);
+              continue;
+            }
+            const canonicalLower = String(matched.name).toLowerCase();
+            if (seenMatched.has(canonicalLower)) continue;
+            seenMatched.add(canonicalLower);
+            matchedTools.push(matched);
+          }
+
+          if (matchedTools.length === 0) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Tool(s) not found on "${srv.name}": ${missingTools.join(", ")}. Available tools: ${tools.map((t) => t.name).join(", ")}`,
+                },
+              ],
+              isError: true,
+            };
+          }
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    server: srv.name,
+                    invokeVia: invokeViaSummary,
+                    tools: matchedTools,
+                    ...(missingTools.length > 0
+                      ? {
+                          missing: missingTools,
+                          availableTools: tools.map((t) => String(t.name)),
+                        }
+                      : {}),
                   },
                   null,
                   2,
