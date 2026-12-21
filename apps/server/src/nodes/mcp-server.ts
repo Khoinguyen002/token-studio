@@ -209,8 +209,13 @@ const ExecArgs = z.object({
   command: z.string().min(1).max(20_000),
   cwd: z.string().max(4096).optional(),
 });
-const GitStatusArgs = z.object({});
-const GitDiffArgs = z.object({
+const gitCwdProperty = {
+  type: "string",
+  description: "Git working directory relative to workspace root (default: root). Set this to the nested repository directory.",
+  maxLength: 4096,
+} as const;
+const GitStatusArgs = z.object({ cwd: z.string().max(4096).optional() });
+const GitDiffArgs = GitStatusArgs.extend({
   ref: z.string().trim().min(1).max(200).optional(),
   staged: z.boolean().optional(),
   paths: z.array(z.string().trim().min(1).max(4096)).max(50).optional(),
@@ -219,7 +224,7 @@ const GitDiffArgs = z.object({
   maxChars: z.number().int().min(500).max(120_000).optional(),
   offset: z.number().int().min(0).optional(),
 });
-const GitLogArgs = z.object({
+const GitLogArgs = GitStatusArgs.extend({
   limit: z.number().int().min(1).max(50).optional(),
   path: z.string().trim().min(1).max(4096).optional(),
 });
@@ -682,7 +687,7 @@ export class NodeMcpServer {
         annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
         inputSchema: {
           type: "object",
-          properties: {},
+          properties: { cwd: gitCwdProperty },
         },
       },
       {
@@ -693,6 +698,7 @@ export class NodeMcpServer {
         inputSchema: {
           type: "object",
           properties: {
+            cwd: gitCwdProperty,
             ref: {
               type: "string",
               description: "Optional git revision/range (e.g. `HEAD`, `origin/main`, `HEAD~3..HEAD`).",
@@ -705,7 +711,7 @@ export class NodeMcpServer {
               type: "array",
               maxItems: 50,
               items: { type: "string" },
-              description: `Optional list of relative paths inside scope${winPathHint} to filter the diff.`,
+              description: `Optional list of relative paths relative to cwd to filter the diff.`,
             },
             statOnly: {
               type: "boolean",
@@ -739,6 +745,7 @@ export class NodeMcpServer {
         inputSchema: {
           type: "object",
           properties: {
+            cwd: gitCwdProperty,
             limit: {
               type: "integer",
               minimum: 1,
@@ -747,7 +754,7 @@ export class NodeMcpServer {
             },
             path: {
               type: "string",
-              description: `Optional relative file or directory path${winPathHint} to filter history.`,
+              description: `Optional relative file or directory path relative to cwd to filter history.`,
             },
           },
         },
@@ -1644,7 +1651,7 @@ export class NodeMcpServer {
       case "node_git_status": {
         const parsed = GitStatusArgs.safeParse(a);
         if (!parsed.success) return mcpToolErr("Invalid args for node_git_status");
-        const scoped = resolveNodeScopedPath(ctx.projectPath, "", true);
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.cwd ?? "", true);
         if (!scoped.ok) return mcpToolErr(scoped.error);
         try {
           const res = await getNodeGitStatus(
@@ -1684,7 +1691,7 @@ export class NodeMcpServer {
             `Invalid args: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
           );
         }
-        const scoped = resolveNodeScopedPath(ctx.projectPath, "", true);
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.cwd ?? "", true);
         if (!scoped.ok) return mcpToolErr(scoped.error);
         try {
           const res = await getNodeGitDiff(this.sf, ctx.nodeId, scoped.nodePath, {
@@ -1709,7 +1716,7 @@ export class NodeMcpServer {
             `Invalid args: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
           );
         }
-        const scoped = resolveNodeScopedPath(ctx.projectPath, "", true);
+        const scoped = resolveNodeScopedPath(ctx.projectPath, parsed.data.cwd ?? "", true);
         if (!scoped.ok) return mcpToolErr(scoped.error);
         try {
           const res = await getNodeGitLog(

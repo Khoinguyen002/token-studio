@@ -2986,6 +2986,27 @@ test("NodeMcpServer exposes read-only git status, diff, and log in plan mode wit
     assert.equal(logData.commits.length, 2);
     assert.equal(logData.commits[0].subject, "feat: commit 2");
 
+    const root = nodeMcp.registerTurnToken({
+      sessionId: "sess-git-root", turnId: "t-git-root", nodeId: "n-git",
+      nodeName: "GitBox", nodePlatform: "linux/amd64", projectPath: "", permissionMode: "plan",
+    });
+    const listed = await callMcp(root.bearerToken, "tools/list", {});
+    for (const [name, args, expected] of [
+      ["node_git_status", {}, statusRes],
+      ["node_git_diff", { staged: true }, stagedRes],
+      ["node_git_log", { path: "src/b.ts", limit: 10 }, logRes],
+    ]) {
+      const tool = listed.result.tools.find((t) => t.name === name);
+      assert.equal(tool.inputSchema.properties.cwd.type, "string");
+      const nested = await callTool(root.bearerToken, name, { cwd: "repo", ...args });
+      assert.deepEqual(JSON.parse(nested.content[0].text), JSON.parse(expected.content[0].text));
+      const before = execCommands.length;
+      for (const cwd of ["../repo", "/tmp/repo"]) {
+        assert.equal((await callTool(planTok.bearerToken, name, { cwd })).isError, true);
+      }
+      assert.equal(execCommands.length, before);
+    }
+
     // 4. Rejects malicious refs/paths and still disables node_exec
     const execBeforeBad = execCommands.length;
     for (const badRef of ["--exec=id", "-p", "HEAD/..", "HEAD$(id)"]) {
