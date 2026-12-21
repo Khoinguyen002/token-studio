@@ -4,7 +4,7 @@ import { once } from "node:events";
 import net from "node:net";
 import test from "node:test";
 import { promisify } from "node:util";
-import { nativeProxy, withNativeRoute } from "../dist/native-vpn.js";
+import { nativeProxy, observeNativeVpn, withNativeRoute } from "../dist/native-vpn.js";
 import { enableNativeVpnIsolation, nativeCommand } from "@studio/adapters";
 
 const tvbox = "socks5h://127.0.0.1:10808";
@@ -27,6 +27,12 @@ test("native routes stay separate and close with their turn", async () => {
   };
   const ports = await Promise.all(["mac", "win"].map(id => withNativeRoute(id, sf, async () => {
     const port = Number(new URL(current()).port);
+    const probes = [];
+    const targets = [];
+    observeNativeVpn(current(), id, id, value => probes.push(value), async target => {
+      targets.push([target, current()]);
+      return { ok: true, egressIp: "203.0.113.42", latencyMs: 23 };
+    });
     await withNativeRoute("vps-khoinguyen-75172e", sf, async () => assert.equal(current(), tvbox));
     assert.equal(Number(new URL(current()).port), port);
     const sock = net.connect(port, "127.0.0.1");
@@ -46,6 +52,12 @@ test("native routes stay separate and close with their turn", async () => {
       assert.deepEqual([...data], [5, 0]);
     }
     sock.destroy();
+    assert.deepEqual(targets, [[id === "win" ? current().replace("socks5h:", "http:") : current(), current()]]);
+    assert.deepEqual(probes, [{
+      node: id, nodeId: id, protocolSource: "observed",
+      protocol: id === "win" ? "HTTP CONNECT" : "SOCKS5",
+      status: "Connected", egressIp: "203.0.113.42", latencyMs: 23,
+    }]);
     return port;
   })));
   assert.notEqual(ports[0], ports[1]);
@@ -54,6 +66,20 @@ test("native routes stay separate and close with their turn", async () => {
   for (const port of ports) {
     await assert.rejects(once(net.connect(port, "127.0.0.1"), "connect"), { code: "ECONNREFUSED" });
   }
+});
+
+test("VPN probe fails safely and never logs credentials or invalid addresses", async () => {
+  const check = (url, probe) => new Promise(resolve => observeNativeVpn(url, undefined, undefined, resolve, probe));
+  assert.equal((await check("")).status, "Blocked");
+  const bad = await check("socks5h://name:secret@127.0.0.1:1234",
+    async () => ({ ok: true, egressIp: "invalid", latencyMs: 4, maskedUrl: "secret" }));
+  assert.equal(bad.status, "Failed");
+  assert.equal(bad.egressIp, undefined);
+  assert.equal(JSON.stringify(bad).includes("secret"), false);
+  const ok = await check(tvbox, async () => ({ ok: true, egressIp: "2001:db8::1", latencyMs: 12 }));
+  assert.equal(ok.node, "TVBox");
+  assert.equal(ok.protocolSource, "probe");
+  assert.equal(ok.egressIp, "2001:db8::1");
 });
 
 test("a broken SF stream closes the connection without TVBox fallback", async () => {

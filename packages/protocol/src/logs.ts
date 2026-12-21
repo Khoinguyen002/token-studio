@@ -57,7 +57,18 @@ export interface LlmStreamMetrics {
   textChars?: number;
 }
 
+export interface TurnVpnProbe {
+  node: string;
+  nodeId?: string;
+  status: "Connected" | "Failed" | "Blocked";
+  protocol?: "HTTP CONNECT" | "SOCKS5";
+  protocolSource: "observed" | "probe";
+  egressIp?: string;
+  latencyMs?: number;
+}
+
 export interface LlmRequestSummary {
+  vpn?: TurnVpnProbe;
   id: string;
   traceId?: string;
   sessionId?: string;

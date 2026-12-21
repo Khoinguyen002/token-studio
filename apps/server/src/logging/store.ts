@@ -680,6 +680,12 @@ export class LogStore {
       );
   }
 
+  private readonly llmWithVpn = `SELECT llm_requests.*,
+    (SELECT data_json FROM system_logs
+     WHERE turn_id = llm_requests.turn_id AND session_id = llm_requests.session_id
+       AND event = 'vpn.egress' ORDER BY ts DESC LIMIT 1) AS vpn_json
+    FROM llm_requests`;
+
   private mapLlmSummary(r: Record<string, unknown>): LlmRequestSummary {
     return {
       id: String(r.id),
@@ -687,6 +693,7 @@ export class LogStore {
       sessionId: r.session_id ? String(r.session_id) : undefined,
       turnId: r.turn_id ? String(r.turn_id) : undefined,
       stepIndex: Number(r.step_index ?? 1),
+      ...(r.vpn_json ? { vpn: safeJsonParse<LlmRequestSummary["vpn"]>(String(r.vpn_json), undefined) } : {}),
       adapterId: r.adapter_id ? (String(r.adapter_id) as AdapterId) : undefined,
       source: String(r.source) as LlmRequestSource,
       provider: String(r.provider) as LlmProvider,
@@ -772,7 +779,7 @@ export class LogStore {
     const order = filters.turnId ? "ORDER BY step_index ASC, started_at ASC" : "ORDER BY started_at DESC";
 
     const rows = this.db
-      .prepare(`SELECT * FROM llm_requests ${whereSql} ${order} LIMIT ?`)
+      .prepare(`${this.llmWithVpn} ${whereSql} ${order} LIMIT ?`)
       .all(...params, limit) as unknown as Array<Record<string, unknown>>;
 
     return rows.map((r) => this.mapLlmSummary(r));
@@ -800,7 +807,7 @@ export class LogStore {
     if (this.closed) return null;
     await this.drainPendingWrites(1000);
     const row = this.db
-      .prepare(`SELECT * FROM llm_requests WHERE id = ?`)
+      .prepare(`${this.llmWithVpn} WHERE id = ?`)
       .get(id) as unknown as Record<string, unknown> | undefined;
     if (!row) return null;
 

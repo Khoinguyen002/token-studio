@@ -282,6 +282,7 @@ const sessionManager = new AgentSessionManager(
     store: logStore,
     bus: loggerBus,
     proxy: llmProxy,
+    getNativeProxy,
   },
   async (apiKey) => {
     const catalog = await modelCatalog.getModels(apiKey);

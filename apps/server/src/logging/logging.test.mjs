@@ -100,6 +100,29 @@ test("parseSseDataEvent + finalizeToolCalls does not double-count Responses API 
   assert.deepEqual(parallel.map((x) => x.id), ["call_0", "call_1", "call_2"]);
 });
 
+test("VPN data is scoped to its turn and appears in list, detail and trace", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vpn-log-test-"));
+  const store = new LogStore({ logsDir: tmp, redactContext: { getExactSecrets: () => [] } });
+  try {
+    for (const id of ["one", "two"]) {
+      store.createLlmRequest({ id, sessionId: "session", turnId: id, traceId: id, stepIndex: 1,
+        adapterId: "codex-openai", source: "wire_proxy", provider: "openai", endpoint: "/responses",
+        startedAt: Date.now() });
+    }
+    const vpn = { node: "Windows", nodeId: "desktop", status: "Connected", protocol: "HTTP CONNECT",
+      protocolSource: "observed", egressIp: "203.0.113.42", latencyMs: 321 };
+    store.insertSystemLog({ subsystem: "agent", event: "vpn.egress", level: "info",
+      sessionId: "session", turnId: "one", summary: "VPN probe", data: vpn });
+    assert.deepEqual(store.listLlmRequests({ turnId: "one" })[0].vpn, vpn);
+    assert.equal(store.listLlmRequests({ turnId: "two" })[0].vpn, undefined);
+    assert.deepEqual((await store.getLlmRequestDetail("one")).vpn, vpn);
+    assert.deepEqual((await store.getTurnTrace("one")).llmRequests[0].vpn, vpn);
+  } finally {
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("LogStore.recordToolCall links tool_executions.llm_request_id to latest turn llm_request", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ts-logstore-test-"));
   const store = new LogStore({ logsDir: tmp, redactContext: { getExactSecrets: () => [] } });

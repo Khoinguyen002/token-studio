@@ -6,6 +6,7 @@ import type {
   LogSubsystem,
   SystemLogEntry,
   TurnTraceResponse,
+  TurnVpnProbe,
 } from "@studio/protocol";
 import {
   Activity,
@@ -383,6 +384,30 @@ function InputInspectorSection({ detail }: { detail: LlmRequestDetail }) {
   );
 }
 
+function VpnInfo({ vpn, compact = false }: { vpn?: TurnVpnProbe; compact?: boolean }) {
+  if (!vpn) return null;
+  const ok = vpn.status === "Connected";
+  return (
+    <div className={`flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono break-all ${compact ? "" : "rounded-lg border border-white/10 bg-agy-surface/60 p-3"}`}
+      title="IP và thời gian đo qua cùng VPN Gate của turn, không phải IP do provider xác nhận">
+      <span className={ok ? "text-emerald-400" : "text-amber-300"}>VPN · {vpn.status}</span>
+      <span className="text-zinc-200" title={vpn.nodeId}>{vpn.node}</span>
+      {vpn.egressIp && <span className="text-zinc-100 select-text">{vpn.egressIp}</span>}
+      {vpn.protocol && (
+        <span className="text-zinc-400">{vpn.protocol} ({vpn.protocolSource === "observed" ? "kết nối đầu tiên" : "probe"})</span>
+      )}
+      {vpn.latencyMs != null && <span className="text-zinc-400">{vpn.latencyMs} ms</span>}
+      {!compact && (
+        <div className="w-full text-zinc-400">
+          {ok ? "IP và độ trễ đo qua gate của turn" : vpn.status === "Blocked"
+            ? "Cấu hình gate bị chặn" : "Không xác minh được IP đầu ra"}
+          {vpn.nodeId && ` · ${vpn.nodeId}`}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function StatusBadge({ status, httpStatus }: { status: string; httpStatus?: number }) {
   const cls =
     status === "completed"
@@ -553,6 +578,13 @@ export function LogInspectorModal({
           const e = msg.entry;
           if (scopeCurrentSession && activeSessionId && e.sessionId && e.sessionId !== activeSessionId) {
             return;
+          }
+          if (e.event === "vpn.egress" && e.turnId && e.data) {
+            const vpn = e.data as unknown as TurnVpnProbe;
+            setLlmList(prev => prev.map(r => r.turnId === e.turnId ? { ...r, vpn } : r));
+            setSelectedDetail(prev => prev && prev.turnId === e.turnId ? { ...prev, vpn } : prev);
+            setTraceData(prev => prev && prev.turnId === e.turnId && !prev.systemLogs.some(log => log.id === e.id)
+              ? { ...prev, systemLogs: [...prev.systemLogs, e] } : prev);
           }
           if (corrFilter) {
             if (corrFilter.kind === "trace" && e.traceId !== corrFilter.value) return;
@@ -835,6 +867,7 @@ export function LogInspectorModal({
                         </span>
                         <span>{r.durationMs != null ? `${(r.durationMs / 1000).toFixed(2)}s` : "..."}</span>
                       </div>
+                      <VpnInfo vpn={r.vpn} compact />
                       <div className="flex items-center gap-2 text-[10px] font-mono text-zinc-400">
                         <span>in:{inTok}</span>
                         {hitPct !== null && (
@@ -981,6 +1014,7 @@ export function LogInspectorModal({
                         </div>
 
                         <div className="p-3 rounded-lg bg-agy-surface/65 border border-white/[0.08] font-mono text-[11px] space-y-1 text-zinc-300">
+                          <VpnInfo vpn={selectedDetail.vpn ?? llmList.find(r => r.id === selectedDetail.id)?.vpn} />
                           <div>Request ID: {selectedDetail.id}</div>
                           <div>Upstream Request ID: {selectedDetail.upstreamRequestId ?? "—"}</div>
                           <div>Turn ID: {selectedDetail.turnId ?? "—"}</div>
@@ -1368,6 +1402,8 @@ export function LogInspectorModal({
               <div className="py-12 text-center text-xs text-zinc-500">No trace data found.</div>
             ) : (
               <>
+                <VpnInfo vpn={traceData.llmRequests.find(r => r.vpn)?.vpn ??
+                  (traceData.systemLogs.find(log => log.event === "vpn.egress")?.data as unknown as TurnVpnProbe | undefined)} />
                 <div className="space-y-2">
                   <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200">
                     <Activity className="w-4 h-4 text-amber-400" />

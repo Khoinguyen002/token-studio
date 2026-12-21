@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { withNativeRoute } from "../native-vpn.js";
+import { observeNativeVpn, withNativeRoute } from "../native-vpn.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { AdapterRegistry } from "@studio/adapters";
@@ -71,6 +71,7 @@ export interface SessionObservability {
   store: LogStore;
   bus: LoggerBus;
   proxy: LlmProxyManager;
+  getNativeProxy?: () => { url: string };
 }
 
 export interface SessionTaskServices {
@@ -3086,6 +3087,19 @@ export class AgentSessionManager {
           : null;
       const resolvedNodeName = nodeRecord?.name ?? session.nodeId ?? undefined;
       const resolvedNodePlatform = nodeRecord?.platform ?? nodeRecord?.os ?? null;
+      const obs = this.obs;
+      if (obs?.getNativeProxy && (params.adapterId === "codex-openai" || isHubAgyAcp)) {
+        observeNativeVpn(obs.getNativeProxy().url, session.nodeId ?? undefined, resolvedNodeName, vpn => {
+          obs.bus.log({
+            level: vpn.status === "Connected" ? "info" : "warn",
+            subsystem: "agent", event: "vpn.egress", traceId, turnId,
+            sessionId: session.id, adapterId: params.adapterId,
+            durationMs: vpn.latencyMs,
+            summary: ["VPN probe", vpn.status, vpn.node, vpn.egressIp, vpn.protocol].filter(Boolean).join(" · "),
+            data: { ...vpn },
+          });
+        });
+      }
 
       const projectTarget: SkillProjectTarget | undefined =
         session.nodeId && project && project.nodeId === session.nodeId
