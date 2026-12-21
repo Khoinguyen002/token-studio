@@ -20,7 +20,11 @@ const peer = Duplex.from({readable: process.stdin, writable: process.stdout});
 peer.setTimeout = () => peer;
 peer.once("error", () => process.exit(1));
 peer.once("close", () => process.exit(0));
-peer.once("data", data => handleSocks5(peer, data));
+// Match the standalone TVBox gate. Native clients also use HTTP CONNECT.
+peer.once("data", data => {
+  if (data[0] === 0x05) void handleSocks5(peer, data);
+  else void handleHttpConnect(peer, data);
+});
 process.stdin.once("end", () => process.exit(0));
 `;
 }

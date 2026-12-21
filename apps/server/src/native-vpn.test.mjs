@@ -30,9 +30,21 @@ test("native routes stay separate and close with their turn", async () => {
     await withNativeRoute("vps-khoinguyen-75172e", sf, async () => assert.equal(current(), tvbox));
     assert.equal(Number(new URL(current()).port), port);
     const sock = net.connect(port, "127.0.0.1");
-    sock.write(Buffer.from([5, 1, 0]));
-    const [data] = await once(sock, "data");
-    assert.deepEqual([...data], [5, 0]);
+    sock.setTimeout(5000, () => sock.destroy(new Error("Gate handshake timed out")));
+    sock.once("end", () => {
+      if (!sock.bytesRead) sock.destroy(new Error("Gate closed before replying"));
+    });
+    if (id === "win") {
+      // Native Codex can send HTTP CONNECT even with a socks5h proxy URL.
+      // A private destination exercises the real handler without Internet access.
+      sock.write("CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n");
+      const [data] = await once(sock, "data");
+      assert.match(data.toString(), /^HTTP\/1\.1 403 Forbidden/);
+    } else {
+      sock.write(Buffer.from([5, 1, 0]));
+      const [data] = await once(sock, "data");
+      assert.deepEqual([...data], [5, 0]);
+    }
     sock.destroy();
     return port;
   })));
