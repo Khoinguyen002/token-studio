@@ -697,7 +697,11 @@ test("Real E2E: SfClient + NodeMcpServer over live sf hub + sf agent", async (t)
     };
 
     const listedTools = await callMcp(editToken.bearerToken, "tools/list");
-    assert.equal(listedTools.result.tools.length, 14);
+    assert.equal(listedTools.result.tools.length, 17);
+    assert.deepEqual(
+      listedTools.result.tools.map(t => t.name).filter(name => name.startsWith("node_git_")).sort(),
+      ["node_git_diff", "node_git_log", "node_git_status"],
+    );
     const schema = name => listedTools.result.tools.find(t => t.name === name).inputSchema;
     assert.deepEqual(schema("node_edit").required, ["path", "oldString", "newString"]);
     assert.equal(schema("node_edit").properties.edits, undefined);
