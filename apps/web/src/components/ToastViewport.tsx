@@ -1,5 +1,6 @@
 import { AlertCircle, AlertTriangle, Check, Info, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "./ui/Button";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 
@@ -208,7 +209,7 @@ function ToastCard({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
-      className="relative pointer-events-auto"
+      className="relative pointer-events-auto mx-auto w-fit max-w-full md:w-full"
       style={
         {
           touchAction: "none",
@@ -231,7 +232,7 @@ function ToastCard({
               } as React.CSSProperties)
             : undefined
         }
-        className={`group relative overflow-hidden rounded-2xl bg-agy-surface/95 backdrop-blur-xl border border-white/[0.095] ring-1 ring-inset ring-white/[0.04] shadow-[0_20px_50px_-12px_rgba(0,0,0,0.82),0_4px_16px_rgba(0,0,0,0.45)] ${
+        className={`group relative overflow-hidden rounded-[24px] bg-agy-surface md:rounded-2xl md:bg-agy-surface/95 md:backdrop-blur-xl border border-white/[0.095] ring-1 ring-inset ring-white/[0.04] shadow-[0_20px_50px_-12px_rgba(0,0,0,0.82),0_4px_16px_rgba(0,0,0,0.45)] ${
           dragging ? "select-none cursor-grabbing" : "cursor-grab"
         } ${toast.closing ? "agy-toast-out" : "agy-toast-in"}`}
       >
@@ -241,14 +242,14 @@ function ToastCard({
         className={`pointer-events-none absolute inset-0 bg-gradient-to-r ${cfg.glowCls} via-transparent to-transparent`}
       />
 
-      <div className="relative flex items-center gap-3 px-3.5 py-3">
+      <div className="relative flex items-center gap-2 pl-3 pr-1.5 py-1.5 md:gap-3 md:px-3.5 md:py-3">
         <span
-          className={`w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 ${cfg.badgeCls}`}
+          className={`size-6 rounded-full md:size-7 md:rounded-lg border flex items-center justify-center shrink-0 ${cfg.badgeCls}`}
         >
           <Icon className="w-3.5 h-3.5 stroke-[2.2]" />
         </span>
 
-        <div className="flex-1 min-w-0 text-[13px] text-zinc-100 leading-[1.45] break-words whitespace-pre-wrap">
+        <div className="min-w-0 md:flex-1 text-[13px] text-zinc-100 leading-[1.45] [overflow-wrap:anywhere] whitespace-pre-wrap">
           {toast.message}
         </div>
 
@@ -264,7 +265,7 @@ function ToastCard({
 
       {/* Auto-dismiss hairline */}
       {!toast.closing && (
-        <div className="h-[2px] w-full bg-white/[0.03]">
+        <div className="hidden md:block h-[2px] w-full bg-white/[0.03]">
           <div
             style={{ animationDuration: `${durationMs}ms` }}
             className={`h-full w-full agy-toast-progress group-hover:[animation-play-state:paused] ${cfg.barCls}`}
@@ -282,8 +283,21 @@ export function ToastViewport({ toasts, onDismiss }: ToastViewportProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const frontRef = useRef<HTMLDivElement | null>(null);
 
+  // Chips vary in width, so stack them vertically instead of overlapping them.
+  const [mobile, setMobile] = useState(() => typeof window !== "undefined" && window.innerWidth < 768);
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 768px)");
+    const sync = () => {
+      setMobile(!mq.matches);
+      if (!mq.matches) setExpanded(false);
+    };
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+
   const count = toasts.length;
-  const collapsed = count > 1 && !expanded;
+  const collapsed = !mobile && count > 1 && !expanded;
   const frontId = count > 0 ? toasts[count - 1]!.id : null;
 
   // Measure the front card so the collapsed stack reserves the right height.
@@ -315,58 +329,61 @@ export function ToastViewport({ toasts, onDismiss }: ToastViewportProps) {
 
   const behind = Math.min(count - 1, STACK_VISIBLE_BEHIND);
 
-  return (
-    <div
-      ref={containerRef}
-      aria-live="polite"
-      aria-atomic="false"
-      onMouseEnter={() => setExpanded(true)}
-      onMouseLeave={() => setExpanded(false)}
-      style={{
-        top: "calc(1rem + var(--app-top, 0px) + env(safe-area-inset-top, 0px))",
-        height: collapsed ? frontH + behind * STACK_OFFSET + 6 : undefined,
-      }}
-      className={`fixed right-4 z-[70] max-sm:left-4 max-sm:right-4 w-auto sm:w-[min(390px,calc(100vw-2rem))] pointer-events-none ${
-        collapsed ? "" : "flex flex-col gap-2.5"
-      }`}
-    >
-      {toasts.map((toast, idx) => {
-        const fromFront = count - 1 - idx;
-        const isFront = fromFront === 0;
-        const hiddenBehind = fromFront > STACK_VISIBLE_BEHIND;
-        const wrapperStyle: React.CSSProperties = collapsed
-          ? {
-              position: "absolute",
-              left: 0,
-              right: 0,
-              top: 0,
-              zIndex: idx + 1,
-              transform: `translateY(${fromFront * STACK_OFFSET}px) scale(${1 - fromFront * STACK_SCALE_STEP})`,
-              transformOrigin: "top center",
-              opacity: hiddenBehind ? 0 : 1,
-              pointerEvents: isFront ? "auto" : "none",
-              transition:
-                "transform 220ms cubic-bezier(0.22,1,0.36,1), opacity 180ms ease-out",
-            }
-          : {
-              position: "relative",
-              zIndex: idx + 1,
-              transition:
-                "transform 220ms cubic-bezier(0.22,1,0.36,1), opacity 180ms ease-out",
-            };
-        return (
-          <div
-            key={toast.id}
-            ref={isFront ? frontRef : undefined}
-            style={wrapperStyle}
-            onClick={() => {
-              if (collapsed && isFront) setExpanded(true);
-            }}
-          >
-            <ToastCard toast={toast} onDismiss={onDismiss} />
-          </div>
-        );
-      })}
-    </div>
+  // ModalShell portals to body. Escape the app shell's fixed stacking context too.
+  return createPortal(
+    <div className="app-viewport-fixed z-[90] pointer-events-none flex items-end justify-center px-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] md:items-start md:justify-end md:pt-[calc(1rem+env(safe-area-inset-top,0px))]">
+      <div
+        ref={containerRef}
+        aria-live="polite"
+        aria-atomic="false"
+        onMouseEnter={mobile ? undefined : () => setExpanded(true)}
+        onMouseLeave={() => setExpanded(false)}
+        style={{
+          height: collapsed ? frontH + behind * STACK_OFFSET + 6 : undefined,
+        }}
+        className={`relative w-full max-w-[390px] ${
+          collapsed ? "" : "flex flex-col gap-2 md:gap-2.5"
+        }`}
+      >
+        {toasts.map((toast, idx) => {
+          const fromFront = count - 1 - idx;
+          const isFront = fromFront === 0;
+          const hiddenBehind = fromFront > STACK_VISIBLE_BEHIND;
+          const wrapperStyle: React.CSSProperties = collapsed
+            ? {
+                position: "absolute",
+                left: 0,
+                right: 0,
+                top: 0,
+                zIndex: idx + 1,
+                transform: `translateY(${fromFront * STACK_OFFSET}px) scale(${1 - fromFront * STACK_SCALE_STEP})`,
+                transformOrigin: "top center",
+                opacity: hiddenBehind ? 0 : 1,
+                pointerEvents: isFront ? "auto" : "none",
+                transition:
+                  "transform 220ms cubic-bezier(0.22,1,0.36,1), opacity 180ms ease-out",
+              }
+            : {
+                position: "relative",
+                zIndex: idx + 1,
+                transition:
+                  "transform 220ms cubic-bezier(0.22,1,0.36,1), opacity 180ms ease-out",
+              };
+          return (
+            <div
+              key={toast.id}
+              ref={isFront ? frontRef : undefined}
+              style={wrapperStyle}
+              onClick={() => {
+                if (collapsed && isFront) setExpanded(true);
+              }}
+            >
+              <ToastCard toast={toast} onDismiss={onDismiss} />
+            </div>
+          );
+        })}
+      </div>
+    </div>,
+    document.body,
   );
 }
