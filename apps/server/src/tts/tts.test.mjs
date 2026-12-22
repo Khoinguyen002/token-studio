@@ -1176,6 +1176,12 @@ test("ttsPlayer streams via planId/chunkIndex, pauses while loading, validates m
     assert.equal(snap.status, "playing");
     assert.deepEqual(synthCalls.map((c) => c.body.chunkIndex), [0, 1, 2]);
 
+    // A late ended event from the previous source must not interrupt chunk 1.
+    const currentSrc = lastAudio.src;
+    lastAudio.dispatchEvent(new Event("ended"));
+    assert.equal(ttsPlayer.getSnapshot("turn-stream-1").chunkIndex, 1);
+    assert.equal(lastAudio.src, currentSrc);
+
     lastAudio.finish();
     await new Promise((resolve) => setTimeout(resolve, 5));
     lastAudio.finish();

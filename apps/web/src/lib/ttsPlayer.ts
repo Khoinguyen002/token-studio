@@ -134,7 +134,8 @@ class TtsPlayerController {
     });
     el.addEventListener("ended", () => {
       const s = this.session;
-      if (!s || s.terminal) return;
+      // The shared element may have switched sources since this event was queued.
+      if (!s || s.terminal || !s.hasActiveAudio || !el.ended) return;
       this.handleChunkEnded(s);
     });
     el.addEventListener("error", () => {
