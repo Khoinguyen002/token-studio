@@ -29,9 +29,6 @@ import type {
   FleetJoinTokenResult,
   GitLogEntry,
   GitStatusEntry,
-  HunonicDoorCommandBody,
-  HunonicLoginBody,
-  HunonicSnapshot,
   LlmRequestDetail,
   LlmRequestSummary,
   LogsStatsResponse,
@@ -292,44 +289,6 @@ export interface EgressProxyProbeResponse {
   colo?: string;
   latencyMs: number;
   error?: string;
-}
-
-export interface CameraSummary {
-  id: string;
-  name: string;
-  online: boolean;
-  activeViewers: number;
-  codecs: string[];
-  ptz?: boolean;
-}
-
-export interface CameraPtzPosition {
-  x: number;
-  y: number;
-}
-
-export interface CameraPtzPreset {
-  token: string;
-  name: string;
-}
-
-export interface CameraPtzStatus {
-  supported: boolean;
-  position: CameraPtzPosition | null;
-  presets: CameraPtzPreset[];
-  maxPresets: number;
-}
-
-export type CameraPtzDirection = "left" | "right" | "up" | "down";
-
-export type CameraPtzMoveBody =
-  | { direction: CameraPtzDirection; step?: number }
-  | { action: "stop" | "center" };
-
-export interface CamerasStatusSnapshot {
-  available: boolean;
-  gatewayError: string | null;
-  cameras: CameraSummary[];
 }
 
 export const api = {
@@ -1145,7 +1104,7 @@ export const api = {
         endpoint: string;
         label: string;
         email: string | null;
-        prefs: { turn: boolean; node: boolean; door: boolean };
+        prefs: { turn: boolean; node: boolean };
         createdAt: number;
       }>;
     }>("/api/notifications/config"),
@@ -1168,7 +1127,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ endpoint }),
     }),
-  notifPrefs: (endpoint: string, prefs: { turn?: boolean; node?: boolean; door?: boolean }) =>
+  notifPrefs: (endpoint: string, prefs: { turn?: boolean; node?: boolean }) =>
     requestJson<{ ok: boolean }>("/api/notifications/prefs", {
       method: "POST",
       body: JSON.stringify({ endpoint, ...prefs }),
@@ -1520,75 +1479,6 @@ export const api = {
       `/api/openai-compat/openrouter/endpoints?${qs.toString()}`,
     );
   },
-
-  // Smart Home (Hunonic Door)
-  getHunonicStatus: () =>
-    requestJson<{ snapshot: HunonicSnapshot }>("/api/hunonic/status"),
-  loginHunonic: (body: HunonicLoginBody) =>
-    requestJson<{ snapshot: HunonicSnapshot }>("/api/hunonic/login", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-  logoutHunonic: () =>
-    requestJson<{ snapshot: HunonicSnapshot }>("/api/hunonic/logout", {
-      method: "POST",
-    }),
-  refreshHunonic: () =>
-    requestJson<{ snapshot: HunonicSnapshot }>("/api/hunonic/refresh", {
-      method: "POST",
-    }),
-  sendHunonicDoorCommand: (deviceId: string, body: HunonicDoorCommandBody) =>
-    requestJson<{ ok: boolean; publishedBrokers: number; snapshot: HunonicSnapshot }>(
-      `/api/hunonic/doors/${encodeURIComponent(deviceId)}/command`,
-      {
-        method: "POST",
-        body: JSON.stringify(body),
-      },
-    ),
-  cancelHunonicDoorTimer: (deviceId: string) =>
-    requestJson<{ snapshot: HunonicSnapshot }>(
-      `/api/hunonic/doors/${encodeURIComponent(deviceId)}/cancel-timer`,
-      {
-        method: "POST",
-      },
-    ),
-
-  // Cameras (go2rtc MSE gateway + ONVIF PTZ)
-  getCameras: () => requestJson<CamerasStatusSnapshot>("/api/cameras"),
-  getCameraPtz: (cameraId: string) =>
-    requestJson<CameraPtzStatus>(`/api/cameras/${encodeURIComponent(cameraId)}/ptz`),
-  moveCameraPtz: (cameraId: string, body: CameraPtzMoveBody) =>
-    requestJson<{ ok: boolean; position: CameraPtzPosition | null }>(
-      `/api/cameras/${encodeURIComponent(cameraId)}/ptz/move`,
-      {
-        method: "POST",
-        body: JSON.stringify(body),
-      },
-    ),
-  gotoCameraPtzPreset: (cameraId: string, token: string) =>
-    requestJson<{ ok: boolean }>(
-      `/api/cameras/${encodeURIComponent(cameraId)}/ptz/presets/goto`,
-      {
-        method: "POST",
-        body: JSON.stringify({ token }),
-      },
-    ),
-  saveCameraPtzPreset: (cameraId: string, body: { name: string; token?: string }) =>
-    requestJson<{ ok: boolean; presets: CameraPtzPreset[] }>(
-      `/api/cameras/${encodeURIComponent(cameraId)}/ptz/presets/save`,
-      {
-        method: "POST",
-        body: JSON.stringify(body),
-      },
-    ),
-  deleteCameraPtzPreset: (cameraId: string, token: string) =>
-    requestJson<{ ok: boolean; presets: CameraPtzPreset[] }>(
-      `/api/cameras/${encodeURIComponent(cameraId)}/ptz/presets/delete`,
-      {
-        method: "POST",
-        body: JSON.stringify({ token }),
-      },
-    ),
 
   // Text-to-Speech (Google Cloud TTS / Gemini TTS)
   getTtsConfig: () => requestJson<TtsStatusResponse>("/api/tts/config"),

@@ -1,8 +1,4 @@
 <resources>
     <string name="app_name">K Studio</string>
     <string name="channel_name">Thông báo K Studio</string>
-    <string name="channel_scene_prompts">Câu hỏi ngữ cảnh cửa cuốn</string>
-    <string name="channel_scene_progress">Tiến trình ngữ cảnh cửa cuốn</string>
-    <string name="widget_door_label">Cửa cuốn · K Studio</string>
-    <string name="widget_door_description">Điều khiển cửa cuốn Hunonic nhanh trên màn hình chính</string>
 </resources>

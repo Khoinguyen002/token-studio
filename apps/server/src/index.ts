@@ -50,10 +50,6 @@ import type { ServerDeps } from "./routes/deps.js";
 import { registerLogRoutes } from "./routes/logs.js";
 import { registerMetaRoutes } from "./routes/meta.js";
 import { registerAndroidRoutes } from "./routes/android.js";
-import { registerCameraRoutes } from "./routes/cameras.js";
-import { CameraGatewayService } from "./cameras/service.js";
-import { registerHunonicRoutes } from "./routes/hunonic.js";
-import { HunonicService } from "./hunonic/service.js";
 import { registerTtsRoutes } from "./routes/tts.js";
 import { TtsService } from "./tts/service.js";
 import { registerNotificationRoutes } from "./routes/notifications.js";
@@ -160,7 +156,6 @@ let nodeMcpRef: NodeMcpServer | null = null;
 let extMcpRef: ExtMcpProxy | null = null;
 let convMcpRef: ConversationsMcpServer | null = null;
 let subagentMcpRef: SubagentMcpServer | null = null;
-let hunonicServiceRef: HunonicService | null = null;
 let ttsServiceRef: TtsService | null = null;
 const redactContext: RedactContext = {
   getExactSecrets: () => {
@@ -233,13 +228,6 @@ const redactContext: RedactContext = {
     }
     if (subagentMcpRef) {
       out.push(...subagentMcpRef.getActiveEphemeralSecrets());
-    }
-    if (hunonicServiceRef) {
-      for (const secretVal of hunonicServiceRef.getSecretsForRedaction()) {
-        if (secretVal.length >= 8) {
-          out.push({ value: secretVal, mask: maskSecretValue(secretVal) });
-        }
-      }
     }
     if (ttsServiceRef) {
       for (const secretVal of ttsServiceRef.getSecretsForRedaction()) {
@@ -522,13 +510,6 @@ notifications.startNodeWatcher();
 const androidReleases = new AndroidReleaseService({
   cacheDir: path.join(STUDIO_CONFIG_DIR, "cache", "android"),
 });
-const cameraService = new CameraGatewayService();
-const hunonicService = new HunonicService({
-  configDir: STUDIO_CONFIG_DIR,
-  loggerBus,
-  onDoorOpened: (event) => notifications.handleHunonicDoorOpened(event),
-});
-hunonicServiceRef = hunonicService;
 
 const ttsService = new TtsService({
   db,
@@ -564,8 +545,6 @@ const deps: ServerDeps = {
   cfAccessVerifier,
   notifications,
   androidReleases,
-  cameraService,
-  hunonicService,
   ttsService,
   allowedHostSet,
 };
@@ -586,8 +565,6 @@ registerNodeRoutes(app, deps);
 registerNotificationRoutes(app, deps);
 registerAndroidRoutes(app, deps);
 registerLogRoutes(app, deps);
-registerHunonicRoutes(app, deps);
-registerCameraRoutes(app, deps);
 registerTtsRoutes(app, deps);
 
 // ---- Local Transparent LLM Wire Proxy & Loopback MCP Bridges (MUST be registered BEFORE static fallback `*`) ----
@@ -660,7 +637,6 @@ server.requestTimeout = 0;
 const wsHandler = attachWebSocketHandler(server, deps);
 
 server.listen(config.port, "127.0.0.1", () => {
-  hunonicService.start();
   const restoredSched = scheduleManager.restoreOnBoot();
   if (restoredSched.armed > 0 || restoredSched.misfired > 0 || restoredSched.cancelled > 0) {
     console.log(
@@ -697,7 +673,6 @@ const shutdown = async () => {
   conversationsMcpServer.disposeAll();
   subagentMcpServer.disposeAll();
   sfClient.dispose();
-  hunonicService.dispose();
   llmProxy.disposeAll();
   codexOpenAiService.disposeAll();
   await sessionManager.abortAllAndShutdown(3000);

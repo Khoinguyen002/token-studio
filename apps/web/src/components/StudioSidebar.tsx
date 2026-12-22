@@ -9,7 +9,6 @@ import {
   ChevronDown,
   Clock,
   Copy,
-  DoorOpen,
   FolderPlus,
   Laptop,
   Loader2,
@@ -70,7 +69,6 @@ interface StudioSidebarProps {
   onAbortSession: (id: string) => void;
   onOpenProjectSettings: (projectId: string) => void;
   onOpenSettings: () => void;
-  onOpenSmartHome?: () => void;
   onOpenNodes: () => void;
   onOpenLogs: () => void;
   workspaceNodeId: string;
@@ -231,7 +229,6 @@ export function StudioSidebar({
   onAbortSession,
   onOpenProjectSettings,
   onOpenSettings,
-  onOpenSmartHome,
   onOpenNodes,
   onOpenLogs,
   workspaceNodeId,
@@ -326,11 +323,6 @@ export function StudioSidebar({
   const handleOpenSettings = () => {
     onCloseMobile?.();
     onOpenSettings();
-  };
-
-  const handleOpenSmartHome = () => {
-    onCloseMobile?.();
-    onOpenSmartHome?.();
   };
 
   const handleOpenProjectSettings = (projectId: string) => {
@@ -825,17 +817,6 @@ export function StudioSidebar({
               <Loader2 className="w-3 h-3 animate-spin" />
               {concurrencyBadge.queued > 0 && <span>{concurrencyBadge.queued}</span>}
             </div>
-          )}
-          {onOpenSmartHome && (
-            <Button
-              size="icon-md"
-              tabIndex={collapsed ? 0 : -1}
-              onClick={handleOpenSmartHome}
-              title="Smart Home"
-              aria-label="Smart Home"
-            >
-              <DoorOpen className="w-4 h-4 text-amber-300" />
-            </Button>
           )}
           <Button
             size="icon-md"
@@ -1402,21 +1383,6 @@ export function StudioSidebar({
 
       {/* Bottom Utility Dock (AGY Studio style) */}
       <div className="px-2 py-1.5 md:p-2.5 border-t border-white/[0.06] space-y-0.5 md:space-y-1 shrink-0 bg-agy-sidebar">
-        {onOpenSmartHome && (
-          <Button
-            align="between"
-            variant="ghost"
-            size="md"
-            fullWidth
-            onClick={handleOpenSmartHome}
-            className="gap-2"
-          >
-            <span className="flex items-center gap-2 min-w-0">
-              <DoorOpen className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-              <span className="truncate">Smart Home</span>
-            </span>
-          </Button>
-        )}
         <Button
           align="between"
           variant="ghost"

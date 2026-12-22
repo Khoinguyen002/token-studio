@@ -207,11 +207,6 @@ export function NotificationsSettingsTab({ onToast }: Props) {
                 checked={d.prefs.node}
                 onChange={(v) => void run(() => api.notifPrefs(d.endpoint, { node: v }).then(() => undefined))}
               />
-              <Toggle
-                label="Cửa cuốn mở (Smart Home)"
-                checked={d.prefs.door}
-                onChange={(v) => void run(() => api.notifPrefs(d.endpoint, { door: v }).then(() => undefined))}
-              />
             </div>
           ))
         ) : (

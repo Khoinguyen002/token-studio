@@ -84,9 +84,6 @@ const SettingsModal = lazyWithRetry(() =>
 const TasksDrawer = lazyWithRetry(() =>
   import("./components/TasksDrawer").then((m) => ({ default: m.TasksDrawer })),
 );
-const SmartHomePage = lazyWithRetry(() =>
-  import("./components/SmartHomePage").then((m) => ({ default: m.SmartHomePage })),
-);
 
 function useOpenedOnce(open: boolean): boolean {
   const [mounted, setMounted] = useState(open);
@@ -468,22 +465,6 @@ export function App() {
     <Routes>
       <Route path="/" element={<HubIndexRoute />} />
       <Route path="/node/:nodeId" element={<NodeWorkspaceRoute />} />
-      <Route
-        path="/smart-home"
-        element={
-          <Suspense
-            fallback={
-              <div className="app-viewport-fixed flex items-center justify-center bg-agy-canvas">
-                <span className="agy-shimmer-text text-[13.5px] font-medium">
-                  Loading Smart Home
-                </span>
-              </div>
-            }
-          >
-            <SmartHomePage />
-          </Suspense>
-        }
-      />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );
@@ -2107,7 +2088,6 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           setSettingsInitialProjectId(null);
           setSettingsOpen(true);
         }}
-        onOpenSmartHome={() => navigate("/smart-home")}
         onOpenLogs={() => {
           setSettingsInitialTab("observability");
           setSettingsInitialSubTab("general");

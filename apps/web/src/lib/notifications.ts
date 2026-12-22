@@ -7,15 +7,6 @@ declare global {
       getFcmToken?: () => string;
       getDeviceLabel?: () => string;
       onWebImageBridgeReady?: () => void;
-      onDoorSnapshot?: (snapshotJson: string) => void;
-      getWidgetScenes?: () => string;
-      saveWidgetScenes?: (configJson: string) => boolean;
-      resetWidgetScenes?: () => string;
-      runWidgetScene?: (sceneId: string) => boolean;
-      listInstalledApps?: () => string;
-      canDrawOverlays?: () => boolean;
-      requestOverlayPermission?: () => void;
-      supportsOpenKStudio?: () => boolean;
       saveDataUrlImage?: (filename: string, dataUrl: string) => boolean;
     };
     __onFcmToken?: (token: string) => void;

@@ -20,7 +20,6 @@ const PrefsSchema = z.object({
   endpoint: z.string().min(1),
   turn: z.boolean().optional(),
   node: z.boolean().optional(),
-  door: z.boolean().optional(),
 });
 const EndpointSchema = z.object({ endpoint: z.string().min(1) });
 

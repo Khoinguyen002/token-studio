@@ -18,7 +18,6 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.OpenableColumns
-import android.provider.Settings
 import android.text.TextUtils
 import android.util.Base64
 import android.view.ViewGroup
@@ -113,120 +112,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun onDoorSnapshot(snapshotJson: String) {
-            if (!isStudioOrigin(currentUrl)) return
-            DoorWidgetProvider.updateFromSnapshotJson(applicationContext, snapshotJson)
-        }
-
-        @JavascriptInterface
-        fun getWidgetScenes(): String {
-            if (!isStudioOrigin(currentUrl)) return ""
-            return DoorSceneStore.loadRawJson(applicationContext)
-        }
-
-        @JavascriptInterface
-        fun saveWidgetScenes(configJson: String): Boolean {
-            if (!isStudioOrigin(currentUrl)) return false
-            val ok = DoorSceneStore.saveRawJson(applicationContext, configJson)
-            if (ok) {
-                DoorWidgetStore.clearPendingConfirm(applicationContext)
-                DoorWidgetProvider.renderAll(applicationContext)
-            }
-            return ok
-        }
-
-        @JavascriptInterface
-        fun resetWidgetScenes(): String {
-            if (!isStudioOrigin(currentUrl)) return ""
-            val json = DoorSceneStore.reset(applicationContext)
-            DoorWidgetStore.clearPendingConfirm(applicationContext)
-            DoorWidgetProvider.renderAll(applicationContext)
-            return json
-        }
-
-        @JavascriptInterface
-        fun runWidgetScene(sceneId: String): Boolean {
-            if (!isStudioOrigin(currentUrl)) return false
-            val scene = DoorSceneStore.findScene(applicationContext, sceneId) ?: return false
-            ScenePipelineService.cancelRunning(applicationContext)
-            val immediate = scene.immediateLaunch()
-            val hasMoreWork = !(scene.steps.size == 1 && immediate != null)
-            if (hasMoreWork) {
-                ScenePipelineService.startScene(
-                    context = this@MainActivity,
-                    sceneId = scene.id,
-                    skipImmediateLaunch = immediate != null,
-                )
-            }
-            when (immediate) {
-                is DoorScene.ImmediateLaunch.App -> {
-                    runOnUiThread {
-                        try {
-                            val launch = packageManager.getLaunchIntentForPackage(immediate.packageName)
-                            if (launch != null) {
-                                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-                                startActivity(launch)
-                            }
-                        } catch (_: Exception) {
-                            // App unavailable or uninstalled
-                        }
-                    }
-                }
-                is DoorScene.ImmediateLaunch.KStudio -> {
-                    val safePath = DoorSceneJson.sanitizeKStudioPath(immediate.path) ?: "/smart-home"
-                    webView.post {
-                        if (!isStudioOrigin(webView.url)) return@post
-                        webView.evaluateJavascript(
-                            "window.dispatchEvent(new CustomEvent('studio-open-url', { detail: ${JSONObject.quote(safePath)} }))",
-                            null,
-                        )
-                    }
-                }
-                null -> Unit
-            }
-            return true
-        }
-
-        @JavascriptInterface
-        fun listInstalledApps(): String {
-            if (!isStudioOrigin(currentUrl)) return "[]"
-            val pm = packageManager
-            val queryIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.queryIntentActivities(queryIntent, PackageManager.ResolveInfoFlags.of(0))
-            } else {
-                @Suppress("DEPRECATION")
-                pm.queryIntentActivities(queryIntent, 0)
-            }
-            val seen = HashSet<String>()
-            val items = ArrayList<Pair<String, String>>(resolved.size)
-            for (ri in resolved) {
-                val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
-                if (pkg.isEmpty() || pkg == packageName || !seen.add(pkg)) continue
-                val label = try {
-                    ri.loadLabel(pm).toString().trim().ifEmpty { pkg }
-                } catch (_: Exception) {
-                    pkg
-                }
-                items.add(pkg to label)
-            }
-            items.sortWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.second })
-            val arr = JSONArray()
-            for ((pkg, label) in items) {
-                arr.put(
-                    JSONObject().apply {
-                        put("packageName", pkg)
-                        put("label", label)
-                    },
-                )
-            }
-            return arr.toString()
-        }
-
-        @JavascriptInterface
-        fun supportsOpenKStudio(): Boolean = isStudioOrigin(currentUrl)
-
-        @JavascriptInterface
         fun saveDataUrlImage(filename: String, dataUrl: String): Boolean {
             if (!isStudioOrigin(currentUrl)) return false
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
@@ -274,31 +159,6 @@ class MainActivity : AppCompatActivity() {
                     // Ignore cleanup failure
                 }
                 false
-            }
-        }
-
-        @JavascriptInterface
-        fun canDrawOverlays(): Boolean {
-            if (!isStudioOrigin(currentUrl)) return false
-            return Settings.canDrawOverlays(this@MainActivity)
-        }
-
-        @JavascriptInterface
-        fun requestOverlayPermission() {
-            if (!isStudioOrigin(currentUrl)) return
-            if (!Settings.canDrawOverlays(this@MainActivity)) {
-                runOnUiThread {
-                    try {
-                        startActivity(
-                            Intent(
-                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                Uri.parse("package:$packageName"),
-                            ),
-                        )
-                    } catch (_: Exception) {
-                        // Ignore if settings page unavailable
-                    }
-                }
             }
         }
     }
@@ -410,12 +270,6 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                     }
-                    if (DoorWidgetProvider.hasWidgets(applicationContext) &&
-                        (DoorWidgetStore.load(applicationContext).authRequired ||
-                            DoorWidgetStore.needsAutoRefresh(applicationContext))
-                    ) {
-                        DoorWidgetProvider.refreshAllAsync(applicationContext)
-                    }
                 }
             }
 
@@ -481,7 +335,6 @@ class MainActivity : AppCompatActivity() {
         })
 
         StudioMessagingService.ensureChannel(this)
-        ScenePipelineService.ensureChannels(this)
         StudioMessagingService.onTokenRefreshed = { pushCachedToken() }
         requestNotificationPermission()
         initFcm()
@@ -498,7 +351,7 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleShareIntent(intent)
-        val safePath = DoorSceneJson.sanitizeKStudioPath(intent.getStringExtra(EXTRA_URL)) ?: return
+        val safePath = sanitizeStudioPath(intent.getStringExtra(EXTRA_URL)) ?: return
         if (webPageReady && isStudioOrigin(currentUrl)) {
             webView.post {
                 if (!isStudioOrigin(webView.url)) return@post
@@ -709,11 +562,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun sanitizeStudioPath(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.length > 200) return null
+        if (trimmed.contains("\\") || trimmed.any { it.code < 0x20 || it.code == 0x7f }) return null
+        return trimmed
+    }
+
     private fun isSafeRelativePath(path: String?): Boolean =
-        DoorSceneJson.sanitizeKStudioPath(path) != null
+        sanitizeStudioPath(path) != null
 
     private fun resolveTarget(intent: Intent?): String {
-        val safePath = DoorSceneJson.sanitizeKStudioPath(intent?.getStringExtra(EXTRA_URL)) ?: return BuildConfig.STUDIO_URL
+        val safePath = sanitizeStudioPath(intent?.getStringExtra(EXTRA_URL)) ?: return BuildConfig.STUDIO_URL
         return BuildConfig.STUDIO_URL.trimEnd('/') + safePath
     }
 
