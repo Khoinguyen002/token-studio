@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "K Studio Muse Bridge",
+  "version": "0.1.0",
+  "host_permissions": [
+    "https://muse.ai/*"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://agent.dounus.id.vn/*"
+      ],
+      "js": [
+        "studio.js"
+      ]
+    },
+    {
+      "matches": [
+        "https://muse.ai/*"
+      ],
+      "js": [
+        "muse.js"
+      ]
+    }
+  ]
+}

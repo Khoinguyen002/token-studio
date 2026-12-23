@@ -98,6 +98,7 @@ import {
   resolveOpenAiCompatProfile,
   resolveOpenAiCompatProfileModels,
 } from "../../lib/defaultModel";
+import { MusePanel } from "./MusePanel";
 import { buildApiAssetUrl } from "../../lib/api";
 import { guardClickAfterDismiss } from "../../lib/click-guard";
 import { cn } from "../../lib/cn";
@@ -495,6 +496,7 @@ export const ChatComposer = memo(function ChatComposer({
   const isSubagentPicker = openMenu === "subagent-model";
   const isModelModalOpen = openMenu === "model" || openMenu === "subagent-model";
   const [modelTab, setModelTab] = useState<AdapterId>("codex");
+  const [museSession, openMuse] = useState("");
   const [subagentTarget, setSubagentTarget] = useState<SubagentModelTarget | null>(null);
   const subagentReturnCaretRef = useRef<number | null>(null);
   const [subagentCodexAccountId, setSubagentCodexAccountId] = useState<string | undefined>(undefined);
@@ -2936,6 +2938,9 @@ export const ChatComposer = memo(function ChatComposer({
                   />
                 </Button>
 
+                <ModalShell open={museSession === session.id} onClose={()=>openMuse("")} ariaLabel="Muse" mobileSize="full" panelClassName="sm:max-w-xl sm:h-[min(720px,88vh)] bg-agy-canvas flex flex-col overflow-hidden">
+                  {museSession === session.id && <MusePanel key={session.id} sessionId={session.id} close={()=>openMuse("")}/>}
+                </ModalShell>
                 <ModalShell
                   open={isModelModalOpen}
                   onClose={() => setOpenMenu(null)}
@@ -2969,6 +2974,7 @@ export const ChatComposer = memo(function ChatComposer({
                         fadeFrom="from-agy-sidebar"
                         className="gap-0.5 sm:gap-1 p-1"
                       >
+                        {!isSubagentPicker && session.permissionMode !== "plan" && <button type="button" role="tab" aria-selected={false} className="shrink-0 rounded-full px-3 py-1 text-sm text-sky-300 hover:bg-white/10" onClick={()=>{setOpenMenu(null);openMuse(session.id)}}>Muse · PoC</button>}
                         {([
                           ["codex-openai", "Codex", chatGptLogo, ""],
                           ["agy-acp", "Antigravity", antigravityLogo, ""],
