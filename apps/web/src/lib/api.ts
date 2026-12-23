@@ -292,6 +292,8 @@ export interface EgressProxyProbeResponse {
 }
 
 export const api = {
+  museBridge: (session:string,body:unknown)=>requestJson<{job?:{id:string;kind:"ask"|"read"|"edit";path?:string;text:string;before?:string}}>(
+    "/api/muse/"+encodeURIComponent(session)+"/bridge",{method:"POST",body:JSON.stringify(body)}),
   // Meta & Settings
   health: () => requestJson<HealthResponse>("/api/health"),
   adapters: () => requestJson<{ adapters: AdapterStatus[] }>("/api/adapters"),

@@ -40,6 +40,14 @@ export class AdapterRegistry {
       ["claude-code", new ClaudeCodeAdapter(options.claudeCode)],
       ["codex", new CodexAdapter(options.codex)],
       ["codex-openai", new CodexOpenAiAdapter(options.codexOpenAi)],
+      ["muse", {
+        id: "muse", label: "Muse", description: "Muse Web via Studio Bridge",
+        protocol: "Studio Muse Bridge", supportsResume: false,
+        async checkAvailability() {
+          return {id:"muse" as const,label:"Muse",description:"Requires Muse Bridge and a signed-in tab",protocol:"Studio Muse Bridge",supportsResume:false,available:true};
+        },
+        async runTurn() { throw Error("Muse requires a Hub project session"); }
+      }],
       ["opencode", new OpenCodeAdapter(options.opencode)],
       ["acp", new AcpAdapter(options.acp)],
       ["agy-acp", new AgyAcpAdapter()],

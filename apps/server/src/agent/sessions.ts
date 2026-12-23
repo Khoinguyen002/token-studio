@@ -91,15 +91,18 @@ export interface SessionTaskServices {
   openAiCompatService?: import("../openai-compat/service.js").OpenAiCompatService;
 }
 
+import { runMuse } from "./muse.js";
+
 function isCodexHubAdapter(id: AdapterId): boolean {
   return id === "codex" || id === "codex-openai";
 }
 
 function requiresTokenPlanKey(id: AdapterId): boolean {
-  return id !== "agy-acp" && id !== "codex-openai" && id !== "claude-code";
+  return id !== "muse" && id !== "agy-acp" && id !== "codex-openai" && id !== "claude-code";
 }
 
-function engineFamily(id: AdapterId): "agy-acp" | "codex-openai" | "claude-code" | "token-plan" {
+function engineFamily(id: AdapterId): "muse" | "agy-acp" | "codex-openai" | "claude-code" | "token-plan" {
+  if (id === "muse") return "muse";
   if (id === "agy-acp") return "agy-acp";
   if (id === "codex-openai") return "codex-openai";
   if (id === "claude-code") return "claude-code";
@@ -1934,6 +1937,7 @@ export class AgentSessionManager {
 
     if (
       session.nodeId &&
+      params.adapterId !== "muse" &&
       !isCodexHubAdapter(params.adapterId) &&
       params.adapterId !== "agy-acp" &&
       params.adapterId !== "claude-code"
@@ -2975,7 +2979,18 @@ export class AgentSessionManager {
         this.taskServices?.agyManager?.forgetSession(session.id);
       }
 
-      if (isNodeThinClientAgy) {
+      if (params.adapterId === "muse") {
+        const project = session.projectId ? this.repo.getProject(session.projectId) : null;
+        const sf = this.taskServices?.sfClient;
+        if (!sf || !project || project.nodeId !== session.nodeId || !project.path.trim() ||
+            session.sessionType === "sub" || trigger !== "user") {
+          throw Error("Muse cần chat trực tiếp trong một project có thư mục riêng.");
+        }
+        emitSequenced({type:"turn_status",sessionId:session.id,turnId,status:"running"});
+        await runMuse({sessionId:session.id, turnId, prompt:params.prompt, base:project.path,
+          node:session.nodeId, sf, emit:adapterEmit, signal:abortController.signal,
+          writable:params.permissionMode !== "plan" && session.permissionMode !== "plan"});
+      } else if (isNodeThinClientAgy) {
         const agyManager = this.taskServices?.agyManager;
         if (!agyManager) {
           throw new Error("Antigravity ACP runtime manager is not initialized.");

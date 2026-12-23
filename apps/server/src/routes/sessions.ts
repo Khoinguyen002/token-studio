@@ -64,7 +64,7 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
   });
 
   const adapterFamilyOf = (id: string) =>
-    id === "agy-acp"
+    id === "muse" ? "muse" : id === "agy-acp"
       ? "agy-acp"
       : id === "codex-openai"
         ? "codex-openai"
@@ -558,7 +558,7 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
         }
       }
       const familyOf = (id: string) =>
-        id === "agy-acp"
+        id === "muse" ? "muse" : id === "agy-acp"
           ? "agy-acp"
           : id === "codex-openai"
             ? "codex-openai"

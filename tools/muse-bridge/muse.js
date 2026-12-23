@@ -1,39 +1,37 @@
-// One explicit handoff per request. Never scrape chat history, credentials or cookies.
+// Only send the current request and return the matching bounded answer.
 let active=false;
-chrome.runtime.onMessage.addListener(({text},sender,reply)=>{
-  if(active || sender.id!==chrome.runtime.id || typeof text!=='string') return;
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function run(text){
+  const tag=text.match(/Start with BEGIN_([a-f0-9]{8}) /)?.[1];
+  if(!tag || active || !location.pathname.startsWith('/thread/')) return null;
   active=true;
-  const bar=document.createElement('div');
-  bar.style.cssText='position:fixed;right:12px;top:8px;z-index:2147483647;padding:12px;background:#142337;color:white;border-radius:14px;box-shadow:0 4px 18px #0004;font:14px system-ui';
-  const status=document.createElement('div');
-  status.textContent='K Studio • Dán vào chat mới, gửi rồi bôi đen câu trả lời';
-  bar.append(status);
-  function done(value){clearTimeout(timer);bar.remove();active=false;reply(value)}
-  const timer=setTimeout(()=>done(null),120000);
-  function button(name,fn){
-    const b=document.createElement('button');
-    b.textContent=name;
-    b.style.cssText='color:white;background:#265678;padding:7px;margin:4px;border-radius:7px;cursor:pointer';
-    b.onmousedown=e=>e.preventDefault();
-    b.onclick=e=>{if(e.isTrusted)fn()};
-    bar.append(b);
-  }
-  button('Điền prompt',()=>{
-    const inputs=[...document.querySelectorAll('textarea,[contenteditable="true"]')].filter(x=>x.getClientRects().length);
-    if(inputs.length!==1) {status.textContent='Dùng Sao chép rồi dán vào chat mới';return}
-    const box=inputs[0];
-    if((box.value??box.innerText).trim()) return;
-    box.focus();
-    document.execCommand('insertText',false,text);
-    status.textContent='Kiểm tra và bấm Gửi trên Muse';
-  });
-  button('Sao chép',async()=>{await navigator.clipboard.writeText(text);status.textContent='Dán vào chat mới và gửi'});
-  button('Trả vùng chọn',()=>{
-    const result=window.getSelection()?.toString().trim();
-    if(result && result.length<=24000) done(result);
-    else status.textContent='Chọn nội dung trả lời tối đa 24000 ký tự';
-  });
-  button('Huỷ',()=>done(null));
-  document.body.append(bar);
+  try{
+    const url=location.href;
+    const inputs=[...document.querySelectorAll('textarea')].filter(x=>x.getClientRects().length && !x.disabled);
+    if(inputs.length!==1 || inputs[0].value) return null;
+    const input=inputs[0];
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,text);
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+    await sleep(450);
+    if(input.value!==text || location.href!==url) return null;
+    const buttons=[...document.querySelectorAll('button')].filter(b=>{
+      const label=(b.ariaLabel||b.title||b.innerText||'').trim();
+      return !b.disabled && b.getClientRects().length && /^(send|gửi)( (message|tin nhắn))?$/i.test(label);
+    });
+    if(buttons.length===1) buttons[0].click();
+    else input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));
+    const until=Date.now()+150000;
+    const pattern=new RegExp('(?:^|\\n)\\s*BEGIN_'+tag+'\\s*\\n([\\s\\S]{1,24000}?)\\n\\s*END_'+tag+'(?:\\s|$)');
+    while(Date.now()<until && location.href===url){
+      await sleep(700);
+      const result=document.body.innerText.match(pattern);
+      if(result) return result[1].trim();
+    }
+    return null;
+  }finally{active=false}
+}
+chrome.runtime.onMessage.addListener(({text},sender,reply)=>{
+  if(sender.id!==chrome.runtime.id || typeof text!=='string')return;
+  run(text).then(reply,()=>reply(null));
   return true;
 });

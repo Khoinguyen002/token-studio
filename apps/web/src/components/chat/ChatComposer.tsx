@@ -211,6 +211,7 @@ export interface ChatComposerProps {
 }
 
 function normalizeComposerAdapter(id: AdapterId): AdapterId {
+  if (id === "muse") return "muse";
   if (id === "agy-acp") return "agy-acp";
   if (id === "codex-openai") return "codex-openai";
   if (id === "claude-code") return "claude-code";
@@ -496,7 +497,7 @@ export const ChatComposer = memo(function ChatComposer({
   const isSubagentPicker = openMenu === "subagent-model";
   const isModelModalOpen = openMenu === "model" || openMenu === "subagent-model";
   const [modelTab, setModelTab] = useState<AdapterId>("codex");
-  const [museSession, openMuse] = useState("");
+
   const [subagentTarget, setSubagentTarget] = useState<SubagentModelTarget | null>(null);
   const subagentReturnCaretRef = useRef<number | null>(null);
   const [subagentCodexAccountId, setSubagentCodexAccountId] = useState<string | undefined>(undefined);
@@ -649,7 +650,7 @@ export const ChatComposer = memo(function ChatComposer({
   const isAgyAcp = adapterId === "agy-acp";
   const isCodexOpenAi = adapterId === "codex-openai";
   const isClaudeCode = adapterId === "claude-code";
-  const isTokenPlan = !isAgyAcp && !isCodexOpenAi && !isClaudeCode;
+  const isTokenPlan = adapterId !== "muse" && !isAgyAcp && !isCodexOpenAi && !isClaudeCode;
   const isOpenAiCompat = isTokenPlan;
   const lastTurn =
     session.turns.length > 0 ? session.turns[session.turns.length - 1] : undefined;
@@ -1740,6 +1741,8 @@ export const ChatComposer = memo(function ChatComposer({
       );
       return;
     }
+    if(adapterId==="muse" && document.documentElement.dataset.museBridge!=="0.2") return onNotify("Cài Muse Bridge 0.2 trên Chrome rồi reload K Studio.","error");
+    if(adapterId==="muse" && (pendingFiles.length || isRunning)) return onNotify("Muse chỉ nhận văn bản, từng lượt một.","error");
     const promptToSend =
       subagentTarget && hasSubagentSlashToken(trimmed)
         ? `${trimmed}\n\n${formatSubagentTargetDirective(subagentTarget)}`
@@ -2909,7 +2912,7 @@ export const ChatComposer = memo(function ChatComposer({
                     }
                     className={cn("size-4 shrink-0", isOpenAiCompat && "text-emerald-300")}
                   />
-                  <span className="truncate">{activeModelLabel}</span>
+                  <span className="truncate">{adapterId==="muse"?"Muse Web":activeModelLabel}</span>
                   {(isAgyAcp || isCodexOpenAi || isClaudeCode || isOpenAiCompat) &&
                     activeThinkingLabel && (
                       <span className="text-[11px] font-normal text-coastal-300/90 shrink-0">
@@ -2938,9 +2941,7 @@ export const ChatComposer = memo(function ChatComposer({
                   />
                 </Button>
 
-                <ModalShell open={museSession === session.id} onClose={()=>openMuse("")} ariaLabel="Muse" mobileSize="full" panelClassName="sm:max-w-xl sm:h-[min(720px,88vh)] bg-agy-canvas flex flex-col overflow-hidden">
-                  {museSession === session.id && <MusePanel key={session.id} sessionId={session.id} close={()=>openMuse("")}/>}
-                </ModalShell>
+                {adapterId === "muse" && isRunning && <MusePanel key={session.id} sessionId={session.id}/>} 
                 <ModalShell
                   open={isModelModalOpen}
                   onClose={() => setOpenMenu(null)}
@@ -2974,7 +2975,14 @@ export const ChatComposer = memo(function ChatComposer({
                         fadeFrom="from-agy-sidebar"
                         className="gap-0.5 sm:gap-1 p-1"
                       >
-                        {!isSubagentPicker && session.permissionMode !== "plan" && <button type="button" role="tab" aria-selected={false} className="shrink-0 rounded-full px-3 py-1 text-sm text-sky-300 hover:bg-white/10" onClick={()=>{setOpenMenu(null);openMuse(session.id)}}>Muse · PoC</button>}
+                        {!isSubagentPicker && <button type="button" role="tab" aria-selected={adapterId==="muse"} className="shrink-0 rounded-full px-3 py-1 text-sm text-sky-300 hover:bg-white/10" onClick={()=>{
+                          if(!adapters.some(a=>a.id==="muse")) return onNotify("Backend Muse chưa chạy. Cần restart Hub rồi reload.","error");
+                          if(!session.projectId) return onNotify("Mở chat trong project trước khi chọn Muse.","error");
+                          if(!confirm("Muse Web dùng tài khoản chia sẻ. Mỗi lượt sẽ gửi câu hỏi và tên file đã lọc trong project. Nội dung file cần duyệt riêng. Mở đúng một tab Muse riêng với Bridge 0.2. Tiếp tục?")) return;
+                          setAdapterId("muse"); setModel("Muse Web"); setAccountId(undefined); setThinkingLevel(undefined);
+                          commitPrefsUpdate({adapterId:"muse",model:"Muse Web",accountId:null,thinkingLevel:null});
+                          setOpenMenu(null);
+                        }}>Muse</button>}
                         {([
                           ["codex-openai", "Codex", chatGptLogo, ""],
                           ["agy-acp", "Antigravity", antigravityLogo, ""],

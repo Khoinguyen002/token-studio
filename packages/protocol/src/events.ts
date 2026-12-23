@@ -15,6 +15,7 @@ export const AdapterIdSchema = z.enum([
   "claude-code",
   "codex",
   "codex-openai",
+  "muse",
   "opencode",
   "acp",
   "agy-acp",
