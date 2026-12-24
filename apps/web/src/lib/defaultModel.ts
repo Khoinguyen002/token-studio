@@ -19,6 +19,7 @@ import {
 } from "@studio/protocol";
 
 export type ComposerAdapterId = "codex" | "codex-openai" | "agy-acp" | "claude-code";
+export type DisplayAdapterId = ComposerAdapterId | "muse";
 
 export interface DefaultModelSelection {
   adapterId: ComposerAdapterId;
@@ -61,7 +62,13 @@ export function normalizeDefaultAdapter(id?: AdapterId | string | null): Compose
   return "codex";
 }
 
-export function providerDisplayName(adapterId: ComposerAdapterId): string {
+export function normalizeDisplayAdapter(id?: AdapterId | string | null): DisplayAdapterId {
+  if (id === "muse") return "muse";
+  return normalizeDefaultAdapter(id);
+}
+
+export function providerDisplayName(adapterId: DisplayAdapterId): string {
+  if (adapterId === "muse") return "Muse";
   if (adapterId === "codex-openai") return "Codex";
   if (adapterId === "agy-acp") return "Antigravity";
   if (adapterId === "claude-code") return "Anthropic Compat";

@@ -1,5 +1,6 @@
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
+import museLogo from "@lobehub/icons-static-svg/icons/muse-color.svg";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import type {
   AdapterStatus,
@@ -38,6 +39,7 @@ import { mergeAgyAccountQuotas, mergeAgyQuota } from "../lib/agy-quota-merge";
 import { cn } from "../lib/cn";
 import { AgyOrchestratorConfigPanel } from "./AgyOrchestratorConfigPanel";
 import { ClaudeCodeSettingsCard } from "./ClaudeCodeSettingsCard";
+import { MuseSettingsCard, type MuseStatusPayload } from "./chat/MusePanel";
 import { OpenAiCompatSettingsCard } from "./OpenAiCompatSettingsCard";
 import { ProviderModelsPickerSection } from "./ProviderModelsPickerSection";
 import type { RuntimeProviderTab } from "./SettingsModal";
@@ -280,6 +282,24 @@ export function RuntimeSettingsTab({
   const [localProvider, setLocalProvider] = useState<RuntimeProviderTab>("agy-acp");
   const selectedProvider = activeProvider ?? localProvider;
   const selectProvider = onActiveProviderChange ?? setLocalProvider;
+
+  // Muse status (lightweight tile summary)
+  const [museStatus, setMuseStatus] = useState<MuseStatusPayload | null>(null);
+  useEffect(() => {
+    if (view !== "providers") return;
+    let cancelled = false;
+    api
+      .museStatus()
+      .then((res) => {
+        if (!cancelled) setMuseStatus(res);
+      })
+      .catch(() => {
+        // leave tile in default state
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [view]);
 
   // Antigravity Hub state
   const [agyHubStatus, setAgyHubStatus] = useState<AgyNodeStatus | null>(null);
@@ -904,7 +924,8 @@ export function RuntimeSettingsTab({
           a.id === "codex" ||
           a.id === "codex-openai" ||
           a.id === "agy-acp" ||
-          a.id === "claude-code",
+          a.id === "claude-code" ||
+          a.id === "muse",
       ),
     [adapters],
   );
@@ -915,7 +936,8 @@ export function RuntimeSettingsTab({
           a.id !== "codex" &&
           a.id !== "codex-openai" &&
           a.id !== "agy-acp" &&
-          a.id !== "claude-code",
+          a.id !== "claude-code" &&
+          a.id !== "muse",
       ),
     [adapters],
   );
@@ -1020,6 +1042,19 @@ export function RuntimeSettingsTab({
             ? "CLI chưa cài"
             : "Chưa cấu hình",
     },
+    {
+      id: "muse",
+      label: "Muse",
+      logo: museLogo,
+      ready: Boolean(museStatus?.authConfigured),
+      subtext: museStatus
+        ? museStatus.authConfigured
+          ? museStatus.workerConnected
+            ? "WS Online"
+            : "Đã nạp Cookie"
+          : "Chưa cấu hình"
+        : "Noise-XX · MCP",
+    },
   ];
 
   return (
@@ -1030,7 +1065,7 @@ export function RuntimeSettingsTab({
           <div
             role="tablist"
             aria-label="Providers"
-            className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+            className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2"
           >
             {providerTiles.map((tile) => {
               const active = selectedProvider === tile.id;
@@ -1646,6 +1681,15 @@ export function RuntimeSettingsTab({
               onStatusChange={onOpenAiCompatStatusChange}
               onSaved={onSaved}
               onToast={onToast}
+            />
+          )}
+
+          {/* 1E. Muse (Noise-XX WS + Remote MCP) */}
+          {selectedProvider === "muse" && (
+            <MuseSettingsCard
+              embedded
+              onNotify={onToast}
+              onStatusChange={setMuseStatus}
             />
           )}
         </div>

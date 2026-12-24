@@ -8,6 +8,7 @@ import {
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
+import museLogo from "@lobehub/icons-static-svg/icons/muse-color.svg";
 import type {
   AcpConfigSelectOption,
   AdapterId,
@@ -98,8 +99,8 @@ import {
   resolveOpenAiCompatProfile,
   resolveOpenAiCompatProfileModels,
 } from "../../lib/defaultModel";
-import { MusePanel, MuseSetupModal } from "./MusePanel";
-import { buildApiAssetUrl } from "../../lib/api";
+import { MusePanel, MuseSetupModal, type MuseStatusPayload } from "./MusePanel";
+import { api, buildApiAssetUrl } from "../../lib/api";
 import { guardClickAfterDismiss } from "../../lib/click-guard";
 import { cn } from "../../lib/cn";
 import {
@@ -647,12 +648,30 @@ export const ChatComposer = memo(function ChatComposer({
     };
   }, [openMenu]);
 
+  const isMuse = adapterId === "muse";
   const isAgyAcp = adapterId === "agy-acp";
   const isCodexOpenAi = adapterId === "codex-openai";
   const isClaudeCode = adapterId === "claude-code";
-  const isTokenPlan = adapterId !== "muse" && !isAgyAcp && !isCodexOpenAi && !isClaudeCode;
+  const isTokenPlan = !isMuse && !isAgyAcp && !isCodexOpenAi && !isClaudeCode;
   const isOpenAiCompat = isTokenPlan;
   const [museSetupOpen, setMuseSetupOpen] = useState(false);
+  const [museStatus, setMuseStatus] = useState<MuseStatusPayload | null>(null);
+  const [museStatusLoading, setMuseStatusLoading] = useState(false);
+  const refreshMuseStatus = () => {
+    setMuseStatusLoading(true);
+    api
+      .museStatus()
+      .then((res) => setMuseStatus(res))
+      .catch(() => {
+        // keep prior status
+      })
+      .finally(() => setMuseStatusLoading(false));
+  };
+  useEffect(() => {
+    if (isModelModalOpen && modelTab === "muse") {
+      refreshMuseStatus();
+    }
+  }, [isModelModalOpen, modelTab]);
   const lastTurn =
     session.turns.length > 0 ? session.turns[session.turns.length - 1] : undefined;
   const threadOwnerAdapter = normalizeComposerAdapter(
@@ -1662,7 +1681,9 @@ export const ChatComposer = memo(function ChatComposer({
     SANDBOX_MODES[1]!;
   const ActiveModeIcon = activeModeMeta.icon;
   const activeModelMeta = models.find((m) => m.id === model);
-  const activeModelLabel = isAgyAcp
+  const activeModelLabel = isMuse
+    ? "Muse Web"
+    : isAgyAcp
     ? isAgyOrchestratorModel(model)
       ? formatOrchestratorButtonLabel(
           agyNodeStatus?.orchestrator,
@@ -1917,7 +1938,8 @@ export const ChatComposer = memo(function ChatComposer({
 
   const openSubagentModelPicker = (returnCaret?: number) => {
     const explicitTarget = subagentTarget?.mode === "explicit" ? subagentTarget : null;
-    const initialAdapter: AdapterId = explicitTarget?.adapterId ?? adapterId;
+    const initialAdapter: AdapterId =
+      explicitTarget?.adapterId ?? (adapterId === "muse" ? "codex-openai" : adapterId);
     subagentReturnCaretRef.current = returnCaret ?? editorRef.current?.getSelectionOffsets()?.end ?? draft.length;
     setModelTab(initialAdapter);
     setSubagentCodexAccountId(
@@ -2862,13 +2884,15 @@ export const ChatComposer = memo(function ChatComposer({
                     setOpenMenu(opening ? "model" : null);
                     if (opening) {
                       setModelTab(
-                        isCodexOpenAi
-                          ? "codex-openai"
-                          : isAgyAcp
-                            ? "agy-acp"
-                            : isClaudeCode
-                              ? "claude-code"
-                              : "codex",
+                        isMuse
+                          ? "muse"
+                          : isCodexOpenAi
+                            ? "codex-openai"
+                            : isAgyAcp
+                              ? "agy-acp"
+                              : isClaudeCode
+                                ? "claude-code"
+                                : "codex",
                       );
                       refreshPickerQuotas();
                     }
@@ -2902,13 +2926,15 @@ export const ChatComposer = memo(function ChatComposer({
                   )}
                   <ProviderLogo
                     src={
-                      isCodexOpenAi
-                        ? chatGptLogo
-                        : isAgyAcp
-                          ? antigravityLogo
-                          : isClaudeCode
-                            ? claudeLogo
-                            : chatGptLogo
+                      isMuse
+                        ? museLogo
+                        : isCodexOpenAi
+                          ? chatGptLogo
+                          : isAgyAcp
+                            ? antigravityLogo
+                            : isClaudeCode
+                              ? claudeLogo
+                              : chatGptLogo
                     }
                     className={cn("size-4 shrink-0", isOpenAiCompat && "text-emerald-300")}
                   />
@@ -2991,25 +3017,17 @@ export const ChatComposer = memo(function ChatComposer({
                         fadeFrom="from-agy-sidebar"
                         className="gap-0.5 sm:gap-1 p-1"
                       >
-                        {!isSubagentPicker && <button type="button" role="tab" aria-selected={adapterId==="muse"} className="shrink-0 rounded-full px-3 py-1 text-sm text-coastal-300 hover:bg-white/10" onClick={()=>{
-                          if(!adapters.some(a=>a.id==="muse")) return onNotify("Backend Muse chưa chạy. Cần restart Hub rồi reload.","error");
-                          if(!session.projectId) return onNotify("Mở chat trong project trước khi chọn Muse.","error");
-                          const confirmedKey="studio.muse.mcp.confirmed";
-                          const alreadyConfirmed=typeof sessionStorage!=="undefined" && sessionStorage.getItem(confirmedKey)==="1";
-                          if(!alreadyConfirmed){
-                            if(!confirm("Muse Web dùng tài khoản chia sẻ qua Noise-XX WS trực tiếp + Remote MCP (k-studio), không cần Extension. Tool đọc tự chạy trong phạm vi project kèm leaseToken riêng từng lượt (chặn file §4 và che chuỗi bí mật). Tool sửa/tạo/xoá luôn cần duyệt. Tiếp tục?")) return;
-                            try{sessionStorage.setItem(confirmedKey,"1")}catch{}
-                          }
-                          setAdapterId("muse"); setModel("Muse Web"); setAccountId(undefined); setThinkingLevel(undefined);
-                          commitPrefsUpdate({adapterId:"muse",model:"Muse Web",accountId:null,thinkingLevel:null});
-                          setOpenMenu(null);
-                        }}>Muse</button>}
-                        {([
-                          ["codex-openai", "Codex", chatGptLogo, ""],
-                          ["agy-acp", "Antigravity", antigravityLogo, ""],
-                          ["claude-code", "Anthropic Compat", claudeLogo, ""],
-                          ["codex", "OpenAI Compat", chatGptLogo, "text-emerald-300"],
-                        ] as const).map(([id, label, logo, logoClass]) => (
+                        {(
+                          [
+                            ["codex-openai", "Codex", chatGptLogo, ""],
+                            ["agy-acp", "Antigravity", antigravityLogo, ""],
+                            ["claude-code", "Anthropic Compat", claudeLogo, ""],
+                            ["codex", "OpenAI Compat", chatGptLogo, "text-emerald-300"],
+                            ...(!isSubagentPicker
+                              ? ([["muse", "Muse", museLogo, ""]] as const)
+                              : []),
+                          ] as ReadonlyArray<readonly [AdapterId, string, string, string]>
+                        ).map(([id, label, logo, logoClass]) => (
                           <button
                             key={id}
                             type="button"
@@ -3945,6 +3963,153 @@ export const ChatComposer = memo(function ChatComposer({
                         )}
                         </>
                       )}
+                      {modelTab === "muse" && (() => {
+                        const museAvailable = adapters.some((a) => a.id === "muse");
+                        const hasProject = Boolean(session.projectId);
+                        const canSelectMuse = museAvailable && hasProject;
+                        return (
+                          <>
+                            <div className="flex items-center justify-between gap-1.5 px-2 pt-1 pb-1 shrink-0">
+                              <span className="inline-flex items-center gap-1.5 min-w-0 text-[10px] font-semibold uppercase tracking-wider text-coastal-300">
+                                <ProviderLogo src={museLogo} className="size-3.5 shrink-0" />
+                                <span className="truncate">Muse</span>
+                                <span
+                                  className={cn(
+                                    "px-1.5 py-px rounded-full text-[9px] font-semibold normal-case shrink-0",
+                                    museStatus?.workerConnected || museStatus?.authConfigured
+                                      ? "bg-emerald-400 text-zinc-950"
+                                      : "bg-amber-400 text-zinc-950",
+                                  )}
+                                >
+                                  {museStatus?.workerConnected
+                                    ? "WS Online"
+                                    : museStatus?.authConfigured
+                                      ? "Sẵn sàng"
+                                      : "Chưa cấu hình"}
+                                </span>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  refreshMuseStatus();
+                                }}
+                                disabled={museStatusLoading}
+                                title="Kiểm tra lại trạng thái Muse"
+                                className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
+                              >
+                                <RefreshCw
+                                  className={cn("w-3 h-3", museStatusLoading && "animate-spin")}
+                                />
+                              </button>
+                            </div>
+
+                            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain">
+                              {!museAvailable && (
+                                <div className="mx-1 rounded-lg border border-rose-400/25 bg-agy-surface px-2.5 py-2 text-[11px] text-rose-300">
+                                  Backend Muse chưa chạy. Cần restart Hub rồi reload.
+                                </div>
+                              )}
+                              {!hasProject && (
+                                <div className="mx-1 rounded-lg border border-amber-400/25 bg-agy-surface px-2.5 py-2 text-[11px] text-amber-300">
+                                  Mở chat trong một Project để dùng Muse kèm Remote MCP workspace.
+                                </div>
+                              )}
+
+                              <div className="space-y-px">
+                                <Button
+                                  align="between"
+                                  variant="ghost"
+                                  size="sm"
+                                  fullWidth
+                                  disabled={!canSelectMuse}
+                                  onClick={() => {
+                                    setAdapterId("muse");
+                                    setModel("Muse Web");
+                                    setAccountId(undefined);
+                                    setThinkingLevel(undefined);
+                                    commitPrefsUpdate({
+                                      adapterId: "muse",
+                                      model: "Muse Web",
+                                      accountId: null,
+                                      thinkingLevel: null,
+                                    });
+                                    setOpenMenu(null);
+                                  }}
+                                  className={cn(
+                                    "gap-2 rounded-lg px-2.5 py-2 text-left",
+                                    isMuse
+                                      ? "bg-white/[0.07] text-zinc-100"
+                                      : "text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100",
+                                  )}
+                                >
+                                  <span className="truncate font-medium">Muse Web</span>
+                                  <span className="inline-flex items-center gap-2 shrink-0">
+                                    <span className="text-[10.5px] font-mono text-zinc-500">
+                                      Noise-XX WS · MCP
+                                    </span>
+                                    {isMuse && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                                  </span>
+                                </Button>
+                              </div>
+
+                              <div className="mt-2 pt-2.5 border-t border-white/[0.06] px-2 space-y-1.5 text-[11px]">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-zinc-500">Cookie</span>
+                                  <span
+                                    className={
+                                      museStatus?.authConfigured
+                                        ? "text-emerald-400 font-medium"
+                                        : "text-amber-300 font-medium"
+                                    }
+                                  >
+                                    {museStatus?.authConfigured ? "Đã nạp" : "Chưa nạp"}
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-zinc-500">Proxy</span>
+                                  <span className="font-mono text-zinc-300 truncate max-w-[65%]">
+                                    {museStatus?.proxyHost ?? "Trực tiếp"}
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-zinc-500">Worker WS</span>
+                                  <span
+                                    className={
+                                      museStatus?.workerConnected
+                                        ? "text-emerald-400 font-medium"
+                                        : "text-zinc-300 font-medium"
+                                    }
+                                  >
+                                    {museStatus?.workerConnected ? "Online" : "Idle"}
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-zinc-500">Remote MCP</span>
+                                  <span className="font-mono text-coastal-300">
+                                    k-studio · {museStatus?.toolNames?.length ?? 12} tools
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-zinc-500">Lease</span>
+                                  <span
+                                    className={
+                                      museStatus?.lease.active
+                                        ? "text-emerald-400 font-medium"
+                                        : "text-zinc-300 font-medium"
+                                    }
+                                  >
+                                    {museStatus?.lease.active ? "Đang chạy" : "Rảnh"}
+                                  </span>
+                                </div>
+                                <p className="pt-1 text-[10.5px] leading-snug text-zinc-500">
+                                  Đọc file tự động trong project · sửa/xoá luôn cần duyệt.
+                                </p>
+                              </div>
+                            </div>
+                          </>
+                        );
+                      })()}
                     </div>
                     {modelTab === "claude-code" && (
                       <>
@@ -4948,6 +5113,21 @@ export const ChatComposer = memo(function ChatComposer({
                         {(!subagentTarget || subagentTarget.mode === "inherit") && (
                           <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                         )}
+                      </Button>
+                    ) : modelTab === "muse" ? (
+                      <Button
+                        align="start"
+                        variant="ghost"
+                        size="sm"
+                        fullWidth
+                        onClick={() => {
+                          setOpenMenu(null);
+                          setMuseSetupOpen(true);
+                        }}
+                        className="gap-2"
+                      >
+                        <Plug className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-coastal-300" />
+                        <span>Cấu hình Muse (Cookie / Proxy / MCP)</span>
                       </Button>
                     ) : (
                       <Button

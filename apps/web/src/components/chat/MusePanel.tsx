@@ -1,3 +1,4 @@
+import museLogo from "@lobehub/icons-static-svg/icons/muse-color.svg";
 import {
   Check,
   Copy,
@@ -20,7 +21,7 @@ type BridgeApproval = NonNullable<
   Awaited<ReturnType<typeof api.museApprovals>>["approval"]
 >;
 
-type MuseStatusPayload = Awaited<ReturnType<typeof api.museStatus>>;
+export type MuseStatusPayload = Awaited<ReturnType<typeof api.museStatus>>;
 
 function buildConnectorSetupPrompt(endpointUrl: string): string {
   return [
@@ -120,6 +121,7 @@ export function MusePanel({ sessionId }: { sessionId: string }) {
             >
               <div className="shrink-0 space-y-1 border-b border-white/[0.06] p-4">
                 <div className="flex items-center gap-2">
+                  <img src={museLogo} alt="" className="w-4 h-4 shrink-0" />
                   <span
                     className={
                       approval.kind === "delete"
@@ -187,14 +189,16 @@ export function MusePanel({ sessionId }: { sessionId: string }) {
   );
 }
 
-export function MuseSetupModal({
-  open,
-  onClose,
+export function MuseSettingsCard({
   onNotify,
+  onStatusChange,
+  embedded = false,
+  active = true,
 }: {
-  open: boolean;
-  onClose: () => void;
   onNotify: NotifyFn;
+  onStatusChange?: (status: MuseStatusPayload) => void;
+  embedded?: boolean;
+  active?: boolean;
 }) {
   const [status, setStatus] = useState<MuseStatusPayload | null>(null);
   const [loading, setLoading] = useState(false);
@@ -205,6 +209,12 @@ export function MuseSetupModal({
   const [busyAction, setBusyAction] = useState<"save" | "test" | "reveal" | "rotate" | "revoke" | null>(null);
   const [copiedKey, setCopiedKey] = useState<"url" | "token" | "prompt" | null>(null);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
+
+  useEffect(() => {
+    if (status) onStatusChangeRef.current?.(status);
+  }, [status]);
 
   const loadStatus = async () => {
     setLoading(true);
@@ -222,14 +232,14 @@ export function MuseSetupModal({
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!active) return;
     setRevealedToken(null);
     setCookieInput("");
     setProxyInput("");
     setProxyDirty(false);
     setTestResult(null);
     void loadStatus();
-  }, [open]);
+  }, [active]);
 
   const copyText = async (key: "url" | "token" | "prompt", value: string, label: string) => {
     try {
@@ -350,6 +360,266 @@ export function MuseSetupModal({
   const setupPrompt = buildConnectorSetupPrompt(endpointUrl);
 
   return (
+    <div className="space-y-4">
+      {embedded && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-agy-surface px-3.5 py-2.5">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            <img src={museLogo} alt="" className="w-4 h-4 shrink-0" />
+            <span className="text-xs font-semibold text-zinc-100">Muse</span>
+            <span
+              className={
+                status?.authConfigured
+                  ? "rounded-full bg-emerald-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
+                  : "rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
+              }
+            >
+              {status?.authConfigured ? "Đã nạp Cookie" : "Chưa có Cookie"}
+            </span>
+            <span
+              className={
+                status?.workerConnected
+                  ? "rounded-full bg-coastal-500 px-2 py-0.5 text-[10px] font-semibold text-white"
+                  : "rounded-full bg-zinc-700 px-2 py-0.5 text-[10px] font-semibold text-zinc-100"
+              }
+            >
+              {status?.workerConnected ? "WS Online" : "WS Idle"}
+            </span>
+          </div>
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            disabled={loading}
+            onClick={() => void loadStatus()}
+            title="Làm mới trạng thái Muse"
+            aria-label="Làm mới trạng thái Muse"
+          >
+            <RefreshCw className={loading ? "w-3.5 h-3.5 animate-spin" : "w-3.5 h-3.5"} />
+          </Button>
+        </div>
+      )}
+
+      {/* Section 1: Noise-XX WS Worker */}
+      <section className="space-y-3 rounded-xl border border-white/[0.08] bg-agy-surface p-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-zinc-100">
+            1. Kết nối Noise-XX WS (không cần Extension)
+          </span>
+        </div>
+
+        <div className="space-y-1">
+          <label className="text-[11px] font-medium text-zinc-300">
+            Cookie (<code className="font-mono text-zinc-200">hatch_sess</code> hoặc chuỗi cookie đầy đủ)
+          </label>
+          <textarea
+            rows={2}
+            value={cookieInput}
+            onChange={(e) => setCookieInput(e.target.value)}
+            placeholder={
+              status?.authConfigured
+                ? "Đã lưu cookie trên VPS (để trống nếu không đổi)"
+                : "Dán hatch_sess=... vào đây"
+            }
+            className="w-full rounded-xl border border-white/[0.08] bg-agy-code px-3 py-2 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
+          />
+        </div>
+
+        <div className="space-y-1">
+          <label className="text-[11px] font-medium text-zinc-300">
+            Proxy URL {status?.proxyHost ? `(hiện tại: ${status.proxyHost})` : "(chưa đặt)"}
+          </label>
+          <input
+            type="password"
+            value={proxyInput}
+            onChange={(e) => {
+              setProxyInput(e.target.value);
+              setProxyDirty(true);
+            }}
+            placeholder="http://user:pass@host:port (để trống để xoá nếu đã sửa)"
+            className="w-full rounded-xl border border-white/[0.08] bg-agy-code px-3 py-2 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
+          />
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={busyAction !== null || loading}
+            onClick={() => void handleSaveConfig()}
+          >
+            <Save className="w-3.5 h-3.5" />
+            Lưu cấu hình
+          </Button>
+          <Button
+            variant="coastal"
+            size="sm"
+            disabled={busyAction !== null || loading}
+            onClick={() => void handleTest()}
+          >
+            <PlugZap className={busyAction === "test" ? "w-3.5 h-3.5 animate-pulse" : "w-3.5 h-3.5"} />
+            Test kết nối
+          </Button>
+        </div>
+
+        {testResult && (
+          <div
+            className={
+              testResult.ok
+                ? "text-[11px] text-emerald-400"
+                : "text-[11px] text-rose-300"
+            }
+          >
+            {testResult.text}
+          </div>
+        )}
+      </section>
+
+      {/* Section 2: Remote MCP Connector */}
+      <section className="space-y-3 rounded-xl border border-white/[0.08] bg-agy-surface p-3">
+        <div className="text-xs font-semibold text-zinc-100">
+          2. Remote MCP Connector (<code className="font-mono text-coastal-300">k-studio</code>)
+        </div>
+
+        <div className="space-y-1">
+          <div className="flex items-center justify-between">
+            <label className="text-[11px] font-medium text-zinc-300">MCP Endpoint URL</label>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void copyText("url", endpointUrl, "Endpoint URL")}
+            >
+              {copiedKey === "url" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+              Copy URL
+            </Button>
+          </div>
+          <div className="break-all rounded-xl border border-white/[0.08] bg-agy-code px-3 py-2 font-mono text-xs text-zinc-200">
+            {endpointUrl}
+          </div>
+        </div>
+
+        <div className="space-y-1">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <label className="text-[11px] font-medium text-zinc-300">Bearer Token (nhập vào Secure Vault)</label>
+            <div className="flex items-center gap-1">
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busyAction !== null || loading}
+                onClick={() => void handleRevealOrCopy(false)}
+              >
+                {revealedToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                {revealedToken ? "Ẩn" : "Hiện"}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busyAction !== null || loading}
+                onClick={() => void handleRevealOrCopy(true)}
+              >
+                {copiedKey === "token" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                Copy
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                disabled={busyAction !== null || loading}
+                onClick={() => void handleRotateToken()}
+              >
+                <RefreshCw className={busyAction === "rotate" ? "w-3.5 h-3.5 animate-spin" : "w-3.5 h-3.5"} />
+                Xoay
+              </Button>
+            </div>
+          </div>
+          <div className="break-all rounded-xl border border-white/[0.08] bg-agy-code px-3 py-2 font-mono text-xs text-zinc-200">
+            {revealedToken || status?.tokenFingerprint || "—"}
+          </div>
+        </div>
+
+        <div className="space-y-1">
+          <div className="flex items-center justify-between">
+            <label className="text-[11px] font-medium text-zinc-300">Prompt tạo Custom Connector (không chứa token)</label>
+            <Button
+              variant="coastal"
+              size="sm"
+              onClick={() => void copyText("prompt", setupPrompt, "prompt setup")}
+            >
+              {copiedKey === "prompt" ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
+              Copy Prompt
+            </Button>
+          </div>
+          <pre className="whitespace-pre-wrap rounded-xl border border-white/[0.08] bg-agy-code p-3 font-mono text-[11px] text-zinc-300">
+            {setupPrompt}
+          </pre>
+        </div>
+      </section>
+
+      {/* Section 3: Lease Status */}
+      <div className="space-y-2 rounded-xl border border-white/[0.08] bg-agy-surface p-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-medium text-zinc-200">Session Lease</span>
+            <span
+              className={
+                status?.lease.active
+                  ? "rounded-full bg-emerald-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
+                  : "rounded-full bg-zinc-700 px-2 py-0.5 text-[10px] font-semibold text-zinc-100"
+              }
+            >
+              {status?.lease.active ? "Đang mở" : "Đang khoá"}
+            </span>
+          </div>
+          {status?.lease.active && (
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={busyAction !== null}
+              onClick={() => void handleRevokeLease()}
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              Thu hồi Lease ngay
+            </Button>
+          )}
+        </div>
+        {status?.lease.active ? (
+          <div className="space-y-0.5 text-[11px] text-zinc-400">
+            <div>
+              Project:{" "}
+              <span className="font-mono text-zinc-200">
+                {status.lease.projectName || status.lease.projectPath}
+              </span>
+              {" · "}
+              {status.lease.writable ? "Cho phép sửa (cần duyệt)" : "Chỉ đọc"}
+            </div>
+            {status.lease.expiresAt && (
+              <div>
+                Hết hạn:{" "}
+                <span className="font-mono text-zinc-300">
+                  {new Date(status.lease.expiresAt).toLocaleTimeString()}
+                </span>
+              </div>
+            )}
+          </div>
+        ) : (
+          <p className="text-[11px] text-zinc-500">
+            Khi không có lượt chat Muse chạy, mọi lệnh <code className="font-mono text-zinc-400">tools/call</code> đều bị khoá kèm xác thực <code className="font-mono text-zinc-400">leaseToken</code> riêng từng lượt.
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function MuseSetupModal({
+  open,
+  onClose,
+  onNotify,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onNotify: NotifyFn;
+}) {
+  const [headerStatus, setHeaderStatus] = useState<MuseStatusPayload | null>(null);
+
+  return (
     <ModalShell
       open={open}
       onClose={onClose}
@@ -359,24 +629,25 @@ export function MuseSetupModal({
     >
       <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] px-4 py-3">
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
+          <img src={museLogo} alt="" className="w-4 h-4 shrink-0" />
           <span className="text-sm font-semibold text-zinc-100">Muse</span>
           <span
             className={
-              status?.authConfigured
+              headerStatus?.authConfigured
                 ? "rounded-full bg-emerald-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
                 : "rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
             }
           >
-            {status?.authConfigured ? "Đã nạp Cookie" : "Chưa có Cookie"}
+            {headerStatus?.authConfigured ? "Đã nạp Cookie" : "Chưa có Cookie"}
           </span>
           <span
             className={
-              status?.workerConnected
+              headerStatus?.workerConnected
                 ? "rounded-full bg-coastal-500 px-2 py-0.5 text-[10px] font-semibold text-white"
                 : "rounded-full bg-zinc-700 px-2 py-0.5 text-[10px] font-semibold text-zinc-100"
             }
           >
-            {status?.workerConnected ? "WS Online" : "WS Idle"}
+            {headerStatus?.workerConnected ? "WS Online" : "WS Idle"}
           </span>
         </div>
         <Button size="icon-sm" onClick={onClose} aria-label="Đóng">
@@ -384,213 +655,8 @@ export function MuseSetupModal({
         </Button>
       </div>
 
-      <div className="max-h-[75vh] space-y-4 overflow-y-auto p-4">
-        {/* Section 1: Noise-XX WS Worker */}
-        <section className="space-y-3 rounded-xl border border-white/[0.08] bg-agy-surface p-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-zinc-100">
-              1. Kết nối Noise-XX WS (không cần Extension)
-            </span>
-          </div>
-
-          <div className="space-y-1">
-            <label className="text-[11px] font-medium text-zinc-300">
-              Cookie (<code className="font-mono text-zinc-200">hatch_sess</code> hoặc chuỗi cookie đầy đủ)
-            </label>
-            <textarea
-              rows={2}
-              value={cookieInput}
-              onChange={(e) => setCookieInput(e.target.value)}
-              placeholder={
-                status?.authConfigured
-                  ? "Đã lưu cookie trên VPS (để trống nếu không đổi)"
-                  : "Dán hatch_sess=... vào đây"
-              }
-              className="w-full rounded-xl border border-white/[0.08] bg-agy-code px-3 py-2 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
-            />
-          </div>
-
-          <div className="space-y-1">
-            <label className="text-[11px] font-medium text-zinc-300">
-              Proxy URL {status?.proxyHost ? `(hiện tại: ${status.proxyHost})` : "(chưa đặt)"}
-            </label>
-            <input
-              type="password"
-              value={proxyInput}
-              onChange={(e) => {
-                setProxyInput(e.target.value);
-                setProxyDirty(true);
-              }}
-              placeholder="http://user:pass@host:port (để trống để xoá nếu đã sửa)"
-              className="w-full rounded-xl border border-white/[0.08] bg-agy-code px-3 py-2 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-agy-accent/40"
-            />
-          </div>
-
-          <div className="flex items-center gap-2 flex-wrap">
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={busyAction !== null || loading}
-              onClick={() => void handleSaveConfig()}
-            >
-              <Save className="w-3.5 h-3.5" />
-              Lưu cấu hình
-            </Button>
-            <Button
-              variant="coastal"
-              size="sm"
-              disabled={busyAction !== null || loading}
-              onClick={() => void handleTest()}
-            >
-              <PlugZap className={busyAction === "test" ? "w-3.5 h-3.5 animate-pulse" : "w-3.5 h-3.5"} />
-              Test kết nối
-            </Button>
-          </div>
-
-          {testResult && (
-            <div
-              className={
-                testResult.ok
-                  ? "text-[11px] text-emerald-400"
-                  : "text-[11px] text-rose-300"
-              }
-            >
-              {testResult.text}
-            </div>
-          )}
-        </section>
-
-        {/* Section 2: Remote MCP Connector */}
-        <section className="space-y-3 rounded-xl border border-white/[0.08] bg-agy-surface p-3">
-          <div className="text-xs font-semibold text-zinc-100">
-            2. Remote MCP Connector (<code className="font-mono text-coastal-300">k-studio</code>)
-          </div>
-
-          <div className="space-y-1">
-            <div className="flex items-center justify-between">
-              <label className="text-[11px] font-medium text-zinc-300">MCP Endpoint URL</label>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => void copyText("url", endpointUrl, "Endpoint URL")}
-              >
-                {copiedKey === "url" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                Copy URL
-              </Button>
-            </div>
-            <div className="break-all rounded-xl border border-white/[0.08] bg-agy-code px-3 py-2 font-mono text-xs text-zinc-200">
-              {endpointUrl}
-            </div>
-          </div>
-
-          <div className="space-y-1">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <label className="text-[11px] font-medium text-zinc-300">Bearer Token (nhập vào Secure Vault)</label>
-              <div className="flex items-center gap-1">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={busyAction !== null || loading}
-                  onClick={() => void handleRevealOrCopy(false)}
-                >
-                  {revealedToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  {revealedToken ? "Ẩn" : "Hiện"}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={busyAction !== null || loading}
-                  onClick={() => void handleRevealOrCopy(true)}
-                >
-                  {copiedKey === "token" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                  Copy
-                </Button>
-                <Button
-                  variant="danger"
-                  size="sm"
-                  disabled={busyAction !== null || loading}
-                  onClick={() => void handleRotateToken()}
-                >
-                  <RefreshCw className={busyAction === "rotate" ? "w-3.5 h-3.5 animate-spin" : "w-3.5 h-3.5"} />
-                  Xoay
-                </Button>
-              </div>
-            </div>
-            <div className="break-all rounded-xl border border-white/[0.08] bg-agy-code px-3 py-2 font-mono text-xs text-zinc-200">
-              {revealedToken || status?.tokenFingerprint || "—"}
-            </div>
-          </div>
-
-          <div className="space-y-1">
-            <div className="flex items-center justify-between">
-              <label className="text-[11px] font-medium text-zinc-300">Prompt tạo Custom Connector (không chứa token)</label>
-              <Button
-                variant="coastal"
-                size="sm"
-                onClick={() => void copyText("prompt", setupPrompt, "prompt setup")}
-              >
-                {copiedKey === "prompt" ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
-                Copy Prompt
-              </Button>
-            </div>
-            <pre className="whitespace-pre-wrap rounded-xl border border-white/[0.08] bg-agy-code p-3 font-mono text-[11px] text-zinc-300">
-              {setupPrompt}
-            </pre>
-          </div>
-        </section>
-
-        {/* Section 3: Lease Status */}
-        <div className="space-y-2 rounded-xl border border-white/[0.08] bg-agy-surface p-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-medium text-zinc-200">Session Lease</span>
-              <span
-                className={
-                  status?.lease.active
-                    ? "rounded-full bg-emerald-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
-                    : "rounded-full bg-zinc-700 px-2 py-0.5 text-[10px] font-semibold text-zinc-100"
-                }
-              >
-                {status?.lease.active ? "Đang mở" : "Đang khoá"}
-              </span>
-            </div>
-            {status?.lease.active && (
-              <Button
-                variant="danger"
-                size="sm"
-                disabled={busyAction !== null}
-                onClick={() => void handleRevokeLease()}
-              >
-                <ShieldAlert className="w-3.5 h-3.5" />
-                Thu hồi Lease ngay
-              </Button>
-            )}
-          </div>
-          {status?.lease.active ? (
-            <div className="space-y-0.5 text-[11px] text-zinc-400">
-              <div>
-                Project:{" "}
-                <span className="font-mono text-zinc-200">
-                  {status.lease.projectName || status.lease.projectPath}
-                </span>
-                {" · "}
-                {status.lease.writable ? "Cho phép sửa (cần duyệt)" : "Chỉ đọc"}
-              </div>
-              {status.lease.expiresAt && (
-                <div>
-                  Hết hạn:{" "}
-                  <span className="font-mono text-zinc-300">
-                    {new Date(status.lease.expiresAt).toLocaleTimeString()}
-                  </span>
-                </div>
-              )}
-            </div>
-          ) : (
-            <p className="text-[11px] text-zinc-500">
-              Khi không có lượt chat Muse chạy, mọi lệnh <code className="font-mono text-zinc-400">tools/call</code> đều bị khoá kèm xác thực <code className="font-mono text-zinc-400">leaseToken</code> riêng từng lượt.
-            </p>
-          )}
-        </div>
+      <div className="max-h-[75vh] overflow-y-auto p-4">
+        <MuseSettingsCard active={open} onNotify={onNotify} onStatusChange={setHeaderStatus} />
       </div>
     </ModalShell>
   );

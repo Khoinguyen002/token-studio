@@ -1692,6 +1692,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
 
   const resolveSessionModelLabel = useCallback(
     (s: SessionSummary): string => {
+      if (s.adapterId === "muse") return "Muse Web";
       if (!s.model) return "";
       const adapter = normalizeDefaultAdapter(s.adapterId);
       const meta = findUnifiedModel(providerModelsCatalog, adapter, s.model);

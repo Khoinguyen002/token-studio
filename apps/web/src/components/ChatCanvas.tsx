@@ -90,6 +90,7 @@ import {
   collectClaudeCodeModels,
   collectOpenAiCompatModels,
   normalizeDefaultAdapter,
+  normalizeDisplayAdapter,
   providerDisplayName,
   resolveClaudeProfileModels,
   resolveOpenAiCompatProfileModels,
@@ -2685,8 +2686,8 @@ export function ChatCanvas({
               )}
               {session.turns.map((turn, idx) => {
                 const prevTurn = idx > 0 ? session.turns[idx - 1] : null;
-                const prevFamily = prevTurn ? normalizeDefaultAdapter(prevTurn.adapterId) : null;
-                const turnFamily = normalizeDefaultAdapter(turn.adapterId);
+                const prevFamily = prevTurn ? normalizeDisplayAdapter(prevTurn.adapterId) : null;
+                const turnFamily = normalizeDisplayAdapter(turn.adapterId);
                 const switchedProviderFromPrev = Boolean(prevFamily && prevFamily !== turnFamily);
                 const isLastTurn = idx === session.turns.length - 1;
                 const isHistorical =

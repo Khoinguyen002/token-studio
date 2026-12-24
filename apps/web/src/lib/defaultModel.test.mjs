@@ -11,7 +11,9 @@ import {
   collectClaudeCodeModels,
   collectOpenAiCompatModels,
   formatDefaultModelSummary,
+  normalizeDisplayAdapter,
   normalizePermissionModeForAdapter,
+  providerDisplayName,
   resolveClaudeProfile,
   resolveClaudeProfileModels,
   resolveEffectiveDefaultSelection,
@@ -623,4 +625,9 @@ test("Duplicate model ID across profiles preserves per-profile effort levels and
     providerId: "stali",
   });
   assert.equal(normalizeCanonicalEffort("max", staliEffective, { modelId: "glm-5.4", engine: "codex", providerId: "stali" }), "high");
+});
+
+test("normalizeDisplayAdapter and providerDisplayName preserve muse", () => {
+  assert.equal(normalizeDisplayAdapter("muse"), "muse");
+  assert.equal(providerDisplayName("muse"), "Muse");
 });

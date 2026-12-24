@@ -67,7 +67,7 @@ const LogInspectorModal = lazyWithRetry(() =>
   import("./LogInspectorModal").then((m) => ({ default: m.LogInspectorModal })),
 );
 
-export type RuntimeProviderTab = "agy-acp" | "codex-openai" | "claude-code" | "codex";
+export type RuntimeProviderTab = "agy-acp" | "codex-openai" | "claude-code" | "codex" | "muse";
 
 export type SettingsDomainSubTab =
   | "general"

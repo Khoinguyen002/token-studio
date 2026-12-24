@@ -1,5 +1,6 @@
 import antigravityLogo from "@lobehub/icons-static-svg/icons/antigravity-color.svg";
 import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
+import museLogo from "@lobehub/icons-static-svg/icons/muse-color.svg";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import { ChevronDown, Loader2, RefreshCw } from "lucide-react";
 import { cn } from "../lib/cn";
@@ -9,6 +10,7 @@ import {
   resolveThinkingForUnifiedModel,
   type ComposerAdapterId,
   type DefaultModelSelection,
+  type DisplayAdapterId,
   type ProviderModelsCatalog,
 } from "../lib/defaultModel";
 
@@ -32,9 +34,12 @@ export function DefaultProviderLogo({
   adapterId,
   className = "size-3.5 shrink-0",
 }: {
-  adapterId: ComposerAdapterId;
+  adapterId: DisplayAdapterId;
   className?: string;
 }) {
+  if (adapterId === "muse") {
+    return <img src={museLogo} alt="" className={className} />;
+  }
   if (adapterId === "codex-openai" || adapterId === "codex") {
     return (
       <span
