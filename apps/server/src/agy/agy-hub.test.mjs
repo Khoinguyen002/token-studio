@@ -84,6 +84,7 @@ test("agy/hub-env: isolated settings, Pure Hub deny rules, env stripping, MCP sp
     assert.ok(cfg.permissions.deny.includes("execute_url(*)"));
     assert.ok(cfg.permissions.allow.includes("mcp(studio_node/*)"));
     assert.ok(cfg.permissions.allow.includes("mcp(studio_tasks/*)"));
+    assert.ok(cfg.permissions.allow.includes("mcp(studio_todo/*)"));
 
     // Preserve user keys while keeping deny rules enforced and migrating legacy bare mcp(...) rules
     fs.writeFileSync(
@@ -152,8 +153,9 @@ test("agy/hub-env: isolated settings, Pure Hub deny rules, env stripping, MCP sp
     assert.equal(resolveSafeHubBrainArtifactPath(agyHome, path.join(brainDir, "../../settings.json")), null);
 
     // Pure Hub permission classification
-    const allowedMcp = new Set(["studio_node", "studio_tasks", "context7"]);
+    const allowedMcp = new Set(["studio_node", "studio_tasks", "studio_todo", "context7"]);
     assert.equal(classifyHubAgyPermission(agyHome, {}, "studio_node:node_read", allowedMcp), "allow");
+    assert.equal(classifyHubAgyPermission(agyHome, {}, "studio_todo:todo_write", allowedMcp), "allow");
     assert.equal(classifyHubAgyPermission(agyHome, {}, "context7:query-docs", allowedMcp), "allow");
     // Real agy acp call_mcp_tool payloads (kind="execute", title="MCP Tool <name>", rawInput={ServerName,ToolName,Arguments})
     assert.equal(

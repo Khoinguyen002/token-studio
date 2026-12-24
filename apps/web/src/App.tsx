@@ -2275,6 +2275,31 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           return Boolean(res);
         }}
         queue={activeSession ? studio.queueBySession[activeSession.id] ?? [] : []}
+        todos={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (studio.todosBySession[activeSession.id] ?? [])
+            : []
+        }
+        onAddTodo={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (content) => studio.addSessionTodo(activeSession.id, content)
+            : undefined
+        }
+        onUpdateTodo={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (todoId, patch) => studio.updateSessionTodo(activeSession.id, todoId, patch)
+            : undefined
+        }
+        onDeleteTodo={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (todoId) => studio.deleteSessionTodo(activeSession.id, todoId)
+            : undefined
+        }
+        onClearTodos={
+          activeSession && activeSession.id !== DRAFT_SESSION_ID
+            ? (scope) => studio.clearSessionTodos(activeSession.id, scope)
+            : undefined
+        }
         pendingSendNow={
           activeSession ? studio.pendingSendNowBySession[activeSession.id] ?? null : null
         }

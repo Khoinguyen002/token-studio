@@ -71,7 +71,9 @@ import type {
   SessionDetail,
   SessionKind,
   SessionSummary,
+  SessionTodoItem,
   SessionTurnsPage,
+  TodoStatus,
   StartTurnResult,
   SetDefaultClaudeCodeProfileBody,
   SetDefaultOpenAiCompatProfileBody,
@@ -950,6 +952,8 @@ export const api = {
         filePath: string;
         enabled: boolean;
         loadMode: ExtensionLoadMode;
+        builtin?: boolean;
+        editable?: boolean;
       };
     }>(`/api/extensions/global/rules/${encodeURIComponent(name)}`),
   saveGlobalRule: (payload: {
@@ -1590,6 +1594,37 @@ export const api = {
     requestJson<{ ok: boolean; cache: TtsCacheStats }>("/api/tts/cache", {
       method: "DELETE",
     }),
+  listSessionTodos: (sessionId: string) =>
+    requestJson<{ items: SessionTodoItem[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/todos`,
+    ),
+  createSessionTodo: (
+    sessionId: string,
+    payload: { content: string; status?: TodoStatus; note?: string },
+  ) =>
+    requestJson<{ item: SessionTodoItem; items: SessionTodoItem[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/todos`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  updateSessionTodo: (
+    sessionId: string,
+    todoId: string,
+    payload: { content?: string; status?: TodoStatus; note?: string | null; position?: number },
+  ) =>
+    requestJson<{ item: SessionTodoItem; items: SessionTodoItem[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/todos/${encodeURIComponent(todoId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) },
+    ),
+  deleteSessionTodo: (sessionId: string, todoId: string) =>
+    requestJson<{ ok: boolean; deleted: boolean; items: SessionTodoItem[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/todos/${encodeURIComponent(todoId)}`,
+      { method: "DELETE" },
+    ),
+  clearSessionTodos: (sessionId: string, scope: "completed" | "all" = "all") =>
+    requestJson<{ removed: number; items: SessionTodoItem[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/todos?scope=${encodeURIComponent(scope)}`,
+      { method: "DELETE" },
+    ),
 };
 
 export interface TtsAudioResult {

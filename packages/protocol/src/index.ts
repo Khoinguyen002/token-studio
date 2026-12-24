@@ -6,6 +6,7 @@ export * from "./workspace.js";
 export * from "./sessions.js";
 export * from "./logs.js";
 export * from "./tasks.js";
+export * from "./todos.js";
 export * from "./extensions.js";
 export * from "./nodes.js";
 export * from "./agy.js";

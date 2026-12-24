@@ -3,7 +3,26 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 22;
+const CURRENT_SCHEMA_VERSION = 23;
+
+function ensureSessionTodosTable(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS session_todos (
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      id TEXT NOT NULL,
+      content TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      note TEXT,
+      position INTEGER NOT NULL DEFAULT 0,
+      source_turn_seq INTEGER,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (session_id, id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_session_todos_session_pos
+      ON session_todos(session_id, position, created_at);
+  `);
+}
 
 const SELF_HISTORY_TOOL_RE =
   /(?:^|:)(?:conversation_(?:search|read_turn)|search_conversations|get_conversation|read_conversation_turn)$/i;
@@ -751,6 +770,10 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
         backfillLegacyCodexExternalAccountId(db);
       }
 
+      if (currentVersion < 23) {
+        ensureSessionTodosTable(db);
+      }
+
       db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
     });
   }
@@ -779,6 +802,7 @@ export function openStudioDatabase(dbPath: string): DatabaseSync {
   ensureExternalSessionOwnerColumns(db);
   ensureSubagentColumns(db);
   ensureTurnsFtsTable(db);
+  ensureSessionTodosTable(db);
   repairLocalProjectScratchWorkDirs(db);
 
   const projCols = db.prepare("PRAGMA table_info(projects)").all() as Array<{ name?: string }>;

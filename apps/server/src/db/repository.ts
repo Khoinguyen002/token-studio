@@ -23,6 +23,8 @@ import type {
   ScheduledJobKind,
   ScheduledJobStatus,
   ScheduledJobSummary,
+  SessionTodoItem,
+  TodoStatus,
   TurnStatus,
   TurnTrigger,
   UsageMetrics,
@@ -2211,5 +2213,402 @@ export class StudioRepository {
       .prepare(`SELECT * FROM scheduled_jobs WHERE status = 'active' ORDER BY created_at ASC`)
       .all() as unknown as RawScheduledJobRow[];
     return rows.map(mapScheduledJobRow);
+  }
+
+  // ---- Session Todos ----
+
+  private nextSessionTodoId(usedIds: Set<string>): string {
+    let maxNum = 0;
+    for (const id of usedIds) {
+      const m = /^t(\d+)$/i.exec(id);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n > maxNum) maxNum = n;
+      }
+    }
+    let next = maxNum + 1;
+    while (usedIds.has(`t${next}`)) next += 1;
+    const id = `t${next}`;
+    usedIds.add(id);
+    return id;
+  }
+
+  listSessionTodos(sessionId: string): SessionTodoItem[] {
+    const rows = this.db
+      .prepare(
+        `SELECT session_id, id, content, status, note, position, source_turn_seq, created_at, updated_at
+         FROM session_todos
+         WHERE session_id = ?
+         ORDER BY position ASC, created_at ASC`,
+      )
+      .all(sessionId) as unknown as Array<{
+      id: string;
+      content: string;
+      status: TodoStatus;
+      note: string | null;
+      position: number;
+      source_turn_seq: number | null;
+      created_at: number;
+      updated_at: number;
+    }>;
+    return rows.map((row) => ({
+      id: String(row.id),
+      content: String(row.content),
+      status: row.status as TodoStatus,
+      ...(row.note ? { note: String(row.note) } : {}),
+      position: Number(row.position),
+      sourceTurnSeq: row.source_turn_seq === null ? null : Number(row.source_turn_seq),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    }));
+  }
+
+  replaceSessionTodos(
+    sessionId: string,
+    items: Array<{
+      id?: string;
+      content: string;
+      status?: TodoStatus;
+      note?: string | null;
+      sourceTurnSeq?: number | null;
+    }>,
+  ): SessionTodoItem[] {
+    if (items.length > 100) {
+      throw new Error("Todo checklist cannot exceed 100 items per session.");
+    }
+    return withTransaction(this.db, () => {
+      const now = Date.now();
+      const existing = this.listSessionTodos(sessionId);
+      const existingById = new Map(existing.map((it) => [it.id, it]));
+      const usedIds = new Set<string>();
+      for (const raw of items) {
+        const cleanId = raw.id?.trim();
+        if (cleanId) usedIds.add(cleanId);
+      }
+
+      const seenInBatch = new Set<string>();
+      const normalized: Array<{
+        id: string;
+        content: string;
+        status: TodoStatus;
+        note: string | null;
+        position: number;
+        sourceTurnSeq: number | null;
+        createdAt: number;
+        updatedAt: number;
+      }> = [];
+
+      for (const raw of items) {
+        const content = raw.content.trim();
+        if (!content) {
+          throw new Error("Todo item content cannot be empty.");
+        }
+        let id = raw.id?.trim() || "";
+        if (!id) {
+          id = this.nextSessionTodoId(usedIds);
+        }
+        if (seenInBatch.has(id)) {
+          throw new Error(`Duplicate todo item id: ${id}`);
+        }
+        seenInBatch.add(id);
+        const prev = existingById.get(id);
+        const nextNote =
+          raw.note === null
+            ? null
+            : raw.note !== undefined
+              ? raw.note.trim() || null
+              : (prev?.note ?? null);
+        normalized.push({
+          id,
+          content: content.slice(0, 500),
+          status: raw.status ?? prev?.status ?? "pending",
+          note: nextNote ? nextNote.slice(0, 500) : null,
+          position: normalized.length,
+          sourceTurnSeq: prev ? (prev.sourceTurnSeq ?? null) : (raw.sourceTurnSeq ?? null),
+          createdAt: prev ? prev.createdAt : now,
+          updatedAt: now,
+        });
+      }
+
+      this.db.prepare(`DELETE FROM session_todos WHERE session_id = ?`).run(sessionId);
+      const insertStmt = this.db.prepare(
+        `INSERT INTO session_todos (
+           session_id, id, content, status, note, position, source_turn_seq, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const it of normalized) {
+        insertStmt.run(
+          sessionId,
+          it.id,
+          it.content,
+          it.status,
+          it.note,
+          it.position,
+          it.sourceTurnSeq,
+          it.createdAt,
+          it.updatedAt,
+        );
+      }
+      return this.listSessionTodos(sessionId);
+    });
+  }
+
+  mergeSessionTodos(
+    sessionId: string,
+    items: Array<{
+      id?: string;
+      content?: string;
+      status?: TodoStatus;
+      note?: string | null;
+      sourceTurnSeq?: number | null;
+    }> = [],
+    removeIds: string[] = [],
+  ): SessionTodoItem[] {
+    return withTransaction(this.db, () => {
+      const now = Date.now();
+      const removeSet = new Set(removeIds.map((r) => r.trim()).filter(Boolean));
+      const list = this.listSessionTodos(sessionId)
+        .filter((it) => !removeSet.has(it.id))
+        .map((it) => ({ ...it }));
+      const byId = new Map(list.map((it) => [it.id, it]));
+      const usedIds = new Set(list.map((it) => it.id));
+
+      for (const raw of items) {
+        const cleanId = raw.id?.trim() || "";
+        const existing = cleanId ? byId.get(cleanId) : undefined;
+        if (existing) {
+          if (raw.content !== undefined) {
+            const trimmed = raw.content.trim();
+            if (!trimmed) {
+              throw new Error(`Todo item "${existing.id}" content cannot be empty.`);
+            }
+            existing.content = trimmed.slice(0, 500);
+          }
+          if (raw.status !== undefined) {
+            existing.status = raw.status;
+          }
+          if (raw.note !== undefined) {
+            const trimmedNote = raw.note === null ? "" : raw.note.trim();
+            if (trimmedNote) {
+              existing.note = trimmedNote.slice(0, 500);
+            } else {
+              delete existing.note;
+            }
+          }
+          existing.updatedAt = now;
+        } else {
+          const content = raw.content?.trim() ?? "";
+          if (!content) {
+            throw new Error(
+              cleanId
+                ? `New todo item "${cleanId}" requires non-empty content.`
+                : "New todo item requires non-empty content.",
+            );
+          }
+          const id = cleanId && !usedIds.has(cleanId) ? cleanId : this.nextSessionTodoId(usedIds);
+          usedIds.add(id);
+          const trimmedNote = raw.note === null ? "" : (raw.note?.trim() ?? "");
+          const created: SessionTodoItem = {
+            id,
+            content: content.slice(0, 500),
+            status: raw.status ?? "pending",
+            ...(trimmedNote ? { note: trimmedNote.slice(0, 500) } : {}),
+            position: list.length,
+            sourceTurnSeq: raw.sourceTurnSeq ?? null,
+            createdAt: now,
+            updatedAt: now,
+          };
+          list.push(created);
+          byId.set(id, created);
+        }
+      }
+
+      if (list.length > 100) {
+        throw new Error("Todo checklist cannot exceed 100 items per session.");
+      }
+
+      this.db.prepare(`DELETE FROM session_todos WHERE session_id = ?`).run(sessionId);
+      const insertStmt = this.db.prepare(
+        `INSERT INTO session_todos (
+           session_id, id, content, status, note, position, source_turn_seq, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      list.forEach((it, idx) => {
+        insertStmt.run(
+          sessionId,
+          it.id,
+          it.content,
+          it.status,
+          it.note ?? null,
+          idx,
+          it.sourceTurnSeq ?? null,
+          it.createdAt,
+          it.updatedAt,
+        );
+      });
+      return this.listSessionTodos(sessionId);
+    });
+  }
+
+  addSessionTodo(
+    sessionId: string,
+    input: {
+      content: string;
+      status?: TodoStatus;
+      note?: string | null;
+      sourceTurnSeq?: number | null;
+    },
+  ): { item: SessionTodoItem; items: SessionTodoItem[] } {
+    return withTransaction(this.db, () => {
+      const content = input.content.trim();
+      if (!content) {
+        throw new Error("Todo item content cannot be empty.");
+      }
+      const existing = this.listSessionTodos(sessionId);
+      if (existing.length >= 100) {
+        throw new Error("Todo checklist cannot exceed 100 items per session.");
+      }
+      const usedIds = new Set(existing.map((it) => it.id));
+      const id = this.nextSessionTodoId(usedIds);
+      const now = Date.now();
+      const note = input.note ? input.note.trim().slice(0, 500) || null : null;
+      const position = existing.length;
+      this.db
+        .prepare(
+          `INSERT INTO session_todos (
+             session_id, id, content, status, note, position, source_turn_seq, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          sessionId,
+          id,
+          content.slice(0, 500),
+          input.status ?? "pending",
+          note,
+          position,
+          input.sourceTurnSeq ?? null,
+          now,
+          now,
+        );
+      const items = this.listSessionTodos(sessionId);
+      const item = items.find((it) => it.id === id)!;
+      return { item, items };
+    });
+  }
+
+  updateSessionTodo(
+    sessionId: string,
+    todoId: string,
+    patch: {
+      content?: string;
+      status?: TodoStatus;
+      note?: string | null;
+      position?: number;
+    },
+  ): { item: SessionTodoItem | null; items: SessionTodoItem[] } {
+    return withTransaction(this.db, () => {
+      const list = this.listSessionTodos(sessionId);
+      const idx = list.findIndex((it) => it.id === todoId);
+      if (idx < 0) {
+        return { item: null, items: list };
+      }
+      const target = { ...list[idx]! };
+      if (patch.content !== undefined) {
+        const trimmed = patch.content.trim();
+        if (!trimmed) {
+          throw new Error("Todo item content cannot be empty.");
+        }
+        target.content = trimmed.slice(0, 500);
+      }
+      if (patch.status !== undefined) {
+        target.status = patch.status;
+      }
+      if (patch.note !== undefined) {
+        const trimmedNote = patch.note === null ? "" : patch.note.trim();
+        if (trimmedNote) {
+          target.note = trimmedNote.slice(0, 500);
+        } else {
+          delete target.note;
+        }
+      }
+      target.updatedAt = Date.now();
+
+      const nextList = list.slice();
+      if (patch.position !== undefined) {
+        nextList.splice(idx, 1);
+        const targetPos = Math.max(0, Math.min(nextList.length, Math.floor(patch.position)));
+        nextList.splice(targetPos, 0, target);
+      } else {
+        nextList[idx] = target;
+      }
+
+      const updateStmt = this.db.prepare(
+        `UPDATE session_todos
+         SET content = ?, status = ?, note = ?, position = ?, updated_at = ?
+         WHERE session_id = ? AND id = ?`,
+      );
+      nextList.forEach((it, pos) => {
+        updateStmt.run(
+          it.content,
+          it.status,
+          it.note ?? null,
+          pos,
+          it.id === todoId ? target.updatedAt : it.updatedAt,
+          sessionId,
+          it.id,
+        );
+      });
+      const items = this.listSessionTodos(sessionId);
+      return { item: items.find((it) => it.id === todoId) ?? null, items };
+    });
+  }
+
+  deleteSessionTodo(
+    sessionId: string,
+    todoId: string,
+  ): { deleted: boolean; items: SessionTodoItem[] } {
+    return withTransaction(this.db, () => {
+      const info = this.db
+        .prepare(`DELETE FROM session_todos WHERE session_id = ? AND id = ?`)
+        .run(sessionId, todoId);
+      const deleted = Number(info.changes ?? 0) > 0;
+      const items = this.listSessionTodos(sessionId);
+      if (deleted) {
+        const updatePos = this.db.prepare(
+          `UPDATE session_todos SET position = ? WHERE session_id = ? AND id = ?`,
+        );
+        items.forEach((it, idx) => {
+          if (it.position !== idx) updatePos.run(idx, sessionId, it.id);
+        });
+      }
+      return { deleted, items: deleted ? this.listSessionTodos(sessionId) : items };
+    });
+  }
+
+  clearSessionTodos(
+    sessionId: string,
+    scope: "all" | "completed",
+  ): { removed: number; items: SessionTodoItem[] } {
+    return withTransaction(this.db, () => {
+      const info =
+        scope === "completed"
+          ? this.db
+              .prepare(
+                `DELETE FROM session_todos WHERE session_id = ? AND status IN ('done', 'cancelled')`,
+              )
+              .run(sessionId)
+          : this.db.prepare(`DELETE FROM session_todos WHERE session_id = ?`).run(sessionId);
+      const removed = Number(info.changes ?? 0);
+      const items = this.listSessionTodos(sessionId);
+      if (removed > 0 && scope === "completed") {
+        const updatePos = this.db.prepare(
+          `UPDATE session_todos SET position = ? WHERE session_id = ? AND id = ?`,
+        );
+        items.forEach((it, idx) => {
+          if (it.position !== idx) updatePos.run(idx, sessionId, it.id);
+        });
+      }
+      return { removed, items: removed > 0 ? this.listSessionTodos(sessionId) : items };
+    });
   }
 }

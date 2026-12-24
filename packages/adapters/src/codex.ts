@@ -447,7 +447,8 @@ export class CodexAdapter implements AgentEngine {
           srv.name === "studio_tasks" ||
           srv.name === "studio_node" ||
           srv.name === "studio_conversations" ||
-          srv.name === "studio_subagent"
+          srv.name === "studio_subagent" ||
+          srv.name === "studio_todo"
         ) {
           continue;
         }
@@ -484,6 +485,14 @@ export class CodexAdapter implements AgentEngine {
       args.push(
         "-c",
         `mcp_servers.studio_subagent={url="${escapedSubUrl}",bearer_token_env_var="${subEnvVar}",tools={list_subagent_models={approval_mode="approve"},spawn_subagent={approval_mode="approve"},send_to_subagent={approval_mode="approve"},list_subagents={approval_mode="approve"},read_subagent={approval_mode="approve"},wait_subagent={approval_mode="approve"},stop_subagent={approval_mode="approve"},close_subagent={approval_mode="approve"},message_parent={approval_mode="approve"}}}`,
+      );
+    }
+    if (input.todoMcp) {
+      const escapedTodoUrl = input.todoMcp.url.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const todoEnvVar = input.todoMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
+      args.push(
+        "-c",
+        `mcp_servers.studio_todo={url="${escapedTodoUrl}",bearer_token_env_var="${todoEnvVar}",tools={todo_list={approval_mode="approve"},todo_write={approval_mode="approve"}}}`,
       );
     }
     if (input.nodeMcp) {
@@ -541,6 +550,9 @@ export class CodexAdapter implements AgentEngine {
     }
     if (input.subagentMcp) {
       childEnv[input.subagentMcp.envVarName] = input.subagentMcp.bearerToken;
+    }
+    if (input.todoMcp) {
+      childEnv[input.todoMcp.envVarName] = input.todoMcp.bearerToken;
     }
     if (input.nodeMcp) {
       childEnv[input.nodeMcp.envVarName] = input.nodeMcp.bearerToken;

@@ -27,6 +27,7 @@ import {
   type RevertSessionResult,
   type SessionDetail,
   type SessionSummary,
+  type SessionTodoItem,
   type StartTurnResult,
   type StoredPermissionEvent,
   type StoredToolTrace,
@@ -66,6 +67,7 @@ import type { WakeupDispatcher } from "../tasks/wakeup-dispatcher.js";
 import type { ConversationsMcpServer } from "../conversations/mcp-server.js";
 import type { SubagentManager } from "../subagents/manager.js";
 import type { SubagentMcpServer } from "../subagents/mcp-server.js";
+import type { TodoMcpServer } from "../todos/mcp-server.js";
 
 export interface SessionObservability {
   store: LogStore;
@@ -83,6 +85,7 @@ export interface SessionTaskServices {
   extMcpProxy?: import("../extensions/mcp-proxy.js").ExtMcpProxy;
   conversationsMcpServer?: ConversationsMcpServer;
   subagentMcpServer?: SubagentMcpServer;
+  todoMcpServer?: TodoMcpServer;
   subagentManager?: SubagentManager;
   sfClient?: import("../nodes/sf-client.js").SfClient;
   agyManager?: import("../agy/runtime-manager.js").AgyAcpRuntimeManager;
@@ -205,6 +208,76 @@ function conversationsPromptBlock(): string {
     "- Prefer these tools instead of writing ad-hoc SQLite queries or scripts against `studio.db` when inspecting, checking, or reviewing other conversations by ID or topic.",
     "- Supports full session UUIDs or unambiguous >=6-char ID prefixes, plus FTS5 keyword search across prompts, responses, errors, and tool calls.",
   ].join("\n");
+}
+
+function todoPromptBlock(): string {
+  return [
+    "[SESSION TODO CHECKLIST (studio_todo MCP)]",
+    "You have MCP tools under `studio_todo` (`todo_list`, `todo_write`) backed by Hub SQLite for THIS session (survives turns, queues, compaction, provider switches, and works in `plan` mode).",
+    "- Use `todo_write` (`mode=\"merge\"` default or `\"replace\"`) to track multi-request or multi-step work so nothing gets forgotten. Open items are auto-injected on subsequent turns.",
+  ].join("\n");
+}
+
+export function formatActiveTodosTurnBlock(
+  items: SessionTodoItem[],
+  opts?: { mode?: "eager" | "lazy" | "readonly" },
+): string {
+  const openItems = items.filter(
+    (it) => it.status === "pending" || it.status === "in_progress" || it.status === "blocked",
+  );
+  if (openItems.length === 0) return "";
+
+  const doneCount = items.filter((it) => it.status === "done").length;
+  const cancelledCount = items.filter((it) => it.status === "cancelled").length;
+  const statusIcon = (status: SessionTodoItem["status"]): string => {
+    if (status === "done") return "[x]";
+    if (status === "in_progress") return "[~]";
+    if (status === "blocked") return "[!]";
+    if (status === "cancelled") return "[-]";
+    return "[ ]";
+  };
+
+  let visible = items;
+  let omittedCompletedCount = 0;
+  if (items.length > 25) {
+    const completedItems = items
+      .filter((it) => it.status === "done" || it.status === "cancelled")
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const keepCompletedIds = new Set(completedItems.slice(0, 5).map((it) => it.id));
+    omittedCompletedCount = Math.max(0, completedItems.length - keepCompletedIds.size);
+    visible = items.filter(
+      (it) =>
+        it.status === "pending" ||
+        it.status === "in_progress" ||
+        it.status === "blocked" ||
+        keepCompletedIds.has(it.id),
+    );
+  }
+
+  const lines: string[] = [
+    `[ACTIVE TODO CHECKLIST (${doneCount}/${items.length} done, ${openItems.length} open${cancelledCount > 0 ? `, ${cancelledCount} cancelled` : ""})]`,
+  ];
+  for (const it of visible) {
+    const notePart = it.note ? ` — ${it.note}` : "";
+    lines.push(`- ${statusIcon(it.status)} ${it.id}: ${it.content} (${it.status})${notePart}`);
+  }
+  if (omittedCompletedCount > 0) {
+    lines.push(`(+${omittedCompletedCount} earlier completed items omitted)`);
+  }
+
+  const mode = opts?.mode ?? "eager";
+  if (mode === "eager") {
+    lines.push(
+      "Update via `studio_todo:todo_write` (`mode=\"merge\"` to update statuses/notes or append new requests without dropping open items).",
+    );
+  } else if (mode === "lazy") {
+    lines.push(
+      "Update via `studio_mcp:mcp_call_tool` (`server=\"studio_todo\"`, `tool=\"todo_write\"`, `arguments={mode:\"merge\",items:[...]}`) without dropping open items.",
+    );
+  } else {
+    lines.push("Tracked by the user in this session (studio_todo MCP is unavailable/disabled for this turn).");
+  }
+  return lines.join("\n");
 }
 
 function subagentPromptBlock(session: SessionSummary): string {
@@ -2914,10 +2987,12 @@ export class AgentSessionManager {
     let extMcp: import("@studio/protocol").ExtMcpTurnConfig | undefined;
     let conversationsMcp: import("@studio/protocol").ConversationsMcpConfig | undefined;
     let subagentMcp: import("@studio/protocol").SubagentMcpConfig | undefined;
+    let todoMcp: import("@studio/protocol").TodoMcpConfig | undefined;
     let lazyTaskMcp: import("@studio/protocol").TaskMcpConfig | undefined;
     let lazyNodeMcp: import("@studio/protocol").NodeMcpConfig | undefined;
     let lazyConversationsMcp: import("@studio/protocol").ConversationsMcpConfig | undefined;
     let lazySubagentMcp: import("@studio/protocol").SubagentMcpConfig | undefined;
+    let lazyTodoMcp: import("@studio/protocol").TodoMcpConfig | undefined;
     const claudeCreds =
       params.adapterId === "claude-code"
         ? (this.taskServices?.claudeCodeService?.getTurnCredentials(resolvedAccountId) ?? undefined)
@@ -3216,6 +3291,9 @@ export class AgentSessionManager {
       if (useHubMcp && this.taskServices?.subagentMcpServer) {
         availableBuiltins.push("studio_subagent");
       }
+      if (useHubMcp && this.taskServices?.todoMcpServer) {
+        availableBuiltins.push("studio_todo");
+      }
       const forceEagerBuiltins: string[] =
         session.sessionType === "sub" ? ["studio_subagent"] : [];
 
@@ -3374,6 +3452,29 @@ export class AgentSessionManager {
         }
       }
 
+      if (
+        useHubMcp &&
+        this.taskServices?.todoMcpServer &&
+        !isBuiltinDisabled("studio_todo")
+      ) {
+        const canEager = isBuiltinActive("studio_todo");
+        const canLazy = hasLazyBridge && lazyBuiltinMeta.has("studio_todo");
+        if (canEager || canLazy) {
+          const todoCfg = this.taskServices.todoMcpServer.registerTurnToken({
+            sessionId: session.id,
+            turnId,
+            turnSeq: storedTurn.seq,
+            turnGate: rt.toolGate,
+          });
+          if (canEager) {
+            todoMcp = todoCfg;
+          } else {
+            lazyTodoMcp = todoCfg;
+            pushLazyBuiltin("studio_todo", todoCfg.url, todoCfg.bearerToken);
+          }
+        }
+      }
+
       if (hasLazyBridge && this.taskServices?.extMcpProxy) {
         extMcp = this.taskServices.extMcpProxy.registerTurnToken({
           sessionId: session.id,
@@ -3417,6 +3518,7 @@ export class AgentSessionManager {
           : "",
         conversationsMcp ? conversationsPromptBlock() : "",
         subagentMcp ? subagentPromptBlock(session) : "",
+        todoMcp ? todoPromptBlock() : "",
         resolvedExt.systemPromptAddition.trim(),
       ]
         .filter(Boolean)
@@ -3498,8 +3600,17 @@ export class AgentSessionManager {
 
       const compaction = this.repo.getSessionCompactionState(session.id);
       const turnExtensionPrefix = resolvedExt.turnPromptPrefix.trim();
-      const userTurnPrompt = turnExtensionPrefix
-        ? `${turnExtensionPrefix}\n\n[USER MESSAGE]\n${params.prompt}`
+      const activeTodosBlock = formatActiveTodosTurnBlock(
+        this.repo.listSessionTodos(session.id),
+        {
+          mode: todoMcp ? "eager" : lazyTodoMcp ? "lazy" : "readonly",
+        },
+      );
+      const combinedTurnPrefix = [turnExtensionPrefix, activeTodosBlock]
+        .filter(Boolean)
+        .join("\n\n");
+      const userTurnPrompt = combinedTurnPrefix
+        ? `${combinedTurnPrefix}\n\n[USER MESSAGE]\n${params.prompt}`
         : params.prompt;
       let adapterPrompt = absorbedWakeup ? `${absorbedWakeup}\n\n${userTurnPrompt}` : userTurnPrompt;
       if (!externalSessionId && compaction?.summary) {
@@ -3633,6 +3744,7 @@ export class AgentSessionManager {
             extMcp,
             conversationsMcp,
             subagentMcp,
+            todoMcp,
             prompt: promptText,
             model: params.model,
             thinkingLevel: resolvedThinkingLevel,
@@ -3775,6 +3887,7 @@ export class AgentSessionManager {
           extMcp,
           conversationsMcp,
           subagentMcp,
+          todoMcp,
           mcpServers: resolvedExt.mcpServers,
         },
         adapterEmit,
@@ -3839,6 +3952,12 @@ export class AgentSessionManager {
       }
       if (lazySubagentMcp && this.taskServices?.subagentMcpServer) {
         this.taskServices.subagentMcpServer.revokeTurnToken(lazySubagentMcp.bearerToken);
+      }
+      if (todoMcp && this.taskServices?.todoMcpServer) {
+        this.taskServices.todoMcpServer.revokeTurnToken(todoMcp.bearerToken);
+      }
+      if (lazyTodoMcp && this.taskServices?.todoMcpServer) {
+        this.taskServices.todoMcpServer.revokeTurnToken(lazyTodoMcp.bearerToken);
       }
       if (rt.flushTimer) {
         clearTimeout(rt.flushTimer);

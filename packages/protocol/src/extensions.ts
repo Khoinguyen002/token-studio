@@ -47,13 +47,15 @@ export type RulePreference = z.infer<typeof RulePreferenceSchema>;
 export interface DiscoveredRule {
   name: string;
   description: string;
-  source: "global" | "project";
+  source: "builtin" | "global" | "project";
   filePath: string;
   dirPath: string;
   trigger?: string;
   enabled: boolean;
   loadMode: ExtensionLoadMode;
   nodeId?: string;
+  builtin?: boolean;
+  editable?: boolean;
 }
 
 export const McpToolSummarySchema = z.object({

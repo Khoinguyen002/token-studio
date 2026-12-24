@@ -79,6 +79,8 @@ const STUDIO_SUBAGENT_TOOLS = [
   "message_parent",
 ] as const;
 
+const STUDIO_TODO_TOOLS = ["todo_list", "todo_write"] as const;
+
 function tomlKey(key: string): string {
   return /^[A-Za-z0-9_]+$/.test(key) ? key : JSON.stringify(key);
 }
@@ -171,7 +173,8 @@ export function buildCodexOpenAiTurnArgs(
         srv.name === "studio_tasks" ||
         srv.name === "studio_node" ||
         srv.name === "studio_conversations" ||
-        srv.name === "studio_subagent"
+        srv.name === "studio_subagent" ||
+        srv.name === "studio_todo"
       ) {
         continue;
       }
@@ -214,6 +217,16 @@ export function buildCodexOpenAiTurnArgs(
     args.push(
       "-c",
       `mcp_servers.studio_subagent={url="${escapedSubUrl}",bearer_token_env_var="${subEnvVar}",tools={${subToolsExpr}}}`,
+    );
+  }
+
+  if (input.todoMcp) {
+    const escapedTodoUrl = escapeTomlString(input.todoMcp.url);
+    const todoEnvVar = input.todoMcp.envVarName.replace(/[^A-Za-z0-9_]/g, "");
+    const todoToolsExpr = STUDIO_TODO_TOOLS.map((t) => `${t}={approval_mode="approve"}`).join(",");
+    args.push(
+      "-c",
+      `mcp_servers.studio_todo={url="${escapedTodoUrl}",bearer_token_env_var="${todoEnvVar}",tools={${todoToolsExpr}}}`,
     );
   }
 
@@ -844,6 +857,9 @@ export class CodexOpenAiAdapter implements AgentEngine {
     }
     if (input.subagentMcp) {
       extraEnv[input.subagentMcp.envVarName] = input.subagentMcp.bearerToken;
+    }
+    if (input.todoMcp) {
+      extraEnv[input.todoMcp.envVarName] = input.todoMcp.bearerToken;
     }
     if (input.nodeMcp) {
       extraEnv[input.nodeMcp.envVarName] = input.nodeMcp.bearerToken;

@@ -63,6 +63,7 @@ import { InfisicalSecretManager } from "./vault/infisical.js";
 import { ConversationsMcpServer } from "./conversations/mcp-server.js";
 import { SubagentManager } from "./subagents/manager.js";
 import { SubagentMcpServer } from "./subagents/mcp-server.js";
+import { TodoMcpServer } from "./todos/mcp-server.js";
 import { TaskMcpServer } from "./tasks/mcp-server.js";
 import { ScheduleManager } from "./tasks/schedule-manager.js";
 import { BackgroundTaskManager } from "./tasks/task-manager.js";
@@ -157,6 +158,7 @@ let nodeMcpRef: NodeMcpServer | null = null;
 let extMcpRef: ExtMcpProxy | null = null;
 let convMcpRef: ConversationsMcpServer | null = null;
 let subagentMcpRef: SubagentMcpServer | null = null;
+let todoMcpRef: TodoMcpServer | null = null;
 let museServiceRef: MuseService | null = null;
 let ttsServiceRef: TtsService | null = null;
 const redactContext: RedactContext = {
@@ -230,6 +232,9 @@ const redactContext: RedactContext = {
     }
     if (subagentMcpRef) {
       out.push(...subagentMcpRef.getActiveEphemeralSecrets());
+    }
+    if (todoMcpRef) {
+      out.push(...todoMcpRef.getActiveEphemeralSecrets());
     }
     if (museServiceRef) {
       out.push(...museServiceRef.getActiveEphemeralSecrets());
@@ -475,6 +480,15 @@ const subagentMcpServer = new SubagentMcpServer({
 });
 subagentMcpRef = subagentMcpServer;
 
+const todoMcpServer = new TodoMcpServer({
+  portProvider: getListeningPort,
+  repo,
+  onTodosChanged: (sessionId, items) => {
+    sessionManager.broadcastEvent({ type: "session_todos_updated", sessionId, items });
+  },
+});
+todoMcpRef = todoMcpServer;
+
 sessionManager.setTaskServices({
   taskManager,
   scheduleManager,
@@ -484,6 +498,7 @@ sessionManager.setTaskServices({
   extMcpProxy,
   conversationsMcpServer,
   subagentMcpServer,
+  todoMcpServer,
   subagentManager,
   sfClient,
   agyManager,
@@ -558,6 +573,7 @@ const deps: ServerDeps = {
   conversationsMcpServer,
   subagentManager,
   subagentMcpServer,
+  todoMcpServer,
   cfAccessVerifier,
   notifications,
   androidReleases,
@@ -592,6 +608,7 @@ app.all("/internal/ext-mcp", (c) => extMcpProxy.handleLazyBridgeRequest(c));
 app.all("/internal/ext-mcp/:name", (c) => extMcpProxy.handleRequest(c));
 app.all("/internal/conversations-mcp", (c) => conversationsMcpServer.handleRequest(c));
 app.all("/internal/subagent-mcp", (c) => subagentMcpServer.handleRequest(c));
+app.all("/internal/todo-mcp", (c) => todoMcpServer.handleRequest(c));
 app.all("/muse-mcp", (c) => museService.handleMcpRequest(c));
 
 // Static fallback for production build (apps/web/dist)
@@ -690,6 +707,7 @@ const shutdown = async () => {
   extMcpProxy.disposeAll();
   conversationsMcpServer.disposeAll();
   subagentMcpServer.disposeAll();
+  todoMcpServer.disposeAll();
   sfClient.dispose();
   llmProxy.disposeAll();
   codexOpenAiService.disposeAll();

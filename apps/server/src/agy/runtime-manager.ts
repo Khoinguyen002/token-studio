@@ -41,6 +41,7 @@ import {
   type StudioEvent,
   type SubagentMcpConfig,
   type TaskMcpConfig,
+  type TodoMcpConfig,
   type UsageMetrics,
 } from "@studio/protocol";
 import { AccountProfileStore } from "../accounts/profile-store.js";
@@ -301,6 +302,7 @@ export interface AgyRunTurnParams {
   taskMcp?: TaskMcpConfig;
   conversationsMcp?: ConversationsMcpConfig;
   subagentMcp?: SubagentMcpConfig;
+  todoMcp?: TodoMcpConfig;
   extMcp?: ExtMcpTurnConfig;
   prompt: string;
   model: string;
@@ -1875,6 +1877,7 @@ export class AgyAcpRuntimeManager {
     taskMcp?: TaskMcpConfig;
     conversationsMcp?: ConversationsMcpConfig;
     subagentMcp?: SubagentMcpConfig;
+    todoMcp?: TodoMcpConfig;
     extMcp?: ExtMcpTurnConfig;
     skipPermissions: boolean;
     externalSessionId?: string;
@@ -1902,6 +1905,7 @@ export class AgyAcpRuntimeManager {
           params.taskMcp ||
           params.conversationsMcp ||
           params.subagentMcp ||
+          params.todoMcp ||
           params.extMcp?.servers.length),
     );
     if (
@@ -1959,6 +1963,7 @@ export class AgyAcpRuntimeManager {
           taskMcp: params.taskMcp,
           conversationsMcp: params.conversationsMcp,
           subagentMcp: params.subagentMcp,
+          todoMcp: params.todoMcp,
           extMcp: params.extMcp,
         })
       : [];
@@ -2401,6 +2406,7 @@ export class AgyAcpRuntimeManager {
         taskMcp: params.taskMcp,
         conversationsMcp: params.conversationsMcp,
         subagentMcp: params.subagentMcp,
+        todoMcp: params.todoMcp,
         extMcp: params.extMcp,
         skipPermissions: params.permissionMode === "bypassPermissions",
         externalSessionId: params.externalSessionId,

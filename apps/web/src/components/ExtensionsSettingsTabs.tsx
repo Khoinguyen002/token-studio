@@ -646,8 +646,43 @@ export function RulesSettingsTab({
   const [savingForm, setSavingForm] = useState(false);
   const [loadingEditName, setLoadingEditName] = useState<string | null>(null);
   const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
+  const [loadingViewName, setLoadingViewName] = useState<string | null>(null);
+  const [viewingRule, setViewingRule] = useState<{
+    name: string;
+    description: string;
+    content: string;
+    filePath: string;
+  } | null>(null);
   const isProject = scope === "project";
   const canCrud = !isProject;
+
+  const customRules = useMemo(
+    () => rules.filter((r) => r.source !== "builtin"),
+    [rules],
+  );
+  const builtinRules = useMemo(
+    () => (isProject ? [] : rules.filter((r) => r.source === "builtin")),
+    [rules, isProject],
+  );
+
+  const handleOpenView = async (rule: DiscoveredRule) => {
+    setLoadingViewName(rule.name);
+    setForm(null);
+    setConfirmDeleteName(null);
+    try {
+      const { rule: detail } = await api.getGlobalRule(rule.name);
+      setViewingRule({
+        name: detail.name,
+        description: detail.description,
+        content: detail.content,
+        filePath: detail.filePath,
+      });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Không đọc được nội dung built-in rule", "error");
+    } finally {
+      setLoadingViewName(null);
+    }
+  };
 
   const patchRule = async (
     rule: DiscoveredRule,
@@ -741,7 +776,9 @@ export function RulesSettingsTab({
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-semibold text-zinc-100">
-              {isProject ? `Project Rules (${rules.length})` : `Global Rules (${rules.length})`}
+              {isProject
+                ? `Project Rules (${customRules.length})`
+                : `Global Rules (${customRules.length}${builtinRules.length > 0 ? ` + ${builtinRules.length} built-in` : ""})`}
             </span>
             {embedded && (
               <span className="text-[10px] font-mono text-zinc-500">
@@ -900,24 +937,56 @@ export function RulesSettingsTab({
         </div>
       )}
 
+      {viewingRule && (
+        <div className="p-4 rounded-xl bg-agy-sidebar border border-amber-200/25 space-y-2.5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs font-semibold text-zinc-100">{viewingRule.name}</span>
+                <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium">
+                  Built-in
+                </span>
+              </div>
+              {viewingRule.description && (
+                <p className="text-[11px] text-zinc-400 leading-relaxed">
+                  {viewingRule.description}
+                </p>
+              )}
+              <div className="text-[10.5px] font-mono text-zinc-500">{viewingRule.filePath}</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setViewingRule(null)}
+              className="p-1 rounded-md text-zinc-500 hover:text-zinc-200 shrink-0"
+              title="Đóng"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <pre className="max-h-80 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-agy-canvas border border-white/[0.08] p-3 text-[11.5px] font-mono text-zinc-200 leading-relaxed">
+            {viewingRule.content}
+          </pre>
+        </div>
+      )}
+
       {rulesError && (
         <div className="p-2.5 rounded-xl bg-amber-950/50 border border-amber-400/25 text-[11px] text-amber-200/90 leading-relaxed">
           Không quét được thư mục <code className="font-mono">.agents/rules</code> của project: {rulesError}
         </div>
       )}
 
-      {loading && rules.length === 0 ? (
+      {loading && customRules.length === 0 ? (
         <div className="p-5 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
           <Loader2 className="w-4 h-4 animate-spin text-amber-300 mx-auto" />
           <p className="text-[11px] text-zinc-400">
             {isProject ? "Đang quét .agents/rules của project..." : "Đang quét global rules..."}
           </p>
         </div>
-      ) : rules.length === 0 ? (
+      ) : customRules.length === 0 ? (
         <div className="p-5 rounded-xl border border-dashed border-white/[0.1] text-center space-y-1.5">
           <ListChecks className="w-5 h-5 text-zinc-500 mx-auto" />
           <p className="text-xs text-zinc-300 font-medium">
-            {isProject ? "Chưa tìm thấy project rule nào" : "Chưa có global rule nào"}
+            {isProject ? "Chưa tìm thấy project rule nào" : "Chưa có custom global rule nào"}
           </p>
           <p className="text-[11px] text-zinc-500">
             {isProject ? (
@@ -935,7 +1004,7 @@ export function RulesSettingsTab({
         </div>
       ) : (
         <div className="space-y-2">
-          {rules.map((rule) => {
+          {customRules.map((rule) => {
             const busy = busyName === rule.name || loadingEditName === rule.name;
             const confirmingDelete = confirmDeleteName === rule.name;
             return (
@@ -1046,6 +1115,114 @@ export function RulesSettingsTab({
                     </div>
 
                     {/* Enable switch */}
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={rule.enabled}
+                      disabled={busy}
+                      onClick={() => void patchRule(rule, { enabled: !rule.enabled })}
+                      className={`relative w-8 h-4.5 rounded-full transition-colors ${
+                        rule.enabled ? "bg-amber-400/85" : "bg-white/[0.12]"
+                      }`}
+                    >
+                      <span
+                        className={`block w-3.5 h-3.5 rounded-full bg-zinc-950 transition-transform ${
+                          rule.enabled ? "translate-x-4" : "translate-x-0.5"
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {!isProject && builtinRules.length > 0 && (
+        <div className="space-y-2 pt-2 border-t border-white/[0.06]">
+          <div className="flex items-center gap-1.5 text-[10.5px] font-mono uppercase tracking-wider text-zinc-400">
+            <Lock className="w-3 h-3 text-amber-300" />
+            <span>Built-in Rules · Read-only ({builtinRules.length})</span>
+          </div>
+          {builtinRules.map((rule) => {
+            const busy = busyName === rule.name;
+            const viewing = loadingViewName === rule.name;
+            return (
+              <div
+                key={`builtin:${rule.name}`}
+                className={`p-3 rounded-xl border transition-colors ${
+                  rule.enabled
+                    ? embedded
+                      ? "bg-agy-canvas/70 border-white/[0.08]"
+                      : "bg-agy-surface/75 border-white/[0.08]"
+                    : embedded
+                      ? "bg-agy-canvas/35 border-white/[0.05] opacity-65"
+                      : "bg-agy-surface/35 border-white/[0.05] opacity-65"
+                }`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs font-semibold text-zinc-100">{rule.name}</span>
+                      <span className="px-1.5 py-px rounded-full bg-amber-400 text-zinc-950 text-[10px] font-mono font-medium">
+                        Built-in
+                      </span>
+                    </div>
+                    {rule.description && (
+                      <p className="text-[11.5px] text-zinc-400 leading-relaxed line-clamp-2">
+                        {rule.description}
+                      </p>
+                    )}
+                    <div className="text-[10.5px] font-mono text-zinc-500 truncate" title={rule.filePath}>
+                      {rule.filePath}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={viewing}
+                      onClick={() => void handleOpenView(rule)}
+                      className="px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[11px] text-zinc-200 flex items-center gap-1.5 transition-colors disabled:opacity-40"
+                      title="Xem nội dung built-in rule (chỉ đọc)"
+                    >
+                      {viewing ? (
+                        <Loader2 className="w-3 h-3 animate-spin text-amber-300" />
+                      ) : (
+                        <Eye className="w-3 h-3 text-amber-300" />
+                      )}
+                      <span>View</span>
+                    </button>
+
+                    <div className="inline-flex items-center p-0.5 rounded-lg bg-agy-sidebar border border-white/[0.07] text-[10.5px]">
+                      <button
+                        type="button"
+                        disabled={busy || !rule.enabled}
+                        onClick={() => void patchRule(rule, { loadMode: "on-demand" })}
+                        title="Liệt kê tên + mô tả ngắn trong system prompt"
+                        className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
+                          rule.loadMode === "on-demand"
+                            ? "bg-agy-elevated text-zinc-100 font-medium"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        On-demand
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy || !rule.enabled}
+                        onClick={() => void patchRule(rule, { loadMode: "always" })}
+                        title="Bắt buộc — chèn toàn bộ nội dung rule vào mọi turn"
+                        className={`px-2 py-0.5 rounded-md transition-colors disabled:opacity-40 ${
+                          rule.loadMode === "always"
+                            ? "bg-agy-elevated text-amber-200 font-medium"
+                            : "text-zinc-500 hover:text-zinc-300"
+                        }`}
+                      >
+                        Always
+                      </button>
+                    </div>
+
                     <button
                       type="button"
                       role="switch"

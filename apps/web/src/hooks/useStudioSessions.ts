@@ -17,9 +17,11 @@ import {
   type SendNowPendingState,
   type SessionDetail,
   type SessionSummary,
+  type SessionTodoItem,
   type StoredTurn,
   type StudioEvent,
   type SubagentSummary,
+  type TodoStatus,
 } from "@studio/protocol";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { NotifyFn } from "../components/ToastViewport";
@@ -302,6 +304,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
   const [subagentsBySession, setSubagentsBySession] = useState<Record<string, SubagentSummary[]>>(
     {},
   );
+  const [todosBySession, setTodosBySession] = useState<Record<string, SessionTodoItem[]>>({});
   const [tasksBySession, setTasksBySession] = useState<Record<string, BackgroundTaskSummary[]>>({});
   const [schedulesBySession, setSchedulesBySession] = useState<Record<string, ScheduledJobSummary[]>>({});
   const [wakeupPausedBySession, setWakeupPausedBySession] = useState<
@@ -563,6 +566,14 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
           .then((r) => {
             if (!ac.signal.aborted) {
               setQueueBySession((prev) => ({ ...prev, [sessionId]: r.items }));
+            }
+          })
+          .catch(() => {});
+        void api
+          .listSessionTodos(sessionId)
+          .then((r) => {
+            if (!ac.signal.aborted) {
+              setTodosBySession((prev) => ({ ...prev, [sessionId]: r.items }));
             }
           })
           .catch(() => {});
@@ -974,6 +985,11 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
 
         if (event.type === "queue_updated") {
           setQueueBySession((prev) => ({ ...prev, [event.sessionId]: event.items }));
+          return;
+        }
+
+        if (event.type === "session_todos_updated") {
+          setTodosBySession((prev) => ({ ...prev, [event.sessionId]: event.items }));
           return;
         }
 
@@ -1905,6 +1921,12 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         delete next[sessionId];
         return next;
       });
+      setTodosBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
       if (activeSessionIdRef.current === sessionId) {
         const remaining = sessions.filter((s) => s.id !== sessionId);
         selectSession(remaining[0]?.id ?? null);
@@ -2550,6 +2572,62 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     [onToast],
   );
 
+  const addSessionTodo = useCallback(
+    async (sessionId: string, content: string): Promise<void> => {
+      try {
+        const res = await api.createSessionTodo(sessionId, { content });
+        setTodosBySession((prev) => ({ ...prev, [sessionId]: res.items }));
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Không thêm được mục checklist.", "error");
+        throw err;
+      }
+    },
+    [onToast],
+  );
+
+  const updateSessionTodo = useCallback(
+    async (
+      sessionId: string,
+      todoId: string,
+      patch: { content?: string; status?: TodoStatus; note?: string | null; position?: number },
+    ): Promise<void> => {
+      try {
+        const res = await api.updateSessionTodo(sessionId, todoId, patch);
+        setTodosBySession((prev) => ({ ...prev, [sessionId]: res.items }));
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Không cập nhật được mục checklist.", "error");
+        throw err;
+      }
+    },
+    [onToast],
+  );
+
+  const deleteSessionTodo = useCallback(
+    async (sessionId: string, todoId: string): Promise<void> => {
+      try {
+        const res = await api.deleteSessionTodo(sessionId, todoId);
+        setTodosBySession((prev) => ({ ...prev, [sessionId]: res.items }));
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Không xóa được mục checklist.", "error");
+        throw err;
+      }
+    },
+    [onToast],
+  );
+
+  const clearSessionTodos = useCallback(
+    async (sessionId: string, scope: "completed" | "all"): Promise<void> => {
+      try {
+        const res = await api.clearSessionTodos(sessionId, scope);
+        setTodosBySession((prev) => ({ ...prev, [sessionId]: res.items }));
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "Không xóa được checklist.", "error");
+        throw err;
+      }
+    },
+    [onToast],
+  );
+
   const revertTurn = useCallback(
     async (sessionId: string, turnId: string): Promise<boolean> => {
       try {
@@ -2744,6 +2822,7 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     queueBySession,
     pendingSendNowBySession,
     subagentsBySession,
+    todosBySession,
     tasksBySession,
     schedulesBySession,
     wakeupPausedBySession,
@@ -2774,6 +2853,10 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
     sendQueuedNow,
     removeQueuedMessage,
     editQueuedMessage,
+    addSessionTodo,
+    updateSessionTodo,
+    deleteSessionTodo,
+    clearSessionTodos,
     revertTurn,
     setDraft,
     addAttachedContext,

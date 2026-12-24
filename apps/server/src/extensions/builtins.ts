@@ -1,4 +1,4 @@
-import type { PublicMcpServerConfig } from "@studio/protocol";
+import type { ExtensionLoadMode, PublicMcpServerConfig } from "@studio/protocol";
 
 export interface BuiltinSkillDefinition {
   name: string;
@@ -57,11 +57,78 @@ export function isBuiltinSkillName(name: string): boolean {
   return key.length > 0 && BUILTIN_SKILL_BY_TOKEN_LOWER.has(key);
 }
 
+export interface BuiltinRuleDefinition {
+  name: string;
+  description: string;
+  defaultLoadMode: ExtensionLoadMode;
+  content: string;
+  rawContent: string;
+}
+
+function buildBuiltinRule(def: {
+  name: string;
+  description: string;
+  defaultLoadMode: ExtensionLoadMode;
+  content: string;
+}): BuiltinRuleDefinition {
+  const cleanContent = def.content.trim();
+  const trigger = def.defaultLoadMode === "always" ? "always_on" : "on_demand";
+  const rawContent = [
+    "---",
+    `name: ${def.name}`,
+    `description: ${JSON.stringify(def.description)}`,
+    `trigger: ${trigger}`,
+    "---",
+    "",
+    cleanContent,
+    "",
+  ].join("\n");
+  return {
+    name: def.name,
+    description: def.description,
+    defaultLoadMode: def.defaultLoadMode,
+    content: cleanContent,
+    rawContent,
+  };
+}
+
+export const BUILTIN_RULES: readonly BuiltinRuleDefinition[] = [
+  buildBuiltinRule({
+    name: "todo-checklist",
+    description:
+      "Track multi-step or multi-request work with studio_todo so nothing is forgotten across turns, queues, compaction, or provider switches.",
+    defaultLoadMode: "always",
+    content: `# Persistent Todo Checklist (studio_todo)
+
+- Use \`studio_todo:todo_write\` whenever the user gives 2+ distinct requests/deliverables, a multi-step engineering task, or adds follow-up requests while earlier items are still open. Skip for trivial single-step Q&A.
+- Capture every distinct user request as its own item (\`mode="replace"\` to initialize or reorder; \`mode="merge"\` to append new items or update status/note by \`id\`). If \`studio_todo\` is on-demand, invoke via \`studio_mcp:mcp_call_tool\` (\`server: "studio_todo"\`).
+- Keep statuses accurate: mark \`in_progress\` when starting, \`done\` only after verified completion, \`blocked\` with a short \`note\` when waiting on input/errors, and \`cancelled\` only if the user drops or supersedes it. Never silently drop open items when new requests arrive.
+- Before concluding a turn while open items remain, briefly state what was completed and what stays pending or blocked.`,
+  }),
+];
+
+const BUILTIN_RULE_BY_LOWER = new Map<string, BuiltinRuleDefinition>();
+for (const rule of BUILTIN_RULES) {
+  BUILTIN_RULE_BY_LOWER.set(rule.name.toLowerCase(), rule);
+}
+
+export function findBuiltinRuleByName(name: string): BuiltinRuleDefinition | undefined {
+  const key = name.trim().toLowerCase();
+  if (!key) return undefined;
+  return BUILTIN_RULE_BY_LOWER.get(key);
+}
+
+export function isBuiltinRuleName(name: string): boolean {
+  const key = name.trim().toLowerCase();
+  return key.length > 0 && BUILTIN_RULE_BY_LOWER.has(key);
+}
+
 export const BUILTIN_MCP_SERVER_NAMES = new Set([
   "studio_node",
   "studio_tasks",
   "studio_conversations",
   "studio_subagent",
+  "studio_todo",
   "studio_sf",
 ]);
 
@@ -111,6 +178,23 @@ Use this workflow to delegate whatever task the user specifies to a K Studio sub
 - Use \`read_subagent\` to inspect untruncated output/tool traces (\`includePrompt: false\` by default to keep payloads small — pass \`includePrompt: true\` if you need the full prompt), \`stop_subagent\` to abort a run, and \`close_subagent\` once finished to archive completed subagents (use \`list_subagents({ includeClosed: false })\` for open subagents only).`;
 
 const STUDIO_SF_INSTRUCTIONS = `Call \`sf_list\` first to verify exact device names/IDs, OS shell (POSIX bash/sh on Linux/macOS; PowerShell on Windows), and online state before running \`sf_exec\` or power actions. Never print secrets or modify \`~/.ssh/*\` without backing up and verifying host key fingerprints directly.`;
+
+const STUDIO_TODO_INSTRUCTIONS = `# Persistent Session Todo Checklist (/todo)
+
+Use the built-in \`studio_todo\` MCP server to maintain a persistent checklist for THIS session in Hub SQLite. It survives follow-up turns, queued messages, compaction, provider switches, and works in \`plan\` mode.
+
+## Available Tools
+1. \`studio_todo:todo_list\`
+   - Read the current checklist (\`includeCompleted: true|false\`).
+2. \`studio_todo:todo_write\`
+   - \`mode="merge"\` (default): patch existing items by \`id\`, append new items, or delete \`removeIds\` without dropping open items.
+   - \`mode="replace"\`: initialize or reorder the entire checklist.
+   - \`mode="clear_completed"\` / \`mode="clear_all"\`: clean up finished or all items.
+
+## Recommended Workflow
+- Create one item per distinct user request or deliverable whenever there are 2+ requests, a multi-step task, or follow-ups arrive while earlier items are still open.
+- Mark items \`in_progress\` before starting, \`done\` only after verification, \`blocked\` with a concise \`note\` if waiting on input/errors, and \`cancelled\` only if dropped or superseded by the user.
+- Open items are automatically re-injected on subsequent turns; keep statuses current and summarize remaining open items before ending a turn.`;
 
 export function getBuiltinMcpServers(): PublicMcpServerConfig[] {
   return [
@@ -242,6 +326,33 @@ export function getBuiltinMcpServers(): PublicMcpServerConfig[] {
         { name: "stop_subagent", description: "Abort an active or queued subagent cleanly." },
         { name: "close_subagent", description: "Mark a subagent as closed/archived once its work is complete." },
         { name: "message_parent", description: "Send a progress report or urgent question from a subagent back to its parent session." },
+      ],
+    },
+    {
+      name: "studio_todo",
+      transport: "http",
+      enabled: true,
+      loadMode: "always",
+      url: "http://127.0.0.1/internal/todo-mcp",
+      scope: "global",
+      source: "builtin",
+      runOn: "hub",
+      inherited: false,
+      hasPrefOverride: false,
+      needsApproval: false,
+      referencedVars: [],
+      missingVars: [],
+      editable: false,
+      builtin: true,
+      alias: "todo",
+      instructions: STUDIO_TODO_INSTRUCTIONS,
+      envEntries: [],
+      headerEntries: [],
+      description:
+        "Persistent per-session todo checklist stored on the Hub (survives turns, queues, compaction, provider switches, and works in plan mode).",
+      cachedTools: [
+        { name: "todo_list", description: "Read the current persistent todo checklist for this session." },
+        { name: "todo_write", description: "Create, merge, replace, or clear items in this session's persistent todo checklist." },
       ],
     },
     {

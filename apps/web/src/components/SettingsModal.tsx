@@ -406,7 +406,7 @@ export function SettingsModal({
       const ext = await api.getExtensions({ refresh });
       setGlobalSkills(ext.skills.filter((s) => s.source === "global" || s.source === "builtin"));
       setGlobalSkillsDir(ext.globalSkillsDir);
-      setGlobalRules(ext.rules.filter((r) => r.source === "global"));
+      setGlobalRules(ext.rules.filter((r) => r.source === "global" || r.source === "builtin"));
       setGlobalRulesDir(ext.globalRulesDir);
       setMcpServers(ext.mcpServers);
       setGlobalMcpRawJson(ext.mcpRawJson);

@@ -96,7 +96,7 @@ export function normalizeClaudeToolName(rawName: string): string {
   return rawName;
 }
 
-function buildClaudeMcpServersConfig(
+export function buildClaudeMcpServersConfig(
   input: RunTurnInput,
 ): Record<string, { type: "http"; url: string; headers: Record<string, string> }> {
   const servers: Record<
@@ -132,13 +132,21 @@ function buildClaudeMcpServersConfig(
       headers: { Authorization: `Bearer ${input.subagentMcp.bearerToken}` },
     };
   }
+  if (input.todoMcp) {
+    servers.studio_todo = {
+      type: "http",
+      url: input.todoMcp.url,
+      headers: { Authorization: `Bearer ${input.todoMcp.bearerToken}` },
+    };
+  }
   if (input.extMcp && input.extMcp.servers.length > 0) {
     for (const srv of input.extMcp.servers) {
       if (
         srv.name === "studio_tasks" ||
         srv.name === "studio_node" ||
         srv.name === "studio_conversations" ||
-        srv.name === "studio_subagent"
+        srv.name === "studio_subagent" ||
+        srv.name === "studio_todo"
       ) {
         continue;
       }

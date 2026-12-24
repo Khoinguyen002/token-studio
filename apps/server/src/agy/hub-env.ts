@@ -8,6 +8,7 @@ import type {
   NodeMcpConfig,
   SubagentMcpConfig,
   TaskMcpConfig,
+  TodoMcpConfig,
 } from "@studio/protocol";
 import { ensureSharedDirSymlink, unlinkIfSymlink } from "../accounts/profile-store.js";
 import { extractAcpMcpCall } from "./helpers.js";
@@ -25,6 +26,7 @@ const PURE_HUB_ALLOW_RULES = [
   "mcp(studio_tasks/*)",
   "mcp(studio_conversations/*)",
   "mcp(studio_subagent/*)",
+  "mcp(studio_todo/*)",
   "mcp(studio_sf/*)",
 ] as const;
 const LEGACY_PURE_HUB_ALLOW_RULES = new Set(["mcp(studio_node)", "mcp(studio_tasks)"]);
@@ -264,6 +266,7 @@ export function buildAgyMcpServers(opts: {
   taskMcp?: TaskMcpConfig;
   conversationsMcp?: ConversationsMcpConfig;
   subagentMcp?: SubagentMcpConfig;
+  todoMcp?: TodoMcpConfig;
   extMcp?: ExtMcpTurnConfig;
 }): AcpHttpMcpServerSpec[] {
   const out: AcpHttpMcpServerSpec[] = [];
@@ -304,13 +307,23 @@ export function buildAgyMcpServers(opts: {
     });
   }
 
+  if (opts.todoMcp) {
+    out.push({
+      type: "http",
+      name: "studio_todo",
+      url: opts.todoMcp.url,
+      headers: [{ name: "Authorization", value: `Bearer ${opts.todoMcp.bearerToken}` }],
+    });
+  }
+
   if (opts.extMcp && opts.extMcp.servers.length > 0) {
     for (const srv of opts.extMcp.servers) {
       if (
         srv.name === "studio_node" ||
         srv.name === "studio_tasks" ||
         srv.name === "studio_conversations" ||
-        srv.name === "studio_subagent"
+        srv.name === "studio_subagent" ||
+        srv.name === "studio_todo"
       ) {
         continue;
       }
@@ -456,6 +469,16 @@ export function classifyHubAgyPermission(
         candidate === "stop_subagent" ||
         candidate === "close_subagent" ||
         candidate === "message_parent")
+    ) {
+      return "allow";
+    }
+    if (
+      allowedLower.has("studio_todo") &&
+      (candidate.startsWith("studio_todo") ||
+        candidate.startsWith("mcp_studio_todo") ||
+        candidate.startsWith("mcp__studio_todo__") ||
+        candidate === "todo_list" ||
+        candidate === "todo_write")
     ) {
       return "allow";
     }

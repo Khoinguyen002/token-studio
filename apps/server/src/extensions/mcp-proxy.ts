@@ -23,6 +23,7 @@ const RESERVED_MCP_NAMES = new Set([
   "studio_mcp",
   "studio_conversations",
   "studio_subagent",
+  "studio_todo",
 ]);
 const LAZY_BRIDGE_NAME = "studio_mcp";
 const LAZY_BRIDGE_TOOLS = ["mcp_get_server_info", "mcp_get_tool_schema", "mcp_call_tool"] as const;

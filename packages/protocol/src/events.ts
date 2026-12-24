@@ -10,6 +10,7 @@ import {
   ScheduledJobSummarySchema,
   TurnTriggerSchema,
 } from "./tasks.js";
+import { SessionTodoItemSchema } from "./todos.js";
 
 export const AdapterIdSchema = z.enum([
   "claude-code",
@@ -348,6 +349,11 @@ export const StudioEventSchema = z.discriminatedUnion("type", [
     type: z.literal("subagent_updated"),
     parentSessionId: z.string(),
     subagent: SubagentSummarySchema,
+  }),
+  z.object({
+    type: z.literal("session_todos_updated"),
+    sessionId: z.string(),
+    items: z.array(SessionTodoItemSchema),
   }),
   z.object({
     type: z.literal("send_now_updated"),

@@ -30,9 +30,12 @@ import {
 } from "../nodes/paths.js";
 import type { SfClient } from "../nodes/sf-client.js";
 import {
+  BUILTIN_RULES,
   BUILTIN_SKILLS,
+  findBuiltinRuleByName,
   findBuiltinSkillByName,
   getBuiltinMcpServers,
+  isBuiltinRuleName,
   isBuiltinSkillName,
 } from "./builtins.js";
 
@@ -98,7 +101,7 @@ interface InternalSkill {
 interface InternalRule {
   name: string;
   description: string;
-  source: "global" | "project";
+  source: "builtin" | "global" | "project";
   filePath: string;
   dirPath: string;
   trigger?: string;
@@ -166,6 +169,7 @@ export const RESERVED_MCP_NAMES = new Set([
   "studio_mcp",
   "studio_conversations",
   "studio_subagent",
+  "studio_todo",
   "studio_sf",
 ]);
 const VAR_REF_REGEX = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
@@ -2515,8 +2519,44 @@ async function discoverExtensionsInternal(
       return a.name.localeCompare(b.name);
     });
 
+  // Built-in rules cannot be overridden or shadowed by global/project files.
+  for (const existingKey of [...rulesByNameLower.keys()]) {
+    if (isBuiltinRuleName(existingKey)) {
+      rulesByNameLower.delete(existingKey);
+    }
+  }
+  for (const b of BUILTIN_RULES) {
+    rulesByNameLower.set(b.name.toLowerCase(), {
+      name: b.name,
+      description: b.description,
+      source: "builtin",
+      filePath: `builtin://rules/${b.name}`,
+      dirPath: "builtin://rules",
+      trigger: b.defaultLoadMode === "always" ? "always_on" : "on_demand",
+      defaultLoadMode: b.defaultLoadMode,
+      rawContent: b.rawContent,
+    });
+  }
+
   const rules = [...rulesByNameLower.values()]
     .map((r) => {
+      if (r.source === "builtin") {
+        const pref = lookupRulePref(prefs.rulePrefs, r.name, "global", undefined);
+        return {
+          name: r.name,
+          description: r.description,
+          source: r.source,
+          filePath: r.filePath,
+          dirPath: r.dirPath,
+          trigger: r.trigger,
+          enabled: pref?.enabled ?? true,
+          loadMode: pref?.loadMode ?? r.defaultLoadMode,
+          nodeId: r.nodeId,
+          builtin: true,
+          editable: false,
+          rawContent: r.rawContent,
+        };
+      }
       const pref = lookupRulePref(prefs.rulePrefs, r.name, r.source, projectId);
       return {
         name: r.name,
@@ -2532,7 +2572,10 @@ async function discoverExtensionsInternal(
       };
     })
     .sort((a, b) => {
-      if (a.source !== b.source) return a.source === "project" ? -1 : 1;
+      const rank = (src: "builtin" | "global" | "project") =>
+        src === "project" ? 0 : src === "global" ? 1 : 2;
+      const diff = rank(a.source) - rank(b.source);
+      if (diff !== 0) return diff;
       return a.name.localeCompare(b.name);
     });
 
@@ -2788,6 +2831,8 @@ export interface GlobalRuleDetail {
   filePath: string;
   enabled: boolean;
   loadMode: ExtensionLoadMode;
+  builtin?: boolean;
+  editable?: boolean;
 }
 
 export function readGlobalSkillDetail(
@@ -2936,6 +2981,20 @@ export function readGlobalRuleDetail(
   name: string,
   stored: StoredConfig,
 ): GlobalRuleDetail | null {
+  const builtin = findBuiltinRuleByName(name);
+  if (builtin) {
+    const pref = lookupRulePref(stored.rulePrefs, builtin.name, "global", undefined);
+    return {
+      name: builtin.name,
+      description: builtin.description,
+      content: builtin.content,
+      filePath: `builtin://rules/${builtin.name}`,
+      enabled: pref?.enabled ?? true,
+      loadMode: pref?.loadMode ?? builtin.defaultLoadMode,
+      builtin: true,
+      editable: false,
+    };
+  }
   const rule = findGlobalRuleByName(name);
   if (!rule) return null;
   assertPathStrictlyInside(getGlobalRulesDir(), rule.filePath);
@@ -2961,6 +3020,12 @@ export function upsertGlobalRule(input: {
   const nextName = input.name.trim();
   if (!nextName) {
     throw new ExtensionCrudError("Rule name is required", 400);
+  }
+  if (isBuiltinRuleName(nextName) || (input.originalName && isBuiltinRuleName(input.originalName))) {
+    throw new ExtensionCrudError(
+      `Built-in rule "${nextName}" is read-only and cannot be modified.`,
+      400,
+    );
   }
   const markdown = serializeExtensionMarkdown(nextName, input.description, input.content);
 
@@ -3028,6 +3093,12 @@ export function upsertGlobalRule(input: {
 }
 
 export function deleteGlobalRule(name: string): { deletedName: string } {
+  if (isBuiltinRuleName(name)) {
+    throw new ExtensionCrudError(
+      `Built-in rule "${name}" is read-only and cannot be deleted.`,
+      400,
+    );
+  }
   const rootDir = getGlobalRulesDir();
   const existing = findGlobalRuleByName(name);
   if (!existing) {
@@ -3321,9 +3392,11 @@ export async function resolveTurnExtensions(params: {
         const shortDesc = formatShortIndexDescription(r.description);
         const suffix = shortDesc ? ` — ${shortDesc}` : "";
         indexLines.push(
-          isRemote && r.source === "global"
-            ? `- ${r.name} (global)${suffix}`
-            : `- ${r.name} (${r.filePath})${suffix}`,
+          r.source === "builtin"
+            ? `- ${r.name} (built-in)${suffix}`
+            : isRemote && r.source === "global"
+              ? `- ${r.name} (global)${suffix}`
+              : `- ${r.name} (${r.filePath})${suffix}`,
         );
       }
     }

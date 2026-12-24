@@ -31,6 +31,7 @@ import type { SfClient } from "../nodes/sf-client.js";
 import type { ConversationsMcpServer } from "../conversations/mcp-server.js";
 import type { SubagentManager } from "../subagents/manager.js";
 import type { SubagentMcpServer } from "../subagents/mcp-server.js";
+import type { TodoMcpServer } from "../todos/mcp-server.js";
 import type { TaskMcpServer } from "../tasks/mcp-server.js";
 import type { ScheduleManager } from "../tasks/schedule-manager.js";
 import type { BackgroundTaskManager } from "../tasks/task-manager.js";
@@ -64,6 +65,7 @@ export interface ServerDeps {
   conversationsMcpServer: ConversationsMcpServer;
   subagentManager: SubagentManager;
   subagentMcpServer: SubagentMcpServer;
+  todoMcpServer: TodoMcpServer;
   cfAccessVerifier: CloudflareAccessVerifier;
   notifications: NotificationService;
   androidReleases: AndroidReleaseService;

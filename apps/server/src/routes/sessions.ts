@@ -3,10 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   CreateSessionSchema,
+  CreateSessionTodoBodySchema,
   EnqueueMessageSchema,
+  ReplaceSessionTodosBodySchema,
   RevertSessionSchema,
   StartTurnSchema,
   UpdateSessionSchema,
+  UpdateSessionTodoBodySchema,
   type AdapterId,
   type AttachedContext,
   type ProjectRecord,
@@ -387,6 +390,117 @@ export function registerSessionRoutes(app: Hono, deps: ServerDeps): void {
       return c.json({ error: "Session not found" }, 404);
     }
     return c.json({ subagents: deps.subagentManager.listSubagents(sessionId) });
+  });
+
+  app.get("/api/sessions/:id/todos", (c) => {
+    const sessionId = c.req.param("id");
+    const session = repo.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "Session not found" }, 404);
+    }
+    return c.json({ items: repo.listSessionTodos(sessionId) });
+  });
+
+  app.put("/api/sessions/:id/todos", async (c) => {
+    const sessionId = c.req.param("id");
+    const session = repo.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "Session not found" }, 404);
+    }
+    const body = await c.req.json().catch(() => null);
+    const parsed = ReplaceSessionTodosBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues.map((i) => i.message).join("; ") || "Invalid todo payload" },
+        400,
+      );
+    }
+    try {
+      const items = repo.replaceSessionTodos(sessionId, parsed.data.items);
+      sessionManager.broadcastEvent({ type: "session_todos_updated", sessionId, items });
+      return c.json({ items });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.post("/api/sessions/:id/todos", async (c) => {
+    const sessionId = c.req.param("id");
+    const session = repo.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "Session not found" }, 404);
+    }
+    const body = await c.req.json().catch(() => null);
+    const parsed = CreateSessionTodoBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues.map((i) => i.message).join("; ") || "Invalid todo item" },
+        400,
+      );
+    }
+    try {
+      const { item, items } = repo.addSessionTodo(sessionId, parsed.data);
+      sessionManager.broadcastEvent({ type: "session_todos_updated", sessionId, items });
+      return c.json({ item, items });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.patch("/api/sessions/:id/todos/:todoId", async (c) => {
+    const sessionId = c.req.param("id");
+    const todoId = decodeURIComponent(c.req.param("todoId")).trim();
+    const session = repo.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "Session not found" }, 404);
+    }
+    const body = await c.req.json().catch(() => null);
+    const parsed = UpdateSessionTodoBodySchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues.map((i) => i.message).join("; ") || "Invalid todo update" },
+        400,
+      );
+    }
+    try {
+      const { item, items } = repo.updateSessionTodo(sessionId, todoId, parsed.data);
+      if (!item) {
+        return c.json({ error: "Todo item not found" }, 404);
+      }
+      sessionManager.broadcastEvent({ type: "session_todos_updated", sessionId, items });
+      return c.json({ item, items });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
+
+  app.delete("/api/sessions/:id/todos/:todoId", (c) => {
+    const sessionId = c.req.param("id");
+    const todoId = decodeURIComponent(c.req.param("todoId")).trim();
+    const session = repo.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "Session not found" }, 404);
+    }
+    const { deleted, items } = repo.deleteSessionTodo(sessionId, todoId);
+    if (deleted) {
+      sessionManager.broadcastEvent({ type: "session_todos_updated", sessionId, items });
+    }
+    return c.json({ ok: true, deleted, items });
+  });
+
+  app.delete("/api/sessions/:id/todos", (c) => {
+    const sessionId = c.req.param("id");
+    const session = repo.getSession(sessionId);
+    if (!session) {
+      return c.json({ error: "Session not found" }, 404);
+    }
+    const scopeParam = c.req.query("scope");
+    const scope: "all" | "completed" = scopeParam === "completed" ? "completed" : "all";
+    const { removed, items } = repo.clearSessionTodos(sessionId, scope);
+    if (removed > 0) {
+      sessionManager.broadcastEvent({ type: "session_todos_updated", sessionId, items });
+    }
+    return c.json({ removed, items });
   });
 
   app.post("/api/sessions/:id/subagents/:subId/send", async (c) => {

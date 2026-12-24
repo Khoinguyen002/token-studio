@@ -444,7 +444,7 @@ test("listSlashCommands orders project skills before global skills before MCP co
     // Built-in MCPs with aliases show up across scopes
     assert.deepEqual(
       commands.filter((c) => c.source === "builtin").map((c) => c.command),
-      ["/check-conv", "/subagent"],
+      ["/check-conv", "/subagent", "/todo"],
     );
   });
 });
@@ -485,7 +485,8 @@ test("resolveTurnExtensions injects compact workspace index on plain prompts, fu
     assert.match(plainRes.systemPromptAddition, /- nice-skill \(\.agents\/skills\/custom-dir\/SKILL\.md\) — SECRET_ALIAS_DESC/);
     assert.match(plainRes.systemPromptAddition, /- always-rule \(global; invoke \/always-rule\) — SECRET_GLOBAL_DESC/);
     assert.doesNotMatch(plainRes.systemPromptAddition, /Run scripts\/check\.sh|Alias instructions|Always follow this skill/);
-    assert.doesNotMatch(plainRes.systemPromptAddition, /\[MANDATORY RULES\]|\[ALWAYS-ACTIVE SKILLS\]/);
+    assert.doesNotMatch(plainRes.systemPromptAddition, /\[ALWAYS-ACTIVE SKILLS\]/);
+    assert.deepEqual(plainRes.mandatoryRules, ["todo-checklist"]);
     assert.equal(plainRes.turnPromptPrefix, "");
     assert.deepEqual(plainRes.activatedSkills, []);
     assert.deepEqual(
@@ -692,12 +693,14 @@ test("discoverExtensions unifies skills and rules in 1 remote tree RPC, handles 
     assert.equal(res1.projectRulesDir, "Mac:proj-one/.agents/rules");
     assert.equal(res1.skills.filter((s) => s.source !== "builtin").length, 1);
     assert.deepEqual(
-      res1.rules.map((r) => ({
-        name: r.name,
-        source: r.source,
-        loadMode: r.loadMode,
-        trigger: r.trigger,
-      })),
+      res1.rules
+        .filter((r) => r.source !== "builtin")
+        .map((r) => ({
+          name: r.name,
+          source: r.source,
+          loadMode: r.loadMode,
+          trigger: r.trigger,
+        })),
       [
         { name: "project-demand", source: "project", loadMode: "always", trigger: "model_decision" },
         { name: "shared-rule", source: "project", loadMode: "always", trigger: "always_on" },
@@ -782,7 +785,11 @@ test("resolveTurnExtensions injects workspace index (name + path + short desc) a
       ["proj-skill", "global-skill"],
     );
     assert.deepEqual(resolved.indexedRules, ["on-demand-rule"]);
-    assert.deepEqual(resolved.mandatoryRules, ["proj-mandatory", "global-mandatory"]);
+    assert.deepEqual(resolved.mandatoryRules, [
+      "proj-mandatory",
+      "global-mandatory",
+      "todo-checklist",
+    ]);
 
     assert.match(resolved.systemPromptAddition, /\[WORKSPACE SKILLS & RULES\]/);
     assert.match(resolved.systemPromptAddition, /\[MANDATORY RULES\]/);
@@ -1070,7 +1077,9 @@ test("local project scanning handles .agents/skills, .agents/rules, single-file 
         ["linked-local", "local-one", "single-file"],
       );
       assert.deepEqual(
-        res.rules.map((r) => ({ name: r.name, loadMode: r.loadMode })),
+        res.rules
+          .filter((r) => r.source !== "builtin")
+          .map((r) => ({ name: r.name, loadMode: r.loadMode })),
         [{ name: "local-rule", loadMode: "always" }],
       );
       assert.equal(
@@ -1084,7 +1093,7 @@ test("local project scanning handles .agents/skills, .agents/rules, single-file 
         stored: makeBaseConfig(),
       });
       assert.deepEqual(resolved.activatedSkills, ["linked-local"]);
-      assert.deepEqual(resolved.mandatoryRules, ["local-rule"]);
+      assert.deepEqual(resolved.mandatoryRules, ["local-rule", "todo-checklist"]);
       assert.match(resolved.turnPromptPrefix, /Linked body/);
       assert.match(resolved.systemPromptAddition, /Follow local rule\./);
     } finally {

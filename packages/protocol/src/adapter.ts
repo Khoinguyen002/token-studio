@@ -53,6 +53,12 @@ export interface SubagentMcpConfig {
   envVarName: string;
 }
 
+export interface TodoMcpConfig {
+  url: string;
+  bearerToken: string;
+  envVarName: string;
+}
+
 export interface NodeMcpConfig {
   url: string;
   bearerToken: string;
@@ -128,6 +134,7 @@ export interface RunTurnInput {
   taskMcp?: TaskMcpConfig;
   conversationsMcp?: ConversationsMcpConfig;
   subagentMcp?: SubagentMcpConfig;
+  todoMcp?: TodoMcpConfig;
   nodeMcp?: NodeMcpConfig;
   extMcp?: ExtMcpTurnConfig;
   mcpServers?: McpServerRuntimeConfig[];
