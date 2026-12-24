@@ -17,6 +17,7 @@ import {
   type TurnTrigger,
 } from "@studio/protocol";
 import type { AgyAcpRuntimeManager } from "../agy/runtime-manager.js";
+import type { MuseService } from "../agent/muse.js";
 import {
   coerceThinkingLevelForSpec,
   lookupProviderDefaultThinking,
@@ -49,7 +50,7 @@ export interface SubagentModelOption {
 }
 
 export interface SubagentProviderCatalog {
-  adapterId: "agy-acp" | "codex-openai" | "claude-code" | "codex";
+  adapterId: "agy-acp" | "codex-openai" | "claude-code" | "codex" | "muse";
   label: string;
   available: boolean;
   defaultModel?: string;
@@ -214,10 +215,13 @@ export interface SubagentSessionHost {
 
 function normalizeProviderAlias(
   raw?: string,
-): "agy-acp" | "codex-openai" | "claude-code" | "codex" | undefined {
+): "agy-acp" | "codex-openai" | "claude-code" | "codex" | "muse" | undefined {
   if (!raw) return undefined;
   const s = raw.trim().toLowerCase();
   if (!s) return undefined;
+  if (s === "muse" || s === "muse-web" || s === "muse_web" || s === "muse.ai") {
+    return "muse";
+  }
   if (s === "agy-acp" || s === "agy" || s === "antigravity" || s === "antigravity-acp") {
     return "agy-acp";
   }
@@ -294,6 +298,7 @@ export class SubagentManager {
   private readonly codexOpenAiService?: CodexOpenAiService;
   private readonly claudeCodeService?: ClaudeCodeService;
   private readonly openAiCompatService?: OpenAiCompatService;
+  private readonly museService?: MuseService;
   private readonly taskManager?: BackgroundTaskManager;
   private readonly scheduleManager?: ScheduleManager;
   private readonly modelCatalog: ModelCatalogService;
@@ -320,6 +325,7 @@ export class SubagentManager {
     codexOpenAiService?: CodexOpenAiService;
     claudeCodeService?: ClaudeCodeService;
     openAiCompatService?: OpenAiCompatService;
+    museService?: MuseService;
     taskManager?: BackgroundTaskManager;
     scheduleManager?: ScheduleManager;
     modelCatalog: ModelCatalogService;
@@ -341,6 +347,7 @@ export class SubagentManager {
     this.codexOpenAiService = opts.codexOpenAiService;
     this.claudeCodeService = opts.claudeCodeService;
     this.openAiCompatService = opts.openAiCompatService;
+    this.museService = opts.museService;
     this.taskManager = opts.taskManager;
     this.scheduleManager = opts.scheduleManager;
     this.modelCatalog = opts.modelCatalog;
@@ -469,6 +476,10 @@ export class SubagentManager {
       }
     }
 
+    if (this.museService?.isConfigured()) {
+      parts.push("muse (Muse Web, project read-only, 1 concurrent)");
+    }
+
     return parts.length > 0
       ? `Available providers: ${parts.join("; ")}. Call list_subagent_models for exact live model IDs & thinkingLevels.`
       : "Call list_subagent_models first to inspect configured providers and valid model IDs.";
@@ -477,11 +488,12 @@ export class SubagentManager {
   async listValidModels(opts?: {
     provider?: string;
     refresh?: boolean;
+    parentSessionId?: string;
   }): Promise<SubagentProviderCatalog[]> {
     const filterProvider = opts?.provider ? normalizeProviderAlias(opts.provider) : undefined;
     if (opts?.provider && !filterProvider) {
       throw new Error(
-        `Unknown provider "${opts.provider}". Valid providers: agy-acp, codex-openai, claude-code, codex.`,
+        `Unknown provider "${opts.provider}". Valid providers: agy-acp, codex-openai, claude-code, codex, muse.`,
       );
     }
 
@@ -832,6 +844,30 @@ export class SubagentManager {
       }
     }
 
+    if ((!filterProvider || filterProvider === "muse") && (this.museService || filterProvider === "muse")) {
+      const parentForMuse = opts?.parentSessionId ? this.repo.getSession(opts.parentSessionId) : null;
+      const parentProject = parentForMuse?.projectId ? this.repo.getProject(parentForMuse.projectId) : null;
+      const parentHasProject = !opts?.parentSessionId
+        ? true
+        : Boolean(parentProject && parentProject.nodeId === parentForMuse?.nodeId && parentProject.path.trim());
+      out.push({
+        adapterId: "muse",
+        label: "Muse",
+        available: Boolean(this.museService?.isConfigured()) && parentHasProject,
+        defaultModel: "Muse Web",
+        models: [
+          {
+            id: "Muse Web",
+            label: "Muse Web",
+            thinkingLevels: [],
+            description: parentHasProject
+              ? "Meta Muse Web via Noise-XX WS + Remote MCP (project read-only, 1 concurrent)"
+              : "Requires a project session (unavailable in standalone conversations)",
+          },
+        ],
+      });
+    }
+
     return out;
   }
 
@@ -854,12 +890,12 @@ export class SubagentManager {
     const openAiAliasProviderId = rawAlias
       ? getOpenAiCompatProviderAliases().get(rawAlias)
       : undefined;
-    let requestedAdapter: "agy-acp" | "codex-openai" | "claude-code" | "codex" | undefined;
+    let requestedAdapter: "agy-acp" | "codex-openai" | "claude-code" | "codex" | "muse" | undefined;
     if (req.adapterId?.trim()) {
       requestedAdapter = normalizeProviderAlias(req.adapterId);
       if (!requestedAdapter) {
         throw new Error(
-          `Unsupported adapterId "${req.adapterId}". Valid providers: agy-acp, codex-openai, claude-code, codex.`,
+          `Unsupported adapterId "${req.adapterId}". Valid providers: agy-acp, codex-openai, claude-code, codex, muse.`,
         );
       }
     }
@@ -925,14 +961,22 @@ export class SubagentManager {
     }
 
     const effectiveLookupProvider = requestedAdapter ?? (!requestedModel && requestedAccount ? normalizeProviderAlias(parentSession.adapterId) : undefined);
-    let catalogs = await this.listValidModels({ provider: effectiveLookupProvider, refresh: false });
+    let catalogs = await this.listValidModels({
+      provider: effectiveLookupProvider,
+      refresh: false,
+      parentSessionId: parentSession.id,
+    });
     if (requestedModel) {
       const needle = requestedModel.toLowerCase();
       const hasCachedHit = catalogs.some((c) =>
         c.models.some((m) => m.id.toLowerCase() === needle),
       );
       if (!hasCachedHit) {
-        catalogs = await this.listValidModels({ provider: effectiveLookupProvider, refresh: true });
+        catalogs = await this.listValidModels({
+          provider: effectiveLookupProvider,
+          refresh: true,
+          parentSessionId: parentSession.id,
+        });
       }
     }
 
@@ -1092,7 +1136,12 @@ export class SubagentManager {
           }
           continue;
         }
-        const m = p.models.find((x) => x.id.toLowerCase() === needle);
+        const normalizedNeedle =
+          p.adapterId === "muse" &&
+          (needle === "muse" || needle === "muse-web" || needle === "muse_web")
+            ? "muse web"
+            : needle;
+        const m = p.models.find((x) => x.id.toLowerCase() === normalizedNeedle);
         if (m) matches.push({ provider: p, model: m });
       }
 
@@ -1324,7 +1373,21 @@ export class SubagentManager {
         PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[parent.permissionMode]
           ? ctx.permissionMode
           : parent.permissionMode;
-      const permissionMode = capPermissionMode(ceilingPermissionMode, args.permissionMode);
+      const requestedPermissionMode = capPermissionMode(ceilingPermissionMode, args.permissionMode);
+
+      if (resolvedSpec.adapterId === "muse") {
+        const project = parent.projectId ? this.repo.getProject(parent.projectId) : null;
+        if (!project || project.nodeId !== parent.nodeId || !project.path.trim()) {
+          throw new Error("Muse subagent chỉ hỗ trợ trong phiên thuộc Project có thư mục riêng.");
+        }
+        if (!this.museService?.isConfigured()) {
+          throw new Error(
+            "Muse chưa được cấu hình cookie. Cấu hình trong Settings → Providers → Muse trước.",
+          );
+        }
+      }
+      const permissionMode: PermissionMode =
+        resolvedSpec.adapterId === "muse" ? "plan" : requestedPermissionMode;
 
       const subId = crypto.randomUUID();
       const workDir = ensureScratchDir(subId);
@@ -1370,6 +1433,7 @@ export class SubagentManager {
         resolvedSpec.adapterId !== "agy-acp" &&
         resolvedSpec.adapterId !== "codex-openai" &&
         resolvedSpec.adapterId !== "claude-code" &&
+        resolvedSpec.adapterId !== "muse" &&
         !defaults?.apiKey
       ) {
         this.repo.deleteSession(subId);
@@ -1477,11 +1541,24 @@ export class SubagentManager {
         pruneAllMessages: true,
       });
     }
-    const effectivePermissionMode =
-      PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[sub.permissionMode]
-        ? ctx.permissionMode
-        : sub.permissionMode;
+    const effectivePermissionMode: PermissionMode =
+      sub.adapterId === "muse"
+        ? "plan"
+        : PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[sub.permissionMode]
+          ? ctx.permissionMode
+          : sub.permissionMode;
 
+    if (sub.adapterId === "muse") {
+      const project = sub.projectId ? this.repo.getProject(sub.projectId) : null;
+      if (!project || project.nodeId !== sub.nodeId || !project.path.trim()) {
+        throw new Error("Muse subagent chỉ hỗ trợ trong phiên thuộc Project có thư mục riêng.");
+      }
+      if (!this.museService?.isConfigured()) {
+        throw new Error(
+          "Muse chưa được cấu hình cookie. Cấu hình trong Settings → Providers → Muse trước.",
+        );
+      }
+    }
     if (
       sub.adapterId === "claude-code" &&
       !this.claudeCodeService?.isConfigured(sub.accountId ?? undefined)
@@ -1500,6 +1577,7 @@ export class SubagentManager {
       sub.adapterId !== "agy-acp" &&
       sub.adapterId !== "codex-openai" &&
       sub.adapterId !== "claude-code" &&
+      sub.adapterId !== "muse" &&
       !defaults?.apiKey
     ) {
       throw new Error(
@@ -1767,11 +1845,16 @@ export class SubagentManager {
 
     // Deadlock guard: if any target subagent is queued waiting for a concurrency slot,
     // or shares a max=1 concurrency pool with the caller, blocking this turn would deadlock.
-    const parentBucket = resolveConcurrencyProviderBucket(parent.adapterId);
+    const parentBucket =
+      parent.adapterId === "muse" ? "muse" : resolveConcurrencyProviderBucket(parent.adapterId);
     for (const sub of snapshots) {
       if (sub.status !== "queued" && sub.status !== "running") continue;
-      const subBucket = resolveConcurrencyProviderBucket(sub.adapterId);
-      const stats = this.registry.concurrency.statsFor(sub.adapterId);
+      const subBucket =
+        sub.adapterId === "muse" ? "muse" : resolveConcurrencyProviderBucket(sub.adapterId);
+      const stats =
+        sub.adapterId === "muse"
+          ? (this.museService?.slotStats() ?? { active: 0, queued: 0, max: 1 })
+          : this.registry.concurrency.statsFor(sub.adapterId);
       const isQueuedBlocked = sub.status === "queued" && subBucket === parentBucket;
       const isSingleSlotSamePool =
         subBucket === parentBucket && stats.max <= 1;

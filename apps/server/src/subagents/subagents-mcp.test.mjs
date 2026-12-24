@@ -6,6 +6,7 @@ import test from "node:test";
 import { Hono } from "hono";
 import { ProviderConcurrencyPool } from "@studio/adapters";
 import { AgentSessionManager } from "../../dist/agent/sessions.js";
+import { MuseService } from "../../dist/agent/muse.js";
 import { closeStudioDatabase, openStudioDatabase } from "../../dist/db/database.js";
 import { StudioRepository } from "../../dist/db/repository.js";
 import {
@@ -1387,6 +1388,199 @@ test("SubagentManager skips exhausted default agy-acp account (quota=0 and runti
     assert.equal(res2.accountId, "acc_healthy");
     await waitUntil(() => spawned.length === 2, 2000);
     assert.equal(spawned.every((s) => s.accountId === "acc_healthy"), true);
+  } finally {
+    wakeupDispatcher.disposeAll();
+    scheduleManager.shutdownAll();
+    await taskManager.shutdownAll(500);
+    closeStudioDatabase(db);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("muse subagent: project-only list/spawn, forced plan mode, and separate concurrency bucket for waitSubagents", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-sub-muse-"));
+  const db = openStudioDatabase(path.join(root, "studio.db"));
+  const repo = new StudioRepository(db);
+  const registry = new ProviderConcurrencyPool({
+    codex: 1,
+    "codex-openai": 4,
+    "agy-acp": 4,
+    "claude-code": 4,
+  });
+  const museService = new MuseService({
+    authConfig: { cookie: "hatch_sess=test_cookie_value_123", proxyUrl: "" },
+    transport: {
+      isConnected: () => true,
+      reload: async () => {},
+      test: async () => ({ ok: true }),
+      runTurn: async () => ({ threadId: "t-muse", text: "ok" }),
+      close: () => {},
+    },
+  });
+  const spawned = [];
+  const activeIds = new Set();
+  const scheduleManager = new ScheduleManager({ repo });
+  const taskManager = new BackgroundTaskManager({ repo, tasksDir: path.join(root, "tasks") });
+  const wakeupDispatcher = new WakeupDispatcher({
+    repo,
+    scheduleManager,
+    coalesceMs: 30,
+    host: {
+      isSessionBusy: () => false,
+      isQueuePaused: () => false,
+      clearQueuePaused: () => {},
+      hasQueuedMessages: () => false,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      runWakeupTurn: async () => {},
+      broadcast: () => {},
+    },
+  });
+  const subagentManager = new SubagentManager({
+    repo,
+    sessionHost: {
+      isSessionActive: (id) => activeIds.has(id),
+      getSessionWithLiveState: (id) => {
+        const s = repo.getSession(id);
+        if (!s) return null;
+        return {
+          ...s,
+          turns: [],
+          workDirExists: true,
+          ...(activeIds.has(id) ? { activeStatus: "running" } : {}),
+        };
+      },
+      runTurn: async (p) => {
+        spawned.push(p);
+      },
+      abortTurn: () => false,
+      abortAndWait: async () => {},
+      enqueueMessage: () => {
+        throw new Error("unused");
+      },
+      sendQueuedNow: async () => ({ ok: false, state: "sent", abortedActive: false, waitingTools: [] }),
+      getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      broadcast: () => {},
+    },
+    wakeupDispatcher,
+    registry: { concurrency: registry },
+    museService,
+    taskManager,
+    scheduleManager,
+    config: {
+      defaultAdapter: "codex",
+      defaultModel: "glm-5.3",
+      maxConcurrentAgents: 1,
+      tokenPlanApiKey: "",
+      apiKeySource: "none",
+      nodeOverrides: {},
+      allowedHosts: new Set(["127.0.0.1"]),
+      sfHub: { url: "", token: "" },
+      cfAccess: { teamDomain: "", aud: "" },
+      port: 4100,
+    },
+  });
+  try {
+    const project = repo.createProject({ name: "demo", path: "demo", nodeId: "node-1" });
+    const projParent = repo.createSession({
+      kind: "project",
+      projectId: project.id,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Project Parent",
+      adapterId: "codex",
+      model: "glm-5.3",
+      permissionMode: "bypassPermissions",
+    });
+    const standaloneParent = repo.createSession({
+      kind: "conversation",
+      projectId: null,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Standalone Parent",
+      adapterId: "codex",
+      model: "glm-5.3",
+      permissionMode: "acceptEdits",
+    });
+
+    // listValidModels exposes muse as available only in project sessions
+    const projModels = await subagentManager.listValidModels({
+      provider: "muse",
+      parentSessionId: projParent.id,
+    });
+    assert.equal(projModels[0]?.adapterId, "muse");
+    assert.equal(projModels[0]?.available, true);
+
+    const standaloneModels = await subagentManager.listValidModels({
+      provider: "muse",
+      parentSessionId: standaloneParent.id,
+    });
+    assert.equal(standaloneModels[0]?.adapterId, "muse");
+    assert.equal(standaloneModels[0]?.available, false);
+
+    // Reject spawning muse outside a project
+    await assert.rejects(
+      subagentManager.spawnSubagent(
+        { sessionId: standaloneParent.id, turnId: "t-bad", permissionMode: "acceptEdits" },
+        { role: "Reviewer", prompt: "review", adapterId: "muse" },
+      ),
+      /Project|not configured/i,
+    );
+
+    // Spawn muse inside a project: forces permissionMode="plan" and trigger="subagent"
+    const res = await subagentManager.spawnSubagent(
+      { sessionId: projParent.id, turnId: "t-ok", permissionMode: "bypassPermissions" },
+      { role: "Reviewer", prompt: "review code", adapterId: "muse", permissionMode: "bypassPermissions" },
+    );
+    assert.equal(res.adapterId, "muse");
+    assert.equal(res.model, "Muse Web");
+    assert.equal(res.permissionMode, "plan");
+    await waitUntil(() => spawned.length === 1, 2000);
+    assert.equal(spawned[0].trigger, "subagent");
+    assert.equal(spawned[0].permissionMode, "plan");
+
+    // waitSubagents: codex parent (even with max=1) waiting on muse subagent does NOT falsely hit would_deadlock
+    activeIds.add(res.subagentId);
+    const codexWait = await subagentManager.waitSubagents(
+      { sessionId: projParent.id },
+      { subagentIds: [res.subagentId], timeoutSeconds: 1 },
+    );
+    assert.equal(codexWait.status, "timeout");
+
+    // waitSubagents: muse parent waiting on muse subagent DOES return would_deadlock
+    const museParent = repo.createSession({
+      kind: "project",
+      projectId: project.id,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Muse Parent",
+      adapterId: "muse",
+      model: "Muse Web",
+      permissionMode: "acceptEdits",
+    });
+    const museSub2 = repo.createSession({
+      kind: "project",
+      projectId: project.id,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Muse Sub 2",
+      adapterId: "muse",
+      model: "Muse Web",
+      permissionMode: "plan",
+      sessionType: "sub",
+      parentSessionId: museParent.id,
+      subagentRole: "Reviewer",
+      subagentClosed: false,
+    });
+    activeIds.add(museSub2.id);
+    const museWait = await subagentManager.waitSubagents(
+      { sessionId: museParent.id },
+      { subagentIds: [museSub2.id], timeoutSeconds: 1 },
+    );
+    assert.equal(museWait.status, "would_deadlock");
   } finally {
     wakeupDispatcher.disposeAll();
     scheduleManager.shutdownAll();

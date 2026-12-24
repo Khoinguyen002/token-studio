@@ -91,7 +91,7 @@ export interface SessionTaskServices {
   openAiCompatService?: import("../openai-compat/service.js").OpenAiCompatService;
 }
 
-import { runMuse } from "./muse.js";
+import { getDefaultMuseService, runMuse } from "./muse.js";
 
 function isCodexHubAdapter(id: AdapterId): boolean {
   return id === "codex" || id === "codex-openai";
@@ -2318,7 +2318,13 @@ export class AgentSessionManager {
       ? this.registry.concurrency.statsFor(params.adapterId)
       : this.registry.semaphore.stats();
     const initialStatus: "queued" | "running" =
-      !isNodeThinClientAgy && statsBefore.active >= statsBefore.max ? "queued" : "running";
+      params.adapterId === "muse"
+        ? getDefaultMuseService()?.isBusy()
+          ? "queued"
+          : "running"
+        : !isNodeThinClientAgy && statsBefore.active >= statsBefore.max
+          ? "queued"
+          : "running";
     const switchedAccount = isCrossAccountSwitch;
 
     const storedTurn = this.repo.createTurn({
@@ -2982,15 +2988,44 @@ export class AgentSessionManager {
       if (params.adapterId === "muse") {
         const project = session.projectId ? this.repo.getProject(session.projectId) : null;
         const sf = this.taskServices?.sfClient;
-        if (!sf || !project || project.nodeId !== session.nodeId || !project.path.trim() ||
-            session.sessionType === "sub" || trigger !== "user") {
-          throw Error("Muse cần chat trực tiếp trong một project có thư mục riêng.");
+        const allowedTrigger =
+          trigger === "user" || (session.sessionType === "sub" && trigger === "subagent");
+        if (
+          !sf ||
+          !project ||
+          project.nodeId !== session.nodeId ||
+          !project.path.trim() ||
+          !allowedTrigger
+        ) {
+          throw Error("Muse cần chạy trong một project có thư mục riêng.");
         }
-        emitSequenced({type:"turn_status",sessionId:session.id,turnId,status:"running"});
-        const museRes = await runMuse({sessionId:session.id, turnId, prompt:params.prompt, base:project.path, projectName:project.name,
-          externalSessionId: session.externalSessionAdapterId === "muse" ? externalSessionId : undefined,
-          node:session.nodeId, sf, emit:adapterEmit, signal:abortController.signal,
-          writable:params.permissionMode !== "plan" && session.permissionMode !== "plan"});
+        const writable =
+          session.sessionType !== "sub" &&
+          params.permissionMode !== "plan" &&
+          session.permissionMode !== "plan";
+        const museRes = await runMuse({
+          sessionId: session.id,
+          turnId,
+          prompt: params.prompt,
+          base: project.path,
+          projectName: project.name,
+          externalSessionId:
+            session.externalSessionAdapterId === "muse" ? externalSessionId : undefined,
+          node: session.nodeId,
+          sf,
+          emit: adapterEmit,
+          signal: abortController.signal,
+          writable,
+          onSlotAcquired: () => {
+            if (rt.status !== "running") {
+              rt.statusNote = undefined;
+              emitSequenced({ type: "turn_status", sessionId: session.id, turnId, status: "running" });
+              if (session.sessionType === "sub") {
+                this.taskServices?.subagentManager?.onSubagentStateChanged(session);
+              }
+            }
+          },
+        });
         if (museRes?.threadId) nextExternalSessionId = museRes.threadId;
       } else if (isNodeThinClientAgy) {
         const agyManager = this.taskServices?.agyManager;

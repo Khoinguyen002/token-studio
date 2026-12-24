@@ -223,7 +223,7 @@ type SubagentModelTarget =
   | { mode: "inherit" }
   | {
       mode: "explicit";
-      adapterId: "agy-acp" | "codex-openai" | "claude-code" | "codex";
+      adapterId: "agy-acp" | "codex-openai" | "claude-code" | "codex" | "muse";
       accountId?: string;
       accountLabel?: string;
       model: string;
@@ -1939,7 +1939,7 @@ export const ChatComposer = memo(function ChatComposer({
   const openSubagentModelPicker = (returnCaret?: number) => {
     const explicitTarget = subagentTarget?.mode === "explicit" ? subagentTarget : null;
     const initialAdapter: AdapterId =
-      explicitTarget?.adapterId ?? (adapterId === "muse" ? "codex-openai" : adapterId);
+      explicitTarget?.adapterId ?? (adapterId === "muse" && !session.projectId ? "codex-openai" : adapterId);
     subagentReturnCaretRef.current = returnCaret ?? editorRef.current?.getSelectionOffsets()?.end ?? draft.length;
     setModelTab(initialAdapter);
     setSubagentCodexAccountId(
@@ -2672,12 +2672,14 @@ export const ChatComposer = memo(function ChatComposer({
                     <>
                       <ProviderLogo
                         src={
-                          subagentTarget.adapterId === "codex-openai" ||
-                          subagentTarget.adapterId === "codex"
-                            ? chatGptLogo
-                            : subagentTarget.adapterId === "agy-acp"
-                              ? antigravityLogo
-                              : claudeLogo
+                          subagentTarget.adapterId === "muse"
+                            ? museLogo
+                            : subagentTarget.adapterId === "codex-openai" ||
+                                subagentTarget.adapterId === "codex"
+                              ? chatGptLogo
+                              : subagentTarget.adapterId === "agy-acp"
+                                ? antigravityLogo
+                                : claudeLogo
                         }
                         className={cn(
                           "size-3.5 shrink-0",
@@ -3023,7 +3025,7 @@ export const ChatComposer = memo(function ChatComposer({
                             ["agy-acp", "Antigravity", antigravityLogo, ""],
                             ["claude-code", "Anthropic Compat", claudeLogo, ""],
                             ["codex", "OpenAI Compat", chatGptLogo, "text-emerald-300"],
-                            ...(!isSubagentPicker
+                            ...(!isSubagentPicker || Boolean(session.projectId)
                               ? ([["muse", "Muse", museLogo, ""]] as const)
                               : []),
                           ] as ReadonlyArray<readonly [AdapterId, string, string, string]>
@@ -3967,6 +3969,9 @@ export const ChatComposer = memo(function ChatComposer({
                         const museAvailable = adapters.some((a) => a.id === "muse");
                         const hasProject = Boolean(session.projectId);
                         const canSelectMuse = museAvailable && hasProject;
+                        const museSelected = isSubagentPicker
+                          ? subagentTarget?.mode === "explicit" && subagentTarget.adapterId === "muse"
+                          : isMuse;
                         return (
                           <>
                             <div className="flex items-center justify-between gap-1.5 px-2 pt-1 pb-1 shrink-0">
@@ -4024,6 +4029,16 @@ export const ChatComposer = memo(function ChatComposer({
                                   fullWidth
                                   disabled={!canSelectMuse}
                                   onClick={() => {
+                                    if (isSubagentPicker) {
+                                      setSubagentTarget({
+                                        mode: "explicit",
+                                        adapterId: "muse",
+                                        model: "Muse Web",
+                                        modelLabel: "Muse Web",
+                                      });
+                                      setOpenMenu(null);
+                                      return;
+                                    }
                                     setAdapterId("muse");
                                     setModel("Muse Web");
                                     setAccountId(undefined);
@@ -4038,7 +4053,7 @@ export const ChatComposer = memo(function ChatComposer({
                                   }}
                                   className={cn(
                                     "gap-2 rounded-lg px-2.5 py-2 text-left",
-                                    isMuse
+                                    museSelected
                                       ? "bg-white/[0.07] text-zinc-100"
                                       : "text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100",
                                   )}
@@ -4046,9 +4061,9 @@ export const ChatComposer = memo(function ChatComposer({
                                   <span className="truncate font-medium">Muse Web</span>
                                   <span className="inline-flex items-center gap-2 shrink-0">
                                     <span className="text-[10.5px] font-mono text-zinc-500">
-                                      Noise-XX WS · MCP
+                                      {isSubagentPicker ? "Read-only · 1 slot" : "Noise-XX WS · MCP"}
                                     </span>
-                                    {isMuse && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                                    {museSelected && <Check className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
                                   </span>
                                 </Button>
                               </div>
@@ -4103,7 +4118,9 @@ export const ChatComposer = memo(function ChatComposer({
                                   </span>
                                 </div>
                                 <p className="pt-1 text-[10.5px] leading-snug text-zinc-500">
-                                  Đọc file tự động trong project · sửa/xoá luôn cần duyệt.
+                                  {isSubagentPicker
+                                    ? "Subagent Muse chạy chế độ chỉ đọc (read-only), tối đa 1 lượt đồng thời trong project."
+                                    : "Đọc file tự động trong project · sửa/xoá luôn cần duyệt."}
                                 </p>
                               </div>
                             </div>

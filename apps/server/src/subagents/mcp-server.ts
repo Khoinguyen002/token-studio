@@ -173,7 +173,7 @@ export class SubagentMcpServer {
     const listModelsTool = {
       name: "list_subagent_models",
       description:
-        "Fetch live/cached list of valid K Studio providers (agy-acp, codex-openai, claude-code, codex), authenticated accounts/profiles, model IDs, default models, and supported thinkingLevels for spawning subagents.",
+        "Fetch live/cached list of valid K Studio providers (agy-acp, codex-openai, claude-code, codex, muse), authenticated accounts/profiles, model IDs, default models, and supported thinkingLevels for spawning subagents. Note: 'muse' is available only in project sessions (read-only, 1 concurrent).",
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -184,9 +184,9 @@ export class SubagentMcpServer {
         properties: {
           provider: {
             type: "string",
-            enum: ["agy-acp", "codex-openai", "claude-code", "codex"],
+            enum: ["agy-acp", "codex-openai", "claude-code", "codex", "muse"],
             description:
-              "Optional filter to inspect only one provider (supports Anthropic Compat aliases like openrouter, stali, gamikey, anthropic, and OpenAI Compat aliases like alibaba, dashscope, openrouter-openai, openai-api, stali-openai, gamikey-openai).",
+              "Optional filter to inspect only one provider (supports Anthropic Compat aliases like openrouter, stali, gamikey, anthropic, OpenAI Compat aliases like alibaba, dashscope, openrouter-openai, openai-api, stali-openai, gamikey-openai, and muse).",
           },
           refresh: {
             type: "boolean",
@@ -259,8 +259,8 @@ export class SubagentMcpServer {
             },
             adapterId: {
               type: "string",
-              enum: ["agy-acp", "codex-openai", "claude-code", "codex"],
-              description: "Optional provider ID (auto-inferred when `model` uniquely matches one provider).",
+              enum: ["agy-acp", "codex-openai", "claude-code", "codex", "muse"],
+              description: "Optional provider ID (auto-inferred when `model` uniquely matches one provider). 'muse' is allowed only in project sessions and is forced read-only (plan mode, max 1 concurrent).",
             },
             model: {
               type: "string",
@@ -423,7 +423,10 @@ export class SubagentMcpServer {
         if (!parsed.success) {
           return mcpToolErr(`Invalid arguments: ${parsed.error.issues.map((i) => i.message).join("; ")}`);
         }
-        const rawProviders = await this.manager.listValidModels(parsed.data);
+        const rawProviders = await this.manager.listValidModels({
+          ...parsed.data,
+          parentSessionId: ctx.sessionId,
+        });
         const nowMs = Date.now();
         const providers = rawProviders.map((p) => ({
           ...p,

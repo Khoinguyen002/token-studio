@@ -427,6 +427,17 @@ const conversationsMcpServer = new ConversationsMcpServer({
 });
 convMcpRef = conversationsMcpServer;
 
+const allowedHostSet = new Set(config.allowedHosts);
+const museService = new MuseService({
+  sf: sfClient,
+  configDir: STUDIO_CONFIG_DIR,
+  allowedHostSet,
+  redactContext,
+  loggerBus,
+});
+museServiceRef = museService;
+setDefaultMuseService(museService);
+
 const subagentManager = new SubagentManager({
   repo,
   sessionHost: {
@@ -449,6 +460,7 @@ const subagentManager = new SubagentManager({
   codexOpenAiService,
   claudeCodeService,
   openAiCompatService,
+  museService,
   taskManager,
   scheduleManager,
   modelCatalog,
@@ -493,7 +505,6 @@ openAiCompatService.setLifecycleHooks({
     repo.invalidateExternalSessionsForAccount("codex", profileId),
 });
 
-const allowedHostSet = new Set(config.allowedHosts);
 const cfAccessVerifier = new CloudflareAccessVerifier(config.cfAccess);
 
 if (config.authMode === "cf-access" && cfAccessVerifier.mode === "unconfigured") {
@@ -553,16 +564,6 @@ const deps: ServerDeps = {
   ttsService,
   allowedHostSet,
 };
-
-const museService = new MuseService({
-  sf: sfClient,
-  configDir: STUDIO_CONFIG_DIR,
-  allowedHostSet,
-  redactContext,
-  loggerBus,
-});
-museServiceRef = museService;
-setDefaultMuseService(museService);
 
 const app = new Hono();
 

@@ -526,3 +526,101 @@ test("muse-mcp: H6 write TOCTOU, H7 delete non-empty dir block, H10/M10 pre-abor
   const ok = await runTurn();
   assert.equal(ok.threadId, "t-3");
 });
+
+test("muse: 1-slot FIFO queue serializes concurrent turns, aborted waiter exits cleanly, read-only prompt & tool guard", async () => {
+  const { mcpCall, runTurn, setTurnHook } = createTestHarness();
+  const order = [];
+  let releaseFirst;
+  const firstStarted = new Promise((r) => {
+    // resolved when first turn enters hook
+    order.push(r);
+  });
+  order.length = 0;
+
+  let markFirstEntered;
+  const enteredFirst = new Promise((r) => {
+    markFirstEntered = r;
+  });
+  const firstGate = new Promise((r) => {
+    releaseFirst = r;
+  });
+
+  const capturedPrompts = [];
+  const acquired = [];
+  let callIndex = 0;
+
+  setTurnHook(async (req, cb) => {
+    const idx = ++callIndex;
+    capturedPrompts.push(req.prompt);
+    order.push(`start-${idx}`);
+    if (idx === 1) {
+      markFirstEntered();
+      await firstGate;
+      const m = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt);
+      const writeBlocked = await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "node_write",
+            arguments: { leaseToken: m[1], path: "x.txt", content: "nope" },
+          },
+        })
+      ).json();
+      assert.equal(writeBlocked.result.isError, true);
+      assert.match(writeBlocked.result.content[0].text, /plan mode/);
+      const editBlocked = await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "node_edit",
+            arguments: { leaseToken: m[1], path: "package.json", oldString: "demo", newString: "hack" },
+          },
+        })
+      ).json();
+      assert.equal(editBlocked.result.isError, true);
+      assert.match(editBlocked.result.content[0].text, /plan mode/);
+    }
+    cb.onDelta?.(`ok-${idx}`);
+    order.push(`end-${idx}`);
+    return { threadId: `t-q-${idx}`, text: `ok-${idx}` };
+  });
+  void firstStarted;
+
+  const p1 = runTurn({
+    turnId: "t1",
+    writable: false,
+    onSlotAcquired: () => acquired.push("t1"),
+  });
+  await enteredFirst;
+
+  // Queued turn that aborts while waiting must reject immediately without disturbing p1
+  const abortQueued = new AbortController();
+  const pAborted = runTurn({
+    turnId: "t-abort",
+    writable: false,
+    signal: abortQueued.signal,
+    onSlotAcquired: () => acquired.push("t-abort"),
+  });
+  abortQueued.abort();
+  await assert.rejects(pAborted);
+
+  // Second normal queued turn waits until p1 finishes
+  const p2 = runTurn({
+    turnId: "t2",
+    writable: false,
+    onSlotAcquired: () => acquired.push("t2"),
+  });
+
+  releaseFirst();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.threadId, "t-q-1");
+  assert.equal(r2.threadId, "t-q-2");
+  assert.deepEqual(acquired, ["t1", "t2"]);
+  assert.deepEqual(order, ["start-1", "end-1", "start-2", "end-2"]);
+  assert.match(capturedPrompts[0], /mode: read-only/);
+  assert.match(capturedPrompts[1], /mode: read-only/);
+});

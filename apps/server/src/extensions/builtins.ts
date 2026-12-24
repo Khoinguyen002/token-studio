@@ -92,7 +92,7 @@ Use this workflow to delegate whatever task the user specifies to a K Studio sub
 
 ## 1. Check Valid Models Before Choosing an Explicit Model
 - Never guess provider names, model IDs, or thinking levels from memory — MCP startup caches can lag or accounts can change.
-- If the user asked for a specific model or provider (e.g. \`claude-sonnet-4.6\`, \`gpt-5.4\`, \`glm-5\`, \`agy-acp\`, \`codex-openai\`, \`codex\`), OR if you want to compare options, call \`studio_subagent:list_subagent_models\` first (pass \`refresh: true\` if you suspect a recently added/switched account).
+- If the user asked for a specific model or provider (e.g. \`claude-sonnet-4.6\`, \`gpt-5.4\`, \`glm-5\`, \`agy-acp\`, \`codex-openai\`, \`codex\`, \`muse\` [project-only, read-only]), OR if you want to compare options, call \`studio_subagent:list_subagent_models\` first (pass \`refresh: true\` if you suspect a recently added/switched account).
 - If the user did NOT ask for a specific model/provider, omit \`adapterId\` and \`model\` in \`spawn_subagent\` so the subagent inherits your current session's provider, model, account, and thinking level cleanly.
 
 ## 2. Spawn With Self-Contained Context
@@ -233,7 +233,7 @@ export function getBuiltinMcpServers(): PublicMcpServerConfig[] {
       description:
         "Delegate focused tasks to K Studio subagent sessions (live in the Subagents split panel) with optional explicit provider/model.",
       cachedTools: [
-        { name: "list_subagent_models", description: "Fetch live/cached valid providers (agy-acp, codex-openai, codex), accounts, models, and thinkingLevels." },
+        { name: "list_subagent_models", description: "Fetch live/cached valid providers (agy-acp, codex-openai, claude-code, codex, muse [project-only, read-only]), accounts, models, and thinkingLevels." },
         { name: "spawn_subagent", description: "Spawn a K Studio subagent session with a dedicated role, prompt, and optional model/provider." },
         { name: "send_to_subagent", description: "Send a follow-up message to a subagent (queue, graceful drain, or force interrupt)." },
         { name: "list_subagents", description: "List child subagents of the current parent session and their live statuses." },

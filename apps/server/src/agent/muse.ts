@@ -5,6 +5,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { Context, Hono } from "hono";
+import { ConcurrencySemaphore } from "@studio/adapters";
 import type { StudioEvent } from "@studio/protocol";
 import { z } from "zod";
 import type { LoggerBus } from "../logging/bus.js";
@@ -731,6 +732,7 @@ export interface MuseRunInput {
   emit: (e: StudioEvent) => void;
   signal: AbortSignal;
   writable: boolean;
+  onSlotAcquired?: () => void;
 }
 
 type ApprovalKind = "edit" | "write" | "mkdir" | "delete";
@@ -796,6 +798,7 @@ export class MuseService {
   private token: string;
   private authConfig: MuseAuthConfig;
   private occupied = false;
+  private readonly slotSemaphore = new ConcurrencySemaphore(1);
   private activeLease: MuseLease | null = null;
   private approvalQueue: Array<{ sessionId: string; item: ApprovalItem }> = [];
 
@@ -1109,110 +1112,130 @@ export class MuseService {
     }
   }
 
+  isConfigured(): boolean {
+    return Boolean(this.authConfig.cookie);
+  }
+
+  isBusy(): boolean {
+    return this.occupied || this.slotSemaphore.stats().active > 0;
+  }
+
+  slotStats() {
+    return this.slotSemaphore.stats();
+  }
+
   async runTurn(input: MuseRunInput): Promise<{ threadId: string | null }> {
-    if (this.occupied) {
-      throw new Error("Muse đang chạy một phiên khác.");
-    }
     const promptText = assertPromptNoSecrets(input.prompt, this.redactContext);
     const scope = resolveNodeScopedPath(input.base, "", true);
     if (!scope.ok || !scope.nodePath || scope.nodePath === ".") {
       throw new Error("Muse cần thư mục project riêng.");
     }
+    input.signal.throwIfAborted();
 
-    const controller = new AbortController();
-    const leaseSignal = AbortSignal.any([
-      input.signal,
-      controller.signal,
-      AbortSignal.timeout(LEASE_DURATION_MS),
-    ]);
-    leaseSignal.throwIfAborted();
-
-    const projectName =
-      input.projectName?.trim() || path.posix.basename(scope.nodePath.replace(/\\/g, "/")) || scope.nodePath;
-    const leaseToken = crypto.randomBytes(16).toString("hex");
-
-    const lease: MuseLease = {
-      sessionId: input.sessionId,
-      turnId: input.turnId,
-      leaseToken,
-      nodeId: input.node,
-      projectPath: scope.nodePath,
-      projectName,
-      writable: input.writable,
-      sf: input.sf ?? this.sfFallback!,
-      emit: input.emit,
-      controller,
-      signal: leaseSignal,
-      expiresAt: Date.now() + LEASE_DURATION_MS,
-      inFlightMcpCalls: 0,
-      readFilesByPath: new Map(),
-      readFilesByRev: new Map(),
-    };
-
-    const redactor = new StreamingRedactor(this.redactContext);
-    this.occupied = true;
-    this.activeLease = lease;
-    let resolvedThreadId: string | null = input.externalSessionId ?? null;
-
+    const releaseSlot = await this.slotSemaphore.acquire(input.signal);
     try {
-      const musePrompt = [
-        `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}]`,
-        `Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên. Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt.`,
-        "",
-        promptText,
-      ].join("\n");
+      const controller = new AbortController();
+      const leaseSignal = AbortSignal.any([
+        input.signal,
+        controller.signal,
+        AbortSignal.timeout(LEASE_DURATION_MS),
+      ]);
+      leaseSignal.throwIfAborted();
 
-      const res = await this.transport.runTurn(
-        {
-          threadId: input.externalSessionId ?? null,
-          title: projectName,
-          prompt: musePrompt,
-          signal: leaseSignal,
-        },
-        {
-          onThread: (tid) => {
-            resolvedThreadId = tid;
+      const projectName =
+        input.projectName?.trim() || path.posix.basename(scope.nodePath.replace(/\\/g, "/")) || scope.nodePath;
+      const leaseToken = crypto.randomBytes(16).toString("hex");
+
+      const lease: MuseLease = {
+        sessionId: input.sessionId,
+        turnId: input.turnId,
+        leaseToken,
+        nodeId: input.node,
+        projectPath: scope.nodePath,
+        projectName,
+        writable: input.writable,
+        sf: input.sf ?? this.sfFallback!,
+        emit: input.emit,
+        controller,
+        signal: leaseSignal,
+        expiresAt: Date.now() + LEASE_DURATION_MS,
+        inFlightMcpCalls: 0,
+        readFilesByPath: new Map(),
+        readFilesByRev: new Map(),
+      };
+
+      const redactor = new StreamingRedactor(this.redactContext);
+      this.occupied = true;
+      this.activeLease = lease;
+      input.onSlotAcquired?.();
+      let resolvedThreadId: string | null = input.externalSessionId ?? null;
+
+      try {
+        const modeTag = input.writable ? "" : " · mode: read-only";
+        const modeInstruction = input.writable
+          ? "Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên. Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt."
+          : "Chế độ CHỈ ĐỌC (read-only): chỉ gọi 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. Trả lời ngắn gọn bằng tiếng Việt.";
+        const musePrompt = [
+          `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}${modeTag}]`,
+          modeInstruction,
+          "",
+          promptText,
+        ].join("\n");
+
+        const res = await this.transport.runTurn(
+          {
+            threadId: input.externalSessionId ?? null,
+            title: projectName,
+            prompt: musePrompt,
+            signal: leaseSignal,
           },
-          onDelta: (rawDelta) => {
-            if (leaseSignal.aborted || !rawDelta) return;
-            const safeDelta = redactor.push(rawDelta);
-            if (safeDelta) {
-              input.emit({
-                sessionId: input.sessionId,
-                turnId: input.turnId,
-                type: "text_delta",
-                delta: safeDelta,
-                blockId: input.turnId,
-              });
-            }
+          {
+            onThread: (tid) => {
+              resolvedThreadId = tid;
+            },
+            onDelta: (rawDelta) => {
+              if (leaseSignal.aborted || !rawDelta) return;
+              const safeDelta = redactor.push(rawDelta);
+              if (safeDelta) {
+                input.emit({
+                  sessionId: input.sessionId,
+                  turnId: input.turnId,
+                  type: "text_delta",
+                  delta: safeDelta,
+                  blockId: input.turnId,
+                });
+              }
+            },
           },
-        },
-      );
+        );
 
-      if (res.threadId) resolvedThreadId = res.threadId;
+        if (res.threadId) resolvedThreadId = res.threadId;
 
-      const tail = redactor.finish();
-      if (tail && !leaseSignal.aborted) {
-        input.emit({
-          sessionId: input.sessionId,
-          turnId: input.turnId,
-          type: "text_delta",
-          delta: tail,
-          blockId: input.turnId,
-        });
+        const tail = redactor.finish();
+        if (tail && !leaseSignal.aborted) {
+          input.emit({
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            type: "text_delta",
+            delta: tail,
+            blockId: input.turnId,
+          });
+        }
+
+        // Wait briefly if any MCP call or approval is still finishing (H9)
+        await this.waitForDrain(lease);
+        return { threadId: resolvedThreadId };
+      } finally {
+        // H10: Always abort lease controller on normal completion too
+        if (!lease.controller.signal.aborted) {
+          lease.controller.abort(new Error("Muse turn ended"));
+        }
+        this.clearApprovals(input.sessionId);
+        if (this.activeLease === lease) this.activeLease = null;
+        this.occupied = false;
       }
-
-      // Wait briefly if any MCP call or approval is still finishing (H9)
-      await this.waitForDrain(lease);
-      return { threadId: resolvedThreadId };
     } finally {
-      // H10: Always abort lease controller on normal completion too
-      if (!lease.controller.signal.aborted) {
-        lease.controller.abort(new Error("Muse turn ended"));
-      }
-      this.clearApprovals(input.sessionId);
-      if (this.activeLease === lease) this.activeLease = null;
-      this.occupied = false;
+      releaseSlot();
     }
   }
 
@@ -2083,6 +2106,10 @@ let defaultMuseService: MuseService | null = null;
 
 export function setDefaultMuseService(service: MuseService): void {
   defaultMuseService = service;
+}
+
+export function getDefaultMuseService(): MuseService | null {
+  return defaultMuseService;
 }
 
 export function registerMuse(app: Hono): void {

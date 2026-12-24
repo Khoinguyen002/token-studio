@@ -20,7 +20,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { applyEventToTurn } from "../hooks/useStudioSessions";
 import { api } from "../lib/api";
 import { cn } from "../lib/cn";
-import { normalizeDefaultAdapter, providerDisplayName } from "../lib/defaultModel";
+import { normalizeDisplayAdapter, providerDisplayName } from "../lib/defaultModel";
 import {
   hasScrollableDownAncestor,
   hasScrollableUpAncestor,
@@ -723,7 +723,7 @@ export function SubagentsDrawer({
                 {statusLabel(selectedSummary.status)}
               </span>
               <span className="px-1.5 py-px rounded-full bg-zinc-700 text-zinc-100 text-[10px] font-mono">
-                {providerDisplayName(normalizeDefaultAdapter(selectedSummary.adapterId))} ·{" "}
+                {providerDisplayName(normalizeDisplayAdapter(selectedSummary.adapterId))} ·{" "}
                 {selectedSummary.model}
               </span>
             </div>
