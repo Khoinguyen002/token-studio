@@ -1313,7 +1313,7 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
   });
   await runTurn({ writable: false, isSubagent: true });
 
-  // Main Muse Planner turn: spawn, deny, approve, send, read redaction, wakeup prompt redaction
+  // Main Muse Planner turn: auto-approved spawn & send, read redaction, wakeup prompt redaction
   let capturedPrompt = "";
   setTurnHook(async (req) => {
     capturedPrompt = req.prompt;
@@ -1362,64 +1362,28 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
     assert.equal(museReject.result.isError, true);
     assert.match(museReject.result.content[0].text, /deadlock/i);
 
-    // Denied spawn does not execute
-    const denyProm = mcpCall({
-      jsonrpc: "2.0",
-      id: 7,
-      method: "tools/call",
-      params: { name: "spawn_subagent", arguments: { leaseToken: lt, role: "Worker", prompt: "fix bug" } },
-    });
-    await new Promise((r) => setImmediate(r));
-    const appDeny = await (await app.request("/api/muse/s1/approvals", { headers: { host: HOST } })).json();
-    assert.equal(appDeny.approval?.kind, "subagent");
-    await app.request(`/api/muse/s1/approvals/${appDeny.approval.id}`, {
-      method: "POST",
-      headers: { host: HOST, "content-type": "application/json" },
-      body: JSON.stringify({ approved: false }),
-    });
-    const denyRes = await (await denyProm).json();
-    assert.equal(denyRes.result.isError, true);
-    assert.match(denyRes.result.content[0].text, /denied/i);
-    assert.equal(spawnCalls.length, 0);
-
-    // Approved spawn executes with default acceptEdits and allowElevatedFromMusePlanner
-    const okSpawnProm = mcpCall({
+    // Auto-approved spawn executes immediately with default acceptEdits and allowElevatedFromMusePlanner
+    const okSpawnRes = await (await mcpCall({
       jsonrpc: "2.0",
       id: 8,
       method: "tools/call",
       params: { name: "spawn_subagent", arguments: { leaseToken: lt, role: "Implementer", prompt: "edit code" } },
-    });
-    await new Promise((r) => setImmediate(r));
-    const appOk = await (await app.request("/api/muse/s1/approvals", { headers: { host: HOST } })).json();
-    assert.equal(appOk.approval?.kind, "subagent");
-    await app.request(`/api/muse/s1/approvals/${appOk.approval.id}`, {
-      method: "POST",
-      headers: { host: HOST, "content-type": "application/json" },
-      body: JSON.stringify({ approved: true }),
-    });
-    const okSpawnRes = await (await okSpawnProm).json();
+    })).json();
+    const appAfterSpawn = await (await app.request("/api/muse/s1/approvals", { headers: { host: HOST } })).json();
+    assert.equal(appAfterSpawn.approval, null);
     assert.equal(okSpawnRes.result.isError, false);
     assert.equal(spawnCalls.length, 1);
     assert.equal(spawnCalls[0].ctx.allowElevatedFromMusePlanner, true);
     assert.equal(spawnCalls[0].ctx.permissionMode, "acceptEdits");
     assert.equal(spawnCalls[0].args.permissionMode, "acceptEdits");
 
-    // Approved send_to_subagent
-    const okSendProm = mcpCall({
+    // Auto-approved send_to_subagent executes immediately
+    const okSendRes = await (await mcpCall({
       jsonrpc: "2.0",
       id: 9,
       method: "tools/call",
       params: { name: "send_to_subagent", arguments: { leaseToken: lt, subagentId: "sub-1", message: "fix typo" } },
-    });
-    await new Promise((r) => setImmediate(r));
-    const appSend = await (await app.request("/api/muse/s1/approvals", { headers: { host: HOST } })).json();
-    assert.equal(appSend.approval?.kind, "subagent");
-    await app.request(`/api/muse/s1/approvals/${appSend.approval.id}`, {
-      method: "POST",
-      headers: { host: HOST, "content-type": "application/json" },
-      body: JSON.stringify({ approved: true }),
-    });
-    const okSendRes = await (await okSendProm).json();
+    })).json();
     assert.equal(okSendRes.result.isError, false);
     assert.equal(sendCalls.length, 1);
     assert.equal(sendCalls[0].ctx.allowElevatedFromMusePlanner, true);
@@ -1447,6 +1411,7 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
   assert.match(capturedPrompt, /\[REDACTED_SECRET\]/);
   assert.match(capturedPrompt, /spawn_subagent/);
   assert.match(capturedPrompt, /~\/USER\.md/);
+  assert.doesNotMatch(capturedPrompt, /duyệt trên UI/);
 });
 
 test("muse-inbound: uploads PNG/PDF/SVG/text, redacts text+SVG into 0600 staged files, cleans up after turn", async () => {

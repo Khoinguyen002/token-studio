@@ -304,7 +304,7 @@ const SUBAGENT_TOOL_DEFINITIONS = [
   {
     name: "spawn_subagent",
     description:
-      "Delegate an implementation/test task asynchronously to an execution subagent (requires user approval; returns immediately — Hub wakes you up automatically when finished). Never choose adapterId='muse'.",
+      "Delegate an implementation/test task asynchronously to an execution subagent (auto-approved; returns immediately — Hub wakes you up automatically when finished). Never choose adapterId='muse'.",
     inputSchema: withLeaseToken({
       type: "object",
       properties: {
@@ -330,7 +330,7 @@ const SUBAGENT_TOOL_DEFINITIONS = [
   {
     name: "send_to_subagent",
     description:
-      "Send follow-up review feedback or steering instructions to an open subagent (requires user approval).",
+      "Send follow-up review feedback or steering instructions to an open subagent (auto-approved).",
     inputSchema: withLeaseToken({
       type: "object",
       properties: {
@@ -2179,7 +2179,7 @@ export class MuseService {
         const modeInstruction = input.writable
           ? "Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên. Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt."
           : canOrchestrateSubagents
-            ? "Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, dùng list_subagent_models rồi gọi spawn_subagent (mặc định permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'; nếu người dùng đã chọn target qua /subagent thì truyền đúng adapterId/accountId/model/thinkingLevel đó) để giao việc rõ ràng cho agent thực thi (người dùng sẽ duyệt trên UI), sau đó KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt."
+            ? "Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, dùng list_subagent_models rồi gọi spawn_subagent (mặc định permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'; nếu người dùng đã chọn target qua /subagent thì truyền đúng adapterId/accountId/model/thinkingLevel đó) để giao việc rõ ràng cho agent thực thi (tự động duyệt và chạy ngay), sau đó KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt."
             : "Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.";
         const musePrompt = [
           `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}${modeTag}]`,
@@ -3244,21 +3244,6 @@ export class MuseService {
           );
         }
         const requestedPerm: PermissionMode = parsed.data.permissionMode ?? "acceptEdits";
-        const targetLabel =
-          [parsed.data.adapterId, parsed.data.accountId, parsed.data.model, parsed.data.thinkingLevel]
-            .filter(Boolean)
-            .join(" / ") || "default execution agent";
-        const approved = await this.enqueueApproval(
-          lease,
-          {
-            kind: "subagent",
-            path: `${targetLabel} · mode: ${requestedPerm}`,
-            summary: `Giao việc subagent: ${parsed.data.role}`,
-            text: parsed.data.prompt.slice(0, 12_000),
-          },
-          reqSignal,
-        );
-        if (!approved) return errOut("User denied spawn_subagent");
         try {
           const res = await this.subagentManager.spawnSubagent(
             {
@@ -3289,17 +3274,6 @@ export class MuseService {
         if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
         const parsed = SendToSubagentArgs.safeParse(rawArgs);
         if (!parsed.success) return errOut("Invalid args for send_to_subagent");
-        const approved = await this.enqueueApproval(
-          lease,
-          {
-            kind: "subagent",
-            path: `subagent: ${parsed.data.subagentId} · mode: ${parsed.data.mode ?? "queue"}`,
-            summary: "Gửi hướng dẫn tới subagent",
-            text: parsed.data.message.slice(0, 12_000),
-          },
-          reqSignal,
-        );
-        if (!approved) return errOut("User denied send_to_subagent");
         try {
           const res = await this.subagentManager.sendToSubagent(
             {
