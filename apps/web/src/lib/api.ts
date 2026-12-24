@@ -292,10 +292,9 @@ export interface EgressProxyProbeResponse {
 }
 
 export const api = {
-  museBridge: (session: string, body: unknown) =>
+  museApprovals: (session: string) =>
     requestJson<{
-      ask?: { id: string; text: string } | null;
-      approval?: {
+      approval: {
         id: string;
         kind: "edit" | "write" | "mkdir" | "delete";
         path: string;
@@ -303,17 +302,22 @@ export const api = {
         text: string;
         summary: string;
       } | null;
-      mcpBusy?: boolean;
-      ok?: boolean;
-    }>("/api/muse/" + encodeURIComponent(session) + "/bridge", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
+      mcpBusy: boolean;
+    }>("/api/muse/" + encodeURIComponent(session) + "/approvals"),
+  museDecideApproval: (session: string, id: string, approved: boolean) =>
+    requestJson<{ ok: boolean }>(
+      "/api/muse/" + encodeURIComponent(session) + "/approvals/" + encodeURIComponent(id),
+      { method: "POST", body: JSON.stringify({ approved }) },
+    ),
   museStatus: () =>
     requestJson<{
       endpointUrl: string;
-      token: string;
+      tokenFingerprint: string;
       toolNames: string[];
+      authConfigured: boolean;
+      proxyConfigured: boolean;
+      proxyHost: string | null;
+      workerConnected: boolean;
       lease: {
         active: boolean;
         sessionId?: string;
@@ -324,8 +328,28 @@ export const api = {
         inFlightMcpCalls?: number;
       };
     }>("/api/muse/status"),
+  museRevealToken: () =>
+    requestJson<{ token: string; tokenFingerprint: string }>("/api/muse/token/reveal", {
+      method: "POST",
+    }),
   museRotateToken: () =>
-    requestJson<{ token: string }>("/api/muse/token/rotate", { method: "POST" }),
+    requestJson<{ token: string; tokenFingerprint: string }>("/api/muse/token/rotate", {
+      method: "POST",
+    }),
+  museSaveConfig: (body: { cookie?: string; proxyUrl?: string }) =>
+    requestJson<{
+      ok: boolean;
+      authConfigured: boolean;
+      proxyConfigured: boolean;
+      proxyHost: string | null;
+    }>("/api/muse/config", { method: "POST", body: JSON.stringify(body) }),
+  museTestConnection: () =>
+    requestJson<{
+      ok: boolean;
+      vmIdPrefix?: string | null;
+      latencyMs?: number;
+      error?: string | null;
+    }>("/api/muse/test", { method: "POST" }),
   museRevokeLease: () =>
     requestJson<{ ok: boolean }>("/api/muse/lease/revoke", { method: "POST" }),
   // Meta & Settings

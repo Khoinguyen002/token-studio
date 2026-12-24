@@ -1742,7 +1742,6 @@ export const ChatComposer = memo(function ChatComposer({
       );
       return;
     }
-    if(adapterId==="muse" && document.documentElement.dataset.museBridge!=="0.3") return onNotify("Cài Muse Bridge 0.3 trên Chrome rồi reload K Studio.","error");
     if(adapterId==="muse" && (pendingFiles.length || isRunning)) return onNotify("Muse chỉ nhận văn bản, từng lượt một.","error");
     const promptToSend =
       subagentTarget && hasSubagentSlashToken(trimmed)
@@ -2998,7 +2997,7 @@ export const ChatComposer = memo(function ChatComposer({
                           const confirmedKey="studio.muse.mcp.confirmed";
                           const alreadyConfirmed=typeof sessionStorage!=="undefined" && sessionStorage.getItem(confirmedKey)==="1";
                           if(!alreadyConfirmed){
-                            if(!confirm("Muse Web dùng tài khoản chia sẻ qua Remote MCP (k-studio) + Bridge 0.3. Tool đọc tự chạy trong phạm vi project (chặn .env/key và che chuỗi bí mật). Tool sửa/tạo/xoá luôn cần duyệt. Tiếp tục?")) return;
+                            if(!confirm("Muse Web dùng tài khoản chia sẻ qua Noise-XX WS trực tiếp + Remote MCP (k-studio), không cần Extension. Tool đọc tự chạy trong phạm vi project kèm leaseToken riêng từng lượt (chặn file §4 và che chuỗi bí mật). Tool sửa/tạo/xoá luôn cần duyệt. Tiếp tục?")) return;
                             try{sessionStorage.setItem(confirmedKey,"1")}catch{}
                           }
                           setAdapterId("muse"); setModel("Muse Web"); setAccountId(undefined); setThinkingLevel(undefined);

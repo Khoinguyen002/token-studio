@@ -662,7 +662,7 @@ export const TurnItem = memo(function TurnItem({
             </span>
             <span className="text-zinc-700">·</span>
             <span className="break-all sm:break-normal">
-              {turn.model}
+              {turn.adapterId === "muse" ? "Muse Web" : turn.model}
               {turn.thinkingLevel ? ` · ${turn.thinkingLevel}` : ""}
             </span>
           </span>

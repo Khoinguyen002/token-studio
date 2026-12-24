@@ -12,6 +12,13 @@ const BLOCKED_SEGMENTS = new Set([
   ".infisical",
   "secrets",
   "credentials",
+  "codex-home",
+  "codex-openai-home",
+  "agy-home",
+  "claude-home",
+  "ssh-fleet",
+  "infisical",
+  "vault",
 ]);
 
 const ALLOWED_ENV_TEMPLATES = new Set([
@@ -24,6 +31,8 @@ const ALLOWED_ENV_TEMPLATES = new Set([
 const BLOCKED_BASENAMES = new Set([
   "runtime.token",
   "muse-mcp.token",
+  "muse-auth.json",
+  "config.json",
   "auth.json",
   "credentials.json",
   "authorized_keys",
@@ -32,8 +41,15 @@ const BLOCKED_BASENAMES = new Set([
   ".netrc",
   ".pypirc",
   ".pgpass",
+  ".envrc",
   "shadow",
   "passwd",
+  "studio.db",
+  "studio.db-wal",
+  "studio.db-shm",
+  "logs.db",
+  "logs.db-wal",
+  "logs.db-shm",
   "id_rsa",
   "id_ed25519",
   "id_ecdsa",
@@ -62,12 +78,17 @@ const BLOCKED_EXTENSIONS = new Set([
   ".asc",
 ]);
 
-const REDACTED_MARKER_RE = /\[REDACTED(?:_[A-Z]+)?\]/;
+const REDACTED_MARKER_RE = /\[REDACTED(?:_[A-Z0-9_]+)?\]/;
+const MAX_LINE_SCAN_CHARS = 16_384;
+const STREAM_HOLD_TAIL_CHARS = 160;
 
 const PRIVATE_KEY_PATTERNS: RegExp[] = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
   /-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?-----END PGP PRIVATE KEY BLOCK-----/g,
 ];
+
+const SINGLE_LINE_PEM_RE =
+  /-----(?:BEGIN|END) (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----/g;
 
 const TOKEN_REPLACEMENTS: Array<{ regex: RegExp; replace: string }> = [
   { regex: /(?<![A-Za-z0-9_-])sk-studio-proxy-[A-Za-z0-9_-]{8,}/g, replace: "[REDACTED_SECRET]" },
@@ -85,19 +106,27 @@ const TOKEN_REPLACEMENTS: Array<{ regex: RegExp; replace: string }> = [
   { regex: /hatch_sess=[A-Za-z0-9._~%+/-]{16,}/g, replace: "hatch_sess=[REDACTED_SECRET]" },
   { regex: /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/g, replace: "Bearer [REDACTED_TOKEN]" },
   { regex: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, replace: "[REDACTED_JWT]" },
-  { regex: /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@]{1,64}):([^/\s@]{3,128})@/g, replace: "$1:[REDACTED]@" },
+  { regex: /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@]{1,64}):([^/\s@]{1,256})@/g, replace: "$1:[REDACTED]@" },
 ];
 
 const SECRET_KEY_NAME =
-  "(?:(?:api|access|refresh|auth|session|bearer|client|private|signing|webhook|bot|proxy|db|database|redis|smtp|jwt|otp)[_-]?(?:key|token|secret|pass|password|pwd)|password|passwd|secret_key|private_key|client_secret|access_token|refresh_token|api_key|hatch_sess)";
+  "(?:(?:api|access|refresh|auth|session|bearer|client|private|signing|webhook|bot|proxy|db|database|redis|smtp|jwt|otp)[_-]?(?:key|token|secret|pass|password|pwd)|password|passwd|secret_key|private_key|client_secret|access_token|refresh_token|api_key|hatch_sess|cvv)";
+
+const EXPLICIT_SHORT_KEY_RE =
+  /(?:password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key|client[_-]?secret|cvv|hatch_sess)\s*["']?\s*[:=]/i;
 
 const QUOTED_ASSIGN_RE = new RegExp(
-  `((?:^|[^A-Za-z0-9_])["']?(?:[A-Za-z0-9_.-]*[_-])?${SECRET_KEY_NAME}["']?\\s*[:=]\\s*)(["'\`])([^"'\`\\r\\n]{8,})\\2`,
+  `((?:^|[^A-Za-z0-9_])["']?(?:[A-Za-z0-9_.-]*[_-])?${SECRET_KEY_NAME}["']?\\s*[:=]\\s*)(["'\`])([^"'\`\\r\\n]{6,})\\2`,
   "gi",
 );
 
 const UNQUOTED_ASSIGN_RE = new RegExp(
-  `^(\\s*(?:export\\s+)?(?:[A-Za-z0-9_]*_)?${SECRET_KEY_NAME}\\s*[:=]\\s*)([^\\s"'#;,)}\\]\`]{8,})(\\s*(?:#.*)?)$`,
+  `^(\\s*(?:export\\s+)?(?:[A-Za-z0-9_]*_)?${SECRET_KEY_NAME}\\s*[:=]\\s*)([^\\s"'#;,)}\\]\`]{6,})(\\s*(?:#.*)?)$`,
+  "i",
+);
+
+const YAML_BLOCK_HEADER_RE = new RegExp(
+  `^(\\s*)(?:[A-Za-z0-9_.-]*[_-])?${SECRET_KEY_NAME}\\s*:\\s*[|>][-+]?\\s*$`,
   "i",
 );
 
@@ -107,7 +136,8 @@ const PLACEHOLDER_RE =
 const NON_LITERAL_PREFIX_RE =
   /^(?:\$|process\.|env\.|req\.|this\.|os\.|import\.meta|config\.|ctx\.|opts\.|params\.|args\.|get[A-Z]|load[A-Z]|read[A-Z]|String\(|Buffer\.)/;
 
-const TYPE_KEYWORD_RE = /^(?:string|number|boolean|undefined|null|unknown|never|any|void|true|false|optional|required)$/i;
+const TYPE_KEYWORD_RE =
+  /^(?:string|number|boolean|undefined|null|unknown|never|any|void|true|false|optional|required)$/i;
 
 export function isBlockedMusePath(relPath: string): boolean {
   if (typeof relPath !== "string") return true;
@@ -152,10 +182,17 @@ function escapeRegExp(s: string): string {
 }
 
 function redactAssignmentsInLine(line: string): { line: string; count: number } {
+  if (line.length > MAX_LINE_SCAN_CHARS) {
+    // Still scan bounded prefix to avoid event loop stalls on huge minified lines
+    const head = redactAssignmentsInLine(line.slice(0, MAX_LINE_SCAN_CHARS));
+    return { line: head.line + line.slice(MAX_LINE_SCAN_CHARS), count: head.count };
+  }
+
   let count = 0;
   let out = line.replace(QUOTED_ASSIGN_RE, (full, prefix: string, quote: string, val: string) => {
     const trimmed = val.trim();
-    if (trimmed.length < 8) return full;
+    const minLen = EXPLICIT_SHORT_KEY_RE.test(prefix) ? 6 : 8;
+    if (trimmed.length < minLen) return full;
     if (PLACEHOLDER_RE.test(trimmed)) return full;
     if (NON_LITERAL_PREFIX_RE.test(trimmed)) return full;
     if (TYPE_KEYWORD_RE.test(trimmed)) return full;
@@ -165,13 +202,18 @@ function redactAssignmentsInLine(line: string): { line: string; count: number } 
 
   if (count === 0) {
     out = out.replace(UNQUOTED_ASSIGN_RE, (full, prefix: string, val: string, suffix: string) => {
+      const minLen = EXPLICIT_SHORT_KEY_RE.test(prefix) ? 6 : 8;
+      if (val.length < minLen) return full;
       if (PLACEHOLDER_RE.test(val)) return full;
       if (NON_LITERAL_PREFIX_RE.test(val)) return full;
       if (TYPE_KEYWORD_RE.test(val)) return full;
-      // Ignore code expressions containing calls or property access on identifiers
       if (/\(/.test(val) || /\?\./.test(val) || /^[a-z][a-zA-Z0-9]*\.[a-zA-Z]/.test(val)) return full;
-      // Ignore plain TypeScript type annotations / bare lowercase words without digits/symbols
-      if (/^[a-zA-Z]+$/.test(val) && !prefix.trim().startsWith("export ") && !/^[A-Z0-9_]+\s*=/.test(prefix.trim())) {
+      if (
+        /^[a-zA-Z]+$/.test(val) &&
+        !prefix.trim().startsWith("export ") &&
+        !/^[A-Z0-9_]+\s*=/.test(prefix.trim()) &&
+        !EXPLICIT_SHORT_KEY_RE.test(prefix)
+      ) {
         return full;
       }
       count += 1;
@@ -182,38 +224,132 @@ function redactAssignmentsInLine(line: string): { line: string; count: number } 
   return { line: out, count };
 }
 
-export function redactMuseText(
+function markLineSpan(target: Set<number>, text: string, startIdx: number, endIdx: number): void {
+  let line = 1;
+  for (let i = 0; i < startIdx && i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) line += 1;
+  }
+  const startLine = line;
+  for (let i = startIdx; i < endIdx && i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) line += 1;
+  }
+  for (let ln = startLine; ln <= line; ln += 1) {
+    target.add(ln);
+  }
+}
+
+function collectExactSecrets(redactContext?: RedactContext): string[] {
+  const exactSecrets = redactContext?.getExactSecrets() ?? [];
+  return exactSecrets
+    .map((entry) => entry.value)
+    .filter((val): val is string => typeof val === "string" && val.length >= 6)
+    .sort((a, b) => b.length - a.length);
+}
+
+function redactYamlBlockScalars(
+  text: string,
+  touchedOrigLines?: Set<number>,
+): { text: string; count: number } {
+  const lines = text.split("\n");
+  let count = 0;
+  let i = 0;
+  while (i < lines.length) {
+    const m = YAML_BLOCK_HEADER_RE.exec(lines[i]!);
+    if (!m) {
+      i += 1;
+      continue;
+    }
+    const baseIndent = (m[1] ?? "").length;
+    let j = i + 1;
+    let blockRedacted = false;
+    while (j < lines.length) {
+      const cur = lines[j]!;
+      if (!cur.trim()) {
+        j += 1;
+        continue;
+      }
+      const curIndent = /^(\s*)/.exec(cur)?.[1]?.length ?? 0;
+      if (curIndent <= baseIndent) break;
+      if (!PLACEHOLDER_RE.test(cur.trim())) {
+        lines[j] = `${" ".repeat(curIndent)}[REDACTED_SECRET]`;
+        touchedOrigLines?.add(j + 1);
+        blockRedacted = true;
+      }
+      j += 1;
+    }
+    if (blockRedacted) count += 1;
+    i = j;
+  }
+  return { text: lines.join("\n"), count };
+}
+
+function runRedactionPipeline(
   text: string,
   redactContext?: RedactContext,
-): { text: string; redactedCount: number; redactedLines: number[] } {
-  if (!text) return { text: "", redactedCount: 0, redactedLines: [] };
+  trackOriginalLines = false,
+): { text: string; redactedCount: number; redactedLines: Set<number> } {
+  const redactedLines = new Set<number>();
+  if (!text) return { text: "", redactedCount: 0, redactedLines };
+
+  let redactedCount = 0;
+  const exactValues = collectExactSecrets(redactContext);
+
+  // Track original multiline spans BEFORE line-collapsing replacements
+  if (trackOriginalLines) {
+    for (const val of exactValues) {
+      const re = new RegExp(escapeRegExp(val), "g");
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        markLineSpan(redactedLines, text, m.index, m.index + m[0].length);
+      }
+    }
+    for (const reBase of PRIVATE_KEY_PATTERNS) {
+      const re = new RegExp(reBase.source, reBase.flags);
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        markLineSpan(redactedLines, text, m.index, m.index + m[0].length);
+      }
+    }
+    {
+      const re = new RegExp(SINGLE_LINE_PEM_RE.source, SINGLE_LINE_PEM_RE.flags);
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        markLineSpan(redactedLines, text, m.index, m.index + m[0].length);
+      }
+    }
+    for (const { regex } of TOKEN_REPLACEMENTS) {
+      const re = new RegExp(regex.source, regex.flags);
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        markLineSpan(redactedLines, text, m.index, m.index + m[0].length);
+      }
+    }
+  }
 
   let out = text;
-  let redactedCount = 0;
 
-  // Layer A: Exact live secrets from Hub redactContext (longest first)
-  const exactSecrets = redactContext?.getExactSecrets() ?? [];
-  const filteredExact = exactSecrets
-    .filter((entry) => typeof entry.value === "string" && entry.value.length >= 8)
-    .sort((a, b) => b.value.length - a.value.length);
-
-  for (const entry of filteredExact) {
-    const re = new RegExp(escapeRegExp(entry.value), "g");
+  // Layer A: Exact live secrets
+  for (const val of exactValues) {
+    const re = new RegExp(escapeRegExp(val), "g");
     out = out.replace(re, () => {
       redactedCount += 1;
       return "[REDACTED_SECRET]";
     });
   }
 
-  // Layer B: Private key blocks (multiline)
+  // Layer B: Multiline private key blocks + standalone PEM header/footer lines
   for (const re of PRIVATE_KEY_PATTERNS) {
     out = out.replace(re, () => {
       redactedCount += 1;
       return "[REDACTED_PRIVATE_KEY]";
     });
   }
+  out = out.replace(SINGLE_LINE_PEM_RE, () => {
+    redactedCount += 1;
+    return "[REDACTED_PRIVATE_KEY]";
+  });
 
-  // Layer B2: Known token prefixes, Bearer tokens, JWTs, credentialed URLs
+  // Layer B2: Known token prefixes, Bearer, JWT, credentialed URLs
   for (const { regex, replace } of TOKEN_REPLACEMENTS) {
     out = out.replace(regex, (...args) => {
       redactedCount += 1;
@@ -224,33 +360,20 @@ export function redactMuseText(
     });
   }
 
-  // Layer C: Structured key-value assignment redaction (line-by-line)
-  const origLines = text.split("\n");
-  const curLines = out.split("\n");
-  const redactedLines: number[] = [];
+  // Layer C1: Multiline YAML block scalars on secret keys
+  const yamlRes = redactYamlBlockScalars(out, trackOriginalLines ? redactedLines : undefined);
+  out = yamlRes.text;
+  redactedCount += yamlRes.count;
 
+  // Layer C2: Line-by-line key-value assignments
+  const curLines = out.split("\n");
   for (let i = 0; i < curLines.length; i += 1) {
     const lineRes = redactAssignmentsInLine(curLines[i]!);
     if (lineRes.count > 0) {
       redactedCount += lineRes.count;
       curLines[i] = lineRes.line;
-    }
-  }
-
-  // Compute 1-based redacted line numbers relative to original text
-  if (redactedCount > 0) {
-    const maxCheck = Math.min(origLines.length, curLines.length);
-    for (let i = 0; i < maxCheck; i += 1) {
-      if (origLines[i] !== curLines[i]) {
-        redactedLines.push(i + 1);
-      }
-    }
-    // If multiline private key collapsed lines, ensure at least line 1 is recorded if needed
-    if (redactedLines.length === 0 && origLines.length !== curLines.length) {
-      for (let i = 0; i < curLines.length; i += 1) {
-        if (REDACTED_MARKER_RE.test(curLines[i]!)) {
-          redactedLines.push(i + 1);
-        }
+      if (trackOriginalLines && text.split("\n").length === curLines.length) {
+        redactedLines.add(i + 1);
       }
     }
   }
@@ -260,6 +383,44 @@ export function redactMuseText(
     redactedCount,
     redactedLines,
   };
+}
+
+export function redactMuseText(
+  text: string,
+  redactContext?: RedactContext,
+): { text: string; redactedCount: number; redactedLines: number[] } {
+  const res = runRedactionPipeline(text, redactContext, true);
+  return {
+    text: res.text,
+    redactedCount: res.redactedCount,
+    redactedLines: [...res.redactedLines].sort((a, b) => a - b),
+  };
+}
+
+export function computeRedactedLineSet(
+  fullText: string,
+  redactContext?: RedactContext,
+): Set<number> {
+  return runRedactionPipeline(fullText, redactContext, true).redactedLines;
+}
+
+export function redactObjectDeep(val: unknown, redactContext?: RedactContext, depth = 0): unknown {
+  if (depth > 8) return "[TRUNCATED]";
+  if (typeof val === "string") return redactMuseText(val, redactContext).text;
+  if (val === null || val === undefined || typeof val === "number" || typeof val === "boolean") {
+    return val;
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => redactObjectDeep(item, redactContext, depth + 1));
+  }
+  if (typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      out[k] = redactObjectDeep(v, redactContext, depth + 1);
+    }
+    return out;
+  }
+  return String(val);
 }
 
 export function assertPromptNoSecrets(prompt: string, redactContext?: RedactContext): string {
@@ -276,6 +437,17 @@ export function assertPromptNoSecrets(prompt: string, redactContext?: RedactCont
   return prompt;
 }
 
+function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, "\\");
+  }
+  return trimmed;
+}
+
 export function stripBlockedGitDiffSections(
   diffText: string,
   redactContext?: RedactContext,
@@ -287,16 +459,22 @@ export function stripBlockedGitDiffSections(
   const kept: string[] = [];
 
   for (const chunk of chunks) {
-    if (!chunk) continue;
-    const headerMatch = /^diff --git a\/(.+?) b\/(.+?)\r?\n/.exec(chunk);
-    if (headerMatch) {
-      const pathA = headerMatch[1] ?? "";
-      const pathB = headerMatch[2] ?? "";
-      if (isBlockedMusePath(pathA) || isBlockedMusePath(pathB)) {
-        omittedFiles += 1;
-        kept.push("# [omitted sensitive file]\n");
-        continue;
-      }
+    if (!chunk || !chunk.trim()) continue;
+    const headerMatch = /^diff --git ("a\/(?:[^"\\]|\\.)+"|a\/.+?) ("b\/(?:[^"\\]|\\.)+"|b\/.+?)\r?\n/.exec(
+      chunk,
+    );
+    if (!headerMatch) {
+      // Fail-closed: drop any non-parseable diff chunk that lacks an intact header
+      omittedFiles += 1;
+      kept.push("# [omitted unparseable diff section]\n");
+      continue;
+    }
+    const rawA = unquoteGitPath(headerMatch[1] ?? "").replace(/^a\//, "");
+    const rawB = unquoteGitPath(headerMatch[2] ?? "").replace(/^b\//, "");
+    if (isBlockedMusePath(rawA) || isBlockedMusePath(rawB)) {
+      omittedFiles += 1;
+      kept.push("# [omitted sensitive file]\n");
+      continue;
     }
     kept.push(chunk);
   }
@@ -308,4 +486,75 @@ export function stripBlockedGitDiffSections(
     omittedFiles,
     redactedCount: redacted.redactedCount,
   };
+}
+
+/**
+ * Buffered streaming redactor: holds incomplete lines, a safety tail for split
+ * tokens, and multiline PEM private key blocks until complete so secrets split
+ * across adjacent delta chunks never leak.
+ */
+export class StreamingRedactor {
+  private buffer = "";
+  private readonly redactContext?: RedactContext;
+
+  constructor(redactContext?: RedactContext) {
+    this.redactContext = redactContext;
+  }
+
+  private hasUnclosedPrivateKeyBlock(text: string): boolean {
+    const beginIdx = Math.max(
+      text.lastIndexOf("-----BEGIN "),
+      -1,
+    );
+    if (beginIdx === -1) return false;
+    const afterBegin = text.slice(beginIdx);
+    if (!/-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----/.test(afterBegin)) {
+      return false;
+    }
+    return !/-----END (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----/.test(afterBegin);
+  }
+
+  push(chunk: string): string {
+    if (!chunk) return "";
+    this.buffer += chunk;
+
+    // Hold entire buffer if currently inside an unclosed PEM private key block
+    if (this.hasUnclosedPrivateKeyBlock(this.buffer)) {
+      // Prevent unbounded memory growth if attacker never closes the block
+      if (this.buffer.length <= 16_384) return "";
+    }
+
+    // Hold back after the last newline if there is one; also protect partial BEGIN marker
+    const lastNl = this.buffer.lastIndexOf("\n");
+    if (lastNl !== -1) {
+      const candidate = this.buffer.slice(0, lastNl + 1);
+      // Do not flush a trailing YAML secret block header until following lines arrive
+      const trimmedLines = candidate.trimEnd().split("\n");
+      const lastCompleteLine = trimmedLines[trimmedLines.length - 1] ?? "";
+      if (YAML_BLOCK_HEADER_RE.test(lastCompleteLine) && this.buffer.length < 8_192) {
+        return "";
+      }
+      this.buffer = this.buffer.slice(lastNl + 1);
+      return redactMuseText(candidate, this.redactContext).text;
+    }
+
+    // Single long line without newline: keep a safety tail so split tokens stay intact
+    if (this.buffer.length > STREAM_HOLD_TAIL_CHARS * 2) {
+      const cut = this.buffer.length - STREAM_HOLD_TAIL_CHARS;
+      const safeSpace = this.buffer.lastIndexOf(" ", cut);
+      const emitEnd = safeSpace > STREAM_HOLD_TAIL_CHARS / 2 ? safeSpace + 1 : cut;
+      const candidate = this.buffer.slice(0, emitEnd);
+      this.buffer = this.buffer.slice(emitEnd);
+      return redactMuseText(candidate, this.redactContext).text;
+    }
+
+    return "";
+  }
+
+  finish(): string {
+    if (!this.buffer) return "";
+    const remaining = this.buffer;
+    this.buffer = "";
+    return redactMuseText(remaining, this.redactContext).text;
+  }
 }

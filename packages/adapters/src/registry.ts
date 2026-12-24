@@ -41,10 +41,10 @@ export class AdapterRegistry {
       ["codex", new CodexAdapter(options.codex)],
       ["codex-openai", new CodexOpenAiAdapter(options.codexOpenAi)],
       ["muse", {
-        id: "muse", label: "Muse", description: "Muse Web via Remote MCP + Bridge 0.3",
-        protocol: "Remote MCP + Bridge 0.3", supportsResume: false,
+        id: "muse", label: "Muse", description: "Muse Web via Noise-XX WS + Remote MCP",
+        protocol: "Noise-XX WS + Remote MCP", supportsResume: true,
         async checkAvailability() {
-          return {id:"muse" as const,label:"Muse",description:"Requires Remote MCP connector and Muse Bridge 0.3",protocol:"Remote MCP + Bridge 0.3",supportsResume:false,available:true};
+          return {id:"muse" as const,label:"Muse",description:"Direct Noise-XX WebSocket + Remote MCP (no extension needed)",protocol:"Noise-XX WS + Remote MCP",supportsResume:true,available:true};
         },
         async runTurn() { throw Error("Muse requires a Hub project session"); }
       }],

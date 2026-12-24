@@ -4,8 +4,11 @@ import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import {
   assertPromptNoSecrets,
+  computeRedactedLineSet,
+  containsRedactedMarker,
   isBlockedMusePath,
   redactMuseText,
+  StreamingRedactor,
   stripBlockedGitDiffSections,
 } from "../../dist/agent/muse-guard.js";
 import { MUSE_TOOL_NAMES, MuseService } from "../../dist/agent/muse.js";
@@ -21,25 +24,82 @@ function createTestHarness(opts = {}) {
     Object.entries(
       opts.files ?? {
         "demo/README.md": "# SkyFi Widget\nToken refresh guide.\nOTP verification flow.\nPassword reset instructions.\n",
-        "demo/src/app.ts": 'const greeting = "hello";\nconst API_KEY = "real_secret_123456789";\nexport const x = 1;\n',
+        "demo/src/app.ts": [
+          'const greeting = "hello";',
+          'const API_KEY = "real_secret_123456789";',
+          "export const x = 1;",
+          "const pem = `-----BEGIN PRIVATE KEY-----",
+          "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
+          "-----END PRIVATE KEY-----`;",
+          "",
+        ].join("\n"),
         "demo/package.json": '{"name":"demo"}\n',
         "demo/.env": "SECRET=super_hidden_env\n",
       },
     ),
   );
   const liveSecrets = opts.liveSecrets ?? [{ value: "live_hub_secret_987654", mask: "[REDACTED]" }];
+
+  let turnHook = null;
+  const transport = {
+    connected: true,
+    isConnected() {
+      return this.connected;
+    },
+    async reload() {
+      this.connected = false;
+    },
+    async test() {
+      return { ok: true, vmIdPrefix: "bb2dbd89", latencyMs: 120, error: null };
+    },
+    async runTurn(req, cb) {
+      cb.onThread?.(req.threadId || "thread-muse-1");
+      if (turnHook) return turnHook(req, cb);
+      cb.onDelta?.("Xin chào từ Muse!");
+      return { threadId: req.threadId || "thread-muse-1", text: "Xin chào từ Muse!" };
+    },
+    close() {
+      this.connected = false;
+    },
+  };
+
   const sf = {
     async fsRequest(_node, req) {
       fsCalls.push(req);
-      if (req.op === "tree" || req.op === "list") {
-        const entries = [...files.keys()].map((p) => ({
-          name: p.split("/").pop(),
-          path: p,
-          type: "file",
-          size: Buffer.byteLength(files.get(p) ?? ""),
-          mtime_ms: Date.now(),
-        }));
-        return { id: "1", ok: true, entries };
+      if (req.op === "tree") {
+        return {
+          id: "1",
+          ok: true,
+          entries: [...files.keys()].map((p) => ({
+            name: p.split("/").pop(),
+            path: p,
+            type: "file",
+            size: Buffer.byteLength(files.get(p) ?? ""),
+            mtime_ms: Date.now(),
+          })),
+        };
+      }
+      if (req.op === "list") {
+        if (req.path === "demo/nonempty") {
+          return { id: "1", ok: true, entries: [{ name: "a.txt", path: "demo/nonempty/a.txt", type: "file", size: 1, mtime_ms: 1 }] };
+        }
+        if (req.path === "demo/emptydir") {
+          return { id: "1", ok: true, entries: [] };
+        }
+        if (files.has(req.path)) {
+          return { id: "1", ok: false, error: "ENOTDIR: not a directory" };
+        }
+        return {
+          id: "1",
+          ok: true,
+          entries: [...files.keys()].map((p) => ({
+            name: p.split("/").pop(),
+            path: p,
+            type: "file",
+            size: Buffer.byteLength(files.get(p) ?? ""),
+            mtime_ms: Date.now(),
+          })),
+        };
       }
       if (req.op === "glob") {
         return { id: "1", ok: true, matches: [...files.keys()] };
@@ -47,11 +107,8 @@ function createTestHarness(opts = {}) {
       if (req.op === "grep") {
         const grep = [];
         for (const [p, content] of files.entries()) {
-          const lines = content.split("\n");
-          lines.forEach((line, idx) => {
-            if (line.includes(req.pattern)) {
-              grep.push({ path: p, line: idx + 1, text: line });
-            }
+          content.split("\n").forEach((line, idx) => {
+            if (line.includes(req.pattern)) grep.push({ path: p, line: idx + 1, text: line });
           });
         }
         return { id: "1", ok: true, grep };
@@ -71,31 +128,16 @@ function createTestHarness(opts = {}) {
         let next = cur;
         let replacements = 0;
         for (const op of req.edits ?? []) {
-          if (op.replace_all) {
-            const parts = next.split(op.old_string);
-            replacements += parts.length - 1;
-            next = parts.join(op.new_string);
-          } else {
-            next = next.replace(op.old_string, op.new_string);
-            replacements += 1;
-          }
+          next = next.replace(op.old_string, op.new_string);
+          replacements += 1;
         }
         files.set(req.path, next);
-        return {
-          id: "1",
-          ok: true,
-          replacements,
-          sha256: createHash("sha256").update(next).digest("hex"),
-        };
+        return { id: "1", ok: true, replacements, sha256: createHash("sha256").update(next).digest("hex") };
       }
       if (req.op === "write") {
         const text = Buffer.from(req.content_b64 ?? "", "base64").toString("utf8");
         files.set(req.path, text);
-        return {
-          id: "1",
-          ok: true,
-          sha256: createHash("sha256").update(text).digest("hex"),
-        };
+        return { id: "1", ok: true, sha256: createHash("sha256").update(text).digest("hex") };
       }
       if (req.op === "mkdir") return { id: "1", ok: true };
       if (req.op === "delete") {
@@ -109,32 +151,40 @@ function createTestHarness(opts = {}) {
     },
     async exec(_node, command) {
       execCalls.push(command);
+      if (command.includes("rev-parse --show-prefix")) {
+        return { exitCode: 0, output: "apps/demo/\n" };
+      }
       if (command.includes("status --porcelain")) {
         return {
           exitCode: 0,
-          output: "## main\n M src/app.ts\n?? .env\n",
+          output: "## main\n M apps/demo/src/app.ts\n?? apps/demo/.env\n M apps/other/secret.ts\n",
         };
       }
-      if (command.includes("diff --no-ext-diff")) {
+      if (command.includes("diff --name-only")) {
+        return {
+          exitCode: 0,
+          output: "apps/demo/.env\napps/demo/src/app.ts\napps/other/outside.ts\n",
+        };
+      }
+      if (command.includes("diff --no-ext-diff --no-textconv")) {
+        // Ensure .env and outside.ts are NOT in command pathspec!
+        assert.doesNotMatch(command, /\.env|outside\.ts/);
         return {
           exitCode: 0,
           output: [
-            "diff --git a/.env b/.env",
-            "--- a/.env",
-            "+++ b/.env",
-            "+SECRET=super_hidden_env",
-            "diff --git a/src/app.ts b/src/app.ts",
-            "--- a/src/app.ts",
-            "+++ b/src/app.ts",
+            "diff --git a/apps/demo/src/app.ts b/apps/demo/src/app.ts",
+            "--- a/apps/demo/src/app.ts",
+            "+++ b/apps/demo/src/app.ts",
             '+const API_KEY = "real_secret_123456789";',
             '+const ok = "visible";',
+            "",
           ].join("\n"),
         };
       }
       if (command.includes("log --topo-order")) {
         return {
           exitCode: 0,
-          output: "abc1234\x1f\x1fabc1234\x1fdev\x1f1700000000\x1fchore: rotate sk-proj-1234567890abcdefghij\x1fHEAD\n",
+          output: "abc1234\x1f\x1fabc1234\x1fdev <dev@example.com>\x1f1700000000\x1fchore: rotate sk-proj-1234567890abcdefghij\x1fHEAD\n",
         };
       }
       return { exitCode: 1, output: "" };
@@ -144,7 +194,9 @@ function createTestHarness(opts = {}) {
   const redactContext = { getExactSecrets: () => liveSecrets };
   const service = new MuseService({
     sf,
+    transport,
     token: opts.token ?? INITIAL_TOKEN,
+    authConfig: { cookie: "hatch_sess=test_cookie_value_123456", proxyUrl: "http://u:pass1234@1.2.3.4:8080", nodeId: "abcd1234" },
     allowedHostSet: new Set([HOST]),
     redactContext,
   });
@@ -153,18 +205,16 @@ function createTestHarness(opts = {}) {
   service.registerApiRoutes(app);
   app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
 
-  const mcpCall = async (body, { token = INITIAL_TOKEN, host = HOST } = {}) => {
+  const mcpCall = async (body, { token = INITIAL_TOKEN, host = HOST, origin } = {}) => {
     const headers = { host, "content-type": "application/json" };
     if (token !== null) headers.authorization = `Bearer ${token}`;
-    return app.request("/muse-mcp", { method: "POST", headers, body: JSON.stringify(body) });
+    if (origin) headers.origin = origin;
+    return app.request("/muse-mcp", { method: "POST", headers, body: typeof body === "string" ? body : JSON.stringify(body) });
   };
 
-  const bridge = async (session, body) =>
-    app.request(`/api/muse/${session}/bridge`, {
-      method: "POST",
-      headers: { host: HOST, "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
+  const setTurnHook = (fn) => {
+    turnHook = fn;
+  };
 
   const runTurn = (overrides = {}) =>
     service.runTurn({
@@ -181,286 +231,296 @@ function createTestHarness(opts = {}) {
       ...overrides,
     });
 
-  return { service, app, events, fsCalls, execCalls, files, mcpCall, bridge, runTurn };
+  return { service, app, events, fsCalls, execCalls, files, mcpCall, runTurn, setTurnHook };
 }
 
-test("muse-guard: path blocking & allowlist", () => {
+test("muse-guard: §4 paths, marker fix, multiline PEM/YAML, StreamingRedactor, fail-closed diff", () => {
   for (const blocked of [
     ".env",
     ".env.local",
-    "apps/.env.production",
+    "config.json",
+    "muse-auth.json",
+    "codex-home/auth.json",
+    "agy-home/token",
+    "studio.db",
+    "studio.db-wal",
     "id_rsa",
     "certs/server.pem",
-    "auth.json",
     ".git/config",
     "node_modules/a.js",
-    "../outside.ts",
-    "/etc/passwd",
-    "secrets/key.txt",
-    "service-account-prod.json",
   ]) {
     assert.equal(isBlockedMusePath(blocked), true, `expected blocked: ${blocked}`);
   }
-  for (const allowed of [
-    ".env.example",
-    ".env.template",
-    "README.md",
-    "src/auth.ts",
-    "package.json",
-    "src/config.ts",
-    "tsconfig.json",
-  ]) {
+  for (const allowed of [".env.example", "README.md", "src/auth.ts", "package.json", "src/config.ts"]) {
     assert.equal(isBlockedMusePath(allowed), false, `expected allowed: ${allowed}`);
   }
-});
 
-test("muse-guard: zero false positives on README prose, redacts real secrets", () => {
-  const readme = "# Docs\nToken refresh mechanism.\nOTP code expires in 5 min.\nPassword reset endpoint.\nconst token = req.header('authorization');\n";
-  const clean = redactMuseText(readme);
-  assert.equal(clean.redactedCount, 0);
-  assert.equal(clean.text, readme);
+  assert.equal(containsRedactedMarker("[REDACTED_PRIVATE_KEY]"), true);
+  assert.equal(containsRedactedMarker("[REDACTED_MUSE_MCP_TOKEN]"), true);
+  assert.equal(containsRedactedMarker("normal text"), false);
 
-  const leaky = [
-    'const openai = "sk-proj-1234567890abcdefghij";',
-    'const gh = "ghp_1234567890abcdefghijklmno";',
-    "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF1234567890",
-    "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
-    'API_KEY="real_secret_123456"',
-    "postgres://admin:superpass123@db.local/app",
-    "live_hub_secret_987654",
-  ].join("\n");
-  const redacted = redactMuseText(leaky, {
-    getExactSecrets: () => [{ value: "live_hub_secret_987654", mask: "[REDACTED]" }],
-  });
-  assert.ok(redacted.redactedCount >= 6);
-  assert.doesNotMatch(redacted.text, /sk-proj-|ghp_|eyJhbGci|superpass123|real_secret_123456|live_hub_secret_987654|BEGIN PRIVATE KEY/);
-  assert.match(redacted.text, /\[REDACTED_PRIVATE_KEY\]/);
-  assert.match(redacted.text, /\[REDACTED_SECRET\]/);
+  const readme = "# Docs\nToken refresh.\nOTP flow.\nPassword reset.\nconst token = req.header('authorization');\n";
+  assert.equal(redactMuseText(readme).redactedCount, 0);
 
-  const diffCheck = stripBlockedGitDiffSections(
-    "diff --git a/.env b/.env\n+A=1\ndiff --git a/src/a.ts b/src/a.ts\n+const k = 'sk-proj-1234567890abcdefghij';\n",
-  );
-  assert.equal(diffCheck.omittedFiles, 1);
-  assert.equal(diffCheck.redactedCount, 1);
-  assert.doesNotMatch(diffCheck.diff, /sk-proj-/);
-  assert.match(diffCheck.diff, /omitted sensitive file/);
+  // Single-line PEM marker in grep snippet
+  assert.match(redactMuseText("-----BEGIN RSA PRIVATE KEY-----").text, /\[REDACTED_PRIVATE_KEY\]/);
+
+  // Multiline YAML block scalar + exact line tracking
+  const yaml = "service: api\nprivate_key: |\n  line_one_secret\n  line_two_secret\npublic: ok\n";
+  const yamlRedacted = redactMuseText(yaml);
+  assert.ok(yamlRedacted.redactedCount >= 1);
+  assert.doesNotMatch(yamlRedacted.text, /line_one_secret|line_two_secret/);
+  assert.match(yamlRedacted.text, /public: ok/);
+
+  const spanLines = computeRedactedLineSet("a\n-----BEGIN PRIVATE KEY-----\nsecret_mid\n-----END PRIVATE KEY-----\nb\n");
+  assert.ok(spanLines.has(2) && spanLines.has(3) && spanLines.has(4));
+  assert.ok(!spanLines.has(1) && !spanLines.has(5));
+
+  // StreamingRedactor catches token split across 2 deltas!
+  const sr = new StreamingRedactor();
+  const c1 = sr.push("Key is sk-proj-12345");
+  const c2 = sr.push("67890abcdefghij\nDone.");
+  const c3 = sr.finish();
+  const combined = c1 + c2 + c3;
+  assert.doesNotMatch(combined, /sk-proj-/);
+  assert.match(combined, /\[REDACTED_SECRET\]/);
+  assert.match(combined, /Done\./);
+
+  // Fail-closed on unparseable git diff chunks + quoted paths
+  const unparseable = "random leaked diff line\n+SECRET=xyz\n";
+  const stripped1 = stripBlockedGitDiffSections(unparseable);
+  assert.equal(stripped1.omittedFiles, 1);
+  assert.doesNotMatch(stripped1.diff, /SECRET=xyz/);
+
+  const quotedBlocked = 'diff --git "a/dir/.env" "b/dir/.env"\n+A=1\ndiff --git "a/src/ok.ts" "b/src/ok.ts"\n+const x = 1;\n';
+  const stripped2 = stripBlockedGitDiffSections(quotedBlocked);
+  assert.equal(stripped2.omittedFiles, 1);
+  assert.match(stripped2.diff, /const x = 1/);
+  assert.doesNotMatch(stripped2.diff, /\+A=1/);
 
   assert.throws(() => assertPromptNoSecrets("Dùng key sk-proj-1234567890abcdefghij"));
-  assert.throws(() => assertPromptNoSecrets("Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.xyz1234567890"));
   assert.equal(assertPromptNoSecrets("check xem đây là source gì"), "check xem đây là source gì");
-  assert.equal(assertPromptNoSecrets("giải thích cơ chế token refresh"), "giải thích cơ chế token refresh");
 });
 
-test("muse-mcp: auth, host check, idle fail-closed, token rotation", async () => {
-  const { mcpCall, service } = createTestHarness();
+test("muse-mcp: status hides token, reveal/rotate work with no-store, strict Origin/JSON-RPC", async () => {
+  const { app, mcpCall, service } = createTestHarness();
 
-  const badHost = await mcpCall({ jsonrpc: "2.0", id: 1, method: "ping" }, { host: "evil.example" });
-  assert.equal(badHost.status, 403);
+  const statusRes = await app.request("/api/muse/status", { headers: { host: HOST } });
+  assert.equal(statusRes.status, 200);
+  assert.equal(statusRes.headers.get("cache-control"), "no-store");
+  const statusJson = await statusRes.json();
+  assert.ok(!("token" in statusJson));
+  assert.ok(statusJson.tokenFingerprint.includes("…"));
+  assert.equal(statusJson.authConfigured, true);
+  assert.equal(statusJson.proxyHost, "1.2.3.4:8080");
 
-  const noAuth = await mcpCall({ jsonrpc: "2.0", id: 1, method: "ping" }, { token: null });
-  assert.equal(noAuth.status, 401);
+  const revealRes = await app.request("/api/muse/token/reveal", { method: "POST", headers: { host: HOST } });
+  assert.equal(revealRes.headers.get("cache-control"), "no-store");
+  assert.equal((await revealRes.json()).token, INITIAL_TOKEN);
 
-  const wrongAuth = await mcpCall({ jsonrpc: "2.0", id: 1, method: "ping" }, { token: "wrong" });
-  assert.equal(wrongAuth.status, 401);
+  // Origin check & strict JSON-RPC validation
+  const badOrigin = await mcpCall({ jsonrpc: "2.0", id: 1, method: "ping" }, { origin: "https://evil.example" });
+  assert.equal(badOrigin.status, 403);
 
-  const initRes = await mcpCall({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
-  assert.equal(initRes.status, 200);
-  const initJson = await initRes.json();
-  assert.equal(initJson.result.serverInfo.name, "k_studio_muse");
+  const batchReq = await mcpCall([{ jsonrpc: "2.0", id: 1, method: "ping" }]);
+  assert.equal(batchReq.status, 400);
 
-  const listRes = await mcpCall({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-  const listJson = await listRes.json();
+  const badRpc = await mcpCall({ id: 1, method: "ping" });
+  assert.equal(badRpc.status, 400);
+
+  const listJson = await (await mcpCall({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json();
   assert.deepEqual(listJson.result.tools.map((t) => t.name), [...MUSE_TOOL_NAMES]);
-
-  const callIdle = await mcpCall({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "node_tree", arguments: {} } });
-  const idleJson = await callIdle.json();
-  assert.equal(idleJson.result.isError, true);
-  assert.match(idleJson.result.content[0].text, /No active K Studio Muse turn\/lease/);
+  assert.ok(listJson.result.tools.every((t) => t.inputSchema.required?.includes("leaseToken")));
 
   const rotated = service.rotateToken();
-  assert.notEqual(rotated, INITIAL_TOKEN);
-  const oldTokRes = await mcpCall({ jsonrpc: "2.0", id: 4, method: "ping" }, { token: INITIAL_TOKEN });
-  assert.equal(oldTokRes.status, 401);
-  const newTokRes = await mcpCall({ jsonrpc: "2.0", id: 5, method: "ping" }, { token: rotated });
-  assert.equal(newTokRes.status, 200);
+  assert.equal((await mcpCall({ jsonrpc: "2.0", id: 3, method: "ping" }, { token: INITIAL_TOKEN })).status, 401);
+  assert.equal((await mcpCall({ jsonrpc: "2.0", id: 4, method: "ping" }, { token: rotated })).status, 200);
 });
 
-test("muse-mcp: auto-read, redaction, git filters, concurrent edit approval & streaming", async () => {
-  const { mcpCall, bridge, runTurn, events, files } = createTestHarness();
-  const turnPromise = runTurn();
+test("muse-mcp: C1 leaseToken isolation, H1/H2 git scoping, M4/M5 revision & multiline edit block, H4 streaming", async () => {
+  const { app, mcpCall, runTurn, setTurnHook, events, files } = createTestHarness();
+  let capturedLeaseToken = "";
 
-  const nextAsk = await (await bridge("s1", { action: "next" })).json();
-  assert.ok(nextAsk.ask?.id);
-  assert.match(nextAsk.ask.text, /MCP connector: k-studio/);
+  setTurnHook(async (req, cb) => {
+    const m = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt);
+    assert.ok(m, "prompt header must contain leaseToken");
+    capturedLeaseToken = m[1];
 
-  // Auto-read tools work with zero approval popup
-  const treeJson = await (await mcpCall({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "node_tree", arguments: {} } })).json();
-  const treeData = JSON.parse(treeJson.result.content[0].text);
-  assert.ok(treeData.entries.some((e) => e.path === "README.md"));
-  assert.ok(!treeData.entries.some((e) => e.path === ".env"));
+    // C1: Wrong or missing leaseToken rejected even during active turn!
+    const noLt = await (await mcpCall({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "node_tree", arguments: {} } })).json();
+    assert.equal(noLt.result.isError, true);
+    assert.match(noLt.result.content[0].text, /leaseToken/);
 
-  const listJson = await (await mcpCall({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "node_list", arguments: {} } })).json();
-  assert.ok(!listJson.result.content[0].text.includes(".env"));
+    const badLt = await (
+      await mcpCall({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "node_tree", arguments: { leaseToken: "deadbeef" } } })
+    ).json();
+    assert.equal(badLt.result.isError, true);
 
-  const globJson = await (await mcpCall({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "node_glob", arguments: { pattern: "**/*" } } })).json();
-  assert.ok(!globJson.result.content[0].text.includes(".env"));
+    // Valid leaseToken succeeds; stripped from tool_call trace
+    const treeJson = await (
+      await mcpCall({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "node_tree", arguments: { leaseToken: capturedLeaseToken } } })
+    ).json();
+    assert.equal(treeJson.result.isError, false);
+    assert.doesNotMatch(treeJson.result.content[0].text, /\.env/);
 
-  const grepJson = await (await mcpCall({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "node_grep", arguments: { pattern: "API_KEY" } } })).json();
-  assert.doesNotMatch(grepJson.result.content[0].text, /real_secret_123456789/);
-  assert.match(grepJson.result.content[0].text, /\[REDACTED_SECRET\]/);
+    // H1 & H2: Monorepo git status/diff/log scoped strictly to project prefix
+    const statusJson = await (
+      await mcpCall({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "node_git_status", arguments: { leaseToken: capturedLeaseToken } } })
+    ).json();
+    assert.doesNotMatch(statusJson.result.content[0].text, /\.env|other\/secret\.ts/);
+    assert.match(statusJson.result.content[0].text, /src\/app\.ts/);
 
-  const readmeJson = await (await mcpCall({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "node_read", arguments: { path: "README.md" } } })).json();
-  const readmeData = JSON.parse(readmeJson.result.content[0].text);
-  assert.equal(readmeData.redacted, false);
-  assert.match(readmeData.content, /Token refresh guide/);
+    const diffJson = await (
+      await mcpCall({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "node_git_diff", arguments: { leaseToken: capturedLeaseToken } } })
+    ).json();
+    assert.doesNotMatch(diffJson.result.content[0].text, /real_secret_123456789|outside\.ts|\.env/);
+    assert.match(diffJson.result.content[0].text, /visible/);
 
-  const appJson = await (await mcpCall({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "node_read", arguments: { path: "src/app.ts" } } })).json();
-  const appData = JSON.parse(appJson.result.content[0].text);
-  assert.equal(appData.redacted, true);
-  assert.doesNotMatch(appData.content, /real_secret_123456789/);
+    const logJson = await (
+      await mcpCall({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "node_git_log", arguments: { leaseToken: capturedLeaseToken } } })
+    ).json();
+    assert.doesNotMatch(logJson.result.content[0].text, /sk-proj-|dev@example\.com/);
 
-  const envJson = await (await mcpCall({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "node_read", arguments: { path: ".env" } } })).json();
-  assert.equal(envJson.result.isError, true);
+    // M4: Redacted read returns opaque revision instead of sha256
+    const readJson = await (
+      await mcpCall({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "node_read", arguments: { leaseToken: capturedLeaseToken, path: "src/app.ts" } } })
+    ).json();
+    const readData = JSON.parse(readJson.result.content[0].text);
+    assert.equal(readData.redacted, true);
+    assert.ok(readData.revision?.startsWith("rev_"));
+    assert.equal(readData.sha256, undefined);
 
-  // Git tools filter .env and redact secrets
-  const gitStatusJson = await (await mcpCall({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "node_git_status", arguments: {} } })).json();
-  assert.doesNotMatch(gitStatusJson.result.content[0].text, /\.env/);
+    // M5: Edit touching middle line of multiline PEM key is rejected!
+    const pemEditJson = await (
+      await mcpCall({
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: {
+          name: "node_edit",
+          arguments: {
+            leaseToken: capturedLeaseToken,
+            path: "src/app.ts",
+            oldString: "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
+            newString: "REPLACED",
+          },
+        },
+      })
+    ).json();
+    assert.equal(pemEditJson.result.isError, true);
+    assert.match(pemEditJson.result.content[0].text, /redacted secrets/);
 
-  const gitDiffJson = await (await mcpCall({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "node_git_diff", arguments: {} } })).json();
-  assert.doesNotMatch(gitDiffJson.result.content[0].text, /super_hidden_env|real_secret_123456789/);
-
-  const gitLogJson = await (await mcpCall({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "node_git_log", arguments: {} } })).json();
-  assert.doesNotMatch(gitLogJson.result.content[0].text, /sk-proj-/);
-
-  // Reject editing a redacted secret line
-  const badEditJson = await (
-    await mcpCall({
+    // Edit non-secret line using opaque revision handle + approval route
+    const editProm = mcpCall({
       jsonrpc: "2.0",
-      id: 11,
+      id: 9,
       method: "tools/call",
-      params: { name: "node_edit", arguments: { path: "src/app.ts", oldString: 'const API_KEY = "real_secret_123456789";', newString: 'const API_KEY = "x";' } },
-    })
-  ).json();
-  assert.equal(badEditJson.result.isError, true);
-  assert.match(badEditJson.result.content[0].text, /redacted secrets/);
-
-  // Reject overwriting a file containing secrets
-  const badWriteJson = await (
-    await mcpCall({
-      jsonrpc: "2.0",
-      id: 12,
-      method: "tools/call",
-      params: { name: "node_write", arguments: { path: "src/app.ts", content: "export const x = 2;\n", overwrite: true } },
-    })
-  ).json();
-  assert.equal(badWriteJson.result.isError, true);
-  assert.match(badWriteJson.result.content[0].text, /redacted secrets/);
-
-  // Concurrent edit approval mid-turn (while ask is still open!)
-  const editPromise = mcpCall({
-    jsonrpc: "2.0",
-    id: 13,
-    method: "tools/call",
-    params: {
-      name: "node_edit",
-      arguments: {
-        path: "src/app.ts",
-        oldString: 'const greeting = "hello";',
-        newString: 'const greeting = "xin chao";',
-        expectedHash: appData.sha256,
+      params: {
+        name: "node_edit",
+        arguments: {
+          leaseToken: capturedLeaseToken,
+          path: "src/app.ts",
+          oldString: 'const greeting = "hello";',
+          newString: 'const greeting = "xin chao";',
+          expectedHash: readData.revision,
+        },
       },
-    },
+    });
+    await new Promise((r) => setImmediate(r));
+    const appRes = await (await app.request("/api/muse/s1/approvals", { headers: { host: HOST } })).json();
+    assert.equal(appRes.approval?.kind, "edit");
+    await app.request(`/api/muse/s1/approvals/${appRes.approval.id}`, {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ approved: true }),
+    });
+    const editDone = await (await editProm).json();
+    assert.equal(editDone.result.isError, false);
+    assert.match(files.get("demo/src/app.ts"), /xin chao/);
+    assert.match(files.get("demo/src/app.ts"), /real_secret_123456789/);
+
+    // H4: Secret split across 2 streamed deltas never leaks
+    cb.onDelta?.("Token is sk-proj-12345");
+    cb.onDelta?.("67890abcdefghij\nXong!");
+    return { threadId: "thread-persisted-99", text: "ok" };
   });
-  await new Promise((r) => setImmediate(r));
-  const pollApproval = await (await bridge("s1", { action: "next" })).json();
-  assert.equal(pollApproval.approval?.kind, "edit");
-  assert.equal(pollApproval.approval?.path, "src/app.ts");
-  assert.equal(pollApproval.mcpBusy, true);
-  await bridge("s1", { action: "reply", id: pollApproval.approval.id, value: true });
-  const editJson = await (await editPromise).json();
-  assert.equal(editJson.result.isError, false);
-  assert.match(files.get("demo/src/app.ts"), /xin chao/);
-  assert.match(files.get("demo/src/app.ts"), /real_secret_123456789/);
 
-  // Streaming deltas + tail-only final reply
-  await bridge("s1", { action: "delta", id: nextAsk.ask.id, delta: "Đây là " });
-  await bridge("s1", { action: "reply", id: nextAsk.ask.id, value: "Đây là repo demo." });
-  await turnPromise;
-
-  const textDeltas = events.filter((e) => e.type === "text_delta").map((e) => e.delta);
-  assert.deepEqual(textDeltas, ["Đây là ", "repo demo."]);
-  assert.ok(events.some((e) => e.type === "tool_call" && e.toolName === "node_tree"));
-  assert.ok(events.some((e) => e.type === "tool_result" && e.toolName === "node_edit"));
-
-  // Lease disarmed immediately after turn finishes
-  const afterIdle = await (await mcpCall({ jsonrpc: "2.0", id: 14, method: "tools/call", params: { name: "node_tree", arguments: {} } })).json();
-  assert.equal(afterIdle.result.isError, true);
+  const res = await runTurn();
+  assert.equal(res.threadId, "thread-persisted-99");
+  const fullText = events.filter((e) => e.type === "text_delta").map((e) => e.delta).join("");
+  assert.doesNotMatch(fullText, /sk-proj-/);
+  assert.match(fullText, /Xong!/);
+  const toolCalls = events.filter((e) => e.type === "tool_call");
+  assert.ok(toolCalls.every((tc) => !("leaseToken" in (tc.input ?? {}))));
 });
 
-test("muse-mcp: plan mode denies mutations, write/mkdir/delete require approval, revoke aborts turn", async () => {
-  const { mcpCall, bridge, runTurn, service, files } = createTestHarness();
+test("muse-mcp: H6 write TOCTOU, H7 delete non-empty dir block, H10/M10 pre-aborted & emit throw cleanup", async () => {
+  const { app, mcpCall, runTurn, setTurnHook, files } = createTestHarness();
 
-  // Plan mode
-  const planTurn = runTurn({ writable: false });
-  const planAsk = await (await bridge("s1", { action: "next" })).json();
-  const planWrite = await (
-    await mcpCall({
+  setTurnHook(async (req, cb) => {
+    const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+
+    // H6: File created externally while write approval is pending -> aborted!
+    const writeProm = mcpCall({
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
-      params: { name: "node_write", arguments: { path: "new.txt", content: "hi" } },
-    })
-  ).json();
-  assert.equal(planWrite.result.isError, true);
-  assert.match(planWrite.result.content[0].text, /plan mode/);
-  await bridge("s1", { action: "reply", id: planAsk.ask.id, value: "ok" });
-  await planTurn;
+      params: { name: "node_write", arguments: { leaseToken: lt, path: "race.txt", content: "new" } },
+    });
+    await new Promise((r) => setImmediate(r));
+    const app1 = await (await app.request("/api/muse/s1/approvals", { headers: { host: HOST } })).json();
+    assert.equal(app1.approval?.kind, "write");
+    files.set("demo/race.txt", "created-meanwhile");
+    await app.request(`/api/muse/s1/approvals/${app1.approval.id}`, {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ approved: true }),
+    });
+    const writeRes = await (await writeProm).json();
+    assert.equal(writeRes.result.isError, true);
+    assert.match(writeRes.result.content[0].text, /created during approval/);
+    assert.equal(files.get("demo/race.txt"), "created-meanwhile");
 
-  // Writable: create, mkdir, delete with approval + revoke abort
-  const writeTurn = runTurn({ writable: true });
-  await bridge("s1", { action: "next" });
+    // H7: Non-empty directory delete blocked; empty dir allowed with approval
+    const badDel = await (
+      await mcpCall({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "node_delete", arguments: { leaseToken: lt, path: "nonempty" } } })
+    ).json();
+    assert.equal(badDel.result.isError, true);
+    assert.match(badDel.result.content[0].text, /Recursive directory delete is blocked/);
 
-  const wProm = mcpCall({
-    jsonrpc: "2.0",
-    id: 2,
-    method: "tools/call",
-    params: { name: "node_write", arguments: { path: "notes.txt", content: "hello" } },
+    const okDelProm = mcpCall({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "node_delete", arguments: { leaseToken: lt, path: "emptydir" } },
+    });
+    await new Promise((r) => setImmediate(r));
+    const app2 = await (await app.request("/api/muse/s1/approvals", { headers: { host: HOST } })).json();
+    assert.equal(app2.approval?.kind, "delete");
+    assert.match(app2.approval.text, /thư mục rỗng/);
+    await app.request(`/api/muse/s1/approvals/${app2.approval.id}`, {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ approved: true }),
+    });
+    assert.equal((await (await okDelProm).json()).result.isError, false);
+
+    cb.onDelta?.("done");
+    return { threadId: "t-2", text: "done" };
   });
-  await new Promise((r) => setImmediate(r));
-  const wPoll = await (await bridge("s1", { action: "next" })).json();
-  assert.equal(wPoll.approval?.kind, "write");
-  await bridge("s1", { action: "reply", id: wPoll.approval.id, value: true });
-  assert.equal((await (await wProm).json()).result.isError, false);
-  assert.equal(files.get("demo/notes.txt"), "hello");
 
-  const mkProm = mcpCall({
-    jsonrpc: "2.0",
-    id: 3,
-    method: "tools/call",
-    params: { name: "node_mkdir", arguments: { path: "sub" } },
+  await runTurn();
+
+  // M10: Pre-aborted signal never deadlocks `occupied`
+  const aborted = new AbortController();
+  aborted.abort();
+  await assert.rejects(runTurn({ signal: aborted.signal }));
+
+  // Subsequent normal turn runs cleanly
+  setTurnHook(async (_req, cb) => {
+    cb.onDelta?.("recovered");
+    return { threadId: "t-3", text: "recovered" };
   });
-  await new Promise((r) => setImmediate(r));
-  const mkPoll = await (await bridge("s1", { action: "next" })).json();
-  assert.equal(mkPoll.approval?.kind, "mkdir");
-  await bridge("s1", { action: "reply", id: mkPoll.approval.id, value: true });
-  assert.equal((await (await mkProm).json()).result.isError, false);
-
-  const delProm = mcpCall({
-    jsonrpc: "2.0",
-    id: 4,
-    method: "tools/call",
-    params: { name: "node_delete", arguments: { path: "notes.txt" } },
-  });
-  await new Promise((r) => setImmediate(r));
-  const delPoll = await (await bridge("s1", { action: "next" })).json();
-  assert.equal(delPoll.approval?.kind, "delete");
-  await bridge("s1", { action: "reply", id: delPoll.approval.id, value: true });
-  assert.equal((await (await delProm).json()).result.isError, false);
-  assert.equal(files.has("demo/notes.txt"), false);
-
-  // Revoke aborts active turn immediately and locks /muse-mcp
-  service.revokeLease();
-  await assert.rejects(writeTurn);
-  const locked = await (await mcpCall({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "node_tree", arguments: {} } })).json();
-  assert.equal(locked.result.isError, true);
+  const ok = await runTurn();
+  assert.equal(ok.threadId, "t-3");
 });

@@ -2987,9 +2987,11 @@ export class AgentSessionManager {
           throw Error("Muse cần chat trực tiếp trong một project có thư mục riêng.");
         }
         emitSequenced({type:"turn_status",sessionId:session.id,turnId,status:"running"});
-        await runMuse({sessionId:session.id, turnId, prompt:params.prompt, base:project.path, projectName:project.name,
+        const museRes = await runMuse({sessionId:session.id, turnId, prompt:params.prompt, base:project.path, projectName:project.name,
+          externalSessionId: session.externalSessionAdapterId === "muse" ? externalSessionId : undefined,
           node:session.nodeId, sf, emit:adapterEmit, signal:abortController.signal,
           writable:params.permissionMode !== "plan" && session.permissionMode !== "plan"});
+        if (museRes?.threadId) nextExternalSessionId = museRes.threadId;
       } else if (isNodeThinClientAgy) {
         const agyManager = this.taskServices?.agyManager;
         if (!agyManager) {
