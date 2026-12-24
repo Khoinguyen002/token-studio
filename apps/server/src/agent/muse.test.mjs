@@ -1,17 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { Hono } from "hono";
 import {
   assertPromptNoSecrets,
   computeRedactedLineSet,
   containsRedactedMarker,
+  isBlockedMuseNodePath,
   isBlockedMusePath,
   redactMuseText,
   StreamingRedactor,
   stripBlockedGitDiffSections,
 } from "../../dist/agent/muse-guard.js";
-import { MUSE_TOOL_NAMES, MuseService } from "../../dist/agent/muse.js";
+import { MUSE_TOOL_NAMES, MuseService, PythonMuseWorkerTransport } from "../../dist/agent/muse.js";
 
 const HOST = "agent.dounus.id.vn";
 const INITIAL_TOKEN = "muse_mcp_test_token_0123456789abcdef";
@@ -623,4 +627,395 @@ test("muse: 1-slot FIFO queue serializes concurrent turns, aborted waiter exits 
   assert.deepEqual(order, ["start-1", "end-1", "start-2", "end-2"]);
   assert.match(capturedPrompts[0], /mode: read-only/);
   assert.match(capturedPrompts[1], /mode: read-only/);
+});
+
+test("muse-guard: §4 denylist completeness and isBlockedMuseNodePath", () => {
+  for (const blocked of [
+    "ssh-fleet-hub.service",
+    ".config/systemd/user/ssh-fleet-hub.service",
+    "etc/token-studio/env",
+    "proc/self/environ",
+    "proc/1234/environ",
+    "run/user/1000/infisical/token-studio/.env",
+    "codex-openai-home/auth.json",
+  ]) {
+    assert.equal(isBlockedMusePath(blocked), true, `expected blocked rel: ${blocked}`);
+    assert.equal(isBlockedMuseNodePath(blocked), true, `expected blocked node: ${blocked}`);
+  }
+  assert.equal(isBlockedMuseNodePath("/etc/token-studio/env"), true);
+  assert.equal(isBlockedMuseNodePath("/proc/1234/environ"), true);
+  assert.equal(isBlockedMuseNodePath("D:\\Projects\\etc\\token-studio\\env"), true);
+
+  for (const allowed of [
+    "token-studio/apps/server/src/index.ts",
+    "demo",
+    "src/env.ts",
+    "demo/src/app.ts",
+  ]) {
+    assert.equal(isBlockedMusePath(allowed), false, `expected allowed rel: ${allowed}`);
+    assert.equal(isBlockedMuseNodePath(allowed), false, `expected allowed node: ${allowed}`);
+  }
+});
+
+test("muse-guard: StreamingRedactor holds multiline YAML blocks and oversized/unclosed PEM fail-closed", () => {
+  // YAML secret block split across 4 separate deltas
+  const srYaml = new StreamingRedactor();
+  const yOut =
+    srYaml.push("private_key: |\n") +
+    srYaml.push("  secret_line_1\n") +
+    srYaml.push("  secret_line_2\n") +
+    srYaml.push("public: ok\n") +
+    srYaml.finish();
+  assert.doesNotMatch(yOut, /secret_line_1|secret_line_2/);
+  assert.match(yOut, /public: ok/);
+  assert.match(yOut, /\[REDACTED_SECRET\]/);
+
+  // Oversized PEM (> 20KB) split across chunks followed by END and trailing text
+  const srPem = new StreamingRedactor();
+  const chunkA = "A".repeat(10_000) + "\n";
+  const chunkB = "B".repeat(10_500) + "\n";
+  const pOut =
+    srPem.push("before\n-----BEGIN PRIVATE KEY-----\n") +
+    srPem.push(chunkA) +
+    srPem.push(chunkB) +
+    srPem.push("-----END PRIVATE KEY-----\nAfter.\n") +
+    srPem.finish();
+  assert.doesNotMatch(pOut, /AAAA|BBBB/);
+  assert.match(pOut, /\[REDACTED_PRIVATE_KEY\]/);
+  assert.match(pOut, /before/);
+  assert.match(pOut, /After\./);
+
+  // Unclosed PEM at EOF fails closed
+  const srUnclosed = new StreamingRedactor();
+  const uOut =
+    srUnclosed.push("head\n-----BEGIN RSA PRIVATE KEY-----\nSUPER_SECRET_BODY_DATA\n") +
+    srUnclosed.finish();
+  assert.doesNotMatch(uOut, /SUPER_SECRET_BODY_DATA/);
+  assert.match(uOut, /\[REDACTED_PRIVATE_KEY\]/);
+  assert.match(uOut, /head/);
+});
+
+test("muse-mcp: node_grep full-file multiline redaction prevents leak and grep oracle", async () => {
+  const { mcpCall, runTurn, setTurnHook } = createTestHarness({
+    files: {
+      "demo/src/app.ts": [
+        'const greeting = "hello";',
+        'const API_KEY = "real_secret_123456789";',
+        "const pem = `-----BEGIN PRIVATE KEY-----",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
+        "-----END PRIVATE KEY-----`;",
+        "",
+      ].join("\n"),
+      "demo/secrets.yaml": [
+        "service: api",
+        "private_key: |",
+        "  yaml_secret_line_1",
+        "  yaml_secret_line_2",
+        "public: visible_value",
+        "",
+      ].join("\n"),
+    },
+  });
+
+  setTurnHook(async (req, cb) => {
+    const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+
+    // Grepping inside PEM body yields 0 matches (no leak, no oracle)
+    const pemGrep = await (
+      await mcpCall({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "node_grep", arguments: { leaseToken: lt, pattern: "MIIEvQIBADAN" } },
+      })
+    ).json();
+    assert.equal(pemGrep.result.isError, false);
+    assert.deepEqual(JSON.parse(pemGrep.result.content[0].text).matches, []);
+
+    // Grepping inside YAML secret block yields 0 matches
+    const yamlGrep = await (
+      await mcpCall({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "node_grep", arguments: { leaseToken: lt, pattern: "yaml_secret_line_2" } },
+      })
+    ).json();
+    assert.equal(yamlGrep.result.isError, false);
+    assert.deepEqual(JSON.parse(yamlGrep.result.content[0].text).matches, []);
+
+    // Grepping key name still returns match with value redacted
+    const keyGrep = await (
+      await mcpCall({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "node_grep", arguments: { leaseToken: lt, pattern: "API_KEY" } },
+      })
+    ).json();
+    const keyMatches = JSON.parse(keyGrep.result.content[0].text).matches;
+    assert.equal(keyMatches.length, 1);
+    assert.equal(keyMatches[0].path, "src/app.ts");
+    assert.match(keyMatches[0].text, /\[REDACTED_SECRET\]/);
+    assert.doesNotMatch(keyMatches[0].text, /real_secret_123456789/);
+
+    cb.onDelta?.("ok");
+    return { threadId: "t-grep", text: "ok" };
+  });
+
+  await runTurn();
+});
+
+test("muse-mcp: git --literal-pathspecs, pathspec magic rejection, and cwd-relative scoping", async () => {
+  const { mcpCall, runTurn, setTurnHook, execCalls } = createTestHarness();
+
+  setTurnHook(async (req, cb) => {
+    const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+
+    const sRes = await (
+      await mcpCall({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "node_git_status", arguments: { leaseToken: lt } },
+      })
+    ).json();
+    assert.equal(sRes.result.isError, false);
+
+    const dMagic = await (
+      await mcpCall({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "node_git_diff", arguments: { leaseToken: lt, paths: [":(top)"] } },
+      })
+    ).json();
+    assert.equal(dMagic.result.isError, true);
+    assert.match(dMagic.result.content[0].text, /pathspec magic/i);
+
+    const lMagic = await (
+      await mcpCall({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "node_git_log", arguments: { leaseToken: lt, path: ":(glob,top)**" } },
+      })
+    ).json();
+    assert.equal(lMagic.result.isError, true);
+    assert.match(lMagic.result.content[0].text, /pathspec magic/i);
+
+    const lSub = await (
+      await mcpCall({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "node_git_log", arguments: { leaseToken: lt, cwd: "src", path: "app.ts" } },
+      })
+    ).json();
+    assert.equal(lSub.result.isError, false);
+
+    const logCmd = execCalls.find((c) => c.includes("log --topo-order"));
+    assert.ok(logCmd, "expected git log command");
+    assert.match(logCmd, /-- 'app\.ts'$/);
+    assert.doesNotMatch(logCmd, /'src\/app\.ts'/);
+
+    for (const cmd of execCalls) {
+      if (cmd.includes("rev-parse")) continue;
+      assert.match(cmd, /^git --literal-pathspecs /, `missing --literal-pathspecs in: ${cmd}`);
+    }
+
+    cb.onDelta?.("ok");
+    return { threadId: "t-git", text: "ok" };
+  });
+
+  await runTurn();
+});
+
+test("muse: onSlotAcquired throw cleans up busy state and activeLease", async () => {
+  const { service, runTurn, setTurnHook } = createTestHarness();
+
+  await assert.rejects(
+    runTurn({
+      turnId: "t-throw",
+      onSlotAcquired: () => {
+        throw new Error("boom");
+      },
+    }),
+    /boom/,
+  );
+
+  assert.equal(service.isBusy(), false);
+  setTurnHook(async (_req, cb) => {
+    cb.onDelta?.("after-throw");
+    return { threadId: "t-after-throw", text: "after-throw" };
+  });
+  const ok = await runTurn({ turnId: "t-next" });
+  assert.equal(ok.threadId, "t-after-throw");
+});
+
+test("PythonMuseWorkerTransport: waits for cancel ACK before next turn and kills worker on ACK timeout", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "muse-cancel-test-"));
+  const ackScript = path.join(dir, "mock_ack.py");
+  const hangScript = path.join(dir, "mock_hang.py");
+
+  writeFileSync(
+    ackScript,
+    [
+      "import json, sys, threading, time",
+      "active = None",
+      "lock = threading.Lock()",
+      "def emit(obj):",
+      "    sys.stdout.write(json.dumps(obj) + '\\n')",
+      "    sys.stdout.flush()",
+      "emit({'type': 'ready'})",
+      "for line in sys.stdin:",
+      "    msg = json.loads(line)",
+      "    cmd = msg.get('cmd')",
+      "    if cmd == 'turn':",
+      "        rid = msg['reqId']",
+      "        with lock:",
+      "            if active is not None:",
+      "                emit({'type': 'error', 'reqId': rid, 'error': 'Another Muse turn is already running'})",
+      "                continue",
+      "            active = rid",
+      "        if 'second' in msg['prompt']:",
+      "            emit({'type': 'delta', 'reqId': rid, 'delta': 'ok-second'})",
+      "            with lock:",
+      "                active = None",
+      "            emit({'type': 'done', 'reqId': rid, 'threadId': 't2', 'text': 'ok-second'})",
+      "    elif cmd == 'cancel':",
+      "        rid = msg['reqId']",
+      "        def finish():",
+      "            global active",
+      "            time.sleep(0.02)",
+      "            emit({'type': 'error', 'reqId': rid, 'error': 'Muse turn cancelled'})",
+      "            time.sleep(0.08)",
+      "            with lock:",
+      "                if active == rid:",
+      "                    active = None",
+      "            emit({'type': 'cancelled', 'reqId': rid, 'cleaned': True})",
+      "        threading.Thread(target=finish, daemon=True).start()",
+      "    elif cmd == 'close':",
+      "        break",
+    ].join("\n"),
+  );
+
+  writeFileSync(
+    hangScript,
+    [
+      "import json, sys, os",
+      "state_file = os.path.join(os.path.dirname(__file__), 'hang_count')",
+      "count = int(open(state_file).read()) if os.path.exists(state_file) else 0",
+      "count += 1",
+      "open(state_file, 'w').write(str(count))",
+      "def emit(obj):",
+      "    sys.stdout.write(json.dumps(obj) + '\\n')",
+      "    sys.stdout.flush()",
+      "emit({'type': 'ready'})",
+      "for line in sys.stdin:",
+      "    msg = json.loads(line)",
+      "    cmd = msg.get('cmd')",
+      "    if cmd == 'turn':",
+      "        rid = msg['reqId']",
+      "        if count >= 2:",
+      "            emit({'type': 'delta', 'reqId': rid, 'delta': 'respawned'})",
+      "            emit({'type': 'done', 'reqId': rid, 'threadId': 't-respawn', 'text': 'respawned'})",
+      "    elif cmd == 'cancel':",
+      "        pass  # intentionally hang without sending cancelled ACK",
+      "    elif cmd == 'close':",
+      "        break",
+    ].join("\n"),
+  );
+
+  let tAck = null;
+  let tHang = null;
+  try {
+    // Case A: delayed cancel ACK (emits error at 20ms, clears active + emits cancelled at 100ms)
+    tAck = new PythonMuseWorkerTransport({
+      pythonBin: "/usr/bin/python3",
+      scriptPath: ackScript,
+      authFile: path.join(dir, "unused.json"),
+      cancelAckTimeoutMs: 2_000,
+    });
+    const svcAck = new MuseService({
+      transport: tAck,
+      authConfig: { cookie: "hatch_sess=test_cookie_value_123456", proxyUrl: "", nodeId: "n" },
+    });
+    const c1 = new AbortController();
+    const p1 = svcAck.runTurn({
+      sessionId: "s1",
+      turnId: "t1",
+      node: "n",
+      base: "demo",
+      prompt: "first",
+      sf: { async fsRequest() { return { id: "1", ok: true }; } },
+      emit: () => {},
+      signal: c1.signal,
+      writable: false,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const p2 = svcAck.runTurn({
+      sessionId: "s1",
+      turnId: "t2",
+      node: "n",
+      base: "demo",
+      prompt: "second",
+      sf: { async fsRequest() { return { id: "1", ok: true }; } },
+      emit: () => {},
+      signal: AbortSignal.timeout(5_000),
+      writable: false,
+    });
+    c1.abort();
+    await assert.rejects(p1, /dừng|abort/i);
+    const r2 = await p2;
+    assert.equal(r2.threadId, "t2");
+    tAck.close();
+    tAck = null;
+
+    // Case B: cancel ACK timeout forces worker kill + fresh respawn for next turn
+    tHang = new PythonMuseWorkerTransport({
+      pythonBin: "/usr/bin/python3",
+      scriptPath: hangScript,
+      authFile: path.join(dir, "unused.json"),
+      cancelAckTimeoutMs: 150,
+    });
+    const svcHang = new MuseService({
+      transport: tHang,
+      authConfig: { cookie: "hatch_sess=test_cookie_value_123456", proxyUrl: "", nodeId: "n" },
+    });
+    const ch1 = new AbortController();
+    const ph1 = svcHang.runTurn({
+      sessionId: "s1",
+      turnId: "h1",
+      node: "n",
+      base: "demo",
+      prompt: "hang",
+      sf: { async fsRequest() { return { id: "1", ok: true }; } },
+      emit: () => {},
+      signal: ch1.signal,
+      writable: false,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    const ph2 = svcHang.runTurn({
+      sessionId: "s1",
+      turnId: "h2",
+      node: "n",
+      base: "demo",
+      prompt: "second",
+      sf: { async fsRequest() { return { id: "1", ok: true }; } },
+      emit: () => {},
+      signal: AbortSignal.timeout(5_000),
+      writable: false,
+    });
+    ch1.abort();
+    await assert.rejects(ph1, /dừng|abort/i);
+    const rh2 = await ph2;
+    assert.equal(rh2.threadId, "t-respawn");
+    tHang.close();
+    tHang = null;
+  } finally {
+    tAck?.close();
+    tHang?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

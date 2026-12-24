@@ -37,6 +37,7 @@ const BLOCKED_BASENAMES = new Set([
   "credentials.json",
   "authorized_keys",
   "known_hosts",
+  "ssh-fleet-hub.service",
   ".npmrc",
   ".netrc",
   ".pypirc",
@@ -81,6 +82,17 @@ const BLOCKED_EXTENSIONS = new Set([
 const REDACTED_MARKER_RE = /\[REDACTED(?:_[A-Z0-9_]+)?\]/;
 const MAX_LINE_SCAN_CHARS = 16_384;
 const STREAM_HOLD_TAIL_CHARS = 160;
+const MAX_PEM_BUFFER_CHARS = 16_384;
+const MAX_YAML_LINE_BUFFER_CHARS = 16_384;
+
+const BLOCKED_PATH_PATTERNS: RegExp[] = [
+  /(?:^|\/)etc\/token-studio\/env(?:$|\/)/i,
+  /(?:^|\/)proc\/[^/]+\/environ$/i,
+  /(?:^|\/)run\/user\/\d+\/infisical(?:$|\/)/i,
+];
+
+const PEM_BEGIN_RE = /-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----/;
+const PEM_END_RE = /-----END (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----/;
 
 const PRIVATE_KEY_PATTERNS: RegExp[] = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
@@ -166,11 +178,23 @@ export function isBlockedMusePath(relPath: string): boolean {
   if (BLOCKED_BASENAME_PREFIXES.some((prefix) => base.startsWith(prefix))) return true;
   if (base.startsWith("service-account") && base.endsWith(".json")) return true;
   if (base.includes("kubeconfig")) return true;
+  if (BLOCKED_PATH_PATTERNS.some((re) => re.test(normalized))) return true;
 
   const ext = path.posix.extname(base).toLowerCase();
   if (ext && BLOCKED_EXTENSIONS.has(ext)) return true;
 
   return false;
+}
+
+export function isBlockedMuseNodePath(nodePath: string): boolean {
+  if (typeof nodePath !== "string" || !nodePath || /[\x00-\x1f\x7f]/.test(nodePath)) {
+    return true;
+  }
+  const normalized = nodePath.replace(/\\/g, "/");
+  if (normalized.startsWith("/")) return true;
+  const withoutDrive = normalized.replace(/^[A-Za-z]:\//, "");
+  if (!withoutDrive) return true;
+  return isBlockedMusePath(withoutDrive);
 }
 
 export function containsRedactedMarker(s: string): boolean {
@@ -328,20 +352,28 @@ function runRedactionPipeline(
 
   let out = text;
 
-  // Layer A: Exact live secrets
+  // Layer A: Exact live secrets (preserve line count for accurate line-mapped grep/edit checks)
   for (const val of exactValues) {
     const re = new RegExp(escapeRegExp(val), "g");
-    out = out.replace(re, () => {
+    out = out.replace(re, (match) => {
       redactedCount += 1;
-      return "[REDACTED_SECRET]";
+      return match.includes("\n")
+        ? match
+            .split("\n")
+            .map(() => "[REDACTED_SECRET]")
+            .join("\n")
+        : "[REDACTED_SECRET]";
     });
   }
 
-  // Layer B: Multiline private key blocks + standalone PEM header/footer lines
+  // Layer B: Multiline private key blocks + standalone PEM header/footer lines (preserve line count)
   for (const re of PRIVATE_KEY_PATTERNS) {
-    out = out.replace(re, () => {
+    out = out.replace(re, (match) => {
       redactedCount += 1;
-      return "[REDACTED_PRIVATE_KEY]";
+      return match
+        .split("\n")
+        .map(() => "[REDACTED_PRIVATE_KEY]")
+        .join("\n");
     });
   }
   out = out.replace(SINGLE_LINE_PEM_RE, () => {
@@ -489,72 +521,194 @@ export function stripBlockedGitDiffSections(
 }
 
 /**
- * Buffered streaming redactor: holds incomplete lines, a safety tail for split
- * tokens, and multiline PEM private key blocks until complete so secrets split
- * across adjacent delta chunks never leak.
+ * Stateful streaming redactor: holds incomplete lines, a safety tail for split
+ * tokens, multiline YAML secret blocks, and multiline PEM private key blocks
+ * across adjacent delta chunks (failing closed when block limits are exceeded).
  */
 export class StreamingRedactor {
-  private buffer = "";
+  private lineBuf = "";
+  private inPemBlock = false;
+  private pemDropped = false;
+  private pemBuffer = "";
+  private yamlBlockIndent: number | null = null;
   private readonly redactContext?: RedactContext;
 
   constructor(redactContext?: RedactContext) {
     this.redactContext = redactContext;
   }
 
-  private hasUnclosedPrivateKeyBlock(text: string): boolean {
-    const beginIdx = Math.max(
-      text.lastIndexOf("-----BEGIN "),
-      -1,
-    );
-    if (beginIdx === -1) return false;
-    const afterBegin = text.slice(beginIdx);
-    if (!/-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----/.test(afterBegin)) {
-      return false;
+  private processCompleteLine(rawLine: string, out: string[]): void {
+    if (this.inPemBlock) {
+      const endMatch = PEM_END_RE.exec(rawLine);
+      if (endMatch) {
+        if (this.pemDropped) {
+          const suffix = rawLine.slice(endMatch.index + endMatch[0].length);
+          if (suffix) {
+            out.push(redactMuseText(suffix, this.redactContext).text);
+          }
+        } else {
+          out.push(redactMuseText(this.pemBuffer + rawLine, this.redactContext).text);
+        }
+        this.inPemBlock = false;
+        this.pemDropped = false;
+        this.pemBuffer = "";
+        return;
+      }
+      if (this.pemDropped) return;
+      if (this.pemBuffer.length + rawLine.length > MAX_PEM_BUFFER_CHARS) {
+        this.pemDropped = true;
+        this.pemBuffer = "";
+        out.push("[REDACTED_PRIVATE_KEY]\n");
+        return;
+      }
+      this.pemBuffer += rawLine;
+      return;
     }
-    return !/-----END (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----/.test(afterBegin);
+
+    if (PEM_BEGIN_RE.test(rawLine) && !PEM_END_RE.test(rawLine)) {
+      const beginIdx = rawLine.indexOf("-----BEGIN ");
+      if (beginIdx > 0) {
+        out.push(redactMuseText(rawLine.slice(0, beginIdx), this.redactContext).text);
+      }
+      this.inPemBlock = true;
+      this.pemDropped = false;
+      this.pemBuffer = rawLine.slice(beginIdx);
+      if (this.pemBuffer.length > MAX_PEM_BUFFER_CHARS) {
+        this.pemDropped = true;
+        this.pemBuffer = "";
+        out.push("[REDACTED_PRIVATE_KEY]\n");
+      }
+      return;
+    }
+
+    if (this.yamlBlockIndent !== null) {
+      const lineEnding = rawLine.endsWith("\r\n") ? "\r\n" : rawLine.endsWith("\n") ? "\n" : "";
+      const content = lineEnding ? rawLine.slice(0, -lineEnding.length) : rawLine;
+      if (!content.trim()) {
+        out.push(rawLine);
+        return;
+      }
+      const curIndent = /^(\s*)/.exec(content)?.[1]?.length ?? 0;
+      if (curIndent > this.yamlBlockIndent) {
+        if (!PLACEHOLDER_RE.test(content.trim())) {
+          out.push(`${" ".repeat(curIndent)}[REDACTED_SECRET]${lineEnding}`);
+        } else {
+          out.push(redactMuseText(rawLine, this.redactContext).text);
+        }
+        return;
+      }
+      this.yamlBlockIndent = null;
+    }
+
+    const stripped = rawLine.replace(/\r?\n$/, "");
+    const ym = YAML_BLOCK_HEADER_RE.exec(stripped);
+    if (ym) {
+      this.yamlBlockIndent = (ym[1] ?? "").length;
+    }
+    out.push(redactMuseText(rawLine, this.redactContext).text);
   }
 
   push(chunk: string): string {
     if (!chunk) return "";
-    this.buffer += chunk;
+    this.lineBuf += chunk;
+    const out: string[] = [];
 
-    // Hold entire buffer if currently inside an unclosed PEM private key block
-    if (this.hasUnclosedPrivateKeyBlock(this.buffer)) {
-      // Prevent unbounded memory growth if attacker never closes the block
-      if (this.buffer.length <= 16_384) return "";
+    let nl: number;
+    while ((nl = this.lineBuf.indexOf("\n")) !== -1) {
+      const rawLine = this.lineBuf.slice(0, nl + 1);
+      this.lineBuf = this.lineBuf.slice(nl + 1);
+      this.processCompleteLine(rawLine, out);
     }
 
-    // Hold back after the last newline if there is one; also protect partial BEGIN marker
-    const lastNl = this.buffer.lastIndexOf("\n");
-    if (lastNl !== -1) {
-      const candidate = this.buffer.slice(0, lastNl + 1);
-      // Do not flush a trailing YAML secret block header until following lines arrive
-      const trimmedLines = candidate.trimEnd().split("\n");
-      const lastCompleteLine = trimmedLines[trimmedLines.length - 1] ?? "";
-      if (YAML_BLOCK_HEADER_RE.test(lastCompleteLine) && this.buffer.length < 8_192) {
-        return "";
+    // Bound memory on very long incomplete lines without newlines
+    if (this.inPemBlock) {
+      const endMatch = PEM_END_RE.exec(this.lineBuf);
+      if (endMatch) {
+        const endPos = endMatch.index + endMatch[0].length;
+        const head = this.lineBuf.slice(0, endPos);
+        this.lineBuf = this.lineBuf.slice(endPos);
+        if (!this.pemDropped) {
+          out.push(redactMuseText(this.pemBuffer + head, this.redactContext).text);
+        }
+        this.inPemBlock = false;
+        this.pemDropped = false;
+        this.pemBuffer = "";
+      } else if (this.pemDropped) {
+        if (this.lineBuf.length > 256) {
+          this.lineBuf = this.lineBuf.slice(-128);
+        }
+      } else if (this.pemBuffer.length + this.lineBuf.length > MAX_PEM_BUFFER_CHARS) {
+        this.pemDropped = true;
+        this.pemBuffer = "";
+        out.push("[REDACTED_PRIVATE_KEY]");
+        this.lineBuf = this.lineBuf.slice(-128);
       }
-      this.buffer = this.buffer.slice(lastNl + 1);
-      return redactMuseText(candidate, this.redactContext).text;
-    }
-
-    // Single long line without newline: keep a safety tail so split tokens stay intact
-    if (this.buffer.length > STREAM_HOLD_TAIL_CHARS * 2) {
-      const cut = this.buffer.length - STREAM_HOLD_TAIL_CHARS;
-      const safeSpace = this.buffer.lastIndexOf(" ", cut);
+    } else if (this.yamlBlockIndent !== null) {
+      if (this.lineBuf.length > MAX_YAML_LINE_BUFFER_CHARS) {
+        const curIndent = /^(\s*)/.exec(this.lineBuf)?.[1]?.length ?? 0;
+        if (curIndent > this.yamlBlockIndent) {
+          out.push(`${" ".repeat(curIndent)}[REDACTED_SECRET]`);
+          this.lineBuf = " ".repeat(curIndent);
+        }
+      }
+    } else if (this.lineBuf.length > STREAM_HOLD_TAIL_CHARS * 2) {
+      const beginIdx = this.lineBuf.indexOf("-----BEGIN ");
+      if (beginIdx !== -1) {
+        const afterBegin = this.lineBuf.slice(beginIdx);
+        if (PEM_BEGIN_RE.test(afterBegin)) {
+          if (beginIdx > 0) {
+            out.push(redactMuseText(this.lineBuf.slice(0, beginIdx), this.redactContext).text);
+          }
+          const endMatch = PEM_END_RE.exec(afterBegin);
+          if (endMatch) {
+            const endPos = endMatch.index + endMatch[0].length;
+            out.push(redactMuseText(afterBegin.slice(0, endPos), this.redactContext).text);
+            this.lineBuf = afterBegin.slice(endPos);
+          } else {
+            this.inPemBlock = true;
+            this.pemDropped = false;
+            this.pemBuffer = afterBegin;
+            this.lineBuf = "";
+            if (this.pemBuffer.length > MAX_PEM_BUFFER_CHARS) {
+              this.pemDropped = true;
+              this.pemBuffer = "";
+              out.push("[REDACTED_PRIVATE_KEY]");
+              this.lineBuf = afterBegin.slice(-128);
+            }
+          }
+          return out.join("");
+        }
+        if (this.lineBuf.length <= MAX_PEM_BUFFER_CHARS) {
+          return out.join("");
+        }
+      }
+      const cut = this.lineBuf.length - STREAM_HOLD_TAIL_CHARS;
+      const safeSpace = this.lineBuf.lastIndexOf(" ", cut);
       const emitEnd = safeSpace > STREAM_HOLD_TAIL_CHARS / 2 ? safeSpace + 1 : cut;
-      const candidate = this.buffer.slice(0, emitEnd);
-      this.buffer = this.buffer.slice(emitEnd);
-      return redactMuseText(candidate, this.redactContext).text;
+      const candidate = this.lineBuf.slice(0, emitEnd);
+      this.lineBuf = this.lineBuf.slice(emitEnd);
+      out.push(redactMuseText(candidate, this.redactContext).text);
     }
 
-    return "";
+    return out.join("");
   }
 
   finish(): string {
-    if (!this.buffer) return "";
-    const remaining = this.buffer;
-    this.buffer = "";
-    return redactMuseText(remaining, this.redactContext).text;
+    const out: string[] = [];
+    if (this.lineBuf) {
+      const remaining = this.lineBuf;
+      this.lineBuf = "";
+      this.processCompleteLine(remaining, out);
+    }
+    if (this.inPemBlock) {
+      if (!this.pemDropped && this.pemBuffer) {
+        out.push("[REDACTED_PRIVATE_KEY]");
+      }
+      this.inPemBlock = false;
+      this.pemDropped = false;
+      this.pemBuffer = "";
+    }
+    this.yamlBlockIndent = null;
+    return out.join("");
   }
 }

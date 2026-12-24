@@ -19,6 +19,7 @@ import {
   assertPromptNoSecrets,
   computeRedactedLineSet,
   containsRedactedMarker,
+  isBlockedMuseNodePath,
   isBlockedMusePath,
   redactMuseText,
   redactObjectDeep,
@@ -43,6 +44,8 @@ const MAX_READ_LINES = 800;
 const MAX_READ_BYTES = 64 * 1024;
 const MAX_TRACE_OUTPUT_CHARS = 12_000;
 const MAX_DIFF_RAW_BYTES = 512 * 1024;
+const MAX_GREP_VERIFY_FILES = 50;
+const DEFAULT_CANCEL_ACK_TIMEOUT_MS = 6_000;
 const GIT_LOG_FORMAT = "--pretty=format:%H%x1f%P%x1f%h%x1f%an%x1f%at%x1f%s%x1f%D";
 
 export const MUSE_TOOL_NAMES = [
@@ -330,6 +333,13 @@ function toProjectRelPath(projectPath: string, rawPath: string): string {
   return norm;
 }
 
+function isBlockedScopedPath(scoped: { nodePath: string; displayPath: string }): boolean {
+  return (
+    (Boolean(scoped.displayPath) && isBlockedMusePath(scoped.displayPath)) ||
+    isBlockedMuseNodePath(scoped.nodePath)
+  );
+}
+
 function isNotFoundError(err?: string): boolean {
   return Boolean(err && /not found|no such file|enoent|does not exist/i.test(err));
 }
@@ -424,15 +434,18 @@ type WorkerEvent = {
   delta?: string;
   ok?: boolean;
   connected?: boolean;
+  cleaned?: boolean;
+  deferred?: boolean;
   vmIdPrefix?: string | null;
   latencyMs?: number;
   error?: string | null;
 };
 
-class PythonMuseWorkerTransport implements MuseTransport {
+export class PythonMuseWorkerTransport implements MuseTransport {
   private readonly pythonBin: string;
   private readonly scriptPath: string;
   private readonly authFile: string;
+  private readonly cancelAckTimeoutMs: number;
   private proc: ChildProcessWithoutNullStreams | null = null;
   private rl: readline.Interface | null = null;
   private connected = false;
@@ -445,12 +458,20 @@ class PythonMuseWorkerTransport implements MuseTransport {
     resolve: (res: { threadId: string | null; text: string }) => void;
     reject: (err: Error) => void;
     lastThreadId: string | null;
+    cancelling: boolean;
+    onCancelAck?: (cleaned: boolean) => void;
   } | null = null;
 
-  constructor(opts: { pythonBin?: string; scriptPath?: string; authFile: string }) {
+  constructor(opts: {
+    pythonBin?: string;
+    scriptPath?: string;
+    authFile: string;
+    cancelAckTimeoutMs?: number;
+  }) {
     this.pythonBin = opts.pythonBin?.trim() || process.env.STUDIO_MUSE_PYTHON?.trim() || DEFAULT_PYTHON_BIN;
     this.scriptPath = opts.scriptPath || WORKER_SCRIPT_PATH;
     this.authFile = opts.authFile;
+    this.cancelAckTimeoutMs = opts.cancelAckTimeoutMs ?? DEFAULT_CANCEL_ACK_TIMEOUT_MS;
   }
 
   isConnected(): boolean {
@@ -506,14 +527,14 @@ class PythonMuseWorkerTransport implements MuseTransport {
         return;
       }
       if (ev.type === "reloaded") {
-        this.connected = false;
+        if (!ev.deferred) this.connected = false;
         const fn = this.pendingReload;
         this.pendingReload = null;
         fn?.();
         return;
       }
       if (ev.type === "test_result") {
-        this.connected = Boolean(ev.ok);
+        if (!this.activeTurn) this.connected = Boolean(ev.ok);
         const fn = this.pendingTest;
         this.pendingTest = null;
         fn?.({
@@ -526,6 +547,11 @@ class PythonMuseWorkerTransport implements MuseTransport {
       }
       const turn = this.activeTurn;
       if (!turn || (ev.reqId && ev.reqId !== turn.reqId)) return;
+      if (ev.type === "cancelled") {
+        turn.onCancelAck?.(ev.cleaned !== false);
+        return;
+      }
+      if (turn.cancelling) return;
       if (ev.type === "thread" && typeof ev.threadId === "string" && ev.threadId) {
         this.connected = true;
         turn.lastThreadId = ev.threadId;
@@ -614,7 +640,13 @@ class PythonMuseWorkerTransport implements MuseTransport {
   }
 
   async test(): Promise<{ ok: boolean; vmIdPrefix?: string | null; latencyMs?: number; error?: string | null }> {
+    if (this.pendingTest) {
+      return { ok: false, error: "Đang kiểm tra kết nối Muse..." };
+    }
     await this.ensureProc();
+    if (this.pendingTest) {
+      return { ok: false, error: "Đang kiểm tra kết nối Muse..." };
+    }
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         if (this.pendingTest === done) this.pendingTest = null;
@@ -644,23 +676,22 @@ class PythonMuseWorkerTransport implements MuseTransport {
     const reqId = randomUUID();
     return new Promise((resolve, reject) => {
       let settled = false;
-      const cleanup = () => req.signal.removeEventListener("abort", onAbort);
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        try {
-          this.send({ cmd: "cancel", reqId });
-        } catch {
-          // ignore
+      let cancelTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearCancelTimer = () => {
+        if (cancelTimer) {
+          clearTimeout(cancelTimer);
+          cancelTimer = null;
         }
-        if (this.activeTurn?.reqId === reqId) this.activeTurn = null;
-        reject(new Error("Muse hết hạn hoặc bị dừng."));
       };
-      this.activeTurn = {
+      const cleanup = () => {
+        req.signal.removeEventListener("abort", onAbort);
+        clearCancelTimer();
+      };
+      const turnState: NonNullable<PythonMuseWorkerTransport["activeTurn"]> = {
         reqId,
         cb,
         lastThreadId: req.threadId ?? null,
+        cancelling: false,
         resolve: (res) => {
           if (settled) return;
           settled = true;
@@ -674,6 +705,31 @@ class PythonMuseWorkerTransport implements MuseTransport {
           reject(err);
         },
       };
+      const onAbort = () => {
+        if (settled || turnState.cancelling) return;
+        turnState.cancelling = true;
+        req.signal.removeEventListener("abort", onAbort);
+        const finishCancel = (cleaned: boolean) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (!cleaned) {
+            this.close();
+          } else if (this.activeTurn?.reqId === reqId) {
+            this.activeTurn = null;
+          }
+          reject(new Error("Muse hết hạn hoặc bị dừng."));
+        };
+        turnState.onCancelAck = finishCancel;
+        cancelTimer = setTimeout(() => finishCancel(false), this.cancelAckTimeoutMs);
+        cancelTimer.unref?.();
+        try {
+          this.send({ cmd: "cancel", reqId });
+        } catch {
+          finishCancel(false);
+        }
+      };
+      this.activeTurn = turnState;
       req.signal.addEventListener("abort", onAbort, { once: true });
       if (req.signal.aborted) {
         onAbort();
@@ -696,16 +752,37 @@ class PythonMuseWorkerTransport implements MuseTransport {
   }
 
   close(): void {
+    const child = this.proc;
+    this.proc = null;
     try {
-      this.proc?.stdin.write('{"cmd":"close"}\n');
+      child?.stdin.write('{"cmd":"close"}\n');
     } catch {
       // ignore
     }
-    this.proc?.kill();
-    this.proc = null;
+    try {
+      child?.kill();
+    } catch {
+      // ignore
+    }
     this.rl?.close();
     this.rl = null;
+    this.readyPromise = null;
     this.connected = false;
+    if (this.pendingTest) {
+      const fn = this.pendingTest;
+      this.pendingTest = null;
+      fn({ ok: false, error: "Muse worker closed." });
+    }
+    if (this.pendingReload) {
+      const fn = this.pendingReload;
+      this.pendingReload = null;
+      fn();
+    }
+    if (this.activeTurn) {
+      const t = this.activeTurn;
+      this.activeTurn = null;
+      t.reject(new Error("Muse worker closed."));
+    }
   }
 }
 
@@ -1130,6 +1207,9 @@ export class MuseService {
     if (!scope.ok || !scope.nodePath || scope.nodePath === ".") {
       throw new Error("Muse cần thư mục project riêng.");
     }
+    if (isBlockedMuseNodePath(scope.nodePath)) {
+      throw new Error("Muse không được phép truy cập thư mục nhạy cảm.");
+    }
     input.signal.throwIfAborted();
 
     const releaseSlot = await this.slotSemaphore.acquire(input.signal);
@@ -1165,12 +1245,12 @@ export class MuseService {
       };
 
       const redactor = new StreamingRedactor(this.redactContext);
-      this.occupied = true;
-      this.activeLease = lease;
-      input.onSlotAcquired?.();
       let resolvedThreadId: string | null = input.externalSessionId ?? null;
 
       try {
+        this.occupied = true;
+        this.activeLease = lease;
+        input.onSlotAcquired?.();
         const modeTag = input.writable ? "" : " · mode: read-only";
         const modeInstruction = input.writable
           ? "Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên. Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt."
@@ -1426,7 +1506,7 @@ export class MuseService {
         if (!parsed.success) return errOut("Invalid args for node_tree");
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path ?? "", true);
         if (!scoped.ok) return errOut(scoped.error);
-        if (scoped.displayPath && isBlockedMusePath(scoped.displayPath)) {
+        if (isBlockedScopedPath(scoped)) {
           return errOut("Access to sensitive path is blocked.");
         }
         const r = await lease.sf.fsRequest(
@@ -1444,7 +1524,7 @@ export class MuseService {
         const entries = (r.entries ?? [])
           .filter((e) => {
             const rel = toProjectRelPath(lease.projectPath, e.path);
-            return rel && !isBlockedMusePath(rel);
+            return rel && !isBlockedMusePath(rel) && !isBlockedMuseNodePath(e.path);
           })
           .map((e) => ({
             name: e.name,
@@ -1460,7 +1540,7 @@ export class MuseService {
         if (!parsed.success) return errOut("Invalid args for node_list");
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path ?? "", true);
         if (!scoped.ok) return errOut(scoped.error);
-        if (scoped.displayPath && isBlockedMusePath(scoped.displayPath)) {
+        if (isBlockedScopedPath(scoped)) {
           return errOut("Access to sensitive path is blocked.");
         }
         const r = await lease.sf.fsRequest(
@@ -1473,7 +1553,7 @@ export class MuseService {
         const entries = (r.entries ?? [])
           .filter((e) => {
             const rel = toProjectRelPath(lease.projectPath, e.path);
-            return rel && !isBlockedMusePath(rel);
+            return rel && !isBlockedMusePath(rel) && !isBlockedMuseNodePath(e.path);
           })
           .map((e) => ({
             name: e.name,
@@ -1489,7 +1569,7 @@ export class MuseService {
         if (!parsed.success) return errOut("Invalid args for node_glob");
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path ?? "", true);
         if (!scoped.ok) return errOut(scoped.error);
-        if (scoped.displayPath && isBlockedMusePath(scoped.displayPath)) {
+        if (isBlockedScopedPath(scoped)) {
           return errOut("Access to sensitive path is blocked.");
         }
         const r = await lease.sf.fsRequest(
@@ -1505,6 +1585,7 @@ export class MuseService {
         );
         if (!r.ok) return errOut(r.error || "node_glob failed");
         const matches = (r.matches ?? [])
+          .filter((m) => !isBlockedMuseNodePath(m))
           .map((m) => toProjectRelPath(lease.projectPath, m))
           .filter((m) => m && !isBlockedMusePath(m));
         return mcpToolOk({ matches, truncated: Boolean(r.truncated) });
@@ -1515,7 +1596,7 @@ export class MuseService {
         if (!parsed.success) return errOut("Invalid args for node_grep");
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path ?? "", true);
         if (!scoped.ok) return errOut(scoped.error);
-        if (scoped.displayPath && isBlockedMusePath(scoped.displayPath)) {
+        if (isBlockedScopedPath(scoped)) {
           return errOut("Access to sensitive path is blocked.");
         }
         const r = await lease.sf.fsRequest(
@@ -1533,19 +1614,89 @@ export class MuseService {
           combinedSignal,
         );
         if (!r.ok) return errOut(r.error || "node_grep failed");
-        const matches = (r.grep ?? [])
+
+        const rawMatches = (r.grep ?? [])
           .map((m) => ({
+            rawPath: m.path,
             path: toProjectRelPath(lease.projectPath, m.path),
             line: m.line,
-            text: m.text,
           }))
-          .filter((m) => m.path && !isBlockedMusePath(m.path))
-          .map((m) => ({
-            path: m.path,
-            line: m.line,
-            text: redactMuseText(m.text, this.redactContext).text,
-          }));
-        return mcpToolOk({ matches, truncated: Boolean(r.truncated) });
+          .filter((m) => m.path && !isBlockedMusePath(m.path) && !isBlockedMuseNodePath(m.rawPath));
+
+        let grepRegex: RegExp | null = null;
+        if (parsed.data.regex) {
+          try {
+            grepRegex = new RegExp(parsed.data.pattern, parsed.data.caseSensitive ? "" : "i");
+          } catch {
+            grepRegex = null;
+          }
+        }
+        const needle = parsed.data.caseSensitive ? parsed.data.pattern : parsed.data.pattern.toLowerCase();
+        const stillMatchesAfterRedaction = (lineText: string): boolean => {
+          if (parsed.data.regex) {
+            return grepRegex ? grepRegex.test(lineText) : false;
+          }
+          const haystack = parsed.data.caseSensitive ? lineText : lineText.toLowerCase();
+          return haystack.includes(needle);
+        };
+
+        const fileCache = new Map<string, { lines: string[]; redactedLines: Set<number> } | null>();
+        let verifiedFileCount = 0;
+        let cappedTruncated = false;
+        const matches: Array<{ path: string; line: number; text: string }> = [];
+
+        for (const m of rawMatches) {
+          let entry = fileCache.get(m.path);
+          if (entry === undefined) {
+            if (verifiedFileCount >= MAX_GREP_VERIFY_FILES) {
+              cappedTruncated = true;
+              continue;
+            }
+            const fileScoped = resolveNodeScopedPath(lease.projectPath, m.path, false);
+            if (!fileScoped.ok || isBlockedScopedPath(fileScoped)) {
+              fileCache.set(m.path, null);
+              continue;
+            }
+            verifiedFileCount += 1;
+            const fr = await lease.sf.fsRequest(
+              lease.nodeId,
+              { op: "read", path: fileScoped.nodePath },
+              FS_TIMEOUT_MS,
+              combinedSignal,
+            );
+            if (!fr.ok) {
+              fileCache.set(m.path, null);
+              continue;
+            }
+            const buf = Buffer.from(fr.content_b64 ?? "", "base64");
+            if (isLikelyBinaryBuffer(buf)) {
+              fileCache.set(m.path, null);
+              continue;
+            }
+            let fullText: string;
+            try {
+              fullText = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+            } catch {
+              fileCache.set(m.path, null);
+              continue;
+            }
+            const redactedFull = redactMuseText(fullText, this.redactContext);
+            entry = {
+              lines: redactedFull.text.split("\n"),
+              redactedLines: new Set(redactedFull.redactedLines),
+            };
+            fileCache.set(m.path, entry);
+          }
+
+          if (!entry || m.line < 1 || m.line > entry.lines.length) continue;
+          const redactedLine = entry.lines[m.line - 1] ?? "";
+          if (entry.redactedLines.has(m.line) && !stillMatchesAfterRedaction(redactedLine)) {
+            continue;
+          }
+          matches.push({ path: m.path, line: m.line, text: redactedLine });
+        }
+
+        return mcpToolOk({ matches, truncated: Boolean(r.truncated) || cappedTruncated });
       }
 
       case "node_read": {
@@ -1553,7 +1704,7 @@ export class MuseService {
         if (!parsed.success) return errOut("Invalid args for node_read");
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
-        if (isBlockedMusePath(scoped.displayPath)) {
+        if (isBlockedScopedPath(scoped)) {
           return errOut("Access to sensitive file is blocked.");
         }
         const r = await lease.sf.fsRequest(
@@ -1635,7 +1786,7 @@ export class MuseService {
         if (!parsed.success) return errOut("Invalid args for node_git_status");
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.cwd ?? "", true);
         if (!scoped.ok) return errOut(scoped.error);
-        if (scoped.displayPath && isBlockedMusePath(scoped.displayPath)) {
+        if (isBlockedScopedPath(scoped)) {
           return errOut("Access to sensitive path is blocked.");
         }
         const repoInfo = await this.getGitProjectPrefix(lease, scoped.nodePath, combinedSignal);
@@ -1643,7 +1794,7 @@ export class MuseService {
         const statusRes = await this.runGit(
           lease,
           scoped.nodePath,
-          "git -c core.quotepath=false status --porcelain=v1 -b -uall -- .",
+          "git --literal-pathspecs -c core.quotepath=false status --porcelain=v1 -b -uall -- .",
           combinedSignal,
         );
         if (statusRes.exitCode !== 0) return mcpToolOk({ isGitRepo: false, branch: null, entries: [] });
@@ -1652,8 +1803,9 @@ export class MuseService {
           .map((e) => {
             const p = e.path.replace(/\\/g, "/");
             if (repoInfo.prefix && !p.startsWith(repoInfo.prefix)) return null;
-            const rel = repoInfo.prefix ? p.slice(repoInfo.prefix.length) : p;
-            if (!rel || isBlockedMusePath(rel)) return null;
+            const cwdRel = repoInfo.prefix ? p.slice(repoInfo.prefix.length) : p;
+            const rel = toProjectRelPath(lease.projectPath, scoped.nodePath && cwdRel ? `${scoped.nodePath}/${cwdRel}` : cwdRel);
+            if (!cwdRel || !rel || isBlockedMusePath(rel) || isBlockedMusePath(cwdRel)) return null;
             return { ...e, path: rel };
           })
           .filter((e): e is NonNullable<typeof e> => e !== null);
@@ -1670,16 +1822,20 @@ export class MuseService {
         if (!parsed.success) return errOut("Invalid args for node_git_diff");
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.cwd ?? "", true);
         if (!scoped.ok) return errOut(scoped.error);
-        if (scoped.displayPath && isBlockedMusePath(scoped.displayPath)) {
+        if (isBlockedScopedPath(scoped)) {
           return errOut("Access to sensitive path is blocked.");
         }
         const isWindows = await this.resolveIsWindows(lease);
         const safeRef = parsed.data.ref ? validateGitRef(parsed.data.ref) : undefined;
         const requestedPaths: string[] = [];
         for (const p of parsed.data.paths ?? []) {
-          const pScoped = resolveNodeScopedPath(lease.projectPath, p, false);
+          const pScoped = resolveNodeScopedPath(scoped.nodePath, p, false);
           if (!pScoped.ok) return errOut(pScoped.error);
-          if (isBlockedMusePath(pScoped.displayPath)) {
+          if (pScoped.displayPath.startsWith(":")) {
+            return errOut("Git pathspec magic is not allowed.");
+          }
+          const pProjRel = toProjectRelPath(lease.projectPath, pScoped.nodePath);
+          if (!pProjRel || isBlockedMusePath(pProjRel) || isBlockedScopedPath(pScoped)) {
             return errOut("Sensitive path blocked in git diff.");
           }
           requestedPaths.push(pScoped.displayPath);
@@ -1691,7 +1847,7 @@ export class MuseService {
         }
 
         // H1 & H2: Discover changed files scoped strictly to cwd BEFORE generating full diff
-        const nameParts = ["git -c core.quotepath=false diff --name-only --no-ext-diff --no-color"];
+        const nameParts = ["git --literal-pathspecs -c core.quotepath=false diff --name-only --no-ext-diff --no-color"];
         if (parsed.data.staged) nameParts.push("--cached");
         if (safeRef) nameParts.push(shellQuote(safeRef, isWindows));
         nameParts.push("--", ...(requestedPaths.length > 0 ? requestedPaths.map((p) => shellQuote(p, isWindows)) : ["."]));
@@ -1712,12 +1868,13 @@ export class MuseService {
             omittedFiles += 1;
             continue;
           }
-          const projRel = repoInfo.prefix ? norm.slice(repoInfo.prefix.length) : norm;
-          if (!projRel || isBlockedMusePath(projRel)) {
+          const cwdRel = repoInfo.prefix ? norm.slice(repoInfo.prefix.length) : norm;
+          const projRel = toProjectRelPath(lease.projectPath, scoped.nodePath && cwdRel ? `${scoped.nodePath}/${cwdRel}` : cwdRel);
+          if (!cwdRel || cwdRel.startsWith(":") || !projRel || isBlockedMusePath(projRel) || isBlockedMusePath(cwdRel)) {
             omittedFiles += 1;
             continue;
           }
-          allowedRelPaths.push(projRel);
+          allowedRelPaths.push(cwdRel);
         }
 
         if (allowedRelPaths.length === 0) {
@@ -1732,7 +1889,7 @@ export class MuseService {
           });
         }
 
-        const diffParts = ["git -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color"];
+        const diffParts = ["git --literal-pathspecs -c core.quotepath=false diff --no-ext-diff --no-textconv --no-color"];
         if (parsed.data.staged) diffParts.push("--cached");
         if (parsed.data.statOnly) {
           diffParts.push("--stat");
@@ -1783,14 +1940,18 @@ export class MuseService {
         if (!parsed.success) return errOut("Invalid args for node_git_log");
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.cwd ?? "", true);
         if (!scoped.ok) return errOut(scoped.error);
-        if (scoped.displayPath && isBlockedMusePath(scoped.displayPath)) {
+        if (isBlockedScopedPath(scoped)) {
           return errOut("Access to sensitive path is blocked.");
         }
         let pathSpec = ".";
         if (parsed.data.path) {
-          const pScoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
+          const pScoped = resolveNodeScopedPath(scoped.nodePath, parsed.data.path, false);
           if (!pScoped.ok) return errOut(pScoped.error);
-          if (isBlockedMusePath(pScoped.displayPath)) {
+          if (pScoped.displayPath.startsWith(":")) {
+            return errOut("Git pathspec magic is not allowed.");
+          }
+          const pProjRel = toProjectRelPath(lease.projectPath, pScoped.nodePath);
+          if (!pProjRel || isBlockedMusePath(pProjRel) || isBlockedScopedPath(pScoped)) {
             return errOut("Sensitive path blocked in git log.");
           }
           pathSpec = pScoped.displayPath;
@@ -1802,7 +1963,7 @@ export class MuseService {
         const logRes = await this.runGit(
           lease,
           scoped.nodePath,
-          `git -c core.quotepath=false log --topo-order -n ${safeLimit} ${shellQuote(GIT_LOG_FORMAT, isWindows)} -- ${shellQuote(pathSpec, isWindows)}`,
+          `git --literal-pathspecs -c core.quotepath=false log --topo-order -n ${safeLimit} ${shellQuote(GIT_LOG_FORMAT, isWindows)} -- ${shellQuote(pathSpec, isWindows)}`,
           combinedSignal,
         );
         if (logRes.exitCode !== 0) return mcpToolOk({ isGitRepo: true, commits: [] });
@@ -1831,7 +1992,7 @@ export class MuseService {
         if (!parsed.success) return errOut("Invalid args for node_edit");
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
-        if (isBlockedMusePath(scoped.displayPath)) {
+        if (isBlockedScopedPath(scoped)) {
           return errOut("Editing sensitive files is blocked.");
         }
         if (containsRedactedMarker(parsed.data.oldString) || containsRedactedMarker(parsed.data.newString)) {
@@ -1929,7 +2090,7 @@ export class MuseService {
         if (!parsed.success) return errOut("Invalid args for node_write");
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
-        if (isBlockedMusePath(scoped.displayPath)) return errOut("Writing sensitive files is blocked.");
+        if (isBlockedScopedPath(scoped)) return errOut("Writing sensitive files is blocked.");
         if (containsRedactedMarker(parsed.data.content)) {
           return errOut("Refusing write containing [REDACTED] marker.");
         }
@@ -2010,7 +2171,7 @@ export class MuseService {
         if (!parsed.success) return errOut("Invalid args for node_mkdir");
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
-        if (isBlockedMusePath(scoped.displayPath)) return errOut("Creating sensitive directories is blocked.");
+        if (isBlockedScopedPath(scoped)) return errOut("Creating sensitive directories is blocked.");
         const approved = await this.enqueueApproval(
           lease,
           {
@@ -2033,7 +2194,7 @@ export class MuseService {
         if (!parsed.success) return errOut("Invalid args for node_delete");
         const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
         if (!scoped.ok) return errOut(scoped.error);
-        if (!scoped.displayPath || scoped.displayPath === "." || isBlockedMusePath(scoped.displayPath)) {
+        if (!scoped.displayPath || scoped.displayPath === "." || isBlockedScopedPath(scoped)) {
           return errOut("Deleting project root or sensitive paths is blocked.");
         }
 

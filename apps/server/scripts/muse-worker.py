@@ -551,7 +551,8 @@ class WorkerController:
         self._gw = None
         self._cfg = None
         self._active_lock = threading.Lock()
-        self._active = None  # {"reqId": str, "threadId": str|None, "cancel": threading.Event}
+        self._active = None  # {"reqId": str, "threadId": str|None, "cancel": threading.Event, "done": threading.Event}
+        self._pending_reload = False
 
     def close_gateway(self):
         with self._conn_lock:
@@ -585,19 +586,37 @@ class WorkerController:
         emit({"type": "pong", "connected": connected, "vmIdPrefix": vm_prefix})
 
     def handle_reload(self):
+        with self._active_lock:
+            if self._active is not None:
+                self._pending_reload = True
+                emit({"type": "reloaded", "deferred": True})
+                return
+            self._pending_reload = False
         self.close_gateway()
         self._cfg = None
-        emit({"type": "reloaded"})
+        emit({"type": "reloaded", "deferred": False})
 
     def handle_test(self):
         t0 = time.monotonic()
+        test_gw = None
+        adopted = False
         try:
-            conn, _cfg = self.ensure_gateway(force_reconnect=True)
+            cfg = load_auth_config()
+            test_gw = MultiplexedGateway(cfg["cookie"])
+            vm_prefix = test_gw.vm_id[:8] if test_gw.vm_id else None
             latency_ms = int((time.monotonic() - t0) * 1000)
+            with self._active_lock:
+                busy = self._active is not None
+            if not busy:
+                with self._conn_lock:
+                    if self._gw is None or self._gw.closed:
+                        self._gw = test_gw
+                        self._cfg = cfg
+                        adopted = True
             emit({
                 "type": "test_result",
                 "ok": True,
-                "vmIdPrefix": conn.vm_id[:8] if conn.vm_id else None,
+                "vmIdPrefix": vm_prefix,
                 "latencyMs": latency_ms,
                 "error": None,
             })
@@ -610,20 +629,42 @@ class WorkerController:
                 "latencyMs": latency_ms,
                 "error": _format_exc(exc),
             })
+        finally:
+            if test_gw is not None and not adopted:
+                try:
+                    test_gw.close()
+                except Exception:
+                    pass
 
     def handle_cancel(self, req_id):
         with self._active_lock:
             act = self._active
             if not act or (req_id and act["reqId"] != req_id):
+                emit({"type": "cancelled", "reqId": req_id, "cleaned": True})
                 return
             act["cancel"].set()
+            target_req_id = act["reqId"]
             thread_id = act.get("threadId")
-        if thread_id:
-            try:
-                conn, _ = self.ensure_gateway(force_reconnect=False)
-                conn.call_json("chat.cancel", body={"session_id": thread_id}, timeout=8)
-            except Exception:
-                pass
+            done_ev = act["done"]
+
+        def finish_cancel():
+            if thread_id:
+                def remote_cancel():
+                    try:
+                        with self._conn_lock:
+                            conn = self._gw
+                        if conn is not None and not conn.closed:
+                            conn.call_json("chat.cancel", body={"session_id": thread_id}, timeout=4)
+                    except Exception:
+                        pass
+                threading.Thread(target=remote_cancel, daemon=True).start()
+            cleaned = done_ev.wait(timeout=2.5)
+            if not cleaned:
+                self.close_gateway()
+                cleaned = done_ev.wait(timeout=2.0)
+            emit({"type": "cancelled", "reqId": target_req_id, "cleaned": bool(cleaned)})
+
+        threading.Thread(target=finish_cancel, daemon=True).start()
 
     def handle_turn(self, msg):
         req_id = msg.get("reqId") or str(uuid.uuid4())
@@ -631,14 +672,16 @@ class WorkerController:
         title = msg.get("title") or None
         prompt = msg.get("prompt") or ""
         cancel_ev = threading.Event()
+        done_ev = threading.Event()
 
         with self._active_lock:
             if self._active is not None:
                 emit({"type": "error", "reqId": req_id, "error": "Another Muse turn is already running"})
                 return
-            self._active = {"reqId": req_id, "threadId": thread_id, "cancel": cancel_ev}
+            self._active = {"reqId": req_id, "threadId": thread_id, "cancel": cancel_ev, "done": done_ev}
 
         def runner():
+            should_reload = False
             try:
                 self._execute_turn(req_id, thread_id, title, prompt, cancel_ev)
             except Exception as exc:
@@ -647,6 +690,13 @@ class WorkerController:
                 with self._active_lock:
                     if self._active and self._active["reqId"] == req_id:
                         self._active = None
+                    if self._pending_reload and self._active is None:
+                        self._pending_reload = False
+                        should_reload = True
+                if should_reload:
+                    self.close_gateway()
+                    self._cfg = None
+                done_ev.set()
 
         threading.Thread(target=runner, daemon=True).start()
 
@@ -675,6 +725,9 @@ class WorkerController:
             sent_prompt = False
             try:
                 conn, cfg = self.ensure_gateway(force_reconnect=(attempt > 0))
+                if cancel_ev.is_set():
+                    emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
+                    return
                 node_id = cfg["nodeId"]
                 active_tid = thread_id
                 if not active_tid:
@@ -683,6 +736,9 @@ class WorkerController:
                 with self._active_lock:
                     if self._active and self._active["reqId"] == req_id:
                         self._active["threadId"] = active_tid
+                if cancel_ev.is_set():
+                    emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
+                    return
 
                 sub_sid, sub_q = conn.open_request(
                     "chat.subscribe",
@@ -770,13 +826,14 @@ class WorkerController:
                     bubbles_done = 0
                     saw_task_running = False
                     task_terminal_at = None
+                    task_terminal_status = None
                     last_msg_done_at = None
                     agent_online = False
                     turn_deadline = time.monotonic() + 600
 
                     def process_event(ev):
                         nonlocal full_text, bubble_text, active_msg_id, bubbles_done
-                        nonlocal saw_task_running, task_terminal_at, last_msg_done_at, agent_online, user_msg_id
+                        nonlocal saw_task_running, task_terminal_at, task_terminal_status, last_msg_done_at, agent_online, user_msg_id
                         if not isinstance(ev, dict):
                             return False
                         et = ev.get("event") or ev.get("event_name") or ev.get("type") or ""
@@ -804,9 +861,11 @@ class WorkerController:
                             if st == "running":
                                 saw_task_running = True
                                 task_terminal_at = None
+                                task_terminal_status = None
                             elif saw_task_running and st in ("completed", "failed", "cancelled"):
+                                task_terminal_status = st
                                 task_terminal_at = time.monotonic()
-                                if st in ("failed", "cancelled") and not full_text:
+                                if st in ("failed", "cancelled"):
                                     raise RuntimeError(f"Muse task {st}")
                             return False
 
@@ -856,7 +915,7 @@ class WorkerController:
                             emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
                             return
                         now = time.monotonic()
-                        if task_terminal_at is not None:
+                        if task_terminal_at is not None and task_terminal_status == "completed":
                             if active_msg_id is None and bubbles_done > 0:
                                 emit({"type": "done", "reqId": req_id, "threadId": active_tid, "text": full_text})
                                 return
@@ -879,10 +938,15 @@ class WorkerController:
                         elif kind == "body_chunk" and sf.body_chunk.data:
                             sub_buf += bytes(sf.body_chunk.data)
                         elif kind == "reset":
-                            if bubbles_done > 0:
+                            can_complete_on_reset = (
+                                bubbles_done > 0
+                                and active_msg_id is None
+                                and (not saw_task_running or task_terminal_status == "completed")
+                            )
+                            if can_complete_on_reset:
                                 emit({"type": "done", "reqId": req_id, "threadId": active_tid, "text": full_text})
                                 return
-                            raise gw.GatewayError(-1, f"subscribe reset {sf.reset.code}")
+                            raise gw.GatewayError(-1, f"subscribe reset {sf.reset.code} (incomplete)")
                         while b"\n" in sub_buf:
                             line, sub_buf = sub_buf.split(b"\n", 1)
                             if not line.strip():
@@ -897,9 +961,12 @@ class WorkerController:
                 finally:
                     conn.close_stream(sub_sid, send_reset=True)
             except Exception as exc:
+                if cancel_ev.is_set():
+                    emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
+                    return
                 last_err = exc
                 msg = str(exc)
-                if "thread_not_found" in msg and attempt == 0:
+                if "thread_not_found" in msg and attempt == 0 and not sent_prompt and not cancel_ev.is_set():
                     thread_id = None
                     continue
                 if attempt == 0 and not sent_prompt and not cancel_ev.is_set() and not isinstance(exc, gw.AuthError):

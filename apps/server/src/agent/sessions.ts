@@ -1951,6 +1951,43 @@ export class AgentSessionManager {
       return;
     }
 
+    if (
+      session.sessionType === "sub" &&
+      session.adapterId === "muse" &&
+      params.adapterId !== "muse"
+    ) {
+      rejectTurn(
+        "subagent-adapter-locked",
+        "SUBAGENT_ADAPTER_LOCKED",
+        "Muse subagent session cannot switch adapter.",
+        400,
+      );
+      return;
+    }
+
+    if (params.adapterId === "muse") {
+      const museProject = session.projectId ? this.repo.getProject(session.projectId) : null;
+      const allowedMuseTrigger =
+        trigger === "user" || (session.sessionType === "sub" && trigger === "subagent");
+      if (
+        !museProject ||
+        museProject.nodeId !== session.nodeId ||
+        !museProject.path.trim() ||
+        !allowedMuseTrigger
+      ) {
+        rejectTurn(
+          "muse-project-required",
+          "MUSE_PROJECT_REQUIRED",
+          "Muse cần chạy trong một project có thư mục riêng.",
+          400,
+        );
+        return;
+      }
+      if (session.sessionType === "sub" && params.permissionMode !== "plan") {
+        params = { ...params, permissionMode: "plan" };
+      }
+    }
+
     if (isNodeThinClientAgy && trigger !== "user") {
       rejectTurn(
         "thin-client-only",

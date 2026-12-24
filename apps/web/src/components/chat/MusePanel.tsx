@@ -311,9 +311,10 @@ export function MuseSettingsCard({
     setBusyAction("reveal");
     try {
       const res = await api.museRevealToken();
-      setRevealedToken(res.token);
       if (doCopy) {
         await copyText("token", res.token, "Bearer Token");
+      } else {
+        setRevealedToken(res.token);
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Không lấy được token.", "error");
