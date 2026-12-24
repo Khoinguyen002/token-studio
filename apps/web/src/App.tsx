@@ -2280,11 +2280,6 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
             ? (studio.todosBySession[activeSession.id] ?? [])
             : []
         }
-        onAddTodo={
-          activeSession && activeSession.id !== DRAFT_SESSION_ID
-            ? (content) => studio.addSessionTodo(activeSession.id, content)
-            : undefined
-        }
         onUpdateTodo={
           activeSession && activeSession.id !== DRAFT_SESSION_ID
             ? (todoId, patch) => studio.updateSessionTodo(activeSession.id, todoId, patch)

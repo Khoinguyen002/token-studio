@@ -50,7 +50,6 @@ import {
   FolderGit2,
   GitBranch,
   Hash,
-  ListChecks,
   Loader2,
   MessageSquare,
   Minimize2,
@@ -234,7 +233,6 @@ interface ChatCanvasProps {
   queue?: QueuedMessage[];
   pendingSendNow?: SendNowPendingState | null;
   todos?: SessionTodoItem[];
-  onAddTodo?: (content: string) => Promise<void>;
   onUpdateTodo?: (
     todoId: string,
     patch: { content?: string; status?: TodoStatus; note?: string | null },
@@ -454,7 +452,6 @@ export function ChatCanvas({
   onCloseSubagent,
   onOpenSubagents,
   todos = [],
-  onAddTodo,
   onUpdateTodo,
   onDeleteTodo,
   onClearTodos,
@@ -466,10 +463,6 @@ export function ChatCanvas({
   const [titleDraft, setTitleDraft] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
-  const [todoForceVisible, setTodoForceVisible] = useState(false);
-  useEffect(() => {
-    setTodoForceVisible(false);
-  }, [session?.id]);
   const [showSummaryPreview, setShowSummaryPreview] = useState(false);
   const [imagePreview, setImagePreview] = useState<ImagePreviewState | null>(null);
   const [previewAgyArtifact, setPreviewAgyArtifact] = useState<AgyNativeArtifact | null>(null);
@@ -2458,52 +2451,6 @@ export function ChatCanvas({
                             </MenuCollapse>
                           </div>
 
-                          {/* Todo Checklist quick-open */}
-                          {onAddTodo && (
-                            <div className="mt-1 pt-1 border-t border-white/[0.07]">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setTodoForceVisible(true);
-                                  setHeaderMenuOpen(false);
-                                }}
-                                className="w-full flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-zinc-100 transition-colors"
-                              >
-                                <ListChecks
-                                  className={cn(
-                                    "w-3.5 h-3.5 shrink-0",
-                                    todos.length > 0 ? "text-amber-300" : "text-zinc-500",
-                                  )}
-                                />
-                                <span
-                                  className={cn(
-                                    "flex-1 min-w-0 truncate text-xs font-medium",
-                                    todos.length === 0 && "text-zinc-400",
-                                  )}
-                                >
-                                  Todo Checklist
-                                </span>
-                                {todos.length > 0 && (
-                                  <span
-                                    className={cn(
-                                      "px-1.5 py-px rounded-full text-[10px] font-mono font-medium",
-                                      todos.some(
-                                        (t) =>
-                                          t.status === "pending" ||
-                                          t.status === "in_progress" ||
-                                          t.status === "blocked",
-                                      )
-                                        ? "bg-amber-400 text-zinc-950"
-                                        : "bg-emerald-400 text-zinc-950",
-                                    )}
-                                  >
-                                    {todos.filter((t) => t.status === "done").length}/{todos.length}
-                                  </span>
-                                )}
-                              </button>
-                            </div>
-                          )}
-
                           {/* Attachments Section */}
                           <div className="mt-1 pt-1 border-t border-white/[0.07]">
                             <button
@@ -2846,12 +2793,9 @@ export function ChatCanvas({
       )}
 
       {/* Session Todo Checklist Bar */}
-      {onAddTodo && onUpdateTodo && onDeleteTodo && onClearTodos && (
+      {onUpdateTodo && onDeleteTodo && onClearTodos && (
         <SessionTodoBar
           todos={todos}
-          forceVisible={todoForceVisible}
-          onCloseEmpty={() => setTodoForceVisible(false)}
-          onAddTodo={onAddTodo}
           onUpdateTodo={onUpdateTodo}
           onDeleteTodo={onDeleteTodo}
           onClearTodos={onClearTodos}
