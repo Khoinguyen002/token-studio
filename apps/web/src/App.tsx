@@ -65,6 +65,7 @@ import {
   resolveEffectiveDefaultSelection,
 } from "./lib/defaultModel";
 import { lazyWithRetry } from "./lib/lazyWithRetry";
+import { syncProviderOrderFromServer } from "./lib/providerOrder";
 
 const AddProjectModal = lazyWithRetry(() =>
   import("./components/AddProjectModal").then((m) => ({ default: m.AddProjectModal })),
@@ -686,6 +687,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     setModels(m.models);
     setEnabledModels(m.enabledModels ?? null);
     setEnabledModelsByProvider(m.enabledModelsByProvider ?? null);
+    syncProviderOrderFromServer(h.providerOrder ?? m.providerOrder);
     setNightDiscountActive(Boolean(m.nightDiscountActive ?? h.nightDiscountActive));
   }, []);
 

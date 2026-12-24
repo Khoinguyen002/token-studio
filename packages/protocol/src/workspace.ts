@@ -179,6 +179,48 @@ export const DEFAULT_PROVIDER_ENABLED_MODELS: ResolvedProviderEnabledModels = {
   "claude-code": null,
 };
 
+export const DEFAULT_PROVIDER_ORDER = [
+  "muse",
+  "codex-openai",
+  "agy-acp",
+  "claude-code",
+  "codex",
+] as const;
+
+export type ProviderOrderId = (typeof DEFAULT_PROVIDER_ORDER)[number];
+
+export const ProviderOrderIdSchema = z.enum(DEFAULT_PROVIDER_ORDER);
+
+const PROVIDER_ORDER_SET: ReadonlySet<string> = new Set(DEFAULT_PROVIDER_ORDER);
+
+/**
+ * Normalizes a persisted or user-supplied provider display order:
+ * - ignores unknown or non-string ids
+ * - deduplicates keeping the first occurrence
+ * - appends any missing known providers in `DEFAULT_PROVIDER_ORDER`
+ */
+export function normalizeProviderOrder(raw?: readonly string[] | null): ProviderOrderId[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return [...DEFAULT_PROVIDER_ORDER];
+  }
+  const ordered: ProviderOrderId[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const id = item.trim();
+    if (!PROVIDER_ORDER_SET.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    ordered.push(id as ProviderOrderId);
+  }
+  for (const fallback of DEFAULT_PROVIDER_ORDER) {
+    if (!seen.has(fallback)) {
+      seen.add(fallback);
+      ordered.push(fallback);
+    }
+  }
+  return ordered;
+}
+
 export const ProviderDefaultThinkingByProviderSchema = z.object({
   codex: z.record(z.string().min(1), z.string().trim().min(1).max(60)).optional(),
   "codex-openai": z.record(z.string().min(1), z.string().trim().min(1).max(60)).optional(),
@@ -216,6 +258,7 @@ export const UpdateSettingsSchema = z.object({
   acpArgs: z.string().optional(),
   enabledModels: z.array(z.string().min(1)).nullable().optional(),
   enabledModelsByProvider: ProviderEnabledModelsSchema.optional(),
+  providerOrder: z.array(z.string().min(1)).max(32).nullable().optional(),
   defaultThinkingByProvider: ProviderDefaultThinkingByProviderSchema.optional(),
   /** Per-remote-node config layer: global > node > project inheritance. */
   nodeOverrides: z.record(z.string().min(1), NodeConfigOverrideSchema).optional(),

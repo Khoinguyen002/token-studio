@@ -43,7 +43,9 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useProviderOrder } from "../hooks/useProviderOrder";
 import { api, type SettingsResponse } from "../lib/api";
+import { sortItemsByProviderOrder } from "../lib/providerOrder";
 import {
   formatClaudeContextShort,
   getClaudeProviderBadgeStyle,
@@ -231,6 +233,11 @@ export function ProviderModelsPickerSection({
   onSaved,
   onToast,
 }: ProviderModelsPickerSectionProps) {
+  const providerOrder = useProviderOrder();
+  const orderedProviderTabs = useMemo(
+    () => sortItemsByProviderOrder(PROVIDER_TABS, providerOrder, (t) => t.key),
+    [providerOrder],
+  );
   const [activeProvider, setActiveProvider] = useState<ConcurrencyProviderKey>("claude-code");
   const claudeProfiles = claudeCodeStatus?.profiles ?? [];
   const hasClaudeProfiles = claudeProfiles.length > 0;
@@ -1308,7 +1315,7 @@ export function ProviderModelsPickerSection({
               indicatorClassName="rounded-md bg-white/[0.10]"
               className="gap-1 p-1"
             >
-              {PROVIDER_TABS.map((t) => {
+              {orderedProviderTabs.map((t) => {
                 const isSelected = activeProvider === t.key;
                 const isClaudeMulti = t.key === "claude-code" && hasClaudeProfiles;
                 const isOpenAiCompatMulti = t.key === "codex" && hasOpenAiCompatProfiles;

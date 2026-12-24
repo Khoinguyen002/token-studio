@@ -55,6 +55,7 @@ import type {
   ProviderConcurrencyLimits,
   ProviderDefaultThinkingByProvider,
   ProviderEnabledModels,
+  ProviderOrderId,
   PublicMcpSecretEntry,
   PublicMcpServerConfig,
   QueuedMessage,
@@ -218,6 +219,7 @@ export interface HealthResponse {
   defaultModel?: string;
   defaultThinkingLevel?: string | null;
   defaultThinkingByProvider?: ResolvedProviderDefaultThinkingByProvider;
+  providerOrder?: ProviderOrderId[];
   claudeCodeConfigured?: boolean;
   openAiCompatConfigured?: boolean;
   nodeOverrides?: Record<string, NodeConfigOverride>;
@@ -254,6 +256,7 @@ export interface SettingsResponse {
   defaultModel: string;
   defaultThinkingLevel?: string | null;
   defaultThinkingByProvider?: ResolvedProviderDefaultThinkingByProvider;
+  providerOrder?: ProviderOrderId[];
   claudeCodeConfigured?: boolean;
   openAiCompatConfigured?: boolean;
   systemPrompt: string;
@@ -392,6 +395,7 @@ export const api = {
       totalLiveCount: number;
       enabledModels: string[] | null;
       enabledModelsByProvider?: ResolvedProviderEnabledModels;
+      providerOrder?: ProviderOrderId[];
       models: TokenPlanModel[];
       multimodalModels?: TokenPlanModel[];
       error?: string;
@@ -409,6 +413,7 @@ export const api = {
     acpArgs?: string;
     enabledModels?: string[] | null;
     enabledModelsByProvider?: ProviderEnabledModels;
+    providerOrder?: ProviderOrderId[] | null;
     defaultThinkingByProvider?: ProviderDefaultThinkingByProvider;
     nodeOverrides?: Record<string, NodeConfigOverride>;
     inlineCodeColor?: "coastal" | "amber" | "zinc" | "accent" | "custom";

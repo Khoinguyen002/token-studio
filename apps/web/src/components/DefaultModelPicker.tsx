@@ -3,6 +3,7 @@ import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import museLogo from "@lobehub/icons-static-svg/icons/muse-color.svg";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import { ChevronDown, Loader2, RefreshCw } from "lucide-react";
+import { useProviderOrder } from "../hooks/useProviderOrder";
 import { cn } from "../lib/cn";
 import {
   findUnifiedModel,
@@ -13,6 +14,7 @@ import {
   type DisplayAdapterId,
   type ProviderModelsCatalog,
 } from "../lib/defaultModel";
+import { sortItemsByProviderOrder } from "../lib/providerOrder";
 
 const COMPOSITE_SEP = "::";
 
@@ -80,6 +82,17 @@ export function DefaultModelPicker({
   onRefreshProviders,
   ariaLabelPrefix = "Default",
 }: DefaultModelPickerProps) {
+  const providerOrder = useProviderOrder();
+  const orderedOptGroups = sortItemsByProviderOrder(
+    [
+      { adapterId: "codex-openai" as const, label: "Codex (ChatGPT)", items: catalog.codexOpenAi },
+      { adapterId: "agy-acp" as const, label: "Antigravity", items: catalog.agy },
+      { adapterId: "claude-code" as const, label: "Anthropic Compat", items: catalog.claudeCode },
+      { adapterId: "codex" as const, label: "OpenAI Compat", items: catalog.tokenPlan },
+    ],
+    providerOrder,
+    (g) => g.adapterId,
+  );
   const selectedMeta = findUnifiedModel(catalog, value.adapterId, value.model);
   const compositeValue = encodeOptionValue(value.adapterId, value.model);
   const thinkingLevels = selectedMeta?.thinkingLevels ?? [];
@@ -151,61 +164,26 @@ export function DefaultModelPicker({
               </option>
             )}
 
-            {catalog.codexOpenAi.length > 0 && (
-              <optgroup label="Codex (ChatGPT)" className="bg-agy-surface text-zinc-300">
-                {catalog.codexOpenAi.map((m) => (
-                  <option
-                    key={encodeOptionValue("codex-openai", m.id)}
-                    value={encodeOptionValue("codex-openai", m.id)}
-                    className="bg-agy-surface text-zinc-100"
+            {orderedOptGroups.map(
+              (group) =>
+                group.items.length > 0 && (
+                  <optgroup
+                    key={group.adapterId}
+                    label={group.label}
+                    className="bg-agy-surface text-zinc-300"
                   >
-                    {m.label}
-                  </option>
-                ))}
-              </optgroup>
-            )}
-
-            {catalog.agy.length > 0 && (
-              <optgroup label="Antigravity" className="bg-agy-surface text-zinc-300">
-                {catalog.agy.map((m) => (
-                  <option
-                    key={encodeOptionValue("agy-acp", m.id)}
-                    value={encodeOptionValue("agy-acp", m.id)}
-                    className="bg-agy-surface text-zinc-100"
-                  >
-                    {m.label}
-                  </option>
-                ))}
-              </optgroup>
-            )}
-
-            {catalog.claudeCode.length > 0 && (
-              <optgroup label="Anthropic Compat" className="bg-agy-surface text-zinc-300">
-                {catalog.claudeCode.map((m) => (
-                  <option
-                    key={encodeOptionValue("claude-code", m.id)}
-                    value={encodeOptionValue("claude-code", m.id)}
-                    className="bg-agy-surface text-zinc-100"
-                  >
-                    {m.label}
-                  </option>
-                ))}
-              </optgroup>
-            )}
-
-            {catalog.tokenPlan.length > 0 && (
-              <optgroup label="OpenAI Compat" className="bg-agy-surface text-zinc-300">
-                {catalog.tokenPlan.map((m) => (
-                  <option
-                    key={encodeOptionValue("codex", m.id)}
-                    value={encodeOptionValue("codex", m.id)}
-                    className="bg-agy-surface text-zinc-100"
-                  >
-                    {m.label}
-                    {m.suffix ? ` (${m.suffix})` : ""}
-                  </option>
-                ))}
-              </optgroup>
+                    {group.items.map((m) => (
+                      <option
+                        key={encodeOptionValue(group.adapterId, m.id)}
+                        value={encodeOptionValue(group.adapterId, m.id)}
+                        className="bg-agy-surface text-zinc-100"
+                      >
+                        {m.label}
+                        {m.suffix ? ` (${m.suffix})` : ""}
+                      </option>
+                    ))}
+                  </optgroup>
+                ),
             )}
           </select>
           <ChevronDown

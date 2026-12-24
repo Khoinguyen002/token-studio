@@ -113,6 +113,7 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
       "agy-acp": null,
       "claude-code": null,
     },
+    providerOrder: ["muse", "codex-openai", "agy-acp", "claude-code", "codex"],
     nodeOverrides: {},
     inlineCodeColor: "amber",
     inlineCodeCustomColor: "#cabca5",
@@ -216,6 +217,45 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
     assert.equal(resetJson.enabledModelsByProvider.codex, null);
     assert.equal(resetJson.enabledModels, null);
     assert.deepEqual(resetJson.enabledModelsByProvider["agy-acp"], ["gemini-4-neon"]);
+
+    // Provider display order persistence, normalization (unknown/dup/missing), and reset
+    const saveOrderRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        providerOrder: ["unknown-id", "claude-code", "muse", "claude-code"],
+      }),
+    });
+    assert.equal(saveOrderRes.status, 200);
+    const saveOrderJson = await saveOrderRes.json();
+    assert.deepEqual(saveOrderJson.providerOrder, [
+      "claude-code",
+      "muse",
+      "codex-openai",
+      "agy-acp",
+      "codex",
+    ]);
+    const settingsAfterOrder = await (await app.request("/api/settings")).json();
+    assert.deepEqual(settingsAfterOrder.providerOrder, saveOrderJson.providerOrder);
+    const healthAfterOrder = await (await app.request("/api/health")).json();
+    assert.deepEqual(healthAfterOrder.providerOrder, saveOrderJson.providerOrder);
+    const modelsAfterOrder = await (await app.request("/api/models")).json();
+    assert.deepEqual(modelsAfterOrder.providerOrder, saveOrderJson.providerOrder);
+
+    const resetOrderRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ providerOrder: null }),
+    });
+    assert.equal(resetOrderRes.status, 200);
+    const resetOrderJson = await resetOrderRes.json();
+    assert.deepEqual(resetOrderJson.providerOrder, [
+      "muse",
+      "codex-openai",
+      "agy-acp",
+      "claude-code",
+      "codex",
+    ]);
   } finally {
     closeStudioDatabase(db);
     invalidateStoredConfigCache();

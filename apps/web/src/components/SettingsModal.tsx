@@ -40,7 +40,13 @@ import {
   X,
 } from "lucide-react";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useProviderOrder } from "../hooks/useProviderOrder";
 import { api, type SettingsResponse } from "../lib/api";
+import {
+  sortItemsByProviderOrder,
+  syncProviderOrderFromServer,
+  type ProviderOrderId,
+} from "../lib/providerOrder";
 import {
   buildProviderModelsCatalog,
   findUnifiedModel,
@@ -67,7 +73,7 @@ const LogInspectorModal = lazyWithRetry(() =>
   import("./LogInspectorModal").then((m) => ({ default: m.LogInspectorModal })),
 );
 
-export type RuntimeProviderTab = "agy-acp" | "codex-openai" | "claude-code" | "codex" | "muse";
+export type RuntimeProviderTab = ProviderOrderId;
 
 export type SettingsDomainSubTab =
   | "general"
@@ -270,6 +276,7 @@ export function SettingsModal({
   onSaved,
   onToast,
 }: SettingsModalProps) {
+  const providerOrder = useProviderOrder();
   const [prevOpen, setPrevOpen] = useState(open);
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
@@ -526,6 +533,7 @@ export function SettingsModal({
       .settings()
       .then((s) => {
         setSettings(s);
+        syncProviderOrderFromServer(s.providerOrder);
         const normAdapter = normalizeDefaultAdapter(s.defaultAdapter);
         setDefaultSelection({
           adapterId: normAdapter,
@@ -1090,7 +1098,7 @@ export function SettingsModal({
                     </span>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                    {(
+                    {sortItemsByProviderOrder(
                       [
                         {
                           key: "agy-acp" as ConcurrencyProviderKey,
@@ -1112,7 +1120,9 @@ export function SettingsModal({
                           label: "OpenAI Compat",
                           hint: "Mặc định 2 · Codex CLI · Đa profile",
                         },
-                      ] as const
+                      ] as const,
+                      providerOrder,
+                      (item) => item.key,
                     ).map((item) => (
                       <div key={item.key} className="space-y-1">
                         <label

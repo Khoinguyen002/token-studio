@@ -19,6 +19,7 @@ import type {
 import {
   Check,
   CheckCircle2,
+  ChevronLeft,
   ChevronRight,
   Copy,
   Cpu,
@@ -29,14 +30,26 @@ import {
   LogOut,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   XCircle,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useProviderOrder } from "../hooks/useProviderOrder";
 import { api, type EgressProxyProbeResponse, type SettingsResponse } from "../lib/api";
 import { mergeAgyModels } from "../lib/agy-orchestrator";
 import { mergeAgyAccountQuotas, mergeAgyQuota } from "../lib/agy-quota-merge";
 import { cn } from "../lib/cn";
+import {
+  DEFAULT_PROVIDER_ORDER,
+  getProviderOrderSnapshot,
+  isDefaultProviderOrder,
+  moveProviderInOrder,
+  setProviderOrderLocal,
+  sortItemsByProviderOrder,
+  syncProviderOrderFromServer,
+  type ProviderOrderId,
+} from "../lib/providerOrder";
 import { AgyOrchestratorConfigPanel } from "./AgyOrchestratorConfigPanel";
 import { ClaudeCodeSettingsCard } from "./ClaudeCodeSettingsCard";
 import { MuseSettingsCard, type MuseStatusPayload } from "./chat/MusePanel";
@@ -282,6 +295,72 @@ export function RuntimeSettingsTab({
   const [localProvider, setLocalProvider] = useState<RuntimeProviderTab>("agy-acp");
   const selectedProvider = activeProvider ?? localProvider;
   const selectProvider = onActiveProviderChange ?? setLocalProvider;
+
+  // Shared provider display order (Settings > Providers tiles + ChatComposer tabs)
+  const providerOrder = useProviderOrder();
+  const isDefaultOrder = isDefaultProviderOrder(providerOrder);
+  const [savingProviderOrder, setSavingProviderOrder] = useState(false);
+  const providerOrderQueueRef = useRef<{
+    inFlight: boolean;
+    pending: ProviderOrderId[] | null | undefined;
+  }>({ inFlight: false, pending: undefined });
+
+  const flushProviderOrderSaves = useCallback(async () => {
+    const q = providerOrderQueueRef.current;
+    if (q.inFlight) return;
+    q.inFlight = true;
+    setSavingProviderOrder(true);
+    try {
+      while (q.pending !== undefined) {
+        const payload = q.pending;
+        q.pending = undefined;
+        const updated = await api.updateSettings({ providerOrder: payload });
+        if (q.pending === undefined && Array.isArray(updated.providerOrder)) {
+          const confirmed = syncProviderOrderFromServer(updated.providerOrder);
+          onSettingsChange((prev) => (prev ? { ...prev, providerOrder: confirmed } : prev));
+        }
+      }
+    } catch (err) {
+      onToast(
+        err instanceof Error
+          ? err.message
+          : "Không lưu được thứ tự provider lên server (đã giữ cục bộ trên trình duyệt).",
+        "error",
+      );
+    } finally {
+      q.inFlight = false;
+      setSavingProviderOrder(false);
+    }
+  }, [onSettingsChange, onToast]);
+
+  const queueProviderOrderSave = useCallback(
+    (payload: ProviderOrderId[] | null) => {
+      providerOrderQueueRef.current.pending = payload;
+      void flushProviderOrderSaves();
+    },
+    [flushProviderOrderSaves],
+  );
+
+  const handleMoveProvider = useCallback(
+    (id: ProviderOrderId, delta: -1 | 1) => {
+      const current = getProviderOrderSnapshot();
+      const next = moveProviderInOrder(current, id, delta);
+      if (next.every((item, idx) => item === current[idx])) return;
+      const committed = setProviderOrderLocal(next);
+      onSettingsChange((prev) => (prev ? { ...prev, providerOrder: committed } : prev));
+      queueProviderOrderSave(isDefaultProviderOrder(committed) ? null : committed);
+    },
+    [onSettingsChange, queueProviderOrderSave],
+  );
+
+  const handleResetProviderOrder = useCallback(() => {
+    const committed = setProviderOrderLocal(null);
+    onSettingsChange((prev) => (prev ? { ...prev, providerOrder: [...DEFAULT_PROVIDER_ORDER] } : prev));
+    queueProviderOrderSave(null);
+    if (committed.length > 0) {
+      onToast("Đã đặt lại thứ tự provider mặc định (Muse đầu tiên).", "success");
+    }
+  }, [onSettingsChange, onToast, queueProviderOrderSave]);
 
   // Muse status (lightweight tile summary)
   const [museStatus, setMuseStatus] = useState<MuseStatusPayload | null>(null);
@@ -985,7 +1064,7 @@ export function RuntimeSettingsTab({
   const configuredClaudeCount = claudeProfiles.filter((p) => p.configured).length;
   const openAiCompatProfiles = openAiCompatStatus?.profiles ?? [];
   const configuredOpenAiCompatCount = openAiCompatProfiles.filter((p) => p.configured).length;
-  const providerTiles: Array<{
+  const rawProviderTiles: Array<{
     id: RuntimeProviderTab;
     label: string;
     logo: string;
@@ -1056,49 +1135,119 @@ export function RuntimeSettingsTab({
         : "Noise-XX · MCP",
     },
   ];
+  const providerTiles = sortItemsByProviderOrder(rawProviderTiles, providerOrder, (t) => t.id);
 
   return (
     <div className="space-y-5">
       {/* SECTION 1: PROVIDERS & ACCOUNTS */}
       {view === "providers" && (
         <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                Thứ tự provider
+              </span>
+              <span className="text-[11px] text-zinc-500 hidden sm:inline">
+                Dùng mũi tên trên từng ô để đổi thứ tự hiển thị trong thanh chọn model
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {savingProviderOrder && (
+                <span className="inline-flex items-center gap-1 text-[10.5px] font-mono text-zinc-500">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  Đang lưu…
+                </span>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={isDefaultOrder}
+                onClick={handleResetProviderOrder}
+                title="Đặt lại thứ tự mặc định (Muse đầu tiên)"
+                className="h-7 px-2.5 text-[11px] gap-1.5"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Mặc định</span>
+              </Button>
+            </div>
+          </div>
+
           <div
             role="tablist"
             aria-label="Providers"
             className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2"
           >
-            {providerTiles.map((tile) => {
+            {providerTiles.map((tile, idx) => {
               const active = selectedProvider === tile.id;
               return (
-                <button
+                <div
                   key={tile.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => selectProvider(tile.id)}
                   className={cn(
-                    "px-3 py-2.5 rounded-xl border text-left transition-all flex items-center gap-2.5 min-w-0",
+                    "rounded-xl border transition-all flex flex-col min-w-0 overflow-hidden",
                     active
                       ? "bg-agy-surface border-amber-400/40 ring-1 ring-amber-400/20 text-zinc-100"
                       : "bg-agy-surface/40 border-white/[0.07] hover:bg-agy-surface/70 text-zinc-400 hover:text-zinc-200",
                   )}
                 >
-                  <ProviderLogo src={tile.logo} className={cn("w-4 h-4 shrink-0", tile.logoClassName)} />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-xs font-semibold truncate">{tile.label}</span>
-                      <span
-                        className={cn(
-                          "w-1.5 h-1.5 rounded-full shrink-0",
-                          tile.ready ? "bg-emerald-400" : "bg-zinc-500",
-                        )}
-                      />
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => selectProvider(tile.id)}
+                    className="px-3 pt-2.5 pb-2 text-left flex items-center gap-2.5 min-w-0 w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-agy-accent/40"
+                  >
+                    <ProviderLogo src={tile.logo} className={cn("w-4 h-4 shrink-0", tile.logoClassName)} />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-semibold truncate">{tile.label}</span>
+                        <span
+                          className={cn(
+                            "w-1.5 h-1.5 rounded-full shrink-0",
+                            tile.ready ? "bg-emerald-400" : "bg-zinc-500",
+                          )}
+                        />
+                      </div>
+                      <div className="text-[10.5px] font-mono text-zinc-500 truncate mt-0.5">
+                        {tile.subtext}
+                      </div>
                     </div>
-                    <div className="text-[10.5px] font-mono text-zinc-500 truncate mt-0.5">
-                      {tile.subtext}
+                  </button>
+                  <div className="px-2.5 py-1 border-t border-white/[0.05] bg-black/15 flex items-center justify-between gap-1">
+                    <span className="text-[10px] font-mono tabular-nums text-zinc-500 select-none">
+                      #{idx + 1}
+                    </span>
+                    <div className="flex items-center gap-0.5">
+                      <Button
+                        variant="bare"
+                        size="icon-xs"
+                        disabled={idx === 0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleMoveProvider(tile.id, -1);
+                        }}
+                        title={`Đưa ${tile.label} lên trước`}
+                        aria-label={`Đưa ${tile.label} lên trước`}
+                        className="text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                      </Button>
+                      <Button
+                        variant="bare"
+                        size="icon-xs"
+                        disabled={idx === providerTiles.length - 1}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleMoveProvider(tile.id, 1);
+                        }}
+                        title={`Đưa ${tile.label} ra sau`}
+                        aria-label={`Đưa ${tile.label} ra sau`}
+                        className="text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100"
+                      >
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </Button>
                     </div>
                   </div>
-                </button>
+                </div>
               );
             })}
           </div>

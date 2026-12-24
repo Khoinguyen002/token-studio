@@ -7,8 +7,10 @@ import {
 import {
   DEFAULT_PROVIDER_DEFAULT_THINKING_BY_PROVIDER,
   DEFAULT_PROVIDER_ENABLED_MODELS,
+  DEFAULT_PROVIDER_ORDER,
   isNightDiscountActive,
   McpScopeSchema,
+  normalizeProviderOrder,
   ReplaceMcpSecretsBodySchema,
   SaveRawMcpConfigBodySchema,
   TestMcpServerBodySchema,
@@ -81,6 +83,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
       defaultThinkingByProvider: config.defaultThinkingByProvider,
+      providerOrder: config.providerOrder,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,
       nodeOverrides: config.nodeOverrides,
@@ -110,6 +113,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       totalLiveCount: catalog.totalLiveCount,
       enabledModels: config.enabledModels,
       enabledModelsByProvider: config.enabledModelsByProvider,
+      providerOrder: config.providerOrder,
       models: catalog.models,
       multimodalModels: catalog.multimodalModels,
       error: catalog.error,
@@ -123,6 +127,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
       defaultThinkingByProvider: config.defaultThinkingByProvider,
+      providerOrder: config.providerOrder,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,
       systemPrompt: config.systemPrompt,
@@ -310,6 +315,17 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       toSave.enabledModels = nextByProvider.codex;
     }
 
+    if (d.providerOrder !== undefined) {
+      if (d.providerOrder === null) {
+        config.providerOrder = [...DEFAULT_PROVIDER_ORDER];
+        toSave.providerOrder = null;
+      } else {
+        const normalized = normalizeProviderOrder(d.providerOrder);
+        config.providerOrder = normalized;
+        toSave.providerOrder = normalized;
+      }
+    }
+
     if (d.defaultThinkingByProvider !== undefined) {
       const providerKeys: ConcurrencyProviderKey[] = [
         "codex",
@@ -388,6 +404,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultModel: config.defaultModel,
       defaultThinkingLevel: config.defaultThinkingLevel,
       defaultThinkingByProvider: config.defaultThinkingByProvider,
+      providerOrder: config.providerOrder,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,
       systemPrompt: config.systemPrompt,

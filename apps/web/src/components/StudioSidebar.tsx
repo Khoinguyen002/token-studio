@@ -31,6 +31,8 @@ import {
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "../lib/cn";
+import { useProviderOrder } from "../hooks/useProviderOrder";
+import { sortItemsByProviderOrder } from "../lib/providerOrder";
 import { Button, TOOLBAR_BTN } from "./ui/Button";
 import { guardClickAfterDismiss } from "../lib/click-guard";
 import { canWakeNode, getPowerStateMeta } from "../lib/node-status";
@@ -287,6 +289,7 @@ export function StudioSidebar({
     onOpenAddProject();
   };
 
+  const providerOrder = useProviderOrder();
   const concurrencyBadge = useMemo(() => {
     const bp = concurrency.byProvider;
     if (!bp) {
@@ -297,12 +300,21 @@ export function StudioSidebar({
         title: `All ${concurrency.max} turn slots busy${concurrency.queued ? ` — ${concurrency.queued} queued` : ""}`,
       };
     }
-    const entries: Array<{ label: string; active: number; queued: number; max: number }> = [
-      { label: "Antigravity", ...bp["agy-acp"] },
-      { label: "Codex", ...bp["codex-openai"] },
-      ...(bp["claude-code"] ? [{ label: "Anthropic Compat", ...bp["claude-code"] }] : []),
-      { label: "OpenAI Compat", ...bp.codex },
+    const rawEntries: Array<{
+      id: "agy-acp" | "codex-openai" | "claude-code" | "codex";
+      label: string;
+      active: number;
+      queued: number;
+      max: number;
+    }> = [
+      { id: "agy-acp", label: "Antigravity", ...bp["agy-acp"] },
+      { id: "codex-openai", label: "Codex", ...bp["codex-openai"] },
+      ...(bp["claude-code"]
+        ? [{ id: "claude-code" as const, label: "Anthropic Compat", ...bp["claude-code"] }]
+        : []),
+      { id: "codex", label: "OpenAI Compat", ...bp.codex },
     ];
+    const entries = sortItemsByProviderOrder(rawEntries, providerOrder, (e) => e.id);
     const saturated = entries.filter((e) => e.active >= e.max || e.queued > 0);
     if (saturated.length === 0 && concurrency.queued === 0) {
       return { show: false, queued: 0, title: "" };
@@ -318,7 +330,7 @@ export function StudioSidebar({
       queued: concurrency.queued,
       title,
     };
-  }, [concurrency]);
+  }, [concurrency, providerOrder]);
 
   const handleOpenSettings = () => {
     onCloseMobile?.();

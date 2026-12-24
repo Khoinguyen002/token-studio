@@ -118,6 +118,8 @@ import {
   resolveOrchestratorAcpModel,
 } from "../../lib/agy-orchestrator";
 import { isAndroidApp } from "../../lib/notifications";
+import { useProviderOrder } from "../../hooks/useProviderOrder";
+import { sortItemsByProviderOrder, type ProviderOrderId } from "../../lib/providerOrder";
 import { AgyOrchestratorConfigPanel } from "../AgyOrchestratorConfigPanel";
 import { ModalShell } from "../ModalShell";
 import type { RuntimeProviderTab, SettingsDomainSubTab, SettingsTab } from "../SettingsModal";
@@ -499,6 +501,7 @@ export const ChatComposer = memo(function ChatComposer({
   const isSubagentPicker = openMenu === "subagent-model";
   const isModelModalOpen = openMenu === "model" || openMenu === "subagent-model";
   const [modelTab, setModelTab] = useState<AdapterId>("codex");
+  const providerOrder = useProviderOrder();
 
   const [subagentTarget, setSubagentTarget] = useState<SubagentModelTarget | null>(null);
   const subagentReturnCaretRef = useRef<number | null>(null);
@@ -3051,7 +3054,7 @@ export const ChatComposer = memo(function ChatComposer({
                         fadeFrom="from-agy-sidebar"
                         className="gap-0.5 sm:gap-1 p-1"
                       >
-                        {(
+                        {sortItemsByProviderOrder(
                           [
                             ["codex-openai", "Codex", chatGptLogo, ""],
                             ["agy-acp", "Antigravity", antigravityLogo, ""],
@@ -3060,7 +3063,9 @@ export const ChatComposer = memo(function ChatComposer({
                             ...(!isSubagentPicker || Boolean(session.projectId)
                               ? ([["muse", "Muse", museLogo, ""]] as const)
                               : []),
-                          ] as ReadonlyArray<readonly [AdapterId, string, string, string]>
+                          ] as ReadonlyArray<readonly [ProviderOrderId, string, string, string]>,
+                          providerOrder,
+                          ([id]) => id,
                         ).map(([id, label, logo, logoClass]) => (
                           <button
                             key={id}

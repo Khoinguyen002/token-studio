@@ -11,6 +11,7 @@ import {
   getDefaultAlibabaCompatModels,
   normalizeClaudeBaseUrl,
   normalizeOpenAiCompatBaseUrl,
+  normalizeProviderOrder,
   type AdapterId,
   type ClaudeCodeAuthMode,
   type ClaudeCodeModelOption,
@@ -25,6 +26,7 @@ import {
   type ProviderConcurrencyLimits,
   type ProviderDefaultThinkingByProvider,
   type ProviderEnabledModels,
+  type ProviderOrderId,
   type ResolvedProviderConcurrencyLimits,
   type ResolvedProviderDefaultThinkingByProvider,
   type ResolvedProviderEnabledModels,
@@ -115,6 +117,7 @@ export interface StoredConfig {
   acpArgs?: string;
   enabledModels?: string[] | null;
   enabledModelsByProvider?: ProviderEnabledModels;
+  providerOrder?: ProviderOrderId[] | null;
   defaultThinkingByProvider?: ProviderDefaultThinkingByProvider;
   nodeOverrides?: Record<string, NodeConfigOverride>;
   inlineCodeColor?: InlineCodeColor;
@@ -170,6 +173,7 @@ export interface StudioRuntimeConfig {
   acpArgs: string;
   enabledModels: string[] | null;
   enabledModelsByProvider: ResolvedProviderEnabledModels;
+  providerOrder: ProviderOrderId[];
   defaultThinkingByProvider: ResolvedProviderDefaultThinkingByProvider;
   nodeOverrides: Record<string, NodeConfigOverride>;
   inlineCodeColor: InlineCodeColor;
@@ -822,6 +826,7 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     acpArgs: stored.acpArgs ?? process.env.ACP_ARGS ?? "--acp",
     enabledModels: enabledModelsByProvider.codex,
     enabledModelsByProvider,
+    providerOrder: normalizeProviderOrder(stored.providerOrder),
     defaultThinkingByProvider,
     nodeOverrides: stored.nodeOverrides ?? {},
     inlineCodeColor: stored.inlineCodeColor ?? "amber",
