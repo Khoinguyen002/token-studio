@@ -184,6 +184,23 @@ test("collectSkillCandidatesFromTree resolves canonical, nested, single-file, di
   );
 });
 
+test("widget rule follows the availability of the built-in server", async () => {
+  await withTempHome(async () => {
+    const resolve = (enabled) => resolveTurnExtensions({
+      prompt: "hello",
+      availableBuiltins: ["studio_widgets"],
+      stored: makeBaseConfig({ mcpPrefs: { "global:studio_widgets": { enabled } } }),
+    });
+    const active = await resolve(true);
+    assert.ok(active.activeBuiltinMcps.includes("studio_widgets"));
+    assert.ok(active.mandatoryRules.includes("quick-reply-options"));
+    assert.match(active.systemPromptAddition, /studio_widgets:suggest_next_steps/);
+    const disabled = await resolve(false);
+    assert.ok(disabled.disabledBuiltinMcps.includes("studio_widgets"));
+    assert.ok(!disabled.mandatoryRules.includes("quick-reply-options"));
+  });
+});
+
 test("discoverSkills works across Unix, Windows drive, and root remote projects, handles symlinks, missing .agents, offline errors, overrides, and cache TTL", async () => {
   await withTempHome(async (tmpHome) => {
     writeSkillFile(
@@ -444,7 +461,7 @@ test("listSlashCommands orders project skills before global skills before MCP co
     // Built-in MCPs with aliases show up across scopes
     assert.deepEqual(
       commands.filter((c) => c.source === "builtin").map((c) => c.command),
-      ["/check-conv", "/subagent", "/todo"],
+      ["/check-conv", "/subagent", "/todo", "/widgets"],
     );
   });
 });
@@ -486,7 +503,7 @@ test("resolveTurnExtensions injects compact workspace index on plain prompts, fu
     assert.match(plainRes.systemPromptAddition, /- always-rule \(global; invoke \/always-rule\) — SECRET_GLOBAL_DESC/);
     assert.doesNotMatch(plainRes.systemPromptAddition, /Run scripts\/check\.sh|Alias instructions|Always follow this skill/);
     assert.doesNotMatch(plainRes.systemPromptAddition, /\[ALWAYS-ACTIVE SKILLS\]/);
-    assert.deepEqual(plainRes.mandatoryRules, ["todo-checklist"]);
+    assert.deepEqual(plainRes.mandatoryRules, ["quick-reply-options", "todo-checklist"]);
     assert.equal(plainRes.turnPromptPrefix, "");
     assert.deepEqual(plainRes.activatedSkills, []);
     assert.deepEqual(
@@ -788,6 +805,7 @@ test("resolveTurnExtensions injects workspace index (name + path + short desc) a
     assert.deepEqual(resolved.mandatoryRules, [
       "proj-mandatory",
       "global-mandatory",
+      "quick-reply-options",
       "todo-checklist",
     ]);
 
@@ -1093,7 +1111,7 @@ test("local project scanning handles .agents/skills, .agents/rules, single-file 
         stored: makeBaseConfig(),
       });
       assert.deepEqual(resolved.activatedSkills, ["linked-local"]);
-      assert.deepEqual(resolved.mandatoryRules, ["local-rule", "todo-checklist"]);
+      assert.deepEqual(resolved.mandatoryRules, ["local-rule", "quick-reply-options", "todo-checklist"]);
       assert.match(resolved.turnPromptPrefix, /Linked body/);
       assert.match(resolved.systemPromptAddition, /Follow local rule\./);
     } finally {

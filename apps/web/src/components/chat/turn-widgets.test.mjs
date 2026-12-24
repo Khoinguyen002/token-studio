@@ -23,7 +23,7 @@ test("links and historical selection", () => {
   assert.equal(findPickedOptionIndex(options.options), -1);
 });
 
-test("applyEventToTurn rejects older sequence numbers and repeated widget ids", async () => {
+test("applyEventToTurn ignores stale events and replaces widgets in place", async () => {
   const server = await createServer({
     root: fileURLToPath(new URL("../../../", import.meta.url)),
     configFile: false,
@@ -35,10 +35,44 @@ test("applyEventToTurn rejects older sequence numbers and repeated widget ids", 
     const event = { type: "turn_widget", widget: card, eventSeq: 2 };
     const turn = applyEventToTurn({}, event);
     assert.equal(applyEventToTurn(turn, { ...event, widget: options, eventSeq: 1 }), turn);
-    const replay = applyEventToTurn(turn, { ...event, eventSeq: 3 });
+    const changed = { ...card, title: "Updated" };
+    const replay = applyEventToTurn(turn, { ...event, widget: changed, eventSeq: 3 });
     assert.equal(replay.liveEventSeq, 3);
-    assert.equal(replay.blocks.length, 1);
-    assert.deepEqual(replay.blocks[0].widget, card);
+    assert.deepEqual(replay.blocks, [{ ...turn.blocks[0], widget: changed }]);
+    assert.equal(turn.blocks[0].widget, card);
+  } finally {
+    await server.close();
+  }
+});
+
+test("hide direct and proxy widget calls in legacy and block timelines", async () => {
+  const server = await createServer({
+    root: fileURLToPath(new URL("../../../", import.meta.url)),
+    configFile: false,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const { isHiddenTurnTool, buildTurnTimelineSegments } =
+      await server.ssrLoadModule("/src/components/chat/formatters.ts");
+    for (const name of ["suggest_next_steps", "mcp__studio_widgets__suggest_next_steps", "mcp_studio_widgets_suggest_next_steps", "studio_widgets:suggest_next_steps"]) {
+      assert.equal(isHiddenTurnTool(name), true);
+    }
+    const proxy = { id: "p", name: "mcp_call_tool", input: { server: "studio_widgets" } };
+    assert.equal(isHiddenTurnTool(proxy.name, proxy.input), true);
+    assert.equal(isHiddenTurnTool("call_mcp_tool", { ServerName: "studio_widgets" }), true);
+    assert.equal(isHiddenTurnTool("call_mcp_tool", { serverName: "studio_widgets" }), true);
+    assert.equal(isHiddenTurnTool(proxy.name, { server: "other" }), false);
+    assert.equal(isHiddenTurnTool("call_mcp_tool", { ServerName: "studio_node" }), false);
+    assert.equal(isHiddenTurnTool("todo_write"), false);
+    const normal = { id: "t", name: "todo_write" };
+    const hidden = [{ id: "w", name: "suggest_next_steps" }, proxy];
+    for (const blocks of [undefined, [{ type: "tool", toolCallId: "w" }], [{ type: "tool", toolCallId: "p" }]]) {
+      assert.deepEqual(buildTurnTimelineSegments({ tools: hidden, blocks }), []);
+      const segments = buildTurnTimelineSegments({ tools: [...hidden, normal], blocks });
+      assert.equal(segments.length, 1);
+      assert.deepEqual(segments[0].tools, [normal]);
+    }
   } finally {
     await server.close();
   }

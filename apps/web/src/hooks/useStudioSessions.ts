@@ -2,7 +2,7 @@ import {
   applyThinkingStatus,
   appendTurnBlockDelta,
   appendTurnToolBlock,
-  appendTurnWidgetBlock,
+  upsertTurnWidgetBlock,
   mergeUsageMetrics,
   type ActiveSessionRuntimeSummary,
   type AdapterId,
@@ -159,7 +159,7 @@ export function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTu
     case "turn_widget":
       return {
         ...turn,
-        blocks: appendTurnWidgetBlock(turn.blocks ?? [], event.widget, Date.now()),
+        blocks: upsertTurnWidgetBlock(turn.blocks ?? [], event.widget, Date.now()),
         liveEventSeq: nextSeq,
       };
     case "text_delta":

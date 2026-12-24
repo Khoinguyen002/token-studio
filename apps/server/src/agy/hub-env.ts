@@ -9,6 +9,7 @@ import type {
   SubagentMcpConfig,
   TaskMcpConfig,
   TodoMcpConfig,
+  WidgetMcpConfig,
 } from "@studio/protocol";
 import { ensureSharedDirSymlink, unlinkIfSymlink } from "../accounts/profile-store.js";
 import { extractAcpMcpCall } from "./helpers.js";
@@ -27,6 +28,7 @@ const PURE_HUB_ALLOW_RULES = [
   "mcp(studio_conversations/*)",
   "mcp(studio_subagent/*)",
   "mcp(studio_todo/*)",
+  "mcp(studio_widgets/*)",
   "mcp(studio_sf/*)",
 ] as const;
 const LEGACY_PURE_HUB_ALLOW_RULES = new Set(["mcp(studio_node)", "mcp(studio_tasks)"]);
@@ -267,6 +269,7 @@ export function buildAgyMcpServers(opts: {
   conversationsMcp?: ConversationsMcpConfig;
   subagentMcp?: SubagentMcpConfig;
   todoMcp?: TodoMcpConfig;
+  widgetMcp?: WidgetMcpConfig;
   extMcp?: ExtMcpTurnConfig;
 }): AcpHttpMcpServerSpec[] {
   const out: AcpHttpMcpServerSpec[] = [];
@@ -315,6 +318,14 @@ export function buildAgyMcpServers(opts: {
       headers: [{ name: "Authorization", value: `Bearer ${opts.todoMcp.bearerToken}` }],
     });
   }
+  if (opts.widgetMcp) {
+    out.push({
+      type: "http",
+      name: "studio_widgets",
+      url: opts.widgetMcp.url,
+      headers: [{ name: "Authorization", value: `Bearer ${opts.widgetMcp.bearerToken}` }],
+    });
+  }
 
   if (opts.extMcp && opts.extMcp.servers.length > 0) {
     for (const srv of opts.extMcp.servers) {
@@ -323,7 +334,8 @@ export function buildAgyMcpServers(opts: {
         srv.name === "studio_tasks" ||
         srv.name === "studio_conversations" ||
         srv.name === "studio_subagent" ||
-        srv.name === "studio_todo"
+        srv.name === "studio_todo" ||
+        srv.name === "studio_widgets"
       ) {
         continue;
       }
@@ -479,6 +491,15 @@ export function classifyHubAgyPermission(
         candidate.startsWith("mcp__studio_todo__") ||
         candidate === "todo_list" ||
         candidate === "todo_write")
+    ) {
+      return "allow";
+    }
+    if (
+      allowedLower.has("studio_widgets") &&
+      (candidate.startsWith("studio_widgets") ||
+        candidate.startsWith("mcp_studio_widgets") ||
+        candidate.startsWith("mcp__studio_widgets__") ||
+        candidate === "suggest_next_steps")
     ) {
       return "allow";
     }

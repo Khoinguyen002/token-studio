@@ -178,6 +178,18 @@ export function appendTurnWidgetBlock(
   return [...prefix, { id: `widget:${widget.id}`, type: "widget", widget, createdAt: now }];
 }
 
+export function upsertTurnWidgetBlock(
+  blocks: StoredTurnBlock[],
+  widget: TurnWidget,
+  now = Date.now(),
+): StoredTurnBlock[] {
+  const index = blocks.findIndex((b) => b.type === "widget" && b.widget.id === widget.id);
+  if (index < 0) return appendTurnWidgetBlock(blocks, widget, now);
+  return blocks.map((b, i) =>
+    i === index && b.type === "widget" ? { ...b, widget, createdAt: b.createdAt ?? now } : b,
+  );
+}
+
 export interface StoredTurn {
   id: string;
   sessionId: string;

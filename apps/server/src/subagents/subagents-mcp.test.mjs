@@ -127,6 +127,7 @@ test("Built-in skills & MCPs appear at Global scope read-only, exclude from node
       "studio_subagent",
       "studio_tasks",
       "studio_todo",
+      "studio_widgets",
     ]);
     const convBuiltin = globalMcp.effectiveServers.find((s) => s.name === "studio_conversations");
     const subBuiltin = globalMcp.effectiveServers.find((s) => s.name === "studio_subagent");
@@ -651,6 +652,7 @@ test("Built-in skills are retired into built-in MCP servers with alias and instr
   assert.equal(byName.get("studio_conversations")?.alias, "check-conv");
   assert.equal(byName.get("studio_subagent")?.alias, "subagent");
   assert.equal(byName.get("studio_todo")?.alias, "todo");
+  assert.equal(byName.get("studio_widgets")?.alias, "widgets");
   assert.equal(byName.get("studio_sf")?.alias, undefined);
   assert.equal(byName.get("studio_node")?.alias, undefined);
   assert.equal(byName.get("studio_tasks")?.alias, undefined);

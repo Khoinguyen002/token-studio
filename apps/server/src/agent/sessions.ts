@@ -7,7 +7,7 @@ import {
   applyThinkingStatus,
   appendTurnBlockDelta,
   appendTurnToolBlock,
-  appendTurnWidgetBlock,
+  upsertTurnWidgetBlock,
   getModelContextWindow,
   isNightDiscountActive,
   mergeUsageMetrics,
@@ -69,6 +69,7 @@ import type { ConversationsMcpServer } from "../conversations/mcp-server.js";
 import type { SubagentManager } from "../subagents/manager.js";
 import type { SubagentMcpServer } from "../subagents/mcp-server.js";
 import type { TodoMcpServer } from "../todos/mcp-server.js";
+import type { WidgetMcpServer } from "../widgets/mcp-server.js";
 
 export interface SessionObservability {
   store: LogStore;
@@ -87,6 +88,7 @@ export interface SessionTaskServices {
   conversationsMcpServer?: ConversationsMcpServer;
   subagentMcpServer?: SubagentMcpServer;
   todoMcpServer?: TodoMcpServer;
+  widgetMcpServer?: WidgetMcpServer;
   subagentManager?: SubagentManager;
   sfClient?: import("../nodes/sf-client.js").SfClient;
   agyManager?: import("../agy/runtime-manager.js").AgyAcpRuntimeManager;
@@ -209,6 +211,10 @@ function conversationsPromptBlock(): string {
     "- Prefer these tools instead of writing ad-hoc SQLite queries or scripts against `studio.db` when inspecting, checking, or reviewing other conversations by ID or topic.",
     "- Supports full session UUIDs or unambiguous >=6-char ID prefixes, plus FTS5 keyword search across prompts, responses, errors, and tool calls.",
   ].join("\n");
+}
+
+function widgetPromptBlock(): string {
+  return "studio_widgets:suggest_next_steps works in plan mode too. Use once at turn end only for 2–4 concrete next actions or choices.";
 }
 
 function todoPromptBlock(): string {
@@ -912,7 +918,7 @@ export class AgentSessionManager {
         break;
       }
       case "turn_widget": {
-        rt.blocks = appendTurnWidgetBlock(rt.blocks, stamped.widget, Date.now());
+        rt.blocks = upsertTurnWidgetBlock(rt.blocks, stamped.widget, Date.now());
         this.scheduleFlush(rt, true);
         break;
       }
@@ -2622,7 +2628,7 @@ export class AgentSessionManager {
           break;
         }
         case "turn_widget": {
-          rt.blocks = appendTurnWidgetBlock(rt.blocks, stamped.widget, Date.now());
+          rt.blocks = upsertTurnWidgetBlock(rt.blocks, stamped.widget, Date.now());
           this.scheduleFlush(rt, true);
           break;
         }
@@ -3000,11 +3006,13 @@ export class AgentSessionManager {
     let conversationsMcp: import("@studio/protocol").ConversationsMcpConfig | undefined;
     let subagentMcp: import("@studio/protocol").SubagentMcpConfig | undefined;
     let todoMcp: import("@studio/protocol").TodoMcpConfig | undefined;
+    let widgetMcp: import("@studio/protocol").WidgetMcpConfig | undefined;
     let lazyTaskMcp: import("@studio/protocol").TaskMcpConfig | undefined;
     let lazyNodeMcp: import("@studio/protocol").NodeMcpConfig | undefined;
     let lazyConversationsMcp: import("@studio/protocol").ConversationsMcpConfig | undefined;
     let lazySubagentMcp: import("@studio/protocol").SubagentMcpConfig | undefined;
     let lazyTodoMcp: import("@studio/protocol").TodoMcpConfig | undefined;
+    let lazyWidgetMcp: import("@studio/protocol").WidgetMcpConfig | undefined;
     const claudeCreds =
       params.adapterId === "claude-code"
         ? (this.taskServices?.claudeCodeService?.getTurnCredentials(resolvedAccountId) ?? undefined)
@@ -3307,6 +3315,9 @@ export class AgentSessionManager {
       if (useHubMcp && this.taskServices?.todoMcpServer) {
         availableBuiltins.push("studio_todo");
       }
+      if (useHubMcp && session.sessionType !== "sub" && this.taskServices?.widgetMcpServer) {
+        availableBuiltins.push("studio_widgets");
+      }
       const forceEagerBuiltins: string[] =
         session.sessionType === "sub" ? ["studio_subagent"] : [];
 
@@ -3488,6 +3499,33 @@ export class AgentSessionManager {
         }
       }
 
+      if (
+        useHubMcp &&
+        session.sessionType !== "sub" &&
+        this.taskServices?.widgetMcpServer &&
+        !isBuiltinDisabled("studio_widgets")
+      ) {
+        const canEager = isBuiltinActive("studio_widgets");
+        const canLazy = hasLazyBridge && lazyBuiltinMeta.has("studio_widgets");
+        if (canEager || canLazy) {
+          const widgetCfg = this.taskServices.widgetMcpServer.registerTurnToken({
+            sessionId: session.id,
+            turnId,
+            emitWidget: (widget) => {
+              if (abortController.signal.aborted) return;
+              emitSequenced({ type: "turn_widget", sessionId: session.id, turnId, widget });
+            },
+            turnGate: rt.toolGate,
+          });
+          if (canEager) {
+            widgetMcp = widgetCfg;
+          } else {
+            lazyWidgetMcp = widgetCfg;
+            pushLazyBuiltin("studio_widgets", widgetCfg.url, widgetCfg.bearerToken);
+          }
+        }
+      }
+
       if (hasLazyBridge && this.taskServices?.extMcpProxy) {
         extMcp = this.taskServices.extMcpProxy.registerTurnToken({
           sessionId: session.id,
@@ -3532,6 +3570,7 @@ export class AgentSessionManager {
         conversationsMcp ? conversationsPromptBlock() : "",
         subagentMcp ? subagentPromptBlock(session) : "",
         todoMcp ? todoPromptBlock() : "",
+        widgetMcp ? widgetPromptBlock() : "",
         resolvedExt.systemPromptAddition.trim(),
       ]
         .filter(Boolean)
@@ -3758,6 +3797,7 @@ export class AgentSessionManager {
             conversationsMcp,
             subagentMcp,
             todoMcp,
+            widgetMcp,
             prompt: promptText,
             model: params.model,
             thinkingLevel: resolvedThinkingLevel,
@@ -3901,6 +3941,7 @@ export class AgentSessionManager {
           conversationsMcp,
           subagentMcp,
           todoMcp,
+          widgetMcp,
           mcpServers: resolvedExt.mcpServers,
         },
         adapterEmit,
@@ -3971,6 +4012,12 @@ export class AgentSessionManager {
       }
       if (lazyTodoMcp && this.taskServices?.todoMcpServer) {
         this.taskServices.todoMcpServer.revokeTurnToken(lazyTodoMcp.bearerToken);
+      }
+      if (widgetMcp && this.taskServices?.widgetMcpServer) {
+        this.taskServices.widgetMcpServer.revokeTurnToken(widgetMcp.bearerToken);
+      }
+      if (lazyWidgetMcp && this.taskServices?.widgetMcpServer) {
+        this.taskServices.widgetMcpServer.revokeTurnToken(lazyWidgetMcp.bearerToken);
       }
       if (rt.flushTimer) {
         clearTimeout(rt.flushTimer);

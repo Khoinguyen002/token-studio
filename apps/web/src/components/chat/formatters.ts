@@ -152,6 +152,24 @@ function toolBaseName(toolName: string): string {
   return lower;
 }
 
+export function isHiddenTurnTool(toolName: string, input?: unknown): boolean {
+  const base = toolBaseName(toolName);
+  if (base === "suggest_next_steps" || base === "mcp_studio_widgets_suggest_next_steps") {
+    return true;
+  }
+  if (typeof input === "object" && input !== null) {
+    const rec = input as Record<string, unknown>;
+    if (base === "mcp_call_tool" && rec.server === "studio_widgets") return true;
+    if (
+      base === "call_mcp_tool" &&
+      (rec.ServerName === "studio_widgets" || rec.serverName === "studio_widgets")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Human-readable label for identifier-style tool names (`node_exec` -> `Node Exec`). */
 export function friendlyToolName(toolName: string): string {
   const base = toolBaseName(toolName);
@@ -333,16 +351,17 @@ export function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment
   if (!blocks || blocks.length === 0) {
     const legacy: TurnTimelineSegment[] = [];
     const legacyThinking = turn.thinking?.trim() ? turn.thinking : "";
-    if (legacyThinking || turn.tools.length > 0) {
+    const visibleTools = turn.tools.filter((t) => !isHiddenTurnTool(t.name, t.input));
+    if (legacyThinking || visibleTools.length > 0) {
       const seg: ActivityBatchSegment = {
         kind: "activity",
         id: `${turn.id}:legacy-activity`,
         thinking: legacyThinking
           ? { id: `${turn.id}:legacy-think`, text: legacyThinking }
           : undefined,
-        tools: turn.tools,
+        tools: visibleTools,
       };
-      for (const t of turn.tools) mergeActivityTiming(seg, t.startedAt, t.finishedAt);
+      for (const t of visibleTools) mergeActivityTiming(seg, t.startedAt, t.finishedAt);
       legacy.push(seg);
     }
     if (turn.text) {
@@ -384,7 +403,7 @@ export function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment
 
     if (block.type === "tool") {
       const trace = toolMap.get(block.toolCallId);
-      if (!trace || seenToolIds.has(trace.id)) continue;
+      if (!trace || isHiddenTurnTool(trace.name, trace.input) || seenToolIds.has(trace.id)) continue;
       seenToolIds.add(trace.id);
       const last = segments[segments.length - 1];
       if (last && last.kind === "activity" && !(last.thinking && turn.adapterId === "codex-openai")) {
@@ -405,7 +424,7 @@ export function buildTurnTimelineSegments(turn: StoredTurn): TurnTimelineSegment
 
   // Defensive: append any tool traces missing from blocks
   for (const trace of turn.tools) {
-    if (seenToolIds.has(trace.id)) continue;
+    if (isHiddenTurnTool(trace.name, trace.input) || seenToolIds.has(trace.id)) continue;
     const last = segments[segments.length - 1];
     if (last && last.kind === "activity" && !(last.thinking && turn.adapterId === "codex-openai")) {
       last.tools.push(trace);

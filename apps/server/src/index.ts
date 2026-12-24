@@ -64,6 +64,7 @@ import { ConversationsMcpServer } from "./conversations/mcp-server.js";
 import { SubagentManager } from "./subagents/manager.js";
 import { SubagentMcpServer } from "./subagents/mcp-server.js";
 import { TodoMcpServer } from "./todos/mcp-server.js";
+import { WidgetMcpServer } from "./widgets/mcp-server.js";
 import { TaskMcpServer } from "./tasks/mcp-server.js";
 import { ScheduleManager } from "./tasks/schedule-manager.js";
 import { BackgroundTaskManager } from "./tasks/task-manager.js";
@@ -159,6 +160,7 @@ let extMcpRef: ExtMcpProxy | null = null;
 let convMcpRef: ConversationsMcpServer | null = null;
 let subagentMcpRef: SubagentMcpServer | null = null;
 let todoMcpRef: TodoMcpServer | null = null;
+let widgetMcpRef: WidgetMcpServer | null = null;
 let museServiceRef: MuseService | null = null;
 let ttsServiceRef: TtsService | null = null;
 const redactContext: RedactContext = {
@@ -235,6 +237,11 @@ const redactContext: RedactContext = {
     }
     if (todoMcpRef) {
       out.push(...todoMcpRef.getActiveEphemeralSecrets());
+    }
+    if (widgetMcpRef) {
+      for (const value of widgetMcpRef.getActiveEphemeralSecrets()) {
+        out.push({ value, mask: `ts-widget-…${value.slice(-4)}` });
+      }
     }
     if (museServiceRef) {
       out.push(...museServiceRef.getActiveEphemeralSecrets());
@@ -490,6 +497,8 @@ const todoMcpServer = new TodoMcpServer({
   },
 });
 todoMcpRef = todoMcpServer;
+const widgetMcpServer = new WidgetMcpServer({ portProvider: getListeningPort });
+widgetMcpRef = widgetMcpServer;
 
 sessionManager.setTaskServices({
   taskManager,
@@ -501,6 +510,7 @@ sessionManager.setTaskServices({
   conversationsMcpServer,
   subagentMcpServer,
   todoMcpServer,
+  widgetMcpServer,
   subagentManager,
   sfClient,
   agyManager,
@@ -611,6 +621,7 @@ app.all("/internal/ext-mcp/:name", (c) => extMcpProxy.handleRequest(c));
 app.all("/internal/conversations-mcp", (c) => conversationsMcpServer.handleRequest(c));
 app.all("/internal/subagent-mcp", (c) => subagentMcpServer.handleRequest(c));
 app.all("/internal/todo-mcp", (c) => todoMcpServer.handleRequest(c));
+app.all("/internal/widget-mcp", (c) => widgetMcpServer.handleRequest(c));
 app.all("/muse-mcp", (c) => museService.handleMcpRequest(c));
 
 // Static fallback for production build (apps/web/dist)
@@ -710,6 +721,7 @@ const shutdown = async () => {
   conversationsMcpServer.disposeAll();
   subagentMcpServer.disposeAll();
   todoMcpServer.disposeAll();
+  widgetMcpServer.disposeAll();
   sfClient.dispose();
   llmProxy.disposeAll();
   codexOpenAiService.disposeAll();

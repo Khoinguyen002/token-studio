@@ -92,6 +92,8 @@ function buildBuiltinRule(def: {
   };
 }
 
+const STUDIO_WIDGETS_INSTRUCTIONS = 'When available, call studio_widgets:suggest_next_steps once after final text only for 2–4 concrete next actions or a decision. On demand use studio_mcp:mcp_call_tool with server: "studio_widgets", tool: "suggest_next_steps" and arguments containing options.';
+
 export const BUILTIN_RULES: readonly BuiltinRuleDefinition[] = [
   buildBuiltinRule({
     name: "todo-checklist",
@@ -104,6 +106,13 @@ export const BUILTIN_RULES: readonly BuiltinRuleDefinition[] = [
 - Capture every distinct user request as its own item (\`mode="replace"\` to initialize or reorder; \`mode="merge"\` to append new items or update status/note by \`id\`). If \`studio_todo\` is on-demand, invoke via \`studio_mcp:mcp_call_tool\` (\`server: "studio_todo"\`).
 - Keep statuses accurate: mark \`in_progress\` when starting, \`done\` only after verified completion, \`blocked\` with a short \`note\` when waiting on input/errors, and \`cancelled\` only if the user drops or supersedes it. Never silently drop open items when new requests arrive.
 - Before concluding a turn while open items remain, briefly state what was completed and what stays pending or blocked.`,
+  }),
+  buildBuiltinRule({
+    name: "quick-reply-options",
+    description: "Offer clickable replies for concrete next actions or decisions.",
+    defaultLoadMode: "always",
+    content: STUDIO_WIDGETS_INSTRUCTIONS +
+      " For example, offer to apply a fix, test or deploy. Use short imperative labels (2–6 words) and clear full prompts in the user's language. Skip plain Q&A and explanations without a next action. Never repeat buttons as a numbered list.",
   }),
 ];
 
@@ -129,6 +138,7 @@ export const BUILTIN_MCP_SERVER_NAMES = new Set([
   "studio_conversations",
   "studio_subagent",
   "studio_todo",
+  "studio_widgets",
   "studio_sf",
 ]);
 
@@ -353,6 +363,32 @@ export function getBuiltinMcpServers(): PublicMcpServerConfig[] {
       cachedTools: [
         { name: "todo_list", description: "Read the current persistent todo checklist for this session." },
         { name: "todo_write", description: "Create, merge, replace, or clear items in this session's persistent todo checklist." },
+      ],
+    },
+    {
+      name: "studio_widgets",
+      transport: "http",
+      enabled: true,
+      loadMode: "always",
+      url: "http://127.0.0.1/internal/widget-mcp",
+      scope: "global",
+      source: "builtin",
+      runOn: "hub",
+      inherited: false,
+      hasPrefOverride: false,
+      needsApproval: false,
+      referencedVars: [],
+      missingVars: [],
+      editable: false,
+      builtin: true,
+      alias: "widgets",
+      instructions: STUDIO_WIDGETS_INSTRUCTIONS,
+      envEntries: [],
+      headerEntries: [],
+      description:
+        "Native next-step buttons. Disabling this server turns off Hub quick-reply suggestions completely.",
+      cachedTools: [
+        { name: "suggest_next_steps", description: "Attach or replace 2–4 quick replies for this turn." },
       ],
     },
     {

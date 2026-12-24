@@ -170,6 +170,7 @@ export const RESERVED_MCP_NAMES = new Set([
   "studio_conversations",
   "studio_subagent",
   "studio_todo",
+  "studio_widgets",
   "studio_sf",
 ]);
 const VAR_REF_REGEX = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
@@ -3356,7 +3357,12 @@ export async function resolveTurnExtensions(params: {
     }
   }
 
-  const enabledRules = discovered.rules.filter((r) => r.enabled);
+  const widgetsAvailable =
+    (params.availableBuiltins?.includes("studio_widgets") ?? true) &&
+    builtinPublicServers.some((s) => s.name === "studio_widgets" && s.enabled);
+  const enabledRules = discovered.rules.filter(
+    (r) => r.enabled && (r.name !== "quick-reply-options" || widgetsAvailable),
+  );
   const mandatoryRules = enabledRules.filter((r) => r.loadMode === "always");
   const onDemandRules = enabledRules.filter((r) => r.loadMode !== "always");
 
