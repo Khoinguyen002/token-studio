@@ -132,6 +132,14 @@ body,
   [contenteditable="true"] {
     font-size: 16px;
   }
+
+  /* Keep hints compact without changing the focus size. Allow Tailwind overrides. */
+  @layer base {
+    input::placeholder,
+    textarea::placeholder {
+      font-size: 12px;
+    }
+  }
 }
 
 /* Safe area insets helpers */
