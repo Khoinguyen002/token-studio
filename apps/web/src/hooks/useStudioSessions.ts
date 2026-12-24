@@ -2,6 +2,7 @@ import {
   applyThinkingStatus,
   appendTurnBlockDelta,
   appendTurnToolBlock,
+  appendTurnWidgetBlock,
   mergeUsageMetrics,
   type ActiveSessionRuntimeSummary,
   type AdapterId,
@@ -153,6 +154,12 @@ export function applyEventToTurn(turn: StoredTurn, event: StudioEvent): StoredTu
           delta: event.delta,
           blockId: event.blockId,
         }),
+        liveEventSeq: nextSeq,
+      };
+    case "turn_widget":
+      return {
+        ...turn,
+        blocks: appendTurnWidgetBlock(turn.blocks ?? [], event.widget, Date.now()),
         liveEventSeq: nextSeq,
       };
     case "text_delta":
@@ -1947,9 +1954,10 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
         thinkingLevel?: string | null;
         permissionMode: PermissionMode;
         attachedContext?: AttachedContext[];
+        detached?: boolean;
       },
     ): Promise<boolean> => {
-      const pendingFiles = pendingFilesRef.current[sessionId] ?? [];
+      const pendingFiles = opts.detached ? [] : (pendingFilesRef.current[sessionId] ?? []);
       const trace = sendTracer.start(sessionId, pendingFiles.map((f) => f.file));
       if (
         creatingDraftRef.current ||
@@ -1976,8 +1984,9 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
       const draftSnapshot = draftsRef.current[sessionId] ?? "";
       const trimmedDraftSnapshot = draftSnapshot.trim();
       const promptTrimmed = promptText.trim();
-      const clearsDraft =
-        trimmedDraftSnapshot.length > 0
+      const clearsDraft = opts.detached
+        ? false
+        : trimmedDraftSnapshot.length > 0
           ? effectivePrompt === trimmedDraftSnapshot ||
             promptTrimmed.startsWith(`${trimmedDraftSnapshot}\n`)
           : draftSnapshot.length > 0 && promptTrimmed === "" && pendingFiles.length > 0;

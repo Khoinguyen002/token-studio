@@ -1,3 +1,5 @@
+import { TurnWidgetList } from "./TurnWidgetBlock";
+import { extractTurnWidgets } from "./turn-widgets";
 import type { StoredTurn } from "@studio/protocol";
 import {
   Activity,
@@ -58,6 +60,9 @@ export const TurnItem = memo(function TurnItem({
   turn,
   workDir,
   llmCount,
+  canQuickReply,
+  nextTurnPrompt,
+  onQuickReply,
   canResume = false,
   hasExternalSession = false,
   onOpenFile,
@@ -77,6 +82,9 @@ export const TurnItem = memo(function TurnItem({
   turn: StoredTurn;
   workDir: string;
   llmCount?: number;
+  canQuickReply?: boolean;
+  nextTurnPrompt?: string;
+  onQuickReply?: (prompt: string) => void;
   canResume?: boolean;
   hasExternalSession?: boolean;
   onOpenFile: (relPath: string, opts?: OpenFileOptions) => void;
@@ -98,6 +106,7 @@ export const TurnItem = memo(function TurnItem({
 
   const isLive = turn.status === "running" || turn.status === "queued";
   const segments = buildTurnTimelineSegments(turn);
+  const widgets = extractTurnWidgets(turn);
 
   const prevTurnIdRef = useRef(turn.id);
   const initialSegmentKeysRef = useRef<Set<string> | null>(null);
@@ -540,7 +549,7 @@ export const TurnItem = memo(function TurnItem({
         })()}
 
         {/* Initial Working indicator before first segment arrives */}
-        <SmoothCollapse open={isLive && segments.length === 0}>
+        <SmoothCollapse open={isLive && segments.length === 0 && widgets.length === 0}>
           <div className="py-1 pb-2 min-h-[28px] flex items-center">
             <span className="agy-shimmer-text text-[13.5px] font-medium tracking-[-0.01em]">
               {turn.status === "queued"
@@ -549,6 +558,14 @@ export const TurnItem = memo(function TurnItem({
             </span>
           </div>
         </SmoothCollapse>
+
+        <TurnWidgetList
+          turnId={turn.id}
+          widgets={widgets}
+          canQuickReply={Boolean(canQuickReply && !isLive && onQuickReply)}
+          nextTurnPrompt={nextTurnPrompt}
+          onQuickReply={onQuickReply}
+        />
 
         {/* Understated AGY-style Turn Action & Metadata Bar */}
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-h-[34px] md:min-h-[32px] text-[11px] text-zinc-500 pt-0.5">

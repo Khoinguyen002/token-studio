@@ -26,6 +26,7 @@ test("POST /api/sessions/:id/turns starts turn, deduplicates clientTurnId retrie
   const db = openStudioDatabase(dbPath);
   const repo = new StudioRepository(db);
 
+  const widget = { id: "card1", kind: "card", title: "Demo" };
   let releaseAdapter;
   let adapterRuns = 0;
   const fakeAdapter = {
@@ -42,6 +43,7 @@ test("POST /api/sessions/:id/turns starts turn, deduplicates clientTurnId retrie
         signal.addEventListener("abort", () => resolve(), { once: true });
       });
       onEvent({ type: "text_delta", delta: "ok" });
+      onEvent({ type: "turn_widget", widget });
       return { text: "ok", thinking: "", aborted: signal.aborted };
     },
   };
@@ -155,6 +157,12 @@ test("POST /api/sessions/:id/turns starts turn, deduplicates clientTurnId retrie
     const detail = repo.getSessionWithTurns(session.id);
     assert.equal(detail.turns.length, 1);
     assert.equal(detail.turns[0].id, body1.turnId);
+    const row = db.prepare("SELECT blocks_json FROM turns WHERE id = ?").get(body1.turnId);
+    const blocks = JSON.parse(row.blocks_json);
+    assert.equal(blocks.at(-1).type, "widget");
+    assert.deepEqual(blocks.at(-1).widget, widget);
+    assert.deepEqual(detail.turns[0].blocks, blocks);
+    assert.equal(detail.turns[0].text, "ok");
   } finally {
     sessionManager.abortTurn(session.id);
     await new Promise((r) => setTimeout(r, 50));

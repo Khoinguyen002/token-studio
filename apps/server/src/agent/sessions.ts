@@ -7,6 +7,7 @@ import {
   applyThinkingStatus,
   appendTurnBlockDelta,
   appendTurnToolBlock,
+  appendTurnWidgetBlock,
   getModelContextWindow,
   isNightDiscountActive,
   mergeUsageMetrics,
@@ -908,6 +909,11 @@ export class AgentSessionManager {
             : "";
         rt.thinking += sep + stamped.delta;
         this.scheduleFlush(rt, false);
+        break;
+      }
+      case "turn_widget": {
+        rt.blocks = appendTurnWidgetBlock(rt.blocks, stamped.widget, Date.now());
+        this.scheduleFlush(rt, true);
         break;
       }
       case "text_delta": {
@@ -2615,6 +2621,11 @@ export class AgentSessionManager {
           this.scheduleFlush(rt, false);
           break;
         }
+        case "turn_widget": {
+          rt.blocks = appendTurnWidgetBlock(rt.blocks, stamped.widget, Date.now());
+          this.scheduleFlush(rt, true);
+          break;
+        }
         case "text_delta": {
           rt.toolGate.onNextModelStepActivity();
           const now = Date.now();
@@ -2936,6 +2947,7 @@ export class AgentSessionManager {
         abortController.signal.aborted &&
         (event.type === "thinking_delta" ||
           event.type === "text_delta" ||
+          event.type === "turn_widget" ||
           event.type === "tool_call" ||
           event.type === "tool_result" ||
           event.type === "permission_request" ||
@@ -3976,7 +3988,8 @@ export class AgentSessionManager {
           ? "error"
           : "completed";
       const madeProgress =
-        rt.text.trim().length > 0 || rt.thinking.trim().length > 0 || rt.tools.length > 0;
+        rt.text.trim().length > 0 || rt.thinking.trim().length > 0 || rt.tools.length > 0 ||
+        rt.blocks.some((b) => b.type === "widget");
       if (
         usedPendingCompaction &&
         createdFreshThread &&

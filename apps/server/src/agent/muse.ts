@@ -7,7 +7,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { Context, Hono } from "hono";
 import { ConcurrencySemaphore } from "@studio/adapters";
-import type { AttachedContext, PermissionMode, StudioEvent } from "@studio/protocol";
+import { TurnWidgetSchema, type TurnWidget, type AttachedContext, type PermissionMode, type StudioEvent } from "@studio/protocol";
 import { z } from "zod";
 import type { LoggerBus } from "../logging/bus.js";
 import type { ExactSecretEntry, RedactContext } from "../logging/redact.js";
@@ -625,10 +625,45 @@ export interface MuseMediaItem {
   bytes?: number;
 }
 
+const MAX_WIDGETS_PER_TURN = 12;
+
+export function sanitizeMuseWidget(raw: unknown, context?: RedactContext): TurnWidget | null {
+  const parsed = TurnWidgetSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  const clean = (value?: string) =>
+    redactMuseText((value ?? "").replace(/[ \t]*\[\[?hatch_widget:[^\]\s]+\]\]?/g, ""), context).text.trim();
+  const widget = parsed.data;
+  const id = clean(widget.id);
+  if (!id) return null;
+  if (widget.kind === "options") {
+    const options = widget.options.flatMap((option) => {
+      const label = clean(option.label);
+      const prompt = clean(option.prompt);
+      const optionId = clean(option.id);
+      return label ? [{ label, ...(prompt && { prompt }), ...(optionId && { id: optionId }) }] : [];
+    }).slice(0, 12);
+    const prompt = clean(widget.prompt);
+    return options.length ? { id, kind: "options", options, ...(prompt && { prompt }) } : null;
+  }
+  const title = clean(widget.title);
+  if (!title) return null;
+  const card: TurnWidget = { id, kind: "card", title };
+  for (const key of ["cardKind", "subtitle", "status"] as const) {
+    const value = clean(widget[key]);
+    if (value) card[key] = value;
+  }
+  const url = clean(widget.url);
+  if (url && URL.canParse(url) && ["http:", "https:"].includes(new URL(url).protocol)) {
+    card.url = url;
+  }
+  return card;
+}
+
 export interface MuseTurnTransportCallbacks {
   onThread?: (threadId: string) => void;
   onStatus?: (text: string) => void;
   onDelta?: (delta: string) => void;
+  onWidget?: (widget: TurnWidget) => void;
   onMedia?: (item: MuseMediaItem) => void;
 }
 
@@ -651,6 +686,7 @@ export interface MuseTransport {
 }
 
 type WorkerEvent = {
+  widget?: unknown;
   type?: string;
   reqId?: string;
   threadId?: string | null;
@@ -811,6 +847,8 @@ export class PythonMuseWorkerTransport implements MuseTransport {
       } else if (ev.type === "delta" && typeof ev.delta === "string") {
         this.connected = true;
         turn.cb.onDelta?.(ev.delta);
+      } else if (ev.type === "widget" && ev.widget && typeof ev.widget === "object") {
+        turn.cb.onWidget?.(ev.widget as TurnWidget);
       } else if (ev.type === "media" && typeof ev.tempPath === "string") {
         turn.cb.onMedia?.({
           tempPath: ev.tempPath,
@@ -2166,6 +2204,8 @@ export class MuseService {
 
       const redactor = new StreamingRedactor(this.redactContext);
       const stagedMediaMarkdown: string[] = [];
+      const pendingWidgets: TurnWidget[] = [];
+      const seenWidgetIds = new Set<string>();
       let resolvedThreadId: string | null = input.externalSessionId ?? null;
       let inbound: { attachments: MuseInboundAttachment[]; cleanup: () => void } = {
         attachments: [],
@@ -2210,6 +2250,13 @@ export class MuseService {
           {
             onThread: (tid) => {
               resolvedThreadId = tid;
+            },
+            onWidget: (raw) => {
+              if (leaseSignal.aborted || pendingWidgets.length >= MAX_WIDGETS_PER_TURN) return;
+              const widget = sanitizeMuseWidget(raw, this.redactContext);
+              if (!widget || seenWidgetIds.has(widget.id)) return;
+              seenWidgetIds.add(widget.id);
+              pendingWidgets.push(widget);
             },
             onDelta: (rawDelta) => {
               if (leaseSignal.aborted || !rawDelta) return;
@@ -2256,6 +2303,11 @@ export class MuseService {
             delta: `\n\n${stagedMediaMarkdown.join("\n\n")}`,
             blockId: input.turnId,
           });
+        }
+
+        for (const widget of pendingWidgets) {
+          if (leaseSignal.aborted) break;
+          input.emit({ sessionId: input.sessionId, turnId: input.turnId, type: "turn_widget", widget });
         }
 
         // Wait briefly if any MCP call or approval is still finishing (H9)

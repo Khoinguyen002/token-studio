@@ -205,6 +205,7 @@ interface ChatCanvasProps {
       model: string;
       thinkingLevel?: string | null;
       permissionMode: PermissionMode;
+      detached?: boolean;
     },
   ) => void;
   onAbort: () => void;
@@ -2704,6 +2705,9 @@ export function ChatCanvas({
                 const turnFamily = normalizeDisplayAdapter(turn.adapterId);
                 const switchedProviderFromPrev = Boolean(prevFamily && prevFamily !== turnFamily);
                 const isLastTurn = idx === session.turns.length - 1;
+                const nextTurn = isLastTurn ? null : session.turns[idx + 1];
+                const canQuickReply = isLastTurn && !isRunning && !isSubmitting && !isCompacting &&
+                  turn.status === "completed" && session.workDirExists;
                 const isHistorical =
                   !isLastTurn && turn.status !== "running" && turn.status !== "queued";
                 const isAgyTurnSession = session.adapterId === "agy-acp";
@@ -2741,6 +2745,21 @@ export function ChatCanvas({
                     )}
                     <div data-turn-anchor={turn.id}>
                       <TurnItem
+                        canQuickReply={canQuickReply}
+                        nextTurnPrompt={nextTurn?.prompt}
+                        onQuickReply={
+                          canQuickReply
+                            ? (prompt) =>
+                                handleSendFromCanvas(prompt, {
+                                  adapterId: session.adapterId,
+                                  accountId: session.accountId,
+                                  model: session.model || turn.model,
+                                  thinkingLevel: session.thinkingLevel,
+                                  permissionMode: session.permissionMode ?? turn.permissionMode,
+                                  detached: true,
+                                })
+                            : undefined
+                        }
                         turn={turn}
                         workDir={session.workDir}
                         llmCount={turnLlmCounts[turn.id]}

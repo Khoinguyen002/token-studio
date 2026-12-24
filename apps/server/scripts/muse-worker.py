@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import mimetypes
 import os
+import hashlib
 import queue as queue_mod
 import re
 import secrets
@@ -142,47 +143,92 @@ def _clean_md_label(val):
     return re.sub(r"\s+", " ", val.replace("[", "").replace("]", "")).strip()
 
 
-def _format_card_markdown(card, existing_text=""):
-    if not isinstance(card, dict):
-        return None
-    kind = card.get("kind")
-    title = _clean_md_label(card.get("title") or "")
-    subtitle = _clean_md_label(card.get("subtitle") or "")
-    url = card.get("url")
-    if isinstance(url, str) and not url.startswith(("https://", "http://")):
-        url = None
-    status = _clean_md_label(card.get("status") or "")
+MAX_WIDGETS_PER_TURN = 12
 
-    if kind == "external_link":
-        if url and url in existing_text:
-            return None
-        if url:
-            label = title or url
-            return f"> [{label}]({url})"
-        return f"> {title}" if title else None
 
-    if kind in ("internal_link_action_card", "space_build_completed"):
-        if url and url in existing_text and not subtitle:
-            return None
-        base = f"**[{title or url}]({url})**" if url else f"**{title}**"
-        if subtitle and subtitle != title:
-            base += f" — {subtitle}"
-        return f"> {base}" if (title or url) else None
+class _WidgetPlaceholderStripper:
+    """Retain only ambiguous suffixes, including horizontal padding before a marker."""
 
-    if kind == "browser_task":
-        parts = [f"**{title or 'Browser task'}**"]
-        if subtitle:
-            parts.append(f"({subtitle})")
-        if status:
-            parts.append(f"· {status}")
-        return "> " + " ".join(parts)
+    _partial = re.compile(
+        r"[ \t]*\[\[?(?:" + "|".join("hatch_widget:"[:i] for i in range(len("hatch_widget:")))
+        + r"|hatch_widget:[^\]\s]*)\Z"
+    )
 
-    if url and url in existing_text and not subtitle:
-        return None
-    head = f"[{title or url}]({url})" if url else title
-    if not head:
-        return None
-    return f"> {head} — {subtitle}" if subtitle else f"> {head}"
+    def __init__(self):
+        self.tail = ""
+        self.newlines = 0
+        self.optional_close = False
+
+    def push(self, chunk):
+        if not chunk:
+            return ""
+        text = self.tail + chunk
+        self.tail = ""
+        if self.optional_close and text.startswith("]"):
+            text = text[1:]
+        self.optional_close = False
+        # A trailing space may be the padding of a marker in the next delta.
+        body = text.rstrip(" \t")
+        partial = self._partial.search(text)
+        if partial:
+            body = text[:partial.start()]
+        self.tail = text[len(body):]
+        # Hold a double opener through its first close, even across deltas.
+        if not self.tail and body.endswith("]"):
+            last = re.search(r"[ \t]*\[\[?hatch_widget:[^\]\s]+\]\Z", body)
+            if last:
+                if last.group().lstrip().startswith("[["):
+                    self.tail = last.group()
+                    body = body[:last.start()]
+                else:
+                    self.optional_close = True
+        return self._flush(body)
+
+    def _flush(self, text):
+        clean = _WIDGET_PLACEHOLDER_RE.sub("", text)
+        clean = re.sub(r"\n{3,}", "\n\n", "\n" * self.newlines + clean)
+        result = clean[self.newlines:]
+        self.newlines = len(clean) - len(clean.rstrip("\n"))
+        return result
+
+    def finish(self):
+        tail, self.tail = self.tail, ""
+        return self._flush(tail)
+
+
+def _widget_hash(values):
+    return hashlib.sha1(json.dumps(values, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def _card_dedup_key(card):
+    key = str(card.get("id") or "").strip()
+    fields = ("kind", "title", "subtitle", "url", "status")
+    return key or "card-" + _widget_hash([" ".join((card.get(k) or "").split()) for k in fields])
+
+
+def _add_options(groups, opts):
+    clean = tuple(o.strip() for o in opts if isinstance(o, str) and o.strip())
+    if clean:
+        groups.setdefault(clean, None)
+
+
+def _turn_widgets(cards, groups, full_text):
+    for key, card in cards.items():
+        url = (card.get("url") or "").strip()
+        if not url.lower().startswith(("http://", "https://")):
+            url = None
+        title = (card.get("title") or "").strip() or url
+        subtitle = (card.get("subtitle") or "").strip()
+        status = (card.get("status") or "").strip()
+        kind = card.get("kind")
+        if not title or (kind == "external_link" and url and url in full_text and not subtitle and not status):
+            continue
+        fields = dict(id=key, kind="card", cardKind=kind, title=title,
+                      subtitle=subtitle, status=status, url=url)
+        yield {k: v for k, v in fields.items() if v}
+    for opts in groups:
+        yield {"id": "options-" + _widget_hash(opts), "kind": "options",
+               "options": [{"label": o, "prompt": o} for o in opts[:12]]}
 
 
 def _extract_options(p):
@@ -1516,11 +1562,20 @@ class WorkerController:
                     last_msg_done_at = None
                     agent_online = False
                     presentations = {}
-                    option_groups = []
+                    option_groups = {}
+                    stripper = _WidgetPlaceholderStripper()
+
+                    def append_text(chunk):
+                        nonlocal full_text, bubble_text
+                        if chunk:
+                            bubble_text += chunk
+                            full_text += chunk
+                            emit({"type": "delta", "reqId": req_id, "delta": chunk})
                     resources_by_path = {}
                     turn_deadline = time.monotonic() + 600
 
                     def process_event(ev):
+                        nonlocal stripper
                         nonlocal full_text, bubble_text, active_msg_id, bubbles_done
                         nonlocal saw_task_running, task_terminal_at, task_terminal_status, last_msg_done_at, agent_online, user_msg_id, user_seq
                         if not isinstance(ev, dict):
@@ -1569,15 +1624,14 @@ class WorkerController:
                                 if not ev_res:
                                     c = _extract_card(p)
                                     if c:
-                                        presentations[c.get("id") or f"live-{len(presentations)}"] = c
+                                        presentations[_card_dedup_key(c)] = c
                             return False
 
                         if et == "message.assistant":
                             for r in _extract_resources(ev):
                                 resources_by_path.setdefault(r["path"], r)
                             for opts in _extract_options(p):
-                                if opts not in option_groups:
-                                    option_groups.append(opts)
+                                    _add_options(option_groups, opts)
                             return False
 
                         if et == "delta.message_start":
@@ -1585,6 +1639,7 @@ class WorkerController:
                             if user_msg_id and reply_to and reply_to != user_msg_id:
                                 return False
                             active_msg_id = p.get("message_id") or "active"
+                            stripper = _WidgetPlaceholderStripper()
                             task_terminal_at = None
                             bubble_text = ""
                             if bubbles_done > 0 and full_text and not full_text.endswith("\n\n"):
@@ -1599,19 +1654,18 @@ class WorkerController:
                             chunk = p.get("text")
                             if not isinstance(chunk, str):
                                 chunk = p.get("delta") if isinstance(p.get("delta"), str) else ""
-                            if chunk:
-                                bubble_text += chunk
-                                full_text += chunk
-                                emit({"type": "delta", "reqId": req_id, "delta": chunk})
+                            append_text(stripper.push(chunk))
                             return False
 
                         if et == "delta.message_done":
                             if active_msg_id and p.get("message_id") and p.get("message_id") != active_msg_id:
                                 return False
+                            append_text(stripper.finish())
                             if not bubble_text:
                                 fallback = p.get("display_text") or p.get("text") or p.get("content") or ""
                                 if isinstance(fallback, str) and fallback:
                                     fallback = _WIDGET_PLACEHOLDER_RE.sub("", fallback).strip()
+                                    fallback = re.sub(r"\n{3,}", "\n\n", fallback)
                                 if isinstance(fallback, str) and fallback:
                                     bubble_text = fallback
                                     full_text += fallback
@@ -1680,6 +1734,9 @@ class WorkerController:
                     emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
                     return
 
+                if active_msg_id:
+                    append_text(stripper.finish())
+
                 # Post-turn catch-up: capture trailing delta.presentation cards, quick-reply options, and media
                 try:
                     hist = conn.call_json("chat.history", body={"session_id": active_tid, "limit": 20}, timeout=8)
@@ -1708,29 +1765,14 @@ class WorkerController:
                             if not ev_res:
                                 c = _extract_card(ep)
                                 if c:
-                                    presentations[c.get("id") or f"seq-{ev.get('seq')}"] = c
+                                    presentations[_card_dedup_key(c)] = c
                         elif ename == "message.assistant":
                             for r in _extract_resources(ev):
                                 resources_by_path.setdefault(r["path"], r)
                             for opts in _extract_options(ep):
-                                if opts not in option_groups:
-                                    option_groups.append(opts)
+                                    _add_options(option_groups, opts)
                 except Exception:
                     pass
-
-                for card in presentations.values():
-                    md = _format_card_markdown(card, full_text)
-                    if md:
-                        chunk = f"\n\n{md}" if full_text else md
-                        full_text += chunk
-                        emit({"type": "delta", "reqId": req_id, "delta": chunk})
-
-                for opts in option_groups:
-                    md = "**Gợi ý:** " + " · ".join(f"`{_clean_md_label(o)}`" for o in opts if _clean_md_label(o))
-                    if md and md != "**Gợi ý:** ":
-                        chunk = f"\n\n{md}" if full_text else md
-                        full_text += chunk
-                        emit({"type": "delta", "reqId": req_id, "delta": chunk})
 
                 if resources_by_path and not cancel_ev.is_set():
                     stage_dir = os.path.join(tempfile.gettempdir(), f"{_STAGE_PREFIX}{req_id}")
@@ -1771,6 +1813,11 @@ class WorkerController:
                             chunk = f"\n\n{note}" if full_text else note
                             full_text += chunk
                             emit({"type": "delta", "reqId": req_id, "delta": chunk})
+
+                for idx, widget in enumerate(_turn_widgets(presentations, option_groups, full_text)):
+                    if idx >= MAX_WIDGETS_PER_TURN or cancel_ev.is_set():
+                        break
+                    emit({"type": "widget", "reqId": req_id, "widget": widget})
 
                 emit({"type": "done", "reqId": req_id, "threadId": active_tid, "text": full_text})
                 return

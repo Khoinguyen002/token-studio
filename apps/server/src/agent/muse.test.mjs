@@ -24,7 +24,8 @@ import {
   StreamingRedactor,
   stripBlockedGitDiffSections,
 } from "../../dist/agent/muse-guard.js";
-import { MUSE_READ_ONLY_TOOL_NAMES, MUSE_SUBAGENT_TOOL_NAMES, MUSE_TOOL_NAMES, MuseService, PythonMuseWorkerTransport } from "../../dist/agent/muse.js";
+import { appendTurnWidgetBlock, StudioEventSchema } from "@studio/protocol";
+import { sanitizeMuseWidget, MUSE_READ_ONLY_TOOL_NAMES, MUSE_SUBAGENT_TOOL_NAMES, MUSE_TOOL_NAMES, MuseService, PythonMuseWorkerTransport } from "../../dist/agent/muse.js";
 
 const HOST = "agent.dounus.id.vn";
 const INITIAL_TOKEN = "muse_mcp_test_token_0123456789abcdef";
@@ -246,6 +247,52 @@ function createTestHarness(opts = {}) {
 
   return { service, app, events, fsCalls, execCalls, files, mcpCall, runTurn, setTurnHook };
 }
+
+
+test("turn_widget schema, immutable append and replay", () => {
+  const widget = { kind: "card", id: "demo", title: "Demo" };
+  StudioEventSchema.parse({ type: "turn_widget", turnId: "t", sessionId: "s", widget });
+  const blocks = [{ type: "text", text: "ok" }, { type: "thinking", text: "..." }];
+  const next = appendTurnWidgetBlock(blocks, widget, 42);
+  assert.equal(next[0], blocks[0]);
+  assert.equal(blocks[1].finishedAt, undefined);
+  assert.equal(next[1].finishedAt, 42);
+  assert.deepEqual(next[2], { id: "widget:demo", type: "widget", widget, createdAt: 42 });
+  assert.equal(appendTurnWidgetBlock(next, widget), next);
+});
+
+test("sanitizeMuseWidget cleans nested fields, links and option limits", () => {
+  const secret = "sk-proj-1234567890abcdefghij";
+  const card = { kind: "card", id: "a", title: " Demo [[hatch_widget:x]] ", status: secret };
+  for (const url of ["javascript:x", "file:///a", "data:,x", "sandbox://x", "bad"]) {
+    const clean = sanitizeMuseWidget({ ...card, url });
+    assert.equal(clean.title, "Demo");
+    assert.equal(clean.url, undefined);
+    assert.ok(!JSON.stringify(clean).includes(secret));
+  }
+  assert.equal(sanitizeMuseWidget({ ...card, title: "[hatch_widget:x]" }), null);
+  assert.equal(sanitizeMuseWidget({ ...card, url: "https://example.org" }).url, "https://example.org");
+  const options = [{ label: " " }, ...Array(15).fill({ label: secret, prompt: " Next [hatch_widget:y]" })];
+  const clean = sanitizeMuseWidget({ kind: "options", id: "b", options, prompt: secret });
+  assert.equal(clean.options.length, 12);
+  assert.equal(clean.options[0].prompt, "Next");
+  assert.ok(!JSON.stringify(clean).includes(secret));
+});
+
+test("Muse caps widgets and discards them on abort", async () => {
+  for (const abort of [false, true]) {
+    const { events, setTurnHook, runTurn } = createTestHarness();
+    const controller = new AbortController();
+    setTurnHook(async (_req, cb) => {
+      for (let i = 0; i < 15; i++) cb.onWidget({ id: String(i), kind: "card", title: "Demo" });
+      assert.equal(events.some(e => e.type === "turn_widget"), false);
+      if (abort) controller.abort();
+      return { threadId: "t", text: "" };
+    });
+    await runTurn({ signal: controller.signal });
+    assert.equal(events.filter(e => e.type === "turn_widget").length, abort ? 0 : 12);
+  }
+});
 
 test("muse-guard: §4 paths, marker fix, multiline PEM/YAML, StreamingRedactor, fail-closed diff", () => {
   for (const blocked of [
@@ -1164,6 +1211,8 @@ test("muse-media: ingests valid PNG/MP4/PDF into attachments with 0600, rejects 
         return { ok: true, vmIdPrefix: "aa", latencyMs: 10, error: null };
       },
       async runTurn(_req, cb) {
+        cb.onWidget({ kind: "card", id: "chart", title: "Chart" });
+        cb.onWidget({ kind: "card", id: "chart", title: "Duplicate" });
         cb.onDelta?.("Đây là kết quả:");
         cb.onMedia?.({ tempPath: pngPath, filename: "chart.png", mime: "image/png", kind: "image", label: "Chart" });
         cb.onMedia?.({ tempPath: mp4Path, filename: "clip.mp4", mime: "video/mp4", kind: "video", label: "Clip" });
@@ -1195,6 +1244,9 @@ test("muse-media: ingests valid PNG/MP4/PDF into attachments with 0600, rejects 
     });
 
     const text = events.filter((e) => e.type === "text_delta").map((e) => e.delta).join("");
+    assert.equal(events.at(-1).type, "turn_widget");
+    assert.equal(events.at(-1).widget.title, "Chart");
+    assert.equal(events.filter(e => e.type === "turn_widget").length, 1);
     assert.match(text, /!\[Chart\]\(\/api\/sessions\/s-media\/attachments\/[a-f0-9]{8}-chart\.png\)/);
     assert.match(text, /!\[Clip\]\(\/api\/sessions\/s-media\/attachments\/[a-f0-9]{8}-clip\.mp4\)/);
     assert.match(text, /(?<!!)\[Report\]\(\/api\/sessions\/s-media\/attachments\/[a-f0-9]{8}-report\.pdf\)/);

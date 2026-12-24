@@ -2224,7 +2224,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
           if (!activeSession) return;
           void studio.sendPrompt(activeSession.id, prompt, {
             ...opts,
-            attachedContext: activeAttached,
+            attachedContext: opts.detached ? [] : activeAttached,
           });
         }}
         onAbort={() => {

@@ -1,3 +1,4 @@
+import { TurnWidgetSchema } from "./widgets.js";
 import { z } from "zod";
 import {
   AgyPendingElicitationSchema,
@@ -144,6 +145,13 @@ export const SubagentSummarySchema = z.object({
 export type SubagentSummary = z.infer<typeof SubagentSummarySchema>;
 
 export const StudioEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("turn_widget"),
+    sessionId: z.string(),
+    turnId: z.string(),
+    widget: TurnWidgetSchema,
+    eventSeq: z.number().int().positive().optional(),
+  }),
   z.object({
     type: z.literal("turn_start"),
     sessionId: z.string(),

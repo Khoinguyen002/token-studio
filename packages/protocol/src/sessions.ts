@@ -1,3 +1,4 @@
+import type { TurnWidget } from "./widgets.js";
 import { z } from "zod";
 import type { PermissionDecision, PermissionOption } from "./agy.js";
 import {
@@ -79,6 +80,7 @@ export interface StoredPermissionEvent {
 }
 
 export type StoredTurnBlock =
+  | { id: string; type: "widget"; widget: TurnWidget; createdAt?: number }
   | { id: string; type: "thinking"; text: string; startedAt?: number; finishedAt?: number }
   | { id: string; type: "text"; text: string; startedAt?: number; finishedAt?: number }
   | { id: string; type: "tool"; toolCallId: string; startedAt?: number };
@@ -158,6 +160,22 @@ export function appendTurnToolBlock(
       ? [...blocks.slice(0, -1), { ...last, finishedAt: now }]
       : blocks;
   return [...prefix, { id: `tool:${toolCallId}`, type: "tool", toolCallId, startedAt: now }];
+}
+
+export function appendTurnWidgetBlock(
+  blocks: StoredTurnBlock[],
+  widget: TurnWidget,
+  now = Date.now(),
+): StoredTurnBlock[] {
+  if (blocks.some((b) => b.type === "widget" && b.widget.id === widget.id)) {
+    return blocks;
+  }
+  const last = blocks[blocks.length - 1];
+  const prefix =
+    last && last.type === "thinking" && last.finishedAt === undefined
+      ? [...blocks.slice(0, -1), { ...last, finishedAt: now }]
+      : blocks;
+  return [...prefix, { id: `widget:${widget.id}`, type: "widget", widget, createdAt: now }];
 }
 
 export interface StoredTurn {
