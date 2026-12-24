@@ -1224,9 +1224,42 @@ test("muse-media: ingests valid PNG/MP4/PDF into attachments with 0600, rejects 
 test("muse-planner: approval-gated subagent orchestration, nested subagent block, redaction", async () => {
   const spawnCalls = [];
   const sendCalls = [];
+  let lastListModelsOpts = null;
   const subagentBridge = {
     async listValidModels(opts) {
-      return [{ adapterId: "codex", available: true, excludeMuse: opts?.excludeMuse, models: [{ id: "glm-5.3" }] }];
+      lastListModelsOpts = opts;
+      return [
+        {
+          adapterId: "agy-acp",
+          label: "Antigravity ACP",
+          available: true,
+          defaultModel: "gemini-4-neon",
+          accounts: [
+            {
+              id: "acc_1",
+              label: "personal@example.com",
+              email: "private@example.com",
+              isDefault: true,
+              authenticated: true,
+              defaultModel: "gemini-4-neon",
+              models: [{ id: "gemini-4-neon", label: "Gemini Neon", thinkingLevels: ["low", "high"], defaultThinkingLevel: "high" }],
+              quota: { accountEmail: "private@example.com", tier: { name: "Google AI Ultra" }, description: "verbose quota", groups: [] },
+              quotaExhaustedUntil: 9999999999,
+            },
+          ],
+          models: [{ id: "gemini-4-neon", label: "Gemini Neon", thinkingLevels: ["low", "high"], defaultThinkingLevel: "high" }],
+        },
+        {
+          adapterId: "codex",
+          label: "OpenAI Compat",
+          available: true,
+          defaultModel: "glm-5.3",
+          accounts: [
+            { id: "openrouter", label: "OpenRouter", providerId: "openrouter", isDefault: true, authenticated: true, models: [{ id: "glm-5.3", label: "GLM 5.3", thinkingLevels: ["high"] }] },
+          ],
+          models: [{ id: "glm-5.3", label: "GLM 5.3", thinkingLevels: ["high"] }],
+        },
+      ];
     },
     async spawnSubagent(ctx, args) {
       spawnCalls.push({ ctx, args });
@@ -1298,7 +1331,26 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
       method: "tools/call",
       params: { name: "list_subagent_models", arguments: { leaseToken: lt } },
     })).json();
-    assert.match(modelsRes.result.content[0].text, /"excludeMuse":true/);
+    assert.equal(lastListModelsOpts?.excludeMuse, true);
+    assert.equal(modelsRes.result.isError, false);
+    const rawModelsText = modelsRes.result.content[0].text;
+    assert.doesNotMatch(
+      rawModelsText,
+      /private@example\.com|personal@example\.com|accountEmail|quota|Google AI Ultra|quotaExhaustedUntil/,
+    );
+    const parsedProviders = JSON.parse(rawModelsText).providers;
+    const agyAcc = parsedProviders.find((p) => p.adapterId === "agy-acp")?.accounts?.[0];
+    assert.equal(agyAcc?.id, "acc_1");
+    assert.equal(agyAcc?.isDefault, true);
+    assert.equal(agyAcc?.authenticated, true);
+    assert.equal(agyAcc?.defaultModel, "gemini-4-neon");
+    assert.equal(agyAcc?.models?.length, 1);
+    assert.equal(agyAcc?.label, undefined);
+    assert.equal(agyAcc?.email, undefined);
+    assert.equal(agyAcc?.quota, undefined);
+    const codexAcc = parsedProviders.find((p) => p.adapterId === "codex")?.accounts?.[0];
+    assert.equal(codexAcc?.label, "OpenRouter");
+    assert.equal(codexAcc?.providerId, "openrouter");
 
     // Reject spawning muse child
     const museReject = await (await mcpCall({

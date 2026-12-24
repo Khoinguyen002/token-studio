@@ -1247,6 +1247,62 @@ interface MuseLease {
   readFilesByRev: Map<string, { path: string; sha256: string }>;
 }
 
+const EMAIL_LIKE_RE = /[^\s@]+@[^\s@]+\.[^\s@]+/;
+
+function sanitizeSubagentModelOption(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const m = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  if (typeof m.id === "string") out.id = m.id;
+  if (typeof m.label === "string") out.label = m.label;
+  if (Array.isArray(m.thinkingLevels)) out.thinkingLevels = m.thinkingLevels;
+  if (typeof m.defaultThinkingLevel === "string") out.defaultThinkingLevel = m.defaultThinkingLevel;
+  if (typeof m.description === "string" && !EMAIL_LIKE_RE.test(m.description)) {
+    out.description = m.description;
+  }
+  return out;
+}
+
+function sanitizeSubagentAccountForMuse(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const a = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  if (typeof a.id === "string") out.id = a.id;
+  if (typeof a.label === "string" && a.label.trim() && !EMAIL_LIKE_RE.test(a.label)) {
+    out.label = a.label;
+  }
+  if (typeof a.providerId === "string") out.providerId = a.providerId;
+  if (typeof a.isDefault === "boolean") out.isDefault = a.isDefault;
+  if (typeof a.authenticated === "boolean") out.authenticated = a.authenticated;
+  if (typeof a.defaultModel === "string") out.defaultModel = a.defaultModel;
+  if (Array.isArray(a.models)) {
+    const models = a.models.map(sanitizeSubagentModelOption).filter(Boolean);
+    if (models.length > 0) out.models = models;
+  }
+  return out;
+}
+
+function sanitizeSubagentModelsForMuse(raw: unknown): unknown[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object" && !Array.isArray(p)))
+    .map((p) => {
+      const out: Record<string, unknown> = {};
+      if (typeof p.adapterId === "string") out.adapterId = p.adapterId;
+      if (typeof p.label === "string") out.label = p.label;
+      if (typeof p.available === "boolean") out.available = p.available;
+      if (typeof p.defaultModel === "string") out.defaultModel = p.defaultModel;
+      if (Array.isArray(p.accounts)) {
+        const accounts = p.accounts.map(sanitizeSubagentAccountForMuse).filter(Boolean);
+        if (accounts.length > 0) out.accounts = accounts;
+      }
+      if (Array.isArray(p.models)) {
+        out.models = p.models.map(sanitizeSubagentModelOption).filter(Boolean);
+      }
+      return out;
+    });
+}
+
 function safeWriteJson0600(filePath: string, data: unknown): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
@@ -2859,7 +2915,9 @@ export class MuseService {
             parentSessionId: lease.sessionId,
             excludeMuse: true,
           });
-          return mcpToolOk(redactObjectDeep({ providers }, this.redactContext));
+          return mcpToolOk(
+            redactObjectDeep({ providers: sanitizeSubagentModelsForMuse(providers) }, this.redactContext),
+          );
         } catch (err) {
           return errOut(err instanceof Error ? err.message : String(err));
         }
