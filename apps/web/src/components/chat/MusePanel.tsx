@@ -16,6 +16,7 @@ import { api, type MuseQuotaSnapshot } from "../../lib/api";
 import { ModalShell } from "../ModalShell";
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
+import { museRemainingPct, formatMuseRemaining } from "./muse-quota";
 
 type BridgeApproval = NonNullable<
   Awaited<ReturnType<typeof api.museApprovals>>["approval"]
@@ -58,14 +59,12 @@ export function MuseQuotaBox({
   onRefresh: () => void;
   compact?: boolean;
 }) {
-  const remainingPct = quota
-    ? Math.max(0, Math.min(100, Math.round(100 - quota.percentUsed)))
-    : null;
+  const remainingPct = quota ? museRemainingPct(quota.percentUsed) : null;
   const resetLabel = formatMuseReset(quota?.resetsAt);
   const hasTopup = Boolean(quota && typeof quota.topupTotal === "number" && quota.topupTotal > 0);
   const topupRemPct =
     quota && hasTopup
-      ? Math.max(0, Math.min(100, Math.round(100 - (quota.topupPercentUsed ?? 0))))
+      ? museRemainingPct(quota.topupPercentUsed ?? 0)
       : null;
 
   return (
@@ -125,7 +124,7 @@ export function MuseQuotaBox({
                     : "font-mono tabular-nums shrink-0 text-zinc-200"
                 }
               >
-                {quota.usageValueLabel || `${Math.round(quota.percentUsed)}% used`}
+                {formatMuseRemaining(remainingPct ?? 0)}
               </span>
             </div>
             <div
@@ -149,7 +148,7 @@ export function MuseQuotaBox({
                   {quota.topupLabel || "Additional tokens"}
                 </span>
                 <span className="font-mono tabular-nums shrink-0 text-emerald-300">
-                  {quota.topupValueLabel || `${topupRemPct}% còn`}
+                  {formatMuseRemaining(topupRemPct, quota.topupValueLabel)}
                 </span>
               </div>
               <div

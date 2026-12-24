@@ -4324,18 +4324,6 @@ export const ChatComposer = memo(function ChatComposer({
                                     k-studio · {museStatus?.toolNames?.length ?? 15} tools
                                   </span>
                                 </div>
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="text-zinc-500">Lease</span>
-                                  <span
-                                    className={
-                                      museStatus?.lease.active
-                                        ? "text-emerald-400 font-medium"
-                                        : "text-zinc-300 font-medium"
-                                    }
-                                  >
-                                    {museStatus?.lease.active ? "Đang chạy" : "Rảnh"}
-                                  </span>
-                                </div>
                                 <p className="pt-1 text-[10.5px] leading-snug text-zinc-500">
                                   {isSubagentPicker
                                     ? "Subagent Muse chạy chế độ Planner chỉ đọc (read-only), tối đa 1 lượt đồng thời trong project."
