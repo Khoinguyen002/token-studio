@@ -24,7 +24,7 @@ import {
   StreamingRedactor,
   stripBlockedGitDiffSections,
 } from "../../dist/agent/muse-guard.js";
-import { MUSE_TOOL_NAMES, MuseService, PythonMuseWorkerTransport } from "../../dist/agent/muse.js";
+import { MUSE_READ_ONLY_TOOL_NAMES, MUSE_TOOL_NAMES, MuseService, PythonMuseWorkerTransport } from "../../dist/agent/muse.js";
 
 const HOST = "agent.dounus.id.vn";
 const INITIAL_TOKEN = "muse_mcp_test_token_0123456789abcdef";
@@ -342,7 +342,7 @@ test("muse-mcp: status hides token, reveal/rotate work with no-store, strict Ori
   assert.equal(badRpc.status, 400);
 
   const listJson = await (await mcpCall({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json();
-  assert.deepEqual(listJson.result.tools.map((t) => t.name), [...MUSE_TOOL_NAMES]);
+  assert.deepEqual(listJson.result.tools.map((t) => t.name), [...MUSE_READ_ONLY_TOOL_NAMES]);
   assert.ok(listJson.result.tools.every((t) => t.inputSchema.required?.includes("leaseToken")));
 
   const rotated = service.rotateToken();
@@ -358,6 +358,8 @@ test("muse-mcp: C1 leaseToken isolation, H1/H2 git scoping, M4/M5 revision & mul
     const m = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt);
     assert.ok(m, "prompt header must contain leaseToken");
     capturedLeaseToken = m[1];
+    const writableListJson = await (await mcpCall({ jsonrpc: "2.0", id: 99, method: "tools/list" })).json();
+    assert.deepEqual(writableListJson.result.tools.map((t) => t.name), [...MUSE_TOOL_NAMES]);
 
     // C1: Wrong or missing leaseToken rejected even during active turn!
     const noLt = await (await mcpCall({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "node_tree", arguments: {} } })).json();
@@ -570,6 +572,8 @@ test("muse: 1-slot FIFO queue serializes concurrent turns, aborted waiter exits 
       markFirstEntered();
       await firstGate;
       const m = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt);
+      const roListJson = await (await mcpCall({ jsonrpc: "2.0", id: 98, method: "tools/list" })).json();
+      assert.deepEqual(roListJson.result.tools.map((t) => t.name), [...MUSE_READ_ONLY_TOOL_NAMES]);
       const writeBlocked = await (
         await mcpCall({
           jsonrpc: "2.0",
@@ -636,6 +640,9 @@ test("muse: 1-slot FIFO queue serializes concurrent turns, aborted waiter exits 
   assert.deepEqual(order, ["start-1", "end-1", "start-2", "end-2"]);
   assert.match(capturedPrompts[0], /mode: read-only/);
   assert.match(capturedPrompts[1], /mode: read-only/);
+  assert.match(capturedPrompts[0], /role: planner/);
+  assert.match(capturedPrompts[0], /Planner \/ Reviewer/);
+  assert.match(capturedPrompts[0], /~\/USER\.md/);
 });
 
 test("muse-guard: §4 denylist completeness and isBlockedMuseNodePath", () => {

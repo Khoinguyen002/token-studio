@@ -4137,7 +4137,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 <div className="flex items-center justify-between gap-2">
                                   <span className="text-zinc-500">Remote MCP</span>
                                   <span className="font-mono text-coastal-300">
-                                    k-studio · {museStatus?.toolNames?.length ?? 12} tools
+                                    k-studio · {museStatus?.toolNames?.length ?? 8} tools
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-2">
@@ -4154,8 +4154,8 @@ export const ChatComposer = memo(function ChatComposer({
                                 </div>
                                 <p className="pt-1 text-[10.5px] leading-snug text-zinc-500">
                                   {isSubagentPicker
-                                    ? "Subagent Muse chạy chế độ chỉ đọc (read-only), tối đa 1 lượt đồng thời trong project."
-                                    : "Đọc file tự động trong project · sửa/xoá luôn cần duyệt."}
+                                    ? "Subagent Muse chạy chế độ Planner chỉ đọc (read-only), tối đa 1 lượt đồng thời trong project."
+                                    : "Chế độ Planner chỉ đọc (read-only) trong project · không có quyền sửa/xoá file."}
                                 </p>
                               </div>
                             </div>

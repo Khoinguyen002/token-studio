@@ -68,6 +68,19 @@ export const MUSE_TOOL_NAMES = [
   "node_delete",
 ] as const;
 
+export const MUSE_READ_ONLY_TOOL_NAMES = [
+  "node_tree",
+  "node_list",
+  "node_glob",
+  "node_grep",
+  "node_read",
+  "node_git_status",
+  "node_git_diff",
+  "node_git_log",
+] as const;
+
+const MUSE_READ_ONLY_TOOL_SET = new Set<string>(MUSE_READ_ONLY_TOOL_NAMES);
+
 const LEASE_TOKEN_PROP = {
   type: "string",
   description: "Required per-turn leaseToken supplied in the prompt header.",
@@ -246,6 +259,10 @@ const ALL_TOOL_DEFINITIONS = [
     }),
   },
 ];
+
+const READ_ONLY_TOOL_DEFINITIONS = ALL_TOOL_DEFINITIONS.filter((t) =>
+  MUSE_READ_ONLY_TOOL_SET.has(t.name),
+);
 
 const TreeArgs = z.object({
   path: z.string().max(4096).optional(),
@@ -1330,7 +1347,7 @@ export class MuseService {
       return jsonNoStore(c, {
         endpointUrl: this.resolveEndpointUrl(c),
         tokenFingerprint: fingerprintToken(this.token),
-        toolNames: [...MUSE_TOOL_NAMES],
+        toolNames: [...MUSE_READ_ONLY_TOOL_NAMES],
         authConfigured: Boolean(this.authConfig.cookie),
         proxyConfigured: Boolean(this.authConfig.proxyUrl),
         proxyHost: parseProxyHost(this.authConfig.proxyUrl),
@@ -1561,10 +1578,10 @@ export class MuseService {
         this.occupied = true;
         this.activeLease = lease;
         input.onSlotAcquired?.();
-        const modeTag = input.writable ? "" : " · mode: read-only";
+        const modeTag = input.writable ? "" : " · mode: read-only · role: planner";
         const modeInstruction = input.writable
           ? "Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên. Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt."
-          : "Chế độ CHỈ ĐỌC (read-only): chỉ gọi 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. Trả lời ngắn gọn bằng tiếng Việt.";
+          : "Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.";
         const musePrompt = [
           `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}${modeTag}]`,
           modeInstruction,
@@ -1724,7 +1741,8 @@ export class MuseService {
       );
     }
     if (rpcMethod === "tools/list") {
-      return c.json(jsonRpcResult(id, { tools: ALL_TOOL_DEFINITIONS }));
+      const tools = this.activeLease?.writable ? ALL_TOOL_DEFINITIONS : READ_ONLY_TOOL_DEFINITIONS;
+      return c.json(jsonRpcResult(id, { tools }));
     }
     if (rpcMethod === "tools/call") {
       const lease = this.activeLease;

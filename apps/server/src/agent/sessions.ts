@@ -2056,7 +2056,7 @@ export class AgentSessionManager {
         );
         return;
       }
-      if (session.sessionType === "sub" && params.permissionMode !== "plan") {
+      if (params.permissionMode !== "plan") {
         params = { ...params, permissionMode: "plan" };
       }
     }
@@ -3111,10 +3111,8 @@ export class AgentSessionManager {
         ) {
           throw Error("Muse cần chạy trong một project có thư mục riêng.");
         }
-        const writable =
-          session.sessionType !== "sub" &&
-          params.permissionMode !== "plan" &&
-          session.permissionMode !== "plan";
+        // Muse runs strictly as a read-only Planner in K Studio (shared-account safety)
+        const writable = false;
         const museRes = await runMuse({
           sessionId: session.id,
           turnId,
