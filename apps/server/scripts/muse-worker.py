@@ -42,6 +42,13 @@ def _redact(msg):
     return s
 
 
+def _format_exc(exc):
+    msg = str(exc).strip()
+    if not msg or isinstance(exc, (AttributeError, KeyError, TypeError, IndexError)):
+        msg = f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+    return _redact(msg)
+
+
 def emit(obj):
     line = json.dumps(obj, ensure_ascii=False)
     with _stdout_lock:
@@ -294,7 +301,7 @@ class MultiplexedGateway:
                     raise sf
                 kind = sf.WhichOneof("kind")
                 if kind == "response":
-                    status = sf.response.status_code
+                    status = sf.response.status
                     if sf.response.body:
                         chunks.append(bytes(sf.response.body))
                     if sf.response.end_body:
@@ -328,10 +335,21 @@ class MultiplexedGateway:
         status = None
         buf = b""
         deadline = time.monotonic() + timeout
+        ack_deadline = None
+
+        def _try_parse_json(raw):
+            try:
+                return json.loads(raw.decode("utf-8", "replace"))
+            except json.JSONDecodeError:
+                return {}
+
         try:
             while True:
-                remaining = deadline - time.monotonic()
+                effective_deadline = ack_deadline if ack_deadline is not None else deadline
+                remaining = effective_deadline - time.monotonic()
                 if remaining <= 0:
+                    if ack_deadline is not None:
+                        return _try_parse_json(buf) if buf.strip() else {}
                     raise TimeoutError("chat.stream ack timed out")
                 try:
                     sf = q.get(timeout=min(0.5, remaining))
@@ -340,27 +358,33 @@ class MultiplexedGateway:
                 if isinstance(sf, Exception):
                     raise sf
                 kind = sf.WhichOneof("kind")
+                end_body = False
                 if kind == "response":
-                    status = sf.response.status_code
+                    status = sf.response.status
                     if sf.response.body:
                         buf += bytes(sf.response.body)
                     if status is not None and status >= 400:
                         raise gw.GatewayError(status, buf.decode("utf-8", "replace")[:240])
-                    if b"\n" in buf:
-                        first_line = buf.split(b"\n", 1)[0]
-                        return json.loads(first_line.decode("utf-8", "replace"))
-                    if sf.response.end_body:
-                        return json.loads(buf.decode("utf-8", "replace")) if buf.strip() else {}
+                    end_body = bool(sf.response.end_body)
                 elif kind == "body_chunk":
                     if sf.body_chunk.data:
                         buf += bytes(sf.body_chunk.data)
-                    if b"\n" in buf:
-                        first_line = buf.split(b"\n", 1)[0]
-                        return json.loads(first_line.decode("utf-8", "replace"))
-                    if sf.body_chunk.end_body:
-                        return json.loads(buf.decode("utf-8", "replace")) if buf.strip() else {}
+                    end_body = bool(sf.body_chunk.end_body)
                 elif kind == "reset":
                     raise gw.GatewayError(-1, f"stream reset {sf.reset.code}: {sf.reset.reason}")
+
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if not line.strip():
+                        continue
+                    try:
+                        return json.loads(line.decode("utf-8", "replace"))
+                    except json.JSONDecodeError:
+                        continue
+                if end_body:
+                    return _try_parse_json(buf) if buf.strip() else {}
+                if kind == "response" and status is not None and 200 <= status < 300 and ack_deadline is None:
+                    ack_deadline = min(deadline, time.monotonic() + 2.0)
         finally:
             self.close_stream(sid)
 
@@ -435,7 +459,7 @@ class WorkerController:
                 "ok": False,
                 "vmIdPrefix": None,
                 "latencyMs": latency_ms,
-                "error": _redact(exc),
+                "error": _format_exc(exc),
             })
 
     def handle_cancel(self, req_id):
@@ -469,7 +493,7 @@ class WorkerController:
             try:
                 self._execute_turn(req_id, thread_id, title, prompt, cancel_ev)
             except Exception as exc:
-                emit({"type": "error", "reqId": req_id, "error": _redact(exc)})
+                emit({"type": "error", "reqId": req_id, "error": _format_exc(exc)})
             finally:
                 with self._active_lock:
                     if self._active and self._active["reqId"] == req_id:
@@ -517,24 +541,34 @@ class WorkerController:
                 try:
                     sub_buf = b""
                     subscribed = False
+                    sub_ok_at = None
                     sub_deadline = time.monotonic() + 10
                     while not subscribed and time.monotonic() < sub_deadline:
                         if cancel_ev.is_set():
                             emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
                             return
+                        if sub_ok_at is not None and time.monotonic() - sub_ok_at >= 2.0:
+                            subscribed = True
+                            break
                         try:
                             sf = sub_q.get(timeout=0.5)
                         except queue_mod.Empty:
+                            if sub_ok_at is not None and time.monotonic() - sub_ok_at >= 2.0:
+                                subscribed = True
+                                break
                             continue
                         if isinstance(sf, Exception):
                             raise sf
                         kind = sf.WhichOneof("kind")
                         if kind == "response":
-                            if sf.response.status_code == 404 and thread_id and attempt == 0:
+                            resp_status = sf.response.status
+                            if resp_status == 404 and thread_id and attempt == 0:
                                 thread_id = None
                                 raise RuntimeError("thread_not_found")
-                            if sf.response.status_code and sf.response.status_code >= 400:
-                                raise gw.GatewayError(sf.response.status_code, bytes(sf.response.body).decode("utf-8", "replace")[:200])
+                            if resp_status and resp_status >= 400:
+                                raise gw.GatewayError(resp_status, bytes(sf.response.body).decode("utf-8", "replace")[:200])
+                            if resp_status and 200 <= resp_status < 300 and sub_ok_at is None:
+                                sub_ok_at = time.monotonic()
                             if sf.response.body:
                                 sub_buf += bytes(sf.response.body)
                         elif kind == "body_chunk":
@@ -546,10 +580,19 @@ class WorkerController:
                             line, sub_buf = sub_buf.split(b"\n", 1)
                             if not line.strip():
                                 continue
-                            ev = json.loads(line.decode("utf-8", "replace"))
-                            if ev.get("event") == "res" or ev.get("type") == "res" or (ev.get("payload") or {}).get("subscribed"):
+                            try:
+                                ev = json.loads(line.decode("utf-8", "replace"))
+                            except json.JSONDecodeError:
+                                continue
+                            if (
+                                ev.get("event") in ("res", "agent.status", "snapshot")
+                                or ev.get("type") == "res"
+                                or (ev.get("payload") or {}).get("subscribed")
+                            ):
                                 subscribed = True
                                 break
+                    if not subscribed and sub_ok_at is not None and time.monotonic() - sub_ok_at >= 2.0:
+                        subscribed = True
                     if not subscribed:
                         raise TimeoutError("chat.subscribe did not confirm subscription")
 
@@ -621,6 +664,7 @@ class WorkerController:
                             if user_msg_id and reply_to and reply_to != user_msg_id:
                                 return False
                             active_msg_id = p.get("message_id") or "active"
+                            task_terminal_at = None
                             bubble_text = ""
                             if bubbles_done > 0 and full_text and not full_text.endswith("\n\n"):
                                 sep = "\n" if full_text.endswith("\n") else "\n\n"
@@ -668,7 +712,7 @@ class WorkerController:
                             if now - task_terminal_at >= 0.8:
                                 emit({"type": "done", "reqId": req_id, "threadId": active_tid, "text": full_text})
                                 return
-                        if bubbles_done > 0 and active_msg_id is None and agent_online and last_msg_done_at and now - last_msg_done_at >= 2.0:
+                        if not saw_task_running and bubbles_done > 0 and active_msg_id is None and agent_online and last_msg_done_at and now - last_msg_done_at >= 2.0:
                             emit({"type": "done", "reqId": req_id, "threadId": active_tid, "text": full_text})
                             return
 
