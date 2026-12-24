@@ -1162,13 +1162,6 @@ export class MuseService {
         promptText,
       ].join("\n");
 
-      input.emit({
-        sessionId: input.sessionId,
-        turnId: input.turnId,
-        type: "status",
-        message: "Muse · đang kết nối Noise-XX WS",
-      });
-
       const res = await this.transport.runTurn(
         {
           threadId: input.externalSessionId ?? null,
@@ -1179,15 +1172,6 @@ export class MuseService {
         {
           onThread: (tid) => {
             resolvedThreadId = tid;
-          },
-          onStatus: (text) => {
-            if (leaseSignal.aborted) return;
-            input.emit({
-              sessionId: input.sessionId,
-              turnId: input.turnId,
-              type: "status",
-              message: `Muse · ${this.sanitizeMsg(text)}`,
-            });
           },
           onDelta: (rawDelta) => {
             if (leaseSignal.aborted || !rawDelta) return;

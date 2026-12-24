@@ -16,6 +16,9 @@ import time
 import urllib.parse
 import uuid
 
+from curl_cffi import requests as rq
+from curl_cffi.requests.exceptions import CurlError
+from curl_cffi.requests.websockets import CurlWsFlag, WebSocketTimeout
 from muse_cli import gateway as gw
 
 try:
@@ -132,14 +135,78 @@ def load_auth_config():
     return {"cookie": cookie, "proxyUrl": proxy_url, "nodeId": node_id}
 
 
+def _bootstrap_auth(cookies, vm_id=None):
+    """Fetch vm_id, access_token, and hatch_token over one pooled HTTP/2 session with fast connect retries."""
+    session = rq.Session(impersonate="chrome")
+
+    def _do_req(method, url, **kwargs):
+        nonlocal session
+        last_exc = None
+        for attempt in range(3):
+            try:
+                return session.request(method, url, timeout=(8, 15), verify=True, **kwargs)
+            except (CurlError, rq.exceptions.Timeout) as exc:
+                last_exc = exc
+                try:
+                    session.close()
+                except Exception:
+                    pass
+                if attempt < 2:
+                    session = rq.Session(impersonate="chrome")
+                    time.sleep(0.5)
+        raise last_exc
+
+    try:
+        if vm_id is None:
+            r = _do_req("GET", "https://muse.ai/api/session", headers=_patched_hatch_headers(cookies))
+            if r.status_code != 200:
+                raise gw.AuthError(f"api/session -> {r.status_code} (cookies expired? re-export)")
+            try:
+                info = r.json()
+            except ValueError:
+                raise gw.AuthError(f"api/session returned non-JSON ({r.text[:80]!r})")
+            if "vm_id" not in info:
+                raise gw.GatewayError(-1, f"VM unavailable ({info!r}); retry shortly")
+            vm_id = info["vm_id"]
+
+        r = _do_req("POST", "https://muse.ai/api/auth/check", headers=_patched_hatch_headers(cookies), data=b"")
+        if r.status_code != 200:
+            raise gw.AuthError(f"auth/check -> {r.status_code} {r.text[:120]} (cookies expired? re-export)")
+        try:
+            access_token = r.json()["access_token"]
+        except (ValueError, KeyError, TypeError):
+            access_token = None
+        if not isinstance(access_token, str) or not access_token:
+            raise gw.AuthError("auth/check returned no access_token")
+
+        r = _do_req(
+            "POST",
+            "https://muse.ai/api/hatch/token",
+            headers=_patched_hatch_headers(cookies, access_token),
+            json={"vmAddress": f"wss://{vm_id}.metaaivm.com/", "vmName": vm_id},
+        )
+        if r.status_code != 200:
+            raise gw.AuthError(f"hatch/token -> {r.status_code} {r.text[:160]}")
+        try:
+            hatch_token = r.json()["token"]
+        except (ValueError, KeyError, TypeError):
+            hatch_token = None
+        if not isinstance(hatch_token, str) or not hatch_token:
+            raise gw.AuthError("hatch/token returned no token")
+
+        return vm_id, access_token, hatch_token
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
 class MultiplexedGateway:
     """Single persistent Noise-XX WebSocket with central stream-ID multiplexing."""
 
     def __init__(self, cookies, vm_id=None):
-        info = gw.fetch_session_info(cookies)
-        self.vm_id = vm_id or info["vm_id"]
-        access_token = gw.fetch_access_token(cookies)
-        hatch_token = gw.fetch_hatch_token(cookies, access_token, self.vm_id)
+        self.vm_id, access_token, hatch_token = _bootstrap_auth(cookies, vm_id=vm_id)
         _register_secret(access_token)
         _register_secret(hatch_token)
 
@@ -168,15 +235,18 @@ class MultiplexedGateway:
             raise
 
         self.noise = noise
-        self._send_lock = threading.Lock()
+        self._outbox = queue_mod.Queue()
         self._streams_lock = threading.Lock()
         self._stream_id = 1
         self._streams = {}
         self._chunks = {}
         self.closed = False
         self.close_error = None
-        self._reader = threading.Thread(target=self._reader_loop, daemon=True)
-        self._reader.start()
+        now = time.monotonic()
+        self.last_io_at = now
+        self.last_rx_at = now
+        self._io_thread = threading.Thread(target=self._io_loop, daemon=True)
+        self._io_thread.start()
 
     def _next_stream_id(self):
         with self._streams_lock:
@@ -186,11 +256,7 @@ class MultiplexedGateway:
             self._streams[sid] = q
             return sid, q
 
-    def close_stream(self, sid):
-        with self._streams_lock:
-            self._streams.pop(sid, None)
-
-    def _send_envelope(self, service_id, frame_bytes):
+    def _build_plain_frame(self, service_id, frame_bytes):
         outer = gw.ServiceRequest(service=service_id, payload=frame_bytes)
         chunk_id = struct.unpack("<q", os.urandom(8))[0]
         fr = gw.NoiseTransportFrame(
@@ -199,17 +265,80 @@ class MultiplexedGateway:
             total_chunks=1,
             payload=outer.SerializeToString(),
         )
-        with self._send_lock:
-            if self.closed:
-                raise RuntimeError("Gateway connection is closed")
-            self.ws.send_bytes(bytes(self.noise.encrypt(fr.SerializeToString())))
+        return fr.SerializeToString()
 
-    def _reader_loop(self):
+    def close_stream(self, sid, send_reset=False):
+        with self._streams_lock:
+            self._streams.pop(sid, None)
+        if send_reset and not self.closed:
+            rst = gw.ServiceFrame(stream_id=sid)
+            rst.reset.code = 0
+            rst.reset.reason = "closed"
+            plain = self._build_plain_frame(gw.SERVICE_IDS.get("daemon", 0), rst.SerializeToString())
+            self._outbox.put(("send_fire", plain))
+
+    def _send_envelope(self, service_id, frame_bytes):
+        if self.closed:
+            raise RuntimeError("Gateway connection is closed")
+        plain = self._build_plain_frame(service_id, frame_bytes)
+        done_ev = threading.Event()
+        err_box = [None]
+        self._outbox.put(("send", plain, done_ev, err_box))
+        deadline = time.monotonic() + 20.0
+        while not done_ev.wait(timeout=min(0.5, max(0.05, deadline - time.monotonic()))):
+            if self.closed and not done_ev.is_set():
+                raise self.close_error or RuntimeError("Gateway connection is closed")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Gateway send timed out")
+        if err_box[0] is not None:
+            raise err_box[0]
+
+    def _drain_outbox(self):
+        while True:
+            try:
+                item = self._outbox.get_nowait()
+            except queue_mod.Empty:
+                return True
+            op = item[0]
+            if op == "close":
+                return False
+            if op == "send":
+                _, plain, done_ev, err_box = item
+                try:
+                    self.ws.send_bytes(bytes(self.noise.encrypt(plain)), timeout=15)
+                    self.last_io_at = time.monotonic()
+                    done_ev.set()
+                except Exception as exc:
+                    err_box[0] = exc
+                    done_ev.set()
+                    raise
+            elif op == "send_fire":
+                _, plain = item
+                self.ws.send_bytes(bytes(self.noise.encrypt(plain)), timeout=5)
+                self.last_io_at = time.monotonic()
+
+    def _io_loop(self):
         try:
             while not self.closed:
-                data, _flags = self.ws.recv()
+                if not self._drain_outbox():
+                    break
+                if time.monotonic() - self.last_io_at >= 20.0:
+                    self.ws.send(b"k", CurlWsFlag.PING, timeout=5)
+                    self.last_io_at = time.monotonic()
+                with self._streams_lock:
+                    has_streams = bool(self._streams)
+                recv_timeout = 0.05 if has_streams else 0.25
+                try:
+                    data, flags = self.ws.recv(timeout=recv_timeout)
+                except WebSocketTimeout:
+                    continue
                 if self.closed:
                     break
+                if flags & CurlWsFlag.CLOSE:
+                    raise RuntimeError("WebSocket closed by server")
+                now = time.monotonic()
+                self.last_io_at = now
+                self.last_rx_at = now
                 pt = bytes(self.noise.decrypt(bytes(data)))
                 ntf = gw.NoiseTransportFrame()
                 ntf.ParseFromString(pt)
@@ -235,10 +364,24 @@ class MultiplexedGateway:
         finally:
             self.closed = True
             err = self.close_error or RuntimeError("Gateway connection closed")
+            while True:
+                try:
+                    item = self._outbox.get_nowait()
+                except queue_mod.Empty:
+                    break
+                if item[0] == "send":
+                    _, _, done_ev, err_box = item
+                    if err_box[0] is None:
+                        err_box[0] = err
+                    done_ev.set()
             with self._streams_lock:
                 for q in list(self._streams.values()):
                     q.put(err)
                 self._streams.clear()
+            try:
+                self.ws.close()
+            except Exception:
+                pass
 
     def open_request(self, method, path_params=None, body=None, query=None):
         route = gw.ROUTES[method]
@@ -391,9 +534,15 @@ class MultiplexedGateway:
     def close(self):
         self.closed = True
         try:
-            self.ws.close()
+            self._outbox.put(("close",))
         except Exception:
             pass
+        self._io_thread.join(timeout=1.5)
+        if self._io_thread.is_alive():
+            try:
+                self.ws.close()
+            except Exception:
+                pass
 
 
 class WorkerController:
@@ -523,6 +672,7 @@ class WorkerController:
     def _execute_turn(self, req_id, thread_id, title, prompt, cancel_ev):
         last_err = None
         for attempt in range(2):
+            sent_prompt = False
             try:
                 conn, cfg = self.ensure_gateway(force_reconnect=(attempt > 0))
                 node_id = cfg["nodeId"]
@@ -542,7 +692,7 @@ class WorkerController:
                     sub_buf = b""
                     subscribed = False
                     sub_ok_at = None
-                    sub_deadline = time.monotonic() + 10
+                    sub_deadline = time.monotonic() + 8
                     while not subscribed and time.monotonic() < sub_deadline:
                         if cancel_ev.is_set():
                             emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
@@ -600,6 +750,7 @@ class WorkerController:
                         emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
                         return
 
+                    sent_prompt = True
                     send_ack = conn.open_chat_stream(
                         body={
                             "items": [{"type": "text", "text": prompt}],
@@ -744,15 +895,21 @@ class WorkerController:
 
                     raise TimeoutError("Muse turn timed out waiting for completion")
                 finally:
-                    conn.close_stream(sub_sid)
+                    conn.close_stream(sub_sid, send_reset=True)
             except Exception as exc:
                 last_err = exc
                 msg = str(exc)
                 if "thread_not_found" in msg and attempt == 0:
+                    thread_id = None
                     continue
-                if attempt == 0 and any(tok in msg.lower() for tok in ("closed", "reset", "401", "403", "502", "503", "504", "timeout")):
+                if attempt == 0 and not sent_prompt and not cancel_ev.is_set() and not isinstance(exc, gw.AuthError):
                     self.close_gateway()
                     continue
+                if isinstance(exc, TimeoutError) or any(
+                    tok in msg.lower()
+                    for tok in ("closed", "reset", "eof", "broken pipe", "connection", "502", "503", "504")
+                ):
+                    self.close_gateway()
                 raise
         if last_err:
             raise last_err

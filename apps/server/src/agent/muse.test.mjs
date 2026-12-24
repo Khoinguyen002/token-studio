@@ -440,6 +440,7 @@ test("muse-mcp: C1 leaseToken isolation, H1/H2 git scoping, M4/M5 revision & mul
     assert.match(files.get("demo/src/app.ts"), /real_secret_123456789/);
 
     // H4: Secret split across 2 streamed deltas never leaks
+    cb.onStatus?.("is working");
     cb.onDelta?.("Token is sk-proj-12345");
     cb.onDelta?.("67890abcdefghij\nXong!");
     return { threadId: "thread-persisted-99", text: "ok" };
@@ -447,6 +448,7 @@ test("muse-mcp: C1 leaseToken isolation, H1/H2 git scoping, M4/M5 revision & mul
 
   const res = await runTurn();
   assert.equal(res.threadId, "thread-persisted-99");
+  assert.equal(events.filter((e) => e.type === "status").length, 0);
   const fullText = events.filter((e) => e.type === "text_delta").map((e) => e.delta).join("");
   assert.doesNotMatch(fullText, /sk-proj-/);
   assert.match(fullText, /Xong!/);
