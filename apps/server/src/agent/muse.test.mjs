@@ -1,7 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Hono } from "hono";
@@ -1017,5 +1026,190 @@ test("PythonMuseWorkerTransport: waits for cancel ACK before next turn and kills
     tAck?.close();
     tHang?.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("muse-quota: caches for TTL, bypasses on refresh=1, invalidates on config change, keeps stale on error", async () => {
+  let quotaCalls = 0;
+  let shouldFail = false;
+  let pct = 78;
+  const transport = {
+    isConnected: () => true,
+    async reload() {},
+    async test() {
+      return { ok: true, vmIdPrefix: "aa", latencyMs: 10, error: null };
+    },
+    async quota() {
+      quotaCalls += 1;
+      if (shouldFail) return { ok: false, quota: null, error: "upstream error" };
+      return {
+        ok: true,
+        quota: {
+          tierId: "hatch_free",
+          tierName: "Muse Free",
+          isPaid: false,
+          percentUsed: pct,
+          quotaStatus: "SUFFICIENT",
+          resetsAt: 1798450477,
+          usageLabel: "Free plan",
+          usageValueLabel: `${pct}% used`,
+          topupLabel: "Additional tokens",
+          topupValueLabel: "0% used (1B tokens left)",
+          topupBalance: 40_000_000,
+          topupTotal: 40_000_000,
+          topupPercentUsed: 0,
+          renewsAt: null,
+          fetchedAt: Date.now(),
+        },
+        error: null,
+      };
+    },
+    async runTurn() {
+      return { threadId: "t", text: "ok" };
+    },
+    close() {},
+  };
+
+  const service = new MuseService({
+    transport,
+    authConfig: { cookie: "hatch_sess=test_cookie_value_123456", proxyUrl: "", nodeId: "n" },
+    allowedHostSet: new Set([HOST]),
+  });
+  const app = new Hono();
+  service.registerApiRoutes(app);
+
+  // First call fetches fresh
+  const r1 = await app.request("/api/muse/quota", { headers: { host: HOST } });
+  assert.equal(r1.headers.get("cache-control"), "no-store");
+  const j1 = await r1.json();
+  assert.equal(j1.ok, true);
+  assert.equal(j1.cached, false);
+  assert.equal(j1.quota.percentUsed, 78);
+  assert.equal(quotaCalls, 1);
+
+  // Second call hits cache
+  const j2 = await (await app.request("/api/muse/quota", { headers: { host: HOST } })).json();
+  assert.equal(j2.ok, true);
+  assert.equal(j2.cached, true);
+  assert.equal(quotaCalls, 1);
+
+  // refresh=1 bypasses cache
+  pct = 82;
+  const j3 = await (await app.request("/api/muse/quota?refresh=1", { headers: { host: HOST } })).json();
+  assert.equal(j3.ok, true);
+  assert.equal(j3.cached, false);
+  assert.equal(j3.quota.percentUsed, 82);
+  assert.equal(quotaCalls, 2);
+
+  // Status includes cached quota
+  const statusJson = await (await app.request("/api/muse/status", { headers: { host: HOST } })).json();
+  assert.equal(statusJson.quota.percentUsed, 82);
+
+  // Failure preserves stale quota
+  shouldFail = true;
+  const j4 = await (await app.request("/api/muse/quota?refresh=1", { headers: { host: HOST } })).json();
+  assert.equal(j4.ok, false);
+  assert.equal(j4.quota.percentUsed, 82);
+  assert.match(j4.error, /upstream error/);
+
+  // Saving new cookie invalidates cache
+  shouldFail = false;
+  pct = 12;
+  const saveRes = await app.request("/api/muse/config", {
+    method: "POST",
+    headers: { host: HOST, "content-type": "application/json" },
+    body: JSON.stringify({ cookie: "hatch_sess=rotated_cookie_value_999999" }),
+  });
+  assert.equal(saveRes.status, 200);
+  const j5 = await (await app.request("/api/muse/quota", { headers: { host: HOST } })).json();
+  assert.equal(j5.ok, true);
+  assert.equal(j5.cached, false);
+  assert.equal(j5.quota.percentUsed, 12);
+});
+
+test("muse-media: ingests valid PNG/MP4/PDF into attachments with 0600, rejects traversal/symlink/empty", async () => {
+  const attachRoot = mkdtempSync(path.join(tmpdir(), "muse-attach-test-"));
+  const stageDir = mkdtempSync(path.join(tmpdir(), "muse-media-"));
+  const outsideDir = mkdtempSync(path.join(tmpdir(), "muse-outside-"));
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const mp4Bytes = Buffer.from("0000ftypmp42data");
+  const pdfBytes = Buffer.from("%PDF-1.4\nhello");
+  const secretOutside = path.join(outsideDir, "secret.txt");
+  writeFileSync(secretOutside, "TOP_SECRET_DATA");
+
+  const pngPath = path.join(stageDir, "0_a_chart.png");
+  const mp4Path = path.join(stageDir, "1_b_clip.mp4");
+  const pdfPath = path.join(stageDir, "2_c_report.pdf");
+  const symPath = path.join(stageDir, "3_d_sym.png");
+  const emptyPath = path.join(stageDir, "4_e_empty.txt");
+  writeFileSync(pngPath, pngBytes);
+  writeFileSync(mp4Path, mp4Bytes);
+  writeFileSync(pdfPath, pdfBytes);
+  symlinkSync(secretOutside, symPath);
+  writeFileSync(emptyPath, Buffer.alloc(0));
+
+  try {
+    const events = [];
+    const transport = {
+      isConnected: () => true,
+      async reload() {},
+      async test() {
+        return { ok: true, vmIdPrefix: "aa", latencyMs: 10, error: null };
+      },
+      async runTurn(_req, cb) {
+        cb.onDelta?.("Đây là kết quả:");
+        cb.onMedia?.({ tempPath: pngPath, filename: "chart.png", mime: "image/png", kind: "image", label: "Chart" });
+        cb.onMedia?.({ tempPath: mp4Path, filename: "clip.mp4", mime: "video/mp4", kind: "video", label: "Clip" });
+        cb.onMedia?.({ tempPath: pdfPath, filename: "report.pdf", mime: "application/pdf", kind: "file", label: "Report" });
+        cb.onMedia?.({ tempPath: secretOutside, filename: "secret.txt", mime: "text/plain", kind: "file" });
+        cb.onMedia?.({ tempPath: symPath, filename: "sym.png", mime: "image/png", kind: "image" });
+        cb.onMedia?.({ tempPath: emptyPath, filename: "empty.txt", mime: "text/plain", kind: "file" });
+        return { threadId: "t-media", text: "Đây là kết quả:" };
+      },
+      close() {},
+    };
+
+    const service = new MuseService({
+      transport,
+      authConfig: { cookie: "hatch_sess=test_cookie_value_123456", proxyUrl: "", nodeId: "n" },
+      attachmentsDirResolver: (sid) => path.join(attachRoot, sid),
+    });
+
+    await service.runTurn({
+      sessionId: "s-media",
+      turnId: "t1",
+      node: "n",
+      base: "demo",
+      prompt: "tạo chart",
+      sf: { async fsRequest() { return { id: "1", ok: true }; } },
+      emit: (e) => events.push(e),
+      signal: AbortSignal.timeout(5_000),
+      writable: false,
+    });
+
+    const text = events.filter((e) => e.type === "text_delta").map((e) => e.delta).join("");
+    assert.match(text, /!\[Chart\]\(\/api\/sessions\/s-media\/attachments\/[a-f0-9]{8}-chart\.png\)/);
+    assert.match(text, /!\[Clip\]\(\/api\/sessions\/s-media\/attachments\/[a-f0-9]{8}-clip\.mp4\)/);
+    assert.match(text, /(?<!!)\[Report\]\(\/api\/sessions\/s-media\/attachments\/[a-f0-9]{8}-report\.pdf\)/);
+    assert.doesNotMatch(text, /secret\.txt|sym\.png|empty\.txt/);
+
+    const storedFiles = readdirSync(path.join(attachRoot, "s-media"));
+    assert.equal(storedFiles.length, 3);
+    for (const f of storedFiles) {
+      const mode = statSync(path.join(attachRoot, "s-media", f)).mode & 0o777;
+      assert.equal(mode, 0o600);
+    }
+
+    // Staged files unlinked; outside secret untouched
+    assert.equal(existsSync(pngPath), false);
+    assert.equal(existsSync(mp4Path), false);
+    assert.equal(existsSync(pdfPath), false);
+    assert.equal(existsSync(symPath), false);
+    assert.equal(existsSync(emptyPath), false);
+    assert.equal(readFileSync(secretOutside, "utf8"), "TOP_SECRET_DATA");
+  } finally {
+    rmSync(attachRoot, { recursive: true, force: true });
+    rmSync(stageDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
   }
 });

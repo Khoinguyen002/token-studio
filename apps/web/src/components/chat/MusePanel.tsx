@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { api } from "../../lib/api";
+import { api, type MuseQuotaSnapshot } from "../../lib/api";
 import { ModalShell } from "../ModalShell";
 import type { NotifyFn } from "../ToastViewport";
 import { Button } from "../ui/Button";
@@ -22,6 +22,187 @@ type BridgeApproval = NonNullable<
 >;
 
 export type MuseStatusPayload = Awaited<ReturnType<typeof api.museStatus>>;
+
+function formatMuseReset(unixSec?: number | null): string | null {
+  if (typeof unixSec !== "number" || !Number.isFinite(unixSec) || unixSec <= 0) return null;
+  const diffMs = unixSec * 1000 - Date.now();
+  if (diffMs <= 0) return "sắp reset";
+  const totalMin = Math.floor(diffMs / 60_000);
+  if (totalMin < 1) return "<1m";
+  const days = Math.floor(totalMin / 1440);
+  const hours = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  return `${mins}m`;
+}
+
+function quotaBarTone(remainingPct: number): string {
+  if (remainingPct >= 50) return "bg-emerald-400";
+  if (remainingPct >= 15) return "bg-amber-300";
+  return "bg-rose-400";
+}
+
+export function MuseQuotaBox({
+  quota,
+  loading,
+  error,
+  authConfigured = true,
+  onRefresh,
+  compact = false,
+}: {
+  quota: MuseQuotaSnapshot | null;
+  loading: boolean;
+  error?: string | null;
+  authConfigured?: boolean;
+  onRefresh: () => void;
+  compact?: boolean;
+}) {
+  const remainingPct = quota
+    ? Math.max(0, Math.min(100, Math.round(100 - quota.percentUsed)))
+    : null;
+  const resetLabel = formatMuseReset(quota?.resetsAt);
+  const hasTopup = Boolean(quota && typeof quota.topupTotal === "number" && quota.topupTotal > 0);
+  const topupRemPct =
+    quota && hasTopup
+      ? Math.max(0, Math.min(100, Math.round(100 - (quota.topupPercentUsed ?? 0))))
+      : null;
+
+  return (
+    <div
+      className={
+        compact
+          ? "mt-2 pt-2.5 border-t border-white/[0.06] px-2 space-y-2"
+          : "space-y-2.5 rounded-xl border border-white/[0.08] bg-agy-surface p-3"
+      }
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 truncate">
+            Hạn mức Muse
+          </span>
+          {quota?.tierName && (
+            <span
+              className={
+                quota.isPaid
+                  ? "shrink-0 rounded-full bg-emerald-400 px-2 py-0.5 text-[9.5px] font-semibold text-zinc-950"
+                  : "shrink-0 rounded-full bg-zinc-700 px-2 py-0.5 text-[9.5px] font-semibold text-zinc-100"
+              }
+            >
+              {quota.tierName}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onRefresh();
+          }}
+          disabled={loading || !authConfigured}
+          title="Làm mới hạn mức Muse"
+          aria-label="Làm mới hạn mức Muse"
+          className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-40"
+        >
+          <RefreshCw className={loading ? "w-3 h-3 animate-spin" : "w-3 h-3"} />
+        </button>
+      </div>
+
+      {!authConfigured ? (
+        <div className="text-[11px] text-zinc-500">Nạp Cookie để xem hạn mức.</div>
+      ) : quota ? (
+        <div className="space-y-2">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-2 text-[10.5px]">
+              <span className="text-zinc-400 truncate">
+                {quota.usageLabel || "Hạn mức tuần"}
+                {resetLabel && <span className="text-zinc-500"> · Reset {resetLabel}</span>}
+              </span>
+              <span
+                className={
+                  remainingPct !== null && remainingPct < 15
+                    ? "font-mono tabular-nums shrink-0 text-rose-300"
+                    : "font-mono tabular-nums shrink-0 text-zinc-200"
+                }
+              >
+                {quota.usageValueLabel || `${Math.round(quota.percentUsed)}% used`}
+              </span>
+            </div>
+            <div
+              className={
+                compact
+                  ? "h-1 w-full rounded-full bg-white/[0.07] overflow-hidden"
+                  : "h-1.5 w-full rounded-full bg-white/[0.07] overflow-hidden"
+              }
+            >
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${quotaBarTone(remainingPct ?? 0)}`}
+                style={{ width: `${remainingPct ?? 0}%` }}
+              />
+            </div>
+          </div>
+
+          {hasTopup && topupRemPct !== null && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                <span className="text-zinc-400 truncate">
+                  {quota.topupLabel || "Additional tokens"}
+                </span>
+                <span className="font-mono tabular-nums shrink-0 text-emerald-300">
+                  {quota.topupValueLabel || `${topupRemPct}% còn`}
+                </span>
+              </div>
+              <div
+                className={
+                  compact
+                    ? "h-1 w-full rounded-full bg-white/[0.07] overflow-hidden"
+                    : "h-1.5 w-full rounded-full bg-white/[0.07] overflow-hidden"
+                }
+              >
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${quotaBarTone(topupRemPct)}`}
+                  style={{ width: `${topupRemPct}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {error && <div className="text-[10px] text-rose-300 truncate">{error}</div>}
+        </div>
+      ) : loading ? (
+        <div className="text-[11px] text-zinc-500">Đang kiểm tra hạn mức…</div>
+      ) : error ? (
+        <div className="flex items-center justify-between gap-2 text-[10.5px] text-rose-300">
+          <span className="truncate">{error}</span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onRefresh();
+            }}
+            className="shrink-0 text-amber-200 hover:text-amber-100"
+          >
+            Thử lại
+          </button>
+        </div>
+      ) : (
+        <div className="flex items-center justify-between gap-2 text-[10.5px] text-zinc-500">
+          <span>Chưa có dữ liệu hạn mức</span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onRefresh();
+            }}
+            className="text-amber-200 hover:text-amber-100"
+          >
+            Tải
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 
 function buildConnectorSetupPrompt(endpointUrl: string): string {
   return [
@@ -209,6 +390,9 @@ export function MuseSettingsCard({
   const [busyAction, setBusyAction] = useState<"save" | "test" | "reveal" | "rotate" | "revoke" | null>(null);
   const [copiedKey, setCopiedKey] = useState<"url" | "token" | "prompt" | null>(null);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [quota, setQuota] = useState<MuseQuotaSnapshot | null>(null);
+  const [quotaLoading, setQuotaLoading] = useState(false);
+  const [quotaError, setQuotaError] = useState<string | null>(null);
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
 
@@ -216,11 +400,31 @@ export function MuseSettingsCard({
     if (status) onStatusChangeRef.current?.(status);
   }, [status]);
 
-  const loadStatus = async () => {
+  const loadQuota = async (force = false) => {
+    setQuotaLoading(true);
+    setQuotaError(null);
+    try {
+      const res = await api.museQuota(force);
+      if (res.quota) setQuota(res.quota);
+      if (!res.ok) {
+        setQuotaError(res.error || "Không tải được hạn mức Muse.");
+      }
+    } catch (err) {
+      setQuotaError(err instanceof Error ? err.message : "Không tải được hạn mức Muse.");
+    } finally {
+      setQuotaLoading(false);
+    }
+  };
+
+  const loadStatus = async (fetchQuotaIfConfigured = false) => {
     setLoading(true);
     try {
       const next = await api.museStatus();
       setStatus(next);
+      if (next.quota) setQuota(next.quota);
+      if (fetchQuotaIfConfigured && next.authConfigured) {
+        void loadQuota(false);
+      }
     } catch (err) {
       onNotify(
         err instanceof Error ? err.message : "Không tải được trạng thái Muse.",
@@ -238,7 +442,8 @@ export function MuseSettingsCard({
     setProxyInput("");
     setProxyDirty(false);
     setTestResult(null);
-    void loadStatus();
+    setQuotaError(null);
+    void loadStatus(true);
   }, [active]);
 
   const copyText = async (key: "url" | "token" | "prompt", value: string, label: string) => {
@@ -267,7 +472,11 @@ export function MuseSettingsCard({
       setProxyInput("");
       setProxyDirty(false);
       onNotify("Đã lưu cấu hình Muse (mode 0600) và reload worker.", "success");
-      await loadStatus();
+      setQuota(null);
+      await loadStatus(false);
+      if (body.cookie || status?.authConfigured) {
+        void loadQuota(true);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Không lưu được cấu hình.", "error");
     } finally {
@@ -398,6 +607,14 @@ export function MuseSettingsCard({
           </Button>
         </div>
       )}
+
+      <MuseQuotaBox
+        quota={quota}
+        loading={quotaLoading}
+        error={quotaError}
+        authConfigured={Boolean(status?.authConfigured)}
+        onRefresh={() => void loadQuota(true)}
+      />
 
       {/* Section 1: Noise-XX WS Worker */}
       <section className="space-y-3 rounded-xl border border-white/[0.08] bg-agy-surface p-3">

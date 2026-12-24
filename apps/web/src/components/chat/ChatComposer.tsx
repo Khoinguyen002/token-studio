@@ -99,7 +99,8 @@ import {
   resolveOpenAiCompatProfile,
   resolveOpenAiCompatProfileModels,
 } from "../../lib/defaultModel";
-import { MusePanel, MuseSetupModal, type MuseStatusPayload } from "./MusePanel";
+import { MusePanel, MuseQuotaBox, MuseSetupModal, type MuseStatusPayload } from "./MusePanel";
+import type { MuseQuotaSnapshot } from "../../lib/api";
 import { api, buildApiAssetUrl } from "../../lib/api";
 import { guardClickAfterDismiss } from "../../lib/click-guard";
 import { cn } from "../../lib/cn";
@@ -657,11 +658,31 @@ export const ChatComposer = memo(function ChatComposer({
   const [museSetupOpen, setMuseSetupOpen] = useState(false);
   const [museStatus, setMuseStatus] = useState<MuseStatusPayload | null>(null);
   const [museStatusLoading, setMuseStatusLoading] = useState(false);
+  const [museQuota, setMuseQuota] = useState<MuseQuotaSnapshot | null>(null);
+  const [museQuotaLoading, setMuseQuotaLoading] = useState(false);
+  const [museQuotaError, setMuseQuotaError] = useState<string | null>(null);
+  const refreshMuseQuota = (force = false) => {
+    setMuseQuotaLoading(true);
+    setMuseQuotaError(null);
+    api
+      .museQuota(force)
+      .then((res) => {
+        if (res.quota) setMuseQuota(res.quota);
+        if (!res.ok) setMuseQuotaError(res.error || "Không tải được hạn mức Muse.");
+      })
+      .catch((err) => {
+        setMuseQuotaError(err instanceof Error ? err.message : "Không tải được hạn mức Muse.");
+      })
+      .finally(() => setMuseQuotaLoading(false));
+  };
   const refreshMuseStatus = () => {
     setMuseStatusLoading(true);
     api
       .museStatus()
-      .then((res) => setMuseStatus(res))
+      .then((res) => {
+        setMuseStatus(res);
+        if (res.quota) setMuseQuota(res.quota);
+      })
       .catch(() => {
         // keep prior status
       })
@@ -670,6 +691,7 @@ export const ChatComposer = memo(function ChatComposer({
   useEffect(() => {
     if (isModelModalOpen && modelTab === "muse") {
       refreshMuseStatus();
+      refreshMuseQuota(false);
     }
   }, [isModelModalOpen, modelTab]);
   const lastTurn =
@@ -3998,13 +4020,17 @@ export const ChatComposer = memo(function ChatComposer({
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   refreshMuseStatus();
+                                  refreshMuseQuota(true);
                                 }}
-                                disabled={museStatusLoading}
-                                title="Kiểm tra lại trạng thái Muse"
+                                disabled={museStatusLoading || museQuotaLoading}
+                                title="Kiểm tra lại trạng thái & hạn mức Muse"
                                 className="p-0.5 rounded text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
                               >
                                 <RefreshCw
-                                  className={cn("w-3 h-3", museStatusLoading && "animate-spin")}
+                                  className={cn(
+                                    "w-3 h-3",
+                                    (museStatusLoading || museQuotaLoading) && "animate-spin",
+                                  )}
                                 />
                               </button>
                             </div>
@@ -4067,6 +4093,15 @@ export const ChatComposer = memo(function ChatComposer({
                                   </span>
                                 </Button>
                               </div>
+
+                              <MuseQuotaBox
+                                compact
+                                quota={museQuota}
+                                loading={museQuotaLoading}
+                                error={museQuotaError}
+                                authConfigured={Boolean(museStatus?.authConfigured)}
+                                onRefresh={() => refreshMuseQuota(true)}
+                              />
 
                               <div className="mt-2 pt-2.5 border-t border-white/[0.06] px-2 space-y-1.5 text-[11px]">
                                 <div className="flex items-center justify-between gap-2">

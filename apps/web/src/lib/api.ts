@@ -291,6 +291,24 @@ export interface EgressProxyProbeResponse {
   error?: string;
 }
 
+export interface MuseQuotaSnapshot {
+  tierId: string | null;
+  tierName: string | null;
+  isPaid: boolean;
+  percentUsed: number;
+  quotaStatus: string | null;
+  resetsAt: number | null;
+  usageLabel: string | null;
+  usageValueLabel: string | null;
+  topupLabel: string | null;
+  topupValueLabel: string | null;
+  topupBalance: number | null;
+  topupTotal: number | null;
+  topupPercentUsed: number | null;
+  renewsAt: number | null;
+  fetchedAt: number;
+}
+
 export const api = {
   museApprovals: (session: string) =>
     requestJson<{
@@ -318,6 +336,7 @@ export const api = {
       proxyConfigured: boolean;
       proxyHost: string | null;
       workerConnected: boolean;
+      quota?: MuseQuotaSnapshot | null;
       lease: {
         active: boolean;
         sessionId?: string;
@@ -328,6 +347,13 @@ export const api = {
         inFlightMcpCalls?: number;
       };
     }>("/api/muse/status"),
+  museQuota: (refresh = false) =>
+    requestJson<{
+      ok: boolean;
+      quota: MuseQuotaSnapshot | null;
+      cached: boolean;
+      error: string | null;
+    }>(refresh ? "/api/muse/quota?refresh=1" : "/api/muse/quota"),
   museRevealToken: () =>
     requestJson<{ token: string; tokenFingerprint: string }>("/api/muse/token/reveal", {
       method: "POST",

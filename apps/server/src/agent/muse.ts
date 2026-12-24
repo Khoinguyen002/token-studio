@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto, { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -15,6 +16,7 @@ import { isLikelyBinaryBuffer, resolveNodeScopedPath } from "../nodes/paths.js";
 import type { SfClient } from "../nodes/sf-client.js";
 import { isAllowedHost, isAllowedOrigin, safeTokenEquals } from "../routes/deps.js";
 import { sha256 } from "../workspace/fs.js";
+import { ensureAttachmentsDir } from "../workspace/security.js";
 import {
   assertPromptNoSecrets,
   computeRedactedLineSet,
@@ -46,6 +48,9 @@ const MAX_TRACE_OUTPUT_CHARS = 12_000;
 const MAX_DIFF_RAW_BYTES = 512 * 1024;
 const MAX_GREP_VERIFY_FILES = 50;
 const DEFAULT_CANCEL_ACK_TIMEOUT_MS = 6_000;
+const QUOTA_CACHE_TTL_MS = 5 * 60_000;
+const QUOTA_TIMEOUT_MS = 45_000;
+const MAX_MUSE_MEDIA_BYTES = 25 * 1024 * 1024;
 const GIT_LOG_FORMAT = "--pretty=format:%H%x1f%P%x1f%h%x1f%an%x1f%at%x1f%s%x1f%D";
 
 export const MUSE_TOOL_NAMES = [
@@ -409,16 +414,45 @@ export interface MuseAuthConfig {
   nodeId: string;
 }
 
+export interface MuseQuotaSnapshot {
+  tierId: string | null;
+  tierName: string | null;
+  isPaid: boolean;
+  percentUsed: number;
+  quotaStatus: string | null;
+  resetsAt: number | null;
+  usageLabel: string | null;
+  usageValueLabel: string | null;
+  topupLabel: string | null;
+  topupValueLabel: string | null;
+  topupBalance: number | null;
+  topupTotal: number | null;
+  topupPercentUsed: number | null;
+  renewsAt: number | null;
+  fetchedAt: number;
+}
+
+export interface MuseMediaItem {
+  tempPath: string;
+  filename: string;
+  mime?: string | null;
+  kind?: string | null;
+  label?: string | null;
+  bytes?: number;
+}
+
 export interface MuseTurnTransportCallbacks {
   onThread?: (threadId: string) => void;
   onStatus?: (text: string) => void;
   onDelta?: (delta: string) => void;
+  onMedia?: (item: MuseMediaItem) => void;
 }
 
 export interface MuseTransport {
   isConnected(): boolean;
   reload(): Promise<void>;
   test(): Promise<{ ok: boolean; vmIdPrefix?: string | null; latencyMs?: number; error?: string | null }>;
+  quota?(): Promise<{ ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }>;
   runTurn(
     req: { threadId?: string | null; title?: string | null; prompt: string; signal: AbortSignal },
     cb: MuseTurnTransportCallbacks,
@@ -439,6 +473,13 @@ type WorkerEvent = {
   vmIdPrefix?: string | null;
   latencyMs?: number;
   error?: string | null;
+  quota?: MuseQuotaSnapshot | null;
+  tempPath?: string;
+  filename?: string;
+  mime?: string | null;
+  kind?: string | null;
+  label?: string | null;
+  bytes?: number;
 };
 
 export class PythonMuseWorkerTransport implements MuseTransport {
@@ -452,6 +493,10 @@ export class PythonMuseWorkerTransport implements MuseTransport {
   private readyPromise: Promise<void> | null = null;
   private pendingTest: ((res: { ok: boolean; vmIdPrefix?: string | null; latencyMs?: number; error?: string | null }) => void) | null = null;
   private pendingReload: (() => void) | null = null;
+  private pendingQuotas = new Map<
+    string,
+    (res: { ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }) => void
+  >();
   private activeTurn: {
     reqId: string;
     cb: MuseTurnTransportCallbacks;
@@ -545,6 +590,21 @@ export class PythonMuseWorkerTransport implements MuseTransport {
         });
         return;
       }
+      if (ev.type === "quota_result") {
+        const key = ev.reqId && this.pendingQuotas.has(ev.reqId)
+          ? ev.reqId
+          : this.pendingQuotas.keys().next().value;
+        if (key) {
+          const fn = this.pendingQuotas.get(key);
+          this.pendingQuotas.delete(key);
+          fn?.({
+            ok: Boolean(ev.ok),
+            quota: ev.quota ?? null,
+            error: ev.error ?? null,
+          });
+        }
+        return;
+      }
       const turn = this.activeTurn;
       if (!turn || (ev.reqId && ev.reqId !== turn.reqId)) return;
       if (ev.type === "cancelled") {
@@ -561,6 +621,15 @@ export class PythonMuseWorkerTransport implements MuseTransport {
       } else if (ev.type === "delta" && typeof ev.delta === "string") {
         this.connected = true;
         turn.cb.onDelta?.(ev.delta);
+      } else if (ev.type === "media" && typeof ev.tempPath === "string") {
+        turn.cb.onMedia?.({
+          tempPath: ev.tempPath,
+          filename: typeof ev.filename === "string" && ev.filename ? ev.filename : "attachment",
+          mime: typeof ev.mime === "string" ? ev.mime : null,
+          kind: typeof ev.kind === "string" ? ev.kind : null,
+          label: typeof ev.label === "string" ? ev.label : null,
+          bytes: typeof ev.bytes === "number" ? ev.bytes : undefined,
+        });
       } else if (ev.type === "done") {
         this.connected = true;
         this.activeTurn = null;
@@ -597,6 +666,11 @@ export class PythonMuseWorkerTransport implements MuseTransport {
         const fn = this.pendingReload;
         this.pendingReload = null;
         fn();
+      }
+      if (this.pendingQuotas.size > 0) {
+        const fns = [...this.pendingQuotas.values()];
+        this.pendingQuotas.clear();
+        for (const fn of fns) fn({ ok: false, quota: null, error: "Muse worker exited unexpectedly." });
       }
       if (this.activeTurn) {
         const t = this.activeTurn;
@@ -661,6 +735,31 @@ export class PythonMuseWorkerTransport implements MuseTransport {
         this.send({ cmd: "test" });
       } catch (err) {
         done({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+  }
+
+  async quota(): Promise<{ ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }> {
+    await this.ensureProc();
+    const reqId = randomUUID();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingQuotas.has(reqId)) {
+          this.pendingQuotas.delete(reqId);
+          resolve({ ok: false, quota: null, error: "Kiểm tra hạn mức Muse quá thời gian." });
+        }
+      }, QUOTA_TIMEOUT_MS);
+      timer.unref?.();
+      const done = (res: { ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }) => {
+        clearTimeout(timer);
+        resolve(res);
+      };
+      this.pendingQuotas.set(reqId, done);
+      try {
+        this.send({ cmd: "quota", reqId });
+      } catch (err) {
+        this.pendingQuotas.delete(reqId);
+        done({ ok: false, quota: null, error: err instanceof Error ? err.message : String(err) });
       }
     });
   }
@@ -778,6 +877,11 @@ export class PythonMuseWorkerTransport implements MuseTransport {
       this.pendingReload = null;
       fn();
     }
+    if (this.pendingQuotas.size > 0) {
+      const fns = [...this.pendingQuotas.values()];
+      this.pendingQuotas.clear();
+      for (const fn of fns) fn({ ok: false, quota: null, error: "Muse worker closed." });
+    }
     if (this.activeTurn) {
       const t = this.activeTurn;
       this.activeTurn = null;
@@ -795,6 +899,69 @@ export interface MuseServiceOptions {
   allowedHostSet?: ReadonlySet<string>;
   redactContext?: RedactContext;
   loggerBus?: LoggerBus;
+  attachmentsDirResolver?: (sessionId: string) => string;
+}
+
+const INLINE_MEDIA_EXTS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+  ".mp4",
+  ".webm",
+  ".mov",
+  ".m4v",
+  ".mp3",
+  ".wav",
+  ".ogg",
+  ".m4a",
+]);
+
+function detectImageExt(buf: Buffer): string | null {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return ".png";
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return ".jpg";
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return ".webp";
+  }
+  if (buf.length >= 6) {
+    const hdr = buf.subarray(0, 6).toString("ascii");
+    if (hdr === "GIF87a" || hdr === "GIF89a") return ".gif";
+  }
+  return null;
+}
+
+function extFromMime(mime?: string | null): string | null {
+  const clean = mime?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!clean) return null;
+  const map: Record<string, string> = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+    "audio/ogg": ".ogg",
+    "audio/mp4": ".m4a",
+    "application/pdf": ".pdf",
+    "application/json": ".json",
+    "text/plain": ".txt",
+    "text/csv": ".csv",
+    "text/html": ".html",
+    "application/zip": ".zip",
+  };
+  return map[clean] ?? null;
 }
 
 export interface MuseRunInput {
@@ -871,6 +1038,7 @@ export class MuseService {
   private readonly allowedHostSet?: ReadonlySet<string>;
   private readonly redactContext?: RedactContext;
   private readonly loggerBus?: LoggerBus;
+  private readonly attachmentsDirResolver: (sessionId: string) => string;
   private readonly transport: MuseTransport;
   private token: string;
   private authConfig: MuseAuthConfig;
@@ -878,6 +1046,13 @@ export class MuseService {
   private readonly slotSemaphore = new ConcurrencySemaphore(1);
   private activeLease: MuseLease | null = null;
   private approvalQueue: Array<{ sessionId: string; item: ApprovalItem }> = [];
+  private quotaCache: { data: MuseQuotaSnapshot; expiresAt: number } | null = null;
+  private quotaInFlight: Promise<{
+    ok: boolean;
+    quota: MuseQuotaSnapshot | null;
+    cached: boolean;
+    error: string | null;
+  }> | null = null;
 
   constructor(opts: MuseServiceOptions = {}) {
     this.sfFallback = opts.sf;
@@ -885,6 +1060,7 @@ export class MuseService {
     this.allowedHostSet = opts.allowedHostSet;
     this.redactContext = opts.redactContext;
     this.loggerBus = opts.loggerBus;
+    this.attachmentsDirResolver = opts.attachmentsDirResolver ?? ensureAttachmentsDir;
     this.token = opts.token?.trim() || this.loadOrCreateToken();
     this.authConfig = this.loadAuthConfig(opts.authConfig);
     this.transport =
@@ -944,6 +1120,131 @@ export class MuseService {
     const filePath = this.getAuthFilePath();
     if (filePath) safeWriteJson0600(filePath, next);
     this.authConfig = next;
+    if (patch.cookie !== undefined || patch.proxyUrl !== undefined) {
+      this.quotaCache = null;
+    }
+  }
+
+  async getQuota(forceRefresh = false): Promise<{
+    ok: boolean;
+    quota: MuseQuotaSnapshot | null;
+    cached: boolean;
+    error: string | null;
+  }> {
+    if (!this.isConfigured()) {
+      return { ok: false, quota: null, cached: false, error: "Chưa cấu hình Cookie Muse." };
+    }
+    if (!forceRefresh && this.quotaCache && Date.now() < this.quotaCache.expiresAt) {
+      return { ok: true, quota: this.quotaCache.data, cached: true, error: null };
+    }
+    if (!this.transport.quota) {
+      return {
+        ok: false,
+        quota: this.quotaCache?.data ?? null,
+        cached: false,
+        error: "Muse transport does not support quota lookup.",
+      };
+    }
+    if (!this.quotaInFlight) {
+      this.quotaInFlight = this.transport
+        .quota()
+        .then((res) => {
+          if (res.ok && res.quota) {
+            this.quotaCache = { data: res.quota, expiresAt: Date.now() + QUOTA_CACHE_TTL_MS };
+            return { ok: true, quota: res.quota, cached: false, error: null };
+          }
+          return {
+            ok: false,
+            quota: this.quotaCache?.data ?? null,
+            cached: false,
+            error: this.sanitizeMsg(res.error || "Không lấy được hạn mức Muse."),
+          };
+        })
+        .catch((err) => ({
+          ok: false,
+          quota: this.quotaCache?.data ?? null,
+          cached: false,
+          error: this.sanitizeMsg(err instanceof Error ? err.message : String(err)),
+        }))
+        .finally(() => {
+          this.quotaInFlight = null;
+        });
+    }
+    return this.quotaInFlight;
+  }
+
+  private isAllowedStagePath(tempPath: string): string | null {
+    if (typeof tempPath !== "string" || !tempPath) return null;
+    const resolved = path.resolve(tempPath);
+    const tmpRoot = path.resolve(os.tmpdir());
+    const prefix = path.join(tmpRoot, "muse-media-");
+    if (!resolved.startsWith(prefix)) return null;
+    const rel = resolved.slice(tmpRoot.length + 1);
+    const parts = rel.split(path.sep);
+    if (parts.length !== 2 || !parts[0]?.startsWith("muse-media-") || !parts[1]) return null;
+    return resolved;
+  }
+
+  private cleanupStagedFile(resolvedPath: string): void {
+    try {
+      fs.unlinkSync(resolvedPath);
+    } catch {
+      // ignore
+    }
+    try {
+      const parent = path.dirname(resolvedPath);
+      if (fs.readdirSync(parent).length === 0) {
+        fs.rmdirSync(parent);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private ingestStagedMedia(sessionId: string, item: MuseMediaItem): string | null {
+    const resolvedTemp = this.isAllowedStagePath(item.tempPath);
+    if (!resolvedTemp) return null;
+    let buf: Buffer | null = null;
+    try {
+      const stat = fs.lstatSync(resolvedTemp);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_MUSE_MEDIA_BYTES) {
+        return null;
+      }
+      buf = fs.readFileSync(resolvedTemp);
+    } catch {
+      return null;
+    } finally {
+      this.cleanupStagedFile(resolvedTemp);
+    }
+    if (!buf || buf.byteLength <= 0 || buf.byteLength > MAX_MUSE_MEDIA_BYTES) return null;
+
+    const magicExt = detectImageExt(buf);
+    const mimeExt = extFromMime(item.mime);
+    const rawBase = path.basename(item.filename || "muse-file");
+    const cleaned = rawBase.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "").slice(0, 70) || "muse-file";
+    const curExt = path.extname(cleaned).toLowerCase();
+    let finalBase = cleaned;
+    if (magicExt && curExt !== magicExt && !(magicExt === ".jpg" && curExt === ".jpeg")) {
+      finalBase = `${curExt ? cleaned.slice(0, -curExt.length) : cleaned}${magicExt}`;
+    } else if (!curExt && mimeExt) {
+      finalBase = `${cleaned}${mimeExt}`;
+    }
+
+    const dir = this.attachmentsDirResolver(sessionId);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const storedName = `${crypto.randomBytes(4).toString("hex")}-${finalBase}`;
+    fs.writeFileSync(path.join(dir, storedName), buf, { mode: 0o600 });
+
+    const url = `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(storedName)}`;
+    const caption =
+      (item.label || item.filename || finalBase)
+        .replace(/[\r\n\[\]()]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 160) || finalBase;
+    const finalExt = path.extname(finalBase).toLowerCase();
+    const isInline = INLINE_MEDIA_EXTS.has(finalExt) || item.kind === "image" || item.kind === "video" || item.kind === "audio";
+    return isInline ? `![${caption}](${url})` : `[${caption}](${url})`;
   }
 
   rotateToken(): string {
@@ -1034,6 +1335,7 @@ export class MuseService {
         proxyConfigured: Boolean(this.authConfig.proxyUrl),
         proxyHost: parseProxyHost(this.authConfig.proxyUrl),
         workerConnected: this.transport.isConnected(),
+        quota: this.quotaCache?.data ?? null,
         lease: isLive && lease
           ? {
               active: true,
@@ -1046,6 +1348,13 @@ export class MuseService {
             }
           : { active: false },
       });
+    });
+
+    app.get("/api/muse/quota", async (c) => {
+      const refresh = c.req.query("refresh");
+      const force = refresh === "1" || refresh === "true";
+      const res = await this.getQuota(force);
+      return jsonNoStore(c, res);
     });
 
     app.post("/api/muse/token/reveal", (c) => {
@@ -1245,6 +1554,7 @@ export class MuseService {
       };
 
       const redactor = new StreamingRedactor(this.redactContext);
+      const stagedMediaMarkdown: string[] = [];
       let resolvedThreadId: string | null = input.externalSessionId ?? null;
 
       try {
@@ -1286,6 +1596,15 @@ export class MuseService {
                 });
               }
             },
+            onMedia: (item) => {
+              if (leaseSignal.aborted) {
+                const safePath = this.isAllowedStagePath(item.tempPath);
+                if (safePath) this.cleanupStagedFile(safePath);
+                return;
+              }
+              const md = this.ingestStagedMedia(input.sessionId, item);
+              if (md) stagedMediaMarkdown.push(md);
+            },
           },
         );
 
@@ -1298,6 +1617,15 @@ export class MuseService {
             turnId: input.turnId,
             type: "text_delta",
             delta: tail,
+            blockId: input.turnId,
+          });
+        }
+        if (stagedMediaMarkdown.length > 0 && !leaseSignal.aborted) {
+          input.emit({
+            sessionId: input.sessionId,
+            turnId: input.turnId,
+            type: "text_delta",
+            delta: `\n\n${stagedMediaMarkdown.join("\n\n")}`,
             blockId: input.turnId,
           });
         }

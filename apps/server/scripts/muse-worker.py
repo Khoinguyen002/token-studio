@@ -5,12 +5,17 @@ Communicates over NDJSON stdin/stdout. Uses muse-cli==0.3.35 primitives with a
 central stream-ID multiplexer so chat.subscribe, chat.stream, session ops, and
 chat.cancel share one persistent WebSocket connection.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
+import mimetypes
 import os
 import queue as queue_mod
+import re
 import secrets
+import shutil
 import struct
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -20,6 +25,10 @@ from curl_cffi import requests as rq
 from curl_cffi.requests.exceptions import CurlError
 from curl_cffi.requests.websockets import CurlWsFlag, WebSocketTimeout
 from muse_cli import gateway as gw
+try:
+    from muse_cli import cli as muse_cli_mod
+except Exception:  # pragma: no cover
+    muse_cli_mod = None
 
 try:
     from noise.connection import Keypair, NoiseConnection
@@ -28,6 +37,401 @@ except ImportError as exc:  # pragma: no cover
 
 AUTH_FILE = os.environ.get("MUSE_AUTH_FILE", "/var/lib/token-studio/muse-auth.json")
 CHROME_SEC_CH_UA = '"Chromium";v="153", "Not=A?Brand";v="24"'
+QUOTA_ORIGIN = "https://muse.ai"
+MAX_MEDIA_PER_TURN = 6
+MAX_MEDIA_BYTES = 25 * 1024 * 1024
+_CHUNK_PATH_RE = re.compile(r"static/(?:immutable/)?chunks/[\w~.-]+\.js")
+_ACTION_ID_RE = re.compile(r'"([0-9a-f]{40,})",[^"]{0,200}"fetchSubscriptionAction"')
+_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+_WIDGET_PLACEHOLDER_RE = re.compile(r"[ \t]*\[\[?hatch_widget:[^\]\s]+\]\]?")
+_SANDBOX_RE = re.compile(r"sandbox://[^\s)\]'\"<>]+")
+_STAGE_PREFIX = "muse-media-"
+
+
+def _action_cache_path():
+    auth_file = os.environ.get("MUSE_AUTH_FILE", AUTH_FILE)
+    return os.path.join(os.path.dirname(os.path.abspath(auth_file)), "muse-action-id.json")
+
+
+def _cleanup_stale_media_dirs(max_age_sec=900):
+    root = tempfile.gettempdir()
+    cutoff = time.time() - max_age_sec
+    try:
+        for name in os.listdir(root):
+            if not name.startswith(_STAGE_PREFIX):
+                continue
+            p = os.path.join(root, name)
+            try:
+                if os.path.isdir(p) and os.path.getmtime(p) < cutoff:
+                    shutil.rmtree(p, ignore_errors=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _plain(s):
+    if not isinstance(s, str):
+        return ""
+    return s.replace("\u2068", "").replace("\u2069", "").strip()
+
+
+def _extract_card(p):
+    """Map a delta.presentation payload to a compact card dict, or None."""
+    if not isinstance(p, dict):
+        return None
+    kind = p.get("kind")
+    d = p.get("data") if isinstance(p.get("data"), dict) else {}
+    shown = _plain(p.get("display_text"))
+    link = _LINK_RE.search(shown) or _LINK_RE.search(_plain(p.get("fallback_text")))
+    title, subtitle, url, status = (link.group(1) if link else shown), None, None, None
+    if kind == "external_link":
+        raw_url = d.get("url")
+        url = raw_url if isinstance(raw_url, str) and raw_url else (link.group(2) if link else None)
+    elif kind == "internal_link_action_card":
+        title = _plain(d.get("title")) or title
+        subtitle = _plain(d.get("subtitle")) or None
+        inner = d.get("data") if isinstance(d.get("data"), dict) else {}
+        raw_url = inner.get("url")
+        url = raw_url if isinstance(raw_url, str) and raw_url else (link.group(2) if link else None)
+    elif kind == "space_build_completed":
+        title = shown or title
+        subtitle = _plain(d.get("summary"))
+        if title and subtitle.startswith(title):
+            subtitle = subtitle[len(title):].lstrip(" \u2014-–:,.")
+        subtitle = subtitle or None
+        url = link.group(2) if link else None
+    elif kind == "browser_task":
+        site = d.get("current_site") if isinstance(d.get("current_site"), dict) else {}
+        if d.get("activity_title_source") == "state":
+            shown = _plain(site.get("page_title"))
+        title = shown or "Browser task"
+        subtitle = _plain(site.get("domain")) or None
+        raw_status = d.get("display_state") or (d.get("status") or "").lower()
+        status = _plain(raw_status) or None
+    else:
+        head, _, rest = shown.partition("\n")
+        title, subtitle = (head.strip(), rest.strip() or None) if head.strip() else (title, None)
+        if not url and link:
+            url = link.group(2)
+    if not title and not url:
+        return None
+    if url and not url.startswith(("https://", "http://")):
+        url = None
+    return {
+        "id": p.get("id"),
+        "kind": kind,
+        "title": title,
+        "subtitle": subtitle,
+        "url": url or None,
+        "status": status,
+    }
+
+
+def _clean_md_label(val):
+    if not isinstance(val, str):
+        return ""
+    return re.sub(r"\s+", " ", val.replace("[", "").replace("]", "")).strip()
+
+
+def _format_card_markdown(card, existing_text=""):
+    if not isinstance(card, dict):
+        return None
+    kind = card.get("kind")
+    title = _clean_md_label(card.get("title") or "")
+    subtitle = _clean_md_label(card.get("subtitle") or "")
+    url = card.get("url")
+    if isinstance(url, str) and not url.startswith(("https://", "http://")):
+        url = None
+    status = _clean_md_label(card.get("status") or "")
+
+    if kind == "external_link":
+        if url and url in existing_text:
+            return None
+        if url:
+            label = title or url
+            return f"> [{label}]({url})"
+        return f"> {title}" if title else None
+
+    if kind in ("internal_link_action_card", "space_build_completed"):
+        if url and url in existing_text and not subtitle:
+            return None
+        base = f"**[{title or url}]({url})**" if url else f"**{title}**"
+        if subtitle and subtitle != title:
+            base += f" — {subtitle}"
+        return f"> {base}" if (title or url) else None
+
+    if kind == "browser_task":
+        parts = [f"**{title or 'Browser task'}**"]
+        if subtitle:
+            parts.append(f"({subtitle})")
+        if status:
+            parts.append(f"· {status}")
+        return "> " + " ".join(parts)
+
+    if url and url in existing_text and not subtitle:
+        return None
+    head = f"[{title or url}]({url})" if url else title
+    if not head:
+        return None
+    return f"> {head} — {subtitle}" if subtitle else f"> {head}"
+
+
+def _extract_options(p):
+    """Extract quick-reply option lists attached to a message payload."""
+    if not isinstance(p, dict):
+        return []
+    out = []
+    for w in p.get("widgets") or []:
+        if not isinstance(w, dict) or w.get("kind") != "option":
+            continue
+        opts = [o.strip() for o in ((w.get("data") or {}).get("options") or []) if isinstance(o, str) and o.strip()]
+        if opts:
+            out.append(opts)
+    return out
+
+
+def _extract_resources(ev):
+    """Extract downloadable sandbox:// or /media/raw/ resources from a Muse event."""
+    if not isinstance(ev, dict):
+        return []
+    found = {}
+
+    def add(item, kind="resource"):
+        if isinstance(item, str):
+            item = {"path": item}
+        if not isinstance(item, dict):
+            return
+        ref = item.get("path") or (item.get("variants") or {}).get("original")
+        if not isinstance(ref, str) or not ref:
+            return
+        if not (ref.startswith("sandbox://") or "/media/raw/" in ref):
+            return
+        if item.get("missing"):
+            return
+        rec = found.setdefault(ref, {"path": ref})
+        rec.setdefault("kind", kind)
+        for k in ("mime", "byte_len", "label", "variants"):
+            if item.get(k) is not None and k not in rec:
+                rec[k] = item[k]
+
+    if muse_cli_mod is not None and hasattr(muse_cli_mod, "event_resources"):
+        try:
+            for r in muse_cli_mod.event_resources(ev) or []:
+                add(r, r.get("kind") or "resource")
+        except Exception:
+            pass
+
+    p = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+    data = p.get("data") if isinstance(p.get("data"), dict) else {}
+    for key in ("images", "videos", "audio", "files", "attachments"):
+        val = data.get(key)
+        if isinstance(val, list):
+            for item in val:
+                add(item, key.rstrip("s") or "file")
+    for src in (ev.get("resources"), p.get("resources")):
+        for item in src or []:
+            add(item, "resource")
+    for text in (p.get("fallback_text"), data.get("fallback_text"), p.get("display_text"), p.get("content")):
+        if isinstance(text, str):
+            for m in _SANDBOX_RE.findall(text):
+                add(m, "link")
+    return list(found.values())
+
+
+def _is_signed_out_response(resp):
+    if resp.status_code in (401, 403):
+        return True
+    loc = resp.headers.get("location", "") or ""
+    if loc.startswith("https://auth.muse.ai/"):
+        return True
+    normalized = (resp.text or "").replace('\\"', '"')
+    return '"prelude":{"user":{"kind":"loggedOut"' in normalized
+
+
+def _parse_subscription_response(body_text):
+    sub = None
+    for line in (body_text or "").splitlines():
+        m = re.match(r"^[0-9a-f]+:(\{.*\})\s*$", line)
+        if not m:
+            continue
+        try:
+            row = json.loads(m.group(1))
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("success") is True:
+            sub = row.get("subscription")
+    if not isinstance(sub, dict):
+        raise ValueError("Unexpected muse.ai subscription response")
+    usage = sub.get("usage") if isinstance(sub.get("usage"), dict) else {}
+    pct_raw = usage.get("percentUsed")
+    if not isinstance(pct_raw, (int, float)) or isinstance(pct_raw, bool):
+        raise ValueError("Unexpected muse.ai usage payload")
+    tier = sub.get("tier") if isinstance(sub.get("tier"), dict) else {}
+    agreement = sub.get("agreement") if isinstance(sub.get("agreement"), dict) else {}
+    topup_bal = sub.get("topupBalance")
+    topup_tot = sub.get("topupTotal")
+    topup_pct = None
+    if isinstance(topup_bal, (int, float)) and isinstance(topup_tot, (int, float)) and topup_tot > 0:
+        topup_pct = round(max(0.0, min(100.0, (topup_tot - topup_bal) * 100.0 / topup_tot)), 1)
+    resets_at = usage.get("resetsAt")
+    renews_at = agreement.get("currentPeriodEndTime")
+    return {
+        "tierId": tier.get("tierId") if isinstance(tier.get("tierId"), str) else None,
+        "tierName": tier.get("name") if isinstance(tier.get("name"), str) else None,
+        "isPaid": bool(tier.get("isPaid")),
+        "percentUsed": max(0.0, min(100.0, float(pct_raw))),
+        "quotaStatus": usage.get("quotaStatus") if isinstance(usage.get("quotaStatus"), str) else None,
+        "resetsAt": int(resets_at) if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool) else None,
+        "usageLabel": sub.get("usageRowLabel") if isinstance(sub.get("usageRowLabel"), str) else None,
+        "usageValueLabel": sub.get("usageRowValueLabel") if isinstance(sub.get("usageRowValueLabel"), str) else None,
+        "topupLabel": sub.get("topupRowLabel") if isinstance(sub.get("topupRowLabel"), str) else None,
+        "topupValueLabel": sub.get("topupRowValueLabel") if isinstance(sub.get("topupRowValueLabel"), str) else None,
+        "topupBalance": int(topup_bal) if isinstance(topup_bal, (int, float)) and not isinstance(topup_bal, bool) else None,
+        "topupTotal": int(topup_tot) if isinstance(topup_tot, (int, float)) and not isinstance(topup_tot, bool) else None,
+        "topupPercentUsed": topup_pct,
+        "renewsAt": int(renews_at) if isinstance(renews_at, (int, float)) and not isinstance(renews_at, bool) else None,
+        "fetchedAt": int(time.time() * 1000),
+    }
+
+
+def _load_cached_action_id():
+    p = _action_cache_path()
+    try:
+        if os.path.exists(p):
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            aid = data.get("actionId")
+            if isinstance(aid, str) and re.fullmatch(r"[0-9a-f]{40,}", aid):
+                return aid
+    except Exception:
+        pass
+    return None
+
+
+def _save_cached_action_id(action_id):
+    p = _action_cache_path()
+    try:
+        os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+        tmp = f"{p}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"actionId": action_id, "updatedAt": int(time.time() * 1000)}, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _clear_cached_action_id():
+    try:
+        p = _action_cache_path()
+        if os.path.exists(p):
+            os.remove(p)
+    except OSError:
+        pass
+
+
+def _discover_action_id(cookie):
+    sess = rq.Session(impersonate="chrome")
+    created_sessions = [sess]
+    tls = threading.local()
+    sess_lock = threading.Lock()
+
+    def get_chunk_sess():
+        s = getattr(tls, "sess", None)
+        if s is None:
+            s = rq.Session(impersonate="chrome")
+            tls.sess = s
+            with sess_lock:
+                created_sessions.append(s)
+        return s
+
+    def fetch_one_chunk(path):
+        try:
+            r = get_chunk_sess().get(f"{QUOTA_ORIGIN}{path}", headers={"Accept": "*/*"}, timeout=(8, 12))
+            return r.text if r.status_code == 200 else ""
+        except Exception:
+            return ""
+
+    try:
+        page = sess.get(f"{QUOTA_ORIGIN}/", headers={"Cookie": cookie, "Accept": "text/html"}, timeout=(8, 15))
+        if _is_signed_out_response(page):
+            raise gw.AuthError("Cookie Muse đã hết hạn hoặc bị đăng xuất.")
+        if page.status_code != 200:
+            raise RuntimeError(f"muse.ai returned HTTP {page.status_code}")
+
+        paths = list(dict.fromkeys("/_next/" + m for m in _CHUNK_PATH_RE.findall(page.text)))[:192]
+        loader_match = None
+        scanned_chars = 0
+        all_chunks = []
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for i in range(0, len(paths), 8):
+                batch = list(pool.map(fetch_one_chunk, paths[i:i + 8]))
+                for body in batch:
+                    if not body:
+                        continue
+                    m = _ACTION_ID_RE.search(body)
+                    if m:
+                        return m.group(1)
+                    if loader_match is None and scanned_chars < 12 * 1024 * 1024:
+                        all_chunks.append(body)
+                        scanned_chars += len(body)
+                if loader_match is None and all_chunks:
+                    joined = "\n".join(all_chunks)
+                    mod_m = re.search(r"\.A\((\d+)\)\.then\(\(\{[^}]*Settings", joined)
+                    if mod_m:
+                        mod = mod_m.group(1)
+                        loader_match = re.search(
+                            rf"[,{{\[]{mod},\w+=>\{{\w+\.v\(\w+=>Promise\.all\(\[([^\]]*)",
+                            joined,
+                        )
+
+            if loader_match:
+                settings_paths = list(
+                    dict.fromkeys("/_next/" + m for m in _CHUNK_PATH_RE.findall(loader_match.group(1)))
+                )[:32]
+                for i in range(0, len(settings_paths), 8):
+                    batch = list(pool.map(fetch_one_chunk, settings_paths[i:i + 8]))
+                    for body in batch:
+                        if not body:
+                            continue
+                        m = _ACTION_ID_RE.search(body)
+                        if m:
+                            return m.group(1)
+
+        raise RuntimeError("Could not find fetchSubscriptionAction in muse.ai chunks")
+    finally:
+        for s in created_sessions:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _post_subscription_action(cookie, action_id):
+    sess = rq.Session(impersonate="chrome")
+    try:
+        return sess.post(
+            f"{QUOTA_ORIGIN}/",
+            data=json.dumps([{"includeAgreement": True}]),
+            headers={
+                "Cookie": cookie,
+                "Accept": "text/x-component",
+                "Next-Action": action_id,
+                "Origin": QUOTA_ORIGIN,
+                "Sec-Fetch-Site": "same-origin",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Dest": "empty",
+                "Content-Type": "text/plain;charset=UTF-8",
+            },
+            timeout=(8, 15),
+        )
+    finally:
+        try:
+            sess.close()
+        except Exception:
+            pass
 
 _stdout_lock = threading.Lock()
 _secret_values = set()
@@ -383,8 +787,8 @@ class MultiplexedGateway:
             except Exception:
                 pass
 
-    def open_request(self, method, path_params=None, body=None, query=None):
-        route = gw.ROUTES[method]
+    def open_request(self, method, path_params=None, body=None, query=None, route=None):
+        route = route or gw.ROUTES[method]
         path = route["path"]
         for k, v in (path_params or {}).items():
             if "{*" + k + "}" in path:
@@ -471,6 +875,63 @@ class MultiplexedGateway:
             # Handle NDJSON returning first line cleanly
             first_line = raw.decode("utf-8", "replace").splitlines()[0]
             return json.loads(first_line)
+
+    def download_file(self, ref, timeout=35, max_bytes=MAX_MEDIA_BYTES):
+        path = gw.media_path(ref)
+        sid, q = self.open_request("media.raw", route={"method": "media.raw", "http": "GET", "path": path})
+        status = None
+        content_type = None
+        chunks = []
+        total_bytes = 0
+        finished = False
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"media.raw timed out after {timeout}s")
+                try:
+                    sf = q.get(timeout=min(1.0, remaining))
+                except queue_mod.Empty:
+                    continue
+                if isinstance(sf, Exception):
+                    raise sf
+                kind = sf.WhichOneof("kind")
+                if kind == "response":
+                    status = sf.response.status
+                    for h in getattr(sf.response, "headers", ()) or ():
+                        k = (getattr(h, "key", "") or "").lower()
+                        if k == "content-type":
+                            content_type = (getattr(h, "value", "") or "").split(";", 1)[0].strip() or None
+                            break
+                    if sf.response.body:
+                        b = bytes(sf.response.body)
+                        total_bytes += len(b)
+                        if total_bytes > max_bytes:
+                            raise ValueError(f"Media file exceeds {max_bytes} bytes limit")
+                        chunks.append(b)
+                    if sf.response.end_body:
+                        finished = True
+                        break
+                elif kind == "body_chunk":
+                    if sf.body_chunk.data:
+                        b = bytes(sf.body_chunk.data)
+                        total_bytes += len(b)
+                        if total_bytes > max_bytes:
+                            raise ValueError(f"Media file exceeds {max_bytes} bytes limit")
+                        chunks.append(b)
+                    if sf.body_chunk.end_body:
+                        finished = True
+                        break
+                elif kind == "reset":
+                    raise gw.GatewayError(-1, f"media reset {sf.reset.code}: {sf.reset.reason}")
+        finally:
+            self.close_stream(sid, send_reset=not finished)
+
+        raw = b"".join(chunks)
+        if status is not None and status >= 400:
+            raise gw.GatewayError(status, raw.decode("utf-8", "replace")[:200])
+        return raw, content_type
 
     def open_chat_stream(self, body, timeout=20):
         """Send chat.stream and return the first JSON response object without blocking for idle."""
@@ -584,6 +1045,28 @@ class WorkerController:
             connected = bool(self._gw is not None and not self._gw.closed)
             vm_prefix = self._gw.vm_id[:8] if connected and self._gw.vm_id else None
         emit({"type": "pong", "connected": connected, "vmIdPrefix": vm_prefix})
+
+    def handle_quota(self, req_id):
+        try:
+            cfg = load_auth_config()
+            cookie = cfg["cookie"]
+            action_id = _load_cached_action_id()
+            resp = _post_subscription_action(cookie, action_id) if action_id else None
+            if resp is None or (not _is_signed_out_response(resp) and resp.status_code in (400, 404, 409)):
+                _clear_cached_action_id()
+                action_id = _discover_action_id(cookie)
+                resp = _post_subscription_action(cookie, action_id)
+                if not _is_signed_out_response(resp) and resp.status_code in (400, 404, 409):
+                    raise RuntimeError(f"muse.ai subscription action rejected (HTTP {resp.status_code})")
+            if _is_signed_out_response(resp):
+                raise gw.AuthError("Cookie Muse đã hết hạn hoặc bị đăng xuất.")
+            if resp.status_code != 200:
+                raise RuntimeError(f"muse.ai returned HTTP {resp.status_code}")
+            quota = _parse_subscription_response(resp.text)
+            _save_cached_action_id(action_id)
+            emit({"type": "quota_result", "reqId": req_id, "ok": True, "quota": quota, "error": None})
+        except Exception as exc:
+            emit({"type": "quota_result", "reqId": req_id, "ok": False, "quota": None, "error": _format_exc(exc)})
 
     def handle_reload(self):
         with self._active_lock:
@@ -817,6 +1300,7 @@ class WorkerController:
                         timeout=25,
                     )
                     user_msg_id = None
+                    user_seq = None
                     if isinstance(send_ack, dict):
                         user_msg_id = send_ack.get("message_id") or (send_ack.get("payload") or {}).get("message_id")
 
@@ -829,11 +1313,14 @@ class WorkerController:
                     task_terminal_status = None
                     last_msg_done_at = None
                     agent_online = False
+                    presentations = {}
+                    option_groups = []
+                    resources_by_path = {}
                     turn_deadline = time.monotonic() + 600
 
                     def process_event(ev):
                         nonlocal full_text, bubble_text, active_msg_id, bubbles_done
-                        nonlocal saw_task_running, task_terminal_at, task_terminal_status, last_msg_done_at, agent_online, user_msg_id
+                        nonlocal saw_task_running, task_terminal_at, task_terminal_status, last_msg_done_at, agent_online, user_msg_id, user_seq
                         if not isinstance(ev, dict):
                             return False
                         et = ev.get("event") or ev.get("event_name") or ev.get("type") or ""
@@ -845,6 +1332,9 @@ class WorkerController:
                         if et == "message.user":
                             if not user_msg_id and p.get("message_id"):
                                 user_msg_id = p.get("message_id")
+                            seq_val = ev.get("seq") or p.get("seq") or p.get("chat_event_seq")
+                            if isinstance(seq_val, int) and not isinstance(seq_val, bool):
+                                user_seq = max(user_seq or 0, seq_val)
                             return False
 
                         if et == "agent.status":
@@ -867,6 +1357,25 @@ class WorkerController:
                                 task_terminal_at = time.monotonic()
                                 if st in ("failed", "cancelled"):
                                     raise RuntimeError(f"Muse task {st}")
+                            return False
+
+                        if et == "delta.presentation":
+                            if p.get("role") != "user":
+                                ev_res = _extract_resources(ev)
+                                for r in ev_res:
+                                    resources_by_path.setdefault(r["path"], r)
+                                if not ev_res:
+                                    c = _extract_card(p)
+                                    if c:
+                                        presentations[c.get("id") or f"live-{len(presentations)}"] = c
+                            return False
+
+                        if et == "message.assistant":
+                            for r in _extract_resources(ev):
+                                resources_by_path.setdefault(r["path"], r)
+                            for opts in _extract_options(p):
+                                if opts not in option_groups:
+                                    option_groups.append(opts)
                             return False
 
                         if et == "delta.message_start":
@@ -900,6 +1409,8 @@ class WorkerController:
                             if not bubble_text:
                                 fallback = p.get("display_text") or p.get("text") or p.get("content") or ""
                                 if isinstance(fallback, str) and fallback:
+                                    fallback = _WIDGET_PLACEHOLDER_RE.sub("", fallback).strip()
+                                if isinstance(fallback, str) and fallback:
                                     bubble_text = fallback
                                     full_text += fallback
                                     emit({"type": "delta", "reqId": req_id, "delta": fallback})
@@ -910,24 +1421,25 @@ class WorkerController:
 
                         return False
 
+                    completed_normally = False
                     while time.monotonic() < turn_deadline:
                         if cancel_ev.is_set():
                             emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
                             return
                         now = time.monotonic()
                         if task_terminal_at is not None and task_terminal_status == "completed":
-                            if active_msg_id is None and bubbles_done > 0:
-                                emit({"type": "done", "reqId": req_id, "threadId": active_tid, "text": full_text})
-                                return
+                            if active_msg_id is None and bubbles_done > 0 and now - task_terminal_at >= 0.35:
+                                completed_normally = True
+                                break
                             if now - task_terminal_at >= 0.8:
-                                emit({"type": "done", "reqId": req_id, "threadId": active_tid, "text": full_text})
-                                return
+                                completed_normally = True
+                                break
                         if not saw_task_running and bubbles_done > 0 and active_msg_id is None and agent_online and last_msg_done_at and now - last_msg_done_at >= 2.0:
-                            emit({"type": "done", "reqId": req_id, "threadId": active_tid, "text": full_text})
-                            return
+                            completed_normally = True
+                            break
 
                         try:
-                            sf = sub_q.get(timeout=0.4)
+                            sf = sub_q.get(timeout=0.3)
                         except queue_mod.Empty:
                             continue
                         if isinstance(sf, Exception):
@@ -944,8 +1456,8 @@ class WorkerController:
                                 and (not saw_task_running or task_terminal_status == "completed")
                             )
                             if can_complete_on_reset:
-                                emit({"type": "done", "reqId": req_id, "threadId": active_tid, "text": full_text})
-                                return
+                                completed_normally = True
+                                break
                             raise gw.GatewayError(-1, f"subscribe reset {sf.reset.code} (incomplete)")
                         while b"\n" in sub_buf:
                             line, sub_buf = sub_buf.split(b"\n", 1)
@@ -957,9 +1469,109 @@ class WorkerController:
                                 continue
                             process_event(ev)
 
-                    raise TimeoutError("Muse turn timed out waiting for completion")
+                    if not completed_normally:
+                        raise TimeoutError("Muse turn timed out waiting for completion")
                 finally:
                     conn.close_stream(sub_sid, send_reset=True)
+
+                if cancel_ev.is_set():
+                    emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
+                    return
+
+                # Post-turn catch-up: capture trailing delta.presentation cards, quick-reply options, and media
+                try:
+                    hist = conn.call_json("chat.history", body={"session_id": active_tid, "limit": 20}, timeout=8)
+                    events = sorted((hist.get("chat_events") or []) if isinstance(hist, dict) else [], key=lambda e: e.get("seq") or 0)
+                    anchor_idx = -1
+                    for idx_ev, ev in enumerate(events):
+                        ename = ev.get("event_name") or ev.get("event") or ""
+                        ep = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+                        if ename == "message.user":
+                            if user_msg_id and (ep.get("message_id") == user_msg_id or ev.get("message_id") == user_msg_id):
+                                anchor_idx = idx_ev
+                            elif user_seq is not None and (ev.get("seq") == user_seq or ep.get("chat_event_seq") == user_seq):
+                                anchor_idx = idx_ev
+                    if anchor_idx == -1:
+                        for idx_ev, ev in enumerate(events):
+                            if (ev.get("event_name") or ev.get("event") or "") == "message.user":
+                                anchor_idx = idx_ev
+                    tail_events = events[anchor_idx + 1:] if anchor_idx >= 0 else events
+                    for ev in tail_events:
+                        ename = ev.get("event_name") or ev.get("event") or ""
+                        ep = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+                        if ename == "delta.presentation" and ep.get("role") != "user":
+                            ev_res = _extract_resources(ev)
+                            for r in ev_res:
+                                resources_by_path.setdefault(r["path"], r)
+                            if not ev_res:
+                                c = _extract_card(ep)
+                                if c:
+                                    presentations[c.get("id") or f"seq-{ev.get('seq')}"] = c
+                        elif ename == "message.assistant":
+                            for r in _extract_resources(ev):
+                                resources_by_path.setdefault(r["path"], r)
+                            for opts in _extract_options(ep):
+                                if opts not in option_groups:
+                                    option_groups.append(opts)
+                except Exception:
+                    pass
+
+                for card in presentations.values():
+                    md = _format_card_markdown(card, full_text)
+                    if md:
+                        chunk = f"\n\n{md}" if full_text else md
+                        full_text += chunk
+                        emit({"type": "delta", "reqId": req_id, "delta": chunk})
+
+                for opts in option_groups:
+                    md = "**Gợi ý:** " + " · ".join(f"`{_clean_md_label(o)}`" for o in opts if _clean_md_label(o))
+                    if md and md != "**Gợi ý:** ":
+                        chunk = f"\n\n{md}" if full_text else md
+                        full_text += chunk
+                        emit({"type": "delta", "reqId": req_id, "delta": chunk})
+
+                if resources_by_path and not cancel_ev.is_set():
+                    stage_dir = os.path.join(tempfile.gettempdir(), f"{_STAGE_PREFIX}{req_id}")
+                    os.makedirs(stage_dir, mode=0o700, exist_ok=True)
+                    for idx_r, res in enumerate(list(resources_by_path.values())[:MAX_MEDIA_PER_TURN]):
+                        if cancel_ev.is_set():
+                            break
+                        ref_path = res.get("path") or ""
+                        raw_name = (
+                            res.get("label")
+                            or os.path.basename(urllib.parse.unquote(ref_path.split("?", 1)[0]).rstrip("/"))
+                            or f"muse-file-{idx_r + 1}"
+                        )
+                        try:
+                            data, ct = conn.download_file(res, timeout=30, max_bytes=MAX_MEDIA_BYTES)
+                            mime_val = res.get("mime") or ct
+                            safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", os.path.basename(raw_name)).lstrip(".")[:70] or f"muse-file-{idx_r + 1}"
+                            if "." not in safe_name and isinstance(mime_val, str) and mime_val:
+                                guessed_ext = mimetypes.guess_extension(mime_val.split(";", 1)[0].strip()) or ""
+                                if guessed_ext:
+                                    safe_name += guessed_ext
+                            temp_path = os.path.join(stage_dir, f"{idx_r}_{uuid.uuid4().hex[:8]}_{safe_name}")
+                            with open(temp_path, "wb") as f:
+                                f.write(data)
+                            os.chmod(temp_path, 0o600)
+                            emit({
+                                "type": "media",
+                                "reqId": req_id,
+                                "tempPath": temp_path,
+                                "filename": safe_name,
+                                "mime": mime_val,
+                                "kind": res.get("kind") or "file",
+                                "label": res.get("label") or safe_name,
+                                "bytes": len(data),
+                            })
+                        except Exception as dl_exc:
+                            note = f"> ⚠️ Không thể tải tệp đính kèm ({_clean_md_label(raw_name)}): {_format_exc(dl_exc)}"
+                            chunk = f"\n\n{note}" if full_text else note
+                            full_text += chunk
+                            emit({"type": "delta", "reqId": req_id, "delta": chunk})
+
+                emit({"type": "done", "reqId": req_id, "threadId": active_tid, "text": full_text})
+                return
             except Exception as exc:
                 if cancel_ev.is_set():
                     emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
@@ -983,6 +1595,7 @@ class WorkerController:
 
 
 def main():
+    _cleanup_stale_media_dirs()
     ctrl = WorkerController()
     emit({"type": "ready"})
     for raw_line in sys.stdin:
@@ -1001,6 +1614,8 @@ def main():
             ctrl.handle_reload()
         elif cmd == "test":
             threading.Thread(target=ctrl.handle_test, daemon=True).start()
+        elif cmd == "quota":
+            threading.Thread(target=ctrl.handle_quota, args=(msg.get("reqId"),), daemon=True).start()
         elif cmd == "turn":
             ctrl.handle_turn(msg)
         elif cmd == "cancel":
