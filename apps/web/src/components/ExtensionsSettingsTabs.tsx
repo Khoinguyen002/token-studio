@@ -290,7 +290,7 @@ export function SkillsSettingsTab({
                 value={form.name}
                 onChange={(e) => setForm({ ...form, name: e.target.value })}
                 placeholder="gl-review / deploy-check"
-                className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
               />
             </div>
             <div className="space-y-1">
@@ -299,7 +299,7 @@ export function SkillsSettingsTab({
                 value={form.description}
                 onChange={(e) => setForm({ ...form, description: e.target.value })}
                 placeholder="Mô tả ngắn gọn khi nào cần dùng skill..."
-                className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-amber-200/45"
               />
             </div>
           </div>
@@ -311,7 +311,7 @@ export function SkillsSettingsTab({
               value={form.content}
               onChange={(e) => setForm({ ...form, content: e.target.value })}
               placeholder={"# Instructions\n- Step 1...\n- Step 2..."}
-              className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-lg px-3 py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-200/45 leading-relaxed"
+              className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-200/45 leading-relaxed"
             />
           </div>
 
@@ -854,7 +854,7 @@ export function RulesSettingsTab({
                 value={form.name}
                 onChange={(e) => setForm({ ...form, name: e.target.value })}
                 placeholder="strict-code-review"
-                className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
               />
             </div>
 
@@ -892,7 +892,7 @@ export function RulesSettingsTab({
                 value={form.description}
                 onChange={(e) => setForm({ ...form, description: e.target.value })}
                 placeholder="Mô tả ngắn khi nào áp dụng..."
-                className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-amber-200/45"
               />
             </div>
           </div>
@@ -904,7 +904,7 @@ export function RulesSettingsTab({
               value={form.content}
               onChange={(e) => setForm({ ...form, content: e.target.value })}
               placeholder={"# Rules\n- Mandatory constraint 1...\n- Mandatory constraint 2..."}
-              className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-lg px-3 py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-200/45 leading-relaxed"
+              className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-200/45 leading-relaxed"
             />
           </div>
 
@@ -1396,7 +1396,7 @@ function KeyValueListEditor({
               onChange(next);
             }}
             placeholder={keyPlaceholder}
-            className="w-36 sm:w-44 bg-agy-surface border border-white/[0.09] rounded-lg px-2 py-1 text-base sm:text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+            className="w-36 sm:w-44 bg-agy-surface border border-white/[0.09] rounded-lg px-2 py-1 text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
           />
           <input
             type={entry.masked ? "password" : "text"}
@@ -1407,7 +1407,7 @@ function KeyValueListEditor({
               next[idx] = { ...entry, value: e.target.value, masked: false };
               onChange(next);
             }}
-            className="flex-1 bg-agy-surface border border-white/[0.09] rounded-lg px-2 py-1 text-base sm:text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+            className="flex-1 bg-agy-surface border border-white/[0.09] rounded-lg px-2 py-1 text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
           />
           <button
             type="button"
@@ -2136,7 +2136,7 @@ export function McpSettingsTab({
                         }))
                       }
                       placeholder={`Điền vào ${formatScopeName(scope)} Secrets...`}
-                      className="flex-1 bg-agy-canvas border border-white/[0.09] rounded-lg px-2 py-1 text-base sm:text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-300/50"
+                      className="flex-1 bg-agy-canvas border border-white/[0.09] rounded-lg px-2 py-1 text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-amber-300/50"
                     />
                     <button
                       type="button"
@@ -2351,7 +2351,7 @@ export function McpSettingsTab({
               setRawDraft(e.target.value);
               setRawDirty(true);
             }}
-            className="w-full resize-y bg-agy-canvas border border-white/[0.09] rounded-xl px-3 py-2.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45 leading-relaxed"
+            className="w-full resize-y bg-agy-canvas border border-white/[0.09] rounded-xl px-3 py-2.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45 leading-relaxed"
           />
 
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2421,7 +2421,7 @@ export function McpSettingsTab({
                     value={form.name}
                     onChange={(e) => setForm({ ...form, name: e.target.value })}
                     placeholder="memory / github / jira"
-                    className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                    className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
                   />
                 </div>
 
@@ -2504,7 +2504,7 @@ export function McpSettingsTab({
                         value={form.command}
                         onChange={(e) => setForm({ ...form, command: e.target.value })}
                         placeholder="npx / uvx / node"
-                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
                       />
                     </div>
                     <div className="space-y-1">
@@ -2513,7 +2513,7 @@ export function McpSettingsTab({
                         value={form.argsText}
                         onChange={(e) => setForm({ ...form, argsText: e.target.value })}
                         placeholder="-y @modelcontextprotocol/server-memory"
-                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
                       />
                     </div>
                     <div className="space-y-1">
@@ -2524,7 +2524,7 @@ export function McpSettingsTab({
                         value={form.cwd}
                         onChange={(e) => setForm({ ...form, cwd: e.target.value })}
                         placeholder=". (mặc định theo scope)"
-                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
                       />
                     </div>
                   </div>
@@ -2550,7 +2550,7 @@ export function McpSettingsTab({
                         value={form.url}
                         onChange={(e) => setForm({ ...form, url: e.target.value })}
                         placeholder="https://example.com/mcp"
-                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
                       />
                     </div>
                     <div className="space-y-1">
@@ -2561,7 +2561,7 @@ export function McpSettingsTab({
                         value={form.bearerTokenEnvVar}
                         onChange={(e) => setForm({ ...form, bearerTokenEnvVar: e.target.value })}
                         placeholder="NOTION_TOKEN"
-                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                        className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
                       />
                     </div>
                   </div>
@@ -2588,7 +2588,7 @@ export function McpSettingsTab({
                       value={form.alias}
                       onChange={(e) => setForm({ ...form, alias: e.target.value })}
                       placeholder="pw (để trống nếu không muốn hiện trong menu /)"
-                      className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                      className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45"
                     />
                   </div>
                   <div className="space-y-1">
@@ -2599,7 +2599,7 @@ export function McpSettingsTab({
                       value={form.description}
                       onChange={(e) => setForm({ ...form, description: e.target.value })}
                       placeholder="Mô tả ngắn cho agent khi ở chế độ On-demand..."
-                      className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-200/45"
+                      className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-amber-200/45"
                     />
                   </div>
                 </div>
@@ -2612,7 +2612,7 @@ export function McpSettingsTab({
                     onChange={(e) => setForm({ ...form, instructions: e.target.value })}
                     rows={3}
                     placeholder="Hướng dẫn/quy tắc đi kèm khi agent gọi mcp_get_server_info hoặc người dùng gọi /<alias>..."
-                    className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45 resize-y"
+                    className="w-full bg-agy-surface border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-200/45 resize-y"
                   />
                 </div>
               </div>

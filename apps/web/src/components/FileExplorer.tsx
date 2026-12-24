@@ -160,7 +160,7 @@ export function FileExplorer({
               if (e.key === "Escape") setCreating(false);
             }}
             placeholder="src/example.ts"
-            className="w-full bg-agy-canvas border border-amber-400/50 rounded-md px-2 py-1.5 sm:py-1 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none"
+            className="w-full bg-agy-canvas border border-amber-400/50 rounded-md px-2 py-1.5 sm:py-1 text-xs font-mono text-zinc-100 focus:outline-none"
           />
         </div>
       )}

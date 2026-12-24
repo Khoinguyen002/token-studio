@@ -1204,7 +1204,7 @@ export function OpenAiCompatSettingsCard({
                   setLabelEditedManually(true);
                 }}
                 placeholder={activePreset.label}
-                className="w-full rounded-lg bg-agy-surface border border-white/[0.09] px-2.5 py-1.5 text-base sm:text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-400/45"
+                className="w-full rounded-lg bg-agy-surface border border-white/[0.09] px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-400/45"
               />
             </label>
 
@@ -1215,7 +1215,7 @@ export function OpenAiCompatSettingsCard({
                 value={baseUrl}
                 onChange={(e) => handleBaseUrlChange(e.target.value)}
                 placeholder={activePreset.defaultBaseUrl || "https://example.com/v1"}
-                className="w-full rounded-lg bg-agy-surface border border-white/[0.09] px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-400/45"
+                className="w-full rounded-lg bg-agy-surface border border-white/[0.09] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-400/45"
               />
             </label>
           </div>
@@ -1272,7 +1272,7 @@ export function OpenAiCompatSettingsCard({
                       ? "Để trống nếu giữ key hiện tại"
                       : (activePreset.tokenPlaceholder ?? "sk-...")
                 }
-                className="w-full rounded-lg bg-agy-surface border border-white/[0.09] pl-2.5 pr-9 py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-400/45"
+                className="w-full rounded-lg bg-agy-surface border border-white/[0.09] pl-2.5 pr-9 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-400/45"
               />
               <button
                 type="button"
@@ -1294,7 +1294,7 @@ export function OpenAiCompatSettingsCard({
                   <select
                     value={defaultModel}
                     onChange={(e) => setDefaultModel(e.target.value)}
-                    className="w-full appearance-none rounded-lg bg-agy-surface border border-white/[0.09] pl-2.5 pr-8 py-1.5 text-base sm:text-xs font-mono text-zinc-100 cursor-pointer focus:outline-none focus:border-emerald-400/45 [color-scheme:dark]"
+                    className="w-full appearance-none rounded-lg bg-agy-surface border border-white/[0.09] pl-2.5 pr-8 py-1.5 text-xs font-mono text-zinc-100 cursor-pointer focus:outline-none focus:border-emerald-400/45 [color-scheme:dark]"
                   >
                     <option value="">Tự động theo catalog</option>
                     {candidateModels.map((m) => (
@@ -1311,7 +1311,7 @@ export function OpenAiCompatSettingsCard({
                   value={defaultModel}
                   onChange={(e) => setDefaultModel(e.target.value)}
                   placeholder="vd: gpt-4.1 hoặc openai/gpt-5"
-                  className="w-full rounded-lg bg-agy-surface border border-white/[0.09] px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-400/45"
+                  className="w-full rounded-lg bg-agy-surface border border-white/[0.09] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-emerald-400/45"
                 />
               )}
             </label>

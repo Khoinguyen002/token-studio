@@ -1668,7 +1668,7 @@ export function ProviderModelsPickerSection({
                   value={leftSearch}
                   onChange={(e) => setLeftSearch(e.target.value)}
                   placeholder="Filter..."
-                  className="w-full bg-agy-surface border border-white/[0.08] rounded-lg pl-6 pr-2 py-1.5 sm:py-0.5 text-base sm:text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-amber-400/50"
+                  className="w-full bg-agy-surface border border-white/[0.08] rounded-lg pl-6 pr-2 py-1.5 sm:py-0.5 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-amber-400/50"
                 />
               </div>
             </div>

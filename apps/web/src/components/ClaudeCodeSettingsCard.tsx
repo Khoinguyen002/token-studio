@@ -1028,7 +1028,7 @@ function ClaudeProfileEditor({
               setDirty(true);
             }}
             placeholder="vd: OpenRouter, Alibaba Token Plan, Stali, Anthropic Official..."
-            className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+            className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
           />
         </div>
 
@@ -1043,7 +1043,7 @@ function ClaudeProfileEditor({
               value={customId}
               onChange={(e) => setCustomId(e.target.value)}
               placeholder={`tự tạo slug (${providerId})`}
-              className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+              className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
             />
           </div>
         )}
@@ -1099,7 +1099,7 @@ function ClaudeProfileEditor({
                 }}
                 placeholder="https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic hoặc https://openrouter.ai/api"
                 autoComplete="off"
-                className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+                className="w-full bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
               />
             </div>
 
@@ -1116,7 +1116,7 @@ function ClaudeProfileEditor({
                     setDirty(true);
                     setTestResult(null);
                   }}
-                  className="w-full appearance-none bg-agy-code border border-white/[0.09] rounded-xl pl-2.5 pr-8 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                  className="w-full appearance-none bg-agy-code border border-white/[0.09] rounded-xl pl-2.5 pr-8 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
                 >
                   <option value="auto" className="bg-agy-surface">
                     Auto (Host-based)
@@ -1201,7 +1201,7 @@ function ClaudeProfileEditor({
             }}
             placeholder={tokenPlaceholder}
             autoComplete="new-password"
-            className="w-full bg-agy-code border border-white/[0.09] rounded-xl pl-3 pr-9 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+            className="w-full bg-agy-code border border-white/[0.09] rounded-xl pl-3 pr-9 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
           />
           <button
             type="button"
@@ -1356,7 +1356,7 @@ function ClaudeProfileEditor({
               value={modelFilter}
               onChange={(e) => setModelFilter(e.target.value)}
               placeholder="Tìm model theo ID hoặc tên..."
-              className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-8 pr-3 py-1.5 sm:py-1 text-base sm:text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+              className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-8 pr-3 py-1.5 sm:py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
             />
           </div>
         )}
@@ -1501,21 +1501,21 @@ function ClaudeProfileEditor({
               }
             }}
             placeholder="Model ID (vd: anthropic/claude-sonnet-4 hoặc claude-opus-4-6)"
-            className="sm:col-span-5 bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-[11px] font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+            className="sm:col-span-5 bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
           />
           <input
             type="text"
             value={newModelLabel}
             onChange={(e) => setNewModelLabel(e.target.value)}
             placeholder="Tên hiển thị (tuỳ chọn)"
-            className="sm:col-span-3 bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
+            className="sm:col-span-3 bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
           />
           <div className="relative sm:col-span-2">
             <select
               aria-label="Context window"
               value={newModelCtx}
               onChange={(e) => setNewModelCtx(e.target.value as "200k" | "1m")}
-              className="w-full appearance-none bg-agy-code border border-white/[0.09] rounded-lg pl-2 pr-7 py-1.5 text-base sm:text-[11px] font-mono text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+              className="w-full appearance-none bg-agy-code border border-white/[0.09] rounded-lg pl-2 pr-7 py-1.5 text-[11px] font-mono text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
             >
               <option value="200k" className="bg-agy-surface">200k</option>
               <option value="1m" className="bg-agy-surface">1M</option>

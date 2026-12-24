@@ -3731,7 +3731,7 @@ export const ChatComposer = memo(function ChatComposer({
                                     onChange={(e) => setClaudeSearch(e.target.value)}
                                     onClick={(e) => e.stopPropagation()}
                                     placeholder={`Tìm trong ${visibleClaudeCodeModels.length} model...`}
-                                    className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-7 pr-2.5 py-1 text-base sm:text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/40"
+                                    className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-7 pr-2.5 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/40"
                                   />
                                 </div>
                               </div>
@@ -3989,7 +3989,7 @@ export const ChatComposer = memo(function ChatComposer({
                                     onChange={(e) => setOpenAiCompatSearch(e.target.value)}
                                     onClick={(e) => e.stopPropagation()}
                                     placeholder={`Tìm trong ${visibleOpenAiCompatModels.length} model...`}
-                                    className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-7 pr-2.5 py-1 text-base sm:text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400/40"
+                                    className="w-full bg-agy-code border border-white/[0.08] rounded-lg pl-7 pr-2.5 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400/40"
                                   />
                                 </div>
                               </div>

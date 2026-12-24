@@ -125,23 +125,6 @@ body,
   overflow: clip;
 }
 
-/* Mobile Safari/Chrome auto-zoom on focus when form controls render below 16px.\n   The 14.5px mobile root makes text-base = 14.5px, so enforce 16px on controls. */
-@media (max-width: 767px), (pointer: coarse) {
-  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
-  textarea,
-  [contenteditable="true"] {
-    font-size: 16px;
-  }
-
-  /* Keep hints compact without changing the focus size. Allow Tailwind overrides. */
-  @layer base {
-    input::placeholder,
-    textarea::placeholder {
-      font-size: 12px;
-    }
-  }
-}
-
 /* Safe area insets helpers */
 .safe-top {
   padding-top: env(safe-area-inset-top, 0px);

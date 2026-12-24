@@ -1376,7 +1376,7 @@ export function RuntimeSettingsTab({
                     onChange={(e) => setAgyHubCodeInput(e.target.value)}
                     placeholder="Dán authorization code hoặc callback URL..."
                     autoComplete="off"
-                    className="flex-1 bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                    className="flex-1 bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
                   />
                   <Button
                     variant="primary"
@@ -1701,7 +1701,7 @@ export function RuntimeSettingsTab({
                   onChange={(e) => setCodexKeyInput(e.target.value)}
                   placeholder="Nhập OpenAI API Key (sk-...)"
                   autoComplete="off"
-                  className="flex-1 bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                  className="flex-1 bg-agy-surface border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
                 />
                 <Button
                   variant="coastal"
@@ -1935,7 +1935,7 @@ export function RuntimeSettingsTab({
                     : "socks5h://127.0.0.1:10808 hoặc http://user:pass@host:8080"
               }
               autoComplete="off"
-              className="flex-1 bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 disabled:opacity-60"
+              className="flex-1 bg-agy-code border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 disabled:opacity-60"
             />
             <Button
               variant="coastal"
@@ -2219,7 +2219,7 @@ export function RuntimeSettingsTab({
                   <input
                     value={openCodeUrl}
                     onChange={(e) => setOpenCodeUrl(e.target.value)}
-                    className="w-full bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                    className="w-full bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
                   />
                 </div>
                 <div className="space-y-1">
@@ -2228,7 +2228,7 @@ export function RuntimeSettingsTab({
                     value={acpCommand}
                     onChange={(e) => setAcpCommand(e.target.value)}
                     placeholder="qwen / opencode / agy"
-                    className="w-full bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                    className="w-full bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
                   />
                 </div>
                 <div className="space-y-1">
@@ -2237,7 +2237,7 @@ export function RuntimeSettingsTab({
                     value={acpArgs}
                     onChange={(e) => setAcpArgs(e.target.value)}
                     placeholder="--acp / acp"
-                    className="w-full bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                    className="w-full bg-agy-code border border-white/[0.09] rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
                   />
                 </div>
               </div>

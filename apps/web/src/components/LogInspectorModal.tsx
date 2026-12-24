@@ -1155,7 +1155,7 @@ export function LogInspectorModal({
                 <select
                   value={filterSub}
                   onChange={(e) => setFilterSub(e.target.value)}
-                  className="min-h-9 sm:min-h-0 appearance-none bg-agy-code border border-white/[0.08] rounded-lg pl-2.5 pr-7 py-1.5 sm:py-1 text-base sm:text-xs text-zinc-200 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                  className="min-h-9 sm:min-h-0 appearance-none bg-agy-code border border-white/[0.08] rounded-lg pl-2.5 pr-7 py-1.5 sm:py-1 text-xs text-zinc-200 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
                 >
                   <option value="">All subsystems</option>
                   {SUBSYSTEMS.map((s) => (
@@ -1171,7 +1171,7 @@ export function LogInspectorModal({
                 <select
                   value={filterLvl}
                   onChange={(e) => setFilterLvl(e.target.value)}
-                  className="min-h-9 sm:min-h-0 appearance-none bg-agy-code border border-white/[0.08] rounded-lg pl-2.5 pr-7 py-1.5 sm:py-1 text-base sm:text-xs text-zinc-200 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                  className="min-h-9 sm:min-h-0 appearance-none bg-agy-code border border-white/[0.08] rounded-lg pl-2.5 pr-7 py-1.5 sm:py-1 text-xs text-zinc-200 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
                 >
                   <option value="">All levels</option>
                   {LEVELS.map((l) => (
@@ -1187,7 +1187,7 @@ export function LogInspectorModal({
                 value={searchQ}
                 onChange={(e) => setSearchQ(e.target.value)}
                 placeholder="Filter event, summary, or trace/turn/llm/session ID..."
-                className="min-h-9 sm:min-h-0 flex-1 min-w-48 bg-agy-code border border-white/[0.08] rounded-lg px-2.5 py-1.5 sm:py-1 text-base sm:text-xs text-zinc-200 focus:outline-none focus:border-amber-400/50"
+                className="min-h-9 sm:min-h-0 flex-1 min-w-48 bg-agy-code border border-white/[0.08] rounded-lg px-2.5 py-1.5 sm:py-1 text-xs text-zinc-200 focus:outline-none focus:border-amber-400/50"
               />
 
               {corrFilter && (

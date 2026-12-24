@@ -1002,7 +1002,7 @@ export function SettingsModal({
                             e.target.value as "coastal" | "amber" | "zinc" | "accent" | "custom",
                           )
                         }
-                        className="w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-xl pl-3 pr-9 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                        className="w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-xl pl-3 pr-9 py-2.5 sm:py-2 text-xs text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
                       >
                         <option value="amber" className="bg-agy-surface">
                           Champagne amber
@@ -1162,7 +1162,7 @@ export function SettingsModal({
                               ),
                             }))
                           }
-                          className="w-full bg-agy-canvas border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-base sm:text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
+                          className="w-full bg-agy-canvas border border-white/[0.09] rounded-xl px-3 py-2 sm:py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-amber-400/50"
                         />
                         <p className="text-[10.5px] text-zinc-500">{item.hint}</p>
                       </div>
@@ -1184,7 +1184,7 @@ export function SettingsModal({
                     value={systemPrompt}
                     onChange={(e) => setSystemPrompt(e.target.value)}
                     placeholder="Ví dụ: Luôn trả lời ngắn gọn bằng tiếng Việt, ưu tiên kiểm chứng bằng test trước khi báo xong..."
-                    className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-xl px-3.5 py-2.5 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
+                    className="w-full resize-y bg-agy-surface border border-white/[0.09] rounded-xl px-3.5 py-2.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
                   />
                   <p className="text-[11px] text-zinc-500 leading-relaxed">
                     Tự động nạp vào <code className="font-mono text-zinc-300">developer_instructions</code> (Codex / OpenAI Compat) hoặc <code className="font-mono text-zinc-300">--append-system-prompt</code> (Anthropic Compat) cho tất cả cuộc hội thoại và các Project chưa ghi đè riêng.
@@ -1301,7 +1301,7 @@ export function SettingsModal({
                         value={selectedProject?.id ?? ""}
                         onChange={(e) => setSelectedProjectId(e.target.value)}
                         title={selectedProject?.path}
-                        className="min-w-0 max-w-64 sm:max-w-72 appearance-none bg-agy-surface border border-white/[0.09] rounded-full pl-3 pr-8 py-1.5 text-base sm:text-xs font-medium text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                        className="min-w-0 max-w-64 sm:max-w-72 appearance-none bg-agy-surface border border-white/[0.09] rounded-full pl-3 pr-8 py-1.5 text-xs font-medium text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
                       >
                         {projects.map((p) => (
                           <option key={p.id} value={p.id} className="bg-agy-surface">
@@ -1458,7 +1458,7 @@ export function SettingsModal({
                             value={projPromptOverride}
                             onChange={(e) => setProjPromptOverride(e.target.value)}
                             placeholder={`Prompt riêng cho ${selectedProject.name}...`}
-                            className="w-full resize-y bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
+                            className="w-full resize-y bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
                           />
 
                           <div className="rounded-lg bg-agy-code/60 border border-white/[0.06] px-2.5 py-2">
@@ -1555,7 +1555,7 @@ export function SettingsModal({
                     aria-label="Node"
                     value={selectedNode?.id ?? ""}
                     onChange={(e) => setSelectedNodeId(e.target.value)}
-                    className="w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-full pl-3 pr-8 py-1.5 text-base sm:text-xs font-medium text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
+                    className="w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-full pl-3 pr-8 py-1.5 text-xs font-medium text-zinc-100 cursor-pointer focus:outline-none focus:border-amber-400/50 [color-scheme:dark]"
                   >
                     {nodes.map((n) => (
                       <option key={n.id} value={n.id} className="bg-agy-surface">
@@ -1730,7 +1730,7 @@ export function SettingsModal({
                     onChange={(e) => setNodePromptOverride(e.target.value)}
                     rows={5}
                     placeholder={`Prompt riêng cho node ${selectedNode.name}...`}
-                    className="w-full min-h-24 max-h-48 resize-y bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
+                    className="w-full min-h-24 max-h-48 resize-y bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50 leading-relaxed"
                   />
 
                   <div className="rounded-lg bg-agy-code/60 border border-white/[0.06] overflow-hidden">
@@ -1760,7 +1760,7 @@ export function SettingsModal({
                     value={nodeAgyBinary}
                     onChange={(e) => setNodeAgyBinary(e.target.value)}
                     placeholder="agy (mặc định theo PATH của node)"
-                    className="w-full bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-base sm:text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-agy-accent/50"
+                    className="w-full bg-agy-canvas border border-white/[0.09] rounded-lg px-3 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-agy-accent/50"
                   />
                 </div>
               </div>

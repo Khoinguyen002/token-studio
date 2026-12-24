@@ -129,8 +129,8 @@ export function DefaultModelPicker({
 
   const selectShellClass =
     variant === "global"
-      ? "bg-agy-surface border border-white/[0.09] rounded-xl text-base sm:text-xs text-zinc-100 focus-within:border-amber-400/50"
-      : "bg-agy-canvas border border-white/[0.09] rounded-lg text-base sm:text-xs text-zinc-100 focus-within:border-amber-400/50";
+      ? "bg-agy-surface border border-white/[0.09] rounded-xl text-xs text-zinc-100 focus-within:border-amber-400/50"
+      : "bg-agy-canvas border border-white/[0.09] rounded-lg text-xs text-zinc-100 focus-within:border-amber-400/50";
 
   const selectPaddingClass =
     variant === "global" ? "py-2.5 sm:py-2 pl-9 pr-8" : "py-2 sm:py-1.5 pl-8 pr-8";
@@ -139,8 +139,8 @@ export function DefaultModelPicker({
 
   const thinkingSelectClass =
     variant === "global"
-      ? "w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-xl pl-3 pr-8 py-2.5 sm:py-2 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
-      : "w-full appearance-none bg-agy-canvas border border-white/[0.09] rounded-lg pl-2.5 pr-8 py-2 sm:py-1.5 text-base sm:text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50";
+      ? "w-full appearance-none bg-agy-surface border border-white/[0.09] rounded-xl pl-3 pr-8 py-2.5 sm:py-2 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50"
+      : "w-full appearance-none bg-agy-canvas border border-white/[0.09] rounded-lg pl-2.5 pr-8 py-2 sm:py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/50";
 
   const handleModelChange = (raw: string) => {
     const { adapterId, modelId } = decodeOptionValue(raw);

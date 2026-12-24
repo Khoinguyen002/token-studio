@@ -334,7 +334,7 @@ export function OpenRouterProviderPinModal({
                   }
                 }}
                 placeholder="Thêm tag thủ công (vd: fireworks/spot/flex, cloudflare)..."
-                className="flex-1 rounded-lg bg-agy-code border border-white/[0.08] px-2.5 py-1.5 text-base sm:text-[11px] font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-agy-accent/50"
+                className="flex-1 rounded-lg bg-agy-code border border-white/[0.08] px-2.5 py-1.5 text-[11px] font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-agy-accent/50"
               />
               <Button
                 size="sm"
@@ -400,7 +400,7 @@ export function OpenRouterProviderPinModal({
                 value={filter}
                 onChange={(e) => setFilter(e.target.value)}
                 placeholder="Lọc theo tag, tên provider, quant (fp4/fp8)..."
-                className="w-full rounded-lg bg-agy-code border border-white/[0.08] pl-8 pr-3 py-1.5 text-base sm:text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-agy-accent/50"
+                className="w-full rounded-lg bg-agy-code border border-white/[0.08] pl-8 pr-3 py-1.5 text-[11px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-agy-accent/50"
               />
             </div>
 

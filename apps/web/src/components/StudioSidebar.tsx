@@ -594,7 +594,7 @@ export function StudioSidebar({
               if (e.key === "Enter") void commitRename(s.id);
               if (e.key === "Escape") setEditingKey(null);
             }}
-            className="flex-1 min-w-0 bg-transparent text-sm md:text-xs py-1 md:py-0 text-zinc-100 focus:outline-none"
+            className="flex-1 min-w-0 bg-transparent text-xs py-1 md:py-0 text-zinc-100 focus:outline-none"
           />
           <Button
             variant="bare"
@@ -1227,7 +1227,7 @@ export function StudioSidebar({
                           if (e.key === "Enter") void commitProjectRename(proj.id);
                           if (e.key === "Escape") setEditingKey(null);
                         }}
-                        className="flex-1 min-w-0 bg-transparent text-sm md:text-xs py-1 md:py-0 text-zinc-100 focus:outline-none"
+                        className="flex-1 min-w-0 bg-transparent text-xs py-1 md:py-0 text-zinc-100 focus:outline-none"
                       />
                       <Button
                         variant="bare"

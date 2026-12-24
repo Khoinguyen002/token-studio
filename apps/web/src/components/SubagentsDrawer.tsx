@@ -920,7 +920,7 @@ export function SubagentsDrawer({
                     ? "Nhắn thêm / điều hướng subagent... (Enter để gửi)"
                     : "Gửi chỉ thị tiếp theo cho subagent... (Enter để gửi)"
                 }
-                className="flex-1 min-w-0 resize-none rounded-xl bg-agy-canvas border border-white/[0.1] px-2.5 py-1.5 text-base sm:text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-200/40"
+                className="flex-1 min-w-0 resize-none rounded-xl bg-agy-canvas border border-white/[0.1] px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-200/40"
               />
               <Button
                 variant="primary"

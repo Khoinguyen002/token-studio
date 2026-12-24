@@ -1580,7 +1580,7 @@ export function ChatCanvas({
                   if (e.key === "Enter") void commitTitle();
                   if (e.key === "Escape") setEditingTitle(false);
                 }}
-                className="flex-1 min-w-0 max-w-md bg-agy-surface border border-amber-200/40 rounded-lg px-2.5 py-1.5 sm:py-0.5 text-base sm:text-[14px] md:text-[15px] font-medium text-zinc-100 focus:outline-none"
+                className="flex-1 min-w-0 max-w-md bg-agy-surface border border-amber-200/40 rounded-lg px-2.5 py-1.5 sm:py-0.5 text-[14px] md:text-[15px] font-medium text-zinc-100 focus:outline-none"
               />
             ) : (
               <OverflowTooltip
