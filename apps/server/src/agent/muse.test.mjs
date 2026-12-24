@@ -24,7 +24,7 @@ import {
   StreamingRedactor,
   stripBlockedGitDiffSections,
 } from "../../dist/agent/muse-guard.js";
-import { MUSE_READ_ONLY_TOOL_NAMES, MUSE_TOOL_NAMES, MuseService, PythonMuseWorkerTransport } from "../../dist/agent/muse.js";
+import { MUSE_READ_ONLY_TOOL_NAMES, MUSE_SUBAGENT_TOOL_NAMES, MUSE_TOOL_NAMES, MuseService, PythonMuseWorkerTransport } from "../../dist/agent/muse.js";
 
 const HOST = "agent.dounus.id.vn";
 const INITIAL_TOKEN = "muse_mcp_test_token_0123456789abcdef";
@@ -1219,4 +1219,180 @@ test("muse-media: ingests valid PNG/MP4/PDF into attachments with 0600, rejects 
     rmSync(stageDir, { recursive: true, force: true });
     rmSync(outsideDir, { recursive: true, force: true });
   }
+});
+
+test("muse-planner: approval-gated subagent orchestration, nested subagent block, redaction", async () => {
+  const spawnCalls = [];
+  const sendCalls = [];
+  const subagentBridge = {
+    async listValidModels(opts) {
+      return [{ adapterId: "codex", available: true, excludeMuse: opts?.excludeMuse, models: [{ id: "glm-5.3" }] }];
+    },
+    async spawnSubagent(ctx, args) {
+      spawnCalls.push({ ctx, args });
+      return { subagentId: "sub-1", status: "running", role: args.role, permissionMode: args.permissionMode };
+    },
+    async sendToSubagent(ctx, args) {
+      sendCalls.push({ ctx, args });
+      return { ok: true, subagentId: args.subagentId, delivery: "queued" };
+    },
+    listSubagents(parentId) {
+      return [{ id: "sub-1", parentId, status: "completed" }];
+    },
+    readSubagent() {
+      return { turn: { text: "done token=sk-proj-1234567890abcdefghijklmnop" } };
+    },
+    async stopSubagent(_ctx, subagentId) {
+      return { ok: true, subagentId };
+    },
+    async closeSubagent(_ctx, subagentId) {
+      return { ok: true, subagentId };
+    },
+  };
+
+  const { app, mcpCall, runTurn, setTurnHook, service } = createTestHarness();
+  service.setSubagentManager(subagentBridge);
+
+  const statusRes = await (await app.request("/api/muse/status", { headers: { host: HOST } })).json();
+  assert.deepEqual(statusRes.toolNames, [...MUSE_READ_ONLY_TOOL_NAMES, ...MUSE_SUBAGENT_TOOL_NAMES]);
+
+  // Idle tools/list exposes 15 planner+subagent tools (no write tools)
+  const idleList = await (await mcpCall({ jsonrpc: "2.0", id: 1, method: "tools/list" })).json();
+  assert.deepEqual(idleList.result.tools.map((t) => t.name), [
+    ...MUSE_READ_ONLY_TOOL_NAMES,
+    ...MUSE_SUBAGENT_TOOL_NAMES,
+  ]);
+
+  // Subagent Muse sees only 8 read tools and cannot spawn nested subagents
+  setTurnHook(async (req) => {
+    const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+    const subList = await (await mcpCall({ jsonrpc: "2.0", id: 2, method: "tools/list" })).json();
+    assert.deepEqual(subList.result.tools.map((t) => t.name), [...MUSE_READ_ONLY_TOOL_NAMES]);
+    const nested = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "spawn_subagent", arguments: { leaseToken: lt, role: "Nested", prompt: "do work" } },
+    })).json();
+    assert.equal(nested.result.isError, true);
+    assert.match(nested.result.content[0].text, /nested subagents/i);
+    return { threadId: "t-sub", text: "ok" };
+  });
+  await runTurn({ writable: false, isSubagent: true });
+
+  // Main Muse Planner turn: spawn, deny, approve, send, read redaction, wakeup prompt redaction
+  let capturedPrompt = "";
+  setTurnHook(async (req) => {
+    capturedPrompt = req.prompt;
+    const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+
+    const mainList = await (await mcpCall({ jsonrpc: "2.0", id: 4, method: "tools/list" })).json();
+    assert.deepEqual(mainList.result.tools.map((t) => t.name), [
+      ...MUSE_READ_ONLY_TOOL_NAMES,
+      ...MUSE_SUBAGENT_TOOL_NAMES,
+    ]);
+
+    const modelsRes = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "list_subagent_models", arguments: { leaseToken: lt } },
+    })).json();
+    assert.match(modelsRes.result.content[0].text, /"excludeMuse":true/);
+
+    // Reject spawning muse child
+    const museReject = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: { name: "spawn_subagent", arguments: { leaseToken: lt, adapterId: "muse", role: "R", prompt: "p" } },
+    })).json();
+    assert.equal(museReject.result.isError, true);
+    assert.match(museReject.result.content[0].text, /deadlock/i);
+
+    // Denied spawn does not execute
+    const denyProm = mcpCall({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "spawn_subagent", arguments: { leaseToken: lt, role: "Worker", prompt: "fix bug" } },
+    });
+    await new Promise((r) => setImmediate(r));
+    const appDeny = await (await app.request("/api/muse/s1/approvals", { headers: { host: HOST } })).json();
+    assert.equal(appDeny.approval?.kind, "subagent");
+    await app.request(`/api/muse/s1/approvals/${appDeny.approval.id}`, {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ approved: false }),
+    });
+    const denyRes = await (await denyProm).json();
+    assert.equal(denyRes.result.isError, true);
+    assert.match(denyRes.result.content[0].text, /denied/i);
+    assert.equal(spawnCalls.length, 0);
+
+    // Approved spawn executes with default acceptEdits and allowElevatedFromMusePlanner
+    const okSpawnProm = mcpCall({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "spawn_subagent", arguments: { leaseToken: lt, role: "Implementer", prompt: "edit code" } },
+    });
+    await new Promise((r) => setImmediate(r));
+    const appOk = await (await app.request("/api/muse/s1/approvals", { headers: { host: HOST } })).json();
+    assert.equal(appOk.approval?.kind, "subagent");
+    await app.request(`/api/muse/s1/approvals/${appOk.approval.id}`, {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ approved: true }),
+    });
+    const okSpawnRes = await (await okSpawnProm).json();
+    assert.equal(okSpawnRes.result.isError, false);
+    assert.equal(spawnCalls.length, 1);
+    assert.equal(spawnCalls[0].ctx.allowElevatedFromMusePlanner, true);
+    assert.equal(spawnCalls[0].ctx.permissionMode, "acceptEdits");
+    assert.equal(spawnCalls[0].args.permissionMode, "acceptEdits");
+
+    // Approved send_to_subagent
+    const okSendProm = mcpCall({
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "send_to_subagent", arguments: { leaseToken: lt, subagentId: "sub-1", message: "fix typo" } },
+    });
+    await new Promise((r) => setImmediate(r));
+    const appSend = await (await app.request("/api/muse/s1/approvals", { headers: { host: HOST } })).json();
+    assert.equal(appSend.approval?.kind, "subagent");
+    await app.request(`/api/muse/s1/approvals/${appSend.approval.id}`, {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json" },
+      body: JSON.stringify({ approved: true }),
+    });
+    const okSendRes = await (await okSendProm).json();
+    assert.equal(okSendRes.result.isError, false);
+    assert.equal(sendCalls.length, 1);
+    assert.equal(sendCalls[0].ctx.allowElevatedFromMusePlanner, true);
+
+    // read_subagent redacts secret tokens
+    const readRes = await (await mcpCall({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "read_subagent", arguments: { leaseToken: lt, subagentId: "sub-1" } },
+    })).json();
+    assert.doesNotMatch(readRes.result.content[0].text, /sk-proj-1234567890/);
+    assert.match(readRes.result.content[0].text, /\[REDACTED_SECRET\]/);
+
+    return { threadId: "t-main", text: "ok" };
+  });
+
+  await runTurn({
+    writable: false,
+    isSubagent: false,
+    redactPromptInsteadOfThrow: true,
+    prompt: "[SUBAGENT NOTIFICATION] key=sk-proj-abcdef0123456789abcdef01",
+  });
+  assert.doesNotMatch(capturedPrompt, /sk-proj-abcdef0123456789abcdef01/);
+  assert.match(capturedPrompt, /\[REDACTED_SECRET\]/);
+  assert.match(capturedPrompt, /spawn_subagent/);
+  assert.match(capturedPrompt, /~\/USER\.md/);
 });

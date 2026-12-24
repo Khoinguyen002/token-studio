@@ -650,6 +650,11 @@ export const ChatComposer = memo(function ChatComposer({
   }, [openMenu]);
 
   const isMuse = adapterId === "muse";
+  useEffect(() => {
+    if (isMuse && openMenu === "mode") {
+      setOpenMenu(null);
+    }
+  }, [isMuse, openMenu]);
   const isAgyAcp = adapterId === "agy-acp";
   const isCodexOpenAi = adapterId === "codex-openai";
   const isClaudeCode = adapterId === "claude-code";
@@ -4137,7 +4142,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 <div className="flex items-center justify-between gap-2">
                                   <span className="text-zinc-500">Remote MCP</span>
                                   <span className="font-mono text-coastal-300">
-                                    k-studio · {museStatus?.toolNames?.length ?? 8} tools
+                                    k-studio · {museStatus?.toolNames?.length ?? 15} tools
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-2">
@@ -4155,7 +4160,7 @@ export const ChatComposer = memo(function ChatComposer({
                                 <p className="pt-1 text-[10.5px] leading-snug text-zinc-500">
                                   {isSubagentPicker
                                     ? "Subagent Muse chạy chế độ Planner chỉ đọc (read-only), tối đa 1 lượt đồng thời trong project."
-                                    : "Chế độ Planner chỉ đọc (read-only) trong project · không có quyền sửa/xoá file."}
+                                    : "Chế độ Planner chỉ đọc (read-only) · giao việc cho subagent luôn cần duyệt tay."}
                                 </p>
                               </div>
                             </div>
@@ -5202,6 +5207,7 @@ export const ChatComposer = memo(function ChatComposer({
               </div>
 
               {/* Custom Sandbox / Permission Mode Popover */}
+              {!isMuse && (
               <div ref={modeMenuRef} className="sm:relative shrink-0">
                 <Button
                   variant="ghost"
@@ -5257,6 +5263,7 @@ export const ChatComposer = memo(function ChatComposer({
                   </div>
                 )}
               </div>
+              )}
             </div>
 
             <div className="flex items-center gap-2 shrink-0">

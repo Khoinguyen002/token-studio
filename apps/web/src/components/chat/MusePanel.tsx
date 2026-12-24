@@ -307,7 +307,9 @@ export function MusePanel({ sessionId }: { sessionId: string }) {
                     className={
                       approval.kind === "delete"
                         ? "shrink-0 rounded-full bg-rose-500 px-2 py-0.5 text-[10px] font-semibold text-white"
-                        : "shrink-0 rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
+                        : approval.kind === "subagent"
+                          ? "shrink-0 rounded-full bg-coastal-500 px-2 py-0.5 text-[10px] font-semibold text-white"
+                          : "shrink-0 rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-semibold text-zinc-950"
                     }
                   >
                     {approval.kind === "edit"
@@ -316,7 +318,9 @@ export function MusePanel({ sessionId }: { sessionId: string }) {
                         ? "GHI"
                         : approval.kind === "mkdir"
                           ? "THƯ MỤC"
-                          : "XOÁ"}
+                          : approval.kind === "subagent"
+                            ? "SUBAGENT"
+                            : "XOÁ"}
                   </span>
                   <b className="truncate text-sm font-semibold text-zinc-100">
                     {approval.summary}
@@ -337,7 +341,7 @@ export function MusePanel({ sessionId }: { sessionId: string }) {
                   )}
                   <div className="space-y-1">
                     <div className="font-sans text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
-                      {approval.kind === "edit" || approval.kind === "write" ? "Đề xuất" : "Chi tiết"}
+                      {approval.kind === "subagent" ? "Nội dung giao việc" : approval.kind === "edit" || approval.kind === "write" ? "Đề xuất" : "Chi tiết"}
                     </div>
                     <pre className="whitespace-pre-wrap break-all text-emerald-300">{approval.text}</pre>
                   </div>
@@ -359,7 +363,7 @@ export function MusePanel({ sessionId }: { sessionId: string }) {
                   disabled={deciding}
                   onClick={() => void decide(true)}
                 >
-                  {approval.kind === "delete" ? "Xác nhận xoá" : "Duyệt thao tác"}
+                  {approval.kind === "delete" ? "Xác nhận xoá" : approval.kind === "subagent" ? "Duyệt giao việc" : "Duyệt thao tác"}
                 </Button>
               </div>
             </section>

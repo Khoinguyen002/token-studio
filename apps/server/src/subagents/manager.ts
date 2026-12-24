@@ -489,6 +489,7 @@ export class SubagentManager {
     provider?: string;
     refresh?: boolean;
     parentSessionId?: string;
+    excludeMuse?: boolean;
   }): Promise<SubagentProviderCatalog[]> {
     const filterProvider = opts?.provider ? normalizeProviderAlias(opts.provider) : undefined;
     if (opts?.provider && !filterProvider) {
@@ -844,7 +845,7 @@ export class SubagentManager {
       }
     }
 
-    if ((!filterProvider || filterProvider === "muse") && (this.museService || filterProvider === "muse")) {
+    if (!opts?.excludeMuse && (!filterProvider || filterProvider === "muse") && (this.museService || filterProvider === "muse")) {
       const parentForMuse = opts?.parentSessionId ? this.repo.getSession(opts.parentSessionId) : null;
       const parentProject = parentForMuse?.projectId ? this.repo.getProject(parentForMuse.projectId) : null;
       const parentHasProject = !opts?.parentSessionId
@@ -907,7 +908,8 @@ export class SubagentManager {
     if (
       !requestedAdapter &&
       !requestedModel &&
-      (!requestedAccount || requestedAccount === parentSession.accountId)
+      (!requestedAccount || requestedAccount === parentSession.accountId) &&
+      parentSession.adapterId !== "muse"
     ) {
       const resolvedAccount = requestedAccount ?? parentSession.accountId ?? null;
       const supportsParentThinking =
@@ -957,6 +959,68 @@ export class SubagentManager {
         model: parentSession.model,
         thinkingLevel: inheritedThinking,
         accountId: resolvedAccount,
+      };
+    }
+
+    if (
+      !requestedAdapter &&
+      !requestedModel &&
+      (!requestedAccount || requestedAccount === parentSession.accountId) &&
+      parentSession.adapterId === "muse"
+    ) {
+      const execCatalogs = await this.listValidModels({
+        refresh: false,
+        parentSessionId: parentSession.id,
+        excludeMuse: true,
+      });
+      const available = execCatalogs.filter((c) => c.available && c.models.length > 0);
+      if (available.length === 0) {
+        throw new Error(
+          "No execution provider is configured for Muse Planner to spawn a subagent. Configure codex, codex-openai, claude-code, or agy-acp first.",
+        );
+      }
+      const preferred = normalizeProviderAlias(this.config.defaultAdapter);
+      const picked =
+        (preferred && preferred !== "muse"
+          ? available.find((c) => c.adapterId === preferred)
+          : undefined) ?? available[0]!;
+      const pickedAccount =
+        picked.accounts?.find((a) => a.isDefault && a.authenticated) ??
+        picked.accounts?.find((a) => a.authenticated);
+      const acctModels = pickedAccount?.models ?? picked.models;
+      const defModelId =
+        pickedAccount?.defaultModel ??
+        (picked.adapterId === preferred && this.config.defaultModel
+          ? this.config.defaultModel
+          : undefined) ??
+        picked.defaultModel ??
+        acctModels[0]?.id;
+      const pickedModel =
+        acctModels.find((m) => m.id === defModelId) ??
+        acctModels[0] ??
+        (defModelId ? { id: defModelId, label: defModelId, thinkingLevels: [] } : undefined);
+      if (!pickedModel) {
+        throw new Error(`Provider "${picked.adapterId}" has no models available.`);
+      }
+      const matchedThinking =
+        requestedThinking && pickedModel.thinkingLevels.length > 0
+          ? pickedModel.thinkingLevels.find(
+              (lvl) => lvl.toLowerCase() === requestedThinking.toLowerCase(),
+            )
+          : undefined;
+      const pickedThinking =
+        matchedThinking ??
+        pickDefaultThinkingLevel(
+          undefined,
+          pickedModel.thinkingLevels,
+          pickedModel.defaultThinkingLevel,
+        ) ??
+        null;
+      return {
+        adapterId: picked.adapterId,
+        model: pickedModel.id,
+        thinkingLevel: pickedThinking,
+        accountId: pickedAccount?.id ?? null,
       };
     }
 
@@ -1295,7 +1359,12 @@ export class SubagentManager {
   }
 
   async spawnSubagent(
-    ctx: { sessionId: string; turnId: string; permissionMode: PermissionMode },
+    ctx: {
+      sessionId: string;
+      turnId: string;
+      permissionMode: PermissionMode;
+      allowElevatedFromMusePlanner?: boolean;
+    },
     args: {
       role: string;
       prompt: string;
@@ -1370,10 +1439,18 @@ export class SubagentManager {
       const title = (args.title?.trim() || `${role}: ${promptPreview}`).slice(0, 120);
 
       const ceilingPermissionMode =
-        PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[parent.permissionMode]
+        ctx.allowElevatedFromMusePlanner && parent.adapterId === "muse"
           ? ctx.permissionMode
-          : parent.permissionMode;
+          : PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[parent.permissionMode]
+            ? ctx.permissionMode
+            : parent.permissionMode;
       const requestedPermissionMode = capPermissionMode(ceilingPermissionMode, args.permissionMode);
+
+      if (parent.adapterId === "muse" && resolvedSpec.adapterId === "muse") {
+        throw new Error(
+          "Muse Planner không thể spawn subagent Muse khác (tránh deadlock 1-slot). Hãy chọn codex, codex-openai, claude-code hoặc agy-acp.",
+        );
+      }
 
       if (resolvedSpec.adapterId === "muse") {
         const project = parent.projectId ? this.repo.getProject(parent.projectId) : null;
@@ -1508,7 +1585,11 @@ export class SubagentManager {
   }
 
   async sendToSubagent(
-    ctx: { sessionId: string; permissionMode: PermissionMode },
+    ctx: {
+      sessionId: string;
+      permissionMode: PermissionMode;
+      allowElevatedFromMusePlanner?: boolean;
+    },
     args: {
       subagentId: string;
       message: string;
@@ -1541,12 +1622,22 @@ export class SubagentManager {
         pruneAllMessages: true,
       });
     }
+    const parent = ctx.allowElevatedFromMusePlanner
+      ? this.repo.getSession(ctx.sessionId)
+      : null;
+    const museElevated = Boolean(
+      ctx.allowElevatedFromMusePlanner &&
+        parent?.adapterId === "muse" &&
+        parent.sessionType !== "sub",
+    );
     const effectivePermissionMode: PermissionMode =
       sub.adapterId === "muse"
         ? "plan"
-        : PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[sub.permissionMode]
-          ? ctx.permissionMode
-          : sub.permissionMode;
+        : museElevated
+          ? sub.permissionMode
+          : PERMISSION_RANK[ctx.permissionMode] < PERMISSION_RANK[sub.permissionMode]
+            ? ctx.permissionMode
+            : sub.permissionMode;
 
     if (sub.adapterId === "muse") {
       const project = sub.projectId ? this.repo.getProject(sub.projectId) : null;

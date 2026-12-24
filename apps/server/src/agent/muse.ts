@@ -7,7 +7,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { Context, Hono } from "hono";
 import { ConcurrencySemaphore } from "@studio/adapters";
-import type { StudioEvent } from "@studio/protocol";
+import type { PermissionMode, StudioEvent } from "@studio/protocol";
 import { z } from "zod";
 import type { LoggerBus } from "../logging/bus.js";
 import type { ExactSecretEntry, RedactContext } from "../logging/redact.js";
@@ -77,6 +77,16 @@ export const MUSE_READ_ONLY_TOOL_NAMES = [
   "node_git_status",
   "node_git_diff",
   "node_git_log",
+] as const;
+
+export const MUSE_SUBAGENT_TOOL_NAMES = [
+  "list_subagent_models",
+  "spawn_subagent",
+  "send_to_subagent",
+  "list_subagents",
+  "read_subagent",
+  "stop_subagent",
+  "close_subagent",
 ] as const;
 
 const MUSE_READ_ONLY_TOOL_SET = new Set<string>(MUSE_READ_ONLY_TOOL_NAMES);
@@ -264,6 +274,120 @@ const READ_ONLY_TOOL_DEFINITIONS = ALL_TOOL_DEFINITIONS.filter((t) =>
   MUSE_READ_ONLY_TOOL_SET.has(t.name),
 );
 
+const SUBAGENT_TOOL_DEFINITIONS = [
+  {
+    name: "list_subagent_models",
+    description:
+      "List available execution providers/models/accounts (excludes muse) before delegating with spawn_subagent.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      properties: {
+        provider: {
+          type: "string",
+          enum: ["agy-acp", "codex-openai", "claude-code", "codex"],
+        },
+        refresh: { type: "boolean" },
+      },
+      additionalProperties: false,
+    }),
+  },
+  {
+    name: "spawn_subagent",
+    description:
+      "Delegate an implementation/test task asynchronously to an execution subagent (requires user approval; returns immediately — Hub wakes you up automatically when finished). Never choose adapterId='muse'.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      properties: {
+        role: { type: "string", description: "Short 2-5 word role label (e.g. 'Code Implementer', 'Test Runner')." },
+        prompt: { type: "string", description: "Self-contained instructions, target files, and expected verification." },
+        title: { type: "string" },
+        adapterId: {
+          type: "string",
+          enum: ["agy-acp", "codex-openai", "claude-code", "codex"],
+        },
+        model: { type: "string" },
+        accountId: { type: "string" },
+        thinkingLevel: { type: "string" },
+        permissionMode: {
+          type: "string",
+          enum: ["plan", "acceptEdits", "bypassPermissions"],
+        },
+      },
+      required: ["role", "prompt"],
+      additionalProperties: false,
+    }),
+  },
+  {
+    name: "send_to_subagent",
+    description:
+      "Send follow-up review feedback or steering instructions to an open subagent (requires user approval).",
+    inputSchema: withLeaseToken({
+      type: "object",
+      properties: {
+        subagentId: { type: "string" },
+        message: { type: "string" },
+        mode: { type: "string", enum: ["queue", "graceful", "force"] },
+      },
+      required: ["subagentId", "message"],
+      additionalProperties: false,
+    }),
+  },
+  {
+    name: "list_subagents",
+    description: "List subagents spawned in this conversation with status and output preview.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      properties: {
+        includeClosed: { type: "boolean" },
+      },
+      additionalProperties: false,
+    }),
+  },
+  {
+    name: "read_subagent",
+    description: "Read redacted output and tool calls of a subagent turn.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      properties: {
+        subagentId: { type: "string" },
+        turnSeq: { type: "integer", minimum: 1 },
+        includeTools: { type: "boolean" },
+        includePrompt: { type: "boolean" },
+        maxChars: { type: "integer", minimum: 500, maximum: 40_000 },
+        offset: { type: "integer", minimum: 0 },
+      },
+      required: ["subagentId"],
+      additionalProperties: false,
+    }),
+  },
+  {
+    name: "stop_subagent",
+    description: "Stop/abort a currently running subagent.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      properties: {
+        subagentId: { type: "string" },
+      },
+      required: ["subagentId"],
+      additionalProperties: false,
+    }),
+  },
+  {
+    name: "close_subagent",
+    description: "Close/archive a finished subagent.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      properties: {
+        subagentId: { type: "string" },
+      },
+      required: ["subagentId"],
+      additionalProperties: false,
+    }),
+  },
+];
+
+const PLANNER_TOOL_DEFINITIONS = [...READ_ONLY_TOOL_DEFINITIONS, ...SUBAGENT_TOOL_DEFINITIONS];
+
 const TreeArgs = z.object({
   path: z.string().max(4096).optional(),
   maxDepth: z.number().int().min(1).max(8).optional(),
@@ -316,6 +440,39 @@ const WriteArgs = z.object({
   path: z.string().min(1).max(4096),
   content: z.string().max(512_000),
   overwrite: z.boolean().optional(),
+});
+const ListSubagentModelsArgs = z.object({
+  provider: z.enum(["agy-acp", "codex-openai", "claude-code", "codex"]).optional(),
+  refresh: z.boolean().optional(),
+});
+const SpawnSubagentArgs = z.object({
+  role: z.string().trim().min(1).max(60),
+  prompt: z.string().trim().min(1).max(32_000),
+  title: z.string().trim().min(1).max(120).optional(),
+  adapterId: z.string().trim().min(1).max(64).optional(),
+  model: z.string().trim().min(1).max(200).optional(),
+  accountId: z.string().trim().min(1).max(120).optional(),
+  thinkingLevel: z.string().trim().min(1).max(64).optional(),
+  permissionMode: z.enum(["plan", "acceptEdits", "bypassPermissions"]).optional(),
+});
+const SendToSubagentArgs = z.object({
+  subagentId: z.string().trim().min(1).max(120),
+  message: z.string().trim().min(1).max(32_000),
+  mode: z.enum(["queue", "graceful", "force"]).optional(),
+});
+const ListSubagentsArgs = z.object({
+  includeClosed: z.boolean().optional(),
+});
+const ReadSubagentArgs = z.object({
+  subagentId: z.string().trim().min(1).max(120),
+  turnSeq: z.number().int().min(1).optional(),
+  includeTools: z.boolean().optional(),
+  includePrompt: z.boolean().optional(),
+  maxChars: z.number().int().min(500).max(40_000).optional(),
+  offset: z.number().int().min(0).optional(),
+});
+const SubagentIdArgs = z.object({
+  subagentId: z.string().trim().min(1).max(120),
 });
 
 function jsonNoStore(c: Context, data: unknown, status = 200): Response {
@@ -907,6 +1064,59 @@ export class PythonMuseWorkerTransport implements MuseTransport {
   }
 }
 
+export interface MuseSubagentBridge {
+  listValidModels(opts?: {
+    provider?: string;
+    refresh?: boolean;
+    parentSessionId?: string;
+    excludeMuse?: boolean;
+  }): Promise<unknown>;
+  spawnSubagent(
+    ctx: {
+      sessionId: string;
+      turnId: string;
+      permissionMode: PermissionMode;
+      allowElevatedFromMusePlanner?: boolean;
+    },
+    args: {
+      role: string;
+      prompt: string;
+      title?: string;
+      adapterId?: string;
+      model?: string;
+      thinkingLevel?: string;
+      accountId?: string;
+      permissionMode?: PermissionMode;
+    },
+  ): Promise<unknown>;
+  sendToSubagent(
+    ctx: {
+      sessionId: string;
+      permissionMode: PermissionMode;
+      allowElevatedFromMusePlanner?: boolean;
+    },
+    args: {
+      subagentId: string;
+      message: string;
+      mode?: "queue" | "graceful" | "force";
+    },
+  ): Promise<unknown>;
+  listSubagents(parentSessionId: string, opts?: { includeClosed?: boolean }): unknown;
+  readSubagent(
+    ctx: { sessionId: string },
+    args: {
+      subagentId: string;
+      turnSeq?: number;
+      includeTools?: boolean;
+      includePrompt?: boolean;
+      maxChars?: number;
+      offset?: number;
+    },
+  ): unknown;
+  stopSubagent(ctx: { sessionId: string }, subagentId: string): Promise<unknown>;
+  closeSubagent(ctx: { sessionId: string }, subagentId: string): Promise<unknown>;
+}
+
 export interface MuseServiceOptions {
   sf?: Pick<SfClient, "fsRequest"> & Partial<Pick<SfClient, "exec" | "getNode">>;
   configDir?: string;
@@ -917,6 +1127,7 @@ export interface MuseServiceOptions {
   redactContext?: RedactContext;
   loggerBus?: LoggerBus;
   attachmentsDirResolver?: (sessionId: string) => string;
+  subagentManager?: MuseSubagentBridge;
 }
 
 const INLINE_MEDIA_EXTS = new Set([
@@ -993,10 +1204,12 @@ export interface MuseRunInput {
   emit: (e: StudioEvent) => void;
   signal: AbortSignal;
   writable: boolean;
+  isSubagent?: boolean;
+  redactPromptInsteadOfThrow?: boolean;
   onSlotAcquired?: () => void;
 }
 
-type ApprovalKind = "edit" | "write" | "mkdir" | "delete";
+type ApprovalKind = "edit" | "write" | "mkdir" | "delete" | "subagent";
 
 interface ApprovalItem {
   id: string;
@@ -1023,6 +1236,7 @@ interface MuseLease {
   projectPath: string;
   projectName: string;
   writable: boolean;
+  isSubagent: boolean;
   sf: Pick<SfClient, "fsRequest"> & Partial<Pick<SfClient, "exec" | "getNode">>;
   emit: (e: StudioEvent) => void;
   controller: AbortController;
@@ -1057,6 +1271,7 @@ export class MuseService {
   private readonly loggerBus?: LoggerBus;
   private readonly attachmentsDirResolver: (sessionId: string) => string;
   private readonly transport: MuseTransport;
+  private subagentManager: MuseSubagentBridge | null = null;
   private token: string;
   private authConfig: MuseAuthConfig;
   private occupied = false;
@@ -1078,6 +1293,7 @@ export class MuseService {
     this.redactContext = opts.redactContext;
     this.loggerBus = opts.loggerBus;
     this.attachmentsDirResolver = opts.attachmentsDirResolver ?? ensureAttachmentsDir;
+    this.subagentManager = opts.subagentManager ?? null;
     this.token = opts.token?.trim() || this.loadOrCreateToken();
     this.authConfig = this.loadAuthConfig(opts.authConfig);
     this.transport =
@@ -1085,6 +1301,10 @@ export class MuseService {
       new PythonMuseWorkerTransport({
         authFile: this.getAuthFilePath() ?? path.join("/var/lib/token-studio", MUSE_AUTH_FILE),
       });
+  }
+
+  setSubagentManager(manager: MuseSubagentBridge | null): void {
+    this.subagentManager = manager;
   }
 
   private getTokenFilePath(): string | null {
@@ -1347,7 +1567,9 @@ export class MuseService {
       return jsonNoStore(c, {
         endpointUrl: this.resolveEndpointUrl(c),
         tokenFingerprint: fingerprintToken(this.token),
-        toolNames: [...MUSE_READ_ONLY_TOOL_NAMES],
+        toolNames: this.subagentManager
+          ? [...MUSE_READ_ONLY_TOOL_NAMES, ...MUSE_SUBAGENT_TOOL_NAMES]
+          : [...MUSE_READ_ONLY_TOOL_NAMES],
         authConfigured: Boolean(this.authConfig.cookie),
         proxyConfigured: Boolean(this.authConfig.proxyUrl),
         proxyHost: parseProxyHost(this.authConfig.proxyUrl),
@@ -1528,7 +1750,17 @@ export class MuseService {
   }
 
   async runTurn(input: MuseRunInput): Promise<{ threadId: string | null }> {
-    const promptText = assertPromptNoSecrets(input.prompt, this.redactContext);
+    const promptText = input.redactPromptInsteadOfThrow
+      ? (() => {
+          if (typeof input.prompt !== "string" || !input.prompt.trim()) {
+            throw new Error("Prompt không được để trống.");
+          }
+          const redacted = redactMuseText(input.prompt, this.redactContext).text;
+          return redacted.length > 48_000
+            ? `${redacted.slice(0, 48_000)}\n...[truncated]`
+            : redacted;
+        })()
+      : assertPromptNoSecrets(input.prompt, this.redactContext);
     const scope = resolveNodeScopedPath(input.base, "", true);
     if (!scope.ok || !scope.nodePath || scope.nodePath === ".") {
       throw new Error("Muse cần thư mục project riêng.");
@@ -1560,6 +1792,7 @@ export class MuseService {
         projectPath: scope.nodePath,
         projectName,
         writable: input.writable,
+        isSubagent: Boolean(input.isSubagent),
         sf: input.sf ?? this.sfFallback!,
         emit: input.emit,
         controller,
@@ -1578,10 +1811,13 @@ export class MuseService {
         this.occupied = true;
         this.activeLease = lease;
         input.onSlotAcquired?.();
+        const canOrchestrateSubagents = !input.isSubagent && Boolean(this.subagentManager);
         const modeTag = input.writable ? "" : " · mode: read-only · role: planner";
         const modeInstruction = input.writable
           ? "Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên. Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt."
-          : "Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.";
+          : canOrchestrateSubagents
+            ? "Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, dùng list_subagent_models rồi gọi spawn_subagent (mặc định permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'; nếu người dùng đã chọn target qua /subagent thì truyền đúng adapterId/accountId/model/thinkingLevel đó) để giao việc rõ ràng cho agent thực thi (người dùng sẽ duyệt trên UI), sau đó KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt."
+            : "Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.";
         const musePrompt = [
           `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}${modeTag}]`,
           modeInstruction,
@@ -1741,7 +1977,15 @@ export class MuseService {
       );
     }
     if (rpcMethod === "tools/list") {
-      const tools = this.activeLease?.writable ? ALL_TOOL_DEFINITIONS : READ_ONLY_TOOL_DEFINITIONS;
+      const tools = this.activeLease?.isSubagent
+        ? READ_ONLY_TOOL_DEFINITIONS
+        : this.activeLease?.writable
+          ? this.subagentManager
+            ? [...ALL_TOOL_DEFINITIONS, ...SUBAGENT_TOOL_DEFINITIONS]
+            : ALL_TOOL_DEFINITIONS
+          : this.subagentManager
+            ? PLANNER_TOOL_DEFINITIONS
+            : READ_ONLY_TOOL_DEFINITIONS;
       return c.json(jsonRpcResult(id, { tools }));
     }
     if (rpcMethod === "tools/call") {
@@ -2601,6 +2845,181 @@ export class MuseService {
         const r = await lease.sf.fsRequest(lease.nodeId, { op: "delete", path: scoped.nodePath }, FS_TIMEOUT_MS, combinedSignal);
         if (!r.ok) return errOut(r.error || "delete failed.");
         return mcpToolOk({ ok: true, path: scoped.displayPath, kind: targetKind });
+      }
+
+      case "list_subagent_models": {
+        if (lease.isSubagent) return errOut("Muse subagent cannot spawn or manage nested subagents.");
+        if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
+        const parsed = ListSubagentModelsArgs.safeParse(rawArgs);
+        if (!parsed.success) return errOut("Invalid args for list_subagent_models");
+        try {
+          const providers = await this.subagentManager.listValidModels({
+            provider: parsed.data.provider,
+            refresh: parsed.data.refresh,
+            parentSessionId: lease.sessionId,
+            excludeMuse: true,
+          });
+          return mcpToolOk(redactObjectDeep({ providers }, this.redactContext));
+        } catch (err) {
+          return errOut(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      case "spawn_subagent": {
+        if (lease.isSubagent) return errOut("Muse subagent cannot spawn or manage nested subagents.");
+        if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
+        const parsed = SpawnSubagentArgs.safeParse(rawArgs);
+        if (!parsed.success) return errOut("Invalid args for spawn_subagent");
+        const adapterLower = parsed.data.adapterId?.trim().toLowerCase();
+        if (adapterLower && ["muse", "muse-web", "muse_web", "muse.ai"].includes(adapterLower)) {
+          return errOut(
+            "Muse Planner không thể spawn subagent Muse khác (tránh deadlock 1-slot). Hãy chọn codex, codex-openai, claude-code hoặc agy-acp.",
+          );
+        }
+        const requestedPerm: PermissionMode = parsed.data.permissionMode ?? "acceptEdits";
+        const targetLabel =
+          [parsed.data.adapterId, parsed.data.accountId, parsed.data.model, parsed.data.thinkingLevel]
+            .filter(Boolean)
+            .join(" / ") || "default execution agent";
+        const approved = await this.enqueueApproval(
+          lease,
+          {
+            kind: "subagent",
+            path: `${targetLabel} · mode: ${requestedPerm}`,
+            summary: `Giao việc subagent: ${parsed.data.role}`,
+            text: parsed.data.prompt.slice(0, 12_000),
+          },
+          reqSignal,
+        );
+        if (!approved) return errOut("User denied spawn_subagent");
+        try {
+          const res = await this.subagentManager.spawnSubagent(
+            {
+              sessionId: lease.sessionId,
+              turnId: lease.turnId,
+              permissionMode: requestedPerm,
+              allowElevatedFromMusePlanner: true,
+            },
+            {
+              role: parsed.data.role,
+              prompt: parsed.data.prompt,
+              title: parsed.data.title,
+              adapterId: parsed.data.adapterId,
+              model: parsed.data.model,
+              accountId: parsed.data.accountId,
+              thinkingLevel: parsed.data.thinkingLevel,
+              permissionMode: requestedPerm,
+            },
+          );
+          return mcpToolOk(redactObjectDeep(res, this.redactContext));
+        } catch (err) {
+          return errOut(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      case "send_to_subagent": {
+        if (lease.isSubagent) return errOut("Muse subagent cannot spawn or manage nested subagents.");
+        if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
+        const parsed = SendToSubagentArgs.safeParse(rawArgs);
+        if (!parsed.success) return errOut("Invalid args for send_to_subagent");
+        const approved = await this.enqueueApproval(
+          lease,
+          {
+            kind: "subagent",
+            path: `subagent: ${parsed.data.subagentId} · mode: ${parsed.data.mode ?? "queue"}`,
+            summary: "Gửi hướng dẫn tới subagent",
+            text: parsed.data.message.slice(0, 12_000),
+          },
+          reqSignal,
+        );
+        if (!approved) return errOut("User denied send_to_subagent");
+        try {
+          const res = await this.subagentManager.sendToSubagent(
+            {
+              sessionId: lease.sessionId,
+              permissionMode: "bypassPermissions",
+              allowElevatedFromMusePlanner: true,
+            },
+            {
+              subagentId: parsed.data.subagentId,
+              message: parsed.data.message,
+              mode: parsed.data.mode,
+            },
+          );
+          return mcpToolOk(redactObjectDeep(res, this.redactContext));
+        } catch (err) {
+          return errOut(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      case "list_subagents": {
+        if (lease.isSubagent) return errOut("Muse subagent cannot spawn or manage nested subagents.");
+        if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
+        const parsed = ListSubagentsArgs.safeParse(rawArgs);
+        if (!parsed.success) return errOut("Invalid args for list_subagents");
+        try {
+          return mcpToolOk(
+            redactObjectDeep(
+              this.subagentManager.listSubagents(lease.sessionId, {
+                includeClosed: parsed.data.includeClosed,
+              }),
+              this.redactContext,
+            ),
+          );
+        } catch (err) {
+          return errOut(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      case "read_subagent": {
+        if (lease.isSubagent) return errOut("Muse subagent cannot spawn or manage nested subagents.");
+        if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
+        const parsed = ReadSubagentArgs.safeParse(rawArgs);
+        if (!parsed.success) return errOut("Invalid args for read_subagent");
+        try {
+          return mcpToolOk(
+            redactObjectDeep(
+              this.subagentManager.readSubagent({ sessionId: lease.sessionId }, parsed.data),
+              this.redactContext,
+            ),
+          );
+        } catch (err) {
+          return errOut(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      case "stop_subagent": {
+        if (lease.isSubagent) return errOut("Muse subagent cannot spawn or manage nested subagents.");
+        if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
+        const parsed = SubagentIdArgs.safeParse(rawArgs);
+        if (!parsed.success) return errOut("Invalid args for stop_subagent");
+        try {
+          return mcpToolOk(
+            redactObjectDeep(
+              await this.subagentManager.stopSubagent({ sessionId: lease.sessionId }, parsed.data.subagentId),
+              this.redactContext,
+            ),
+          );
+        } catch (err) {
+          return errOut(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      case "close_subagent": {
+        if (lease.isSubagent) return errOut("Muse subagent cannot spawn or manage nested subagents.");
+        if (!this.subagentManager) return errOut("Subagent orchestration is not available.");
+        const parsed = SubagentIdArgs.safeParse(rawArgs);
+        if (!parsed.success) return errOut("Invalid args for close_subagent");
+        try {
+          return mcpToolOk(
+            redactObjectDeep(
+              await this.subagentManager.closeSubagent({ sessionId: lease.sessionId }, parsed.data.subagentId),
+              this.redactContext,
+            ),
+          );
+        } catch (err) {
+          return errOut(err instanceof Error ? err.message : String(err));
+        }
       }
 
       default:

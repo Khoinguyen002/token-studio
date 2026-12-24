@@ -1460,7 +1460,7 @@ test("muse subagent: project-only list/spawn, forced plan mode, and separate con
         throw new Error("unused");
       },
       sendQueuedNow: async () => ({ ok: false, state: "sent", abortedActive: false, waitingTools: [] }),
-      getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      getRuntimeDefaultsSafe: () => ({ apiKey: "test-key" }),
       broadcast: () => {},
     },
     wakeupDispatcher,
@@ -1468,6 +1468,7 @@ test("muse subagent: project-only list/spawn, forced plan mode, and separate con
     museService,
     taskManager,
     scheduleManager,
+    modelCatalog: new ModelCatalogService(),
     config: {
       defaultAdapter: "codex",
       defaultModel: "glm-5.3",
@@ -1583,6 +1584,57 @@ test("muse subagent: project-only list/spawn, forced plan mode, and separate con
       { subagentIds: [museSub2.id], timeoutSeconds: 1 },
     );
     assert.equal(museWait.status, "would_deadlock");
+
+    // Muse Planner (plan mode) with allowElevatedFromMusePlanner spawns executable non-muse subagent & defaults away from muse
+    const musePlanner = repo.createSession({
+      kind: "project",
+      projectId: project.id,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Muse Planner",
+      adapterId: "muse",
+      model: "Muse Web",
+      permissionMode: "plan",
+    });
+    const prevSpawned = spawned.length;
+    await assert.rejects(
+      subagentManager.spawnSubagent(
+        {
+          sessionId: musePlanner.id,
+          turnId: "t-mp-bad",
+          permissionMode: "acceptEdits",
+          allowElevatedFromMusePlanner: true,
+        },
+        { role: "Bad", prompt: "nested muse", adapterId: "muse" },
+      ),
+      /deadlock/i,
+    );
+    const execSub = await subagentManager.spawnSubagent(
+      {
+        sessionId: musePlanner.id,
+        turnId: "t-mp-ok",
+        permissionMode: "acceptEdits",
+        allowElevatedFromMusePlanner: true,
+      },
+      { role: "Implementer", prompt: "write code", permissionMode: "acceptEdits" },
+    );
+    assert.notEqual(execSub.adapterId, "muse");
+    assert.equal(execSub.permissionMode, "acceptEdits");
+    await waitUntil(() => spawned.length === prevSpawned + 1, 2000);
+    assert.equal(spawned[prevSpawned].permissionMode, "acceptEdits");
+
+    // sendToSubagent with allowElevatedFromMusePlanner preserves sub.permissionMode
+    await subagentManager.sendToSubagent(
+      {
+        sessionId: musePlanner.id,
+        permissionMode: "bypassPermissions",
+        allowElevatedFromMusePlanner: true,
+      },
+      { subagentId: execSub.subagentId, message: "keep going", mode: "queue" },
+    );
+    await waitUntil(() => spawned.length === prevSpawned + 2, 2000);
+    assert.equal(spawned[prevSpawned + 1].permissionMode, "acceptEdits");
   } finally {
     wakeupDispatcher.disposeAll();
     scheduleManager.shutdownAll();

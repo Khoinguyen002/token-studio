@@ -316,7 +316,7 @@ export const api = {
     requestJson<{
       approval: {
         id: string;
-        kind: "edit" | "write" | "mkdir" | "delete";
+        kind: "edit" | "write" | "mkdir" | "delete" | "subagent";
         path: string;
         before?: string;
         text: string;

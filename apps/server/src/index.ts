@@ -347,6 +347,7 @@ const wakeupDispatcher = new WakeupDispatcher({
     hasQueuedMessages: (sid) => sessionManager.hasQueuedMessages(sid),
     getRuntimeDefaultsSafe: () => sessionManager.getRuntimeDefaultsSafe(),
     requiresGlobalApiKey: (adapterId, accountId) =>
+      adapterId !== "muse" &&
       adapterId !== "codex-openai" &&
       adapterId !== "agy-acp" &&
       adapterId !== "claude-code" &&
@@ -473,6 +474,7 @@ const subagentManager = new SubagentManager({
   redactContext,
   bus: loggerBus,
 });
+museService.setSubagentManager(subagentManager);
 
 const subagentMcpServer = new SubagentMcpServer({
   portProvider: getListeningPort,

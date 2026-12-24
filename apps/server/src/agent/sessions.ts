@@ -2041,7 +2041,7 @@ export class AgentSessionManager {
     if (params.adapterId === "muse") {
       const museProject = session.projectId ? this.repo.getProject(session.projectId) : null;
       const allowedMuseTrigger =
-        trigger === "user" || (session.sessionType === "sub" && trigger === "subagent");
+        trigger === "user" || trigger === "subagent";
       if (
         !museProject ||
         museProject.nodeId !== session.nodeId ||
@@ -3101,7 +3101,7 @@ export class AgentSessionManager {
         const project = session.projectId ? this.repo.getProject(session.projectId) : null;
         const sf = this.taskServices?.sfClient;
         const allowedTrigger =
-          trigger === "user" || (session.sessionType === "sub" && trigger === "subagent");
+          trigger === "user" || trigger === "subagent";
         if (
           !sf ||
           !project ||
@@ -3126,6 +3126,8 @@ export class AgentSessionManager {
           emit: adapterEmit,
           signal: abortController.signal,
           writable,
+          isSubagent: session.sessionType === "sub",
+          redactPromptInsteadOfThrow: trigger === "subagent",
           onSlotAcquired: () => {
             if (rt.status !== "running") {
               rt.statusNote = undefined;
