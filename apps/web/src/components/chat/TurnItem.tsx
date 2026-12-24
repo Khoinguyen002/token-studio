@@ -656,7 +656,9 @@ export const TurnItem = memo(function TurnItem({
 
           <span className="inline-flex flex-wrap items-center gap-x-1 gap-y-0.5 min-w-0 max-w-full font-mono text-zinc-500">
             <span className="text-zinc-400">
-              {providerDisplayName(normalizeDefaultAdapter(turn.adapterId))}
+              {turn.adapterId === "muse"
+                ? "Muse"
+                : providerDisplayName(normalizeDefaultAdapter(turn.adapterId))}
             </span>
             <span className="text-zinc-700">·</span>
             <span className="break-all sm:break-normal">

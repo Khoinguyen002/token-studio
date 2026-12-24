@@ -1471,7 +1471,9 @@ export function ChatCanvas({
   const headerTitle =
     isSwitching && activeSessionSummary ? activeSessionSummary.title : session.title;
   const headerModelLabel =
-    (session.adapterId === "codex-openai"
+    (session.adapterId === "muse"
+      ? "Muse Web"
+      : session.adapterId === "codex-openai"
       ? codexOpenAiStatus?.models.find((m) => m.id === session.model)?.label
       : session.adapterId === "agy-acp"
         ? agyNodeStatus?.models.find((m) => m.id === session.model)?.label

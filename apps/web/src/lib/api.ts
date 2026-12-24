@@ -292,8 +292,42 @@ export interface EgressProxyProbeResponse {
 }
 
 export const api = {
-  museBridge: (session:string,body:unknown)=>requestJson<{job?:{id:string;kind:"ask"|"read"|"edit";path?:string;text:string;before?:string}}>(
-    "/api/muse/"+encodeURIComponent(session)+"/bridge",{method:"POST",body:JSON.stringify(body)}),
+  museBridge: (session: string, body: unknown) =>
+    requestJson<{
+      ask?: { id: string; text: string } | null;
+      approval?: {
+        id: string;
+        kind: "edit" | "write" | "mkdir" | "delete";
+        path: string;
+        before?: string;
+        text: string;
+        summary: string;
+      } | null;
+      mcpBusy?: boolean;
+      ok?: boolean;
+    }>("/api/muse/" + encodeURIComponent(session) + "/bridge", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  museStatus: () =>
+    requestJson<{
+      endpointUrl: string;
+      token: string;
+      toolNames: string[];
+      lease: {
+        active: boolean;
+        sessionId?: string;
+        projectPath?: string;
+        projectName?: string;
+        writable?: boolean;
+        expiresAt?: number;
+        inFlightMcpCalls?: number;
+      };
+    }>("/api/muse/status"),
+  museRotateToken: () =>
+    requestJson<{ token: string }>("/api/muse/token/rotate", { method: "POST" }),
+  museRevokeLease: () =>
+    requestJson<{ ok: boolean }>("/api/muse/lease/revoke", { method: "POST" }),
   // Meta & Settings
   health: () => requestJson<HealthResponse>("/api/health"),
   adapters: () => requestJson<{ adapters: AdapterStatus[] }>("/api/adapters"),

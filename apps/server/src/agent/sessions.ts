@@ -2987,7 +2987,7 @@ export class AgentSessionManager {
           throw Error("Muse cần chat trực tiếp trong một project có thư mục riêng.");
         }
         emitSequenced({type:"turn_status",sessionId:session.id,turnId,status:"running"});
-        await runMuse({sessionId:session.id, turnId, prompt:params.prompt, base:project.path,
+        await runMuse({sessionId:session.id, turnId, prompt:params.prompt, base:project.path, projectName:project.name,
           node:session.nodeId, sf, emit:adapterEmit, signal:abortController.signal,
           writable:params.permissionMode !== "plan" && session.permissionMode !== "plan"});
       } else if (isNodeThinClientAgy) {

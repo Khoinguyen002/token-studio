@@ -57,7 +57,7 @@ import { registerNodeRoutes } from "./routes/nodes.js";
 import { registerProjectRoutes } from "./routes/projects.js";
 import { registerSessionRoutes } from "./routes/sessions.js";
 import { registerTaskRoutes } from "./routes/tasks.js";
-import { registerMuse } from "./agent/muse.js";
+import { MuseService, setDefaultMuseService } from "./agent/muse.js";
 import { registerWorkspaceRoutes } from "./routes/workspace.js";
 import { InfisicalSecretManager } from "./vault/infisical.js";
 import { ConversationsMcpServer } from "./conversations/mcp-server.js";
@@ -157,6 +157,7 @@ let nodeMcpRef: NodeMcpServer | null = null;
 let extMcpRef: ExtMcpProxy | null = null;
 let convMcpRef: ConversationsMcpServer | null = null;
 let subagentMcpRef: SubagentMcpServer | null = null;
+let museServiceRef: MuseService | null = null;
 let ttsServiceRef: TtsService | null = null;
 const redactContext: RedactContext = {
   getExactSecrets: () => {
@@ -229,6 +230,9 @@ const redactContext: RedactContext = {
     }
     if (subagentMcpRef) {
       out.push(...subagentMcpRef.getActiveEphemeralSecrets());
+    }
+    if (museServiceRef) {
+      out.push(...museServiceRef.getActiveEphemeralSecrets());
     }
     if (ttsServiceRef) {
       for (const secretVal of ttsServiceRef.getSecretsForRedaction()) {
@@ -550,6 +554,16 @@ const deps: ServerDeps = {
   allowedHostSet,
 };
 
+const museService = new MuseService({
+  sf: sfClient,
+  configDir: STUDIO_CONFIG_DIR,
+  allowedHostSet,
+  redactContext,
+  loggerBus,
+});
+museServiceRef = museService;
+setDefaultMuseService(museService);
+
 const app = new Hono();
 
 registerApiAuthMiddleware(app, deps);
@@ -562,7 +576,7 @@ registerProjectRoutes(app, deps);
 registerSessionRoutes(app, deps);
 registerTaskRoutes(app, deps);
 registerWorkspaceRoutes(app, deps);
-registerMuse(app);
+museService.registerApiRoutes(app);
 registerNodeRoutes(app, deps);
 registerNotificationRoutes(app, deps);
 registerAndroidRoutes(app, deps);
@@ -577,6 +591,7 @@ app.all("/internal/ext-mcp", (c) => extMcpProxy.handleLazyBridgeRequest(c));
 app.all("/internal/ext-mcp/:name", (c) => extMcpProxy.handleRequest(c));
 app.all("/internal/conversations-mcp", (c) => conversationsMcpServer.handleRequest(c));
 app.all("/internal/subagent-mcp", (c) => subagentMcpServer.handleRequest(c));
+app.all("/muse-mcp", (c) => museService.handleMcpRequest(c));
 
 // Static fallback for production build (apps/web/dist)
 const webDistDir = path.resolve(__dirname, "../../web/dist");

@@ -98,7 +98,7 @@ import {
   resolveOpenAiCompatProfile,
   resolveOpenAiCompatProfileModels,
 } from "../../lib/defaultModel";
-import { MusePanel } from "./MusePanel";
+import { MusePanel, MuseSetupModal } from "./MusePanel";
 import { buildApiAssetUrl } from "../../lib/api";
 import { guardClickAfterDismiss } from "../../lib/click-guard";
 import { cn } from "../../lib/cn";
@@ -652,6 +652,7 @@ export const ChatComposer = memo(function ChatComposer({
   const isClaudeCode = adapterId === "claude-code";
   const isTokenPlan = adapterId !== "muse" && !isAgyAcp && !isCodexOpenAi && !isClaudeCode;
   const isOpenAiCompat = isTokenPlan;
+  const [museSetupOpen, setMuseSetupOpen] = useState(false);
   const lastTurn =
     session.turns.length > 0 ? session.turns[session.turns.length - 1] : undefined;
   const threadOwnerAdapter = normalizeComposerAdapter(
@@ -1741,7 +1742,7 @@ export const ChatComposer = memo(function ChatComposer({
       );
       return;
     }
-    if(adapterId==="muse" && document.documentElement.dataset.museBridge!=="0.2") return onNotify("Cài Muse Bridge 0.2 trên Chrome rồi reload K Studio.","error");
+    if(adapterId==="muse" && document.documentElement.dataset.museBridge!=="0.3") return onNotify("Cài Muse Bridge 0.3 trên Chrome rồi reload K Studio.","error");
     if(adapterId==="muse" && (pendingFiles.length || isRunning)) return onNotify("Muse chỉ nhận văn bản, từng lượt một.","error");
     const promptToSend =
       subagentTarget && hasSubagentSlashToken(trimmed)
@@ -2941,7 +2942,23 @@ export const ChatComposer = memo(function ChatComposer({
                   />
                 </Button>
 
-                {adapterId === "muse" && isRunning && <MusePanel key={session.id} sessionId={session.id}/>} 
+                {adapterId === "muse" && (
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    onClick={() => setMuseSetupOpen(true)}
+                    title="Cấu hình Muse Remote MCP"
+                    aria-label="Cấu hình Muse Remote MCP"
+                  >
+                    <Plug className="w-3.5 h-3.5 text-coastal-300" />
+                  </Button>
+                )}
+                {adapterId === "muse" && isRunning && <MusePanel key={session.id} sessionId={session.id}/>}
+                <MuseSetupModal
+                  open={museSetupOpen}
+                  onClose={() => setMuseSetupOpen(false)}
+                  onNotify={onNotify}
+                />
                 <ModalShell
                   open={isModelModalOpen}
                   onClose={() => setOpenMenu(null)}
@@ -2975,10 +2992,15 @@ export const ChatComposer = memo(function ChatComposer({
                         fadeFrom="from-agy-sidebar"
                         className="gap-0.5 sm:gap-1 p-1"
                       >
-                        {!isSubagentPicker && <button type="button" role="tab" aria-selected={adapterId==="muse"} className="shrink-0 rounded-full px-3 py-1 text-sm text-sky-300 hover:bg-white/10" onClick={()=>{
+                        {!isSubagentPicker && <button type="button" role="tab" aria-selected={adapterId==="muse"} className="shrink-0 rounded-full px-3 py-1 text-sm text-coastal-300 hover:bg-white/10" onClick={()=>{
                           if(!adapters.some(a=>a.id==="muse")) return onNotify("Backend Muse chưa chạy. Cần restart Hub rồi reload.","error");
                           if(!session.projectId) return onNotify("Mở chat trong project trước khi chọn Muse.","error");
-                          if(!confirm("Muse Web dùng tài khoản chia sẻ. Mỗi lượt sẽ gửi câu hỏi và tên file đã lọc trong project. Nội dung file cần duyệt riêng. Mở đúng một tab Muse riêng với Bridge 0.2. Tiếp tục?")) return;
+                          const confirmedKey="studio.muse.mcp.confirmed";
+                          const alreadyConfirmed=typeof sessionStorage!=="undefined" && sessionStorage.getItem(confirmedKey)==="1";
+                          if(!alreadyConfirmed){
+                            if(!confirm("Muse Web dùng tài khoản chia sẻ qua Remote MCP (k-studio) + Bridge 0.3. Tool đọc tự chạy trong phạm vi project (chặn .env/key và che chuỗi bí mật). Tool sửa/tạo/xoá luôn cần duyệt. Tiếp tục?")) return;
+                            try{sessionStorage.setItem(confirmedKey,"1")}catch{}
+                          }
                           setAdapterId("muse"); setModel("Muse Web"); setAccountId(undefined); setThinkingLevel(undefined);
                           commitPrefsUpdate({adapterId:"muse",model:"Muse Web",accountId:null,thinkingLevel:null});
                           setOpenMenu(null);
