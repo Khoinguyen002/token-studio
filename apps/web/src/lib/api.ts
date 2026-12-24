@@ -56,6 +56,7 @@ import type {
   ProviderDefaultThinkingByProvider,
   ProviderEnabledModels,
   ProviderOrderId,
+  ProviderPinnedModels,
   PublicMcpSecretEntry,
   PublicMcpServerConfig,
   QueuedMessage,
@@ -65,6 +66,7 @@ import type {
   ResolvedProviderConcurrencyLimits,
   ResolvedProviderDefaultThinkingByProvider,
   ResolvedProviderEnabledModels,
+  ResolvedProviderPinnedModels,
   PlanTtsBody,
   RevertSessionResult,
   ScheduledJobSummary,
@@ -220,6 +222,7 @@ export interface HealthResponse {
   defaultThinkingLevel?: string | null;
   defaultThinkingByProvider?: ResolvedProviderDefaultThinkingByProvider;
   providerOrder?: ProviderOrderId[];
+  pinnedModelsByProvider?: ResolvedProviderPinnedModels;
   claudeCodeConfigured?: boolean;
   openAiCompatConfigured?: boolean;
   nodeOverrides?: Record<string, NodeConfigOverride>;
@@ -257,6 +260,7 @@ export interface SettingsResponse {
   defaultThinkingLevel?: string | null;
   defaultThinkingByProvider?: ResolvedProviderDefaultThinkingByProvider;
   providerOrder?: ProviderOrderId[];
+  pinnedModelsByProvider?: ResolvedProviderPinnedModels;
   claudeCodeConfigured?: boolean;
   openAiCompatConfigured?: boolean;
   systemPrompt: string;
@@ -396,6 +400,7 @@ export const api = {
       enabledModels: string[] | null;
       enabledModelsByProvider?: ResolvedProviderEnabledModels;
       providerOrder?: ProviderOrderId[];
+      pinnedModelsByProvider?: ResolvedProviderPinnedModels;
       models: TokenPlanModel[];
       multimodalModels?: TokenPlanModel[];
       error?: string;
@@ -415,6 +420,7 @@ export const api = {
     enabledModelsByProvider?: ProviderEnabledModels;
     providerOrder?: ProviderOrderId[] | null;
     defaultThinkingByProvider?: ProviderDefaultThinkingByProvider;
+    pinnedModelsByProvider?: ProviderPinnedModels;
     nodeOverrides?: Record<string, NodeConfigOverride>;
     inlineCodeColor?: "coastal" | "amber" | "zinc" | "accent" | "custom";
     inlineCodeCustomColor?: string;

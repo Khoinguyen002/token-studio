@@ -12,6 +12,7 @@ import {
   normalizeClaudeBaseUrl,
   normalizeOpenAiCompatBaseUrl,
   normalizeProviderOrder,
+  normalizeProviderPinnedModels,
   type AdapterId,
   type ClaudeCodeAuthMode,
   type ClaudeCodeModelOption,
@@ -27,9 +28,11 @@ import {
   type ProviderDefaultThinkingByProvider,
   type ProviderEnabledModels,
   type ProviderOrderId,
+  type ProviderPinnedModels,
   type ResolvedProviderConcurrencyLimits,
   type ResolvedProviderDefaultThinkingByProvider,
   type ResolvedProviderEnabledModels,
+  type ResolvedProviderPinnedModels,
   type RulePreference,
   type SkillPreference,
   type TtsProviderId,
@@ -119,6 +122,7 @@ export interface StoredConfig {
   enabledModelsByProvider?: ProviderEnabledModels;
   providerOrder?: ProviderOrderId[] | null;
   defaultThinkingByProvider?: ProviderDefaultThinkingByProvider;
+  pinnedModelsByProvider?: ProviderPinnedModels;
   nodeOverrides?: Record<string, NodeConfigOverride>;
   inlineCodeColor?: InlineCodeColor;
   inlineCodeCustomColor?: string;
@@ -175,6 +179,7 @@ export interface StudioRuntimeConfig {
   enabledModelsByProvider: ResolvedProviderEnabledModels;
   providerOrder: ProviderOrderId[];
   defaultThinkingByProvider: ResolvedProviderDefaultThinkingByProvider;
+  pinnedModelsByProvider: ResolvedProviderPinnedModels;
   nodeOverrides: Record<string, NodeConfigOverride>;
   inlineCodeColor: InlineCodeColor;
   inlineCodeCustomColor: string;
@@ -828,6 +833,7 @@ export function initRuntimeConfig(): StudioRuntimeConfig {
     enabledModelsByProvider,
     providerOrder: normalizeProviderOrder(stored.providerOrder),
     defaultThinkingByProvider,
+    pinnedModelsByProvider: normalizeProviderPinnedModels(stored.pinnedModelsByProvider),
     nodeOverrides: stored.nodeOverrides ?? {},
     inlineCodeColor: stored.inlineCodeColor ?? "amber",
     inlineCodeCustomColor: stored.inlineCodeCustomColor ?? "#cabca5",

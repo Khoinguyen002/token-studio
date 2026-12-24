@@ -288,7 +288,7 @@ const SUBAGENT_TOOL_DEFINITIONS = [
   {
     name: "list_subagent_models",
     description:
-      "List available execution providers/models/accounts (excludes muse) before delegating with spawn_subagent.",
+      "List available execution providers/models/accounts (excludes muse) in user-configured order before delegating with spawn_subagent. Each provider may include pinnedModel (and pinned: true on the preferred model).",
     inputSchema: withLeaseToken({
       type: "object",
       properties: {
@@ -304,7 +304,7 @@ const SUBAGENT_TOOL_DEFINITIONS = [
   {
     name: "spawn_subagent",
     description:
-      "Delegate an implementation/test task asynchronously to an execution subagent (auto-approved; returns immediately — Hub wakes you up automatically when finished). Never choose adapterId='muse'.",
+      "Delegate an implementation/test task asynchronously to an execution subagent (auto-approved; returns immediately — Hub wakes you up automatically when finished). Prefer a provider's pinnedModel (pinned: true) when the user did not specify another model. Never choose adapterId='muse'.",
     inputSchema: withLeaseToken({
       type: "object",
       properties: {
@@ -1369,6 +1369,7 @@ function sanitizeSubagentModelOption(raw: unknown): Record<string, unknown> | nu
   if (typeof m.label === "string") out.label = m.label;
   if (Array.isArray(m.thinkingLevels)) out.thinkingLevels = m.thinkingLevels;
   if (typeof m.defaultThinkingLevel === "string") out.defaultThinkingLevel = m.defaultThinkingLevel;
+  if (m.pinned === true) out.pinned = true;
   if (typeof m.description === "string" && !EMAIL_LIKE_RE.test(m.description)) {
     out.description = m.description;
   }
@@ -1404,6 +1405,16 @@ function sanitizeSubagentModelsForMuse(raw: unknown): unknown[] {
       if (typeof p.label === "string") out.label = p.label;
       if (typeof p.available === "boolean") out.available = p.available;
       if (typeof p.defaultModel === "string") out.defaultModel = p.defaultModel;
+      if (p.pinnedModel && typeof p.pinnedModel === "object" && !Array.isArray(p.pinnedModel)) {
+        const pm = p.pinnedModel as Record<string, unknown>;
+        if (typeof pm.model === "string" && pm.model.trim()) {
+          const cleanPinned: Record<string, unknown> = { model: pm.model.trim() };
+          if (typeof pm.accountId === "string" && pm.accountId.trim()) {
+            cleanPinned.accountId = pm.accountId.trim();
+          }
+          out.pinnedModel = cleanPinned;
+        }
+      }
       if (Array.isArray(p.accounts)) {
         const accounts = p.accounts.map(sanitizeSubagentAccountForMuse).filter(Boolean);
         if (accounts.length > 0) out.accounts = accounts;
@@ -2179,7 +2190,7 @@ export class MuseService {
         const modeInstruction = input.writable
           ? "Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên. Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt."
           : canOrchestrateSubagents
-            ? "Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, dùng list_subagent_models rồi gọi spawn_subagent (mặc định permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'; nếu người dùng đã chọn target qua /subagent thì truyền đúng adapterId/accountId/model/thinkingLevel đó) để giao việc rõ ràng cho agent thực thi (tự động duyệt và chạy ngay), sau đó KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt."
+            ? "Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true) rồi gọi spawn_subagent (mặc định permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi spawn_subagent (tự động duyệt và chạy ngay), KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt."
             : "Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log) kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_write/node_mkdir/node_delete. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.";
         const musePrompt = [
           `[K Studio · project: ${projectName} · connector: k-studio · leaseToken: ${leaseToken}${modeTag}]`,

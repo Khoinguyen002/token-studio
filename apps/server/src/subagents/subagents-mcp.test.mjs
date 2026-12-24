@@ -1643,3 +1643,187 @@ test("muse subagent: project-only list/spawn, forced plan mode, and separate con
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("SubagentManager orders providers by providerOrder, promotes pinned models, and prefers pins in Muse auto-pick & explicit provider spawn", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-subagent-pin-"));
+  const db = openStudioDatabase(path.join(root, "studio.db"));
+  const repo = new StudioRepository(db);
+  const registry = new ProviderConcurrencyPool({
+    codex: 2,
+    "codex-openai": 2,
+    "agy-acp": 2,
+    "claude-code": 2,
+  });
+  const taskManager = new BackgroundTaskManager({ tasksRoot: path.join(root, "tasks"), sfClient: {} });
+  const scheduleManager = new ScheduleManager({ repo, wakeup: () => {} });
+  const wakeupDispatcher = new WakeupDispatcher({
+    repo,
+    host: {
+      isSessionBusy: () => false,
+      isQueuePaused: () => false,
+      clearQueuePaused: () => {},
+      hasQueuedMessages: () => false,
+      getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      runWakeupTurn: async () => {},
+      broadcast: () => {},
+    },
+  });
+  const spawned = [];
+  const config = {
+    defaultAdapter: "codex",
+    defaultModel: "glm-5.3",
+    defaultThinkingLevel: null,
+    enabledModels: null,
+    providerOrder: ["muse", "claude-code", "codex-openai", "agy-acp", "codex"],
+    pinnedModelsByProvider: {
+      codex: null,
+      "codex-openai": { model: "non-existent-stale-model" },
+      "agy-acp": null,
+      "claude-code": { model: "claude-opus-4-6", accountId: "p2" },
+    },
+  };
+  const fakeClaudeService = {
+    isConfigured: () => true,
+    getDefaultModel: () => "claude-sonnet-4-6",
+    getProfiles: () => [
+      {
+        id: "p1",
+        label: "Primary",
+        providerId: "anthropic",
+        isDefault: true,
+        configured: true,
+        defaultModel: "claude-sonnet-4-6",
+        models: [
+          { id: "claude-sonnet-4-6", label: "Sonnet 4.6", contextWindow: 200_000, supportsEffort: true },
+        ],
+      },
+      {
+        id: "p2",
+        label: "Secondary",
+        providerId: "anthropic",
+        isDefault: false,
+        configured: true,
+        defaultModel: "claude-haiku-4-5-20251001",
+        models: [
+          { id: "claude-haiku-4-5-20251001", label: "Haiku 4.5", contextWindow: 200_000, supportsEffort: false },
+          { id: "claude-opus-4-6", label: "Opus 4.6", contextWindow: 200_000, supportsEffort: true },
+        ],
+      },
+    ],
+  };
+  const fakeCodexOpenAiService = {
+    getModelCatalog: async () => ({
+      defaultAccountId: "cx1",
+      accounts: [
+        {
+          id: "cx1",
+          label: "Codex Acc",
+          isDefault: true,
+          authenticated: true,
+          defaultModel: "gpt-5.4",
+          models: [
+            { id: "gpt-5.4", label: "GPT-5.4", thinkingLevels: [{ value: "medium", name: "Medium" }], defaultThinkingLevel: "medium" },
+            { id: "gpt-5.4-mini", label: "GPT-5.4 Mini", thinkingLevels: [{ value: "low", name: "Low" }], defaultThinkingLevel: "low" },
+          ],
+        },
+      ],
+    }),
+  };
+  const subagentManager = new SubagentManager({
+    repo,
+    sessionHost: {
+      isSessionActive: () => false,
+      getSessionWithLiveState: (id) => {
+        const s = repo.getSession(id);
+        return s ? { ...s, turns: [], workDirExists: true } : null;
+      },
+      runTurn: async (p) => {
+        spawned.push(p);
+      },
+      abortTurn: () => false,
+      abortAndWait: async () => {},
+      enqueueMessage: () => {
+        throw new Error("unused");
+      },
+      sendQueuedNow: async () => ({ ok: false, state: "sent", abortedActive: false, waitingTools: [] }),
+      getRuntimeDefaultsSafe: () => ({ apiKey: "" }),
+      broadcast: () => {},
+    },
+    wakeupDispatcher,
+    registry: { concurrency: registry },
+    claudeCodeService: fakeClaudeService,
+    codexOpenAiService: fakeCodexOpenAiService,
+    taskManager,
+    scheduleManager,
+    modelCatalog: new ModelCatalogService(),
+    config,
+  });
+
+  try {
+    const project = repo.createProject({ name: "pin-demo", path: "pin-demo", nodeId: "node-1" });
+    const museParent = repo.createSession({
+      kind: "project",
+      projectId: project.id,
+      workDir: root,
+      isScratch: true,
+      nodeId: "node-1",
+      title: "Muse Pin Planner",
+      adapterId: "muse",
+      model: "Muse Web",
+      permissionMode: "plan",
+    });
+
+    const cats = await subagentManager.listValidModels({
+      excludeMuse: true,
+      parentSessionId: museParent.id,
+    });
+    assert.deepEqual(
+      cats.map((c) => c.adapterId),
+      ["claude-code", "codex-openai", "agy-acp", "codex"],
+    );
+
+    const claudeCat = cats.find((c) => c.adapterId === "claude-code");
+    assert.deepEqual(claudeCat?.pinnedModel, { model: "claude-opus-4-6", accountId: "p2" });
+    assert.equal(claudeCat?.models[0]?.id, "claude-opus-4-6");
+    assert.equal(claudeCat?.models[0]?.pinned, true);
+    assert.equal(claudeCat?.accounts?.find((a) => a.id === "p2")?.models?.[0]?.id, "claude-opus-4-6");
+    assert.equal(claudeCat?.accounts?.find((a) => a.id === "p2")?.models?.[0]?.pinned, true);
+    // Stale pin on codex-openai is omitted
+    const codexCat = cats.find((c) => c.adapterId === "codex-openai");
+    assert.equal(codexCat?.pinnedModel, undefined);
+
+    // Muse auto-pick prefers the pinned provider/model/accountId
+    const autoSub = await subagentManager.spawnSubagent(
+      {
+        sessionId: museParent.id,
+        turnId: "t-pin-auto",
+        permissionMode: "acceptEdits",
+        allowElevatedFromMusePlanner: true,
+      },
+      { role: "Pinned Worker", prompt: "do work", permissionMode: "acceptEdits" },
+    );
+    assert.equal(autoSub.adapterId, "claude-code");
+    assert.equal(autoSub.model, "claude-opus-4-6");
+    assert.equal(repo.getSession(autoSub.subagentId)?.accountId, "p2");
+
+    // Explicit adapterId without model prefers that provider's pinned model over defaultModel
+    config.pinnedModelsByProvider["codex-openai"] = { model: "gpt-5.4-mini" };
+    const explicitSub = await subagentManager.spawnSubagent(
+      {
+        sessionId: museParent.id,
+        turnId: "t-pin-explicit",
+        permissionMode: "acceptEdits",
+        allowElevatedFromMusePlanner: true,
+      },
+      { role: "Codex Worker", prompt: "run test", adapterId: "codex-openai", permissionMode: "acceptEdits" },
+    );
+    assert.equal(explicitSub.adapterId, "codex-openai");
+    assert.equal(explicitSub.model, "gpt-5.4-mini");
+  } finally {
+    wakeupDispatcher.disposeAll();
+    scheduleManager.shutdownAll();
+    await taskManager.shutdownAll(500);
+    closeStudioDatabase(db);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

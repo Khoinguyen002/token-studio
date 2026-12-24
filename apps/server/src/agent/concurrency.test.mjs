@@ -256,6 +256,66 @@ test("PUT /api/settings updates per-provider concurrency limits and GET /api/hea
       "claude-code",
       "codex",
     ]);
+
+    // Per-provider pinnedModelsByProvider persistence, partial update, replace, and unpin
+    const savePinRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pinnedModelsByProvider: {
+          codex: { model: " glm-5.3 ", accountId: " openrouter " },
+          "agy-acp": { model: "gemini-4-neon" },
+        },
+      }),
+    });
+    assert.equal(savePinRes.status, 200);
+    const savePinJson = await savePinRes.json();
+    assert.deepEqual(savePinJson.pinnedModelsByProvider, {
+      codex: { model: "glm-5.3", accountId: "openrouter" },
+      "codex-openai": null,
+      "agy-acp": { model: "gemini-4-neon" },
+      "claude-code": null,
+    });
+
+    // Partial update replaces only codex-openai & codex without wiping agy-acp
+    const partialPinRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pinnedModelsByProvider: {
+          "codex-openai": { model: "gpt-5.4" },
+          codex: { model: "qwen4-max-preview", accountId: "alibaba" },
+        },
+      }),
+    });
+    assert.equal(partialPinRes.status, 200);
+    const partialPinJson = await partialPinRes.json();
+    assert.deepEqual(partialPinJson.pinnedModelsByProvider, {
+      codex: { model: "qwen4-max-preview", accountId: "alibaba" },
+      "codex-openai": { model: "gpt-5.4" },
+      "agy-acp": { model: "gemini-4-neon" },
+      "claude-code": null,
+    });
+
+    const settingsAfterPin = await (await app.request("/api/settings")).json();
+    assert.deepEqual(settingsAfterPin.pinnedModelsByProvider, partialPinJson.pinnedModelsByProvider);
+    const healthAfterPin = await (await app.request("/api/health")).json();
+    assert.deepEqual(healthAfterPin.pinnedModelsByProvider, partialPinJson.pinnedModelsByProvider);
+    const modelsAfterPin = await (await app.request("/api/models")).json();
+    assert.deepEqual(modelsAfterPin.pinnedModelsByProvider, partialPinJson.pinnedModelsByProvider);
+
+    // Unpin one provider via null
+    const unpinRes = await app.request("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pinnedModelsByProvider: { "agy-acp": null },
+      }),
+    });
+    assert.equal(unpinRes.status, 200);
+    const unpinJson = await unpinRes.json();
+    assert.equal(unpinJson.pinnedModelsByProvider["agy-acp"], null);
+    assert.deepEqual(unpinJson.pinnedModelsByProvider["codex-openai"], { model: "gpt-5.4" });
   } finally {
     closeStudioDatabase(db);
     invalidateStoredConfigCache();

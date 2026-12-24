@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { resolveConcurrencyProviderBucket, type AdapterRegistry } from "@studio/adapters";
 import {
+  normalizeProviderOrder,
   resolveEffortSpec,
   TOKEN_PLAN_MODELS,
   toEffectiveEffortSpecFromModel,
@@ -47,6 +48,7 @@ export interface SubagentModelOption {
   thinkingLevels: string[];
   defaultThinkingLevel?: string;
   description?: string;
+  pinned?: boolean;
 }
 
 export interface SubagentProviderCatalog {
@@ -54,6 +56,7 @@ export interface SubagentProviderCatalog {
   label: string;
   available: boolean;
   defaultModel?: string;
+  pinnedModel?: { model: string; accountId?: string } | null;
   accounts?: Array<{
     id: string;
     label?: string;
@@ -67,6 +70,19 @@ export interface SubagentProviderCatalog {
     quotaExhaustedUntil?: number;
   }>;
   models: SubagentModelOption[];
+}
+
+function promotePinnedSubagentModels(
+  models: SubagentModelOption[],
+  pinnedModelId?: string | null,
+): SubagentModelOption[] {
+  const target = pinnedModelId?.trim();
+  if (!target) return models;
+  const idx = models.findIndex((m) => m.id === target);
+  if (idx === -1) return models;
+  const pinnedItem: SubagentModelOption = { ...models[idx]!, pinned: true };
+  if (idx === 0) return [pinnedItem, ...models.slice(1)];
+  return [pinnedItem, ...models.slice(0, idx), ...models.slice(idx + 1)];
 }
 
 type SubagentAccountCatalogItem = NonNullable<SubagentProviderCatalog["accounts"]>[number];
@@ -308,6 +324,8 @@ export class SubagentManager {
   > & {
     enabledModelsByProvider?: StudioRuntimeConfig["enabledModelsByProvider"];
     defaultThinkingByProvider?: StudioRuntimeConfig["defaultThinkingByProvider"];
+    providerOrder?: StudioRuntimeConfig["providerOrder"];
+    pinnedModelsByProvider?: StudioRuntimeConfig["pinnedModelsByProvider"];
   };
   private readonly redactContext?: RedactContext;
   private readonly bus?: LoggerBus;
@@ -335,6 +353,8 @@ export class SubagentManager {
     > & {
       enabledModelsByProvider?: StudioRuntimeConfig["enabledModelsByProvider"];
       defaultThinkingByProvider?: StudioRuntimeConfig["defaultThinkingByProvider"];
+      providerOrder?: StudioRuntimeConfig["providerOrder"];
+      pinnedModelsByProvider?: StudioRuntimeConfig["pinnedModelsByProvider"];
     };
     redactContext?: RedactContext;
     bus?: LoggerBus;
@@ -558,10 +578,31 @@ export class SubagentManager {
         }
         agyAccountModelsById.set(acct.id, acctModelOpts);
       }
-      const agyFiltered = applyEnabledFilter(
-        [...mergedModels.values()],
-        this.config.enabledModelsByProvider?.["agy-acp"],
+      const agyPin = this.config.pinnedModelsByProvider?.["agy-acp"] ?? null;
+      const agyFiltered = promotePinnedSubagentModels(
+        applyEnabledFilter(
+          [...mergedModels.values()],
+          this.config.enabledModelsByProvider?.["agy-acp"],
+        ),
+        agyPin?.model,
       );
+      const validAgyPin =
+        agyPin && agyFiltered.some((m) => m.id === agyPin.model)
+          ? {
+              model: agyPin.model,
+              ...(agyPin.accountId &&
+              accounts.some(
+                (a) =>
+                  a.authenticated &&
+                  a.id === agyPin.accountId &&
+                  (agyAccountModelsById.get(a.id) ?? agyFiltered).some(
+                    (m) => m.id === agyPin.model,
+                  ),
+              )
+                ? { accountId: agyPin.accountId }
+                : {}),
+            }
+          : null;
       const rawAgyDefault = defaultAcct?.defaultModel ?? defaultAcct?.models[0]?.id;
       const agyDefault =
         rawAgyDefault && agyFiltered.some((m) => m.id === rawAgyDefault)
@@ -572,9 +613,13 @@ export class SubagentManager {
         label: "Antigravity ACP",
         available: accounts.some((a) => a.authenticated),
         defaultModel: agyDefault,
+        ...(validAgyPin ? { pinnedModel: validAgyPin } : {}),
         accounts: accounts.map((a) => {
           const cooldownUntil = this.agyManager?.getHubAccountQuotaCooldownUntil?.(a.id);
           const acctModels = agyAccountModelsById.get(a.id);
+          const promotedAcctModels = acctModels
+            ? promotePinnedSubagentModels(acctModels, validAgyPin?.model)
+            : undefined;
           return {
             id: a.id,
             ...(a.label ? { label: a.label } : {}),
@@ -582,7 +627,7 @@ export class SubagentManager {
             isDefault: a.isDefault,
             authenticated: a.authenticated,
             ...(a.defaultModel ? { defaultModel: a.defaultModel } : {}),
-            ...(acctModels && acctModels.length > 0 ? { models: acctModels } : {}),
+            ...(promotedAcctModels && promotedAcctModels.length > 0 ? { models: promotedAcctModels } : {}),
             quota: a.quota ?? null,
             ...(cooldownUntil ? { quotaExhaustedUntil: cooldownUntil } : {}),
           };
@@ -626,10 +671,24 @@ export class SubagentManager {
           });
         }
       }
-      const codexOpenAiFiltered = applyEnabledFilter(
-        [...mergedModels.values()],
-        this.config.enabledModelsByProvider?.["codex-openai"],
+      const codexPin = this.config.pinnedModelsByProvider?.["codex-openai"] ?? null;
+      const codexOpenAiFiltered = promotePinnedSubagentModels(
+        applyEnabledFilter(
+          [...mergedModels.values()],
+          this.config.enabledModelsByProvider?.["codex-openai"],
+        ),
+        codexPin?.model,
       );
+      const validCodexPin =
+        codexPin && codexOpenAiFiltered.some((m) => m.id === codexPin.model)
+          ? {
+              model: codexPin.model,
+              ...(codexPin.accountId &&
+              accounts.some((a) => a.authenticated && a.id === codexPin.accountId)
+                ? { accountId: codexPin.accountId }
+                : {}),
+            }
+          : null;
       const rawCodexDefault = defaultAcct?.defaultModel ?? defaultAcct?.models[0]?.id;
       const codexOpenAiDefault =
         rawCodexDefault && codexOpenAiFiltered.some((m) => m.id === rawCodexDefault)
@@ -640,6 +699,7 @@ export class SubagentManager {
         label: "Codex (ChatGPT / OpenAI)",
         available: accounts.some((a) => a.authenticated),
         defaultModel: codexOpenAiDefault,
+        ...(validCodexPin ? { pinnedModel: validCodexPin } : {}),
         accounts: accounts.map((a) => ({
           id: a.id,
           ...(a.label ? { label: a.label } : {}),
@@ -662,8 +722,10 @@ export class SubagentManager {
       const orderedProfs = defaultProf
         ? [defaultProf, ...profiles.filter((p) => p.id !== defaultProf.id)]
         : profiles;
+      const claudePin = this.config.pinnedModelsByProvider?.["claude-code"] ?? null;
       const mergedModels = new Map<string, SubagentModelOption>();
       const mappedAccounts: NonNullable<SubagentProviderCatalog["accounts"]> = [];
+      let validClaudePin: { model: string; accountId?: string } | null = null;
 
       for (const prof of orderedProfs) {
         const mappedProfModels: SubagentModelOption[] = prof.models.map((m) => {
@@ -685,10 +747,23 @@ export class SubagentManager {
           prof.enabledModels === undefined && prof.id === "default"
             ? this.config.enabledModelsByProvider?.["claude-code"]
             : prof.enabledModels;
-        const profFiltered = applyEnabledFilter(mappedProfModels, fallbackGlobalEnabled);
+        const profPinMatches = Boolean(
+          claudePin && (!claudePin.accountId || claudePin.accountId === prof.id),
+        );
+        const profFiltered = promotePinnedSubagentModels(
+          applyEnabledFilter(mappedProfModels, fallbackGlobalEnabled),
+          profPinMatches ? claudePin?.model : undefined,
+        );
         if (prof.configured) {
           for (const m of profFiltered) {
             if (!mergedModels.has(m.id)) mergedModels.set(m.id, m);
+          }
+          if (
+            claudePin &&
+            claudePin.accountId === prof.id &&
+            profFiltered.some((m) => m.id === claudePin.model)
+          ) {
+            validClaudePin = { model: claudePin.model, accountId: prof.id };
           }
         }
         mappedAccounts.push({
@@ -702,7 +777,13 @@ export class SubagentManager {
         });
       }
 
-      const claudeFiltered = [...mergedModels.values()];
+      if (!validClaudePin && claudePin && !claudePin.accountId && mergedModels.has(claudePin.model)) {
+        validClaudePin = { model: claudePin.model };
+      }
+      const claudeFiltered = promotePinnedSubagentModels(
+        [...mergedModels.values()],
+        validClaudePin?.model,
+      );
       const rawClaudeDefault =
         this.claudeCodeService?.getDefaultModel(defaultProf?.id) ??
         defaultProf?.models[0]?.id;
@@ -715,12 +796,14 @@ export class SubagentManager {
         label: "Anthropic Compat",
         available: configured,
         defaultModel: claudeDefault,
+        ...(validClaudePin ? { pinnedModel: validClaudePin } : {}),
         ...(mappedAccounts.length > 0 ? { accounts: mappedAccounts } : {}),
         models: claudeFiltered,
       });
     }
 
     if (!filterProvider || filterProvider === "codex") {
+      const codexCompatPin = this.config.pinnedModelsByProvider?.codex ?? null;
       if (this.openAiCompatService) {
         const profiles = this.openAiCompatService.getProfiles();
         const configured = this.openAiCompatService.isConfigured();
@@ -737,6 +820,7 @@ export class SubagentManager {
           this.config.enabledModelsByProvider?.codex !== undefined
             ? this.config.enabledModelsByProvider.codex
             : this.config.enabledModels;
+        let validCodexCompatPin: { model: string; accountId?: string } | null = null;
 
         for (const prof of orderedProfs) {
           const mappedProfModels: SubagentModelOption[] = prof.models.map((m) => {
@@ -758,10 +842,23 @@ export class SubagentManager {
             prof.enabledModels === undefined && prof.id === "default"
               ? globalCodexEnabled
               : prof.enabledModels;
-          const profFiltered = applyEnabledFilter(mappedProfModels, fallbackGlobalEnabled);
+          const profPinMatches = Boolean(
+            codexCompatPin && (!codexCompatPin.accountId || codexCompatPin.accountId === prof.id),
+          );
+          const profFiltered = promotePinnedSubagentModels(
+            applyEnabledFilter(mappedProfModels, fallbackGlobalEnabled),
+            profPinMatches ? codexCompatPin?.model : undefined,
+          );
           if (prof.configured) {
             for (const m of profFiltered) {
               if (!mergedModels.has(m.id)) mergedModels.set(m.id, m);
+            }
+            if (
+              codexCompatPin &&
+              codexCompatPin.accountId === prof.id &&
+              profFiltered.some((m) => m.id === codexCompatPin.model)
+            ) {
+              validCodexCompatPin = { model: codexCompatPin.model, accountId: prof.id };
             }
           }
           mappedAccounts.push({
@@ -775,7 +872,18 @@ export class SubagentManager {
           });
         }
 
-        const codexFiltered = [...mergedModels.values()];
+        if (
+          !validCodexCompatPin &&
+          codexCompatPin &&
+          !codexCompatPin.accountId &&
+          mergedModels.has(codexCompatPin.model)
+        ) {
+          validCodexCompatPin = { model: codexCompatPin.model };
+        }
+        const codexFiltered = promotePinnedSubagentModels(
+          [...mergedModels.values()],
+          validCodexCompatPin?.model,
+        );
         const rawCodexDefault =
           this.config.defaultAdapter === "codex" &&
           (!defaultProf || defaultProf.models.some((m) => m.id === this.config.defaultModel))
@@ -791,6 +899,7 @@ export class SubagentManager {
           label: "OpenAI Compat",
           available: configured,
           defaultModel: codexDefault,
+          ...(validCodexCompatPin ? { pinnedModel: validCodexCompatPin } : {}),
           ...(mappedAccounts.length > 0 ? { accounts: mappedAccounts } : {}),
           models: codexFiltered,
         });
@@ -827,7 +936,14 @@ export class SubagentManager {
             ...(m.notes ? { description: m.notes } : {}),
           };
         });
-        const filtered = applyEnabledFilter(mappedCodex, codexEnabledIds);
+        const filtered = promotePinnedSubagentModels(
+          applyEnabledFilter(mappedCodex, codexEnabledIds),
+          codexCompatPin?.model,
+        );
+        const validLegacyCodexPin =
+          codexCompatPin && filtered.some((m) => m.id === codexCompatPin.model)
+            ? { model: codexCompatPin.model }
+            : null;
         const enabledSet =
           codexEnabledIds && codexEnabledIds.length > 0 ? new Set(codexEnabledIds) : null;
         const defaultCodex =
@@ -840,6 +956,7 @@ export class SubagentManager {
           label: "OpenAI Compat",
           available: hasKey,
           defaultModel: defaultCodex,
+          ...(validLegacyCodexPin ? { pinnedModel: validLegacyCodexPin } : {}),
           models: filtered,
         });
       }
@@ -868,6 +985,11 @@ export class SubagentManager {
         ],
       });
     }
+
+    const order = normalizeProviderOrder(this.config.providerOrder);
+    const rank = new Map<string, number>();
+    order.forEach((id, idx) => rank.set(id, idx));
+    out.sort((a, b) => (rank.get(a.adapterId) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.adapterId) ?? Number.MAX_SAFE_INTEGER));
 
     return out;
   }
@@ -980,13 +1102,34 @@ export class SubagentManager {
         );
       }
       const preferred = normalizeProviderAlias(this.config.defaultAdapter);
+      const pinnedAvailable = available.filter((c) => Boolean(c.pinnedModel));
       const picked =
         (preferred && preferred !== "muse"
+          ? pinnedAvailable.find((c) => c.adapterId === preferred)
+          : undefined) ??
+        pinnedAvailable[0] ??
+        (preferred && preferred !== "muse"
           ? available.find((c) => c.adapterId === preferred)
-          : undefined) ?? available[0]!;
-      const pickedAccount =
-        picked.accounts?.find((a) => a.isDefault && a.authenticated) ??
-        picked.accounts?.find((a) => a.authenticated);
+          : undefined) ??
+        available[0]!;
+      const pickedPin = picked.pinnedModel ?? null;
+      const pickedAccount = (() => {
+        const authAccounts = (picked.accounts ?? []).filter((a) => a.authenticated);
+        if (authAccounts.length === 0) return undefined;
+        if (pickedPin?.accountId) {
+          const exact = authAccounts.find((a) => a.id === pickedPin.accountId);
+          if (exact) return exact;
+        }
+        if (pickedPin) {
+          const withPin = authAccounts.filter((a) =>
+            (a.models ?? picked.models).some((m) => m.id === pickedPin.model),
+          );
+          if (withPin.length > 0) {
+            return withPin.find((a) => a.isDefault) ?? withPin[0];
+          }
+        }
+        return authAccounts.find((a) => a.isDefault) ?? authAccounts[0];
+      })();
       const acctModels = pickedAccount?.models ?? picked.models;
       const defModelId =
         pickedAccount?.defaultModel ??
@@ -996,6 +1139,10 @@ export class SubagentManager {
         picked.defaultModel ??
         acctModels[0]?.id;
       const pickedModel =
+        (pickedPin
+          ? acctModels.find((m) => m.id === pickedPin.model) ??
+            picked.models.find((m) => m.id === pickedPin.model)
+          : undefined) ??
         acctModels.find((m) => m.id === defModelId) ??
         acctModels[0] ??
         (defModelId ? { id: defModelId, label: defModelId, thinkingLevels: [] } : undefined);
@@ -1121,31 +1268,60 @@ export class SubagentManager {
           `Provider "${targetAdapter}" is not configured or authenticated. Available: ${formatCatalogHint(catalogs)}`,
         );
       }
+      const providerPin = chosenProvider.pinnedModel ?? null;
       if (chosenProvider.adapterId === "claude-code" || chosenProvider.adapterId === "codex") {
         const aliasPid =
           chosenProvider.adapterId === "claude-code"
             ? claudeAliasProviderId
             : openAiAliasProviderId;
-        const acc = findMatchingProfileAccount(chosenProvider.adapterId, aliasPid);
+        const pinnedAcc =
+          !requestedAccount && providerPin?.accountId
+            ? (chosenProvider.accounts ?? []).find(
+                (a) =>
+                  a.authenticated &&
+                  a.id === providerPin.accountId &&
+                  (!aliasPid || a.providerId === aliasPid),
+              )
+            : undefined;
+        const acc = pinnedAcc ?? findMatchingProfileAccount(chosenProvider.adapterId, aliasPid);
         if (acc) {
           resolvedAccount = acc.id;
           const accModels = acc.models ?? chosenProvider.models;
+          const accPinModel =
+            providerPin && (!providerPin.accountId || providerPin.accountId === acc.id)
+              ? accModels.find((m) => m.id === providerPin.model)
+              : undefined;
           const defId = acc.defaultModel ?? accModels[0]?.id ?? chosenProvider.defaultModel;
-          chosenModel = accModels.find((m) => m.id === defId) ??
+          chosenModel =
+            accPinModel ??
+            accModels.find((m) => m.id === defId) ??
             accModels[0] ??
             (defId ? { id: defId, label: defId, thinkingLevels: [] } : undefined);
         }
       }
       if (!chosenModel) {
+        const pinModel = providerPin
+          ? chosenProvider.models.find((m) => m.id === providerPin.model)
+          : undefined;
+        if (
+          pinModel &&
+          !resolvedAccount &&
+          providerPin?.accountId &&
+          chosenProvider.accounts?.some((a) => a.authenticated && a.id === providerPin.accountId)
+        ) {
+          resolvedAccount = providerPin.accountId;
+        }
         const defId = chosenProvider.defaultModel ?? chosenProvider.models[0]?.id;
-        if (!defId) {
+        if (!pinModel && !defId) {
           throw new Error(`Provider "${chosenProvider.adapterId}" has no models available.`);
         }
-        chosenModel = chosenProvider.models.find((m) => m.id === defId) ?? {
-          id: defId,
-          label: defId,
-          thinkingLevels: [],
-        };
+        chosenModel =
+          pinModel ??
+          chosenProvider.models.find((m) => m.id === defId) ?? {
+            id: defId!,
+            label: defId!,
+            thinkingLevels: [],
+          };
       }
     } else if (requestedModel) {
       const needle = requestedModel.toLowerCase();

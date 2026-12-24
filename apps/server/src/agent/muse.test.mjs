@@ -1254,10 +1254,11 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
           label: "OpenAI Compat",
           available: true,
           defaultModel: "glm-5.3",
+          pinnedModel: { model: "glm-5.3", accountId: "openrouter" },
           accounts: [
-            { id: "openrouter", label: "OpenRouter", providerId: "openrouter", isDefault: true, authenticated: true, models: [{ id: "glm-5.3", label: "GLM 5.3", thinkingLevels: ["high"] }] },
+            { id: "openrouter", label: "OpenRouter", providerId: "openrouter", isDefault: true, authenticated: true, models: [{ id: "glm-5.3", label: "GLM 5.3", thinkingLevels: ["high"], pinned: true }] },
           ],
-          models: [{ id: "glm-5.3", label: "GLM 5.3", thinkingLevels: ["high"] }],
+          models: [{ id: "glm-5.3", label: "GLM 5.3", thinkingLevels: ["high"], pinned: true }],
         },
       ];
     },
@@ -1348,9 +1349,13 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
     assert.equal(agyAcc?.label, undefined);
     assert.equal(agyAcc?.email, undefined);
     assert.equal(agyAcc?.quota, undefined);
-    const codexAcc = parsedProviders.find((p) => p.adapterId === "codex")?.accounts?.[0];
+    const codexProvider = parsedProviders.find((p) => p.adapterId === "codex");
+    assert.deepEqual(codexProvider?.pinnedModel, { model: "glm-5.3", accountId: "openrouter" });
+    assert.equal(codexProvider?.models?.[0]?.pinned, true);
+    const codexAcc = codexProvider?.accounts?.[0];
     assert.equal(codexAcc?.label, "OpenRouter");
     assert.equal(codexAcc?.providerId, "openrouter");
+    assert.equal(codexAcc?.models?.[0]?.pinned, true);
 
     // Reject spawning muse child
     const museReject = await (await mcpCall({
@@ -1410,6 +1415,7 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
   assert.doesNotMatch(capturedPrompt, /sk-proj-abcdef0123456789abcdef01/);
   assert.match(capturedPrompt, /\[REDACTED_SECRET\]/);
   assert.match(capturedPrompt, /spawn_subagent/);
+  assert.match(capturedPrompt, /pinnedModel/);
   assert.match(capturedPrompt, /~\/USER\.md/);
   assert.doesNotMatch(capturedPrompt, /duyệt trên UI/);
 });

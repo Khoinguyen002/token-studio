@@ -3,6 +3,7 @@ import claudeLogo from "@lobehub/icons-static-svg/icons/claude-color.svg";
 import museLogo from "@lobehub/icons-static-svg/icons/muse-color.svg";
 import chatGptLogo from "@lobehub/icons-static-svg/icons/openai.svg";
 import { ChevronDown, Loader2, RefreshCw } from "lucide-react";
+import { usePinnedModels } from "../hooks/usePinnedModels";
 import { useProviderOrder } from "../hooks/useProviderOrder";
 import { cn } from "../lib/cn";
 import {
@@ -14,6 +15,7 @@ import {
   type DisplayAdapterId,
   type ProviderModelsCatalog,
 } from "../lib/defaultModel";
+import { promotePinnedModel } from "../lib/pinnedModels";
 import { sortItemsByProviderOrder } from "../lib/providerOrder";
 
 const COMPOSITE_SEP = "::";
@@ -83,12 +85,29 @@ export function DefaultModelPicker({
   ariaLabelPrefix = "Default",
 }: DefaultModelPickerProps) {
   const providerOrder = useProviderOrder();
+  const { pinnedModels } = usePinnedModels();
   const orderedOptGroups = sortItemsByProviderOrder(
     [
-      { adapterId: "codex-openai" as const, label: "Codex (ChatGPT)", items: catalog.codexOpenAi },
-      { adapterId: "agy-acp" as const, label: "Antigravity", items: catalog.agy },
-      { adapterId: "claude-code" as const, label: "Anthropic Compat", items: catalog.claudeCode },
-      { adapterId: "codex" as const, label: "OpenAI Compat", items: catalog.tokenPlan },
+      {
+        adapterId: "codex-openai" as const,
+        label: "Codex (ChatGPT)",
+        items: promotePinnedModel(catalog.codexOpenAi, pinnedModels["codex-openai"]),
+      },
+      {
+        adapterId: "agy-acp" as const,
+        label: "Antigravity",
+        items: promotePinnedModel(catalog.agy, pinnedModels["agy-acp"]),
+      },
+      {
+        adapterId: "claude-code" as const,
+        label: "Anthropic Compat",
+        items: promotePinnedModel(catalog.claudeCode, pinnedModels["claude-code"]),
+      },
+      {
+        adapterId: "codex" as const,
+        label: "OpenAI Compat",
+        items: promotePinnedModel(catalog.tokenPlan, pinnedModels.codex),
+      },
     ],
     providerOrder,
     (g) => g.adapterId,

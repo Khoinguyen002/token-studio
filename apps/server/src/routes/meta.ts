@@ -8,8 +8,10 @@ import {
   DEFAULT_PROVIDER_DEFAULT_THINKING_BY_PROVIDER,
   DEFAULT_PROVIDER_ENABLED_MODELS,
   DEFAULT_PROVIDER_ORDER,
+  DEFAULT_PROVIDER_PINNED_MODELS,
   isNightDiscountActive,
   McpScopeSchema,
+  normalizePinnedModelEntry,
   normalizeProviderOrder,
   ReplaceMcpSecretsBodySchema,
   SaveRawMcpConfigBodySchema,
@@ -31,6 +33,7 @@ import {
   type PublicMcpSecretEntry,
   type ResolvedProviderDefaultThinkingByProvider,
   type ResolvedProviderEnabledModels,
+  type ResolvedProviderPinnedModels,
   type RulePreference,
 } from "@studio/protocol";
 import type { Hono } from "hono";
@@ -84,6 +87,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultThinkingLevel: config.defaultThinkingLevel,
       defaultThinkingByProvider: config.defaultThinkingByProvider,
       providerOrder: config.providerOrder,
+      pinnedModelsByProvider: config.pinnedModelsByProvider ?? DEFAULT_PROVIDER_PINNED_MODELS,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,
       nodeOverrides: config.nodeOverrides,
@@ -114,6 +118,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       enabledModels: config.enabledModels,
       enabledModelsByProvider: config.enabledModelsByProvider,
       providerOrder: config.providerOrder,
+      pinnedModelsByProvider: config.pinnedModelsByProvider ?? DEFAULT_PROVIDER_PINNED_MODELS,
       models: catalog.models,
       multimodalModels: catalog.multimodalModels,
       error: catalog.error,
@@ -128,6 +133,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultThinkingLevel: config.defaultThinkingLevel,
       defaultThinkingByProvider: config.defaultThinkingByProvider,
       providerOrder: config.providerOrder,
+      pinnedModelsByProvider: config.pinnedModelsByProvider ?? DEFAULT_PROVIDER_PINNED_MODELS,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,
       systemPrompt: config.systemPrompt,
@@ -353,6 +359,26 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       toSave.defaultThinkingByProvider = nextByProvider;
     }
 
+    if (d.pinnedModelsByProvider !== undefined) {
+      const providerKeys: ConcurrencyProviderKey[] = [
+        "codex",
+        "codex-openai",
+        "agy-acp",
+        "claude-code",
+      ];
+      const nextPinned: ResolvedProviderPinnedModels = {
+        ...DEFAULT_PROVIDER_PINNED_MODELS,
+        ...(config.pinnedModelsByProvider ?? {}),
+      };
+      for (const key of providerKeys) {
+        const val = d.pinnedModelsByProvider[key];
+        if (val === undefined) continue;
+        nextPinned[key] = normalizePinnedModelEntry(val);
+      }
+      config.pinnedModelsByProvider = nextPinned;
+      toSave.pinnedModelsByProvider = nextPinned;
+    }
+
     if (d.nodeOverrides !== undefined) {
       config.nodeOverrides = d.nodeOverrides;
       toSave.nodeOverrides = d.nodeOverrides;
@@ -405,6 +431,7 @@ export function registerMetaRoutes(app: Hono, deps: ServerDeps): void {
       defaultThinkingLevel: config.defaultThinkingLevel,
       defaultThinkingByProvider: config.defaultThinkingByProvider,
       providerOrder: config.providerOrder,
+      pinnedModelsByProvider: config.pinnedModelsByProvider ?? DEFAULT_PROVIDER_PINNED_MODELS,
       claudeCodeConfigured: deps.claudeCodeService?.isConfigured() ?? false,
       openAiCompatConfigured: deps.openAiCompatService?.isConfigured() ?? false,
       systemPrompt: config.systemPrompt,

@@ -65,6 +65,7 @@ import {
   resolveEffectiveDefaultSelection,
 } from "./lib/defaultModel";
 import { lazyWithRetry } from "./lib/lazyWithRetry";
+import { syncPinnedModelsFromServer } from "./lib/pinnedModels";
 import { syncProviderOrderFromServer } from "./lib/providerOrder";
 
 const AddProjectModal = lazyWithRetry(() =>
@@ -688,6 +689,7 @@ function StudioApp({ workspaceNodeId }: { workspaceNodeId: string }) {
     setEnabledModels(m.enabledModels ?? null);
     setEnabledModelsByProvider(m.enabledModelsByProvider ?? null);
     syncProviderOrderFromServer(h.providerOrder ?? m.providerOrder);
+    syncPinnedModelsFromServer(h.pinnedModelsByProvider ?? m.pinnedModelsByProvider);
     setNightDiscountActive(Boolean(m.nightDiscountActive ?? h.nightDiscountActive));
   }, []);
 

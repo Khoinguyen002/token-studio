@@ -246,6 +246,61 @@ export const DEFAULT_PROVIDER_DEFAULT_THINKING_BY_PROVIDER: ResolvedProviderDefa
     "claude-code": {},
   };
 
+export const PinnedModelEntrySchema = z.object({
+  model: z.string().trim().min(1).max(200),
+  accountId: z.string().trim().min(1).max(120).nullable().optional(),
+});
+export type PinnedModelEntry = z.infer<typeof PinnedModelEntrySchema>;
+
+export const ProviderPinnedModelsSchema = z.object({
+  codex: PinnedModelEntrySchema.nullable().optional(),
+  "codex-openai": PinnedModelEntrySchema.nullable().optional(),
+  "agy-acp": PinnedModelEntrySchema.nullable().optional(),
+  "claude-code": PinnedModelEntrySchema.nullable().optional(),
+});
+export type ProviderPinnedModels = z.infer<typeof ProviderPinnedModelsSchema>;
+
+export interface ResolvedProviderPinnedModels {
+  codex: PinnedModelEntry | null;
+  "codex-openai": PinnedModelEntry | null;
+  "agy-acp": PinnedModelEntry | null;
+  "claude-code": PinnedModelEntry | null;
+}
+
+export const DEFAULT_PROVIDER_PINNED_MODELS: ResolvedProviderPinnedModels = {
+  codex: null,
+  "codex-openai": null,
+  "agy-acp": null,
+  "claude-code": null,
+};
+
+export function normalizePinnedModelEntry(raw: unknown): PinnedModelEntry | null {
+  if (typeof raw === "string") {
+    const model = raw.trim();
+    if (!model || model.length > 200) return null;
+    return { model };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.model !== "string") return null;
+  const model = obj.model.trim();
+  if (!model || model.length > 200) return null;
+  const rawAcc = typeof obj.accountId === "string" ? obj.accountId.trim() : "";
+  const accountId = rawAcc && rawAcc.length <= 120 ? rawAcc : undefined;
+  return accountId ? { model, accountId } : { model };
+}
+
+export function normalizeProviderPinnedModels(raw?: unknown): ResolvedProviderPinnedModels {
+  const out: ResolvedProviderPinnedModels = { ...DEFAULT_PROVIDER_PINNED_MODELS };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  const obj = raw as Record<string, unknown>;
+  const keys: ConcurrencyProviderKey[] = ["codex", "codex-openai", "agy-acp", "claude-code"];
+  for (const key of keys) {
+    out[key] = normalizePinnedModelEntry(obj[key]);
+  }
+  return out;
+}
+
 export const UpdateSettingsSchema = z.object({
   defaultAdapter: AdapterIdSchema.optional(),
   defaultModel: z.string().trim().min(1).max(200).optional(),
@@ -260,6 +315,7 @@ export const UpdateSettingsSchema = z.object({
   enabledModelsByProvider: ProviderEnabledModelsSchema.optional(),
   providerOrder: z.array(z.string().min(1)).max(32).nullable().optional(),
   defaultThinkingByProvider: ProviderDefaultThinkingByProviderSchema.optional(),
+  pinnedModelsByProvider: ProviderPinnedModelsSchema.optional(),
   /** Per-remote-node config layer: global > node > project inheritance. */
   nodeOverrides: z.record(z.string().min(1), NodeConfigOverrideSchema).optional(),
   inlineCodeColor: InlineCodeColorSchema.optional(),
