@@ -5,6 +5,7 @@ Communicates over NDJSON stdin/stdout. Uses muse-cli==0.3.35 primitives with a
 central stream-ID multiplexer so chat.subscribe, chat.stream, session ops, and
 chat.cancel share one persistent WebSocket connection.
 """
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 import mimetypes
@@ -40,6 +41,13 @@ CHROME_SEC_CH_UA = '"Chromium";v="153", "Not=A?Brand";v="24"'
 QUOTA_ORIGIN = "https://muse.ai"
 MAX_MEDIA_PER_TURN = 6
 MAX_MEDIA_BYTES = 25 * 1024 * 1024
+NOISE_CHUNK_MAX = 65489
+NOISE_MAX_CHUNKS = 256
+FS_UPLOAD_CHUNK_BYTES = 524288
+INLINE_B64_BUDGET_BYTES = 4 * 1024 * 1024
+MAX_INBOUND_ATTACHMENTS = 8
+MAX_INBOUND_ATTACHMENT_BYTES = 10 * 1024 * 1024
+INLINE_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 _CHUNK_PATH_RE = re.compile(r"static/(?:immutable/)?chunks/[\w~.-]+\.js")
 _ACTION_ID_RE = re.compile(r'"([0-9a-f]{40,})",[^"]{0,200}"fetchSubscriptionAction"')
 _LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
@@ -660,16 +668,35 @@ class MultiplexedGateway:
             self._streams[sid] = q
             return sid, q
 
-    def _build_plain_frame(self, service_id, frame_bytes):
-        outer = gw.ServiceRequest(service=service_id, payload=frame_bytes)
+    def _build_plain_frames(self, service_id, frame_bytes):
+        outer_bytes = gw.ServiceRequest(service=service_id, payload=frame_bytes).SerializeToString()
+        total = max(1, (len(outer_bytes) + NOISE_CHUNK_MAX - 1) // NOISE_CHUNK_MAX)
+        if total > NOISE_MAX_CHUNKS:
+            raise ValueError(
+                f"Payload too large for Noise framing ({len(outer_bytes)} bytes, {total} chunks > {NOISE_MAX_CHUNKS})"
+            )
         chunk_id = struct.unpack("<q", os.urandom(8))[0]
-        fr = gw.NoiseTransportFrame(
-            chunk_id=chunk_id,
-            chunk_index=0,
-            total_chunks=1,
-            payload=outer.SerializeToString(),
-        )
-        return fr.SerializeToString()
+        if not outer_bytes:
+            return [
+                gw.NoiseTransportFrame(
+                    chunk_id=chunk_id,
+                    chunk_index=0,
+                    total_chunks=1,
+                    payload=b"",
+                ).SerializeToString()
+            ]
+        plains = []
+        for idx in range(total):
+            part = outer_bytes[idx * NOISE_CHUNK_MAX : (idx + 1) * NOISE_CHUNK_MAX]
+            plains.append(
+                gw.NoiseTransportFrame(
+                    chunk_id=chunk_id,
+                    chunk_index=idx,
+                    total_chunks=total,
+                    payload=part,
+                ).SerializeToString()
+            )
+        return plains
 
     def close_stream(self, sid, send_reset=False):
         with self._streams_lock:
@@ -678,17 +705,17 @@ class MultiplexedGateway:
             rst = gw.ServiceFrame(stream_id=sid)
             rst.reset.code = 0
             rst.reset.reason = "closed"
-            plain = self._build_plain_frame(gw.SERVICE_IDS.get("daemon", 0), rst.SerializeToString())
+            plain = self._build_plain_frames(gw.SERVICE_IDS.get("daemon", 0), rst.SerializeToString())[0]
             self._outbox.put(("send_fire", plain))
 
     def _send_envelope(self, service_id, frame_bytes):
         if self.closed:
             raise RuntimeError("Gateway connection is closed")
-        plain = self._build_plain_frame(service_id, frame_bytes)
+        plains = self._build_plain_frames(service_id, frame_bytes)
         done_ev = threading.Event()
         err_box = [None]
-        self._outbox.put(("send", plain, done_ev, err_box))
-        deadline = time.monotonic() + 20.0
+        self._outbox.put(("send_batch", plains, done_ev, err_box))
+        deadline = time.monotonic() + max(20.0, len(plains) * 1.5)
         while not done_ev.wait(timeout=min(0.5, max(0.05, deadline - time.monotonic()))):
             if self.closed and not done_ev.is_set():
                 raise self.close_error or RuntimeError("Gateway connection is closed")
@@ -706,11 +733,12 @@ class MultiplexedGateway:
             op = item[0]
             if op == "close":
                 return False
-            if op == "send":
-                _, plain, done_ev, err_box = item
+            if op == "send_batch":
+                _, plains, done_ev, err_box = item
                 try:
-                    self.ws.send_bytes(bytes(self.noise.encrypt(plain)), timeout=15)
-                    self.last_io_at = time.monotonic()
+                    for plain in plains:
+                        self.ws.send_bytes(bytes(self.noise.encrypt(plain)), timeout=15)
+                        self.last_io_at = time.monotonic()
                     done_ev.set()
                 except Exception as exc:
                     err_box[0] = exc
@@ -992,6 +1020,77 @@ class MultiplexedGateway:
         finally:
             self.close_stream(sid)
 
+    def upload_file(self, remote_path, local_path, cancel_ev=None, timeout=60):
+        """Upload a local file to Muse sandbox using fs.write (chunked + atomic rename when >512 KiB)."""
+        clean_remote = remote_path.lstrip("/")
+        size = os.path.getsize(local_path)
+        if size <= 0 or size > MAX_INBOUND_ATTACHMENT_BYTES:
+            raise ValueError(f"Invalid upload file size: {size} bytes")
+        if size <= FS_UPLOAD_CHUNK_BYTES:
+            if cancel_ev and cancel_ev.is_set():
+                raise RuntimeError("Muse turn cancelled")
+            with open(local_path, "rb") as fh:
+                data = fh.read()
+            self.call_json(
+                "fs.write",
+                body={
+                    "path": clean_remote,
+                    "data_base64": base64.b64encode(data).decode("ascii"),
+                    "overwrite": True,
+                    "append": False,
+                    "create_parent": True,
+                },
+                timeout=timeout,
+            )
+            return clean_remote
+
+        parent = clean_remote.rsplit("/", 1)[0] + "/" if "/" in clean_remote else ""
+        part_path = f"{parent}.upload-{uuid.uuid4().hex}.part"
+        renamed = False
+        try:
+            with open(local_path, "rb") as fh:
+                chunk_idx = 0
+                while True:
+                    if cancel_ev and cancel_ev.is_set():
+                        raise RuntimeError("Muse turn cancelled")
+                    chunk = fh.read(FS_UPLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    self.call_json(
+                        "fs.write",
+                        body={
+                            "path": part_path,
+                            "data_base64": base64.b64encode(chunk).decode("ascii"),
+                            "overwrite": chunk_idx == 0,
+                            "append": chunk_idx != 0,
+                            "create_parent": chunk_idx == 0,
+                        },
+                        timeout=timeout,
+                    )
+                    chunk_idx += 1
+            st = self.call_json("fs.stat", body={"path": part_path}, timeout=15)
+            if not isinstance(st, dict) or st.get("kind") != "file" or st.get("size") != size:
+                raise RuntimeError("Uploaded file failed size validation on Muse sandbox")
+            self.call_json(
+                "fs.rename",
+                body={
+                    "source": part_path,
+                    "destination": clean_remote,
+                    "create_parent": True,
+                    "overwrite": True,
+                },
+                timeout=20,
+            )
+            renamed = True
+            return clean_remote
+        except BaseException:
+            if not renamed:
+                try:
+                    self.call_json("fs.delete", body={"path": part_path, "recursive": False}, timeout=10)
+                except Exception:
+                    pass
+            raise
+
     def close(self):
         self.closed = True
         try:
@@ -1004,6 +1103,86 @@ class MultiplexedGateway:
                 self.ws.close()
             except Exception:
                 pass
+
+
+def _make_remote_upload_path(filename, idx):
+    base = os.path.basename((filename or "attachment").replace("\\", "/")).strip().lstrip(".")
+    if not base:
+        base = f"attachment_{idx}"
+    stem, ext = os.path.splitext(base)
+    safe_stem = re.sub(r"[^a-zA-Z0-9._-]", "_", stem)[:60].strip("._") or f"file_{idx}"
+    safe_ext = re.sub(r"[^a-zA-Z0-9.]", "", ext)[:16]
+    if safe_ext and not safe_ext.startswith("."):
+        safe_ext = "." + safe_ext
+    return f"workspace/user/files/{safe_stem}_{idx}_{secrets.token_hex(3)}{safe_ext}"
+
+
+def _prepare_chat_items(conn, prompt, attachments, cancel_ev):
+    """Build native chat.stream items list, uploading oversized attachments via fs.write."""
+    if not attachments:
+        return [{"type": "text", "text": prompt}], []
+    if not isinstance(attachments, list) or len(attachments) > MAX_INBOUND_ATTACHMENTS:
+        raise ValueError(f"Too many attachments (max {MAX_INBOUND_ATTACHMENTS})")
+
+    items = []
+    uploaded_remote_paths = []
+    remaining_inline_budget = INLINE_B64_BUDGET_BYTES
+
+    try:
+        for idx, att in enumerate(attachments):
+            if cancel_ev and cancel_ev.is_set():
+                raise RuntimeError("Muse turn cancelled")
+            if not isinstance(att, dict):
+                raise ValueError(f"Invalid attachment entry at index {idx}")
+            local_path = att.get("path")
+            if not isinstance(local_path, str) or not local_path:
+                raise ValueError(f"Missing attachment path at index {idx}")
+            if os.path.islink(local_path):
+                raise ValueError(f"Refusing symlink attachment at index {idx}")
+            if not os.path.isfile(local_path):
+                raise ValueError(f"Attachment file not found at index {idx}")
+            size = os.path.getsize(local_path)
+            if size <= 0 or size > MAX_INBOUND_ATTACHMENT_BYTES:
+                raise ValueError(
+                    f"Attachment size out of range at index {idx}: {size} bytes (max {MAX_INBOUND_ATTACHMENT_BYTES})"
+                )
+            filename = os.path.basename((att.get("filename") or os.path.basename(local_path)).replace("\\", "/")).strip() or f"attachment_{idx}"
+            raw_mime = att.get("mimeType") or "application/octet-stream"
+            mime_type = str(raw_mime).split(";", 1)[0].strip().lower() or "application/octet-stream"
+
+            est_b64 = ((size + 2) // 3) * 4
+            if est_b64 <= remaining_inline_budget:
+                with open(local_path, "rb") as fh:
+                    raw_bytes = fh.read()
+                b64 = base64.b64encode(raw_bytes).decode("ascii")
+                remaining_inline_budget -= len(b64)
+                item_type = "image" if mime_type in INLINE_IMAGE_MIMES else "file"
+                items.append({
+                    "type": item_type,
+                    "mime_type": mime_type,
+                    "data_base64": b64,
+                    "filename": filename,
+                })
+            else:
+                remote_path = _make_remote_upload_path(filename, idx)
+                conn.upload_file(remote_path, local_path, cancel_ev=cancel_ev, timeout=60)
+                uploaded_remote_paths.append(remote_path)
+                items.append({
+                    "type": "file_ref",
+                    "mime_type": mime_type,
+                    "path": remote_path,
+                    "filename": filename,
+                })
+    except BaseException:
+        for p in uploaded_remote_paths:
+            try:
+                conn.call_json("fs.delete", body={"path": p, "recursive": False}, timeout=10)
+            except Exception:
+                pass
+        raise
+
+    items.append({"type": "text", "text": prompt})
+    return items, uploaded_remote_paths
 
 
 class WorkerController:
@@ -1154,6 +1333,7 @@ class WorkerController:
         thread_id = msg.get("threadId") or None
         title = msg.get("title") or None
         prompt = msg.get("prompt") or ""
+        attachments = msg.get("attachments") or []
         cancel_ev = threading.Event()
         done_ev = threading.Event()
 
@@ -1166,7 +1346,7 @@ class WorkerController:
         def runner():
             should_reload = False
             try:
-                self._execute_turn(req_id, thread_id, title, prompt, cancel_ev)
+                self._execute_turn(req_id, thread_id, title, prompt, attachments, cancel_ev)
             except Exception as exc:
                 emit({"type": "error", "reqId": req_id, "error": _format_exc(exc)})
             finally:
@@ -1202,10 +1382,23 @@ class WorkerController:
                 pass
         return sid
 
-    def _execute_turn(self, req_id, thread_id, title, prompt, cancel_ev):
+    def _execute_turn(self, req_id, thread_id, title, prompt, attachments, cancel_ev):
         last_err = None
         for attempt in range(2):
             sent_prompt = False
+            uploaded_remote_paths = []
+            conn = None
+
+            def _cleanup_unsent_uploads():
+                if conn is None or not uploaded_remote_paths:
+                    return
+                for p in list(uploaded_remote_paths):
+                    try:
+                        conn.call_json("fs.delete", body={"path": p, "recursive": False}, timeout=10)
+                    except Exception:
+                        pass
+                uploaded_remote_paths.clear()
+
             try:
                 conn, cfg = self.ensure_gateway(force_reconnect=(attempt > 0))
                 if cancel_ev.is_set():
@@ -1223,6 +1416,13 @@ class WorkerController:
                     emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
                     return
 
+                # Upload oversized file_ref attachments BEFORE opening chat.subscribe so slow uploads cannot expire it.
+                chat_items, uploaded_remote_paths = _prepare_chat_items(conn, prompt, attachments, cancel_ev)
+                if cancel_ev.is_set():
+                    _cleanup_unsent_uploads()
+                    emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
+                    return
+
                 sub_sid, sub_q = conn.open_request(
                     "chat.subscribe",
                     body={"capabilities": ["chat_cancel", "delta_stream"], "session_id": active_tid},
@@ -1234,6 +1434,7 @@ class WorkerController:
                     sub_deadline = time.monotonic() + 8
                     while not subscribed and time.monotonic() < sub_deadline:
                         if cancel_ev.is_set():
+                            _cleanup_unsent_uploads()
                             emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
                             return
                         if sub_ok_at is not None and time.monotonic() - sub_ok_at >= 2.0:
@@ -1286,18 +1487,19 @@ class WorkerController:
                         raise TimeoutError("chat.subscribe did not confirm subscription")
 
                     if cancel_ev.is_set():
+                        _cleanup_unsent_uploads()
                         emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
                         return
 
                     sent_prompt = True
                     send_ack = conn.open_chat_stream(
                         body={
-                            "items": [{"type": "text", "text": prompt}],
+                            "items": chat_items,
                             "node_id": node_id,
                             "session_id": active_tid,
                             "capabilities": {},
                         },
-                        timeout=25,
+                        timeout=45 if attachments else 25,
                     )
                     user_msg_id = None
                     user_seq = None
@@ -1573,9 +1775,13 @@ class WorkerController:
                 emit({"type": "done", "reqId": req_id, "threadId": active_tid, "text": full_text})
                 return
             except Exception as exc:
+                if not sent_prompt:
+                    _cleanup_unsent_uploads()
                 if cancel_ev.is_set():
                     emit({"type": "error", "reqId": req_id, "error": "Muse turn cancelled"})
                     return
+                if not sent_prompt and isinstance(exc, (ValueError, OSError)):
+                    raise
                 last_err = exc
                 msg = str(exc)
                 if "thread_not_found" in msg and attempt == 0 and not sent_prompt and not cancel_ev.is_set():

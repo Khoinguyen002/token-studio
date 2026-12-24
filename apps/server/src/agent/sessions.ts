@@ -3117,6 +3117,7 @@ export class AgentSessionManager {
           sessionId: session.id,
           turnId,
           prompt: params.prompt,
+          attachedContext: params.attachedContext,
           base: project.path,
           projectName: project.name,
           externalSessionId:

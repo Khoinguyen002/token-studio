@@ -1448,3 +1448,302 @@ test("muse-planner: approval-gated subagent orchestration, nested subagent block
   assert.match(capturedPrompt, /spawn_subagent/);
   assert.match(capturedPrompt, /~\/USER\.md/);
 });
+
+test("muse-inbound: uploads PNG/PDF/SVG/text, redacts text+SVG into 0600 staged files, cleans up after turn", async () => {
+  const attachRoot = mkdtempSync(path.join(tmpdir(), "muse-in-attach-"));
+  const sessionDir = path.join(attachRoot, "s-in");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+
+  const pngPath = path.join(sessionDir, "aaaa-shot.png");
+  const pdfPath = path.join(sessionDir, "bbbb-doc.pdf");
+  const txtPath = path.join(sessionDir, "cccc-notes.txt");
+  const svgPath = path.join(sessionDir, "dddd-diagram.svg");
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  const pdfBytes = Buffer.from("%PDF-1.4\nhello world\n");
+  const txtRaw = 'const greeting = "hi";\nAPI_KEY="real_secret_123456789"\n';
+  const svgRaw = '<svg xmlns="http://www.w3.org/2000/svg"><text>API_KEY="real_secret_987654321"</text></svg>\n';
+
+  writeFileSync(pngPath, pngBytes, { mode: 0o600 });
+  writeFileSync(pdfPath, pdfBytes, { mode: 0o600 });
+  writeFileSync(txtPath, txtRaw, { mode: 0o600 });
+  writeFileSync(svgPath, svgRaw, { mode: 0o600 });
+
+  let capturedAttachments = null;
+  let stagedTxtPath = null;
+  let stagedSvgPath = null;
+  let stagedTxtContent = null;
+  let stagedSvgContent = null;
+  let stagedTxtMode = null;
+  let stagedSvgMode = null;
+
+  try {
+    const transport = {
+      isConnected: () => true,
+      async reload() {},
+      async test() {
+        return { ok: true, vmIdPrefix: "aa", latencyMs: 10, error: null };
+      },
+      async runTurn(req) {
+        capturedAttachments = req.attachments;
+        const txtAtt = req.attachments.find((a) => a.filename === "notes.txt");
+        const svgAtt = req.attachments.find((a) => a.filename === "diagram.svg");
+        stagedTxtPath = txtAtt.path;
+        stagedSvgPath = svgAtt.path;
+        stagedTxtContent = readFileSync(stagedTxtPath, "utf8");
+        stagedSvgContent = readFileSync(stagedSvgPath, "utf8");
+        stagedTxtMode = statSync(stagedTxtPath).mode & 0o777;
+        stagedSvgMode = statSync(stagedSvgPath).mode & 0o777;
+        return { threadId: "t-in", text: "ok" };
+      },
+      close() {},
+    };
+
+    const service = new MuseService({
+      transport,
+      authConfig: { cookie: "hatch_sess=test_cookie_value_123456", proxyUrl: "", nodeId: "n" },
+      attachmentsDirResolver: (sid) => path.join(attachRoot, sid),
+    });
+
+    await service.runTurn({
+      sessionId: "s-in",
+      turnId: "turn-inbound-1",
+      node: "n",
+      base: "demo",
+      prompt: "kiểm tra file",
+      attachedContext: [
+        { path: pngPath, name: "shot.png", mimeType: "application/octet-stream", kind: "upload" },
+        { path: pdfPath, name: "doc.pdf", mimeType: "application/pdf", kind: "upload" },
+        { path: txtPath, name: "notes.txt", mimeType: "text/plain", kind: "upload" },
+        { path: svgPath, name: "diagram.svg", mimeType: "image/svg+xml", kind: "upload" },
+      ],
+      sf: { async fsRequest() { return { id: "1", ok: true }; } },
+      emit: () => {},
+      signal: AbortSignal.timeout(5_000),
+      writable: false,
+    });
+
+    assert.equal(capturedAttachments.length, 4);
+    assert.equal(capturedAttachments[0].path, pngPath);
+    assert.equal(capturedAttachments[0].mimeType, "image/png");
+    assert.equal(capturedAttachments[1].path, pdfPath);
+    assert.equal(capturedAttachments[1].mimeType, "application/pdf");
+
+    // Text and SVG staged with 0600 and redacted
+    assert.notEqual(stagedTxtPath, txtPath);
+    assert.notEqual(stagedSvgPath, svgPath);
+    assert.equal(stagedTxtMode, 0o600);
+    assert.equal(stagedSvgMode, 0o600);
+    assert.doesNotMatch(stagedTxtContent, /real_secret_123456789/);
+    assert.match(stagedTxtContent, /\[REDACTED_SECRET\]/);
+    assert.doesNotMatch(stagedSvgContent, /real_secret_987654321/);
+    assert.match(stagedSvgContent, /\[REDACTED_SECRET\]/);
+
+    // Original files untouched; staging dirs removed
+    assert.equal(readFileSync(txtPath, "utf8"), txtRaw);
+    assert.equal(readFileSync(svgPath, "utf8"), svgRaw);
+    assert.equal(existsSync(path.dirname(stagedTxtPath)), false);
+    assert.equal(existsSync(path.dirname(stagedSvgPath)), false);
+  } finally {
+    rmSync(attachRoot, { recursive: true, force: true });
+  }
+});
+
+test("muse-inbound: workspace files fetched via sf, redacted, staged 0600, cleaned up; .env rejected", async () => {
+  let captured = null;
+  let stagedPath = null;
+  let stagedContent = null;
+  let stagedMode = null;
+
+  const transport = {
+    isConnected: () => true,
+    async reload() {},
+    async test() {
+      return { ok: true, vmIdPrefix: "aa", latencyMs: 10, error: null };
+    },
+    async runTurn(req) {
+      captured = req.attachments;
+      stagedPath = req.attachments[0].path;
+      stagedContent = readFileSync(stagedPath, "utf8");
+      stagedMode = statSync(stagedPath).mode & 0o777;
+      return { threadId: "t-ws", text: "ok" };
+    },
+    close() {},
+  };
+
+  const sf = {
+    async fsRequest(_node, req) {
+      if (req.op === "read" && req.path === "demo/src/app.ts") {
+        return {
+          id: "r1",
+          ok: true,
+          content_b64: Buffer.from('const API_KEY = "real_ws_secret_123456";\nexport const x = 1;\n').toString("base64"),
+        };
+      }
+      return { id: "r-err", ok: false, error: "not found" };
+    },
+  };
+
+  const service = new MuseService({
+    transport,
+    authConfig: { cookie: "hatch_sess=test_cookie_value_123456", proxyUrl: "", nodeId: "n" },
+  });
+
+  await service.runTurn({
+    sessionId: "s-ws",
+    turnId: "turn-ws-1",
+    node: "n",
+    base: "demo",
+    prompt: "review app.ts",
+    attachedContext: [{ path: "src/app.ts", name: "app.ts", kind: "workspace" }],
+    sf,
+    emit: () => {},
+    signal: AbortSignal.timeout(5_000),
+    writable: false,
+  });
+
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].filename, "app.ts");
+  assert.equal(stagedMode, 0o600);
+  assert.doesNotMatch(stagedContent, /real_ws_secret_123456/);
+  assert.match(stagedContent, /\[REDACTED_SECRET\]/);
+  assert.equal(existsSync(path.dirname(stagedPath)), false);
+
+  await assert.rejects(
+    service.runTurn({
+      sessionId: "s-ws",
+      turnId: "turn-ws-env",
+      node: "n",
+      base: "demo",
+      prompt: "check env",
+      attachedContext: [{ path: ".env", name: ".env", kind: "workspace" }],
+      sf,
+      emit: () => {},
+      signal: AbortSignal.timeout(5_000),
+      writable: false,
+    }),
+    /nhạy cảm/,
+  );
+});
+
+test("muse-inbound: rejects blocked names, outside/symlink uploads, empty/oversized files, and >8 attachments", async () => {
+  const attachRoot = mkdtempSync(path.join(tmpdir(), "muse-sec-attach-"));
+  const outsideDir = mkdtempSync(path.join(tmpdir(), "muse-sec-out-"));
+  const sessionDir = path.join(attachRoot, "s-sec");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+
+  const outsideFile = path.join(outsideDir, "outside.txt");
+  const symFile = path.join(sessionDir, "sym.txt");
+  const envFile = path.join(sessionDir, "a1-.env");
+  const rsaFile = path.join(sessionDir, "a2-id_rsa");
+  const cfgFile = path.join(sessionDir, "a3-config.json");
+  const emptyFile = path.join(sessionDir, "a4-empty.txt");
+  const bigFile = path.join(sessionDir, "a5-big.bin");
+  const okFile = path.join(sessionDir, "a6-ok.txt");
+
+  writeFileSync(outsideFile, "outside");
+  symlinkSync(outsideFile, symFile);
+  writeFileSync(envFile, "A=1");
+  writeFileSync(rsaFile, "KEY");
+  writeFileSync(cfgFile, "{}");
+  writeFileSync(emptyFile, Buffer.alloc(0));
+  writeFileSync(bigFile, Buffer.alloc(10 * 1024 * 1024 + 1));
+  writeFileSync(okFile, "hello");
+
+  try {
+    const service = new MuseService({
+      transport: {
+        isConnected: () => true,
+        async reload() {},
+        async test() {
+          return { ok: true, vmIdPrefix: "aa", latencyMs: 10, error: null };
+        },
+        async runTurn() {
+          return { threadId: "t-sec", text: "ok" };
+        },
+        close() {},
+      },
+      authConfig: { cookie: "hatch_sess=test_cookie_value_123456", proxyUrl: "", nodeId: "n" },
+      attachmentsDirResolver: (sid) => path.join(attachRoot, sid),
+    });
+
+    const runWith = (attachedContext) =>
+      service.runTurn({
+        sessionId: "s-sec",
+        turnId: "turn-sec",
+        node: "n",
+        base: "demo",
+        prompt: "check",
+        attachedContext,
+        sf: { async fsRequest() { return { id: "1", ok: true }; } },
+        emit: () => {},
+        signal: AbortSignal.timeout(5_000),
+        writable: false,
+      });
+
+    await assert.rejects(runWith([{ path: envFile, name: ".env", kind: "upload" }]), /nhạy cảm/);
+    await assert.rejects(runWith([{ path: rsaFile, name: "id_rsa", kind: "upload" }]), /nhạy cảm/);
+    await assert.rejects(runWith([{ path: cfgFile, name: "config.json", kind: "upload" }]), /nhạy cảm/);
+    await assert.rejects(runWith([{ path: outsideFile, name: "outside.txt", kind: "upload" }]), /ngoài thư mục/);
+    await assert.rejects(runWith([{ path: symFile, name: "sym.txt", kind: "upload" }]), /symlink/);
+    await assert.rejects(runWith([{ path: emptyFile, name: "empty.txt", kind: "upload" }]), /Kích thước tệp/);
+    await assert.rejects(runWith([{ path: bigFile, name: "big.bin", kind: "upload" }]), /Kích thước tệp/);
+    await assert.rejects(
+      runWith(Array.from({ length: 9 }, () => ({ path: okFile, name: "ok.txt", kind: "upload" }))),
+      /tối đa 8/,
+    );
+  } finally {
+    rmSync(attachRoot, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("muse-inbound: attachment-only turn with empty prompt uses default Vietnamese prompt", async () => {
+  const attachRoot = mkdtempSync(path.join(tmpdir(), "muse-empty-prompt-"));
+  const sessionDir = path.join(attachRoot, "s-ep");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+  const okFile = path.join(sessionDir, "ok.txt");
+  writeFileSync(okFile, "hello attachment");
+
+  let capturedPrompt = "";
+  let capturedAtts = null;
+  try {
+    const service = new MuseService({
+      transport: {
+        isConnected: () => true,
+        async reload() {},
+        async test() {
+          return { ok: true, vmIdPrefix: "aa", latencyMs: 10, error: null };
+        },
+        async runTurn(req) {
+          capturedPrompt = req.prompt;
+          capturedAtts = req.attachments;
+          return { threadId: "t-ep", text: "ok" };
+        },
+        close() {},
+      },
+      authConfig: { cookie: "hatch_sess=test_cookie_value_123456", proxyUrl: "", nodeId: "n" },
+      attachmentsDirResolver: (sid) => path.join(attachRoot, sid),
+    });
+
+    await service.runTurn({
+      sessionId: "s-ep",
+      turnId: "turn-ep",
+      node: "n",
+      base: "demo",
+      prompt: "   ",
+      attachedContext: [{ path: okFile, name: "ok.txt", mimeType: "text/plain", kind: "upload" }],
+      sf: { async fsRequest() { return { id: "1", ok: true }; } },
+      emit: () => {},
+      signal: AbortSignal.timeout(5_000),
+      writable: false,
+    });
+
+    assert.match(capturedPrompt, /Phân tích các tệp đính kèm giúp mình\./);
+    assert.equal(capturedAtts?.length, 1);
+  } finally {
+    rmSync(attachRoot, { recursive: true, force: true });
+  }
+});

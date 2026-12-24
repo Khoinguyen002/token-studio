@@ -1790,7 +1790,7 @@ export const ChatComposer = memo(function ChatComposer({
       );
       return;
     }
-    if(adapterId==="muse" && (pendingFiles.length || isRunning)) return onNotify("Muse chỉ nhận văn bản, từng lượt một.","error");
+    if (adapterId === "muse" && isRunning) return onNotify("Muse xử lý từng lượt một, chờ lượt hiện tại xong rồi gửi tiếp.", "error");
     const promptToSend =
       subagentTarget && hasSubagentSlashToken(trimmed)
         ? `${trimmed}\n\n${formatSubagentTargetDirective(subagentTarget)}`
@@ -2462,6 +2462,11 @@ export const ChatComposer = memo(function ChatComposer({
 
             return (
             <div className="px-3 pt-1.5 pb-1.5 border-b border-white/[0.09] bg-white/[0.02] rounded-t-[19px] flex flex-wrap items-center gap-1.5">
+              {isMuse && (
+                <div className="text-[11px] text-amber-300/80 w-full leading-tight">
+                  Muse Web: tệp văn bản tự lọc secret trước khi gửi; ảnh/PDF/tệp nhị phân gửi nguyên bản.
+                </div>
+              )}
               {pendingFiles.map((item) => {
                 if (item.previewUrl) {
                   const previewIdx = previewCursor++;

@@ -7,7 +7,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { Context, Hono } from "hono";
 import { ConcurrencySemaphore } from "@studio/adapters";
-import type { PermissionMode, StudioEvent } from "@studio/protocol";
+import type { AttachedContext, PermissionMode, StudioEvent } from "@studio/protocol";
 import { z } from "zod";
 import type { LoggerBus } from "../logging/bus.js";
 import type { ExactSecretEntry, RedactContext } from "../logging/redact.js";
@@ -16,7 +16,7 @@ import { isLikelyBinaryBuffer, resolveNodeScopedPath } from "../nodes/paths.js";
 import type { SfClient } from "../nodes/sf-client.js";
 import { isAllowedHost, isAllowedOrigin, safeTokenEquals } from "../routes/deps.js";
 import { sha256 } from "../workspace/fs.js";
-import { ensureAttachmentsDir } from "../workspace/security.js";
+import { ensureAttachmentsDir, isInsideRoot } from "../workspace/security.js";
 import {
   assertPromptNoSecrets,
   computeRedactedLineSet,
@@ -51,7 +51,17 @@ const DEFAULT_CANCEL_ACK_TIMEOUT_MS = 6_000;
 const QUOTA_CACHE_TTL_MS = 5 * 60_000;
 const QUOTA_TIMEOUT_MS = 45_000;
 const MAX_MUSE_MEDIA_BYTES = 25 * 1024 * 1024;
+const MAX_MUSE_INBOUND_ATTACHMENTS = 8;
+const MAX_MUSE_INBOUND_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MUSE_INBOUND_STAGE_PREFIX = "muse-inbound-";
 const GIT_LOG_FORMAT = "--pretty=format:%H%x1f%P%x1f%h%x1f%an%x1f%at%x1f%s%x1f%D";
+
+export interface MuseInboundAttachment {
+  path: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+}
 
 export const MUSE_TOOL_NAMES = [
   "node_tree",
@@ -628,7 +638,13 @@ export interface MuseTransport {
   test(): Promise<{ ok: boolean; vmIdPrefix?: string | null; latencyMs?: number; error?: string | null }>;
   quota?(): Promise<{ ok: boolean; quota?: MuseQuotaSnapshot | null; error?: string | null }>;
   runTurn(
-    req: { threadId?: string | null; title?: string | null; prompt: string; signal: AbortSignal },
+    req: {
+      threadId?: string | null;
+      title?: string | null;
+      prompt: string;
+      attachments?: MuseInboundAttachment[];
+      signal: AbortSignal;
+    },
     cb: MuseTurnTransportCallbacks,
   ): Promise<{ threadId: string | null; text: string }>;
   close(): void;
@@ -939,7 +955,13 @@ export class PythonMuseWorkerTransport implements MuseTransport {
   }
 
   async runTurn(
-    req: { threadId?: string | null; title?: string | null; prompt: string; signal: AbortSignal },
+    req: {
+      threadId?: string | null;
+      title?: string | null;
+      prompt: string;
+      attachments?: MuseInboundAttachment[];
+      signal: AbortSignal;
+    },
     cb: MuseTurnTransportCallbacks,
   ): Promise<{ threadId: string | null; text: string }> {
     req.signal.throwIfAborted();
@@ -1009,13 +1031,17 @@ export class PythonMuseWorkerTransport implements MuseTransport {
         return;
       }
       try {
-        this.send({
+        const turnPayload: Record<string, unknown> = {
           cmd: "turn",
           reqId,
           threadId: req.threadId ?? null,
           title: req.title ?? null,
           prompt: req.prompt,
-        });
+        };
+        if (req.attachments && req.attachments.length > 0) {
+          turnPayload.attachments = req.attachments;
+        }
+        this.send(turnPayload);
       } catch (err) {
         if (this.activeTurn?.reqId === reqId) this.activeTurn = null;
         cleanup();
@@ -1192,10 +1218,96 @@ function extFromMime(mime?: string | null): string | null {
   return map[clean] ?? null;
 }
 
+function inferInboundMime(filename: string, rawMime?: string | null, buf?: Buffer): string {
+  if (buf) {
+    const imgExt = detectImageExt(buf);
+    if (imgExt === ".png") return "image/png";
+    if (imgExt === ".jpg") return "image/jpeg";
+    if (imgExt === ".webp") return "image/webp";
+    if (imgExt === ".gif") return "image/gif";
+  }
+  const clean = rawMime?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (clean && clean !== "application/octet-stream") {
+    return clean === "image/jpg" ? "image/jpeg" : clean;
+  }
+  const ext = path.extname(filename).toLowerCase();
+  const byExt: Record<string, string> = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".pdf": "application/pdf",
+    ".json": "application/json",
+    ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values",
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".xml": "application/xml",
+    ".md": "text/markdown",
+    ".txt": "text/plain",
+    ".log": "text/plain",
+    ".yaml": "application/x-yaml",
+    ".yml": "application/x-yaml",
+    ".toml": "application/toml",
+    ".ts": "text/plain",
+    ".tsx": "text/plain",
+    ".js": "text/plain",
+    ".jsx": "text/plain",
+    ".mjs": "text/plain",
+    ".cjs": "text/plain",
+    ".py": "text/plain",
+    ".go": "text/plain",
+    ".rs": "text/plain",
+    ".java": "text/plain",
+    ".sh": "text/plain",
+    ".sql": "text/plain",
+    ".css": "text/css",
+    ".zip": "application/zip",
+    ".gz": "application/gzip",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".m4a": "audio/mp4",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  };
+  return byExt[ext] ?? "application/octet-stream";
+}
+
+function isTextAttachmentForMuse(mimeType: string, buf: Buffer): boolean {
+  const clean = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (
+    (clean.startsWith("image/") && clean !== "image/svg+xml") ||
+    clean.startsWith("video/") ||
+    clean.startsWith("audio/") ||
+    clean === "application/pdf" ||
+    clean === "application/zip" ||
+    clean === "application/gzip"
+  ) {
+    return false;
+  }
+  return !isLikelyBinaryBuffer(buf);
+}
+
+function sanitizeInboundStageName(filename: string): string {
+  const base = path.basename(filename.replace(/\\/g, "/")).trim();
+  return base.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "").slice(0, 80) || "file";
+}
+
 export interface MuseRunInput {
   sessionId: string;
   turnId: string;
   prompt: string;
+  attachedContext?: AttachedContext[];
   base: string;
   projectName?: string;
   externalSessionId?: string;
@@ -1805,18 +1917,200 @@ export class MuseService {
     return this.slotSemaphore.stats();
   }
 
+  private async prepareInboundAttachments(params: {
+    sessionId: string;
+    turnId: string;
+    nodeId: string;
+    projectPath: string;
+    attachedContext?: AttachedContext[];
+    sf: Pick<SfClient, "fsRequest"> & Partial<Pick<SfClient, "exec" | "getNode">>;
+    signal: AbortSignal;
+  }): Promise<{ attachments: MuseInboundAttachment[]; cleanup: () => void }> {
+    const items = params.attachedContext ?? [];
+    if (items.length === 0) {
+      return { attachments: [], cleanup: () => {} };
+    }
+    if (items.length > MAX_MUSE_INBOUND_ATTACHMENTS) {
+      throw new Error(`Muse hỗ trợ tối đa ${MAX_MUSE_INBOUND_ATTACHMENTS} tệp đính kèm mỗi lượt.`);
+    }
+
+    let stageDir: string | null = null;
+    const ensureStageDir = () => {
+      if (!stageDir) {
+        const prefix = `${MUSE_INBOUND_STAGE_PREFIX}${params.turnId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 8)}-`;
+        stageDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+        fs.chmodSync(stageDir, 0o700);
+      }
+      return stageDir;
+    };
+    const cleanup = () => {
+      if (stageDir) {
+        try {
+          fs.rmSync(stageDir, { recursive: true, force: true });
+        } catch {
+          // best-effort cleanup
+        }
+        stageDir = null;
+      }
+    };
+
+    const writeStagedFile = (idx: number, displayName: string, data: Buffer): string => {
+      const dir = ensureStageDir();
+      const target = path.join(dir, `${idx}_${sanitizeInboundStageName(displayName)}`);
+      fs.writeFileSync(target, data, { mode: 0o600 });
+      fs.chmodSync(target, 0o600);
+      return target;
+    };
+
+    try {
+      const prepared: MuseInboundAttachment[] = [];
+      let realAttachDir: string | null = null;
+
+      for (let idx = 0; idx < items.length; idx += 1) {
+        params.signal.throwIfAborted();
+        const ctx = items[idx]!;
+        if (!ctx.path || typeof ctx.path !== "string") {
+          throw new Error(`Tệp đính kèm thứ ${idx + 1} thiếu đường dẫn.`);
+        }
+
+        if (ctx.kind === "upload") {
+          if (realAttachDir === null) {
+            const rawAttachDir = this.attachmentsDirResolver(params.sessionId);
+            if (!fs.existsSync(rawAttachDir)) {
+              throw new Error("Không tìm thấy thư mục tệp đính kèm của phiên chat.");
+            }
+            realAttachDir = fs.realpathSync(rawAttachDir);
+          }
+
+          let lst: fs.Stats;
+          try {
+            lst = fs.lstatSync(ctx.path);
+          } catch {
+            throw new Error(`Không tìm thấy tệp đính kèm: ${ctx.name || path.basename(ctx.path)}`);
+          }
+          if (lst.isSymbolicLink() || !lst.isFile()) {
+            throw new Error(`Từ chối tệp đính kèm không hợp lệ (symlink hoặc không phải file): ${ctx.name || path.basename(ctx.path)}`);
+          }
+          const realPath = fs.realpathSync(ctx.path);
+          if (!isInsideRoot(realAttachDir, realPath) || path.dirname(realPath) !== realAttachDir) {
+            throw new Error(`Từ chối tệp đính kèm ngoài thư mục phiên chat: ${ctx.name || path.basename(ctx.path)}`);
+          }
+
+          const displayName = path.basename((ctx.name || path.basename(realPath)).replace(/\\/g, "/")).trim() || "attachment";
+          if (isBlockedMusePath(displayName)) {
+            throw new Error(`Muse không được phép gửi tệp nhạy cảm: ${displayName}`);
+          }
+          if (lst.size <= 0 || lst.size > MAX_MUSE_INBOUND_ATTACHMENT_BYTES) {
+            throw new Error(
+              `Kích thước tệp không hợp lệ (${displayName}): ${lst.size} bytes (tối đa ${MAX_MUSE_INBOUND_ATTACHMENT_BYTES} bytes).`,
+            );
+          }
+
+          const buf = fs.readFileSync(realPath);
+          const mimeType = inferInboundMime(displayName, ctx.mimeType, buf);
+          if (isTextAttachmentForMuse(mimeType, buf)) {
+            const text = buf.toString("utf8");
+            const redacted = redactMuseText(text, this.redactContext);
+            if (redacted.redactedCount > 0) {
+              const redactedBuf = Buffer.from(redacted.text, "utf8");
+              if (redactedBuf.byteLength > MAX_MUSE_INBOUND_ATTACHMENT_BYTES) {
+                throw new Error(`Tệp sau khi lọc secret vượt giới hạn: ${displayName}`);
+              }
+              const stagedPath = writeStagedFile(idx, displayName, redactedBuf);
+              prepared.push({ path: stagedPath, filename: displayName, mimeType, size: redactedBuf.byteLength });
+            } else {
+              prepared.push({ path: realPath, filename: displayName, mimeType, size: buf.byteLength });
+            }
+          } else {
+            prepared.push({ path: realPath, filename: displayName, mimeType, size: buf.byteLength });
+          }
+          continue;
+        }
+
+        // Workspace file attachment
+        const scoped = resolveNodeScopedPath(params.projectPath, ctx.path, false);
+        if (!scoped.ok || !scoped.displayPath) {
+          throw new Error(`Từ chối đường dẫn tệp workspace không hợp lệ: ${ctx.path}`);
+        }
+        if (isBlockedMusePath(scoped.displayPath) || isBlockedMuseNodePath(scoped.nodePath)) {
+          throw new Error(`Muse không được phép truy cập tệp nhạy cảm: ${scoped.displayPath}`);
+        }
+
+        const displayName =
+          path.basename((ctx.name || scoped.displayPath).replace(/\\/g, "/")).trim() ||
+          path.posix.basename(scoped.displayPath);
+        if (isBlockedMusePath(displayName)) {
+          throw new Error(`Muse không được phép gửi tệp nhạy cảm: ${displayName}`);
+        }
+
+        if (typeof ctx.selection === "string" && ctx.selection.length > 0) {
+          const redacted = redactMuseText(ctx.selection, this.redactContext);
+          const buf = Buffer.from(redacted.text, "utf8");
+          if (buf.byteLength <= 0 || buf.byteLength > MAX_MUSE_INBOUND_ATTACHMENT_BYTES) {
+            throw new Error(`Kích thước tệp workspace không hợp lệ: ${displayName}`);
+          }
+          const mimeType = inferInboundMime(displayName, ctx.mimeType, buf);
+          const stagedPath = writeStagedFile(idx, displayName, buf);
+          prepared.push({ path: stagedPath, filename: displayName, mimeType, size: buf.byteLength });
+          continue;
+        }
+
+        const res = await params.sf.fsRequest(
+          params.nodeId,
+          { op: "read", path: scoped.nodePath },
+          FS_TIMEOUT_MS,
+          params.signal,
+        );
+        if (!res.ok) {
+          throw new Error(`Không đọc được tệp workspace (${displayName}): ${res.error || "read failed"}`);
+        }
+        let buf: Buffer = Buffer.from(res.content_b64 ?? "", "base64");
+        if (buf.byteLength <= 0 || buf.byteLength > MAX_MUSE_INBOUND_ATTACHMENT_BYTES) {
+          throw new Error(
+            `Kích thước tệp workspace không hợp lệ (${displayName}): ${buf.byteLength} bytes (tối đa ${MAX_MUSE_INBOUND_ATTACHMENT_BYTES} bytes).`,
+          );
+        }
+        const mimeType = inferInboundMime(displayName, ctx.mimeType, buf);
+        if (isTextAttachmentForMuse(mimeType, buf)) {
+          let text = buf.toString("utf8");
+          if (ctx.startLine && ctx.endLine) {
+            text = text.split("\n").slice(ctx.startLine - 1, ctx.endLine).join("\n");
+          }
+          const redacted = redactMuseText(text, this.redactContext);
+          buf = Buffer.from(redacted.text, "utf8");
+          if (buf.byteLength <= 0 || buf.byteLength > MAX_MUSE_INBOUND_ATTACHMENT_BYTES) {
+            throw new Error(`Kích thước tệp workspace sau lọc secret không hợp lệ: ${displayName}`);
+          }
+        }
+        const stagedPath = writeStagedFile(idx, displayName, buf);
+        prepared.push({ path: stagedPath, filename: displayName, mimeType, size: buf.byteLength });
+      }
+
+      return { attachments: prepared, cleanup };
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
+  }
+
   async runTurn(input: MuseRunInput): Promise<{ threadId: string | null }> {
+    const rawPrompt =
+      typeof input.prompt === "string" && input.prompt.trim().length > 0
+        ? input.prompt
+        : input.attachedContext && input.attachedContext.length > 0
+          ? "Phân tích các tệp đính kèm giúp mình."
+          : input.prompt;
     const promptText = input.redactPromptInsteadOfThrow
       ? (() => {
-          if (typeof input.prompt !== "string" || !input.prompt.trim()) {
+          if (typeof rawPrompt !== "string" || !rawPrompt.trim()) {
             throw new Error("Prompt không được để trống.");
           }
-          const redacted = redactMuseText(input.prompt, this.redactContext).text;
+          const redacted = redactMuseText(rawPrompt, this.redactContext).text;
           return redacted.length > 48_000
             ? `${redacted.slice(0, 48_000)}\n...[truncated]`
             : redacted;
         })()
-      : assertPromptNoSecrets(input.prompt, this.redactContext);
+      : assertPromptNoSecrets(rawPrompt, this.redactContext);
     const scope = resolveNodeScopedPath(input.base, "", true);
     if (!scope.ok || !scope.nodePath || scope.nodePath === ".") {
       throw new Error("Muse cần thư mục project riêng.");
@@ -1862,11 +2156,24 @@ export class MuseService {
       const redactor = new StreamingRedactor(this.redactContext);
       const stagedMediaMarkdown: string[] = [];
       let resolvedThreadId: string | null = input.externalSessionId ?? null;
+      let inbound: { attachments: MuseInboundAttachment[]; cleanup: () => void } = {
+        attachments: [],
+        cleanup: () => {},
+      };
 
       try {
         this.occupied = true;
         this.activeLease = lease;
         input.onSlotAcquired?.();
+        inbound = await this.prepareInboundAttachments({
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          nodeId: input.node,
+          projectPath: scope.nodePath,
+          attachedContext: input.attachedContext,
+          sf: lease.sf,
+          signal: leaseSignal,
+        });
         const canOrchestrateSubagents = !input.isSubagent && Boolean(this.subagentManager);
         const modeTag = input.writable ? "" : " · mode: read-only · role: planner";
         const modeInstruction = input.writable
@@ -1886,6 +2193,7 @@ export class MuseService {
             threadId: input.externalSessionId ?? null,
             title: projectName,
             prompt: musePrompt,
+            attachments: inbound.attachments.length > 0 ? inbound.attachments : undefined,
             signal: leaseSignal,
           },
           {
@@ -1943,6 +2251,7 @@ export class MuseService {
         await this.waitForDrain(lease);
         return { threadId: resolvedThreadId };
       } finally {
+        inbound.cleanup();
         // H10: Always abort lease controller on normal completion too
         if (!lease.controller.signal.aborted) {
           lease.controller.abort(new Error("Muse turn ended"));
