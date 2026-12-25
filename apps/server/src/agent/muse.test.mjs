@@ -3265,3 +3265,107 @@ test("muse-quickwins: list_subagent_models exposes compact quotaStatus & active 
     writable: false,
   });
 });
+
+test("muse: Planner and Sandbox modeInstruction and subagent tool descriptions instruct reusing open subagents", async () => {
+  const subagentBridge = {
+    async listModels() {
+      return [];
+    },
+    async spawnSubagent() { return {}; },
+    async sendToSubagent() { return {}; },
+    listSubagents() { return []; },
+    readSubagent() { return {}; },
+    async stopSubagent() { return {}; },
+    async closeSubagent() { return {}; },
+  };
+  let capturedPrompt = "";
+  let turnHook = null;
+  const service = new MuseService({
+    transport: {
+      isConnected: () => true,
+      async reload() {},
+      async test() { return { ok: true, vmIdPrefix: "aa", latencyMs: 10, error: null }; },
+      async runTurn(req, cb) {
+        capturedPrompt = req.prompt;
+        cb.onThread?.(req.turnId);
+        if (turnHook) return turnHook(req, cb);
+        return { threadId: req.turnId, text: "ok" };
+      },
+      close() {},
+    },
+    token: INITIAL_TOKEN,
+    authConfig: { cookie: "hatch_sess=test_cookie_value_123456", proxyUrl: "", nodeId: "n" },
+    allowedHostSet: new Set([HOST]),
+    subagentManager: subagentBridge,
+  });
+  const app = new Hono();
+  service.registerApiRoutes(app);
+  app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+  const mcpCall = (body) =>
+    app.request("/muse-mcp", {
+      method: "POST",
+      headers: { host: HOST, "content-type": "application/json", authorization: `Bearer ${INITIAL_TOKEN}` },
+      body: JSON.stringify(body),
+    });
+  const dummySf = { async fsRequest() { return { id: "1", ok: false, error: "ENOENT" }; } };
+
+  try {
+    // 1. Planner mode (read-only orchestrator)
+    turnHook = async () => {
+      const listRes = await (await mcpCall({ jsonrpc: "2.0", id: 1, method: "tools/list" })).json();
+      const tools = listRes.result.tools;
+      const spawnTool = tools.find((t) => t.name === "spawn_subagent");
+      const sendTool = tools.find((t) => t.name === "send_to_subagent");
+      const closeTool = tools.find((t) => t.name === "close_subagent");
+      assert.ok(spawnTool && sendTool && closeTool);
+      assert.match(spawnTool.description, /list_subagents/);
+      assert.match(spawnTool.description, /send_to_subagent/);
+      assert.match(sendTool.description, /Reuse an open subagent/i);
+      assert.match(sendTool.description, /commit, push, build, deploy/i);
+      assert.match(closeTool.description, /completely done/i);
+      assert.match(closeTool.description, /keep it open/i);
+      assert.match(closeTool.description, /send_to_subagent/);
+      return { threadId: "t-reuse-planner", text: "ok" };
+    };
+    await service.runTurn({
+      sessionId: "s-reuse-planner",
+      turnId: "t-reuse-planner",
+      node: "n",
+      base: "demo",
+      projectName: "demo",
+      prompt: "implement and deploy",
+      sf: dummySf,
+      emit: () => {},
+      signal: AbortSignal.timeout(5_000),
+      writable: false,
+      isSubagent: false,
+    });
+    assert.match(capturedPrompt, /list_subagents/);
+    assert.match(capturedPrompt, /send_to_subagent \(cho sửa tiếp theo feedback, commit, push, build, deploy\)/);
+    assert.match(capturedPrompt, /KHÔNG đóng subagent ngay sau mỗi bước trung gian/);
+    assert.match(capturedPrompt, /close_subagent khi toàn bộ luồng việc đã hoàn tất hẳn hoặc khi chuyển sang task hoàn toàn khác/);
+
+    // 2. Sandbox mode (auto-edit + docker npm/pnpm)
+    turnHook = null;
+    await service.runTurn({
+      sessionId: "s-reuse-sandbox",
+      turnId: "t-reuse-sandbox",
+      node: "n",
+      base: "demo",
+      projectName: "demo",
+      prompt: "edit and deploy",
+      sf: dummySf,
+      emit: () => {},
+      signal: AbortSignal.timeout(5_000),
+      writable: true,
+      sandboxExec: true,
+      isSubagent: false,
+    });
+    assert.match(capturedPrompt, /list_subagents/);
+    assert.match(capturedPrompt, /send_to_subagent \(cho sửa tiếp, commit, push, build, deploy\)/);
+    assert.match(capturedPrompt, /KHÔNG đóng subagent ngay sau mỗi bước trung gian/);
+    assert.match(capturedPrompt, /close_subagent khi toàn bộ luồng việc đã hoàn tất hẳn hoặc khi chuyển sang task hoàn toàn khác/);
+  } finally {
+    await service.closeAll();
+  }
+});
