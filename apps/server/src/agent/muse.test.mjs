@@ -2527,3 +2527,246 @@ test("muse-sandbox: autoApproveWrites executes edit/batch/write/mkdir/delete wit
   await runTurn({ sf: customSf, writable: false, autoApproveWrites: false, sandboxExec: false });
   await runTurn({ sf: customSf, writable: true, autoApproveWrites: true, sandboxExec: true, isSubagent: true });
 });
+
+test("muse-mcp: node_pull_attachment pulls binary files <=10MB in plan mode and enforces path/size/sf guards", async () => {
+  const attachRoot = mkdtempSync(path.join(tmpdir(), "muse-pull-attach-"));
+  const apkBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+  const apkPath = "demo/app/build/outputs/apk/release/app-release.apk";
+  const tooBigPath = "demo/dist/too-big.apk";
+  const truncPath = "demo/dist/trunc.apk";
+  const legBinPath = "demo/dist/leg-bin.apk";
+  const leg4mPath = "demo/dist/leg-4m.apk";
+  const fsCalls = [];
+  let turnHook = null;
+
+  const customSf = {
+    async fsRequest(_node, req) {
+      fsCalls.push(req);
+      if (req.op === "read") {
+        if (req.path === apkPath) {
+          return { id: "1", ok: true, content_b64: apkBytes.toString("base64") };
+        }
+        if (req.path === tooBigPath) {
+          return { id: "1", ok: true, content_b64: Buffer.alloc(10 * 1024 * 1024 + 1).toString("base64") };
+        }
+        if (req.path === truncPath) {
+          return { id: "1", ok: true, truncated: true, content_b64: apkBytes.toString("base64") };
+        }
+        if (req.path === legBinPath) {
+          return { id: "1", ok: false, error: "file appears to be binary" };
+        }
+        if (req.path === leg4mPath) {
+          return { id: "1", ok: false, error: "file size exceeds 4194304 bytes" };
+        }
+        return { id: "1", ok: false, error: "ENOENT: file not found" };
+      }
+      return { id: "1", ok: false, error: "unsupported" };
+    },
+    async getNode() {
+      return { id: "n", os: "linux", platform: "linux/amd64" };
+    },
+  };
+
+  try {
+    assert.equal(MUSE_TOOL_NAMES.includes("node_pull_attachment"), true);
+    assert.equal(MUSE_READ_ONLY_TOOL_NAMES.includes("node_pull_attachment"), true);
+
+    const service = new MuseService({
+      sf: customSf,
+      transport: {
+        isConnected: () => true,
+        async reload() {},
+        async test() {
+          return { ok: true, vmIdPrefix: "aa", latencyMs: 10, error: null };
+        },
+        async runTurn(req, cb) {
+          cb.onThread?.(req.threadId || "thread-pull-1");
+          if (turnHook) return turnHook(req, cb);
+          return { threadId: "thread-pull-1", text: "ok" };
+        },
+        close() {},
+      },
+      token: INITIAL_TOKEN,
+      authConfig: { cookie: "hatch_sess=test_cookie_value_123456", proxyUrl: "", nodeId: "n" },
+      allowedHostSet: new Set([HOST]),
+      attachmentsDirResolver: (sid) => path.join(attachRoot, sid),
+    });
+
+    const app = new Hono();
+    service.registerApiRoutes(app);
+    app.all("/muse-mcp", (c) => service.handleMcpRequest(c));
+    const mcpCall = async (body) =>
+      app.request("/muse-mcp", {
+        method: "POST",
+        headers: {
+          host: HOST,
+          "content-type": "application/json",
+          authorization: `Bearer ${INITIAL_TOKEN}`,
+        },
+        body: JSON.stringify(body),
+      });
+
+    let planPrompt = "";
+    turnHook = async (req) => {
+      planPrompt = req.prompt;
+      const lt = /leaseToken:\s*([a-f0-9]{32})/.exec(req.prompt)[1];
+
+      // 1. Valid binary APK pull in plan mode
+      const okRpc = await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "node_pull_attachment",
+            arguments: {
+              leaseToken: lt,
+              path: "app/build/outputs/apk/release/app-release.apk",
+              label: "VPN Release [v1.1]",
+            },
+          },
+        })
+      ).json();
+      assert.equal(okRpc.result.isError, false);
+      const okText = okRpc.result.content[0].text;
+      assert.doesNotMatch(okText, new RegExp(apkBytes.toString("base64").replace(/[+/=]/g, "\\$&")));
+      const payload = JSON.parse(okText);
+      assert.equal(payload.ok, true);
+      assert.equal(payload.name, "app-release.apk");
+      assert.equal(payload.mimeType, "application/vnd.android.package-archive");
+      assert.equal(payload.size, apkBytes.byteLength);
+      assert.match(payload.url, /^\/api\/sessions\/s-pull\/attachments\/[0-9a-f]{8}-app-release\.apk$/);
+      assert.equal(payload.markdown, `[VPN Release v1.1](${payload.url})`);
+      assert.deepEqual(fsCalls.at(-1), { op: "read", path: apkPath, allow_binary: true });
+
+      const savedPath = path.join(attachRoot, "s-pull", payload.storedName);
+      assert.deepEqual(readFileSync(savedPath), apkBytes);
+      assert.equal(statSync(savedPath).mode & 0o777, 0o600);
+
+      // 2. Sensitive paths rejected BEFORE calling sf.fsRequest
+      const countBeforeSensitive = fsCalls.length;
+      for (const badPath of [
+        ".env",
+        "signing/release.keystore",
+        "certs/server.pem",
+        "config.json",
+        "studio.db",
+      ]) {
+        const res = await (
+          await mcpCall({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "node_pull_attachment", arguments: { leaseToken: lt, path: badPath } },
+          })
+        ).json();
+        assert.equal(res.result.isError, true, `expected blocked: ${badPath}`);
+      }
+      assert.equal(fsCalls.length, countBeforeSensitive);
+
+      // 3. Traversal / out-of-project paths rejected BEFORE calling sf.fsRequest
+      for (const travPath of ["../outside.apk", "/tmp/outside.apk"]) {
+        const res = await (
+          await mcpCall({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "node_pull_attachment", arguments: { leaseToken: lt, path: travPath } },
+          })
+        ).json();
+        assert.equal(res.result.isError, true, `expected traversal blocked: ${travPath}`);
+      }
+      assert.equal(fsCalls.length, countBeforeSensitive);
+
+      // 4. Oversize (>10MB) and truncated responses rejected without writing files
+      const filesBeforeOver = readdirSync(path.join(attachRoot, "s-pull"));
+      for (const bigPath of ["dist/too-big.apk", "dist/trunc.apk"]) {
+        const res = await (
+          await mcpCall({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "node_pull_attachment", arguments: { leaseToken: lt, path: bigPath } },
+          })
+        ).json();
+        assert.equal(res.result.isError, true, `expected reject: ${bigPath}`);
+        assert.match(res.result.content[0].text, /10 MB/);
+      }
+      assert.deepEqual(readdirSync(path.join(attachRoot, "s-pull")), filesBeforeOver);
+
+      // 5. Legacy sf errors return actionable hints
+      const legBinRes = await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: { name: "node_pull_attachment", arguments: { leaseToken: lt, path: "dist/leg-bin.apk" } },
+        })
+      ).json();
+      assert.equal(legBinRes.result.isError, true);
+      assert.match(legBinRes.result.content[0].text, /v1\.4\.5/);
+
+      const leg4mRes = await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 6,
+          method: "tools/call",
+          params: { name: "node_pull_attachment", arguments: { leaseToken: lt, path: "dist/leg-4m.apk" } },
+        })
+      ).json();
+      assert.equal(leg4mRes.result.isError, true);
+      assert.match(leg4mRes.result.content[0].text, /v1\.5\.4/);
+
+      // 6. node_read on binary APK hints node_pull_attachment
+      const readBinRes = await (
+        await mcpCall({
+          jsonrpc: "2.0",
+          id: 7,
+          method: "tools/call",
+          params: { name: "node_read", arguments: { leaseToken: lt, path: "app/build/outputs/apk/release/app-release.apk" } },
+        })
+      ).json();
+      assert.equal(readBinRes.result.isError, true);
+      assert.match(readBinRes.result.content[0].text, /node_pull_attachment/);
+
+      return { threadId: "thread-pull-1", text: "ok" };
+    };
+
+    await service.runTurn({
+      sessionId: "s-pull",
+      turnId: "t-pull-plan",
+      node: "n",
+      base: "demo",
+      projectName: "demo",
+      prompt: "đưa t cái app",
+      sf: customSf,
+      emit: () => {},
+      signal: AbortSignal.timeout(5_000),
+      writable: false,
+    });
+    assert.match(planPrompt, /node_pull_attachment/);
+
+    let sandboxPrompt = "";
+    turnHook = async (req) => {
+      sandboxPrompt = req.prompt;
+      return { threadId: "thread-pull-2", text: "ok" };
+    };
+    await service.runTurn({
+      sessionId: "s-pull-sbx",
+      turnId: "t-pull-sbx",
+      node: "n",
+      base: "demo",
+      projectName: "demo",
+      prompt: "build và đưa t cái app",
+      sf: customSf,
+      emit: () => {},
+      signal: AbortSignal.timeout(5_000),
+      writable: true,
+      autoApproveWrites: true,
+      sandboxExec: true,
+    });
+    assert.match(sandboxPrompt, /node_pull_attachment/);
+  } finally {
+    rmSync(attachRoot, { recursive: true, force: true });
+  }
+});

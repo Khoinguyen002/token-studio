@@ -453,6 +453,7 @@ export function inferAttachmentMime(fileName: string, fallback?: string): string
     ".zip": "application/zip",
     ".gz": "application/gzip",
     ".tar": "application/x-tar",
+    ".apk": "application/vnd.android.package-archive",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".xls": "application/vnd.ms-excel",
     ".ods": "application/vnd.oasis.opendocument.spreadsheet",

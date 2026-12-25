@@ -62,7 +62,7 @@ import { isLikelyBinaryBuffer, resolveNodeScopedPath } from "../nodes/paths.js";
 import type { SfClient } from "../nodes/sf-client.js";
 import { isAllowedHost, isAllowedOrigin, safeTokenEquals } from "../routes/deps.js";
 import { sha256 } from "../workspace/fs.js";
-import { ensureAttachmentsDir, isInsideRoot } from "../workspace/security.js";
+import { ensureAttachmentsDir, inferAttachmentMime, isInsideRoot } from "../workspace/security.js";
 import {
   assertPromptNoSecrets,
   computeRedactedLineSet,
@@ -107,6 +107,9 @@ const QUOTA_TIMEOUT_MS = 45_000;
 const MAX_MUSE_MEDIA_BYTES = 25 * 1024 * 1024;
 const MAX_MUSE_INBOUND_ATTACHMENTS = 8;
 const MAX_MUSE_INBOUND_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_PULL_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const LEGACY_SF_READ_LIMIT_BYTES = 4 * 1024 * 1024;
+const PULL_ATTACHMENT_TIMEOUT_MS = 60_000;
 const MUSE_INBOUND_STAGE_PREFIX = "muse-inbound-";
 const GIT_LOG_FORMAT = "--pretty=format:%H%x1f%P%x1f%h%x1f%an%x1f%at%x1f%s%x1f%D";
 
@@ -123,6 +126,7 @@ export const MUSE_TOOL_NAMES = [
   "node_glob",
   "node_grep",
   "node_read",
+  "node_pull_attachment",
   "node_git_status",
   "node_git_diff",
   "node_git_log",
@@ -140,6 +144,7 @@ export const MUSE_READ_ONLY_TOOL_NAMES = [
   "node_glob",
   "node_grep",
   "node_read",
+  "node_pull_attachment",
   "node_git_status",
   "node_git_diff",
   "node_git_log",
@@ -241,6 +246,21 @@ const ALL_TOOL_DEFINITIONS = [
         path: { type: "string" },
         startLine: { type: "integer", minimum: 1 },
         endLine: { type: "integer", minimum: 1 },
+      },
+      required: ["path"],
+      additionalProperties: false,
+    }),
+  },
+  {
+    name: "node_pull_attachment",
+    description:
+      "Pull a non-sensitive file (<=10MB; APK, ZIP, PDF, HTML, XLSX, images, build artifacts, etc.) from the active project into K Studio session attachments and return a downloadable chat URL and markdown link (`[label](/api/sessions/.../attachments/...)`). File bytes stay on K Studio Hub (not sent to Muse cloud). Embed the returned `markdown` string verbatim in your reply so the user can download the file directly in chat. Sensitive files (.env, keys, keystores, DBs, configs) are blocked.",
+    inputSchema: withLeaseToken({
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Relative file path inside the active project." },
+        name: { type: "string", description: "Optional download filename override." },
+        label: { type: "string", description: "Optional display label for the markdown link." },
       },
       required: ["path"],
       additionalProperties: false,
@@ -523,6 +543,11 @@ const ReadArgs = z.object({
   path: z.string().min(1).max(4096),
   startLine: z.number().int().min(1).optional(),
   endLine: z.number().int().min(1).optional(),
+});
+const PullAttachmentArgs = z.object({
+  path: z.string().min(1).max(4096),
+  name: z.string().trim().min(1).max(160).optional(),
+  label: z.string().trim().min(1).max(200).optional(),
 });
 const GitStatusArgs = z.object({ cwd: z.string().max(4096).optional() });
 const GitDiffArgs = z.object({
@@ -3282,11 +3307,11 @@ export class MuseService {
             : " · mode: read-only · role: planner";
           const modeInstruction = input.writable
             ? input.sandboxExec && !input.isSubagent
-              ? `Vai trò của bạn trong K Studio đang chạy ở chế độ SANDBOX (tự động duyệt sửa/tạo/xoá file trong project qua node_edit, node_edit_batch, node_write, node_mkdir, node_delete và chạy lệnh npm/pnpm offline qua node_sandbox_exec trong Docker --network=none, .env bị che, .git chỉ đọc). Dùng các tool của connector k-studio${skillsHintWritable} kèm đúng leaseToken trên để đọc/sửa/kiểm chứng trực tiếp trong project. Khi cần tác vụ có mạng (như pnpm install), toolchain ngoài Node/pnpm, hoặc git commit/push, gọi list_subagent_models rồi spawn_subagent (ưu tiên pinnedModel / pinned: true nếu user không chỉ định khác, tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse') rồi kết thúc lượt để Hub đánh thức khi subagent xong. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
-              : `Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên${skillsHintWritable}. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt.`
+              ? `Vai trò của bạn trong K Studio đang chạy ở chế độ SANDBOX (tự động duyệt sửa/tạo/xoá file trong project qua node_edit, node_edit_batch, node_write, node_mkdir, node_delete và chạy lệnh npm/pnpm offline qua node_sandbox_exec trong Docker --network=none, .env bị che, .git chỉ đọc). Dùng các tool của connector k-studio${skillsHintWritable} kèm đúng leaseToken trên để đọc/sửa/kiểm chứng trực tiếp trong project. Khi cần tác vụ có mạng (như pnpm install), toolchain ngoài Node/pnpm, hoặc git commit/push, gọi list_subagent_models rồi spawn_subagent (ưu tiên pinnedModel / pinned: true nếu user không chỉ định khác, tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse') rồi kết thúc lượt để Hub đánh thức khi subagent xong. Khi cần gửi file build/binary (như APK, ZIP, PDF <=10MB) cho user tải trực tiếp trong chat, dùng node_pull_attachment kèm leaseToken rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host công cộng bên ngoài). KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
+              : `Khi cần xem/tìm/sửa code trong workspace hiện tại, gọi tool của connector k-studio kèm đúng leaseToken trên${skillsHintWritable}. Khi cần gửi file binary/tải về (<=10MB) cho user trong chat, dùng node_pull_attachment rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host bên ngoài). KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Nếu chỉ trò chuyện bình thường thì trả lời thẳng. Trả lời ngắn gọn bằng tiếng Việt.`
             : canOrchestrateSubagents
-              ? `Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true) rồi gọi spawn_subagent (mặc định và tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi spawn_subagent (tự động duyệt và chạy ngay), KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
-              : `Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 8 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`;
+              ? `Vai trò của bạn trong K Studio là Planner / Orchestrator / Reviewer CHỈ ĐỌC (không có quyền tự ghi/sửa/xoá file hay chạy lệnh shell). Dùng 9 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_pull_attachment, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng repo. Khi cần sửa code, chạy build hoặc test, gọi list_subagent_models (đã sắp theo thứ tự provider của người dùng, mỗi provider có thể có pinnedModel / model có pinned: true) rồi gọi spawn_subagent (mặc định và tối đa permissionMode='acceptEdits', KHÔNG chọn adapterId='muse'). Chọn model theo thứ tự ưu tiên: (1) nếu người dùng đã chỉ định target qua /subagent hoặc nêu rõ model/provider thì truyền đúng adapterId/accountId/model/thinkingLevel đó; (2) nếu không, ƯU TIÊN dùng pinnedModel (model có pinned: true) của provider khả dụng đầu tiên có ghim model trong list_subagent_models (truyền đúng adapterId, model và accountId nếu có); (3) nếu chưa provider nào ghim model thì mới chọn model mặc định phù hợp. Sau khi spawn_subagent (tự động duyệt và chạy ngay), KẾT THÚC LƯỢT ngay (chạy bất đồng bộ) — K Studio sẽ tự đánh thức bạn kèm [SUBAGENT NOTIFICATION] khi subagent xong để bạn review lại bằng node_git_diff / node_read / read_subagent và dùng send_to_subagent nếu cần sửa tiếp hoặc close_subagent khi hoàn tất. Khi cần gửi file kết quả/binary (APK, ZIP, PDF <=10MB) cho user tải trực tiếp trong chat, dùng node_pull_attachment rồi dán nguyên văn link markdown trả về (KHÔNG upload lên host công cộng). KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`
+              : `Vai trò của bạn trong K Studio là Planner / Reviewer CHỈ ĐỌC (read-only, không có quyền ghi/sửa/xoá file hay chạy lệnh shell). Chỉ dùng 9 tool đọc của connector k-studio (node_tree, node_list, node_glob, node_grep, node_read, node_pull_attachment, node_git_status, node_git_diff, node_git_log)${skillsHintPlanner} kèm đúng leaseToken trên để kiểm chứng thực tế trên repo, rồi đưa kế hoạch triển khai chi tiết (file/symbol, thay đổi đề xuất, bước verify, rủi ro) để agent khác thực thi. KHÔNG gọi node_edit/node_edit_batch/node_write/node_mkdir/node_delete/node_sandbox_exec. KHÔNG lưu thông tin dự án, đường dẫn, tên repo hay chi tiết từ K Studio vào bộ nhớ cá nhân (~/USER.md, ~/memory/*). Trả lời ngắn gọn bằng tiếng Việt.`;
           const hasPreambleContext = Boolean(
             sanitizedWorkspaceSkills || sanitizedHandover || sanitizedActivatedSkills,
           );
@@ -3811,7 +3836,11 @@ export class MuseService {
         );
         if (!r.ok) return errOut(r.error || "node_read failed");
         const buf = Buffer.from(r.content_b64 ?? "", "base64");
-        if (isLikelyBinaryBuffer(buf)) return errOut("Binary file cannot be read as UTF-8 text.");
+        if (isLikelyBinaryBuffer(buf)) {
+          return errOut(
+            "Binary file cannot be read as UTF-8 text. Use node_pull_attachment to share non-sensitive files (<=10MB) as downloadable chat attachments.",
+          );
+        }
         let fullText: string;
         try {
           fullText = new TextDecoder("utf-8", { fatal: true }).decode(buf);
@@ -3875,6 +3904,105 @@ export class MuseService {
           redactedCount: redacted.redactedCount,
           content: outLines.join("\n"),
         });
+      }
+
+      case "node_pull_attachment": {
+        const parsed = PullAttachmentArgs.safeParse(rawArgs);
+        if (!parsed.success) return errOut("Invalid args for node_pull_attachment");
+        const scoped = resolveNodeScopedPath(lease.projectPath, parsed.data.path, false);
+        if (!scoped.ok) return errOut(scoped.error);
+        if (isBlockedScopedPath(scoped)) {
+          return errOut("Access to sensitive file is blocked.");
+        }
+        const r = await lease.sf.fsRequest(
+          lease.nodeId,
+          { op: "read", path: scoped.nodePath, allow_binary: true },
+          PULL_ATTACHMENT_TIMEOUT_MS,
+          combinedSignal,
+        );
+        if (!r.ok) {
+          const errText = r.error || "node_pull_attachment failed";
+          if (errText.toLowerCase().includes("binary")) {
+            return errOut(
+              `${errText}. Remote sf agent is older than v1.4.5 and does not support binary reads — update sf on that node via Nodes UI or "sf update".`,
+            );
+          }
+          if (
+            /4194304|frame payload too large|FS stream closed/i.test(errText) ||
+            (errText.includes("exceeds") && errText.includes(String(LEGACY_SF_READ_LIMIT_BYTES)))
+          ) {
+            return errOut(
+              `${errText}. Remote sf agent may be older than v1.5.4 (4 MiB binary read cap) — update sf on that node via Nodes UI or "sf update", or compress/split the file under 4 MB.`,
+            );
+          }
+          if (errText.includes("exceeds") && errText.includes("limit")) {
+            return errOut(
+              `${errText}. File exceeds the 10 MB attachment transfer limit — compress or split it under 10 MB on the node first.`,
+            );
+          }
+          return errOut(errText);
+        }
+        if (r.truncated) {
+          return errOut(
+            `File "${scoped.displayPath}" was truncated and exceeds the 10 MB attachment transfer limit.`,
+          );
+        }
+        const buf = Buffer.from(r.content_b64 ?? "", "base64");
+        if (buf.byteLength > MAX_PULL_ATTACHMENT_BYTES) {
+          return errOut(
+            `File "${scoped.displayPath}" (${buf.byteLength} bytes) exceeds 10 MB transfer limit.`,
+          );
+        }
+        if (combinedSignal.aborted) return errOut("Muse lease aborted.");
+        let dir: string;
+        try {
+          dir = this.attachmentsDirResolver(lease.sessionId);
+          fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        } catch (err) {
+          return errOut(err instanceof Error ? err.message : String(err));
+        }
+        const rawName = parsed.data.name
+          ? path.basename(parsed.data.name.replace(/\\/g, "/"))
+          : path.basename(scoped.displayPath.replace(/\\/g, "/"));
+        const safeBase =
+          (rawName || "file")
+            .replace(/[^a-zA-Z0-9._-]/g, "_")
+            .replace(/^\.+/, "")
+            .slice(0, 80) || "file";
+        const storedName = `${crypto.randomBytes(4).toString("hex")}-${safeBase}`;
+        const realDir = fs.realpathSync(dir);
+        const destPath = path.resolve(realDir, storedName);
+        if (!isInsideRoot(realDir, destPath)) {
+          return errOut("Invalid attachment destination path.");
+        }
+        fs.writeFileSync(destPath, buf, { mode: 0o600 });
+
+        const mimeType = inferAttachmentMime(safeBase);
+        const url = `/api/sessions/${encodeURIComponent(lease.sessionId)}/attachments/${encodeURIComponent(storedName)}`;
+        const rawLabel = (parsed.data.label ?? rawName ?? safeBase)
+          .replace(/[\r\n\[\]()]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 200);
+        const label = rawLabel || safeBase;
+        const markdown = `[${label}](${url})`;
+        return mcpToolOk(
+          redactObjectDeep(
+            {
+              ok: true,
+              path: scoped.displayPath,
+              storedName,
+              name: safeBase,
+              mimeType,
+              size: buf.byteLength,
+              sha256: r.sha256 || sha256(buf),
+              url,
+              markdown,
+              note: "Embed the exact `markdown` link verbatim in your reply so the user can download this file directly in chat (it also appears in the conversation Attachments menu).",
+            },
+            this.redactContext,
+          ),
+        );
       }
 
       case "node_git_status": {
