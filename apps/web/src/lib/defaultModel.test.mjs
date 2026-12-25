@@ -263,6 +263,10 @@ test("formatDefaultModelSummary & normalizePermissionModeForAdapter produce expe
   assert.equal(normalizePermissionModeForAdapter("agy-acp", "dontAsk"), "acceptEdits");
   assert.equal(normalizePermissionModeForAdapter("claude-code", "default"), "acceptEdits");
   assert.equal(normalizePermissionModeForAdapter("claude-code", "bypassPermissions"), "bypassPermissions");
+  assert.equal(normalizePermissionModeForAdapter("muse", undefined), "acceptEdits");
+  assert.equal(normalizePermissionModeForAdapter("muse", "bypassPermissions"), "acceptEdits");
+  assert.equal(normalizePermissionModeForAdapter("muse", "default"), "acceptEdits");
+  assert.equal(normalizePermissionModeForAdapter("muse", "plan"), "plan");
 
   const claudeSummary = formatDefaultModelSummary(
     { adapterId: "claude-code", model: "claude-sonnet-4-6", thinkingLevel: "high" },

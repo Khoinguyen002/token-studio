@@ -2183,7 +2183,7 @@ export class AgentSessionManager {
           params = { ...params, permissionMode: "plan" };
         }
       } else if (params.permissionMode !== "plan" && params.permissionMode !== "acceptEdits") {
-        params = { ...params, permissionMode: "plan" };
+        params = { ...params, permissionMode: "acceptEdits" };
       }
     }
 

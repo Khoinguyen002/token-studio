@@ -1585,7 +1585,10 @@ export function useStudioSessions(onToast: NotifyFn, workspaceNodeId: string) {
               : undefined;
       const nextPermissionMode = normalizePermissionModeForAdapter(
         normalizedAdapter,
-        opts.permissionMode ?? currentActive?.permissionMode ?? "acceptEdits",
+        opts.permissionMode ??
+          (normalizedAdapter === "muse"
+            ? "acceptEdits"
+            : (currentActive?.permissionMode ?? "acceptEdits")),
       );
       return {
         id: DRAFT_SESSION_ID,

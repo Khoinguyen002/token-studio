@@ -1949,9 +1949,9 @@ export const ChatComposer = memo(function ChatComposer({
 
   const selectedAdapter = adapters.find((a) => a.id === adapterId);
   const normalizedMode: PermissionMode = isMuse
-    ? !isMuseSubagentSession && permissionMode === "acceptEdits"
-      ? "acceptEdits"
-      : "plan"
+    ? isMuseSubagentSession || permissionMode === "plan"
+      ? "plan"
+      : "acceptEdits"
     : permissionMode === "dontAsk"
       ? "acceptEdits"
       : !isAgyAcp && (permissionMode === "default" || permissionMode === "auto")
@@ -2841,11 +2841,6 @@ export const ChatComposer = memo(function ChatComposer({
 
             return (
             <div className="px-3 pt-1.5 pb-1.5 border-b border-white/[0.09] bg-white/[0.02] rounded-t-[19px] flex flex-wrap items-center gap-1.5">
-              {isMuse && (
-                <div className="text-[11px] text-amber-300/80 w-full leading-tight">
-                  Muse Web: tệp văn bản tự lọc secret trước khi gửi; ảnh/PDF/tệp nhị phân gửi nguyên bản.
-                </div>
-              )}
               {pendingFiles.map((item) => {
                 if (item.previewUrl) {
                   const previewIdx = previewCursor++;
@@ -3392,17 +3387,6 @@ export const ChatComposer = memo(function ChatComposer({
                   />
                 </Button>
 
-                {adapterId === "muse" && (
-                  <Button
-                    size="icon-sm"
-                    variant="ghost"
-                    onClick={() => setMuseSetupOpen(true)}
-                    title="Cấu hình Muse Remote MCP"
-                    aria-label="Cấu hình Muse Remote MCP"
-                  >
-                    <Plug aria-hidden="true" className="w-3.5 h-3.5 text-coastal-300" />
-                  </Button>
-                )}
                 {adapterId === "muse" && isRunning && <MusePanel key={session.id} sessionId={session.id}/>}
                 <MuseSetupModal
                   open={museSetupOpen}
@@ -4654,11 +4638,13 @@ export const ChatComposer = memo(function ChatComposer({
                                     setModel("Muse Web");
                                     setAccountId(selectedAccId);
                                     setThinkingLevel(undefined);
+                                    setPermissionMode("acceptEdits");
                                     commitPrefsUpdate({
                                       adapterId: "muse",
                                       model: "Muse Web",
                                       accountId: selectedAccId ?? null,
                                       thinkingLevel: null,
+                                      permissionMode: "acceptEdits",
                                     });
                                     setOpenMenu(null);
                                   }}
@@ -4729,11 +4715,13 @@ export const ChatComposer = memo(function ChatComposer({
                                                 setAdapterId("muse");
                                                 setModel("Muse Web");
                                                 setThinkingLevel(undefined);
+                                                setPermissionMode("acceptEdits");
                                                 commitPrefsUpdate({
                                                   adapterId: "muse",
                                                   model: "Muse Web",
                                                   accountId: acc.id,
                                                   thinkingLevel: null,
+                                                  permissionMode: "acceptEdits",
                                                 });
                                               }
                                             }

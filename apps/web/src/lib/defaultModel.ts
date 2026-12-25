@@ -79,6 +79,7 @@ export function normalizePermissionModeForAdapter(
   mode?: PermissionMode,
 ): PermissionMode {
   if (!mode || mode === "dontAsk") return "acceptEdits";
+  if (adapterId === "muse") return mode === "plan" ? "plan" : "acceptEdits";
   if (adapterId !== "agy-acp" && (mode === "default" || mode === "auto")) {
     return "acceptEdits";
   }
