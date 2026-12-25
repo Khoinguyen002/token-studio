@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { SessionTodoItem, TodoStatus } from "@studio/protocol";
+import { sortTodosForDisplay } from "./session-todos";
 import {
   AlertTriangle,
   Ban,
@@ -92,6 +93,8 @@ export function SessionTodoBar({
     };
   }, [todos]);
 
+  const orderedTodos = useMemo(() => sortTodosForDisplay(todos), [todos]);
+
   if (stats.open === 0) return null;
 
   const handleUpdate = async (
@@ -169,7 +172,7 @@ export function SessionTodoBar({
         {expanded && (
           <div className="border-t border-white/[0.06] bg-agy-sidebar">
             <ul className="max-h-56 overflow-y-auto divide-y divide-white/[0.05]">
-              {todos.map((item) => {
+              {orderedTodos.map((item) => {
                 const busy = busyId === item.id;
                 const meta = statusMeta(item.status);
                 const isDone = item.status === "done";
